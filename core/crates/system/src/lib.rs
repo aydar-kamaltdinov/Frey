@@ -1,0 +1,14 @@
+//! The Xbox 360 system around the CPU: guest memory, the XEX loader and the HLE kernel.
+//!
+//! [`System`] owns one title: it loads the executable, prepares the main thread and runs it on
+//! the interpreter, dispatching import calls to the HLE kernel. Threads, scheduling and the GPU
+//! come in later stages (Obsidian "Frey/03 План этапов").
+
+pub mod hle;
+pub mod kernel;
+pub mod loader;
+pub mod memory;
+pub mod system;
+pub mod system_data;
+
+pub use system::{Stop, System};

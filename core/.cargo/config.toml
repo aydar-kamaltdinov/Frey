@@ -1,0 +1,7 @@
+# ARMv8 AES instructions for XEX decryption (the aes crate otherwise uses its software
+# implementation on aarch64)
+[target.aarch64-apple-darwin]
+rustflags = ["--cfg", "aes_armv8"]
+
+[target.aarch64-linux-android]
+rustflags = ["--cfg", "aes_armv8"]

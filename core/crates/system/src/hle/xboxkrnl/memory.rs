@@ -1,0 +1,93 @@
+//! Virtual memory functions of xboxkrnl.exe.
+//!
+//! Calling convention seen in NFS: `NtAllocateVirtualMemory(PVOID* base, SIZE_T* size,
+//! ULONG type, ULONG protect, ...)` — the NT function without the process handle and zero-bits
+//! arguments. Base and size are in/out; the result is an NTSTATUS.
+
+use super::super::status;
+use super::super::{Call, Failure, Outcome};
+use crate::kernel::virtual_memory::{PageSize, VirtualError};
+use frey_cpu::memory::Memory;
+
+/// Allocation type flags (NT winnt.h; LARGE_PAGES = 64 KiB pages on the Xbox 360)
+mod allocation {
+    pub const COMMIT: u32 = 0x0000_1000;
+    pub const RESERVE: u32 = 0x0000_2000;
+    pub const DECOMMIT: u32 = 0x0000_4000;
+    pub const RELEASE: u32 = 0x0000_8000;
+    pub const TOP_DOWN: u32 = 0x0010_0000;
+    pub const LARGE_PAGES: u32 = 0x2000_0000;
+}
+
+fn status_of(error: VirtualError) -> u32 {
+    match error {
+        VirtualError::NoSpace => status::NO_MEMORY,
+        VirtualError::NotReserved => status::MEMORY_NOT_ALLOCATED,
+        VirtualError::Conflict => status::CONFLICTING_ADDRESSES,
+    }
+}
+
+pub fn nt_allocate_virtual_memory(call: &mut Call) -> Result<Outcome, Failure> {
+    let base_pointer = call.argument_u32(0);
+    let size_pointer = call.argument_u32(1);
+    let kind = call.argument_u32(2);
+    let requested_base = call.memory.read_u32(base_pointer)?;
+    let requested_size = call.memory.read_u32(size_pointer)?;
+    if kind & (allocation::COMMIT | allocation::RESERVE) == 0 || requested_size == 0 {
+        return Ok(Outcome::Return(status::INVALID_PARAMETER as u64));
+    }
+    let page_size = if kind & allocation::LARGE_PAGES != 0 {
+        PageSize::Large
+    } else {
+        PageSize::Small
+    };
+    let vm = &mut call.kernel.virtual_memory;
+    let base = if kind & allocation::RESERVE != 0 {
+        match vm.reserve(
+            requested_base,
+            requested_size,
+            page_size,
+            kind & allocation::TOP_DOWN != 0,
+        ) {
+            Ok(base) => base,
+            Err(error) => return Ok(Outcome::Return(status_of(error) as u64)),
+        }
+    } else {
+        requested_base
+    };
+    let (base, size) = if kind & allocation::COMMIT != 0 {
+        match vm.commit(call.memory, base, requested_size) {
+            Ok(range) => range,
+            Err(error) => return Ok(Outcome::Return(status_of(error) as u64)),
+        }
+    } else {
+        (base, requested_size.next_multiple_of(page_size.bytes()))
+    };
+    call.memory.write_u32(base_pointer, base)?;
+    call.memory.write_u32(size_pointer, size)?;
+    Ok(Outcome::Return(status::SUCCESS as u64))
+}
+
+pub fn nt_free_virtual_memory(call: &mut Call) -> Result<Outcome, Failure> {
+    let base_pointer = call.argument_u32(0);
+    let size_pointer = call.argument_u32(1);
+    let kind = call.argument_u32(2);
+    let base = call.memory.read_u32(base_pointer)?;
+    let size = call.memory.read_u32(size_pointer)?;
+    let vm = &mut call.kernel.virtual_memory;
+    let result = if kind & allocation::RELEASE != 0 {
+        vm.release(call.memory, base).map(|freed| (base, freed))
+    } else if kind & allocation::DECOMMIT != 0 {
+        vm.decommit(call.memory, base, size)
+    } else {
+        return Ok(Outcome::Return(status::INVALID_PARAMETER as u64));
+    };
+    match result {
+        Ok((base, size)) => {
+            call.memory.write_u32(base_pointer, base)?;
+            call.memory.write_u32(size_pointer, size)?;
+            Ok(Outcome::Return(status::SUCCESS as u64))
+        }
+        Err(error) => Ok(Outcome::Return(status_of(error) as u64)),
+    }
+}

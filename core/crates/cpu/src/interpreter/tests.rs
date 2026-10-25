@@ -1,0 +1,241 @@
+//! Interpreter behaviour, one rule per test, on a flat fake memory.
+
+use super::{Exit, Interpreter};
+use crate::isa::table;
+use crate::memory::{FlatMemory, Memory};
+use crate::state::{cr, ThreadState};
+
+const BASE: u32 = 0x8200_0000;
+const SIZE: usize = 0x1_0000;
+const DATA: u32 = BASE + 0x8000;
+
+/// Runs `words` from BASE until they are used up; returns the state.
+fn run(
+    words: &[u32],
+    setup: impl FnOnce(&mut ThreadState, &mut FlatMemory),
+) -> (ThreadState, FlatMemory) {
+    let interpreter = Interpreter::new();
+    let mut memory = FlatMemory::new(BASE, SIZE);
+    for (index, word) in words.iter().enumerate() {
+        memory.write_u32(BASE + 4 * index as u32, *word).unwrap();
+    }
+    let mut state = ThreadState {
+        pc: BASE,
+        ..ThreadState::default()
+    };
+    setup(&mut state, &mut memory);
+    let end = BASE + 4 * words.len() as u32;
+    let mut steps = 0;
+    while state.pc != end {
+        if let Some(exit) = interpreter.step(&mut state, &mut memory) {
+            panic!("stopped at {:08X}: {exit:?}", state.pc);
+        }
+        steps += 1;
+        assert!(steps < 1000, "runaway");
+    }
+    (state, memory)
+}
+
+#[test]
+fn every_handler_name_is_a_table_row() {
+    for (name, _) in super::handlers::HANDLERS {
+        assert!(
+            table::all().any(|row| row.mnemonic == *name),
+            "{name} is not in the table"
+        );
+    }
+}
+
+#[test]
+fn addi_with_ra_zero_loads_the_immediate() {
+    // li r3,-1
+    let (state, _) = run(&[0x3860_FFFF], |_, _| {});
+    assert_eq!(state.gpr[3], u64::MAX);
+}
+
+#[test]
+fn record_form_uses_the_low_word_in_32_bit_mode() {
+    // add. r3,r4,r5 with a sum of 0x1_0000_0000: zero in the low word
+    let (state, _) = run(&[0x7C64_2A15], |state, _| {
+        state.gpr[4] = 0xFFFF_FFFF;
+        state.gpr[5] = 1;
+    });
+    assert_eq!(state.gpr[3], 0x1_0000_0000);
+    assert_eq!(state.cr_field(0), cr::EQ);
+}
+
+#[test]
+fn subfc_sets_carry_when_no_borrow() {
+    // subfc r3,r4,r5 = r5 - r4
+    let (state, _) = run(&[0x7C64_2810], |state, _| {
+        state.gpr[4] = 1;
+        state.gpr[5] = 3;
+    });
+    assert_eq!(state.gpr[3], 2);
+    assert!(state.xer.ca);
+}
+
+#[test]
+fn rlwinm_extracts_a_field() {
+    // rlwinm r3,r4,8,24,31: the top byte of the word
+    let (state, _) = run(&[0x5483_463E], |state, _| state.gpr[4] = 0xAABB_CCDD);
+    assert_eq!(state.gpr[3], 0xAA);
+}
+
+#[test]
+fn srawi_sets_carry_for_negative_values_losing_ones() {
+    // srawi r3,r4,1
+    let (state, _) = run(&[0x7C83_0E70], |state, _| {
+        state.gpr[4] = 0xFFFF_FFFF_FFFF_FFFF
+    });
+    assert_eq!(state.gpr[3], u64::MAX);
+    assert!(state.xer.ca);
+}
+
+#[test]
+fn compare_word_ignores_the_high_half() {
+    // cmpwi cr7,r3,0
+    let (state, _) = run(&[0x2F83_0000], |state, _| state.gpr[3] = 0x1_0000_0000);
+    assert_eq!(state.cr_field(7), cr::EQ);
+}
+
+#[test]
+fn branch_and_link_then_return() {
+    // bl +8 ; (skipped) ; blr target returns past the skipped word
+    let words = [0x4800_0009, 0x3860_0001, 0x4E80_0020];
+    let interpreter = Interpreter::new();
+    let mut memory = FlatMemory::new(BASE, SIZE);
+    for (index, word) in words.iter().enumerate() {
+        memory.write_u32(BASE + 4 * index as u32, *word).unwrap();
+    }
+    let mut state = ThreadState {
+        pc: BASE,
+        ..ThreadState::default()
+    };
+    interpreter.step(&mut state, &mut memory);
+    assert_eq!(state.pc, BASE + 8);
+    assert_eq!(state.lr, (BASE + 4) as u64);
+    interpreter.step(&mut state, &mut memory);
+    assert_eq!(state.pc, BASE + 4);
+}
+
+#[test]
+fn bdnz_counts_down_the_low_word() {
+    // mtctr r3 ; addi r4,r4,1 ; bdnz -4
+    let (state, _) = run(&[0x7C69_03A6, 0x3884_0001, 0x4200_FFFC], |state, _| {
+        state.gpr[3] = 0xFFFF_FFFF_0000_0003;
+    });
+    assert_eq!(state.gpr[4], 3);
+}
+
+#[test]
+fn loads_and_stores_are_big_endian_and_update() {
+    // stwu r4,4(r3) ; lhz r5,0(r3)
+    let (state, memory) = run(&[0x9483_0004, 0xA0A3_0000], |state, _| {
+        state.gpr[3] = DATA as u64;
+        state.gpr[4] = 0x1122_3344;
+    });
+    assert_eq!(state.gpr[3], (DATA + 4) as u64);
+    assert_eq!(state.gpr[5], 0x1122);
+    assert_eq!(&memory.bytes[0x8004..0x8008], &[0x11, 0x22, 0x33, 0x44]);
+}
+
+#[test]
+fn byte_reversed_load() {
+    // lwbrx r3,0,r4
+    let (state, _) = run(&[0x7C60_242C], |state, memory| {
+        state.gpr[4] = DATA as u64;
+        memory.write_u32(DATA, 0x1122_3344).unwrap();
+    });
+    assert_eq!(state.gpr[3], 0x4433_2211);
+}
+
+#[test]
+fn reservation_succeeds_when_memory_is_unchanged() {
+    // lwarx r3,0,r4 ; addi r3,r3,1 ; stwcx. r3,0,r4
+    let (state, mut memory) = run(&[0x7C60_2028, 0x3863_0001, 0x7C60_212D], |state, memory| {
+        state.gpr[4] = DATA as u64;
+        memory.write_u32(DATA, 41).unwrap();
+    });
+    assert_eq!(state.cr_field(0) & cr::EQ, cr::EQ);
+    assert_eq!(memory.read_u32(DATA).unwrap(), 42);
+}
+
+#[test]
+fn store_conditional_without_reservation_fails() {
+    // stwcx. r3,0,r4
+    let (state, mut memory) = run(&[0x7C60_212D], |state, _| state.gpr[4] = DATA as u64);
+    assert_eq!(state.cr_field(0) & cr::EQ, 0);
+    assert_eq!(memory.read_u32(DATA).unwrap(), 0);
+}
+
+#[test]
+fn mtmsrd_l1_only_changes_interrupt_enable() {
+    // mtmsrd r13,1
+    let (state, _) = run(&[0x7DA1_0164], |state, _| {
+        state.msr = 0x8000;
+        state.gpr[13] = 0x2;
+    });
+    assert_eq!(state.msr, 0x2);
+}
+
+#[test]
+fn float_multiply_add_is_fused() {
+    // fmadd f1,f2,f3,f4 = f2*f3+f4
+    let (state, _) = run(&[0xFC22_20FA], |state, _| {
+        state.fpr[2] = 2.0;
+        state.fpr[3] = 3.0;
+        state.fpr[4] = 1.0;
+    });
+    assert_eq!(state.fpr[1], 7.0);
+}
+
+#[test]
+fn single_load_converts_to_double() {
+    // lfs f1,0(r3)
+    let (state, _) = run(&[0xC023_0000], |state, memory| {
+        state.gpr[3] = DATA as u64;
+        memory.write_u32(DATA, 1.5f32.to_bits()).unwrap();
+    });
+    assert_eq!(state.fpr[1], 1.5);
+}
+
+#[test]
+fn system_call_stops_past_the_instruction() {
+    let interpreter = Interpreter::new();
+    let mut memory = FlatMemory::new(BASE, SIZE);
+    memory.write_u32(BASE, 0x4400_0002).unwrap();
+    let mut state = ThreadState {
+        pc: BASE,
+        ..ThreadState::default()
+    };
+    assert_eq!(
+        interpreter.step(&mut state, &mut memory),
+        Some(Exit::SystemCall { level: 0 })
+    );
+    assert_eq!(state.pc, BASE + 4);
+}
+
+#[test]
+fn unimplemented_rows_name_themselves() {
+    let interpreter = Interpreter::new();
+    let mut memory = FlatMemory::new(BASE, SIZE);
+    // vpkd3d128 v0,v0,0,0,0 (D3D packing has no handler yet)
+    memory.write_u32(BASE, (6 << 26) | 0x610).unwrap();
+    let mut state = ThreadState {
+        pc: BASE,
+        ..ThreadState::default()
+    };
+    let exit = interpreter.step(&mut state, &mut memory);
+    assert!(
+        matches!(
+            exit,
+            Some(Exit::Unimplemented {
+                mnemonic: "vpkd3d128",
+                ..
+            })
+        ),
+        "{exit:?}"
+    );
+    assert_eq!(state.pc, BASE);
+}

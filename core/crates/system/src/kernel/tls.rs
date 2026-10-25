@@ -1,0 +1,138 @@
+//! Thread-local storage.
+//!
+//! The XEX TLS header (XEX_TLS_DATA in xkelib `kernel/keXexInfo.h`: slot count, raw data address,
+//! raw size, data size) describes two things every thread gets in its own TLS block:
+//! - the TLS slots of KeTlsAlloc/KeTlsGetValue/KeTlsSetValue, one word each, at
+//!   `KPCR.TlsData + 4 * slot` — titles read and write them inline (NFS 82441D24
+//!   `stwx r3,r10,r11` with r11 = TlsData, r10 = 4);
+//! - the static `__declspec(thread)` data, copied from the image. We place it just below
+//!   `TlsData` (unconfirmed: no access seen yet in NFS).
+//!
+//! Slot allocation is process-wide (a bitmap, like KPROCESS.TlsSlotBitmap).
+
+use frey_cpu::memory::{Memory, MemoryFault};
+
+use crate::memory::GuestMemory;
+use crate::system_data::SystemData;
+
+/// Slots when the executable has no TLS header
+pub const DEFAULT_SLOTS: u32 = 64;
+/// Returned by KeTlsAlloc when every slot is taken (TLS_OUT_OF_INDEXES)
+pub const OUT_OF_INDEXES: u32 = u32::MAX;
+const SLOT_BYTES: u32 = 4;
+const STATIC_ALIGNMENT: u32 = 16;
+
+/// The executable's TLS layout (XEX_TLS_DATA).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TlsLayout {
+    pub slot_count: u32,
+    pub raw_data_address: u32,
+    pub raw_data_size: u32,
+    pub data_size: u32,
+}
+
+impl TlsLayout {
+    fn static_area(&self) -> u32 {
+        self.data_size.next_multiple_of(STATIC_ALIGNMENT)
+    }
+
+    /// Allocates and fills one thread's TLS block; returns its `TlsData` pointer.
+    pub fn create_block(
+        &self,
+        memory: &mut GuestMemory,
+        data: &mut SystemData,
+    ) -> Result<u32, MemoryFault> {
+        let slots = self.slot_count.max(1) * SLOT_BYTES;
+        let block = data.allocate(memory, self.static_area() + slots)?;
+        let tls_data = block + self.static_area();
+        if self.raw_data_size > 0 {
+            let mut raw = vec![0u8; self.raw_data_size as usize];
+            memory.read(self.raw_data_address, &mut raw)?;
+            memory.write_bytes(tls_data - self.static_area(), &raw)?;
+        }
+        Ok(tls_data)
+    }
+}
+
+#[derive(Default)]
+pub struct Tls {
+    pub layout: TlsLayout,
+    used: Vec<bool>,
+}
+
+impl Tls {
+    pub fn new(layout: TlsLayout) -> Self {
+        let layout = TlsLayout {
+            slot_count: if layout.slot_count == 0 {
+                DEFAULT_SLOTS
+            } else {
+                layout.slot_count
+            },
+            ..layout
+        };
+        Self {
+            used: vec![false; layout.slot_count as usize],
+            layout,
+        }
+    }
+
+    pub fn allocate(&mut self) -> u32 {
+        match self.used.iter().position(|used| !used) {
+            Some(slot) => {
+                self.used[slot] = true;
+                slot as u32
+            }
+            None => OUT_OF_INDEXES,
+        }
+    }
+
+    pub fn free(&mut self, slot: u32) -> bool {
+        self.used
+            .get_mut(slot as usize)
+            .map(|used| std::mem::replace(used, false))
+            .unwrap_or(false)
+    }
+
+    pub fn is_allocated(&self, slot: u32) -> bool {
+        self.used.get(slot as usize).copied().unwrap_or(false)
+    }
+
+    /// Guest address of `slot` in the TLS block at `tls_data`
+    pub fn slot_address(tls_data: u32, slot: u32) -> u32 {
+        tls_data + SLOT_BYTES * slot
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slots_follow_the_static_data() {
+        let mut memory = GuestMemory::new();
+        let mut data = SystemData::default();
+        let layout = TlsLayout {
+            slot_count: 4,
+            raw_data_address: 0,
+            raw_data_size: 0,
+            data_size: 8,
+        };
+        let tls_data = layout.create_block(&mut memory, &mut data).unwrap();
+        memory.write_u32(Tls::slot_address(tls_data, 3), 7).unwrap();
+        assert_eq!(memory.read_u32(tls_data + 12).unwrap(), 7);
+        assert!(memory.is_mapped(tls_data - 16));
+    }
+
+    #[test]
+    fn slots_are_allocated_once() {
+        let mut tls = Tls::new(TlsLayout {
+            slot_count: 2,
+            ..TlsLayout::default()
+        });
+        assert_eq!(tls.allocate(), 0);
+        assert_eq!(tls.allocate(), 1);
+        assert_eq!(tls.allocate(), OUT_OF_INDEXES);
+        assert!(tls.free(0));
+        assert_eq!(tls.allocate(), 0);
+    }
+}

@@ -1,0 +1,41 @@
+//! State the HLE kernel keeps between calls: virtual memory regions, objects and handles.
+//! One module per subsystem.
+
+pub mod audio;
+pub mod files;
+pub mod handles;
+pub mod layout;
+pub mod notifications;
+pub mod objects;
+pub mod profiles;
+pub mod scheduler;
+pub mod thread_block;
+pub mod time;
+pub mod timers;
+pub mod tls;
+pub mod video;
+pub mod virtual_memory;
+pub mod xconfig;
+
+#[derive(Default)]
+pub struct Kernel {
+    pub virtual_memory: virtual_memory::VirtualMemory,
+    pub tls: tls::Tls,
+    pub clock: time::Clock,
+    pub handles: handles::Handles,
+    pub audio: audio::Audio,
+    pub profiles: profiles::Profiles,
+    pub notifications: notifications::Notifications,
+    pub files: files::FileSystem,
+    pub timers: timers::Timers,
+    pub scheduler: scheduler::Scheduler,
+    /// Address of the stub threads return to when their start routine ends
+    pub thread_exit_stub: u32,
+    /// Stack size of threads created with size 0
+    pub default_stack_size: u32,
+    pub next_thread_id: u32,
+    /// System stubs: address of their `sc` → the HLE function it calls
+    pub internal_calls: std::collections::HashMap<u32, crate::hle::Function>,
+    /// Notable kernel events for reports (services answered as unavailable, ...)
+    pub log: Vec<String>,
+}

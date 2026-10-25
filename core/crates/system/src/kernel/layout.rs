@@ -1,0 +1,36 @@
+//! Guest-visible kernel structures. Offsets from xkelib's `kernel/kePrivateStructs.h`
+//! (homebrew kernel headers, `references/cache/xkelib`), each confirmed when a title touches it.
+//! Only the fields we fill are listed; everything else stays zero.
+
+/// Processor control region (KPCR), addressed by r13 in every guest thread; size 0x2D8.
+pub mod pcr {
+    pub const SIZE: u32 = 0x2D8;
+    /// TLS block of `__declspec(thread)` data
+    pub const TLS_DATA: u32 = 0x00;
+    pub const CURRENT_IRQL: u32 = 0x18;
+    pub const STACK_BASE: u32 = 0x70;
+    pub const STACK_LIMIT: u32 = 0x74;
+    /// PrcbData.CurrentThread (KPRCB starts at 0x100): NFS 8262EC60 `lwz r11,0x100(r13)`
+    pub const CURRENT_THREAD: u32 = 0x100;
+}
+
+/// Kernel thread object (KTHREAD); size 0xAB0.
+pub mod thread {
+    pub const SIZE: u32 = 0xAB0;
+    pub const STACK_BASE: u32 = 0x5C;
+    pub const STACK_LIMIT: u32 = 0x60;
+    pub const TLS_DATA: u32 = 0x68;
+    pub const PRIORITY: u32 = 0x70;
+    pub const CREATE_PROCESS_TYPE: u32 = 0x72;
+    pub const CURRENT_PROCESS_TYPE: u32 = 0x73;
+    /// NFS 8262EC64 `lwz r3,0x14C(r11)` (GetCurrentThreadId)
+    pub const THREAD_ID: u32 = 0x14C;
+    pub const START_ADDRESS: u32 = 0x150;
+    pub const LAST_ERROR: u32 = 0x160;
+}
+
+/// KPROC_TYPE values
+pub mod process_type {
+    pub const USER: u8 = 1;
+    pub const SYSTEM: u8 = 2;
+}

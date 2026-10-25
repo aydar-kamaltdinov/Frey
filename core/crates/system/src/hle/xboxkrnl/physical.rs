@@ -1,0 +1,56 @@
+//! Physical memory functions of xboxkrnl.exe (MmAllocatePhysicalMemoryEx, MmFreePhysicalMemory,
+//! MmGetPhysicalAddress).
+//!
+//! Signature seen in NFS: `MmAllocatePhysicalMemoryEx(flags, size, protect, min, max,
+//! alignment)` → base address, 0 on failure. The page size requested in `protect` picks the
+//! physical window the address is returned in (`memory::map`): 64 KiB pages → 0xA0000000,
+//! 16 MiB pages → 0xC0000000, else 4 KiB pages → 0xE0000000.
+
+use super::super::{Call, Failure, Outcome};
+use crate::memory::map::{
+    PHYSICAL_16M_BASE, PHYSICAL_4K_BASE, PHYSICAL_64K_BASE, PHYSICAL_MASK, SIZE_64K,
+};
+
+/// Page size flags in the protect argument (winnt.h; 16 MiB is the Xbox 360 addition)
+const LARGE_PAGES: u32 = 0x2000_0000;
+const PAGES_16M: u32 = 0x8000_0000;
+const SIZE_16M: u32 = 0x100_0000;
+
+fn window(protect: u32) -> (u32, u32) {
+    if protect & PAGES_16M != 0 {
+        (PHYSICAL_16M_BASE, SIZE_16M)
+    } else if protect & LARGE_PAGES != 0 {
+        (PHYSICAL_64K_BASE, SIZE_64K)
+    } else {
+        (PHYSICAL_4K_BASE, 0)
+    }
+}
+
+pub fn mm_allocate_physical_memory_ex(call: &mut Call) -> Result<Outcome, Failure> {
+    let size = call.argument_u32(1);
+    let protect = call.argument_u32(2);
+    let low = call.argument_u32(3);
+    let high = call.argument_u32(4);
+    let alignment = call.argument_u32(5);
+    let (base, page) = window(protect);
+    let alignment = alignment.max(page);
+    let size = size.next_multiple_of(page.max(1));
+    let address = call
+        .memory
+        .allocate_physical_range(size, alignment, low, high)
+        .map(|physical| base | physical)
+        .unwrap_or(0);
+    Ok(Outcome::Return(address as u64))
+}
+
+pub fn mm_free_physical_memory(call: &mut Call) -> Result<Outcome, Failure> {
+    // MmFreePhysicalMemory(type, address): the size is not passed; nothing is freed until the
+    // allocator keeps sizes (titles rarely free their big physical blocks)
+    let _address = call.argument_u32(1);
+    Ok(Outcome::Return(0))
+}
+
+pub fn mm_get_physical_address(call: &mut Call) -> Result<Outcome, Failure> {
+    let address = call.argument_u32(0);
+    Ok(Outcome::Return((address & PHYSICAL_MASK) as u64))
+}

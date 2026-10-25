@@ -1,0 +1,159 @@
+//! The guest file system: device paths onto volumes, and the table of open files.
+//!
+//! Titles name files by NT object paths: `\Device\Cdrom0\NFS\ZDIR.BIN`, the drive aliases
+//! `game:\...` and `d:\...`, or paths relative to an open directory handle. The game's own dump
+//! (any format, `frey_formats::volume`) is mounted as the disc. Symbolic links created by the
+//! title (ObCreateSymbolicLink) add aliases.
+//!
+//! Lesson from Loki (freeze C1/C2): reads from SD storage can take tens of milliseconds; once
+//! guest threads run on host threads, reads must leave the kernel lock. With the single-threaded
+//! scheduler of stage 5 they are synchronous.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use frey_formats::storage::ReadAt;
+use frey_formats::volume::{Entry, Volume};
+
+/// The disc device and the aliases titles use for it
+pub const DISC_DEVICE: &str = "\\device\\cdrom0";
+const DISC_ALIASES: [&str; 2] = ["game:", "d:"];
+/// The NT prefix of drive-letter paths (`\??\d:\...`)
+const DOS_DEVICES_PREFIX: &str = "\\??\\";
+
+pub enum Node {
+    File(Arc<dyn ReadAt>),
+    Directory,
+}
+
+pub struct OpenFile {
+    pub volume: Arc<dyn Volume>,
+    /// Path inside the volume, `/`-separated, empty for the root
+    pub path: String,
+    pub node: Node,
+    pub position: u64,
+    /// Next entry index of a directory enumeration
+    pub enumeration: usize,
+}
+
+#[derive(Default)]
+pub struct FileSystem {
+    disc: Option<Arc<dyn Volume>>,
+    /// Lowercase link name → lowercase target (ObCreateSymbolicLink)
+    links: HashMap<String, String>,
+    /// Open files by their guest object address
+    pub open: HashMap<u32, OpenFile>,
+    /// Every path the title asked for, with the outcome, for `frey-run` reports
+    pub log: Vec<String>,
+}
+
+/// Where a guest path points.
+pub struct Resolved {
+    pub volume: Arc<dyn Volume>,
+    pub path: String,
+}
+
+impl FileSystem {
+    pub fn with_disc(disc: Arc<dyn Volume>) -> Self {
+        Self {
+            disc: Some(disc),
+            ..Self::default()
+        }
+    }
+
+    pub fn add_link(&mut self, link: &str, target: &str) {
+        let link = normalize(link);
+        let link = link
+            .strip_prefix(DOS_DEVICES_PREFIX)
+            .unwrap_or(&link)
+            .to_string();
+        self.links.insert(link, normalize(target));
+    }
+
+    /// Resolves an absolute guest path (device prefix included).
+    pub fn resolve(&self, path: &str) -> Option<Resolved> {
+        let mut path = normalize(path);
+        if let Some(rest) = path.strip_prefix(DOS_DEVICES_PREFIX) {
+            path = rest.to_string();
+        }
+        // Follow symbolic links on the device part (longest link first)
+        let mut links: Vec<_> = self.links.iter().collect();
+        links.sort_by_key(|(link, _)| std::cmp::Reverse(link.len()));
+        for (link, target) in links {
+            if path == *link || path.starts_with(&format!("{link}\\")) {
+                path = format!("{target}{}", &path[link.len()..]);
+                break;
+            }
+        }
+        let rest = DISC_ALIASES
+            .iter()
+            .chain(std::iter::once(&DISC_DEVICE))
+            .find_map(|device| {
+                (path == *device)
+                    .then_some("")
+                    .or_else(|| path.strip_prefix(&format!("{device}\\")))
+            })?;
+        Some(Resolved {
+            volume: self.disc.clone()?,
+            path: rest.trim_matches('\\').replace('\\', "/"),
+        })
+    }
+
+    /// Opens a resolved path as a file or directory.
+    pub fn open_node(resolved: &Resolved) -> Option<(Node, Option<Entry>)> {
+        if resolved.path.is_empty() {
+            return Some((Node::Directory, None));
+        }
+        let entry = resolved.volume.entry(&resolved.path).ok()??;
+        if entry.is_directory() {
+            Some((Node::Directory, Some(entry)))
+        } else {
+            let storage = resolved.volume.open(&resolved.path).ok()?;
+            Some((Node::File(storage), Some(entry)))
+        }
+    }
+}
+
+/// Lowercase, backslash-separated, without a trailing separator.
+fn normalize(path: &str) -> String {
+    let lower = path.replace('/', "\\").to_ascii_lowercase();
+    lower.trim_end_matches('\\').to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use frey_formats::storage::MemoryStorage;
+    use frey_formats::volume::folder::FolderVolume;
+
+    fn disc() -> Arc<dyn Volume> {
+        let file: Arc<dyn ReadAt> = Arc::new(MemoryStorage::new(b"data".to_vec()));
+        Arc::new(FolderVolume::from_files(vec![("NFS/ZDIR.BIN".into(), file)]).unwrap())
+    }
+
+    #[test]
+    fn device_and_alias_paths_reach_the_disc() {
+        let files = FileSystem::with_disc(disc());
+        for path in [
+            "\\Device\\Cdrom0\\NFS\\ZDIR.BIN",
+            "game:\\nfs\\zdir.bin",
+            "D:\\NFS\\ZDIR.BIN",
+            "\\??\\D:\\NFS\\ZDIR.BIN",
+        ] {
+            let resolved = files.resolve(path).unwrap();
+            assert_eq!(resolved.path, "nfs/zdir.bin");
+            assert!(matches!(
+                FileSystem::open_node(&resolved),
+                Some((Node::File(_), _))
+            ));
+        }
+        assert!(files.resolve("cache:\\x").is_none());
+    }
+
+    #[test]
+    fn symbolic_links_add_aliases() {
+        let mut files = FileSystem::with_disc(disc());
+        files.add_link("\\??\\media:", "\\Device\\Cdrom0");
+        assert_eq!(files.resolve("media:\\NFS").unwrap().path, "nfs");
+    }
+}

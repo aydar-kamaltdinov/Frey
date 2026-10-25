@@ -1,0 +1,729 @@
+//! Vector instructions: classic VMX (32 registers) and VMX128 (128 registers).
+//!
+//! The operations are pure functions of register values (`integer`, `float`, `permute`,
+//! `compare`, `load_store`); the handlers below only read operands from the right fields and
+//! write the result. Classic forms use VD/VA/VB/VC in the usual fields; VMX128 forms use the
+//! split fields of `isa::fields::{vd128, va128, vb128}`.
+//!
+//! VMX128 specifics whose semantics are not in a document we hold (vrlimi128, vpermwi128,
+//! vmsum3fp128/vmsum4fp128, the scaled conversions) follow their names and use in games, and
+//! are marked where implemented; vpkd3d128/vupkd3d128 (D3D format packing) stay unimplemented
+//! until a title reaches them with data to check against.
+
+mod compare;
+mod float;
+mod integer;
+pub(super) mod lanes;
+mod load_store;
+mod permute;
+
+use super::{Core, ExecResult, Flow};
+use crate::isa::fields::{bit21, field, ra, rb, rc, rt, sign_extend, va128, vb128, vd128};
+use crate::memory::MemoryFault;
+
+/// VSCR bits (AltiVec PEM 2.3.2)
+const VSCR_NON_JAVA: u32 = 1 << 16;
+const VSCR_SATURATED: u32 = 1;
+/// CR field of vector record forms
+const RECORD_FIELD: u32 = 6;
+/// Record bit of the VMX128 compares, part of their extended opcode
+const VMX128_RECORD: u32 = 0x40;
+
+/// Per-instruction modes and sticky flags.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Context {
+    pub non_java: bool,
+    pub saturated: bool,
+}
+
+type Binary = fn(u128, u128, &mut Context) -> u128;
+type Unary = fn(u128, &mut Context) -> u128;
+
+impl Core<'_> {
+    fn vector_context(&self) -> Context {
+        Context {
+            non_java: self.state.vscr & VSCR_NON_JAVA != 0,
+            saturated: false,
+        }
+    }
+
+    fn finish_vector(&mut self, destination: usize, value: u128, context: Context) -> ExecResult {
+        self.state.vr[destination] = value;
+        if context.saturated {
+            self.state.vscr |= VSCR_SATURATED;
+        }
+        Ok(Flow::Next)
+    }
+
+    fn binary(&mut self, (d, a, b): (usize, usize, usize), operation: Binary) -> ExecResult {
+        let mut context = self.vector_context();
+        let value = operation(self.state.vr[a], self.state.vr[b], &mut context);
+        self.finish_vector(d, value, context)
+    }
+
+    fn unary(&mut self, (d, b): (usize, usize), operation: Unary) -> ExecResult {
+        let mut context = self.vector_context();
+        let value = operation(self.state.vr[b], &mut context);
+        self.finish_vector(d, value, context)
+    }
+
+    fn vector_compare(
+        &mut self,
+        d: usize,
+        a: usize,
+        b: usize,
+        record: bool,
+        test: fn(u128, u128) -> u128,
+    ) -> ExecResult {
+        let value = test(self.state.vr[a], self.state.vr[b]);
+        self.state.vr[d] = value;
+        if record {
+            self.state
+                .set_cr_field(RECORD_FIELD, compare::summary(value));
+        }
+        Ok(Flow::Next)
+    }
+
+    fn vector_load(
+        &mut self,
+        word: u32,
+        d: usize,
+        load: fn(&mut Core, u32) -> Result<u128, MemoryFault>,
+    ) -> ExecResult {
+        let address = self.vector_address(word);
+        let value = load(self, address)?;
+        self.state.vr[d] = value;
+        Ok(Flow::Next)
+    }
+
+    fn vector_store(
+        &mut self,
+        word: u32,
+        s: usize,
+        store: fn(&mut Core, u32, u128) -> Result<(), MemoryFault>,
+    ) -> ExecResult {
+        let address = self.vector_address(word);
+        store(self, address, self.state.vr[s])?;
+        Ok(Flow::Next)
+    }
+}
+
+/// Classic register fields
+fn dab(word: u32) -> (usize, usize, usize) {
+    (rt(word), ra(word), rb(word))
+}
+
+fn db(word: u32) -> (usize, usize) {
+    (rt(word), rb(word))
+}
+
+/// VMX128 register fields
+fn dab128(word: u32) -> (usize, usize, usize) {
+    (
+        vd128(word) as usize,
+        va128(word) as usize,
+        vb128(word) as usize,
+    )
+}
+
+fn db128(word: u32) -> (usize, usize) {
+    (vd128(word) as usize, vb128(word) as usize)
+}
+
+/// UIMM / SIMM of VX forms: IBM bits 11-15
+fn uimm5(word: u32) -> u32 {
+    field(word, 16, 5)
+}
+
+fn simm5(word: u32) -> i32 {
+    sign_extend(field(word, 16, 5), 5)
+}
+
+macro_rules! binary_handlers {
+    ($fields:ident: $($name:ident => $operation:path;)*) => {
+        $(
+            pub fn $name(core: &mut Core, word: u32) -> ExecResult {
+                core.binary($fields(word), $operation)
+            }
+        )*
+    };
+}
+
+macro_rules! unary_handlers {
+    ($fields:ident: $($name:ident => $operation:path;)*) => {
+        $(
+            pub fn $name(core: &mut Core, word: u32) -> ExecResult {
+                core.unary($fields(word), $operation)
+            }
+        )*
+    };
+}
+
+binary_handlers! { dab:
+    vaddubm => integer::add_u8;
+    vadduhm => integer::add_u16;
+    vadduwm => integer::add_u32;
+    vaddcuw => integer::add_carry_u32;
+    vaddubs => integer::add_saturate_u8;
+    vadduhs => integer::add_saturate_u16;
+    vadduws => integer::add_saturate_u32;
+    vaddsbs => integer::add_saturate_i8;
+    vaddshs => integer::add_saturate_i16;
+    vaddsws => integer::add_saturate_i32;
+    vsububm => integer::sub_u8;
+    vsubuhm => integer::sub_u16;
+    vsubuwm => integer::sub_u32;
+    vsubcuw => integer::sub_carry_u32;
+    vsububs => integer::sub_saturate_u8;
+    vsubuhs => integer::sub_saturate_u16;
+    vsubuws => integer::sub_saturate_u32;
+    vsubsbs => integer::sub_saturate_i8;
+    vsubshs => integer::sub_saturate_i16;
+    vsubsws => integer::sub_saturate_i32;
+    vmaxub => integer::max_u8;
+    vmaxuh => integer::max_u16;
+    vmaxuw => integer::max_u32;
+    vmaxsb => integer::max_i8;
+    vmaxsh => integer::max_i16;
+    vmaxsw => integer::max_i32;
+    vminub => integer::min_u8;
+    vminuh => integer::min_u16;
+    vminuw => integer::min_u32;
+    vminsb => integer::min_i8;
+    vminsh => integer::min_i16;
+    vminsw => integer::min_i32;
+    vavgub => integer::average_u8;
+    vavguh => integer::average_u16;
+    vavguw => integer::average_u32;
+    vavgsb => integer::average_i8;
+    vavgsh => integer::average_i16;
+    vavgsw => integer::average_i32;
+    vrlb => integer::rotate_u8;
+    vrlh => integer::rotate_u16;
+    vrlw => integer::rotate_u32;
+    vslb => integer::shift_left_u8;
+    vslh => integer::shift_left_u16;
+    vslw => integer::shift_left_u32;
+    vsrb => integer::shift_right_u8;
+    vsrh => integer::shift_right_u16;
+    vsrw => integer::shift_right_u32;
+    vsrab => integer::shift_right_i8;
+    vsrah => integer::shift_right_i16;
+    vsraw => integer::shift_right_i32;
+    vsl => integer::shift_left_bits;
+    vsr => integer::shift_right_bits;
+    vslo => integer::shift_left_octets;
+    vsro => integer::shift_right_octets;
+    vand => integer::and;
+    vandc => integer::and_complement;
+    vor => integer::or;
+    vnor => integer::nor;
+    vxor => integer::xor;
+    vmuleub => integer::multiply_even_u8;
+    vmuloub => integer::multiply_odd_u8;
+    vmulesb => integer::multiply_even_i8;
+    vmulosb => integer::multiply_odd_i8;
+    vmuleuh => integer::multiply_even_u16;
+    vmulouh => integer::multiply_odd_u16;
+    vmulesh => integer::multiply_even_i16;
+    vmulosh => integer::multiply_odd_i16;
+    vmrghb => permute::merge_high_u8;
+    vmrglb => permute::merge_low_u8;
+    vmrghh => permute::merge_high_u16;
+    vmrglh => permute::merge_low_u16;
+    vmrghw => permute::merge_high_u32;
+    vmrglw => permute::merge_low_u32;
+    vpkuhum => permute::pack_u16_modulo;
+    vpkuwum => permute::pack_u32_modulo;
+    vpkuhus => permute::pack_u16_unsigned_saturate;
+    vpkuwus => permute::pack_u32_unsigned_saturate;
+    vpkshus => permute::pack_i16_unsigned_saturate;
+    vpkswus => permute::pack_i32_unsigned_saturate;
+    vpkshss => permute::pack_i16_signed_saturate;
+    vpkswss => permute::pack_i32_signed_saturate;
+    vaddfp => float::add;
+    vsubfp => float::subtract;
+    vmaxfp => float::maximum;
+    vminfp => float::minimum;
+}
+
+binary_handlers! { dab128:
+    vand128 => integer::and;
+    vandc128 => integer::and_complement;
+    vor128 => integer::or;
+    vnor128 => integer::nor;
+    vxor128 => integer::xor;
+    vslo128 => integer::shift_left_octets;
+    vsro128 => integer::shift_right_octets;
+    vrlw128 => integer::rotate_u32;
+    vslw128 => integer::shift_left_u32;
+    vsrw128 => integer::shift_right_u32;
+    vsraw128 => integer::shift_right_i32;
+    vmrghw128 => permute::merge_high_u32;
+    vmrglw128 => permute::merge_low_u32;
+    vpkuhum128 => permute::pack_u16_modulo;
+    vpkuwum128 => permute::pack_u32_modulo;
+    vpkuhus128 => permute::pack_u16_unsigned_saturate;
+    vpkuwus128 => permute::pack_u32_unsigned_saturate;
+    vpkshus128 => permute::pack_i16_unsigned_saturate;
+    vpkswus128 => permute::pack_i32_unsigned_saturate;
+    vpkshss128 => permute::pack_i16_signed_saturate;
+    vpkswss128 => permute::pack_i32_signed_saturate;
+    vaddfp128 => float::add;
+    vsubfp128 => float::subtract;
+    vmulfp128 => float::multiply;
+    vmaxfp128 => float::maximum;
+    vminfp128 => float::minimum;
+    vmsum3fp128 => float::dot3;
+    vmsum4fp128 => float::dot4;
+}
+
+fn unpack_high_i8(b: u128, _: &mut Context) -> u128 {
+    permute::unpack_high_i8(b)
+}
+
+fn unpack_low_i8(b: u128, _: &mut Context) -> u128 {
+    permute::unpack_low_i8(b)
+}
+
+fn unpack_high_i16(b: u128, _: &mut Context) -> u128 {
+    permute::unpack_high_i16(b)
+}
+
+fn unpack_low_i16(b: u128, _: &mut Context) -> u128 {
+    permute::unpack_low_i16(b)
+}
+
+unary_handlers! { db:
+    vupkhsb => unpack_high_i8;
+    vupklsb => unpack_low_i8;
+    vupkhsh => unpack_high_i16;
+    vupklsh => unpack_low_i16;
+    vrefp => float::reciprocal_estimate;
+    vrsqrtefp => float::reciprocal_square_root_estimate;
+    vexptefp => float::exp2_estimate;
+    vlogefp => float::log2_estimate;
+    vrfin => float::round_nearest;
+    vrfiz => float::round_zero;
+    vrfip => float::round_positive;
+    vrfim => float::round_negative;
+}
+
+unary_handlers! { db128:
+    vupkhsb128 => unpack_high_i8;
+    vupklsb128 => unpack_low_i8;
+    vrefp128 => float::reciprocal_estimate;
+    vrsqrtefp128 => float::reciprocal_square_root_estimate;
+    vexptefp128 => float::exp2_estimate;
+    vlogefp128 => float::log2_estimate;
+    vrfin128 => float::round_nearest;
+    vrfiz128 => float::round_zero;
+    vrfip128 => float::round_positive;
+    vrfim128 => float::round_negative;
+}
+
+// VA forms
+
+pub fn vmaddfp(core: &mut Core, word: u32) -> ExecResult {
+    let context = core.vector_context();
+    let vr = &core.state.vr;
+    let value = float::multiply_add(vr[ra(word)], vr[rc(word)], vr[rb(word)], &context);
+    core.finish_vector(rt(word), value, context)
+}
+
+pub fn vnmsubfp(core: &mut Core, word: u32) -> ExecResult {
+    let context = core.vector_context();
+    let vr = &core.state.vr;
+    let value =
+        float::negative_multiply_subtract(vr[ra(word)], vr[rc(word)], vr[rb(word)], &context);
+    core.finish_vector(rt(word), value, context)
+}
+
+pub fn vsel(core: &mut Core, word: u32) -> ExecResult {
+    let vr = &core.state.vr;
+    let value = permute::select(vr[ra(word)], vr[rb(word)], vr[rc(word)]);
+    core.finish_vector(rt(word), value, Context::default())
+}
+
+pub fn vperm(core: &mut Core, word: u32) -> ExecResult {
+    let vr = &core.state.vr;
+    let value = permute::permute(vr[ra(word)], vr[rb(word)], vr[rc(word)]);
+    core.finish_vector(rt(word), value, Context::default())
+}
+
+/// vsldoi shift: IBM bits 22-25
+fn shb(word: u32) -> u32 {
+    field(word, 6, 4)
+}
+
+pub fn vsldoi(core: &mut Core, word: u32) -> ExecResult {
+    let vr = &core.state.vr;
+    let value = permute::shift_left_double(vr[ra(word)], vr[rb(word)], shb(word));
+    core.finish_vector(rt(word), value, Context::default())
+}
+
+// Splats and conversions with an immediate
+
+fn immediate_unary(
+    core: &mut Core,
+    (d, b): (usize, usize),
+    value: impl FnOnce(u128, &mut Context) -> u128,
+) -> ExecResult {
+    let mut context = core.vector_context();
+    let value = value(core.state.vr[b], &mut context);
+    core.finish_vector(d, value, context)
+}
+
+pub fn vspltb(core: &mut Core, word: u32) -> ExecResult {
+    immediate_unary(core, db(word), |b, _| permute::splat_u8(b, uimm5(word)))
+}
+
+pub fn vsplth(core: &mut Core, word: u32) -> ExecResult {
+    immediate_unary(core, db(word), |b, _| permute::splat_u16(b, uimm5(word)))
+}
+
+pub fn vspltw(core: &mut Core, word: u32) -> ExecResult {
+    immediate_unary(core, db(word), |b, _| permute::splat_u32(b, uimm5(word)))
+}
+
+pub fn vspltisb(core: &mut Core, word: u32) -> ExecResult {
+    immediate_unary(core, db(word), |_, _| {
+        permute::splat_immediate_i8(simm5(word))
+    })
+}
+
+pub fn vspltish(core: &mut Core, word: u32) -> ExecResult {
+    immediate_unary(core, db(word), |_, _| {
+        permute::splat_immediate_i16(simm5(word))
+    })
+}
+
+pub fn vspltisw(core: &mut Core, word: u32) -> ExecResult {
+    immediate_unary(core, db(word), |_, _| {
+        permute::splat_immediate_i32(simm5(word))
+    })
+}
+
+pub fn vcfsx(core: &mut Core, word: u32) -> ExecResult {
+    immediate_unary(core, db(word), |b, _| {
+        float::from_signed(b, uimm5(word) as i32)
+    })
+}
+
+pub fn vcfux(core: &mut Core, word: u32) -> ExecResult {
+    immediate_unary(core, db(word), |b, _| {
+        float::from_unsigned(b, uimm5(word) as i32)
+    })
+}
+
+pub fn vctsxs(core: &mut Core, word: u32) -> ExecResult {
+    immediate_unary(core, db(word), |b, context| {
+        float::to_signed(b, uimm5(word) as i32, context)
+    })
+}
+
+pub fn vctuxs(core: &mut Core, word: u32) -> ExecResult {
+    immediate_unary(core, db(word), |b, context| {
+        float::to_unsigned(b, uimm5(word) as i32, context)
+    })
+}
+
+// Compares (classic: Rc in bit 21)
+
+macro_rules! compare_handlers {
+    ($($name:ident => $test:path;)*) => {
+        $(
+            pub fn $name(core: &mut Core, word: u32) -> ExecResult {
+                let (d, a, b) = dab(word);
+                core.vector_compare(d, a, b, bit21(word), $test)
+            }
+        )*
+    };
+}
+
+compare_handlers! {
+    vcmpequb => compare::equal_u8;
+    vcmpequh => compare::equal_u16;
+    vcmpequw => compare::equal_u32;
+    vcmpgtub => compare::greater_u8;
+    vcmpgtuh => compare::greater_u16;
+    vcmpgtuw => compare::greater_u32;
+    vcmpgtsb => compare::greater_i8;
+    vcmpgtsh => compare::greater_i16;
+    vcmpgtsw => compare::greater_i32;
+    vcmpeqfp => compare::equal_float;
+    vcmpgefp => compare::greater_equal_float;
+    vcmpgtfp => compare::greater_float;
+}
+
+/// vcmpbfp: its record form reports "all in bounds" instead of all/none true
+fn bounds(core: &mut Core, d: usize, a: usize, b: usize, record: bool) -> ExecResult {
+    let value = compare::bounds_float(core.state.vr[a], core.state.vr[b]);
+    core.state.vr[d] = value;
+    if record {
+        let field = if value == 0 {
+            compare::ALL_IN_BOUNDS
+        } else {
+            0
+        };
+        core.state.set_cr_field(RECORD_FIELD, field);
+    }
+    Ok(Flow::Next)
+}
+
+pub fn vcmpbfp(core: &mut Core, word: u32) -> ExecResult {
+    let (d, a, b) = dab(word);
+    bounds(core, d, a, b, bit21(word))
+}
+
+// Compares (VMX128: the record form is its own row)
+
+macro_rules! compare128_handlers {
+    ($($name:ident, $record_name:ident => $test:path;)*) => {
+        $(
+            pub fn $name(core: &mut Core, word: u32) -> ExecResult {
+                let (d, a, b) = dab128(word);
+                core.vector_compare(d, a, b, word & VMX128_RECORD != 0, $test)
+            }
+
+            pub fn $record_name(core: &mut Core, word: u32) -> ExecResult {
+                $name(core, word)
+            }
+        )*
+    };
+}
+
+compare128_handlers! {
+    vcmpeqfp128, vcmpeqfp128_record => compare::equal_float;
+    vcmpgefp128, vcmpgefp128_record => compare::greater_equal_float;
+    vcmpgtfp128, vcmpgtfp128_record => compare::greater_float;
+    vcmpequw128, vcmpequw128_record => compare::equal_u32;
+}
+
+pub fn vcmpbfp128(core: &mut Core, word: u32) -> ExecResult {
+    let (d, a, b) = dab128(word);
+    bounds(core, d, a, b, word & VMX128_RECORD != 0)
+}
+
+pub fn vcmpbfp128_record(core: &mut Core, word: u32) -> ExecResult {
+    vcmpbfp128(core, word)
+}
+
+// Status register
+
+pub fn mfvscr(core: &mut Core, word: u32) -> ExecResult {
+    core.state.vr[rt(word)] = core.state.vscr as u128;
+    Ok(Flow::Next)
+}
+
+pub fn mtvscr(core: &mut Core, word: u32) -> ExecResult {
+    core.state.vscr = core.state.vr[rb(word)] as u32;
+    Ok(Flow::Next)
+}
+
+/// Data stream touches are cache hints
+pub fn data_stream(_core: &mut Core, _word: u32) -> ExecResult {
+    Ok(Flow::Next)
+}
+
+// Loads and stores
+
+macro_rules! vector_loads {
+    ($($name:ident => $register:expr, $load:path;)*) => {
+        $(
+            pub fn $name(core: &mut Core, word: u32) -> ExecResult {
+                let register: fn(u32) -> usize = $register;
+                core.vector_load(word, register(word), $load)
+            }
+        )*
+    };
+}
+
+macro_rules! vector_stores {
+    ($($name:ident => $register:expr, $store:path;)*) => {
+        $(
+            pub fn $name(core: &mut Core, word: u32) -> ExecResult {
+                let register: fn(u32) -> usize = $register;
+                core.vector_store(word, register(word), $store)
+            }
+        )*
+    };
+}
+
+fn vd128_index(word: u32) -> usize {
+    vd128(word) as usize
+}
+
+fn lvsl_load(_: &mut Core, address: u32) -> Result<u128, MemoryFault> {
+    Ok(load_store::shift_left_control(address))
+}
+
+fn lvsr_load(_: &mut Core, address: u32) -> Result<u128, MemoryFault> {
+    Ok(load_store::shift_right_control(address))
+}
+
+fn store_byte(core: &mut Core, address: u32, value: u128) -> Result<(), MemoryFault> {
+    load_store::store_element(core, address, value, 1)
+}
+
+fn store_half(core: &mut Core, address: u32, value: u128) -> Result<(), MemoryFault> {
+    load_store::store_element(core, address, value, 2)
+}
+
+fn store_word(core: &mut Core, address: u32, value: u128) -> Result<(), MemoryFault> {
+    load_store::store_element(core, address, value, 4)
+}
+
+vector_loads! {
+    lvx => rt, load_store::load;
+    lvxl => rt, load_store::load;
+    lvebx => rt, load_store::load_element;
+    lvehx => rt, load_store::load_element;
+    lvewx => rt, load_store::load_element;
+    lvsl => rt, lvsl_load;
+    lvsr => rt, lvsr_load;
+    lvlx => rt, load_store::load_left;
+    lvlxl => rt, load_store::load_left;
+    lvrx => rt, load_store::load_right;
+    lvrxl => rt, load_store::load_right;
+    lvx128 => vd128_index, load_store::load;
+    lvxl128 => vd128_index, load_store::load;
+    lvewx128 => vd128_index, load_store::load_element;
+    lvsl128 => vd128_index, lvsl_load;
+    lvsr128 => vd128_index, lvsr_load;
+    lvlx128 => vd128_index, load_store::load_left;
+    lvlxl128 => vd128_index, load_store::load_left;
+    lvrx128 => vd128_index, load_store::load_right;
+    lvrxl128 => vd128_index, load_store::load_right;
+}
+
+vector_stores! {
+    stvx => rt, load_store::store;
+    stvxl => rt, load_store::store;
+    stvebx => rt, store_byte;
+    stvehx => rt, store_half;
+    stvewx => rt, store_word;
+    stvlx => rt, load_store::store_left;
+    stvlxl => rt, load_store::store_left;
+    stvrx => rt, load_store::store_right;
+    stvrxl => rt, load_store::store_right;
+    stvx128 => vd128_index, load_store::store;
+    stvxl128 => vd128_index, load_store::store;
+    stvewx128 => vd128_index, store_word;
+    stvlx128 => vd128_index, load_store::store_left;
+    stvlxl128 => vd128_index, load_store::store_left;
+    stvrx128 => vd128_index, load_store::store_right;
+    stvrxl128 => vd128_index, load_store::store_right;
+}
+
+// VMX128 with VD as a source (VS128 is the same field)
+
+pub fn vmaddfp128(core: &mut Core, word: u32) -> ExecResult {
+    let (d, a, b) = dab128(word);
+    let context = core.vector_context();
+    let vr = &core.state.vr;
+    let value = float::multiply_add(vr[a], vr[b], vr[d], &context);
+    core.finish_vector(d, value, context)
+}
+
+pub fn vmaddcfp128(core: &mut Core, word: u32) -> ExecResult {
+    let (d, a, b) = dab128(word);
+    let context = core.vector_context();
+    let vr = &core.state.vr;
+    let value = float::multiply_add(vr[a], vr[d], vr[b], &context);
+    core.finish_vector(d, value, context)
+}
+
+pub fn vnmsubfp128(core: &mut Core, word: u32) -> ExecResult {
+    let (d, a, b) = dab128(word);
+    let context = core.vector_context();
+    let vr = &core.state.vr;
+    let value = float::negative_multiply_subtract(vr[a], vr[b], vr[d], &context);
+    core.finish_vector(d, value, context)
+}
+
+pub fn vsel128(core: &mut Core, word: u32) -> ExecResult {
+    let (d, a, b) = dab128(word);
+    let vr = &core.state.vr;
+    let value = permute::select(vr[a], vr[b], vr[d]);
+    core.finish_vector(d, value, Context::default())
+}
+
+/// vperm128: the control register is v0-v7 (IBM bits 23-25)
+pub fn vperm128(core: &mut Core, word: u32) -> ExecResult {
+    let (d, a, b) = dab128(word);
+    let control = field(word, 6, 3) as usize;
+    let vr = &core.state.vr;
+    let value = permute::permute(vr[a], vr[b], vr[control]);
+    core.finish_vector(d, value, Context::default())
+}
+
+pub fn vsldoi128(core: &mut Core, word: u32) -> ExecResult {
+    let (d, a, b) = dab128(word);
+    let vr = &core.state.vr;
+    let value = permute::shift_left_double(vr[a], vr[b], shb(word));
+    core.finish_vector(d, value, Context::default())
+}
+
+pub fn vpermwi128(core: &mut Core, word: u32) -> ExecResult {
+    let control = crate::isa::fields::vperm128(word) as u32;
+    immediate_unary(core, db128(word), |b, _| {
+        permute::permute_words_immediate(b, control)
+    })
+}
+
+/// vrlimi128 vD,vB,mask,rotate: mask in the UIMM field, rotate in IBM bits 24-25
+pub fn vrlimi128(core: &mut Core, word: u32) -> ExecResult {
+    let (d, b) = db128(word);
+    let rotate = field(word, 6, 2);
+    let value =
+        permute::rotate_left_insert_words(core.state.vr[d], core.state.vr[b], uimm5(word), rotate);
+    core.finish_vector(d, value, Context::default())
+}
+
+pub fn vspltw128(core: &mut Core, word: u32) -> ExecResult {
+    immediate_unary(core, db128(word), |b, _| permute::splat_u32(b, uimm5(word)))
+}
+
+pub fn vspltisw128(core: &mut Core, word: u32) -> ExecResult {
+    immediate_unary(core, db128(word), |_, _| {
+        permute::splat_immediate_i32(simm5(word))
+    })
+}
+
+/// The scaled VMX128 conversions take a signed scale (SIMM) or an unsigned one (UIMM)
+pub fn vcsxwfp128(core: &mut Core, word: u32) -> ExecResult {
+    immediate_unary(core, db128(word), |b, _| float::from_signed(b, simm5(word)))
+}
+
+pub fn vcuxwfp128(core: &mut Core, word: u32) -> ExecResult {
+    immediate_unary(core, db128(word), |b, _| {
+        float::from_unsigned(b, uimm5(word) as i32)
+    })
+}
+
+pub fn vcfpsxws128(core: &mut Core, word: u32) -> ExecResult {
+    immediate_unary(core, db128(word), |b, context| {
+        float::to_signed(b, simm5(word), context)
+    })
+}
+
+pub fn vcfpuxws128(core: &mut Core, word: u32) -> ExecResult {
+    immediate_unary(core, db128(word), |b, context| {
+        float::to_unsigned(b, uimm5(word) as i32, context)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::isa::fields::vb128;
+
+    #[test]
+    fn vmx128_fields_reach_high_registers() {
+        // VD = 100 (0b11_00100): low bits in 21-25, high bits in 2-3
+        let word = (4 << 21) | (0b11 << 2) | (5 << 11) | 0b11;
+        assert_eq!(vd128(word), 100);
+        assert_eq!(vb128(word), 0x65);
+    }
+}

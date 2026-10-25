@@ -1,0 +1,195 @@
+//! xboxkrnl.exe: the kernel's exports, one module per subsystem.
+
+mod critical_section;
+mod errors;
+mod executable;
+mod files;
+mod irql;
+mod memory;
+mod physical;
+mod process;
+mod statistics;
+mod strings;
+mod sync;
+mod threads;
+mod time;
+mod timers;
+mod tls;
+mod xaudio;
+mod xconfig;
+mod xma;
+
+use super::Function;
+
+pub const FUNCTIONS: &[(&str, Function)] = &[
+    (
+        "NtAllocateVirtualMemory",
+        memory::nt_allocate_virtual_memory,
+    ),
+    ("NtFreeVirtualMemory", memory::nt_free_virtual_memory),
+    (
+        "KeGetCurrentProcessType",
+        process::ke_get_current_process_type,
+    ),
+    (
+        "RtlInitializeCriticalSection",
+        critical_section::rtl_initialize_critical_section,
+    ),
+    (
+        "RtlInitializeCriticalSectionAndSpinCount",
+        critical_section::rtl_initialize_critical_section_and_spin_count,
+    ),
+    (
+        "RtlEnterCriticalSection",
+        critical_section::rtl_enter_critical_section,
+    ),
+    (
+        "RtlTryEnterCriticalSection",
+        critical_section::rtl_try_enter_critical_section,
+    ),
+    (
+        "RtlLeaveCriticalSection",
+        critical_section::rtl_leave_critical_section,
+    ),
+    ("KeTlsAlloc", tls::ke_tls_alloc),
+    ("KeTlsFree", tls::ke_tls_free),
+    ("KeTlsGetValue", tls::ke_tls_get_value),
+    ("KeTlsSetValue", tls::ke_tls_set_value),
+    ("KeQuerySystemTime", time::ke_query_system_time),
+    ("MmQueryStatistics", statistics::mm_query_statistics),
+    (
+        "MmAllocatePhysicalMemoryEx",
+        physical::mm_allocate_physical_memory_ex,
+    ),
+    ("MmFreePhysicalMemory", physical::mm_free_physical_memory),
+    ("MmGetPhysicalAddress", physical::mm_get_physical_address),
+    (
+        "KeQueryPerformanceFrequency",
+        time::ke_query_performance_frequency,
+    ),
+    (
+        "XexCheckExecutablePrivilege",
+        executable::xex_check_executable_privilege,
+    ),
+    ("ExCreateThread", threads::ex_create_thread),
+    ("ExTerminateThread", threads::ex_terminate_thread),
+    ("KeResumeThread", threads::ke_resume_thread),
+    ("KeSuspendThread", threads::ke_suspend_thread),
+    ("NtResumeThread", threads::nt_resume_thread),
+    ("NtSuspendThread", threads::nt_suspend_thread),
+    (
+        "KeSetBasePriorityThread",
+        threads::ke_set_base_priority_thread,
+    ),
+    (
+        "KeQueryBasePriorityThread",
+        threads::ke_query_base_priority_thread,
+    ),
+    ("KeSetAffinityThread", threads::ke_set_affinity_thread),
+    ("NtYieldExecution", threads::nt_yield_execution),
+    ("KeWaitForSingleObject", sync::ke_wait_for_single_object),
+    (
+        "KeWaitForMultipleObjects",
+        sync::ke_wait_for_multiple_objects,
+    ),
+    (
+        "NtWaitForSingleObjectEx",
+        sync::nt_wait_for_single_object_ex,
+    ),
+    (
+        "NtWaitForMultipleObjectsEx",
+        sync::nt_wait_for_multiple_objects_ex,
+    ),
+    ("KeDelayExecutionThread", sync::ke_delay_execution_thread),
+    ("NtCreateEvent", sync::nt_create_event),
+    ("NtSetEvent", sync::nt_set_event),
+    ("NtClearEvent", sync::nt_clear_event),
+    ("KeSetEvent", sync::ke_set_event),
+    ("KeResetEvent", sync::ke_reset_event),
+    ("NtCreateSemaphore", sync::nt_create_semaphore),
+    ("NtReleaseSemaphore", sync::nt_release_semaphore),
+    ("KeInitializeSemaphore", sync::ke_initialize_semaphore),
+    ("KeReleaseSemaphore", sync::ke_release_semaphore),
+    ("NtCreateMutant", sync::nt_create_mutant),
+    ("NtReleaseMutant", sync::nt_release_mutant),
+    ("KeReleaseMutant", sync::ke_release_mutant),
+    ("NtClose", sync::nt_close),
+    (
+        "ObReferenceObjectByHandle",
+        sync::ob_reference_object_by_handle,
+    ),
+    ("ObDereferenceObject", sync::ob_dereference_object),
+    ("NtDuplicateObject", sync::nt_duplicate_object),
+    ("NtCreateTimer", timers::nt_create_timer),
+    ("NtSetTimerEx", timers::nt_set_timer_ex),
+    ("NtCancelTimer", timers::nt_cancel_timer),
+    ("RtlInitAnsiString", strings::rtl_init_ansi_string),
+    ("RtlInitUnicodeString", strings::rtl_init_unicode_string),
+    ("RtlFreeAnsiString", strings::rtl_free_string),
+    ("RtlFreeUnicodeString", strings::rtl_free_string),
+    (
+        "RtlAnsiStringToUnicodeString",
+        strings::rtl_ansi_string_to_unicode_string,
+    ),
+    (
+        "RtlUnicodeStringToAnsiString",
+        strings::rtl_unicode_string_to_ansi_string,
+    ),
+    ("NtCreateFile", files::nt_create_file),
+    ("NtOpenFile", files::nt_open_file),
+    ("NtReadFile", files::nt_read_file),
+    ("NtQueryInformationFile", files::nt_query_information_file),
+    ("NtSetInformationFile", files::nt_set_information_file),
+    (
+        "NtQueryFullAttributesFile",
+        files::nt_query_full_attributes_file,
+    ),
+    ("RtlNtStatusToDosError", errors::rtl_nt_status_to_dos_error),
+    ("XMACreateContext", xma::xma_create_context),
+    ("XMAReleaseContext", xma::xma_release_context),
+    ("XMAEnableContext", xma::xma_enable_context),
+    ("XMADisableContext", xma::xma_disable_context),
+    ("XMABlockWhileInUse", xma::xma_block_while_in_use),
+    ("KeRaiseIrqlToDpcLevel", irql::ke_raise_irql_to_dpc_level),
+    ("KfRaiseIrql", irql::kf_raise_irql),
+    ("KfLowerIrql", irql::kf_lower_irql),
+    ("KfAcquireSpinLock", irql::kf_acquire_spin_lock),
+    ("KfReleaseSpinLock", irql::kf_release_spin_lock),
+    (
+        "KeAcquireSpinLockAtRaisedIrql",
+        irql::ke_acquire_spin_lock_at_raised_irql,
+    ),
+    (
+        "KeTryToAcquireSpinLockAtRaisedIrql",
+        irql::ke_try_to_acquire_spin_lock_at_raised_irql,
+    ),
+    (
+        "KeReleaseSpinLockFromRaisedIrql",
+        irql::ke_release_spin_lock_from_raised_irql,
+    ),
+    (
+        "XAudioRegisterRenderDriverClient",
+        xaudio::x_audio_register_render_driver_client,
+    ),
+    (
+        "XAudioUnregisterRenderDriverClient",
+        xaudio::x_audio_unregister_render_driver_client,
+    ),
+    (
+        "XAudioSubmitRenderDriverFrame",
+        xaudio::x_audio_submit_render_driver_frame,
+    ),
+    (
+        "XAudioGetVoiceCategoryVolumeChangeMask",
+        xaudio::x_audio_get_voice_category_volume_change_mask,
+    ),
+    (
+        "XAudioGetVoiceCategoryVolume",
+        xaudio::x_audio_get_voice_category_volume,
+    ),
+    (
+        "XAudioQueryDriverPerformance",
+        xaudio::x_audio_query_driver_performance,
+    ),
+    ("ExGetXConfigSetting", xconfig::ex_get_x_config_setting),
+];

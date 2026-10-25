@@ -1,0 +1,221 @@
+//! Reservations and commits of the 4 KiB and 64 KiB virtual ranges (NtAllocateVirtualMemory,
+//! NtFreeVirtualMemory). Windows NT semantics (public NtAllocateVirtualMemory documentation):
+//! a reservation claims an address range without memory; a commit maps memory (zeroed) inside
+//! a reservation; release frees the whole reservation.
+//!
+//! Reservations are aligned to 64 KiB, like NT's allocation granularity. Committed pages are
+//! mapped in `GuestMemory`; reserved-only pages stay unmapped so stray accesses fault.
+
+use std::collections::BTreeMap;
+
+use frey_cpu::memory::MemoryFault;
+
+use crate::memory::map::{IMAGE_64K_BASE, PAGE_SIZE, SIZE_64K, VIRTUAL_4K_BASE, VIRTUAL_64K_BASE};
+use crate::memory::GuestMemory;
+
+/// The lowest 64 KiB stay unmapped so null pointers fault
+const LOWEST_ALLOCATION: u32 = 0x0001_0000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageSize {
+    Small,
+    Large,
+}
+
+impl PageSize {
+    pub fn bytes(self) -> u32 {
+        match self {
+            Self::Small => PAGE_SIZE,
+            Self::Large => SIZE_64K,
+        }
+    }
+
+    fn range(self) -> (u32, u32) {
+        match self {
+            Self::Small => (VIRTUAL_4K_BASE.max(LOWEST_ALLOCATION), VIRTUAL_64K_BASE),
+            Self::Large => (VIRTUAL_64K_BASE, IMAGE_64K_BASE),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Region {
+    pub size: u32,
+    pub page_size: PageSize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum VirtualError {
+    NoSpace,
+    NotReserved,
+    Conflict,
+}
+
+#[derive(Default)]
+pub struct VirtualMemory {
+    /// Reservations by base address
+    regions: BTreeMap<u32, Region>,
+}
+
+impl VirtualMemory {
+    /// Reserves `size` bytes; at `address` when non-zero, else the lowest (or highest) free range.
+    pub fn reserve(
+        &mut self,
+        address: u32,
+        size: u32,
+        page_size: PageSize,
+        top_down: bool,
+    ) -> Result<u32, VirtualError> {
+        let size = size.max(1).next_multiple_of(SIZE_64K);
+        if address != 0 {
+            let base = address & !(SIZE_64K - 1);
+            let end = base.checked_add(size).ok_or(VirtualError::NoSpace)?;
+            if self.overlaps(base, end) {
+                return Err(VirtualError::Conflict);
+            }
+            self.regions.insert(base, Region { size, page_size });
+            return Ok(base);
+        }
+        let (low, high) = page_size.range();
+        let base = if top_down {
+            self.find_from_top(low, high, size)
+        } else {
+            self.find_from_bottom(low, high, size)
+        }
+        .ok_or(VirtualError::NoSpace)?;
+        self.regions.insert(base, Region { size, page_size });
+        Ok(base)
+    }
+
+    fn overlaps(&self, base: u32, end: u32) -> bool {
+        self.regions
+            .iter()
+            .any(|(&start, region)| start < end && base < start + region.size)
+    }
+
+    fn find_from_bottom(&self, low: u32, high: u32, size: u32) -> Option<u32> {
+        let mut candidate = low;
+        for (&start, region) in self.regions.range(low..high) {
+            if start >= candidate + size {
+                break;
+            }
+            candidate = candidate.max((start + region.size).next_multiple_of(SIZE_64K));
+        }
+        (candidate.checked_add(size)? <= high).then_some(candidate)
+    }
+
+    fn find_from_top(&self, low: u32, high: u32, size: u32) -> Option<u32> {
+        // Walk the gaps from the top: above each reservation, then below the lowest one
+        let mut gap_end = high;
+        for (&start, region) in self.regions.range(low..high).rev() {
+            let gap_start = start + region.size;
+            if let Some(base) = gap_end.checked_sub(size).map(|b| b & !(SIZE_64K - 1)) {
+                if base >= gap_start {
+                    return Some(base);
+                }
+            }
+            gap_end = gap_end.min(start);
+        }
+        let base = gap_end.checked_sub(size)? & !(SIZE_64K - 1);
+        (base >= low).then_some(base)
+    }
+
+    /// Bytes reserved by all regions
+    pub fn reserved_bytes(&self) -> u64 {
+        self.regions.values().map(|region| region.size as u64).sum()
+    }
+
+    /// The reservation containing `address`.
+    pub fn region_of(&self, address: u32) -> Option<(u32, Region)> {
+        self.regions
+            .range(..=address)
+            .next_back()
+            .filter(|(&start, region)| address < start + region.size)
+            .map(|(&start, region)| (start, *region))
+    }
+
+    /// Commits (maps) `[address, address + size)`, which must lie in a reservation.
+    pub fn commit(
+        &mut self,
+        memory: &mut GuestMemory,
+        address: u32,
+        size: u32,
+    ) -> Result<(u32, u32), VirtualError> {
+        let (start, region) = self.region_of(address).ok_or(VirtualError::NotReserved)?;
+        let page = region.page_size.bytes();
+        let base = address & !(page - 1);
+        let end = (address + size.max(1)).next_multiple_of(page);
+        if end > start + region.size {
+            return Err(VirtualError::NotReserved);
+        }
+        memory
+            .map(base, end - base)
+            .map_err(|_: MemoryFault| VirtualError::NoSpace)?;
+        Ok((base, end - base))
+    }
+
+    /// Releases the reservation at `address` and unmaps it; returns its size.
+    pub fn release(&mut self, memory: &mut GuestMemory, address: u32) -> Result<u32, VirtualError> {
+        let (start, region) = self.region_of(address).ok_or(VirtualError::NotReserved)?;
+        memory.unmap(start, region.size);
+        self.regions.remove(&start);
+        Ok(region.size)
+    }
+
+    /// Decommits `[address, address + size)` (unmaps; the reservation stays).
+    pub fn decommit(
+        &mut self,
+        memory: &mut GuestMemory,
+        address: u32,
+        size: u32,
+    ) -> Result<(u32, u32), VirtualError> {
+        let (_, region) = self.region_of(address).ok_or(VirtualError::NotReserved)?;
+        let page = region.page_size.bytes();
+        let base = address & !(page - 1);
+        let end = (address + size.max(1)).next_multiple_of(page);
+        memory.unmap(base, end - base);
+        Ok((base, end - base))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reservations_do_not_overlap() {
+        let mut vm = VirtualMemory::default();
+        let a = vm.reserve(0, 0x3_0000, PageSize::Large, false).unwrap();
+        let b = vm.reserve(0, 0x1_0000, PageSize::Large, false).unwrap();
+        assert_eq!(a, VIRTUAL_64K_BASE);
+        assert_eq!(b, a + 0x3_0000);
+        assert_eq!(
+            vm.reserve(a + 0x1_0000, 0x1_0000, PageSize::Large, false),
+            Err(VirtualError::Conflict)
+        );
+    }
+
+    #[test]
+    fn top_down_starts_at_the_end_of_the_range() {
+        let mut vm = VirtualMemory::default();
+        let a = vm.reserve(0, 0x1_0000, PageSize::Large, true).unwrap();
+        let b = vm.reserve(0, 0x1_0000, PageSize::Large, true).unwrap();
+        assert_eq!(a, IMAGE_64K_BASE - 0x1_0000);
+        assert_eq!(b, a - 0x1_0000);
+    }
+
+    #[test]
+    fn commit_maps_only_inside_a_reservation() {
+        let mut memory = GuestMemory::new();
+        let mut vm = VirtualMemory::default();
+        let base = vm.reserve(0, 0x2_0000, PageSize::Small, false).unwrap();
+        assert!(!memory.is_mapped(base));
+        vm.commit(&mut memory, base + 0x10, 0x10).unwrap();
+        assert!(memory.is_mapped(base));
+        assert!(!memory.is_mapped(base + PAGE_SIZE));
+        assert_eq!(
+            vm.commit(&mut memory, 0x7000_0000, 1),
+            Err(VirtualError::NotReserved)
+        );
+    }
+}

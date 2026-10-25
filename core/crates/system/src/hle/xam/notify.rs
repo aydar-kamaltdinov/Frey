@@ -1,0 +1,57 @@
+//! Notification functions of xam.xex (see `kernel::notifications`). Signatures inferred from
+//! call sites: XamNotifyCreateListener(ULONGLONG areas, ...) → HANDLE
+//! (NFS 825E30B8: r3 = 0x20, r4 = 0).
+
+use frey_cpu::memory::Memory;
+
+use super::super::{Call, Failure, Outcome};
+use crate::kernel::notifications::Listener;
+use crate::kernel::objects::{self, ObjectType, EVENT_SIZE};
+
+/// XamNotifyCreateListener(areas, ...) → listener handle, 0 on failure
+pub fn xam_notify_create_listener(call: &mut Call) -> Result<Outcome, Failure> {
+    let areas = call.argument(0);
+    let event = call.data.allocate(call.memory, EVENT_SIZE)?;
+    objects::initialize(call.memory, event, ObjectType::NotificationEvent, 0)?;
+    call.kernel.notifications.listeners.insert(
+        event,
+        Listener {
+            areas,
+            ..Listener::default()
+        },
+    );
+    let handle = call.kernel.handles.insert(event);
+    Ok(Outcome::Return(handle as u64))
+}
+
+/// XNotifyGetNext(handle, match id, DWORD* id, ULONG_PTR* parameter) → BOOL
+pub fn x_notify_get_next(call: &mut Call) -> Result<Outcome, Failure> {
+    let handle = call.argument_u32(0);
+    let wanted = call.argument_u32(1);
+    let id_out = call.argument_u32(2);
+    let parameter_out = call.argument_u32(3);
+    let Some(event) = call.kernel.handles.object(handle) else {
+        return Ok(Outcome::Return(0));
+    };
+    let Some(listener) = call.kernel.notifications.listeners.get_mut(&event) else {
+        return Ok(Outcome::Return(0));
+    };
+    let position = listener
+        .queue
+        .iter()
+        .position(|(id, _)| wanted == 0 || *id == wanted);
+    let Some((id, parameter)) = position.and_then(|index| listener.queue.remove(index)) else {
+        return Ok(Outcome::Return(0));
+    };
+    let empty = listener.queue.is_empty();
+    if id_out != 0 {
+        call.memory.write_u32(id_out, id)?;
+    }
+    if parameter_out != 0 {
+        call.memory.write_u32(parameter_out, parameter)?;
+    }
+    if empty {
+        objects::set_signal_state(call.memory, event, 0)?;
+    }
+    Ok(Outcome::Return(1))
+}

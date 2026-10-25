@@ -1,0 +1,361 @@
+//! Waits, events, semaphores and mutants of xboxkrnl.exe (see `kernel::objects` and
+//! `kernel::scheduler`). Ke* functions take object pointers, Nt* functions take handles.
+//! Signatures: NT (DDK); KeWaitForSingleObject, KeSetEvent, KeDelayExecutionThread also in
+//! xkelib. Object names (OBJECT_ATTRIBUTES) are ignored for now: every Nt* create makes a new
+//! object.
+
+use frey_cpu::memory::Memory;
+
+use super::super::{status, Call, Failure, Outcome};
+use crate::kernel::objects::{
+    self, ObjectType, EVENT_SIZE, MUTANT_OWNER, MUTANT_SIZE, SEMAPHORE_LIMIT, SEMAPHORE_SIZE,
+};
+use crate::kernel::scheduler::{self, Wait, WaitKind};
+
+/// KeWaitForMultipleObjects / NtWaitForMultipleObjectsEx wait type
+const WAIT_ALL: u32 = 0;
+/// Most objects one wait may name (MAXIMUM_WAIT_OBJECTS)
+const MAXIMUM_WAIT_OBJECTS: u32 = 64;
+
+/// Starts a wait: completes at once when possible, else parks the thread.
+fn wait(
+    call: &mut Call,
+    objects: Vec<u32>,
+    kind: WaitKind,
+    timeout: u32,
+) -> Result<Outcome, Failure> {
+    let now = call.kernel.clock.system_time();
+    let deadline = scheduler::deadline(call.memory, timeout, now)?;
+    let thread = call.current_thread();
+    let wait = Wait {
+        objects,
+        kind,
+        deadline,
+    };
+    match scheduler::evaluate(call.memory, &wait, thread, now)? {
+        Some(result) => Ok(Outcome::Return(result as u64)),
+        None => Ok(Outcome::Wait(wait)),
+    }
+}
+
+fn read_list(call: &mut Call, pointer: u32, count: u32) -> Result<Vec<u32>, Failure> {
+    if count == 0 || count > MAXIMUM_WAIT_OBJECTS {
+        return Err(Failure::Unsupported(format!("wait on {count} objects")));
+    }
+    (0..count)
+        .map(|index| Ok(call.memory.read_u32(pointer + 4 * index)?))
+        .collect()
+}
+
+fn wait_kind(raw: u32) -> WaitKind {
+    if raw == WAIT_ALL {
+        WaitKind::All
+    } else {
+        WaitKind::Any
+    }
+}
+
+/// The object a handle names, or None
+fn object(call: &mut Call, handle: u32) -> Option<u32> {
+    call.thread_of_handle(handle)
+}
+
+// Waits
+
+/// KeWaitForSingleObject(object, reason, mode, alertable, PLARGE_INTEGER timeout)
+pub fn ke_wait_for_single_object(call: &mut Call) -> Result<Outcome, Failure> {
+    let object = call.argument_u32(0);
+    let timeout = call.argument_u32(4);
+    wait(call, vec![object], WaitKind::Any, timeout)
+}
+
+/// KeWaitForMultipleObjects(count, objects[], type, reason, mode, alertable, timeout, blocks)
+pub fn ke_wait_for_multiple_objects(call: &mut Call) -> Result<Outcome, Failure> {
+    let count = call.argument_u32(0);
+    let list = call.argument_u32(1);
+    let kind = wait_kind(call.argument_u32(2));
+    let timeout = call.argument_u32(6);
+    let objects = read_list(call, list, count)?;
+    wait(call, objects, kind, timeout)
+}
+
+/// NtWaitForSingleObjectEx(handle, mode, alertable, timeout)
+pub fn nt_wait_for_single_object_ex(call: &mut Call) -> Result<Outcome, Failure> {
+    let handle = call.argument_u32(0);
+    let timeout = call.argument_u32(3);
+    let Some(object) = object(call, handle) else {
+        return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
+    };
+    wait(call, vec![object], WaitKind::Any, timeout)
+}
+
+/// NtWaitForMultipleObjectsEx(count, handles[], type, mode, alertable, timeout)
+pub fn nt_wait_for_multiple_objects_ex(call: &mut Call) -> Result<Outcome, Failure> {
+    let count = call.argument_u32(0);
+    let list = call.argument_u32(1);
+    let kind = wait_kind(call.argument_u32(2));
+    let timeout = call.argument_u32(5);
+    let mut objects = Vec::new();
+    for handle in read_list(call, list, count)? {
+        match object(call, handle) {
+            Some(object) => objects.push(object),
+            None => return Ok(Outcome::Return(status::INVALID_HANDLE as u64)),
+        }
+    }
+    wait(call, objects, kind, timeout)
+}
+
+/// KeDelayExecutionThread(mode, alertable, PLARGE_INTEGER interval)
+pub fn ke_delay_execution_thread(call: &mut Call) -> Result<Outcome, Failure> {
+    let interval = call.argument_u32(2);
+    if interval == 0 {
+        return Ok(Outcome::Yield(status::SUCCESS as u64));
+    }
+    wait(call, Vec::new(), WaitKind::Delay, interval)
+}
+
+// Creating objects through handles
+
+fn create(
+    call: &mut Call,
+    size: u32,
+    kind: ObjectType,
+    signal: i32,
+) -> Result<(u32, u32), Failure> {
+    let object = call.data.allocate(call.memory, size)?;
+    objects::initialize(call.memory, object, kind, signal)?;
+    let handle = call.kernel.handles.insert(object);
+    Ok((object, handle))
+}
+
+/// NtCreateEvent(PHANDLE, attributes, EVENT_TYPE (0 notification, 1 synchronization), state)
+pub fn nt_create_event(call: &mut Call) -> Result<Outcome, Failure> {
+    let handle_out = call.argument_u32(0);
+    let kind = if call.argument_u32(2) == 0 {
+        ObjectType::NotificationEvent
+    } else {
+        ObjectType::SynchronizationEvent
+    };
+    let initial = (call.argument_u32(3) != 0) as i32;
+    let (_, handle) = create(call, EVENT_SIZE, kind, initial)?;
+    call.memory.write_u32(handle_out, handle)?;
+    Ok(Outcome::Return(status::SUCCESS as u64))
+}
+
+/// NtCreateSemaphore(PHANDLE, attributes, initial count, maximum count)
+pub fn nt_create_semaphore(call: &mut Call) -> Result<Outcome, Failure> {
+    let handle_out = call.argument_u32(0);
+    let initial = call.argument_u32(2) as i32;
+    let maximum = call.argument_u32(3);
+    let (object, handle) = create(call, SEMAPHORE_SIZE, ObjectType::Semaphore, initial)?;
+    call.memory.write_u32(object + SEMAPHORE_LIMIT, maximum)?;
+    call.memory.write_u32(handle_out, handle)?;
+    Ok(Outcome::Return(status::SUCCESS as u64))
+}
+
+/// NtCreateMutant(PHANDLE, attributes, initial owner)
+pub fn nt_create_mutant(call: &mut Call) -> Result<Outcome, Failure> {
+    let handle_out = call.argument_u32(0);
+    let owned = call.argument_u32(2) != 0;
+    let (object, handle) = create(
+        call,
+        MUTANT_SIZE,
+        ObjectType::Mutant,
+        if owned { 0 } else { 1 },
+    )?;
+    if owned {
+        let thread = call.current_thread();
+        call.memory.write_u32(object + MUTANT_OWNER, thread)?;
+    }
+    call.memory.write_u32(handle_out, handle)?;
+    Ok(Outcome::Return(status::SUCCESS as u64))
+}
+
+// Events
+
+/// Sets `event` to `state`; returns the previous state.
+fn set_event_state(call: &mut Call, event: u32, state: i32) -> Result<i32, Failure> {
+    let previous = objects::signal_state(call.memory, event)?;
+    objects::set_signal_state(call.memory, event, state)?;
+    Ok(previous)
+}
+
+/// KeSetEvent(PKEVENT, increment, wait) → previous state
+pub fn ke_set_event(call: &mut Call) -> Result<Outcome, Failure> {
+    let event = call.argument_u32(0);
+    Ok(Outcome::Return(set_event_state(call, event, 1)? as u64))
+}
+
+/// KeResetEvent(PKEVENT) → previous state
+pub fn ke_reset_event(call: &mut Call) -> Result<Outcome, Failure> {
+    let event = call.argument_u32(0);
+    Ok(Outcome::Return(set_event_state(call, event, 0)? as u64))
+}
+
+fn nt_event(
+    call: &mut Call,
+    state: i32,
+    previous_argument: Option<usize>,
+) -> Result<Outcome, Failure> {
+    let handle = call.argument_u32(0);
+    let Some(event) = object(call, handle) else {
+        return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
+    };
+    let previous = set_event_state(call, event, state)?;
+    if let Some(index) = previous_argument {
+        let out = call.argument_u32(index);
+        if out != 0 {
+            call.memory.write_u32(out, previous as u32)?;
+        }
+    }
+    Ok(Outcome::Return(status::SUCCESS as u64))
+}
+
+/// NtSetEvent(handle, PLONG previous)
+pub fn nt_set_event(call: &mut Call) -> Result<Outcome, Failure> {
+    nt_event(call, 1, Some(1))
+}
+
+/// NtClearEvent(handle)
+pub fn nt_clear_event(call: &mut Call) -> Result<Outcome, Failure> {
+    nt_event(call, 0, None)
+}
+
+// Semaphores
+
+/// Adds `count` to a semaphore; the previous count, or None past its limit.
+fn release_semaphore(call: &mut Call, semaphore: u32, count: i32) -> Result<Option<i32>, Failure> {
+    let previous = objects::signal_state(call.memory, semaphore)?;
+    let limit = call.memory.read_u32(semaphore + SEMAPHORE_LIMIT)? as i32;
+    if previous + count > limit {
+        return Ok(None);
+    }
+    objects::set_signal_state(call.memory, semaphore, previous + count)?;
+    Ok(Some(previous))
+}
+
+/// KeInitializeSemaphore(PKSEMAPHORE, count, limit)
+pub fn ke_initialize_semaphore(call: &mut Call) -> Result<Outcome, Failure> {
+    let semaphore = call.argument_u32(0);
+    let count = call.argument_u32(1) as i32;
+    let limit = call.argument_u32(2);
+    objects::initialize(call.memory, semaphore, ObjectType::Semaphore, count)?;
+    call.memory.write_u32(semaphore + SEMAPHORE_LIMIT, limit)?;
+    Ok(Outcome::Return(0))
+}
+
+/// KeReleaseSemaphore(PKSEMAPHORE, increment, adjustment, wait) → previous count
+pub fn ke_release_semaphore(call: &mut Call) -> Result<Outcome, Failure> {
+    let semaphore = call.argument_u32(0);
+    let adjustment = call.argument_u32(2) as i32;
+    match release_semaphore(call, semaphore, adjustment)? {
+        Some(previous) => Ok(Outcome::Return(previous as u64)),
+        None => Err(Failure::Unsupported(
+            "KeReleaseSemaphore past the limit".into(),
+        )),
+    }
+}
+
+/// NtReleaseSemaphore(handle, count, PLONG previous)
+pub fn nt_release_semaphore(call: &mut Call) -> Result<Outcome, Failure> {
+    let handle = call.argument_u32(0);
+    let count = call.argument_u32(1) as i32;
+    let previous_out = call.argument_u32(2);
+    let Some(semaphore) = object(call, handle) else {
+        return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
+    };
+    let Some(previous) = release_semaphore(call, semaphore, count)? else {
+        return Ok(Outcome::Return(status::SEMAPHORE_LIMIT_EXCEEDED as u64));
+    };
+    if previous_out != 0 {
+        call.memory.write_u32(previous_out, previous as u32)?;
+    }
+    Ok(Outcome::Return(status::SUCCESS as u64))
+}
+
+// Mutants
+
+/// Releases one level of ownership; the previous signal state, or None when not the owner.
+fn release_mutant(call: &mut Call, mutant: u32) -> Result<Option<i32>, Failure> {
+    let thread = call.current_thread();
+    if call.memory.read_u32(mutant + MUTANT_OWNER)? != thread {
+        return Ok(None);
+    }
+    let previous = objects::signal_state(call.memory, mutant)?;
+    objects::set_signal_state(call.memory, mutant, previous + 1)?;
+    if previous + 1 > 0 {
+        call.memory.write_u32(mutant + MUTANT_OWNER, 0)?;
+    }
+    Ok(Some(previous))
+}
+
+/// NtReleaseMutant(handle, PLONG previous)
+pub fn nt_release_mutant(call: &mut Call) -> Result<Outcome, Failure> {
+    let handle = call.argument_u32(0);
+    let previous_out = call.argument_u32(1);
+    let Some(mutant) = object(call, handle) else {
+        return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
+    };
+    let Some(previous) = release_mutant(call, mutant)? else {
+        return Ok(Outcome::Return(status::MUTANT_NOT_OWNED as u64));
+    };
+    if previous_out != 0 {
+        call.memory.write_u32(previous_out, previous as u32)?;
+    }
+    Ok(Outcome::Return(status::SUCCESS as u64))
+}
+
+/// KeReleaseMutant(PKMUTANT, increment, abandoned, wait) → previous state
+pub fn ke_release_mutant(call: &mut Call) -> Result<Outcome, Failure> {
+    let mutant = call.argument_u32(0);
+    match release_mutant(call, mutant)? {
+        Some(previous) => Ok(Outcome::Return(previous as u64)),
+        None => Err(Failure::Unsupported(
+            "KeReleaseMutant by a thread that does not own it".into(),
+        )),
+    }
+}
+
+// Handles
+
+/// NtClose(handle)
+pub fn nt_close(call: &mut Call) -> Result<Outcome, Failure> {
+    let handle = call.argument_u32(0);
+    if let Some(object) = call.kernel.handles.object(handle) {
+        call.kernel.files.open.remove(&object);
+    }
+    let closed = call.kernel.handles.close(handle);
+    Ok(Outcome::Return(if closed {
+        status::SUCCESS
+    } else {
+        status::INVALID_HANDLE
+    } as u64))
+}
+
+/// ObReferenceObjectByHandle(handle, object type, PVOID* object)
+pub fn ob_reference_object_by_handle(call: &mut Call) -> Result<Outcome, Failure> {
+    let handle = call.argument_u32(0);
+    let out = call.argument_u32(2);
+    let Some(object) = object(call, handle) else {
+        return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
+    };
+    call.memory.write_u32(out, object)?;
+    Ok(Outcome::Return(status::SUCCESS as u64))
+}
+
+/// ObDereferenceObject(object): reference counts are not kept yet
+pub fn ob_dereference_object(_call: &mut Call) -> Result<Outcome, Failure> {
+    Ok(Outcome::Return(0))
+}
+
+/// NtDuplicateObject(handle, PHANDLE new, options)
+pub fn nt_duplicate_object(call: &mut Call) -> Result<Outcome, Failure> {
+    let handle = call.argument_u32(0);
+    let out = call.argument_u32(1);
+    let Some(object) = object(call, handle) else {
+        return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
+    };
+    let duplicate = call.kernel.handles.insert(object);
+    call.memory.write_u32(out, duplicate)?;
+    Ok(Outcome::Return(status::SUCCESS as u64))
+}

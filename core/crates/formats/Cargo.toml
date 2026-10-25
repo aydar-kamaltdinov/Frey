@@ -1,0 +1,11 @@
+[package]
+name = "frey-formats"
+version.workspace = true
+edition.workspace = true
+description = "Xbox 360 game dump formats for the Frey core: GDFX, SVOD, STFS, XContent, XEX2, XDBF"
+
+[dependencies]
+# Generic algorithms come from audited crates; every Xbox-specific format around them is our own code
+aes = "0.8"
+cbc = "0.1"
+lzxd = "0.2"

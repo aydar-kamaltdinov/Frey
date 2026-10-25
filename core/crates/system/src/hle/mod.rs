@@ -1,0 +1,95 @@
+//! The HLE kernel: imported system functions run as host code.
+//!
+//! The loader turns each import thunk into `sc; blr`. When the CPU stops on such an `sc`, the
+//! system looks the thunk up and calls the function registered for its name in [`FUNCTIONS`]
+//! with the guest's argument registers (r3-r10, PowerPC ABI); the result goes to r3. An import
+//! without an implementation stops the run and names itself with its arguments — the next
+//! thing to implement, as in Loki.
+
+pub mod names;
+pub mod status;
+mod xam;
+mod xboxkrnl;
+
+use frey_cpu::memory::MemoryFault;
+use frey_cpu::state::ThreadState;
+
+use crate::kernel::Kernel;
+use crate::loader::LoadedImage;
+use crate::memory::GuestMemory;
+use crate::system_data::SystemData;
+
+/// Everything an HLE function may touch.
+pub struct Call<'a> {
+    pub state: &'a mut ThreadState,
+    pub memory: &'a mut GuestMemory,
+    pub data: &'a mut SystemData,
+    pub kernel: &'a mut Kernel,
+    pub image: &'a LoadedImage,
+}
+
+impl Call<'_> {
+    /// Argument `index` (0 = r3)
+    pub fn argument(&self, index: usize) -> u64 {
+        self.state.gpr[3 + index]
+    }
+
+    pub fn argument_u32(&self, index: usize) -> u32 {
+        self.argument(index) as u32
+    }
+
+    /// The calling guest thread's KTHREAD address (from its PCR), as the console identifies
+    /// owners of critical sections and TLS values
+    pub fn current_thread(&mut self) -> u32 {
+        use crate::kernel::layout::pcr;
+        use frey_cpu::memory::Memory;
+        let pcr_address = self.state.gpr[13] as u32;
+        self.memory
+            .read_u32(pcr_address + pcr::CURRENT_THREAD)
+            .unwrap_or(pcr_address)
+    }
+}
+
+#[derive(Debug)]
+pub enum Outcome {
+    /// Return to the caller with this value in r3
+    Return(u64),
+    /// Park the thread until the wait completes; its NTSTATUS goes to r3
+    Wait(crate::kernel::scheduler::Wait),
+    /// Return `value` and let other threads run
+    Yield(u64),
+    /// Run the call again on the thread's next quantum (a lock another thread holds)
+    Retry,
+    /// The calling thread ends with this exit code
+    ExitThread(u32),
+}
+
+#[derive(Debug)]
+pub enum Failure {
+    Memory(MemoryFault),
+    /// The function is registered but cannot handle these arguments yet
+    Unsupported(String),
+}
+
+impl From<MemoryFault> for Failure {
+    fn from(fault: MemoryFault) -> Self {
+        Failure::Memory(fault)
+    }
+}
+
+pub type Function = fn(&mut Call) -> Result<Outcome, Failure>;
+
+/// Implementations by library: (library file name, its table of (export name, function)).
+const LIBRARIES: &[(&str, &[(&str, Function)])] = &[
+    ("xboxkrnl.exe", xboxkrnl::FUNCTIONS),
+    ("xam.xex", xam::FUNCTIONS),
+];
+
+pub fn find(library: &str, name: &str) -> Option<Function> {
+    LIBRARIES
+        .iter()
+        .filter(|(file, _)| file.eq_ignore_ascii_case(library))
+        .flat_map(|(_, functions)| functions.iter())
+        .find(|(export, _)| *export == name)
+        .map(|(_, function)| *function)
+}

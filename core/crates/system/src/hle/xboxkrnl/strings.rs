@@ -1,0 +1,134 @@
+//! Counted strings of xboxkrnl.exe (Rtl*AnsiString / Rtl*UnicodeString).
+//!
+//! ANSI_STRING and UNICODE_STRING (NT): `u16 Length` (bytes, without the terminator),
+//! `u16 MaximumLength`, `u32 Buffer` — 8 bytes with 32-bit pointers. Unicode is UTF-16BE in
+//! guest memory. Buffers that the kernel allocates come from system data and are not freed yet.
+
+use frey_cpu::memory::Memory;
+
+use super::super::{status, Call, Failure, Outcome};
+
+pub const LENGTH: u32 = 0x0;
+pub const MAXIMUM_LENGTH: u32 = 0x2;
+pub const BUFFER: u32 = 0x4;
+/// Longest string the kernel scans for a terminator
+const MAX_SCAN: usize = 0xFFFE;
+
+fn write_header(
+    call: &mut Call,
+    string: u32,
+    length: u32,
+    maximum: u32,
+    buffer: u32,
+) -> Result<(), Failure> {
+    call.memory.write_u16(string + LENGTH, length as u16)?;
+    call.memory
+        .write_u16(string + MAXIMUM_LENGTH, maximum as u16)?;
+    call.memory.write_u32(string + BUFFER, buffer)?;
+    Ok(())
+}
+
+/// Bytes of a counted string.
+pub fn read_ansi(call: &mut Call, string: u32) -> Result<Vec<u8>, Failure> {
+    let length = call.memory.read_u16(string + LENGTH)? as usize;
+    let buffer = call.memory.read_u32(string + BUFFER)?;
+    let mut bytes = vec![0; length];
+    call.memory.read(buffer, &mut bytes)?;
+    Ok(bytes)
+}
+
+/// UTF-16 units of a counted Unicode string.
+pub fn read_unicode(call: &mut Call, string: u32) -> Result<Vec<u16>, Failure> {
+    let length = call.memory.read_u16(string + LENGTH)? as u32;
+    let buffer = call.memory.read_u32(string + BUFFER)?;
+    (0..length / 2)
+        .map(|index| Ok(call.memory.read_u16(buffer + 2 * index)?))
+        .collect()
+}
+
+/// RtlInitAnsiString(PANSI_STRING, const char*)
+pub fn rtl_init_ansi_string(call: &mut Call) -> Result<Outcome, Failure> {
+    let string = call.argument_u32(0);
+    let source = call.argument_u32(1);
+    let length = if source == 0 {
+        0
+    } else {
+        call.memory.read_c_string(source, MAX_SCAN)?.len() as u32
+    };
+    let maximum = if source == 0 { 0 } else { length + 1 };
+    write_header(call, string, length, maximum, source)?;
+    Ok(Outcome::Return(0))
+}
+
+/// RtlInitUnicodeString(PUNICODE_STRING, const wchar_t*)
+pub fn rtl_init_unicode_string(call: &mut Call) -> Result<Outcome, Failure> {
+    let string = call.argument_u32(0);
+    let source = call.argument_u32(1);
+    let mut units = 0u32;
+    if source != 0 {
+        while call.memory.read_u16(source + 2 * units)? != 0 && (units as usize) < MAX_SCAN / 2 {
+            units += 1;
+        }
+    }
+    let maximum = if source == 0 { 0 } else { 2 * units + 2 };
+    write_header(call, string, 2 * units, maximum, source)?;
+    Ok(Outcome::Return(0))
+}
+
+/// RtlFreeAnsiString / RtlFreeUnicodeString: buffers are not reclaimed yet
+pub fn rtl_free_string(_call: &mut Call) -> Result<Outcome, Failure> {
+    Ok(Outcome::Return(0))
+}
+
+/// RtlAnsiStringToUnicodeString(PUNICODE_STRING dst, PANSI_STRING src, BOOLEAN allocate)
+pub fn rtl_ansi_string_to_unicode_string(call: &mut Call) -> Result<Outcome, Failure> {
+    let destination = call.argument_u32(0);
+    let source = call.argument_u32(1);
+    let allocate = call.argument_u32(2) & 0xFF != 0;
+    let bytes = read_ansi(call, source)?;
+    let units: Vec<u16> = bytes.iter().map(|&byte| byte as u16).collect();
+    let length = 2 * units.len() as u32;
+    let buffer = if allocate {
+        let buffer = call.data.allocate(call.memory, length + 2)?;
+        write_header(call, destination, length, length + 2, buffer)?;
+        buffer
+    } else {
+        let maximum = call.memory.read_u16(destination + MAXIMUM_LENGTH)? as u32;
+        if length > maximum {
+            return Ok(Outcome::Return(status::BUFFER_OVERFLOW as u64));
+        }
+        call.memory.write_u16(destination + LENGTH, length as u16)?;
+        call.memory.read_u32(destination + BUFFER)?
+    };
+    for (index, unit) in units.iter().enumerate() {
+        call.memory.write_u16(buffer + 2 * index as u32, *unit)?;
+    }
+    Ok(Outcome::Return(status::SUCCESS as u64))
+}
+
+/// RtlUnicodeStringToAnsiString(PANSI_STRING dst, PUNICODE_STRING src, BOOLEAN allocate):
+/// characters above 0xFF become '?'
+pub fn rtl_unicode_string_to_ansi_string(call: &mut Call) -> Result<Outcome, Failure> {
+    let destination = call.argument_u32(0);
+    let source = call.argument_u32(1);
+    let allocate = call.argument_u32(2) & 0xFF != 0;
+    let bytes: Vec<u8> = read_unicode(call, source)?
+        .into_iter()
+        .map(|unit| u8::try_from(unit).unwrap_or(b'?'))
+        .collect();
+    let length = bytes.len() as u32;
+    let buffer = if allocate {
+        let buffer = call.data.allocate(call.memory, length + 1)?;
+        write_header(call, destination, length, length + 1, buffer)?;
+        buffer
+    } else {
+        let maximum = call.memory.read_u16(destination + MAXIMUM_LENGTH)? as u32;
+        if length > maximum {
+            return Ok(Outcome::Return(status::BUFFER_OVERFLOW as u64));
+        }
+        call.memory.write_u16(destination + LENGTH, length as u16)?;
+        call.memory.read_u32(destination + BUFFER)?
+    };
+    call.memory.write_bytes(buffer, &bytes)?;
+    Ok(Outcome::Return(status::SUCCESS as u64))
+}

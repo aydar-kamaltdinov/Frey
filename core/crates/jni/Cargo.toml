@@ -1,0 +1,13 @@
+[package]
+name = "frey-jni"
+version.workspace = true
+edition.workspace = true
+description = "JNI bindings of the Frey core for the Android app"
+
+[lib]
+name = "frey"
+crate-type = ["cdylib"]
+
+[dependencies]
+frey-formats = { path = "../formats" }
+jni = "0.21"

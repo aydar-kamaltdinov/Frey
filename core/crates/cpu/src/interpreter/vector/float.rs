@@ -1,0 +1,225 @@
+//! Vector single-precision operations (AltiVec PEM Rev. 3, chapter 6) and the VMX128 dot
+//! products.
+//!
+//! Non-Java mode (VSCR[NJ]) flushes denormal inputs and results to zero, as the PEM specifies;
+//! the system layer starts threads with NJ set (assumption until measured).
+//! Estimates (vrefp, vrsqrtefp, vexptefp, vlogefp) return exact values, which satisfy the PEM's
+//! error bounds but are not bit-identical to Xenon.
+
+use super::lanes::{floats, from_floats, from_words, words};
+use super::Context;
+
+impl Context {
+    fn flush(&self, value: f32) -> f32 {
+        if self.non_java && value.is_subnormal() {
+            0.0f32.copysign(value)
+        } else {
+            value
+        }
+    }
+}
+
+fn map2(a: u128, b: u128, context: &Context, f: impl Fn(f32, f32) -> f32) -> u128 {
+    let (a, b) = (floats(a), floats(b));
+    from_floats(std::array::from_fn(|i| {
+        context.flush(f(context.flush(a[i]), context.flush(b[i])))
+    }))
+}
+
+fn map1(b: u128, context: &Context, f: impl Fn(f32) -> f32) -> u128 {
+    let b = floats(b);
+    from_floats(std::array::from_fn(|i| {
+        context.flush(f(context.flush(b[i])))
+    }))
+}
+
+pub fn add(a: u128, b: u128, context: &mut Context) -> u128 {
+    map2(a, b, context, |x, y| x + y)
+}
+
+pub fn subtract(a: u128, b: u128, context: &mut Context) -> u128 {
+    map2(a, b, context, |x, y| x - y)
+}
+
+pub fn multiply(a: u128, b: u128, context: &mut Context) -> u128 {
+    map2(a, b, context, |x, y| x * y)
+}
+
+/// The PEM's max/min: NaN operands propagate
+pub fn maximum(a: u128, b: u128, context: &mut Context) -> u128 {
+    map2(a, b, context, |x, y| {
+        if x.is_nan() || y.is_nan() {
+            x + y
+        } else {
+            x.max(y)
+        }
+    })
+}
+
+pub fn minimum(a: u128, b: u128, context: &mut Context) -> u128 {
+    map2(a, b, context, |x, y| {
+        if x.is_nan() || y.is_nan() {
+            x + y
+        } else {
+            x.min(y)
+        }
+    })
+}
+
+/// `a * c + b` with a single rounding
+pub fn multiply_add(a: u128, c: u128, b: u128, context: &Context) -> u128 {
+    let (a, c, b) = (floats(a), floats(c), floats(b));
+    from_floats(std::array::from_fn(|i| {
+        let value = context
+            .flush(a[i])
+            .mul_add(context.flush(c[i]), context.flush(b[i]));
+        context.flush(value)
+    }))
+}
+
+/// `-(a * c - b)` with a single rounding
+pub fn negative_multiply_subtract(a: u128, c: u128, b: u128, context: &Context) -> u128 {
+    let (a, c, b) = (floats(a), floats(c), floats(b));
+    from_floats(std::array::from_fn(|i| {
+        let value = -context
+            .flush(a[i])
+            .mul_add(context.flush(c[i]), -context.flush(b[i]));
+        context.flush(value)
+    }))
+}
+
+pub fn reciprocal_estimate(b: u128, context: &mut Context) -> u128 {
+    map1(b, context, |x| 1.0 / x)
+}
+
+pub fn reciprocal_square_root_estimate(b: u128, context: &mut Context) -> u128 {
+    map1(b, context, |x| 1.0 / x.sqrt())
+}
+
+pub fn exp2_estimate(b: u128, context: &mut Context) -> u128 {
+    map1(b, context, f32::exp2)
+}
+
+pub fn log2_estimate(b: u128, context: &mut Context) -> u128 {
+    map1(b, context, f32::log2)
+}
+
+pub fn round_nearest(b: u128, context: &mut Context) -> u128 {
+    map1(b, context, f32::round_ties_even)
+}
+
+pub fn round_zero(b: u128, context: &mut Context) -> u128 {
+    map1(b, context, f32::trunc)
+}
+
+pub fn round_positive(b: u128, context: &mut Context) -> u128 {
+    map1(b, context, f32::ceil)
+}
+
+pub fn round_negative(b: u128, context: &mut Context) -> u128 {
+    map1(b, context, f32::floor)
+}
+
+/// Integer words to floats, divided by 2^scale (vcfsx/vcfux and the VMX128 forms)
+pub fn from_signed(b: u128, scale: i32) -> u128 {
+    from_floats(words(b).map(|w| (w as i32 as f64 / 2f64.powi(scale)) as f32))
+}
+
+pub fn from_unsigned(b: u128, scale: i32) -> u128 {
+    from_floats(words(b).map(|w| (w as f64 / 2f64.powi(scale)) as f32))
+}
+
+/// Floats times 2^scale to integer words, truncating and saturating (vctsxs/vctuxs)
+pub fn to_signed(b: u128, scale: i32, context: &mut Context) -> u128 {
+    from_words(floats(b).map(|f| {
+        let value = (f as f64 * 2f64.powi(scale)).trunc();
+        if f.is_nan() {
+            context.saturated = true;
+            0
+        } else if value > i32::MAX as f64 || value < i32::MIN as f64 {
+            context.saturated = true;
+            value.clamp(i32::MIN as f64, i32::MAX as f64) as i32 as u32
+        } else {
+            value as i32 as u32
+        }
+    }))
+}
+
+pub fn to_unsigned(b: u128, scale: i32, context: &mut Context) -> u128 {
+    from_words(floats(b).map(|f| {
+        let value = (f as f64 * 2f64.powi(scale)).trunc();
+        if f.is_nan() {
+            context.saturated = true;
+            0
+        } else if value > u32::MAX as f64 || value < 0.0 {
+            context.saturated = true;
+            value.clamp(0.0, u32::MAX as f64) as u32
+        } else {
+            value as u32
+        }
+    }))
+}
+
+/// vmsum3fp128: dot product of elements 0-2, in every element
+pub fn dot3(a: u128, b: u128, context: &mut Context) -> u128 {
+    let (a, b) = (floats(a), floats(b));
+    let sum = context.flush(
+        (0..3)
+            .map(|i| context.flush(a[i]) * context.flush(b[i]))
+            .sum(),
+    );
+    from_floats([sum; 4])
+}
+
+/// vmsum4fp128: dot product of all four elements, in every element
+pub fn dot4(a: u128, b: u128, context: &mut Context) -> u128 {
+    let (a, b) = (floats(a), floats(b));
+    let sum = context.flush(
+        (0..4)
+            .map(|i| context.flush(a[i]) * context.flush(b[i]))
+            .sum(),
+    );
+    from_floats([sum; 4])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_java_mode_flushes_denormals() {
+        let context = Context {
+            non_java: true,
+            ..Context::default()
+        };
+        let tiny = f32::from_bits(1);
+        let value = floats(multiply_add(
+            from_floats([tiny; 4]),
+            from_floats([1.0; 4]),
+            0,
+            &context,
+        ));
+        assert_eq!(value[0], 0.0);
+    }
+
+    #[test]
+    fn dot_products_fill_every_element() {
+        let mut context = Context::default();
+        let a = from_floats([1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(floats(dot3(a, a, &mut context)), [14.0; 4]);
+        assert_eq!(floats(dot4(a, a, &mut context)), [30.0; 4]);
+    }
+
+    #[test]
+    fn conversion_saturates() {
+        let mut context = Context::default();
+        let value = words(to_signed(
+            from_floats([1e20, -1.5, 2.5, 0.0]),
+            0,
+            &mut context,
+        ));
+        assert_eq!(value[0], i32::MAX as u32);
+        assert_eq!(value[1] as i32, -1);
+        assert!(context.saturated);
+    }
+}

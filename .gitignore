@@ -1,0 +1,13 @@
+target/
+.gradle/
+build/
+local.properties
+.idea/
+*.iml
+.DS_Store
+.kotlin/
+*.apk
+*.xex
+*.iso
+# Local copies of reference PDFs; only the index is tracked
+/references/cache/

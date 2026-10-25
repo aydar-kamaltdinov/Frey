@@ -1,0 +1,152 @@
+//! Loading a title: map and copy the decoded XEX image, then bind its imports.
+//!
+//! Imports (XEX import libraries): each function import has a 16-byte thunk in the image whose
+//! record word says `1 << 24 | library << 16 | ordinal`. We overwrite the thunk with `sc; blr`
+//! and remember its address; when the CPU stops on that `sc`, the HLE kernel runs the function
+//! and `blr` returns to the caller with r3 set. Variable imports (a record without a thunk) get
+//! the address of a zeroed block in system data, which the HLE kernel fills when it knows the
+//! variable.
+
+use std::collections::BTreeMap;
+
+use frey_cpu::memory::{Memory, MemoryFault};
+use frey_formats::xex::constants::{KEY_SYSTEM_FLAGS, KEY_TLS_INFO};
+use frey_formats::xex::imports::{self, ImportKind};
+use frey_formats::xex::Xex;
+
+use crate::hle::names;
+use crate::kernel::tls::TlsLayout;
+use crate::memory::map::PAGE_SIZE;
+use crate::memory::GuestMemory;
+use crate::system_data::SystemData;
+
+/// `sc` (level 0) and `blr`
+pub const SC: u32 = 0x4400_0002;
+pub const BLR: u32 = 0x4E80_0020;
+/// Space reserved for each variable import
+const VARIABLE_BLOCK: u32 = 0x100;
+
+/// One imported function or variable.
+#[derive(Clone, Debug)]
+pub struct Import {
+    pub library: String,
+    pub ordinal: u16,
+    pub name: Option<&'static str>,
+}
+
+impl Import {
+    pub fn display_name(&self) -> String {
+        match self.name {
+            Some(name) => name.to_string(),
+            None => format!("{}#{:#05x}", self.library, self.ordinal),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct LoadedImage {
+    pub base: u32,
+    pub size: u32,
+    pub entry_point: u32,
+    pub stack_size: u32,
+    /// XEX system flags (privileges), bit n = privilege n
+    pub system_flags: u32,
+    /// XEX TLS header
+    pub tls: TlsLayout,
+    /// Address of each patched thunk (the `sc`) → its import
+    pub thunks: BTreeMap<u32, Import>,
+    /// Variable imports → the block allocated for them
+    pub variables: Vec<(Import, u32)>,
+}
+
+#[derive(Debug)]
+pub enum LoadError {
+    Format(frey_formats::Error),
+    Memory(MemoryFault),
+}
+
+impl From<frey_formats::Error> for LoadError {
+    fn from(error: frey_formats::Error) -> Self {
+        Self::Format(error)
+    }
+}
+
+impl From<MemoryFault> for LoadError {
+    fn from(fault: MemoryFault) -> Self {
+        Self::Memory(fault)
+    }
+}
+
+/// Default stack when the XEX does not say (64 KiB)
+const DEFAULT_STACK_SIZE: u32 = 0x1_0000;
+
+pub fn load(
+    xex: &Xex,
+    memory: &mut GuestMemory,
+    data: &mut SystemData,
+) -> Result<LoadedImage, LoadError> {
+    let image = xex.decode_image()?.data;
+    let base = xex.image_base()?;
+    let size = (image.len() as u32).next_multiple_of(PAGE_SIZE);
+    memory.map(base, size)?;
+    memory.write_bytes(base, &image)?;
+
+    let mut loaded = LoadedImage {
+        base,
+        size,
+        entry_point: xex.entry_point().unwrap_or(base),
+        stack_size: xex.stack_size().unwrap_or(DEFAULT_STACK_SIZE),
+        system_flags: xex.header.value(KEY_SYSTEM_FLAGS).unwrap_or(0),
+        tls: tls_layout(xex)?,
+        ..LoadedImage::default()
+    };
+    for library in xex.import_libraries()? {
+        let records = imports::records(&library, &image, base)?;
+        let functions: Vec<u16> = records
+            .iter()
+            .filter(|record| record.kind == ImportKind::Thunk)
+            .map(|record| record.ordinal)
+            .collect();
+        for record in records {
+            let import = Import {
+                library: library.name.clone(),
+                ordinal: record.ordinal,
+                name: names::lookup(&library.name, record.ordinal),
+            };
+            match record.kind {
+                ImportKind::Thunk => {
+                    memory.write_u32(record.address, SC)?;
+                    memory.write_u32(record.address + 4, BLR)?;
+                    loaded.thunks.insert(record.address, import);
+                }
+                // The data record that pairs with a function's thunk needs nothing
+                ImportKind::Variable if functions.contains(&record.ordinal) => {}
+                ImportKind::Variable => {
+                    let block = data.allocate(memory, VARIABLE_BLOCK)?;
+                    memory.write_u32(record.address, block)?;
+                    loaded.variables.push((import, block));
+                }
+            }
+        }
+    }
+    Ok(loaded)
+}
+
+/// XEX_TLS_DATA (key 0x20104): slot count, raw data address, raw size, data size
+fn tls_layout(xex: &Xex) -> Result<TlsLayout, LoadError> {
+    let Some(data) = xex.header.data(xex.raw(), KEY_TLS_INFO)? else {
+        return Ok(TlsLayout::default());
+    };
+    let field = |index: usize| -> Result<u32, LoadError> {
+        let bytes = data
+            .get(4 * index..4 * index + 4)
+            .ok_or_else(|| frey_formats::Error::malformed("short XEX TLS header"))?;
+        Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    };
+    Ok(TlsLayout {
+        slot_count: field(0)?,
+        raw_data_address: field(1)?,
+        raw_data_size: field(2)?,
+        data_size: field(3)?,
+    })
+}

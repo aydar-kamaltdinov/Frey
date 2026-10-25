@@ -1,0 +1,90 @@
+package dev.frey.emu.library
+
+import android.content.ContentResolver
+import android.net.Uri
+import android.provider.DocumentsContract
+import android.provider.DocumentsContract.Document
+import dev.frey.emu.core.NativeCore
+import java.util.concurrent.CancellationException
+
+/**
+ * Walks the games directory chosen through SAF and lists what may be a game, without reading
+ * file contents (that is the core's job, see [LibraryRepository]):
+ * - a directory holding `default.xex` is an extracted game — its subdirectories are its content;
+ * - an `.iso` file is a disc image;
+ * - any other file may be a CON/LIVE/PIRS package (Games on Demand header, XBLA); the core tells
+ *   games from updates and DLC.
+ *
+ * `<header>.data` directories (GOD data files) and hidden entries are skipped.
+ */
+class GameScanner(private val resolver: ContentResolver) {
+
+    data class Candidate(
+        val document: Uri,
+        val kind: Int,
+        /** Shown when the metadata has no title */
+        val fallbackName: String,
+    )
+
+    private data class Child(val id: String, val name: String, val directory: Boolean)
+
+    companion object {
+        const val EXECUTABLE = "default.xex"
+        private const val DISC_IMAGE_SUFFIX = ".iso"
+        private const val DATA_DIRECTORY_SUFFIX = ".data"
+        private const val MAX_DEPTH = 12
+        private const val MAX_ENTRIES = 20_000
+    }
+
+    fun scan(tree: Uri, cancelled: () -> Boolean, progress: (String) -> Unit): List<Candidate> {
+        val candidates = mutableListOf<Candidate>()
+        var seen = 0
+
+        fun walk(directoryId: String, name: String, depth: Int) {
+            if (cancelled()) throw CancellationException()
+            check(depth <= MAX_DEPTH) { "Directory nesting exceeds $MAX_DEPTH levels" }
+            progress(name)
+            val children = children(tree, directoryId)
+            seen += children.size
+            check(seen <= MAX_ENTRIES) { "Too many files. Select a directory with Xbox 360 games only." }
+
+            val executable = children.firstOrNull { !it.directory && it.name.equals(EXECUTABLE, true) }
+            if (executable != null) {
+                candidates += Candidate(document(tree, executable.id), NativeCore.KIND_EXECUTABLE, name)
+                return
+            }
+            for (child in children) {
+                when {
+                    child.name.startsWith('.') -> Unit
+                    child.directory && child.name.endsWith(DATA_DIRECTORY_SUFFIX, true) -> Unit
+                    child.directory -> walk(child.id, child.name, depth + 1)
+                    child.name.endsWith(DISC_IMAGE_SUFFIX, true) -> candidates += Candidate(
+                        document(tree, child.id),
+                        NativeCore.KIND_DISC_IMAGE,
+                        child.name.dropLast(DISC_IMAGE_SUFFIX.length),
+                    )
+                    else -> candidates += Candidate(document(tree, child.id), NativeCore.KIND_PACKAGE, name)
+                }
+            }
+        }
+
+        walk(DocumentsContract.getTreeDocumentId(tree), "", 0)
+        return candidates
+    }
+
+    private fun document(tree: Uri, id: String): Uri = DocumentsContract.buildDocumentUriUsingTree(tree, id)
+
+    private fun children(tree: Uri, directoryId: String): List<Child> {
+        val uri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, directoryId)
+        val projection = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE)
+        val cursor = resolver.query(uri, projection, null, null, null)
+            ?: error("Cannot read directory $directoryId")
+        return cursor.use {
+            buildList {
+                while (it.moveToNext()) {
+                    add(Child(it.getString(0), it.getString(1) ?: "", it.getString(2) == Document.MIME_TYPE_DIR))
+                }
+            }
+        }
+    }
+}

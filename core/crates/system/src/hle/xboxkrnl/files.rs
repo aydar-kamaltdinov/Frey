@@ -1,0 +1,354 @@
+//! File functions of xboxkrnl.exe over `kernel::files`. NT signatures (DDK) with the Xbox
+//! OBJECT_ATTRIBUTES (`HANDLE RootDirectory, PANSI_STRING ObjectName, ULONG Attributes`); the
+//! 9th argument of NtCreateFile is on the stack (NFS 8284DA24 `stw r11,0x54(r1)`).
+//! LARGE_INTEGERs in guest structures are big-endian 64-bit values.
+
+use frey_cpu::memory::Memory;
+
+use super::super::{status, Call, Failure, Outcome};
+use super::strings;
+use crate::kernel::files::{FileSystem, Node, OpenFile, Resolved};
+
+/// OBJECT_ATTRIBUTES
+const ATTRIBUTES_ROOT: u32 = 0x0;
+const ATTRIBUTES_NAME: u32 = 0x4;
+/// IO_STATUS_BLOCK: status, information
+const IO_STATUS: u32 = 0x0;
+const IO_INFORMATION: u32 = 0x4;
+/// IO_STATUS_BLOCK.Information after a successful open
+const FILE_OPENED: u32 = 1;
+/// Create dispositions that create a missing file
+const FILE_CREATE: u32 = 2;
+const FILE_OPEN_IF: u32 = 3;
+const FILE_OVERWRITE_IF: u32 = 5;
+/// Create options
+const FILE_DIRECTORY_FILE: u32 = 0x1;
+const FILE_NON_DIRECTORY_FILE: u32 = 0x40;
+/// File attributes
+const FILE_ATTRIBUTE_READONLY: u32 = 0x01;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+/// Size of the guest object behind a file handle (its contents are not used)
+const FILE_OBJECT_SIZE: u32 = 0x10;
+/// Information classes (NT FILE_INFORMATION_CLASS)
+const FILE_BASIC_INFORMATION: u32 = 4;
+const FILE_STANDARD_INFORMATION: u32 = 5;
+const FILE_POSITION_INFORMATION: u32 = 14;
+const FILE_END_OF_FILE_INFORMATION: u32 = 20;
+const FILE_NETWORK_OPEN_INFORMATION: u32 = 34;
+const BASIC_SIZE: u32 = 0x28;
+const STANDARD_SIZE: u32 = 0x18;
+const NETWORK_OPEN_SIZE: u32 = 0x38;
+/// Disc block size reported as allocation granularity
+const ALLOCATION_UNIT: u64 = 0x800;
+
+impl Call<'_> {
+    /// Argument `index` (8 and up) passed on the stack: 8-byte slots from r1+0x10, low word.
+    pub fn stack_argument(&mut self, index: usize) -> Result<u32, Failure> {
+        let slot = self.state.gpr[1] as u32 + 0x10 + 8 * index as u32 + 4;
+        Ok(self.memory.read_u32(slot)?)
+    }
+
+    fn write_io_status(
+        &mut self,
+        block: u32,
+        result: u32,
+        information: u32,
+    ) -> Result<(), Failure> {
+        if block != 0 {
+            self.memory.write_u32(block + IO_STATUS, result)?;
+            self.memory.write_u32(block + IO_INFORMATION, information)?;
+        }
+        Ok(())
+    }
+}
+
+/// The full guest path an OBJECT_ATTRIBUTES names.
+fn object_path(call: &mut Call, attributes: u32) -> Result<(String, Option<Resolved>), Failure> {
+    let root = call.memory.read_u32(attributes + ATTRIBUTES_ROOT)?;
+    let name_string = call.memory.read_u32(attributes + ATTRIBUTES_NAME)?;
+    let name = String::from_utf8_lossy(&strings::read_ansi(call, name_string)?).into_owned();
+    if root != 0 {
+        let base = call
+            .kernel
+            .handles
+            .object(root)
+            .and_then(|object| call.kernel.files.open.get(&object))
+            .map(|file| (file.volume.clone(), file.path.clone()));
+        let Some((volume, base)) = base else {
+            // Not a directory we opened (an object directory pseudo-handle): the name is absolute
+            let resolved = call.kernel.files.resolve(&name);
+            return Ok((format!("{name} (root {root:08X})"), resolved));
+        };
+        let relative = name.trim_matches('\\').replace('\\', "/");
+        let path = [base.as_str(), relative.as_str()]
+            .iter()
+            .filter(|part| !part.is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join("/");
+        return Ok((name, Some(Resolved { volume, path })));
+    }
+    let resolved = call.kernel.files.resolve(&name);
+    Ok((name, resolved))
+}
+
+fn open(
+    call: &mut Call,
+    handle_out: u32,
+    attributes: u32,
+    io_status: u32,
+    disposition: u32,
+    options: u32,
+) -> Result<Outcome, Failure> {
+    let (name, resolved) = object_path(call, attributes)?;
+    let opened = resolved
+        .as_ref()
+        .and_then(|resolved| FileSystem::open_node(resolved).map(|(node, _)| node));
+    let result = match (&resolved, opened) {
+        (None, _) => Err(status::OBJECT_PATH_NOT_FOUND),
+        (Some(_), None)
+            if matches!(disposition, FILE_CREATE | FILE_OPEN_IF | FILE_OVERWRITE_IF) =>
+        {
+            Err(status::MEDIA_WRITE_PROTECTED)
+        }
+        (Some(_), None) => Err(status::OBJECT_NAME_NOT_FOUND),
+        (Some(_), Some(Node::Directory)) if options & FILE_NON_DIRECTORY_FILE != 0 => {
+            Err(status::FILE_IS_A_DIRECTORY)
+        }
+        (Some(_), Some(Node::File(_))) if options & FILE_DIRECTORY_FILE != 0 => {
+            Err(status::NOT_A_DIRECTORY)
+        }
+        (Some(resolved), Some(node)) => Ok((resolved, node)),
+    };
+    let code = match result {
+        Ok((resolved, node)) => {
+            let object = call.data.allocate(call.memory, FILE_OBJECT_SIZE)?;
+            call.kernel.files.open.insert(
+                object,
+                OpenFile {
+                    volume: resolved.volume.clone(),
+                    path: resolved.path.clone(),
+                    node,
+                    position: 0,
+                    enumeration: 0,
+                },
+            );
+            let handle = call.kernel.handles.insert(object);
+            call.memory.write_u32(handle_out, handle)?;
+            call.write_io_status(io_status, status::SUCCESS, FILE_OPENED)?;
+            status::SUCCESS
+        }
+        Err(code) => {
+            call.write_io_status(io_status, code, 0)?;
+            code
+        }
+    };
+    call.kernel
+        .files
+        .log
+        .push(format!("open {name:?} -> {code:08X}"));
+    Ok(Outcome::Return(code as u64))
+}
+
+/// NtCreateFile(PHANDLE, access, attributes, io status, allocation size, file attributes,
+/// share, disposition, [stack] options)
+pub fn nt_create_file(call: &mut Call) -> Result<Outcome, Failure> {
+    let handle_out = call.argument_u32(0);
+    let attributes = call.argument_u32(2);
+    let io_status = call.argument_u32(3);
+    let disposition = call.argument_u32(7);
+    let options = call.stack_argument(8)?;
+    open(
+        call,
+        handle_out,
+        attributes,
+        io_status,
+        disposition,
+        options,
+    )
+}
+
+/// NtOpenFile(PHANDLE, access, attributes, io status, share, options)
+pub fn nt_open_file(call: &mut Call) -> Result<Outcome, Failure> {
+    let handle_out = call.argument_u32(0);
+    let attributes = call.argument_u32(2);
+    let io_status = call.argument_u32(3);
+    let options = call.argument_u32(5);
+    open(call, handle_out, attributes, io_status, 1, options)
+}
+
+/// The open file behind a handle.
+fn open_file<'a>(call: &'a mut Call, handle: u32) -> Option<&'a mut OpenFile> {
+    let object = call.kernel.handles.object(handle)?;
+    call.kernel.files.open.get_mut(&object)
+}
+
+/// NtReadFile(handle, event, APC routine, APC context, io status, buffer, length,
+/// PLARGE_INTEGER offset)
+pub fn nt_read_file(call: &mut Call) -> Result<Outcome, Failure> {
+    let handle = call.argument_u32(0);
+    let event = call.argument_u32(1);
+    let routine = call.argument_u32(2);
+    let io_status = call.argument_u32(4);
+    let buffer = call.argument_u32(5);
+    let length = call.argument_u32(6);
+    let offset_pointer = call.argument_u32(7);
+    if routine != 0 {
+        return Err(Failure::Unsupported(format!(
+            "read completion APC {routine:08X}"
+        )));
+    }
+    let offset = if offset_pointer != 0 {
+        Some(call.memory.read_u64(offset_pointer)?)
+    } else {
+        None
+    };
+    let Some(file) = open_file(call, handle) else {
+        return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
+    };
+    let Node::File(storage) = &file.node else {
+        return Ok(Outcome::Return(status::INVALID_DEVICE_REQUEST as u64));
+    };
+    let storage = storage.clone();
+    let position = offset.unwrap_or(file.position);
+    let available = storage.len().saturating_sub(position);
+    let count = (length as u64).min(available) as usize;
+    file.position = position + count as u64;
+    if count == 0 && length > 0 {
+        call.write_io_status(io_status, status::END_OF_FILE, 0)?;
+        return Ok(Outcome::Return(status::END_OF_FILE as u64));
+    }
+    let mut bytes = vec![0; count];
+    storage
+        .read_at(position, &mut bytes)
+        .map_err(|error| Failure::Unsupported(format!("disc read failed: {error}")))?;
+    call.memory.write_bytes(buffer, &bytes)?;
+    call.write_io_status(io_status, status::SUCCESS, count as u32)?;
+    if event != 0 {
+        if let Some(object) = call.kernel.handles.object(event) {
+            crate::kernel::objects::set_signal_state(call.memory, object, 1)?;
+        }
+    }
+    Ok(Outcome::Return(status::SUCCESS as u64))
+}
+
+/// Size and attributes of an open file.
+fn describe(file: &OpenFile) -> (u64, u32) {
+    match &file.node {
+        Node::File(storage) => (storage.len(), FILE_ATTRIBUTE_READONLY),
+        Node::Directory => (0, FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY),
+    }
+}
+
+/// FILE_NETWORK_OPEN_INFORMATION: four times, allocation size, end of file, attributes
+fn write_network_open(
+    call: &mut Call,
+    out: u32,
+    size: u64,
+    attributes: u32,
+) -> Result<(), Failure> {
+    call.memory
+        .write_bytes(out, &[0; NETWORK_OPEN_SIZE as usize])?;
+    call.memory
+        .write_u64(out + 0x20, size.next_multiple_of(ALLOCATION_UNIT))?;
+    call.memory.write_u64(out + 0x28, size)?;
+    call.memory.write_u32(out + 0x30, attributes)?;
+    Ok(())
+}
+
+/// NtQueryInformationFile(handle, io status, buffer, length, class)
+pub fn nt_query_information_file(call: &mut Call) -> Result<Outcome, Failure> {
+    let handle = call.argument_u32(0);
+    let io_status = call.argument_u32(1);
+    let out = call.argument_u32(2);
+    let class = call.argument_u32(4);
+    let Some(file) = open_file(call, handle) else {
+        return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
+    };
+    let (size, attributes) = describe(file);
+    let position = file.position;
+    let written = match class {
+        FILE_BASIC_INFORMATION => {
+            call.memory.write_bytes(out, &[0; BASIC_SIZE as usize])?;
+            call.memory.write_u32(out + 0x20, attributes)?;
+            BASIC_SIZE
+        }
+        FILE_STANDARD_INFORMATION => {
+            call.memory.write_bytes(out, &[0; STANDARD_SIZE as usize])?;
+            call.memory
+                .write_u64(out, size.next_multiple_of(ALLOCATION_UNIT))?;
+            call.memory.write_u64(out + 0x8, size)?;
+            call.memory.write_u32(out + 0x10, 1)?;
+            call.memory.write_u8(
+                out + 0x15,
+                (attributes & FILE_ATTRIBUTE_DIRECTORY != 0) as u8,
+            )?;
+            STANDARD_SIZE
+        }
+        FILE_POSITION_INFORMATION => {
+            call.memory.write_u64(out, position)?;
+            8
+        }
+        FILE_NETWORK_OPEN_INFORMATION => {
+            write_network_open(call, out, size, attributes)?;
+            NETWORK_OPEN_SIZE
+        }
+        other => {
+            return Err(Failure::Unsupported(format!(
+                "file information class {other}"
+            )))
+        }
+    };
+    call.write_io_status(io_status, status::SUCCESS, written)?;
+    Ok(Outcome::Return(status::SUCCESS as u64))
+}
+
+/// NtSetInformationFile(handle, io status, buffer, length, class): positions only (read-only disc)
+pub fn nt_set_information_file(call: &mut Call) -> Result<Outcome, Failure> {
+    let handle = call.argument_u32(0);
+    let io_status = call.argument_u32(1);
+    let buffer = call.argument_u32(2);
+    let class = call.argument_u32(4);
+    let value = call.memory.read_u64(buffer)?;
+    let Some(file) = open_file(call, handle) else {
+        return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
+    };
+    match class {
+        FILE_POSITION_INFORMATION => file.position = value,
+        FILE_END_OF_FILE_INFORMATION => {
+            return Ok(Outcome::Return(status::MEDIA_WRITE_PROTECTED as u64))
+        }
+        other => {
+            return Err(Failure::Unsupported(format!(
+                "set file information class {other}"
+            )))
+        }
+    }
+    call.write_io_status(io_status, status::SUCCESS, 0)?;
+    Ok(Outcome::Return(status::SUCCESS as u64))
+}
+
+/// NtQueryFullAttributesFile(attributes, FILE_NETWORK_OPEN_INFORMATION*)
+pub fn nt_query_full_attributes_file(call: &mut Call) -> Result<Outcome, Failure> {
+    let attributes = call.argument_u32(0);
+    let out = call.argument_u32(1);
+    let (name, resolved) = object_path(call, attributes)?;
+    let found = resolved.as_ref().and_then(FileSystem::open_node);
+    let code = match found {
+        Some((node, _)) => {
+            let (size, attributes) = match node {
+                Node::File(storage) => (storage.len(), FILE_ATTRIBUTE_READONLY),
+                Node::Directory => (0, FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY),
+            };
+            write_network_open(call, out, size, attributes)?;
+            status::SUCCESS
+        }
+        None if resolved.is_none() => status::OBJECT_PATH_NOT_FOUND,
+        None => status::OBJECT_NAME_NOT_FOUND,
+    };
+    call.kernel
+        .files
+        .log
+        .push(format!("attributes {name:?} -> {code:08X}"));
+    Ok(Outcome::Return(code as u64))
+}

@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["crates/formats", "crates/cpu", "crates/system", "crates/cli", "crates/jni"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+
+[profile.release]
+debug = 1
+panic = "abort"

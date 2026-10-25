@@ -1,0 +1,5 @@
+<resources>
+    <color name="frey_background">#FF11151B</color>
+    <!-- Launcher icon: green F with leaves on a young sun, cream ground -->
+    <color name="frey_icon_background">#FFF0EFDF</color>
+</resources>

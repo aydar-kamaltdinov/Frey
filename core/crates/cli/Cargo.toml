@@ -1,0 +1,22 @@
+[package]
+name = "frey-cli"
+version.workspace = true
+edition.workspace = true
+description = "Command-line tools of the Frey core: inspect game dumps, disassemble executables"
+
+[[bin]]
+name = "frey-inspect"
+path = "src/inspect.rs"
+
+[dependencies]
+frey-formats = { path = "../formats" }
+frey-cpu = { path = "../cpu" }
+frey-system = { path = "../system" }
+
+[[bin]]
+name = "frey-disasm"
+path = "src/disasm.rs"
+
+[[bin]]
+name = "frey-run"
+path = "src/run.rs"

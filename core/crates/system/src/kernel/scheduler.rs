@@ -1,0 +1,254 @@
+//! Guest threads and a cooperative scheduler.
+//!
+//! Stage 5 design (Obsidian "Frey/09 Ядро HLE и запуск NFS"): all guest threads run on one host
+//! thread, round-robin, a quantum of instructions each; a thread that waits is parked with its
+//! [`Wait`] and resumed when the objects it waits for are signaled or its deadline passes.
+//! Priorities and affinities are recorded but not used yet. Host threads per core come later.
+//!
+//! Wait semantics follow the NT kernel (DDK): wait-any is satisfied by the first signaled object
+//! (its index is the result), wait-all only when all are; a satisfied wait acquires the objects
+//! (`objects::acquire`). Timeouts: none = infinite, 0 = poll, negative = relative in 100 ns,
+//! positive = absolute FILETIME.
+
+use frey_cpu::memory::{Memory, MemoryFault};
+use frey_cpu::state::ThreadState;
+
+use super::objects;
+use super::thread_block::ThreadBlock;
+use crate::hle::status;
+use crate::memory::GuestMemory;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WaitKind {
+    Any,
+    All,
+    /// KeDelayExecutionThread: only the deadline ends it, with STATUS_SUCCESS
+    Delay,
+}
+
+#[derive(Clone, Debug)]
+pub struct Wait {
+    pub objects: Vec<u32>,
+    pub kind: WaitKind,
+    /// FILETIME after which the wait times out; `None` waits forever
+    pub deadline: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub enum ThreadStatus {
+    Ready,
+    Waiting(Wait),
+    Exited(u32),
+}
+
+pub struct GuestThread {
+    pub block: ThreadBlock,
+    pub handle: u32,
+    pub state: ThreadState,
+    pub status: ThreadStatus,
+    pub suspend_count: u32,
+    pub priority: i32,
+    pub affinity: u32,
+}
+
+impl GuestThread {
+    pub fn runnable(&self) -> bool {
+        self.suspend_count == 0 && matches!(self.status, ThreadStatus::Ready)
+    }
+}
+
+#[derive(Default)]
+pub struct Scheduler {
+    pub threads: Vec<GuestThread>,
+    /// Where the round-robin search starts next
+    cursor: usize,
+}
+
+/// Reads an NT timeout argument (pointer to a LARGE_INTEGER, 0 = infinite) as a deadline.
+pub fn deadline(
+    memory: &mut GuestMemory,
+    pointer: u32,
+    now: u64,
+) -> Result<Option<u64>, MemoryFault> {
+    if pointer == 0 {
+        return Ok(None);
+    }
+    let value = memory.read_u64(pointer)? as i64;
+    Ok(Some(if value < 0 {
+        now.saturating_add(value.unsigned_abs())
+    } else if value == 0 {
+        now
+    } else {
+        value as u64
+    }))
+}
+
+/// Tries to complete `wait` for `thread` (its KTHREAD): the NTSTATUS to return, or `None` to
+/// keep waiting.
+pub fn evaluate(
+    memory: &mut GuestMemory,
+    wait: &Wait,
+    thread: u32,
+    now: u64,
+) -> Result<Option<u32>, MemoryFault> {
+    match wait.kind {
+        WaitKind::Delay => {}
+        WaitKind::Any => {
+            for (index, &object) in wait.objects.iter().enumerate() {
+                if objects::is_signaled(memory, object, thread)? {
+                    objects::acquire(memory, object, thread)?;
+                    return Ok(Some(status::WAIT_0 + index as u32));
+                }
+            }
+        }
+        WaitKind::All => {
+            let mut all = true;
+            for &object in &wait.objects {
+                all &= objects::is_signaled(memory, object, thread)?;
+            }
+            if all {
+                for &object in &wait.objects {
+                    objects::acquire(memory, object, thread)?;
+                }
+                return Ok(Some(status::WAIT_0));
+            }
+        }
+    }
+    Ok(match wait.deadline {
+        Some(deadline) if now >= deadline => Some(if wait.kind == WaitKind::Delay {
+            status::SUCCESS
+        } else {
+            status::TIMEOUT
+        }),
+        _ => None,
+    })
+}
+
+impl Scheduler {
+    pub fn spawn(&mut self, thread: GuestThread) -> usize {
+        self.threads.push(thread);
+        self.threads.len() - 1
+    }
+
+    pub fn by_kthread(&mut self, kthread: u32) -> Option<&mut GuestThread> {
+        self.threads
+            .iter_mut()
+            .find(|thread| thread.block.kthread == kthread)
+    }
+
+    /// Wakes every waiting thread whose wait is now satisfied; the result goes to its r3.
+    pub fn wake(&mut self, memory: &mut GuestMemory, now: u64) -> Result<(), MemoryFault> {
+        for thread in &mut self.threads {
+            let ThreadStatus::Waiting(wait) = &thread.status else {
+                continue;
+            };
+            if let Some(result) = evaluate(memory, wait, thread.block.kthread, now)? {
+                thread.state.gpr[3] = result as u64;
+                thread.status = ThreadStatus::Ready;
+            }
+        }
+        Ok(())
+    }
+
+    /// The next runnable thread after the previous one, round-robin.
+    pub fn next_runnable(&mut self) -> Option<usize> {
+        let count = self.threads.len();
+        let found = (0..count)
+            .map(|offset| (self.cursor + offset) % count)
+            .find(|&index| self.threads[index].runnable())?;
+        self.cursor = (found + 1) % count;
+        Some(found)
+    }
+
+    /// The earliest deadline among waiting, unsuspended threads.
+    pub fn earliest_deadline(&self) -> Option<u64> {
+        self.threads
+            .iter()
+            .filter(|thread| thread.suspend_count == 0)
+            .filter_map(|thread| match &thread.status {
+                ThreadStatus::Waiting(wait) => wait.deadline,
+                _ => None,
+            })
+            .min()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::objects::{initialize, ObjectType};
+
+    const A: u32 = 0xA000_1000;
+    const B: u32 = 0xA000_1100;
+    const THREAD: u32 = 0xA000_2000;
+
+    fn wait(kind: WaitKind, deadline: Option<u64>) -> Wait {
+        Wait {
+            objects: vec![A, B],
+            kind,
+            deadline,
+        }
+    }
+
+    #[test]
+    fn wait_any_returns_the_signaled_index() {
+        let mut memory = GuestMemory::new();
+        initialize(&mut memory, A, ObjectType::SynchronizationEvent, 0).unwrap();
+        initialize(&mut memory, B, ObjectType::SynchronizationEvent, 1).unwrap();
+        let result = evaluate(&mut memory, &wait(WaitKind::Any, None), THREAD, 0).unwrap();
+        assert_eq!(result, Some(status::WAIT_0 + 1));
+        // The synchronization event was consumed
+        assert_eq!(
+            evaluate(&mut memory, &wait(WaitKind::Any, None), THREAD, 0).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn wait_all_needs_every_object() {
+        let mut memory = GuestMemory::new();
+        initialize(&mut memory, A, ObjectType::NotificationEvent, 1).unwrap();
+        initialize(&mut memory, B, ObjectType::NotificationEvent, 0).unwrap();
+        assert_eq!(
+            evaluate(&mut memory, &wait(WaitKind::All, None), THREAD, 0).unwrap(),
+            None
+        );
+        objects::set_signal_state(&mut memory, B, 1).unwrap();
+        assert_eq!(
+            evaluate(&mut memory, &wait(WaitKind::All, None), THREAD, 0).unwrap(),
+            Some(status::WAIT_0)
+        );
+    }
+
+    #[test]
+    fn deadlines_time_out_and_delays_succeed() {
+        let mut memory = GuestMemory::new();
+        initialize(&mut memory, A, ObjectType::NotificationEvent, 0).unwrap();
+        initialize(&mut memory, B, ObjectType::NotificationEvent, 0).unwrap();
+        assert_eq!(
+            evaluate(&mut memory, &wait(WaitKind::Any, Some(10)), THREAD, 5).unwrap(),
+            None
+        );
+        assert_eq!(
+            evaluate(&mut memory, &wait(WaitKind::Any, Some(10)), THREAD, 10).unwrap(),
+            Some(status::TIMEOUT)
+        );
+        let delay = Wait {
+            objects: vec![],
+            kind: WaitKind::Delay,
+            deadline: Some(3),
+        };
+        assert_eq!(
+            evaluate(&mut memory, &delay, THREAD, 3).unwrap(),
+            Some(status::SUCCESS)
+        );
+    }
+
+    #[test]
+    fn timeouts_are_relative_when_negative() {
+        let mut memory = GuestMemory::new();
+        memory.write_u64(A, (-100i64) as u64).unwrap();
+        assert_eq!(deadline(&mut memory, A, 1000).unwrap(), Some(1100));
+        assert_eq!(deadline(&mut memory, 0, 1000).unwrap(), None);
+    }
+}

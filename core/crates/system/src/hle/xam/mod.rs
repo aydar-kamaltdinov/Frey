@@ -1,5 +1,7 @@
 //! xam.xex: system services of the dashboard library, one module per area.
 
+mod input;
+mod loader;
 mod messages;
 mod notify;
 mod user;
@@ -22,4 +24,18 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ("XamUserGetName", user::xam_user_get_name),
     ("XamUserGetSigninInfo", user::xam_user_get_signin_info),
     ("XamUserCheckPrivilege", user::xam_user_check_privilege),
+    ("XamInputGetState", input::xam_input_get_state),
+    ("XamInputSetState", input::xam_input_set_state),
+    ("XamInputGetCapabilities", input::xam_input_get_capabilities),
+    (
+        "XamInputGetCapabilitiesEx",
+        input::xam_input_get_capabilities,
+    ),
+    ("XamInputGetKeystroke", input::xam_input_get_keystroke),
+    ("XamInputGetKeystrokeEx", input::xam_input_get_keystroke),
+    (
+        "XamLoaderGetLaunchDataSize",
+        loader::xam_loader_get_launch_data_size,
+    ),
+    ("XamLoaderGetLaunchData", loader::xam_loader_get_launch_data),
 ];

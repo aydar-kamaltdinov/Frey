@@ -1,0 +1,59 @@
+//! Texture fetch constants: six words describing a texture (freedreno rnndb `A2XX_SQ_TEX`):
+//! word 0 pitch (bits 22-30, in 32-texel units) and tiled flag (bit 31), word 1 format
+//! (bits 0-5) and base address (bits 12-31), word 2 width - 1 (bits 0-12) and height - 1
+//! (bits 13-25).
+
+pub const WORDS: usize = 6;
+/// FMT_8_8_8_8 (a2xx_sq_surfaceformat)
+pub const FORMAT_8_8_8_8: u32 = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FetchConstant {
+    pub base: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Row pitch in texels
+    pub pitch: u32,
+    pub format: u32,
+    pub tiled: bool,
+    /// Endian swap mode (word 1 bits 6-7): 0 none, 1 8-in-16, 2 8-in-32, 3 16-in-32
+    pub endian: u32,
+}
+
+impl FetchConstant {
+    pub fn decode(words: &[u32; WORDS]) -> Self {
+        Self {
+            pitch: ((words[0] >> 22) & 0x1FF) << 5,
+            tiled: words[0] >> 31 != 0,
+            format: words[1] & 0x3F,
+            endian: (words[1] >> 6) & 3,
+            base: words[1] & !0xFFF,
+            width: (words[2] & 0x1FFF) + 1,
+            height: ((words[2] >> 13) & 0x1FFF) + 1,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_a_720p_constant() {
+        let words = [
+            (40 << 22) | (1 << 31),
+            0x1E00_0000 | FORMAT_8_8_8_8,
+            (719 << 13) | 1279,
+            0,
+            0,
+            0,
+        ];
+        let constant = FetchConstant::decode(&words);
+        assert_eq!(
+            (constant.width, constant.height, constant.pitch),
+            (1280, 720, 1280)
+        );
+        assert_eq!(constant.base, 0x1E00_0000);
+        assert!(constant.tiled);
+    }
+}

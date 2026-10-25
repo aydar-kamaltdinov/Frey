@@ -1,0 +1,490 @@
+//! Xenos shader microcode: control flow (CF), ALU and FETCH instructions.
+//!
+//! Layout from Mesa's freedreno `instr-a2xx.h` (MIT; `references/cache/gpu/mesa-ir2`): Adreno 2xx
+//! descends from Xenos and keeps its shader ISA. Every instruction is 96 bits (three words);
+//! fields are GCC bitfields, least significant bit first across the words as one 96-bit
+//! little-endian number. A CF instruction is 48 bits, two per 96-bit slot; the CF program comes
+//! first and refers to ALU/FETCH instructions by 96-bit slot address.
+
+/// A 96-bit instruction as one number (word 0 = bits 0-31).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Slot(pub u128);
+
+impl Slot {
+    pub fn from_words(words: [u32; 3]) -> Self {
+        Slot(words[0] as u128 | (words[1] as u128) << 32 | (words[2] as u128) << 64)
+    }
+
+    /// `width` bits from bit `start`.
+    pub fn bits(self, start: u32, width: u32) -> u32 {
+        ((self.0 >> start) & ((1u128 << width) - 1)) as u32
+    }
+
+    pub fn bit(self, start: u32) -> bool {
+        self.bits(start, 1) != 0
+    }
+}
+
+// Control flow
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CfOpcode {
+    Nop,
+    Exec,
+    ExecEnd,
+    CondExec,
+    CondExecEnd,
+    CondPredExec,
+    CondPredExecEnd,
+    LoopStart,
+    LoopEnd,
+    CondCall,
+    Return,
+    CondJmp,
+    Alloc,
+    CondExecPredClean,
+    CondExecPredCleanEnd,
+    MarkVsFetchDone,
+}
+
+impl CfOpcode {
+    fn from_bits(bits: u32) -> Self {
+        use CfOpcode::*;
+        [
+            Nop,
+            Exec,
+            ExecEnd,
+            CondExec,
+            CondExecEnd,
+            CondPredExec,
+            CondPredExecEnd,
+            LoopStart,
+            LoopEnd,
+            CondCall,
+            Return,
+            CondJmp,
+            Alloc,
+            CondExecPredClean,
+            CondExecPredCleanEnd,
+            MarkVsFetchDone,
+        ][bits as usize & 0xF]
+    }
+
+    pub fn is_exec(self) -> bool {
+        use CfOpcode::*;
+        matches!(
+            self,
+            Exec | ExecEnd
+                | CondExec
+                | CondExecEnd
+                | CondPredExec
+                | CondPredExecEnd
+                | CondExecPredClean
+                | CondExecPredCleanEnd
+        )
+    }
+
+    /// The shader ends after this clause
+    pub fn is_end(self) -> bool {
+        use CfOpcode::*;
+        matches!(
+            self,
+            ExecEnd | CondExecEnd | CondPredExecEnd | CondExecPredCleanEnd
+        )
+    }
+}
+
+/// ALLOC buffer select
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AllocBuffer {
+    None,
+    Position,
+    ParameterOrPixel,
+    Memory,
+}
+
+/// One 48-bit CF instruction (`instr_cf_t`), as its low 48 bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cf(pub u64);
+
+impl Cf {
+    fn bits(self, start: u32, width: u32) -> u32 {
+        ((self.0 >> start) & ((1u64 << width) - 1)) as u32
+    }
+
+    pub fn opcode(self) -> CfOpcode {
+        CfOpcode::from_bits(self.bits(44, 4))
+    }
+
+    // EXEC family (`instr_cf_exec_t`)
+    /// First ALU/FETCH slot
+    pub fn exec_address(self) -> u32 {
+        self.bits(0, 9)
+    }
+    pub fn exec_count(self) -> u32 {
+        self.bits(12, 3)
+    }
+    pub fn exec_yield(self) -> bool {
+        self.bits(15, 1) != 0
+    }
+    /// Two bits per instruction: bit 0 FETCH (else ALU), bit 1 serialize
+    pub fn exec_sequence(self) -> u32 {
+        self.bits(16, 12)
+    }
+    pub fn exec_vertex_cache(self) -> u32 {
+        self.bits(28, 6)
+    }
+    pub fn bool_address(self) -> u32 {
+        self.bits(34, 8)
+    }
+    pub fn condition(self) -> bool {
+        self.bits(42, 1) != 0
+    }
+    pub fn absolute_address(self) -> bool {
+        self.bits(43, 1) != 0
+    }
+
+    // LOOP_START / LOOP_END (`instr_cf_loop_t`)
+    pub fn loop_address(self) -> u32 {
+        self.bits(0, 10)
+    }
+    pub fn loop_id(self) -> u32 {
+        self.bits(16, 5)
+    }
+
+    // COND_CALL / RETURN / COND_JMP (`instr_cf_jmp_call_t`)
+    pub fn jump_address(self) -> u32 {
+        self.bits(0, 10)
+    }
+    pub fn force_call(self) -> bool {
+        self.bits(13, 1) != 0
+    }
+    pub fn predicated_jump(self) -> bool {
+        self.bits(14, 1) != 0
+    }
+    pub fn jump_direction(self) -> bool {
+        self.bits(33, 1) != 0
+    }
+
+    // ALLOC (`instr_cf_alloc_t`)
+    pub fn alloc_size(self) -> u32 {
+        self.bits(0, 4)
+    }
+    pub fn alloc_buffer(self) -> AllocBuffer {
+        [
+            AllocBuffer::None,
+            AllocBuffer::Position,
+            AllocBuffer::ParameterOrPixel,
+            AllocBuffer::Memory,
+        ][self.bits(41, 2) as usize]
+    }
+}
+
+/// The two CF instructions of a 96-bit slot.
+pub fn cf_pair(slot: Slot) -> [Cf; 2] {
+    const LOW_48: u128 = (1 << 48) - 1;
+    [
+        Cf((slot.0 & LOW_48) as u64),
+        Cf(((slot.0 >> 48) & LOW_48) as u64),
+    ]
+}
+
+// ALU (`instr_alu_t`)
+
+/// A source operand of an ALU instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AluSource {
+    /// Register (temporary) or constant index
+    pub index: u32,
+    pub temporary: bool,
+    /// Raw 8-bit swizzle: per channel, (source channel - destination channel) mod 4
+    pub swizzle: u32,
+    pub negate: bool,
+    pub absolute: bool,
+}
+
+impl AluSource {
+    /// The source channel each destination channel (x, y, z, w) reads.
+    pub fn channels(&self) -> [u32; 4] {
+        std::array::from_fn(|i| ((self.swizzle >> (2 * i)) + i as u32) & 3)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Alu(pub Slot);
+
+impl Alu {
+    pub fn vector_dest(self) -> u32 {
+        self.0.bits(0, 6)
+    }
+    pub fn vector_dest_relative(self) -> bool {
+        self.0.bit(6)
+    }
+    pub fn scalar_dest(self) -> u32 {
+        self.0.bits(8, 6)
+    }
+    pub fn scalar_dest_relative(self) -> bool {
+        self.0.bit(14)
+    }
+    /// Destinations are exports (position, interpolants, colors) rather than registers
+    pub fn export(self) -> bool {
+        self.0.bit(15)
+    }
+    pub fn vector_write_mask(self) -> u32 {
+        self.0.bits(16, 4)
+    }
+    pub fn scalar_write_mask(self) -> u32 {
+        self.0.bits(20, 4)
+    }
+    pub fn vector_clamp(self) -> bool {
+        self.0.bit(24)
+    }
+    pub fn scalar_clamp(self) -> bool {
+        self.0.bit(25)
+    }
+    pub fn scalar_opcode(self) -> u32 {
+        self.0.bits(26, 6)
+    }
+    /// 0/1: unpredicated; 2: execute when the predicate is false; 3: when true
+    pub fn predicate_select(self) -> u32 {
+        self.0.bits(32 + 27, 2)
+    }
+    pub fn relative_address(self) -> bool {
+        self.0.bit(32 + 29)
+    }
+    pub fn vector_opcode(self) -> u32 {
+        self.0.bits(64 + 24, 5)
+    }
+
+    /// Source 1, 2 or 3. Constants use the full 8-bit index.
+    pub fn source(self, number: u32) -> AluSource {
+        let (swizzle_bit, negate_bit, register_bit, select_bit) = match number {
+            1 => (32 + 16, 32 + 26, 64 + 16, 64 + 31),
+            2 => (32 + 8, 32 + 25, 64 + 8, 64 + 30),
+            _ => (32, 32 + 24, 64, 64 + 29),
+        };
+        let temporary = self.0.bit(select_bit);
+        AluSource {
+            index: if temporary {
+                self.0.bits(register_bit, 6)
+            } else {
+                self.0.bits(register_bit, 8)
+            },
+            temporary,
+            swizzle: self.0.bits(swizzle_bit, 8),
+            negate: self.0.bit(negate_bit),
+            absolute: temporary && self.0.bit(register_bit + 7),
+        }
+    }
+}
+
+/// Vector opcode names and source counts (`instr_vector_opc_t`).
+pub const VECTOR_OPCODES: [(&str, u32); 32] = [
+    ("ADDv", 2),
+    ("MULv", 2),
+    ("MAXv", 2),
+    ("MINv", 2),
+    ("SETEv", 2),
+    ("SETGTv", 2),
+    ("SETGTEv", 2),
+    ("SETNEv", 2),
+    ("FRACv", 1),
+    ("TRUNCv", 1),
+    ("FLOORv", 1),
+    ("MULADDv", 3),
+    ("CNDEv", 3),
+    ("CNDGTEv", 3),
+    ("CNDGTv", 3),
+    ("DOT4v", 2),
+    ("DOT3v", 2),
+    ("DOT2ADDv", 3),
+    ("CUBEv", 2),
+    ("MAX4v", 1),
+    ("PRED_SETE_PUSHv", 2),
+    ("PRED_SETNE_PUSHv", 2),
+    ("PRED_SETGT_PUSHv", 2),
+    ("PRED_SETGTE_PUSHv", 2),
+    ("KILLEv", 2),
+    ("KILLGTv", 2),
+    ("KILLGTEv", 2),
+    ("KILLNEv", 2),
+    ("DSTv", 2),
+    ("MOVAv", 1),
+    ("OP30v", 0),
+    ("NONEv", 0),
+];
+
+/// Scalar opcode names (`instr_scalar_opc_t`); unnamed entries are reserved.
+pub const SCALAR_OPCODES: [&str; 64] = [
+    "ADDs",
+    "ADD_PREVs",
+    "MULs",
+    "MUL_PREVs",
+    "MUL_PREV2s",
+    "MAXs",
+    "MINs",
+    "SETEs",
+    "SETGTs",
+    "SETGTEs",
+    "SETNEs",
+    "FRACs",
+    "TRUNCs",
+    "FLOORs",
+    "EXP_IEEE",
+    "LOG_CLAMP",
+    "LOG_IEEE",
+    "RECIP_CLAMP",
+    "RECIP_FF",
+    "RECIP_IEEE",
+    "RECIPSQ_CLAMP",
+    "RECIPSQ_FF",
+    "RECIPSQ_IEEE",
+    "MOVAs",
+    "MOVA_FLOORs",
+    "SUBs",
+    "SUB_PREVs",
+    "PRED_SETEs",
+    "PRED_SETNEs",
+    "PRED_SETGTs",
+    "PRED_SETGTEs",
+    "PRED_SET_INVs",
+    "PRED_SET_POPs",
+    "PRED_SET_CLRs",
+    "PRED_SET_RESTOREs",
+    "KILLEs",
+    "KILLGTs",
+    "KILLGTEs",
+    "KILLNEs",
+    "KILLONEs",
+    "SQRT_IEEE",
+    "OP41s",
+    "MUL_CONST_0",
+    "MUL_CONST_1",
+    "ADD_CONST_0",
+    "ADD_CONST_1",
+    "SUB_CONST_0",
+    "SUB_CONST_1",
+    "SIN",
+    "COS",
+    "RETAIN_PREV",
+    "OP51s",
+    "OP52s",
+    "OP53s",
+    "OP54s",
+    "OP55s",
+    "OP56s",
+    "OP57s",
+    "OP58s",
+    "OP59s",
+    "OP60s",
+    "OP61s",
+    "OP62s",
+    "NONEs",
+];
+
+// FETCH (`instr_fetch_t`)
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fetch(pub Slot);
+
+pub const FETCH_VERTEX: u32 = 0;
+pub const FETCH_TEXTURE: u32 = 1;
+
+impl Fetch {
+    pub fn opcode(self) -> u32 {
+        self.0.bits(0, 5)
+    }
+    pub fn source_register(self) -> u32 {
+        self.0.bits(5, 6)
+    }
+    pub fn dest_register(self) -> u32 {
+        self.0.bits(12, 6)
+    }
+    /// Per destination channel, 3 bits: 0-3 x/y/z/w, 4 = 0, 5 = 1, 7 = keep
+    pub fn dest_swizzle(self) -> u32 {
+        self.0.bits(32, 12)
+    }
+    pub fn predicate_select(self) -> bool {
+        self.0.bit(32 + 31)
+    }
+    pub fn predicate_condition(self) -> bool {
+        self.0.bit(64 + 31)
+    }
+
+    // Vertex fetch (`instr_fetch_vtx_t`)
+    /// Fetch constant slot: index × 3 + select (two words each)
+    pub fn vertex_constant(self) -> u32 {
+        self.0.bits(20, 5) * 3 + self.0.bits(25, 2)
+    }
+    pub fn vertex_source_swizzle(self) -> u32 {
+        self.0.bits(30, 2)
+    }
+    pub fn vertex_signed(self) -> bool {
+        self.0.bit(32 + 12)
+    }
+    /// Values as integers (else normalized to [0, 1] / [-1, 1])
+    pub fn vertex_integer(self) -> bool {
+        self.0.bit(32 + 13)
+    }
+    pub fn vertex_format(self) -> u32 {
+        self.0.bits(32 + 16, 6)
+    }
+    pub fn vertex_exponent_adjust(self) -> i32 {
+        ((self.0.bits(32 + 24, 6) << 26) as i32) >> 26
+    }
+    /// Stride in words
+    pub fn vertex_stride(self) -> u32 {
+        self.0.bits(64, 8)
+    }
+    /// Offset in words
+    pub fn vertex_offset(self) -> u32 {
+        self.0.bits(64 + 8, 22)
+    }
+
+    // Texture fetch (`instr_fetch_tex_t`)
+    pub fn texture_constant(self) -> u32 {
+        self.0.bits(20, 5)
+    }
+    /// Three source channels, 2 bits each
+    pub fn texture_source_swizzle(self) -> u32 {
+        self.0.bits(26, 6)
+    }
+    pub fn texture_unnormalized(self) -> bool {
+        self.0.bit(25)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cf_pairs_split_at_bit_48() {
+        // EXEC_END ADDR(5) CNT(0) in the second half: opcode 2 at bit 48 + 44
+        let slot = Slot(2u128 << (48 + 44) | 5u128 << 48 | (1u128 << 44) | 3);
+        let [first, second] = cf_pair(slot);
+        assert_eq!(first.opcode(), CfOpcode::Exec);
+        assert_eq!(first.exec_address(), 3);
+        assert_eq!(second.opcode(), CfOpcode::ExecEnd);
+        assert_eq!(second.exec_address(), 5);
+    }
+
+    #[test]
+    fn swizzles_are_relative_to_the_channel() {
+        // swizzle 0 reads xyzw
+        let source = AluSource {
+            index: 0,
+            temporary: true,
+            swizzle: 0,
+            negate: false,
+            absolute: false,
+        };
+        assert_eq!(source.channels(), [0, 1, 2, 3]);
+        // every channel reads x: offsets 0, 3, 2, 1
+        let broadcast = AluSource {
+            swizzle: 0b01_10_11_00,
+            ..source
+        };
+        assert_eq!(broadcast.channels(), [0, 0, 0, 0]);
+    }
+}

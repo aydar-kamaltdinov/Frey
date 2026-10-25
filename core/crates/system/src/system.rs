@@ -1,9 +1,9 @@
 //! One running title: memory, kernel state and the guest threads, run by the scheduler.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use frey_cpu::interpreter::{Exit, Interpreter};
+use frey_cpu::jit::Jit;
 use frey_cpu::memory::Memory;
 use frey_cpu::state::ThreadState;
 use frey_formats::xex::Xex;
@@ -12,7 +12,7 @@ use crate::hle::{self, Call, Failure, Outcome};
 use crate::kernel::objects::{self, ObjectType};
 use crate::kernel::scheduler::{GuestThread, ThreadStatus};
 use crate::kernel::thread_block::ThreadBlock;
-use crate::kernel::Kernel;
+use crate::kernel::{graphics, Kernel};
 use crate::loader::{self, Import, LoadError, LoadedImage, BLR, SC};
 use crate::memory::GuestMemory;
 use crate::system_data::SystemData;
@@ -54,6 +54,13 @@ pub enum Stop {
     Deadlock,
 }
 
+/// One imported function, resolved at load.
+pub struct ImportSlot {
+    pub import: Import,
+    pub function: Option<hle::Function>,
+    pub calls: u64,
+}
+
 /// What happened to the running thread after an import call.
 enum AfterCall {
     Continue,
@@ -66,11 +73,22 @@ pub struct System {
     pub data: SystemData,
     pub image: LoadedImage,
     pub kernel: Kernel,
-    interpreter: Interpreter,
+    /// The CPU: the JIT, or the interpreter where it is unavailable (`FREY_INTERPRETER=1`)
+    cpu: Jit<GuestMemory>,
     /// How many times each import was called
-    pub import_calls: BTreeMap<String, u64>,
+    /// Every imported function, resolved once at load: (import, implementation, calls)
+    pub imports: Vec<ImportSlot>,
+    /// Thunk address → index in `imports` (the per-call lookup)
+    import_by_site: crate::address_map::AddressMap<usize>,
     pub retired_instructions: u64,
+    /// Samples of (thread id, pc at the end of a quantum), counted: a cheap profile
+    pub samples: std::collections::HashMap<(u32, u32), u64>,
+    /// Debugging: an import whose calls are logged with their arguments (env `FREY_TRACE_IMPORT`)
+    trace_import: Option<String>,
 }
+
+/// Calls logged per traced import
+const TRACE_LIMIT: u64 = 100_000;
 
 /// Creates a guest thread object (KTHREAD with its header, stack, PCR) ready to run `pc`.
 pub fn create_thread(
@@ -122,10 +140,11 @@ impl System {
         disc: Option<std::sync::Arc<dyn frey_formats::volume::Volume>>,
     ) -> Result<Self, LoadError> {
         let mut memory = GuestMemory::new();
+        crate::kernel::video::initialize_display_registers(&mut memory.gpu_registers);
         let mut data = SystemData::default();
         let image = loader::load(xex, &mut memory, &mut data)?;
 
-        let exit_stub = data.allocate(&mut memory, 8)?;
+        let exit_stub = data.allocate_code(&mut memory, 8)?;
         memory.write_u32(exit_stub, SC)?;
         memory.write_u32(exit_stub + 4, BLR)?;
 
@@ -139,6 +158,7 @@ impl System {
                 .unwrap_or_default(),
             ..Kernel::default()
         };
+        kernel.variables = crate::kernel::variables::initialize(&image, &mut memory)?;
         create_thread(
             &mut memory,
             &mut data,
@@ -149,19 +169,39 @@ impl System {
             false,
         )?;
 
+        let mut imports = Vec::new();
+        let mut import_by_site = crate::address_map::AddressMap::default();
+        for (&site, import) in &image.thunks {
+            let function = import
+                .name
+                .and_then(|name| hle::find(&import.library, name));
+            import_by_site.insert(site, imports.len());
+            imports.push(ImportSlot {
+                import: import.clone(),
+                function,
+                calls: 0,
+            });
+        }
         Ok(Self {
             memory,
             data,
             image,
             kernel,
-            interpreter: Interpreter::new(),
-            import_calls: BTreeMap::new(),
+            cpu: Jit::new(),
+            imports,
+            import_by_site,
             retired_instructions: 0,
+            trace_import: std::env::var("FREY_TRACE_IMPORT").ok(),
+            samples: std::collections::HashMap::new(),
         })
     }
 
-    pub fn interpreter(&self) -> &Interpreter {
-        &self.interpreter
+    pub fn interpreter(&self) -> &Interpreter<GuestMemory> {
+        self.cpu.interpreter()
+    }
+
+    pub fn cpu(&self) -> &Jit<GuestMemory> {
+        &self.cpu
     }
 
     /// The title's first thread.
@@ -176,7 +216,15 @@ impl System {
             if steps >= max_steps {
                 return Stop::StepLimit;
             }
+            self.kernel.clock.refresh();
             let now = self.kernel.clock.system_time();
+            if let Err(fault) = self.service_graphics(now) {
+                return Stop::Cpu {
+                    exit: Exit::MemoryFault(fault),
+                    pc: 0,
+                    thread: 0,
+                };
+            }
             let woken = self
                 .kernel
                 .timers
@@ -212,6 +260,47 @@ impl System {
         }
     }
 
+    /// Runs the GPU command processor and queues interrupts (CP packets, vertical blanks).
+    fn service_graphics(&mut self, now: u64) -> Result<(), frey_cpu::memory::MemoryFault> {
+        if let Some(bundle) = self.kernel.variables.time_stamp_bundle {
+            let since_boot = self.kernel.clock.interrupt_time();
+            crate::kernel::variables::refresh_time_stamp(
+                &mut self.memory,
+                bundle,
+                since_boot,
+                now,
+            )?;
+        }
+        let graphics = &mut self.kernel.graphics;
+        let progress = graphics.processor.process(&mut self.memory);
+        // Where the command processor waits, for reports
+        let key = match progress {
+            frey_gpu::command_processor::Progress::Idle => "idle (ring empty)".to_string(),
+            frey_gpu::command_processor::Progress::Waiting => {
+                graphics.processor.waiting_on.clone().unwrap_or_default()
+            }
+        };
+        *graphics.processor_states.entry(key).or_default() += 1;
+        for _ in graphics.processor.take_interrupts() {
+            graphics
+                .pending
+                .push_back(graphics::SOURCE_COMMAND_PROCESSOR);
+        }
+        if graphics.interrupt_callback.is_some() && now >= graphics.next_vblank {
+            graphics.pending.push_back(graphics::SOURCE_VBLANK);
+            graphics.vblanks += 1;
+            let period = match graphics.vblank_ticks {
+                0 => graphics::VBLANK_TICKS,
+                ticks => ticks,
+            };
+            graphics.next_vblank = (graphics.next_vblank + period).max(now);
+        }
+        if !graphics.pending.is_empty() && graphics.interrupt_event != 0 {
+            objects::set_signal_state(&mut self.memory, graphics.interrupt_event, 1)?;
+        }
+        Ok(())
+    }
+
     /// Runs thread `index` for up to `budget` instructions.
     fn run_thread(&mut self, index: usize, budget: u64) -> (u64, Option<Stop>) {
         let mut state = std::mem::take(&mut self.kernel.scheduler.threads[index].state);
@@ -221,10 +310,17 @@ impl System {
         let mut stop = None;
         let mut steps = 0;
         while steps < budget {
-            steps += 1;
-            let Some(exit) = self.interpreter.step(&mut state, &mut self.memory) else {
-                continue;
+            let (ran, exit) = self.cpu.run(&mut state, &mut self.memory, budget - steps);
+            steps += ran;
+            let Some(exit) = exit else {
+                break;
             };
+            if !exit.after_instruction() {
+                steps += 1;
+            }
+            if exit == Exit::Yield {
+                break;
+            }
             let Exit::SystemCall { .. } = exit else {
                 stop = Some(Stop::Cpu {
                     exit,
@@ -249,6 +345,9 @@ impl System {
             }
         }
         self.retired_instructions += state.retired_instructions - before;
+        // Weighted by the instructions of the quantum: where time goes, not where quanta end
+        *self.samples.entry((thread_id, state.pc)).or_default() +=
+            state.retired_instructions - before;
         self.kernel.scheduler.threads[index].state = state;
         (steps, stop)
     }
@@ -273,26 +372,39 @@ impl System {
         if let Some(function) = self.kernel.internal_calls.get(&call_site).copied() {
             return self.finish_call(index, state, call_site, None, function);
         }
-        let Some(import) = self.image.thunks.get(&call_site).cloned() else {
+        let Some(&slot) = self.import_by_site.get(&call_site) else {
             return AfterCall::Stop(Stop::Cpu {
                 exit: Exit::SystemCall { level: 0 },
                 pc: call_site,
                 thread: thread_id,
             });
         };
-        *self.import_calls.entry(import.display_name()).or_default() += 1;
-        let function = import
-            .name
-            .and_then(|name| hle::find(&import.library, name));
+        let entry = &mut self.imports[slot];
+        entry.calls += 1;
+        let (calls, function) = (entry.calls, entry.function);
+        if self.trace_import.is_some()
+            && self.trace_import.as_deref() == self.imports[slot].import.name
+            && calls <= TRACE_LIMIT
+        {
+            let name = self.imports[slot].import.display_name();
+            self.kernel.log.push(format!(
+                "trace {name}: thread {thread_id} r3-r6 {:08X} {:08X} {:08X} {:08X} lr {:08X}",
+                state.gpr[3] as u32,
+                state.gpr[4] as u32,
+                state.gpr[5] as u32,
+                state.gpr[6] as u32,
+                state.lr as u32
+            ));
+        }
         let Some(function) = function else {
             return AfterCall::Stop(Stop::UnimplementedImport {
                 arguments: std::array::from_fn(|i| state.gpr[3 + i]),
                 caller: state.lr as u32,
-                import,
+                import: self.imports[slot].import.clone(),
                 thread: thread_id,
             });
         };
-        self.finish_call(index, state, call_site, Some(import), function)
+        self.finish_call(index, state, call_site, Some(slot), function)
     }
 
     /// Calls `function` for thread `index` and applies its outcome; `import` names it in stops.
@@ -301,15 +413,19 @@ impl System {
         index: usize,
         state: &mut ThreadState,
         call_site: u32,
-        import: Option<Import>,
+        slot: Option<usize>,
         function: hle::Function,
     ) -> AfterCall {
         let thread_id = self.kernel.scheduler.threads[index].block.id;
-        let import = import.unwrap_or_else(|| Import {
-            library: "system".into(),
-            ordinal: 0,
-            name: Some("internal call"),
-        });
+        // Only failures need the import's description; it is cloned there, not per call
+        let describe = |imports: &[ImportSlot]| {
+            slot.map(|slot| imports[slot].import.clone())
+                .unwrap_or_else(|| Import {
+                    library: "system".into(),
+                    ordinal: 0,
+                    name: Some("internal call"),
+                })
+        };
         let mut call = Call {
             state,
             memory: &mut self.memory,
@@ -327,6 +443,13 @@ impl System {
                 state.gpr[3] = value;
                 AfterCall::EndQuantum
             }
+            Ok(Outcome::TailCall { target, arguments }) => {
+                state.pc = target;
+                for (index, value) in arguments.iter().enumerate() {
+                    state.gpr[3 + index] = *value;
+                }
+                AfterCall::Continue
+            }
             Ok(Outcome::Retry) => {
                 state.pc = call_site;
                 AfterCall::EndQuantum
@@ -340,12 +463,12 @@ impl System {
                 None => AfterCall::EndQuantum,
             },
             Err(Failure::Memory(fault)) => AfterCall::Stop(Stop::ImportFailed {
-                import,
+                import: describe(&self.imports),
                 reason: format!("guest memory fault at {:08X}", fault.address),
                 thread: thread_id,
             }),
             Err(Failure::Unsupported(reason)) => AfterCall::Stop(Stop::ImportFailed {
-                import,
+                import: describe(&self.imports),
                 reason,
                 thread: thread_id,
             }),

@@ -10,7 +10,9 @@
 //! | 0xC0000000-0xDFFFFFFF | physical memory, 16 MiB pages |
 //! | 0xE0000000-0xFFFFFFFF | physical memory, 4 KiB pages |
 //!
-//! The three physical windows show the same 512 MiB of RAM (address & 0x1FFFFFFF).
+//! The three physical windows show the same 512 MiB of RAM (address & 0x1FFFFFFF), except that
+//! the 4 KiB window is shifted by one page: physical = (address & 0x1FFFFFFF) + 0x1000. NFS
+//! computes exactly that before VdEnableRingBufferRPtrWriteBack (82598450-82598464).
 
 /// Console RAM shared by CPU and GPU
 pub const PHYSICAL_SIZE: usize = 512 * 1024 * 1024;
@@ -36,3 +38,29 @@ pub const SIZE_64K: u32 = 0x1_0000;
 /// the top of the 4 KiB image range, away from title images at 0x82000000.
 pub const SYSTEM_DATA_BASE: u32 = 0x9F00_0000;
 pub const SYSTEM_DATA_END: u32 = 0xA000_0000;
+
+/// GPU registers as titles see them (byte offset = register number x 4); MMIO, not RAM
+pub const GPU_REGISTERS_BASE: u32 = 0x7FC8_0000;
+pub const GPU_REGISTERS_SIZE: u32 = 0x2_0000;
+
+/// The 4 KiB physical window sees physical memory one page higher
+pub const PHYSICAL_4K_OFFSET: u32 = 0x1000;
+
+/// Physical address of an address in one of the physical windows.
+pub const fn window_to_physical(address: u32) -> u32 {
+    let physical = address & PHYSICAL_MASK;
+    if address >= PHYSICAL_4K_BASE {
+        (physical + PHYSICAL_4K_OFFSET) & PHYSICAL_MASK
+    } else {
+        physical
+    }
+}
+
+/// Address in the window `window_base` that shows `physical`.
+pub const fn physical_to_window(physical: u32, window_base: u32) -> u32 {
+    if window_base == PHYSICAL_4K_BASE {
+        window_base | ((physical.wrapping_sub(PHYSICAL_4K_OFFSET)) & PHYSICAL_MASK)
+    } else {
+        window_base | (physical & PHYSICAL_MASK)
+    }
+}

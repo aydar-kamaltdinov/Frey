@@ -11,6 +11,8 @@ pub mod status;
 mod xam;
 mod xboxkrnl;
 
+pub(crate) use xboxkrnl::critical_section::initialize_section as critical_section_initialize;
+
 use frey_cpu::memory::MemoryFault;
 use frey_cpu::state::ThreadState;
 
@@ -58,6 +60,8 @@ pub enum Outcome {
     Wait(crate::kernel::scheduler::Wait),
     /// Return `value` and let other threads run
     Yield(u64),
+    /// Continue in guest code at `target` with these arguments (r3...); it returns to the caller
+    TailCall { target: u32, arguments: Vec<u64> },
     /// Run the call again on the thread's next quantum (a lock another thread holds)
     Retry,
     /// The calling thread ends with this exit code

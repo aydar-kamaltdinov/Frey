@@ -19,6 +19,7 @@ pub mod error;
 pub mod game;
 pub mod path;
 pub mod pe;
+pub mod png;
 pub mod storage;
 pub mod volume;
 pub mod xcontent;

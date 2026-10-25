@@ -1,0 +1,63 @@
+//! What the command processor hands a renderer: every draw packet with the shaders loaded at
+//! the time; the registers and memory through the bus. Renderers live outside this crate
+//! (`frey-vulkan`); without one, draws are counted and dropped.
+
+use crate::bus::GpuBus;
+
+/// One draw packet.
+pub struct Draw<'a> {
+    pub opcode: u8,
+    /// VGT_DRAW_INITIATOR: primitive type 0-5, source select 6-7, index size 11, count 16-31
+    pub initiator: u32,
+    /// The packet's other words: DRAW_INDX index base and size; DRAW_INDX_2 inline indices
+    pub payload: &'a [u32],
+    pub vertex_shader: &'a [u32],
+    pub pixel_shader: &'a [u32],
+}
+
+impl Draw<'_> {
+    pub fn primitive(&self) -> u32 {
+        self.initiator & 0x3F
+    }
+
+    pub fn source_select(&self) -> u32 {
+        (self.initiator >> 6) & 0x3
+    }
+
+    pub fn count(&self) -> u32 {
+        self.initiator >> 16
+    }
+
+    /// 32-bit indices (else 16-bit)
+    pub fn index_32(&self) -> bool {
+        self.initiator & (1 << 11) != 0
+    }
+}
+
+pub trait Renderer {
+    /// Executes `draw`; an error names why it was dropped (reported once per reason).
+    fn draw(&mut self, bus: &mut dyn GpuBus, draw: &Draw) -> Result<(), String>;
+
+    /// The end of a frame (VdSwap marker): finish pending GPU work.
+    fn frame_end(&mut self, _bus: &mut dyn GpuBus) {}
+
+    /// The image a resolve wrote at `address` as RGBA8 (debug captures), if there is one.
+    fn capture(&mut self, _address: u32) -> Option<(u32, u32, Vec<u8>)> {
+        None
+    }
+
+    /// Every resolve output kept: (address, width, height, RGBA8) — debugging.
+    fn resolved_images(&mut self) -> Vec<(u32, u32, u32, Vec<u8>)> {
+        Vec::new()
+    }
+
+    /// Debug lines (draw descriptions)
+    fn log_lines(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Statistics for reports
+    fn report(&self) -> String {
+        String::new()
+    }
+}

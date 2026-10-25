@@ -5,34 +5,34 @@
 use super::lanes::{bytes, from_bytes};
 use crate::interpreter::Core;
 use crate::isa::fields::{ra, rb};
-use crate::memory::MemoryFault;
+use crate::memory::{Memory, MemoryFault};
 
 const VECTOR_BYTES: u32 = 16;
 const ALIGNMENT_MASK: u32 = !(VECTOR_BYTES - 1);
 
-impl Core<'_> {
+impl<M: Memory> Core<'_, M> {
     pub(super) fn vector_address(&self, word: u32) -> u32 {
         self.effective_address(self.gpr_or_zero(ra(word)).wrapping_add(self.gpr(rb(word))))
     }
 }
 
-pub fn load(core: &mut Core, address: u32) -> Result<u128, MemoryFault> {
+pub fn load<M: Memory>(core: &mut Core<M>, address: u32) -> Result<u128, MemoryFault> {
     core.memory.read_u128(address & ALIGNMENT_MASK)
 }
 
-pub fn store(core: &mut Core, address: u32, value: u128) -> Result<(), MemoryFault> {
+pub fn store<M: Memory>(core: &mut Core<M>, address: u32, value: u128) -> Result<(), MemoryFault> {
     core.memory.write_u128(address & ALIGNMENT_MASK, value)
 }
 
 /// lvebx/lvehx/lvewx: the element lands in its own position; the other elements are undefined,
 /// so the whole aligned block is loaded.
-pub fn load_element(core: &mut Core, address: u32) -> Result<u128, MemoryFault> {
+pub fn load_element<M: Memory>(core: &mut Core<M>, address: u32) -> Result<u128, MemoryFault> {
     load(core, address)
 }
 
 /// stvebx/stvehx/stvewx: stores the element of `size` bytes at the address's position.
-pub fn store_element(
-    core: &mut Core,
+pub fn store_element<M: Memory>(
+    core: &mut Core<M>,
     address: u32,
     value: u128,
     size: u32,
@@ -59,7 +59,7 @@ pub fn shift_right_control(address: u32) -> u128 {
 }
 
 /// lvlx: the bytes from the address to the end of its block, at the left; zeros after.
-pub fn load_left(core: &mut Core, address: u32) -> Result<u128, MemoryFault> {
+pub fn load_left<M: Memory>(core: &mut Core<M>, address: u32) -> Result<u128, MemoryFault> {
     let offset = address % VECTOR_BYTES;
     let mut bytes = [0u8; 16];
     core.memory
@@ -68,7 +68,7 @@ pub fn load_left(core: &mut Core, address: u32) -> Result<u128, MemoryFault> {
 }
 
 /// lvrx: the bytes from the start of the block up to the address, at the right; zeros before.
-pub fn load_right(core: &mut Core, address: u32) -> Result<u128, MemoryFault> {
+pub fn load_right<M: Memory>(core: &mut Core<M>, address: u32) -> Result<u128, MemoryFault> {
     let offset = (address % VECTOR_BYTES) as usize;
     let mut bytes = [0u8; 16];
     if offset != 0 {
@@ -79,7 +79,11 @@ pub fn load_right(core: &mut Core, address: u32) -> Result<u128, MemoryFault> {
 }
 
 /// stvlx: the left bytes of the register, from the address to the end of its block.
-pub fn store_left(core: &mut Core, address: u32, value: u128) -> Result<(), MemoryFault> {
+pub fn store_left<M: Memory>(
+    core: &mut Core<M>,
+    address: u32,
+    value: u128,
+) -> Result<(), MemoryFault> {
     let offset = address % VECTOR_BYTES;
     let bytes = bytes(value);
     core.memory
@@ -87,7 +91,11 @@ pub fn store_left(core: &mut Core, address: u32, value: u128) -> Result<(), Memo
 }
 
 /// stvrx: the right bytes of the register, from the start of the block up to the address.
-pub fn store_right(core: &mut Core, address: u32, value: u128) -> Result<(), MemoryFault> {
+pub fn store_right<M: Memory>(
+    core: &mut Core<M>,
+    address: u32,
+    value: u128,
+) -> Result<(), MemoryFault> {
     let offset = (address % VECTOR_BYTES) as usize;
     if offset == 0 {
         return Ok(());

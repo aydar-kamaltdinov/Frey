@@ -65,8 +65,38 @@ pub fn nt_allocate_virtual_memory(call: &mut Call) -> Result<Outcome, Failure> {
     };
     call.memory.write_u32(base_pointer, base)?;
     call.memory.write_u32(size_pointer, size)?;
+    call.kernel
+        .virtual_memory
+        .set_protect(base, call.argument_u32(3));
     Ok(Outcome::Return(status::SUCCESS as u64))
 }
+
+/// MmQueryAddressProtect(address) → PAGE_* protection, 0 when unmapped. NFS (826A0340) tests
+/// PAGE_NOCACHE | PAGE_WRITECOMBINE to decide whether memory is cached.
+pub fn mm_query_address_protect(call: &mut Call) -> Result<Outcome, Failure> {
+    let address = call.argument_u32(0);
+    if !call.memory.is_mapped(address) {
+        return Ok(Outcome::Return(0));
+    }
+    let protect = call
+        .kernel
+        .physical_allocations
+        .range(..=address)
+        .next_back()
+        .filter(|(&start, (size, _))| address < start + size)
+        .map(|(_, (_, protect))| *protect)
+        .or_else(|| {
+            call.kernel
+                .virtual_memory
+                .region_of(address)
+                .map(|(_, region)| region.protect)
+        })
+        .unwrap_or(PAGE_READWRITE);
+    Ok(Outcome::Return(protect as u64))
+}
+
+/// PAGE_READWRITE (winnt.h)
+const PAGE_READWRITE: u32 = 0x04;
 
 pub fn nt_free_virtual_memory(call: &mut Call) -> Result<Outcome, Failure> {
     let base_pointer = call.argument_u32(0);

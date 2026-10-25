@@ -80,7 +80,7 @@ fn run(arguments: &[String]) -> Result<()> {
             _ => return Err(usage()),
         }
     }
-    let interpreter = Interpreter::new();
+    let interpreter = Interpreter::<frey_cpu::memory::FlatMemory>::new();
     let decoder = interpreter.decoder();
     if let Some(address) = at {
         return listing(decoder, &image, base, address, count);
@@ -116,7 +116,12 @@ fn listing(decoder: &Decoder, image: &[u8], base: u32, address: u32, count: usiz
     Ok(())
 }
 
-fn report(interpreter: &Interpreter, image: &[u8], base: u32, out: Option<&str>) -> Result<()> {
+fn report(
+    interpreter: &Interpreter<frey_cpu::memory::FlatMemory>,
+    image: &[u8],
+    base: u32,
+    out: Option<&str>,
+) -> Result<()> {
     let decoder = interpreter.decoder();
     let sections = pe::sections(image)?;
     let mut used: BTreeMap<&'static str, (u64, Source)> = BTreeMap::new();

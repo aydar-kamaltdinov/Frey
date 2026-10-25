@@ -10,7 +10,7 @@
 
 use super::{Core, ExecResult, Flow};
 use crate::isa::fields::{ds14, field, ra, rb, rt, simm16};
-use crate::memory::MemoryFault;
+use crate::memory::{Memory, MemoryFault};
 use crate::state::{cr, Reservation};
 
 /// lswi: NB = 0 means 32 bytes
@@ -25,7 +25,8 @@ enum Address {
     Indexed,
 }
 
-impl Core<'_> {
+impl<M: Memory> Core<'_, M> {
+    #[inline(always)]
     fn address(&self, word: u32, form: Address) -> u32 {
         let base = self.gpr_or_zero(ra(word));
         let offset = match form {
@@ -36,12 +37,13 @@ impl Core<'_> {
         self.effective_address(base.wrapping_add(offset))
     }
 
+    #[inline(always)]
     fn load(
         &mut self,
         word: u32,
         form: Address,
         update: bool,
-        read: fn(&mut Core, u32) -> Result<u64, MemoryFault>,
+        read: fn(&mut Core<M>, u32) -> Result<u64, MemoryFault>,
     ) -> ExecResult {
         let address = self.address(word, form);
         let value = read(self, address)?;
@@ -52,12 +54,13 @@ impl Core<'_> {
         Ok(Flow::Next)
     }
 
+    #[inline(always)]
     fn store(
         &mut self,
         word: u32,
         form: Address,
         update: bool,
-        write: fn(&mut Core, u32, u64) -> Result<(), MemoryFault>,
+        write: fn(&mut Core<M>, u32, u64) -> Result<(), MemoryFault>,
     ) -> ExecResult {
         let address = self.address(word, form);
         let value = self.gpr(rt(word));
@@ -71,71 +74,106 @@ impl Core<'_> {
 
 // Readers and writers by size
 
-fn read_byte(core: &mut Core, address: u32) -> Result<u64, MemoryFault> {
+#[inline(always)]
+fn read_byte<M: Memory>(core: &mut Core<M>, address: u32) -> Result<u64, MemoryFault> {
     core.memory.read_u8(address).map(u64::from)
 }
 
-fn read_half(core: &mut Core, address: u32) -> Result<u64, MemoryFault> {
+#[inline(always)]
+fn read_half<M: Memory>(core: &mut Core<M>, address: u32) -> Result<u64, MemoryFault> {
     core.memory.read_u16(address).map(u64::from)
 }
 
-fn read_half_signed(core: &mut Core, address: u32) -> Result<u64, MemoryFault> {
+#[inline(always)]
+fn read_half_signed<M: Memory>(core: &mut Core<M>, address: u32) -> Result<u64, MemoryFault> {
     core.memory
         .read_u16(address)
         .map(|v| v as i16 as i64 as u64)
 }
 
-fn read_word(core: &mut Core, address: u32) -> Result<u64, MemoryFault> {
+#[inline(always)]
+fn read_word<M: Memory>(core: &mut Core<M>, address: u32) -> Result<u64, MemoryFault> {
     core.memory.read_u32(address).map(u64::from)
 }
 
-fn read_word_signed(core: &mut Core, address: u32) -> Result<u64, MemoryFault> {
+#[inline(always)]
+fn read_word_signed<M: Memory>(core: &mut Core<M>, address: u32) -> Result<u64, MemoryFault> {
     core.memory
         .read_u32(address)
         .map(|v| v as i32 as i64 as u64)
 }
 
-fn read_doubleword(core: &mut Core, address: u32) -> Result<u64, MemoryFault> {
+#[inline(always)]
+fn read_doubleword<M: Memory>(core: &mut Core<M>, address: u32) -> Result<u64, MemoryFault> {
     core.memory.read_u64(address)
 }
 
-fn read_half_reversed(core: &mut Core, address: u32) -> Result<u64, MemoryFault> {
+#[inline(always)]
+fn read_half_reversed<M: Memory>(core: &mut Core<M>, address: u32) -> Result<u64, MemoryFault> {
     core.memory.read_u16(address).map(|v| v.swap_bytes() as u64)
 }
 
-fn read_word_reversed(core: &mut Core, address: u32) -> Result<u64, MemoryFault> {
+#[inline(always)]
+fn read_word_reversed<M: Memory>(core: &mut Core<M>, address: u32) -> Result<u64, MemoryFault> {
     core.memory.read_u32(address).map(|v| v.swap_bytes() as u64)
 }
 
-fn read_doubleword_reversed(core: &mut Core, address: u32) -> Result<u64, MemoryFault> {
+#[inline(always)]
+fn read_doubleword_reversed<M: Memory>(
+    core: &mut Core<M>,
+    address: u32,
+) -> Result<u64, MemoryFault> {
     core.memory.read_u64(address).map(u64::swap_bytes)
 }
 
-fn write_byte(core: &mut Core, address: u32, value: u64) -> Result<(), MemoryFault> {
+#[inline(always)]
+fn write_byte<M: Memory>(core: &mut Core<M>, address: u32, value: u64) -> Result<(), MemoryFault> {
     core.memory.write_u8(address, value as u8)
 }
 
-fn write_half(core: &mut Core, address: u32, value: u64) -> Result<(), MemoryFault> {
+#[inline(always)]
+fn write_half<M: Memory>(core: &mut Core<M>, address: u32, value: u64) -> Result<(), MemoryFault> {
     core.memory.write_u16(address, value as u16)
 }
 
-fn write_word(core: &mut Core, address: u32, value: u64) -> Result<(), MemoryFault> {
+#[inline(always)]
+fn write_word<M: Memory>(core: &mut Core<M>, address: u32, value: u64) -> Result<(), MemoryFault> {
     core.memory.write_u32(address, value as u32)
 }
 
-fn write_doubleword(core: &mut Core, address: u32, value: u64) -> Result<(), MemoryFault> {
+#[inline(always)]
+fn write_doubleword<M: Memory>(
+    core: &mut Core<M>,
+    address: u32,
+    value: u64,
+) -> Result<(), MemoryFault> {
     core.memory.write_u64(address, value)
 }
 
-fn write_half_reversed(core: &mut Core, address: u32, value: u64) -> Result<(), MemoryFault> {
+#[inline(always)]
+fn write_half_reversed<M: Memory>(
+    core: &mut Core<M>,
+    address: u32,
+    value: u64,
+) -> Result<(), MemoryFault> {
     core.memory.write_u16(address, (value as u16).swap_bytes())
 }
 
-fn write_word_reversed(core: &mut Core, address: u32, value: u64) -> Result<(), MemoryFault> {
+#[inline(always)]
+fn write_word_reversed<M: Memory>(
+    core: &mut Core<M>,
+    address: u32,
+    value: u64,
+) -> Result<(), MemoryFault> {
     core.memory.write_u32(address, (value as u32).swap_bytes())
 }
 
-fn write_doubleword_reversed(core: &mut Core, address: u32, value: u64) -> Result<(), MemoryFault> {
+#[inline(always)]
+fn write_doubleword_reversed<M: Memory>(
+    core: &mut Core<M>,
+    address: u32,
+    value: u64,
+) -> Result<(), MemoryFault> {
     core.memory.write_u64(address, value.swap_bytes())
 }
 
@@ -143,7 +181,7 @@ fn write_doubleword_reversed(core: &mut Core, address: u32, value: u64) -> Resul
 macro_rules! accesses {
     ($($kind:ident $name:ident => $form:ident, $update:literal, $access:ident;)*) => {
         $(
-            pub fn $name(core: &mut Core, word: u32) -> ExecResult {
+            pub fn $name<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
                 core.$kind(word, Address::$form, $update, $access)
             }
         )*
@@ -200,7 +238,7 @@ accesses! {
 
 // Multiple and string
 
-pub fn lmw(core: &mut Core, word: u32) -> ExecResult {
+pub fn lmw<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let mut address = core.address(word, Address::Displacement);
     for register in rt(word)..REGISTER_COUNT {
         let value = core.memory.read_u32(address)?;
@@ -210,7 +248,7 @@ pub fn lmw(core: &mut Core, word: u32) -> ExecResult {
     Ok(Flow::Next)
 }
 
-pub fn stmw(core: &mut Core, word: u32) -> ExecResult {
+pub fn stmw<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let mut address = core.address(word, Address::Displacement);
     for register in rt(word)..REGISTER_COUNT {
         core.memory.write_u32(address, core.gpr(register) as u32)?;
@@ -221,7 +259,7 @@ pub fn stmw(core: &mut Core, word: u32) -> ExecResult {
 
 /// Loads `count` bytes into consecutive registers, 4 per register, high byte first; the last
 /// register is padded with zeros. Registers wrap from r31 to r0.
-fn load_string(core: &mut Core, word: u32, address: u32, count: u32) -> ExecResult {
+fn load_string<M: Memory>(core: &mut Core<M>, word: u32, address: u32, count: u32) -> ExecResult {
     let mut register = rt(word);
     let mut value = 0u64;
     for index in 0..count {
@@ -237,7 +275,7 @@ fn load_string(core: &mut Core, word: u32, address: u32, count: u32) -> ExecResu
     Ok(Flow::Next)
 }
 
-fn store_string(core: &mut Core, word: u32, address: u32, count: u32) -> ExecResult {
+fn store_string<M: Memory>(core: &mut Core<M>, word: u32, address: u32, count: u32) -> ExecResult {
     let mut register = rt(word);
     for index in 0..count {
         let position = index % 4;
@@ -257,29 +295,29 @@ fn immediate_count(word: u32) -> u32 {
     }
 }
 
-pub fn lswi(core: &mut Core, word: u32) -> ExecResult {
+pub fn lswi<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let address = core.effective_address(core.gpr_or_zero(ra(word)));
     load_string(core, word, address, immediate_count(word))
 }
 
-pub fn lswx(core: &mut Core, word: u32) -> ExecResult {
+pub fn lswx<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let address = core.address(word, Address::Indexed);
     load_string(core, word, address, core.state.xer.byte_count as u32)
 }
 
-pub fn stswi(core: &mut Core, word: u32) -> ExecResult {
+pub fn stswi<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let address = core.effective_address(core.gpr_or_zero(ra(word)));
     store_string(core, word, address, immediate_count(word))
 }
 
-pub fn stswx(core: &mut Core, word: u32) -> ExecResult {
+pub fn stswx<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let address = core.address(word, Address::Indexed);
     store_string(core, word, address, core.state.xer.byte_count as u32)
 }
 
 // Reservations
 
-fn load_reserved(core: &mut Core, word: u32, size: usize) -> ExecResult {
+fn load_reserved<M: Memory>(core: &mut Core<M>, word: u32, size: usize) -> ExecResult {
     let address = core.address(word, Address::Indexed);
     let value = match size {
         4 => core.memory.read_u32(address)? as u64,
@@ -294,7 +332,7 @@ fn load_reserved(core: &mut Core, word: u32, size: usize) -> ExecResult {
     Ok(Flow::Next)
 }
 
-fn store_conditional(core: &mut Core, word: u32, size: usize) -> ExecResult {
+fn store_conditional<M: Memory>(core: &mut Core<M>, word: u32, size: usize) -> ExecResult {
     let address = core.address(word, Address::Indexed);
     let value = core.gpr(rt(word));
     let stored = match core.state.reservation.take() {
@@ -317,18 +355,18 @@ fn store_conditional(core: &mut Core, word: u32, size: usize) -> ExecResult {
     Ok(Flow::Next)
 }
 
-pub fn lwarx(core: &mut Core, word: u32) -> ExecResult {
+pub fn lwarx<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     load_reserved(core, word, 4)
 }
 
-pub fn ldarx(core: &mut Core, word: u32) -> ExecResult {
+pub fn ldarx<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     load_reserved(core, word, 8)
 }
 
-pub fn stwcx(core: &mut Core, word: u32) -> ExecResult {
+pub fn stwcx<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     store_conditional(core, word, 4)
 }
 
-pub fn stdcx(core: &mut Core, word: u32) -> ExecResult {
+pub fn stdcx<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     store_conditional(core, word, 8)
 }

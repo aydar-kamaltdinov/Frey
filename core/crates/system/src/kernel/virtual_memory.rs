@@ -42,6 +42,8 @@ impl PageSize {
 pub struct Region {
     pub size: u32,
     pub page_size: PageSize,
+    /// Page protection given at allocation (PAGE_* flags)
+    pub protect: u32,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -73,7 +75,14 @@ impl VirtualMemory {
             if self.overlaps(base, end) {
                 return Err(VirtualError::Conflict);
             }
-            self.regions.insert(base, Region { size, page_size });
+            self.regions.insert(
+                base,
+                Region {
+                    size,
+                    page_size,
+                    protect: 0,
+                },
+            );
             return Ok(base);
         }
         let (low, high) = page_size.range();
@@ -83,7 +92,14 @@ impl VirtualMemory {
             self.find_from_bottom(low, high, size)
         }
         .ok_or(VirtualError::NoSpace)?;
-        self.regions.insert(base, Region { size, page_size });
+        self.regions.insert(
+            base,
+            Region {
+                size,
+                page_size,
+                protect: 0,
+            },
+        );
         Ok(base)
     }
 
@@ -118,6 +134,15 @@ impl VirtualMemory {
         }
         let base = gap_end.checked_sub(size)? & !(SIZE_64K - 1);
         (base >= low).then_some(base)
+    }
+
+    /// Records the protection of the reservation containing `address`.
+    pub fn set_protect(&mut self, address: u32, protect: u32) {
+        if let Some((start, _)) = self.region_of(address) {
+            if let Some(region) = self.regions.get_mut(&start) {
+                region.protect = protect;
+            }
+        }
     }
 
     /// Bytes reserved by all regions

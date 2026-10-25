@@ -8,6 +8,7 @@
 use super::arithmetic::add;
 use super::{Core, ExecResult, Exit, Flow};
 use crate::isa::fields::{bit21, bit31, crfd, ra, rb, rt, simm16, uimm16};
+use crate::memory::Memory;
 use crate::state::cr;
 
 /// Compare L field (IBM bit 10): doubleword compare
@@ -27,7 +28,7 @@ enum Addend {
     AllOnes,
 }
 
-impl Core<'_> {
+impl<M: Memory> Core<'_, M> {
     fn finish(&mut self, word: u32, value: u64) -> ExecResult {
         self.set_gpr(rt(word), value);
         if bit31(word) {
@@ -114,13 +115,13 @@ enum CarryIn {
 
 // Immediate arithmetic
 
-pub fn addi(core: &mut Core, word: u32) -> ExecResult {
+pub fn addi<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let value = core.gpr_or_zero(ra(word)).wrapping_add(simm16(word) as u64);
     core.set_gpr(rt(word), value);
     Ok(Flow::Next)
 }
 
-pub fn addis(core: &mut Core, word: u32) -> ExecResult {
+pub fn addis<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let value = core
         .gpr_or_zero(ra(word))
         .wrapping_add((simm16(word) << 16) as u64);
@@ -128,7 +129,7 @@ pub fn addis(core: &mut Core, word: u32) -> ExecResult {
     Ok(Flow::Next)
 }
 
-fn add_immediate_carrying(core: &mut Core, word: u32, record: bool) -> ExecResult {
+fn add_immediate_carrying<M: Memory>(core: &mut Core<M>, word: u32, record: bool) -> ExecResult {
     let sum = add(
         core.gpr(ra(word)),
         simm16(word) as u64,
@@ -143,15 +144,15 @@ fn add_immediate_carrying(core: &mut Core, word: u32, record: bool) -> ExecResul
     Ok(Flow::Next)
 }
 
-pub fn addic(core: &mut Core, word: u32) -> ExecResult {
+pub fn addic<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     add_immediate_carrying(core, word, false)
 }
 
-pub fn addic_record(core: &mut Core, word: u32) -> ExecResult {
+pub fn addic_record<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     add_immediate_carrying(core, word, true)
 }
 
-pub fn subfic(core: &mut Core, word: u32) -> ExecResult {
+pub fn subfic<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let sum = add(
         !core.gpr(ra(word)),
         simm16(word) as u64,
@@ -163,7 +164,7 @@ pub fn subfic(core: &mut Core, word: u32) -> ExecResult {
     Ok(Flow::Next)
 }
 
-pub fn mulli(core: &mut Core, word: u32) -> ExecResult {
+pub fn mulli<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let value = (core.gpr(ra(word)) as i64).wrapping_mul(simm16(word));
     core.set_gpr(rt(word), value as u64);
     Ok(Flow::Next)
@@ -171,51 +172,51 @@ pub fn mulli(core: &mut Core, word: u32) -> ExecResult {
 
 // XO-form arithmetic
 
-pub fn add_(core: &mut Core, word: u32) -> ExecResult {
+pub fn add_<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     core.add_form(word, false, Addend::Register, CarryIn::Zero, false)
 }
 
-pub fn addc(core: &mut Core, word: u32) -> ExecResult {
+pub fn addc<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     core.add_form(word, false, Addend::Register, CarryIn::Zero, true)
 }
 
-pub fn adde(core: &mut Core, word: u32) -> ExecResult {
+pub fn adde<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     core.add_form(word, false, Addend::Register, CarryIn::Xer, true)
 }
 
-pub fn addme(core: &mut Core, word: u32) -> ExecResult {
+pub fn addme<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     core.add_form(word, false, Addend::AllOnes, CarryIn::Xer, true)
 }
 
-pub fn addze(core: &mut Core, word: u32) -> ExecResult {
+pub fn addze<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     core.add_form(word, false, Addend::Zero, CarryIn::Xer, true)
 }
 
-pub fn subf(core: &mut Core, word: u32) -> ExecResult {
+pub fn subf<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     core.add_form(word, true, Addend::Register, CarryIn::One, false)
 }
 
-pub fn subfc(core: &mut Core, word: u32) -> ExecResult {
+pub fn subfc<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     core.add_form(word, true, Addend::Register, CarryIn::One, true)
 }
 
-pub fn subfe(core: &mut Core, word: u32) -> ExecResult {
+pub fn subfe<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     core.add_form(word, true, Addend::Register, CarryIn::Xer, true)
 }
 
-pub fn subfme(core: &mut Core, word: u32) -> ExecResult {
+pub fn subfme<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     core.add_form(word, true, Addend::AllOnes, CarryIn::Xer, true)
 }
 
-pub fn subfze(core: &mut Core, word: u32) -> ExecResult {
+pub fn subfze<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     core.add_form(word, true, Addend::Zero, CarryIn::Xer, true)
 }
 
-pub fn neg(core: &mut Core, word: u32) -> ExecResult {
+pub fn neg<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     core.add_form(word, true, Addend::Zero, CarryIn::One, false)
 }
 
-pub fn mullw(core: &mut Core, word: u32) -> ExecResult {
+pub fn mullw<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let a = core.gpr(ra(word)) as i32 as i64;
     let b = core.gpr(rb(word)) as i32 as i64;
     let product = a * b;
@@ -225,7 +226,7 @@ pub fn mullw(core: &mut Core, word: u32) -> ExecResult {
     core.finish(word, product as u64)
 }
 
-pub fn mulld(core: &mut Core, word: u32) -> ExecResult {
+pub fn mulld<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let a = core.gpr(ra(word)) as i64;
     let b = core.gpr(rb(word)) as i64;
     let (product, overflow) = a.overflowing_mul(b);
@@ -235,31 +236,31 @@ pub fn mulld(core: &mut Core, word: u32) -> ExecResult {
     core.finish(word, product as u64)
 }
 
-pub fn mulhw(core: &mut Core, word: u32) -> ExecResult {
+pub fn mulhw<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let a = core.gpr(ra(word)) as i32 as i64;
     let b = core.gpr(rb(word)) as i32 as i64;
     core.finish(word, ((a * b) >> 32) as i32 as i64 as u64)
 }
 
-pub fn mulhwu(core: &mut Core, word: u32) -> ExecResult {
+pub fn mulhwu<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let a = core.gpr(ra(word)) as u32 as u64;
     let b = core.gpr(rb(word)) as u32 as u64;
     core.finish(word, (a * b) >> 32)
 }
 
-pub fn mulhd(core: &mut Core, word: u32) -> ExecResult {
+pub fn mulhd<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let a = core.gpr(ra(word)) as i64 as i128;
     let b = core.gpr(rb(word)) as i64 as i128;
     core.finish(word, ((a * b) >> 64) as u64)
 }
 
-pub fn mulhdu(core: &mut Core, word: u32) -> ExecResult {
+pub fn mulhdu<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let a = core.gpr(ra(word)) as u128;
     let b = core.gpr(rb(word)) as u128;
     core.finish(word, ((a * b) >> 64) as u64)
 }
 
-pub fn divw(core: &mut Core, word: u32) -> ExecResult {
+pub fn divw<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let a = core.gpr(ra(word)) as i32;
     let b = core.gpr(rb(word)) as i32;
     let quotient = a.checked_div(b);
@@ -269,7 +270,7 @@ pub fn divw(core: &mut Core, word: u32) -> ExecResult {
     core.finish(word, quotient.unwrap_or(0) as u32 as u64)
 }
 
-pub fn divwu(core: &mut Core, word: u32) -> ExecResult {
+pub fn divwu<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let a = core.gpr(ra(word)) as u32;
     let b = core.gpr(rb(word)) as u32;
     let quotient = a.checked_div(b);
@@ -279,7 +280,7 @@ pub fn divwu(core: &mut Core, word: u32) -> ExecResult {
     core.finish(word, quotient.unwrap_or(0) as u64)
 }
 
-pub fn divd(core: &mut Core, word: u32) -> ExecResult {
+pub fn divd<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let a = core.gpr(ra(word)) as i64;
     let b = core.gpr(rb(word)) as i64;
     let quotient = a.checked_div(b);
@@ -289,7 +290,7 @@ pub fn divd(core: &mut Core, word: u32) -> ExecResult {
     core.finish(word, quotient.unwrap_or(0) as u64)
 }
 
-pub fn divdu(core: &mut Core, word: u32) -> ExecResult {
+pub fn divdu<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let a = core.gpr(ra(word));
     let b = core.gpr(rb(word));
     let quotient = a.checked_div(b);
@@ -301,25 +302,25 @@ pub fn divdu(core: &mut Core, word: u32) -> ExecResult {
 
 // Compare
 
-pub fn cmpi(core: &mut Core, word: u32) -> ExecResult {
+pub fn cmpi<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     core.compare(word, core.gpr(ra(word)), simm16(word) as u64, true)
 }
 
-pub fn cmpli(core: &mut Core, word: u32) -> ExecResult {
+pub fn cmpli<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     core.compare(word, core.gpr(ra(word)), uimm16(word), false)
 }
 
-pub fn cmp(core: &mut Core, word: u32) -> ExecResult {
+pub fn cmp<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     core.compare(word, core.gpr(ra(word)), core.gpr(rb(word)), true)
 }
 
-pub fn cmpl(core: &mut Core, word: u32) -> ExecResult {
+pub fn cmpl<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     core.compare(word, core.gpr(ra(word)), core.gpr(rb(word)), false)
 }
 
 // Trap
 
-pub fn twi(core: &mut Core, word: u32) -> ExecResult {
+pub fn twi<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     core.trap(
         word,
         core.gpr(ra(word)) as i32 as i64,
@@ -327,11 +328,11 @@ pub fn twi(core: &mut Core, word: u32) -> ExecResult {
     )
 }
 
-pub fn tdi(core: &mut Core, word: u32) -> ExecResult {
+pub fn tdi<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     core.trap(word, core.gpr(ra(word)) as i64, simm16(word))
 }
 
-pub fn tw(core: &mut Core, word: u32) -> ExecResult {
+pub fn tw<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     core.trap(
         word,
         core.gpr(ra(word)) as i32 as i64,
@@ -339,28 +340,28 @@ pub fn tw(core: &mut Core, word: u32) -> ExecResult {
     )
 }
 
-pub fn td(core: &mut Core, word: u32) -> ExecResult {
+pub fn td<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     core.trap(word, core.gpr(ra(word)) as i64, core.gpr(rb(word)) as i64)
 }
 
 // Logical, immediate (RA from RS; andi./andis. always record)
 
-pub fn andi_record(core: &mut Core, word: u32) -> ExecResult {
+pub fn andi_record<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let value = core.gpr(rt(word)) & uimm16(word);
     core.set_gpr(ra(word), value);
     core.record(value);
     Ok(Flow::Next)
 }
 
-pub fn andis_record(core: &mut Core, word: u32) -> ExecResult {
+pub fn andis_record<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let value = core.gpr(rt(word)) & (uimm16(word) << 16);
     core.set_gpr(ra(word), value);
     core.record(value);
     Ok(Flow::Next)
 }
 
-fn logical_immediate(
-    core: &mut Core,
+fn logical_immediate<M: Memory>(
+    core: &mut Core<M>,
     word: u32,
     operation: fn(u64, u64) -> u64,
     shift: u32,
@@ -370,88 +371,98 @@ fn logical_immediate(
     Ok(Flow::Next)
 }
 
-pub fn ori(core: &mut Core, word: u32) -> ExecResult {
+pub fn ori<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     logical_immediate(core, word, |a, b| a | b, 0)
 }
 
-pub fn oris(core: &mut Core, word: u32) -> ExecResult {
+pub fn oris<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     logical_immediate(core, word, |a, b| a | b, 16)
 }
 
-pub fn xori(core: &mut Core, word: u32) -> ExecResult {
+pub fn xori<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     logical_immediate(core, word, |a, b| a ^ b, 0)
 }
 
-pub fn xoris(core: &mut Core, word: u32) -> ExecResult {
+pub fn xoris<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     logical_immediate(core, word, |a, b| a ^ b, 16)
 }
 
 // Logical, register
 
-fn logical_register(core: &mut Core, word: u32, operation: fn(u64, u64) -> u64) -> ExecResult {
+fn logical_register<M: Memory>(
+    core: &mut Core<M>,
+    word: u32,
+    operation: fn(u64, u64) -> u64,
+) -> ExecResult {
     let value = operation(core.gpr(rt(word)), core.gpr(rb(word)));
     core.logical(word, value)
 }
 
-pub fn and(core: &mut Core, word: u32) -> ExecResult {
+pub fn and<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     logical_register(core, word, |s, b| s & b)
 }
 
-pub fn andc(core: &mut Core, word: u32) -> ExecResult {
+pub fn andc<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     logical_register(core, word, |s, b| s & !b)
 }
 
-pub fn or(core: &mut Core, word: u32) -> ExecResult {
+/// `or r31,r31,r31` (Rc = 0): the spin-wait priority hint, see [`Exit::Yield`]
+const YIELD_HINT: u32 = 0x7FFF_FB78;
+
+pub fn or<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
+    if word == YIELD_HINT {
+        return Err(super::Exit::Yield);
+    }
     logical_register(core, word, |s, b| s | b)
 }
 
-pub fn orc(core: &mut Core, word: u32) -> ExecResult {
+pub fn orc<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     logical_register(core, word, |s, b| s | !b)
 }
 
-pub fn xor(core: &mut Core, word: u32) -> ExecResult {
+pub fn xor<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     logical_register(core, word, |s, b| s ^ b)
 }
 
-pub fn nand(core: &mut Core, word: u32) -> ExecResult {
+pub fn nand<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     logical_register(core, word, |s, b| !(s & b))
 }
 
-pub fn nor(core: &mut Core, word: u32) -> ExecResult {
+pub fn nor<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     logical_register(core, word, |s, b| !(s | b))
 }
 
-pub fn eqv(core: &mut Core, word: u32) -> ExecResult {
+pub fn eqv<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     logical_register(core, word, |s, b| !(s ^ b))
 }
 
-fn unary(core: &mut Core, word: u32, operation: fn(u64) -> u64) -> ExecResult {
+fn unary<M: Memory>(core: &mut Core<M>, word: u32, operation: fn(u64) -> u64) -> ExecResult {
     let value = operation(core.gpr(rt(word)));
     core.logical(word, value)
 }
 
-pub fn extsb(core: &mut Core, word: u32) -> ExecResult {
+pub fn extsb<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     unary(core, word, |s| s as i8 as i64 as u64)
 }
 
-pub fn extsh(core: &mut Core, word: u32) -> ExecResult {
+pub fn extsh<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     unary(core, word, |s| s as i16 as i64 as u64)
 }
 
-pub fn extsw(core: &mut Core, word: u32) -> ExecResult {
+pub fn extsw<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     unary(core, word, |s| s as i32 as i64 as u64)
 }
 
-pub fn cntlzw(core: &mut Core, word: u32) -> ExecResult {
+pub fn cntlzw<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     unary(core, word, |s| (s as u32).leading_zeros() as u64)
 }
 
-pub fn cntlzd(core: &mut Core, word: u32) -> ExecResult {
+pub fn cntlzd<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     unary(core, word, |s| s.leading_zeros() as u64)
 }
 
 /// Population count of each byte, into that byte.
-pub fn popcntb(core: &mut Core, word: u32) -> ExecResult {
+pub fn popcntb<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     unary(core, word, |s| {
         let bytes = s.to_be_bytes().map(|byte| byte.count_ones() as u8);
         u64::from_be_bytes(bytes)

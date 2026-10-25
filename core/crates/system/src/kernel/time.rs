@@ -1,7 +1,9 @@
 //! Time as the guest sees it: system time (NT FILETIME, 100 ns since 1601-01-01) and the CPU
 //! time base read by mftb.
 //!
-//! Both come from one host clock started with the title, so they advance together.
+//! Both come from one host clock started with the title, so they advance together. The host
+//! clock is read once per scheduler round (`refresh`), not per query: guest spin loops ask for
+//! the time millions of times a second and every quantum boundary refreshes it anyway.
 
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,6 +17,8 @@ pub struct Clock {
     started: Instant,
     /// FILETIME when `started` was taken
     start_filetime: u64,
+    /// Nanoseconds since `started` at the last refresh
+    elapsed: u64,
 }
 
 impl Default for Clock {
@@ -27,21 +31,28 @@ impl Default for Clock {
         Self {
             started: Instant::now(),
             start_filetime: FILETIME_UNIX_EPOCH + ticks,
+            elapsed: 0,
         }
     }
 }
 
 impl Clock {
+    /// Reads the host clock.
+    pub fn refresh(&mut self) {
+        self.elapsed = self.started.elapsed().as_nanos() as u64;
+    }
+
     pub fn system_time(&self) -> u64 {
-        let elapsed = self.started.elapsed();
-        self.start_filetime
-            + elapsed.as_secs() * FILETIME_TICKS_PER_SECOND
-            + elapsed.subsec_nanos() as u64 / 100
+        self.start_filetime + self.elapsed / 100
+    }
+
+    /// 100 ns intervals since the title started (KeTimeStampBundle.InterruptTime)
+    pub fn interrupt_time(&self) -> u64 {
+        self.elapsed / 100
     }
 
     pub fn time_base(&self) -> u64 {
-        let elapsed = self.started.elapsed();
-        (elapsed.as_nanos() * TIME_BASE_FREQUENCY as u128 / 1_000_000_000) as u64
+        (self.elapsed as u128 * TIME_BASE_FREQUENCY as u128 / 1_000_000_000) as u64
     }
 }
 

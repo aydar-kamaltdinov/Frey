@@ -1,0 +1,445 @@
+//! The JIT: guest blocks translated to AArch64 code once, then run directly (Obsidian
+//! "Frey/13 JIT"; how instructions are translated: `translate`).
+//!
+//! - `arm64`: the host assembler
+//! - `translate`: guest block → host code
+//! - `exec_memory`: where the code lives (writable or executable, never both)
+//!
+//! [`Jit::run`] has the interpreter's signature, so the system layer does not care which one
+//! runs. Hosts other than AArch64, 64-bit guest mode and `FREY_INTERPRETER=1` use the
+//! interpreter. Blocks are dropped when the memory's code epoch changes (the same
+//! invalidation as the interpreter's decode cache).
+
+mod arm64;
+mod exec_memory;
+#[cfg(test)]
+mod tests;
+mod translate;
+
+use crate::interpreter::{Core, Exit, Flow, Handler, Interpreter};
+use crate::memory::{FastTables, Memory, MemoryFault};
+use crate::state::ThreadState;
+use exec_memory::ExecMemory;
+
+const PAGE_SHIFT: u32 = 12;
+const PAGE_COUNT: usize = 1 << (32 - PAGE_SHIFT);
+const SLOTS: usize = 1 << (PAGE_SHIFT - 2);
+
+/// What generated code and its helpers share during one block. repr(C): the code reads the
+/// first three fields at fixed offsets (`translate::CONTEXT_*`).
+#[repr(C)]
+pub struct Context<M: Memory> {
+    pages: *const u32,
+    physical: *mut u8,
+    code_pages: *const u8,
+    lookup: *const Lookup<M>,
+    /// Retired count at which chained blocks return
+    limit: u64,
+    /// Set by helpers when guest code changed: blocks return instead of chaining
+    stop_chaining: u64,
+    state: *mut ThreadState,
+    memory: *mut M,
+    exit: Option<Exit>,
+}
+
+const _: () = {
+    assert!(
+        std::mem::offset_of!(Context<crate::memory::FlatMemory>, pages)
+            == translate::CONTEXT_PAGES as usize
+    );
+    assert!(
+        std::mem::offset_of!(Context<crate::memory::FlatMemory>, physical)
+            == translate::CONTEXT_PHYSICAL as usize
+    );
+    assert!(
+        std::mem::offset_of!(Context<crate::memory::FlatMemory>, code_pages)
+            == translate::CONTEXT_CODE_PAGES as usize
+    );
+    assert!(
+        std::mem::offset_of!(Context<crate::memory::FlatMemory>, lookup)
+            == translate::CONTEXT_LOOKUP as usize
+    );
+    assert!(
+        std::mem::offset_of!(Context<crate::memory::FlatMemory>, limit)
+            == translate::CONTEXT_LIMIT as usize
+    );
+    assert!(
+        std::mem::offset_of!(Context<crate::memory::FlatMemory>, stop_chaining)
+            == translate::CONTEXT_STOP_CHAINING as usize
+    );
+};
+
+/// One slot of the lookup cache generated code chains through: guest pc (zero-extended) and
+/// block entry. repr(C), 16 bytes (`translate::finish_block`).
+#[repr(C)]
+pub struct Lookup<M: Memory> {
+    pc: u64,
+    entry: Option<BlockFunction<M>>,
+}
+
+impl<M: Memory> Clone for Lookup<M> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<M: Memory> Copy for Lookup<M> {}
+
+const LOOKUP_ENTRIES: usize = 1 << translate::LOOKUP_BITS;
+/// No guest pc: the generated comparison never matches
+const EMPTY_PC: u64 = u64::MAX;
+
+fn lookup_slot(pc: u32) -> usize {
+    (pc >> 2) as usize & (LOOKUP_ENTRIES - 1)
+}
+
+/// Helper codes returned to generated code
+const HELPER_NEXT: u64 = 0;
+const HELPER_BRANCHED: u64 = 1;
+const HELPER_EXIT: u64 = 2;
+
+/// Runs one instruction through its interpreter handler. Codes: next instruction, branched
+/// (pc and retired set), exit (in the context; pc and retired set as the interpreter would).
+extern "C" fn fallback<M: Memory>(
+    context: *mut Context<M>,
+    handler: usize,
+    word: u64,
+    pc: u64,
+    index: u64,
+) -> u64 {
+    // SAFETY: generated code passes the context `run` made and a handler address the
+    // translator took from this interpreter's table for this memory type
+    let context = unsafe { &mut *context };
+    let handler: Handler<M> = unsafe { std::mem::transmute(handler) };
+    let (state, memory) = unsafe { (&mut *context.state, &mut *context.memory) };
+    let pc = pc as u32;
+    let epoch = memory.code_epoch();
+    let mut core = Core { state, memory, pc };
+    let result = handler(&mut core, word as u32);
+    if unsafe { &*context.memory }.code_epoch() != epoch {
+        context.stop_chaining = 1;
+    }
+    let state = unsafe { &mut *context.state };
+    match result {
+        Ok(Flow::Next) => HELPER_NEXT,
+        Ok(Flow::Branch(target)) => {
+            state.pc = target;
+            state.retired_instructions += index + 1;
+            HELPER_BRANCHED
+        }
+        Err(exit) if exit.after_instruction() => {
+            state.pc = pc.wrapping_add(4);
+            state.retired_instructions += index + 1;
+            context.exit = Some(exit);
+            HELPER_EXIT
+        }
+        Err(exit) => {
+            state.pc = pc;
+            state.retired_instructions += index;
+            context.exit = Some(exit);
+            HELPER_EXIT
+        }
+    }
+}
+
+/// Records a failed access as the interpreter would: pc at the instruction, the ones before
+/// it retired.
+fn fail<M: Memory>(context: &mut Context<M>, fault: MemoryFault, pc: u64, index: u64) {
+    // SAFETY: as in `fallback`
+    let state = unsafe { &mut *context.state };
+    state.pc = pc as u32;
+    state.retired_instructions += index;
+    context.exit = Some(Exit::MemoryFault(fault));
+}
+
+/// A read helper's result: the value and nonzero when the access failed (x0, x1).
+#[repr(C)]
+pub struct ReadResult {
+    value: u64,
+    failed: u64,
+}
+
+/// The slow path of a load of `bytes` (1, 2, 4, 8): the big-endian value, zero-extended.
+extern "C" fn read_memory<M: Memory>(
+    context: *mut Context<M>,
+    address: u64,
+    bytes: u64,
+    pc: u64,
+    index: u64,
+) -> ReadResult {
+    // SAFETY: as in `fallback`
+    let context = unsafe { &mut *context };
+    let memory = unsafe { &mut *context.memory };
+    let address = address as u32;
+    let value = match bytes {
+        1 => memory.read_u8(address).map(u64::from),
+        2 => memory.read_u16(address).map(u64::from),
+        4 => memory.read_u32(address).map(u64::from),
+        _ => memory.read_u64(address),
+    };
+    match value {
+        Ok(value) => ReadResult { value, failed: 0 },
+        Err(fault) => {
+            fail(context, fault, pc, index);
+            ReadResult {
+                value: 0,
+                failed: 1,
+            }
+        }
+    }
+}
+
+/// The slow path of a store; nonzero when it failed.
+extern "C" fn write_memory<M: Memory>(
+    context: *mut Context<M>,
+    address: u64,
+    bytes: u64,
+    value: u64,
+    pc: u64,
+    index: u64,
+) -> u64 {
+    // SAFETY: as in `fallback`
+    let context = unsafe { &mut *context };
+    let memory = unsafe { &mut *context.memory };
+    let address = address as u32;
+    let epoch = memory.code_epoch();
+    let written = match bytes {
+        1 => memory.write_u8(address, value as u8),
+        2 => memory.write_u16(address, value as u16),
+        4 => memory.write_u32(address, value as u32),
+        _ => memory.write_u64(address, value),
+    };
+    if memory.code_epoch() != epoch {
+        context.stop_chaining = 1;
+    }
+    match written {
+        Ok(()) => 0,
+        Err(fault) => {
+            fail(context, fault, pc, index);
+            1
+        }
+    }
+}
+
+type BlockFunction<M> = unsafe extern "C" fn(*mut ThreadState, *mut Context<M>) -> u64;
+
+/// Counters for reports.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct JitStatistics {
+    pub blocks: u64,
+    pub guest_instructions: u64,
+    pub code_bytes: u64,
+    /// Blocks dropped because guest code changed (or the code memory filled)
+    pub flushes: u64,
+}
+
+pub struct Jit<M: Memory> {
+    interpreter: Interpreter<M>,
+    /// None: interpreter only (other hosts, `FREY_INTERPRETER=1`, no executable memory)
+    code: Option<ExecMemory>,
+    /// Block entries by guest page and slot
+    blocks: Box<[Option<Box<[Option<BlockFunction<M>>; SLOTS]>>]>,
+    filled: Vec<u32>,
+    /// Direct-mapped cache in front of `blocks`, also read by generated code to chain
+    lookup: Box<[Lookup<M>]>,
+    epoch: u64,
+    statistics: JitStatistics,
+}
+
+impl<M: Memory> Default for Jit<M> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<M: Memory> Jit<M> {
+    pub fn new() -> Self {
+        let forced_off = std::env::var("FREY_INTERPRETER").is_ok_and(|value| value == "1");
+        let code = (cfg!(target_arch = "aarch64") && !forced_off)
+            .then(ExecMemory::new)
+            .flatten();
+        Self {
+            interpreter: Interpreter::new(),
+            code,
+            blocks: (0..PAGE_COUNT).map(|_| None).collect(),
+            filled: Vec::new(),
+            lookup: vec![
+                Lookup {
+                    pc: EMPTY_PC,
+                    entry: None
+                };
+                LOOKUP_ENTRIES
+            ]
+            .into_boxed_slice(),
+            epoch: 0,
+            statistics: JitStatistics::default(),
+        }
+    }
+
+    /// The interpreter alone, whatever the host (tests, comparisons).
+    pub fn interpreter_only() -> Self {
+        let mut jit = Self::new();
+        jit.code = None;
+        jit
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.code.is_some()
+    }
+
+    pub fn interpreter(&self) -> &Interpreter<M> {
+        &self.interpreter
+    }
+
+    pub fn statistics(&self) -> JitStatistics {
+        self.statistics
+    }
+
+    fn flush(&mut self) {
+        for page in self.filled.drain(..) {
+            self.blocks[page as usize] = None;
+        }
+        if let Some(code) = &mut self.code {
+            code.clear();
+        }
+        self.lookup.fill(Lookup {
+            pc: EMPTY_PC,
+            entry: None,
+        });
+        self.statistics.flushes += 1;
+    }
+
+    fn lookup(&mut self, pc: u32) -> Option<BlockFunction<M>> {
+        let cached = self.lookup[lookup_slot(pc)];
+        if cached.pc == pc as u64 {
+            return cached.entry;
+        }
+        let page = self.blocks[(pc >> PAGE_SHIFT) as usize].as_deref()?;
+        let entry = page[(pc >> 2) as usize & (SLOTS - 1)]?;
+        self.lookup[lookup_slot(pc)] = Lookup {
+            pc: pc as u64,
+            entry: Some(entry),
+        };
+        Some(entry)
+    }
+
+    fn insert(&mut self, pc: u32, entry: BlockFunction<M>) {
+        let index = (pc >> PAGE_SHIFT) as usize;
+        let page = self.blocks[index].get_or_insert_with(|| {
+            self.filled.push(index as u32);
+            Box::new([None; SLOTS])
+        });
+        page[(pc >> 2) as usize & (SLOTS - 1)] = Some(entry);
+        self.lookup[lookup_slot(pc)] = Lookup {
+            pc: pc as u64,
+            entry: Some(entry),
+        };
+    }
+
+    fn compile(&mut self, pc: u32, memory: &mut M, fast: bool) -> Option<BlockFunction<M>> {
+        let helpers = translate::Helpers {
+            fallback: fallback::<M> as *const () as usize as u64,
+            read: read_memory::<M> as *const () as usize as u64,
+            write: write_memory::<M> as *const () as usize as u64,
+        };
+        let interpreter = &self.interpreter;
+        let translation = translate::translate(
+            pc,
+            |address| memory.read_u32(address).ok(),
+            |word| {
+                let (mnemonic, handler) = interpreter.lookup(word)?;
+                Some(translate::Decoded {
+                    mnemonic,
+                    handler: handler as *const () as usize as u64,
+                })
+            },
+            helpers,
+            fast,
+        )?;
+        // The block stays inside its page: one mark covers it
+        memory.watch_code(pc);
+        let code = self.code.as_mut()?;
+        let bytes = translation.code.len() * arm64::INSTRUCTION_BYTES;
+        if code.remaining() < bytes {
+            self.flush();
+        }
+        let entry = self.code.as_mut()?.append(&translation.code)?;
+        self.statistics.blocks += 1;
+        self.statistics.guest_instructions += translation.instructions as u64;
+        self.statistics.code_bytes += bytes as u64;
+        // SAFETY: the translator emitted a function with the BlockFunction signature
+        let entry: BlockFunction<M> = unsafe { std::mem::transmute(entry) };
+        self.insert(pc, entry);
+        Some(entry)
+    }
+
+    /// Runs up to `budget` instructions (a block may finish past it); returns how many retired
+    /// and the exit, if any — as [`Interpreter::run`].
+    pub fn run(
+        &mut self,
+        state: &mut ThreadState,
+        memory: &mut M,
+        budget: u64,
+    ) -> (u64, Option<Exit>) {
+        if self.code.is_none() || state.sixty_four_bit() {
+            return self.interpreter.run(state, memory, budget);
+        }
+        let tables = memory.fast_tables();
+        let fast = tables.is_some();
+        let tables = tables.unwrap_or(FastTables {
+            pages: std::ptr::null(),
+            physical: std::ptr::null_mut(),
+            code_pages: std::ptr::null(),
+        });
+        let start = state.retired_instructions;
+        loop {
+            let steps = state.retired_instructions - start;
+            if steps >= budget {
+                return (steps, None);
+            }
+            let epoch = memory.code_epoch();
+            if epoch != self.epoch {
+                self.flush();
+                self.epoch = epoch;
+            }
+            let pc = state.pc;
+            let entry = match self.lookup(pc) {
+                Some(entry) => entry,
+                None => match self.compile(pc, memory, fast) {
+                    Some(entry) => {
+                        // Compiling marked a code page: maybe a new epoch, the block stays
+                        self.epoch = memory.code_epoch();
+                        entry
+                    }
+                    None => {
+                        // Not translatable (undefined, unimplemented, unreadable): the
+                        // interpreter runs it and reports
+                        let (ran, exit) = self.interpreter.run(state, memory, 1);
+                        if exit.is_some() {
+                            return (state.retired_instructions - start, exit);
+                        }
+                        let _ = ran;
+                        continue;
+                    }
+                },
+            };
+            let state_pointer: *mut ThreadState = state;
+            let mut context = Context {
+                pages: tables.pages,
+                physical: tables.physical,
+                code_pages: tables.code_pages,
+                lookup: self.lookup.as_ptr(),
+                limit: start.saturating_add(budget),
+                stop_chaining: 0,
+                state: state_pointer,
+                memory,
+                exit: None,
+            };
+            // SAFETY: the block was generated for this state layout and memory type; the
+            // context outlives the call and nothing else touches the state or memory meanwhile
+            let result = unsafe { entry(state_pointer, &mut context) };
+            if result != 0 {
+                return (state.retired_instructions - start, context.exit.take());
+            }
+        }
+    }
+}

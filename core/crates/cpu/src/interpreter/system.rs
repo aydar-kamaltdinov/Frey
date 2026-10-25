@@ -8,6 +8,7 @@
 use super::{Core, ExecResult, Exit, Flow};
 use crate::isa::fields::spr;
 use crate::isa::fields::{crfd, field, ra, rb, rt};
+use crate::memory::Memory;
 use crate::state::{msr, Xer};
 
 /// Special register numbers (Book I 3.3.14, Book II 4.1, AltiVec PEM 2.3.1)
@@ -33,13 +34,13 @@ const MTMSRD_L_SHIFT: u32 = 16;
 const DCBZ_BYTES: u32 = 32;
 const DCBZ128_BYTES: u32 = 128;
 
-pub fn sc(_core: &mut Core, word: u32) -> ExecResult {
+pub fn sc<M: Memory>(_core: &mut Core<M>, word: u32) -> ExecResult {
     Err(Exit::SystemCall {
         level: field(word, SC_LEVEL_SHIFT, SC_LEVEL_WIDTH),
     })
 }
 
-pub fn mfspr(core: &mut Core, word: u32) -> ExecResult {
+pub fn mfspr<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let number = spr(word);
     let value = match number {
         spr_number::XER => core.state.xer.to_bits(),
@@ -59,7 +60,7 @@ pub fn mfspr(core: &mut Core, word: u32) -> ExecResult {
     Ok(Flow::Next)
 }
 
-pub fn mtspr(core: &mut Core, word: u32) -> ExecResult {
+pub fn mtspr<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let number = spr(word);
     let value = core.gpr(rt(word));
     match number {
@@ -77,11 +78,11 @@ pub fn mtspr(core: &mut Core, word: u32) -> ExecResult {
     Ok(Flow::Next)
 }
 
-pub fn mftb(core: &mut Core, word: u32) -> ExecResult {
+pub fn mftb<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     mfspr(core, word)
 }
 
-pub fn mfcr(core: &mut Core, word: u32) -> ExecResult {
+pub fn mfcr<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     core.set_gpr(rt(word), core.state.cr as u64);
     Ok(Flow::Next)
 }
@@ -94,24 +95,24 @@ fn field_mask(fxm: u32) -> u32 {
 }
 
 /// One-field form: only the selected field is defined; we return it with the others zero.
-pub fn mfocrf(core: &mut Core, word: u32) -> ExecResult {
+pub fn mfocrf<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let mask = field_mask(field(word, FXM_SHIFT, FXM_WIDTH));
     core.set_gpr(rt(word), (core.state.cr & mask) as u64);
     Ok(Flow::Next)
 }
 
-pub fn mtcrf(core: &mut Core, word: u32) -> ExecResult {
+pub fn mtcrf<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let mask = field_mask(field(word, FXM_SHIFT, FXM_WIDTH));
     let value = core.gpr(rt(word)) as u32;
     core.state.cr = (core.state.cr & !mask) | (value & mask);
     Ok(Flow::Next)
 }
 
-pub fn mtocrf(core: &mut Core, word: u32) -> ExecResult {
+pub fn mtocrf<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     mtcrf(core, word)
 }
 
-pub fn mcrxr(core: &mut Core, word: u32) -> ExecResult {
+pub fn mcrxr<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let xer = core.state.xer;
     let value = (xer.so as u32) << 3 | (xer.ov as u32) << 2 | (xer.ca as u32) << 1;
     core.state.set_cr_field(crfd(word), value);
@@ -122,11 +123,11 @@ pub fn mcrxr(core: &mut Core, word: u32) -> ExecResult {
 }
 
 /// Cache hints and barriers.
-pub fn no_operation(_core: &mut Core, _word: u32) -> ExecResult {
+pub fn no_operation<M: Memory>(_core: &mut Core<M>, _word: u32) -> ExecResult {
     Ok(Flow::Next)
 }
 
-fn zero_block(core: &mut Core, word: u32, size: u32) -> ExecResult {
+fn zero_block<M: Memory>(core: &mut Core<M>, word: u32, size: u32) -> ExecResult {
     let address =
         core.effective_address(core.gpr_or_zero(ra(word)).wrapping_add(core.gpr(rb(word))));
     let start = address & !(size - 1);
@@ -134,22 +135,22 @@ fn zero_block(core: &mut Core, word: u32, size: u32) -> ExecResult {
     Ok(Flow::Next)
 }
 
-pub fn dcbz(core: &mut Core, word: u32) -> ExecResult {
+pub fn dcbz<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     zero_block(core, word, DCBZ_BYTES)
 }
 
-pub fn dcbz128(core: &mut Core, word: u32) -> ExecResult {
+pub fn dcbz128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     zero_block(core, word, DCBZ128_BYTES)
 }
 
-pub fn mfmsr(core: &mut Core, word: u32) -> ExecResult {
+pub fn mfmsr<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     core.set_gpr(rt(word), core.state.msr);
     Ok(Flow::Next)
 }
 
 /// mtmsrd rS,1 (what games use around atomic sections) changes only EE and RI; L = 0 writes
 /// the whole register.
-pub fn mtmsrd(core: &mut Core, word: u32) -> ExecResult {
+pub fn mtmsrd<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let value = core.gpr(rt(word));
     if field(word, MTMSRD_L_SHIFT, 1) == 1 {
         core.state.msr = (core.state.msr & !msr::L1_MASK) | (value & msr::L1_MASK);
@@ -160,7 +161,7 @@ pub fn mtmsrd(core: &mut Core, word: u32) -> ExecResult {
 }
 
 /// mtmsr writes the low word (32-bit MSR image) and keeps the high one.
-pub fn mtmsr(core: &mut Core, word: u32) -> ExecResult {
+pub fn mtmsr<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let value = core.gpr(rt(word));
     if field(word, MTMSRD_L_SHIFT, 1) == 1 {
         core.state.msr = (core.state.msr & !msr::L1_MASK) | (value & msr::L1_MASK);

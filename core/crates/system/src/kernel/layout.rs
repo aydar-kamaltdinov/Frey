@@ -12,6 +12,9 @@ pub mod pcr {
     pub const STACK_LIMIT: u32 = 0x74;
     /// PrcbData.CurrentThread (KPRCB starts at 0x100): NFS 8262EC60 `lwz r11,0x100(r13)`
     pub const CURRENT_THREAD: u32 = 0x100;
+    /// PrcbData.Number: the hardware thread (0-5) the guest thread runs on. NFS indexes
+    /// per-processor D3D events with it (825AAA9C `lbz r10,0x10C(r13)`)
+    pub const PROCESSOR_NUMBER: u32 = 0x10C;
 }
 
 /// Kernel thread object (KTHREAD); size 0xAB0.
@@ -27,6 +30,8 @@ pub mod thread {
     pub const THREAD_ID: u32 = 0x14C;
     pub const START_ADDRESS: u32 = 0x150;
     pub const LAST_ERROR: u32 = 0x160;
+    /// Kernel APC disable count (KeEnterCriticalRegion decrements it)
+    pub const KERNEL_APC_DISABLE: u32 = 0xB0;
 }
 
 /// KPROC_TYPE values

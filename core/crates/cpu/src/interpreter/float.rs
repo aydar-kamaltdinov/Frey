@@ -11,6 +11,7 @@
 
 use super::{Core, ExecResult, Flow};
 use crate::isa::fields::{bit31, crfd, crfs, field, ra, rb, rc, rt, simm16};
+use crate::memory::Memory;
 use crate::state::cr;
 
 /// FPSCR fields (IBM bit numbers of the 32-bit register)
@@ -40,7 +41,7 @@ const FM_WIDTH: u32 = 8;
 const U_SHIFT: u32 = 12;
 const U_WIDTH: u32 = 4;
 
-impl Core<'_> {
+impl<M: Memory> Core<'_, M> {
     fn fpr(&self, index: usize) -> f64 {
         self.state.fpr[index]
     }
@@ -73,7 +74,7 @@ fn single(value: f64) -> f64 {
 
 // Loads and stores
 
-fn load_single(core: &mut Core, word: u32, address: u32, update: bool) -> ExecResult {
+fn load_single<M: Memory>(core: &mut Core<M>, word: u32, address: u32, update: bool) -> ExecResult {
     let bits = core.memory.read_u32(address)?;
     core.state.fpr[rt(word)] = f32::from_bits(bits) as f64;
     if update {
@@ -82,7 +83,7 @@ fn load_single(core: &mut Core, word: u32, address: u32, update: bool) -> ExecRe
     Ok(Flow::Next)
 }
 
-fn load_double(core: &mut Core, word: u32, address: u32, update: bool) -> ExecResult {
+fn load_double<M: Memory>(core: &mut Core<M>, word: u32, address: u32, update: bool) -> ExecResult {
     let bits = core.memory.read_u64(address)?;
     core.state.fpr[rt(word)] = f64::from_bits(bits);
     if update {
@@ -91,7 +92,12 @@ fn load_double(core: &mut Core, word: u32, address: u32, update: bool) -> ExecRe
     Ok(Flow::Next)
 }
 
-fn store_single(core: &mut Core, word: u32, address: u32, update: bool) -> ExecResult {
+fn store_single<M: Memory>(
+    core: &mut Core<M>,
+    word: u32,
+    address: u32,
+    update: bool,
+) -> ExecResult {
     let bits = (core.fpr(rt(word)) as f32).to_bits();
     core.memory.write_u32(address, bits)?;
     if update {
@@ -100,7 +106,12 @@ fn store_single(core: &mut Core, word: u32, address: u32, update: bool) -> ExecR
     Ok(Flow::Next)
 }
 
-fn store_double(core: &mut Core, word: u32, address: u32, update: bool) -> ExecResult {
+fn store_double<M: Memory>(
+    core: &mut Core<M>,
+    word: u32,
+    address: u32,
+    update: bool,
+) -> ExecResult {
     core.memory
         .write_u64(address, core.fpr(rt(word)).to_bits())?;
     if update {
@@ -112,7 +123,7 @@ fn store_double(core: &mut Core, word: u32, address: u32, update: bool) -> ExecR
 macro_rules! float_accesses {
     ($($name:ident => $access:ident, $address:ident, $update:literal;)*) => {
         $(
-            pub fn $name(core: &mut Core, word: u32) -> ExecResult {
+            pub fn $name<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
                 let address = core.$address(word);
                 $access(core, word, address, $update)
             }
@@ -140,7 +151,7 @@ float_accesses! {
 }
 
 /// Stores the low word of the FPR bits (the result of fctiw).
-pub fn stfiwx(core: &mut Core, word: u32) -> ExecResult {
+pub fn stfiwx<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let address = core.effective_address_x(word);
     core.memory
         .write_u32(address, core.fpr(rt(word)).to_bits() as u32)?;
@@ -152,7 +163,7 @@ pub fn stfiwx(core: &mut Core, word: u32) -> ExecResult {
 macro_rules! binary {
     ($($name:ident => |$a:ident, $b:ident| $body:expr;)*) => {
         $(
-            pub fn $name(core: &mut Core, word: u32) -> ExecResult {
+            pub fn $name<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
                 let $a = core.fpr(ra(word));
                 let $b = core.fpr(rb(word));
                 core.finish_float(word, $body)
@@ -171,12 +182,12 @@ binary! {
 }
 
 /// Multiplies take FRA and FRC
-pub fn fmul(core: &mut Core, word: u32) -> ExecResult {
+pub fn fmul<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let value = core.fpr(ra(word)) * core.fpr(rc(word));
     core.finish_float(word, value)
 }
 
-pub fn fmuls(core: &mut Core, word: u32) -> ExecResult {
+pub fn fmuls<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let value = single(core.fpr(ra(word)) * core.fpr(rc(word)));
     core.finish_float(word, value)
 }
@@ -184,7 +195,7 @@ pub fn fmuls(core: &mut Core, word: u32) -> ExecResult {
 macro_rules! fused {
     ($($name:ident => |$a:ident, $c:ident, $b:ident| $body:expr;)*) => {
         $(
-            pub fn $name(core: &mut Core, word: u32) -> ExecResult {
+            pub fn $name<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
                 let $a = core.fpr(ra(word));
                 let $c = core.fpr(rc(word));
                 let $b = core.fpr(rb(word));
@@ -209,7 +220,7 @@ fused! {
 macro_rules! unary {
     ($($name:ident => |$b:ident| $body:expr;)*) => {
         $(
-            pub fn $name(core: &mut Core, word: u32) -> ExecResult {
+            pub fn $name<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
                 let $b = core.fpr(rb(word));
                 core.finish_float(word, $body)
             }
@@ -260,29 +271,29 @@ fn to_doubleword(value: f64, mode: u32) -> u64 {
     round(value, mode) as i64 as u64
 }
 
-pub fn fctiw(core: &mut Core, word: u32) -> ExecResult {
+pub fn fctiw<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let bits = to_word(core.fpr(rb(word)), core.rounding_mode());
     core.finish_float(word, f64::from_bits(bits))
 }
 
-pub fn fctiwz(core: &mut Core, word: u32) -> ExecResult {
+pub fn fctiwz<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let bits = to_word(core.fpr(rb(word)), fpscr::RN_ZERO);
     core.finish_float(word, f64::from_bits(bits))
 }
 
-pub fn fctid(core: &mut Core, word: u32) -> ExecResult {
+pub fn fctid<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let bits = to_doubleword(core.fpr(rb(word)), core.rounding_mode());
     core.finish_float(word, f64::from_bits(bits))
 }
 
-pub fn fctidz(core: &mut Core, word: u32) -> ExecResult {
+pub fn fctidz<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let bits = to_doubleword(core.fpr(rb(word)), fpscr::RN_ZERO);
     core.finish_float(word, f64::from_bits(bits))
 }
 
 // Compare and status
 
-fn compare(core: &mut Core, word: u32) -> ExecResult {
+fn compare<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let a = core.fpr(ra(word));
     let b = core.fpr(rb(word));
     let value = match a.partial_cmp(&b) {
@@ -296,15 +307,15 @@ fn compare(core: &mut Core, word: u32) -> ExecResult {
     Ok(Flow::Next)
 }
 
-pub fn fcmpu(core: &mut Core, word: u32) -> ExecResult {
+pub fn fcmpu<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     compare(core, word)
 }
 
-pub fn fcmpo(core: &mut Core, word: u32) -> ExecResult {
+pub fn fcmpo<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     compare(core, word)
 }
 
-pub fn mffs(core: &mut Core, word: u32) -> ExecResult {
+pub fn mffs<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let value = f64::from_bits(core.state.fpscr as u64);
     core.finish_float(word, value)
 }
@@ -313,7 +324,7 @@ fn field_shift(field_index: u32) -> u32 {
     (fpscr::FIELDS - 1 - field_index) * fpscr::FIELD_BITS
 }
 
-pub fn mtfsf(core: &mut Core, word: u32) -> ExecResult {
+pub fn mtfsf<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let fields = field(word, FM_SHIFT, FM_WIDTH);
     let source = core.fpr(rb(word)).to_bits() as u32;
     let mask = (0..fpscr::FIELDS)
@@ -327,7 +338,7 @@ pub fn mtfsf(core: &mut Core, word: u32) -> ExecResult {
     Ok(Flow::Next)
 }
 
-pub fn mtfsfi(core: &mut Core, word: u32) -> ExecResult {
+pub fn mtfsfi<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let shift = field_shift(crfd(word));
     let value = field(word, U_SHIFT, U_WIDTH);
     core.state.fpscr = (core.state.fpscr & !(0xF << shift)) | (value << shift);
@@ -338,7 +349,7 @@ pub fn mtfsfi(core: &mut Core, word: u32) -> ExecResult {
     Ok(Flow::Next)
 }
 
-fn set_fpscr_bit(core: &mut Core, word: u32, value: bool) -> ExecResult {
+fn set_fpscr_bit<M: Memory>(core: &mut Core<M>, word: u32, value: bool) -> ExecResult {
     let mask = 1u32 << (31 - field(word, 21, 5));
     if value {
         core.state.fpscr |= mask;
@@ -352,16 +363,16 @@ fn set_fpscr_bit(core: &mut Core, word: u32, value: bool) -> ExecResult {
     Ok(Flow::Next)
 }
 
-pub fn mtfsb0(core: &mut Core, word: u32) -> ExecResult {
+pub fn mtfsb0<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     set_fpscr_bit(core, word, false)
 }
 
-pub fn mtfsb1(core: &mut Core, word: u32) -> ExecResult {
+pub fn mtfsb1<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     set_fpscr_bit(core, word, true)
 }
 
 /// Copies an FPSCR field to a CR field (exception bits are not tracked, so none to clear).
-pub fn mcrfs(core: &mut Core, word: u32) -> ExecResult {
+pub fn mcrfs<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let value = (core.state.fpscr >> field_shift(crfs(word))) & 0xF;
     core.state.set_cr_field(crfd(word), value);
     Ok(Flow::Next)

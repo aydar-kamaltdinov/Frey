@@ -3,6 +3,7 @@
 //! CR0 look at the low 32 bits).
 
 use super::Core;
+use crate::memory::Memory;
 use crate::state::cr;
 
 /// Result of an add with its XER effects.
@@ -63,7 +64,7 @@ pub(crate) const fn replicate_word(value: u64) -> u64 {
     word << 32 | word
 }
 
-impl Core<'_> {
+impl<M: Memory> Core<'_, M> {
     /// Sets CR0 from a result of a record form (`.`), by the current mode.
     pub fn record(&mut self, value: u64) {
         let signed = if self.state.sixty_four_bit() {

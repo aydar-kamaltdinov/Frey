@@ -1,0 +1,7 @@
+[package]
+name = "frey-gpu"
+version.workspace = true
+edition.workspace = true
+description = "Xenos GPU of the Frey core: registers, PM4 command processor, frame state"
+
+[dependencies]

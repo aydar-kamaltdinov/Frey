@@ -14,6 +14,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ash"
+version = "0.38.0+1.3.281"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bb44936d800fea8f016d7f2311c6a4f97aebd5dc86f09906139ec848cf3a46f"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
 name = "block-padding"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -94,12 +103,17 @@ version = "0.0.1"
 dependencies = [
  "frey-cpu",
  "frey-formats",
+ "frey-gpu",
  "frey-system",
+ "frey-vulkan",
 ]
 
 [[package]]
 name = "frey-cpu"
 version = "0.0.1"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "frey-formats"
@@ -109,6 +123,10 @@ dependencies = [
  "cbc",
  "lzxd",
 ]
+
+[[package]]
+name = "frey-gpu"
+version = "0.0.1"
 
 [[package]]
 name = "frey-jni"
@@ -124,6 +142,15 @@ version = "0.0.1"
 dependencies = [
  "frey-cpu",
  "frey-formats",
+ "frey-gpu",
+]
+
+[[package]]
+name = "frey-vulkan"
+version = "0.0.1"
+dependencies = [
+ "ash",
+ "frey-gpu",
 ]
 
 [[package]]
@@ -195,6 +222,16 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "libloading"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
 
 [[package]]
 name = "log"

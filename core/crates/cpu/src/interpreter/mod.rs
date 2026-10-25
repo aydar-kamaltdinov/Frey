@@ -9,7 +9,9 @@
 //! `float`; shared arithmetic in `arithmetic`.
 
 mod arithmetic;
+pub(crate) use arithmetic::mask64;
 mod branch;
+mod cache;
 mod float;
 mod handlers;
 mod integer;
@@ -43,7 +45,9 @@ pub enum Exit {
     },
     /// The row exists but has no handler yet
     Unimplemented {
-        mnemonic: &'static str,
+        /// A thin pointer (not `&str`) keeps `Exit` at 16 bytes, so handler results come back
+        /// in registers
+        mnemonic: &'static &'static str,
         word: u32,
     },
     /// A special register the interpreter does not model
@@ -51,6 +55,17 @@ pub enum Exit {
         number: u16,
         write: bool,
     },
+    /// `or r31,r31,r31`: the thread-priority hint spin loops issue while they wait; the
+    /// system ends the thread's quantum (on the console the other hardware thread of the core
+    /// gets the cycles). Architecturally a no-op: `pc` already points past it.
+    Yield,
+}
+
+impl Exit {
+    /// The instruction completed and `pc` points past it (it counts as retired).
+    pub fn after_instruction(&self) -> bool {
+        matches!(self, Exit::SystemCall { .. } | Exit::Yield)
+    }
 }
 
 impl From<MemoryFault> for Exit {
@@ -66,39 +81,54 @@ pub(crate) enum Flow {
 }
 
 pub(crate) type ExecResult = Result<Flow, Exit>;
-pub(crate) type Handler = fn(&mut Core, u32) -> ExecResult;
+pub(crate) type Handler<M> = fn(&mut Core<M>, u32) -> ExecResult;
 
 const INSTRUCTION_BYTES: u32 = 4;
 
-pub struct Interpreter {
+/// The interpreter for one memory type. Generic so that the memory's accessors inline into the
+/// handlers (decision F8: no virtual call per load, store or instruction fetch).
+pub struct Interpreter<M: Memory> {
     decoder: Decoder,
     /// Handler of each table row, by row index
-    handlers: Vec<Option<Handler>>,
+    handlers: Vec<Option<Handler<M>>>,
+    cache: cache::DecodeCache<M>,
 }
 
-impl Default for Interpreter {
+impl<M: Memory> Default for Interpreter<M> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Interpreter {
+impl<M: Memory> Interpreter<M> {
     pub fn new() -> Self {
         let decoder = Decoder::new();
+        let table = handlers::handlers::<M>();
         let handlers = (0..decoder.row_count())
             .map(|index| {
                 let mnemonic = decoder.row(index as u16).mnemonic;
-                handlers::HANDLERS
+                table
                     .iter()
                     .find(|(name, _)| *name == mnemonic)
                     .map(|(_, handler)| *handler)
             })
             .collect();
-        Self { decoder, handlers }
+        Self {
+            decoder,
+            handlers,
+            cache: cache::DecodeCache::new(),
+        }
     }
 
     pub fn decoder(&self) -> &Decoder {
         &self.decoder
+    }
+
+    /// For the JIT: the mnemonic and handler of `word`, if it decodes to a row with one.
+    pub(crate) fn lookup(&self, word: u32) -> Option<(&'static str, Handler<M>)> {
+        let instruction = self.decoder.decode(word)?;
+        let handler = self.handlers[instruction.index as usize]?;
+        Some((instruction.opcode.mnemonic, handler))
     }
 
     /// Whether table row `index` has a handler.
@@ -106,33 +136,107 @@ impl Interpreter {
         self.handlers[index as usize].is_some()
     }
 
-    /// Runs until an exit or until `max_steps` instructions ran (then `None`).
+    /// Runs up to `max_steps` instructions; returns how many retired and the exit, if any.
+    /// The hot loop of the interpreter: fetch, decode, dispatch, with no per-step call into the
+    /// caller; the retired count is added once at the end.
+    ///
+    /// Code runs slot after slot inside its decoded page, branches within the page included: the
+    /// page is looked up again only on leaving it, on a missing slot or when code changed.
     pub fn run(
-        &self,
+        &mut self,
         state: &mut ThreadState,
-        memory: &mut dyn Memory,
+        memory: &mut M,
         max_steps: u64,
-    ) -> Option<Exit> {
-        (0..max_steps).find_map(|_| self.step(state, memory))
+    ) -> (u64, Option<Exit>) {
+        let mut steps = 0;
+        let mut exit = None;
+        'pages: while steps < max_steps {
+            let epoch = memory.code_epoch();
+            self.cache.sync(epoch);
+            let mut pc = state.pc;
+            if let Some(page) = self.cache.page(pc) {
+                let mut index = (pc >> 2) as usize & (cache::SLOTS - 1);
+                while let (Some(handler), word) = page[index] {
+                    let mut core = Core { state, memory, pc };
+                    match handler(&mut core, word) {
+                        Ok(Flow::Next) => {
+                            steps += 1;
+                            pc = pc.wrapping_add(INSTRUCTION_BYTES);
+                            index += 1;
+                            if index == cache::SLOTS
+                                || steps >= max_steps
+                                || memory.code_epoch() != epoch
+                            {
+                                state.pc = pc;
+                                continue 'pages;
+                            }
+                        }
+                        Ok(Flow::Branch(target)) => {
+                            steps += 1;
+                            // Loops mostly stay in their page
+                            if (target ^ pc) >> cache::PAGE_SHIFT != 0
+                                || steps >= max_steps
+                                || memory.code_epoch() != epoch
+                            {
+                                state.pc = target;
+                                continue 'pages;
+                            }
+                            pc = target;
+                            index = (pc >> 2) as usize & (cache::SLOTS - 1);
+                        }
+                        Err(stop) if stop.after_instruction() => {
+                            steps += 1;
+                            state.pc = pc.wrapping_add(INSTRUCTION_BYTES);
+                            exit = Some(stop);
+                            break 'pages;
+                        }
+                        Err(stop) => {
+                            state.pc = pc;
+                            exit = Some(stop);
+                            break 'pages;
+                        }
+                    }
+                }
+                state.pc = pc;
+            }
+            // Not decoded yet: one instruction through the decoding path
+            if let Some(stop) = self.execute(state, memory) {
+                steps += stop.after_instruction() as u64;
+                exit = Some(stop);
+                break;
+            }
+            steps += 1;
+        }
+        state.retired_instructions += steps;
+        (steps, exit)
     }
 
     /// Executes one instruction.
-    pub fn step(&self, state: &mut ThreadState, memory: &mut dyn Memory) -> Option<Exit> {
+    pub fn step(&mut self, state: &mut ThreadState, memory: &mut M) -> Option<Exit> {
+        let exit = self.execute(state, memory);
+        if exit.is_none() || exit.is_some_and(|exit| exit.after_instruction()) {
+            state.retired_instructions += 1;
+        }
+        exit
+    }
+
+    /// How often the decode cache was dropped because code changed
+    pub fn decode_cache_flushes(&self) -> u64 {
+        self.cache.flushes
+    }
+
+    /// Executes one instruction without counting it.
+    #[inline(always)]
+    fn execute(&mut self, state: &mut ThreadState, memory: &mut M) -> Option<Exit> {
         let pc = state.pc;
-        let word = match memory.read_u32(pc) {
-            Ok(word) => word,
-            Err(fault) => return Some(Exit::MemoryFault(fault)),
+        self.cache.sync(memory.code_epoch());
+        let (handler, word) = match self.cache.get(pc) {
+            Some(decoded) => decoded,
+            None => match self.decode_at(pc, memory) {
+                Ok(decoded) => decoded,
+                Err(exit) => return Some(exit),
+            },
         };
-        let Some(instruction) = self.decoder.decode(word) else {
-            return Some(Exit::Undefined { word });
-        };
-        let Some(handler) = self.handlers[instruction.index as usize] else {
-            return Some(Exit::Unimplemented {
-                mnemonic: instruction.opcode.mnemonic,
-                word,
-            });
-        };
-        state.retired_instructions += 1;
         let next = pc.wrapping_add(INSTRUCTION_BYTES);
         let mut core = Core { state, memory, pc };
         match handler(&mut core, word) {
@@ -144,27 +248,40 @@ impl Interpreter {
                 state.pc = target;
                 None
             }
-            Err(exit @ Exit::SystemCall { .. }) => {
+            Err(exit) if exit.after_instruction() => {
                 state.pc = next;
                 Some(exit)
             }
-            Err(exit) => {
-                state.retired_instructions -= 1;
-                Some(exit)
-            }
+            Err(exit) => Some(exit),
         }
     }
 }
 
+impl<M: Memory> Interpreter<M> {
+    /// Fetches and decodes the instruction at `pc` and caches it.
+    #[cold]
+    fn decode_at(&mut self, pc: u32, memory: &mut M) -> Result<(Handler<M>, u32), Exit> {
+        let word = memory.read_u32(pc).map_err(Exit::MemoryFault)?;
+        let instruction = self.decoder.decode(word).ok_or(Exit::Undefined { word })?;
+        let handler = self.handlers[instruction.index as usize].ok_or(Exit::Unimplemented {
+            mnemonic: &instruction.opcode.mnemonic,
+            word,
+        })?;
+        memory.watch_code(pc);
+        self.cache.insert(pc, handler, word);
+        Ok((handler, word))
+    }
+}
+
 /// What a handler works on.
-pub(crate) struct Core<'a> {
+pub(crate) struct Core<'a, M: Memory> {
     pub state: &'a mut ThreadState,
-    pub memory: &'a mut dyn Memory,
+    pub memory: &'a mut M,
     /// Address of the instruction being executed
     pub pc: u32,
 }
 
-impl Core<'_> {
+impl<M: Memory> Core<'_, M> {
     pub fn gpr(&self, index: usize) -> u64 {
         self.state.gpr[index]
     }

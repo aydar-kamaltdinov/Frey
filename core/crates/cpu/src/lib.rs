@@ -9,5 +9,6 @@
 
 pub mod interpreter;
 pub mod isa;
+pub mod jit;
 pub mod memory;
 pub mod state;

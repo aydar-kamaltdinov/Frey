@@ -57,7 +57,7 @@ pub fn x_audio_register_render_driver_client(call: &mut Call) -> Result<Outcome,
     call.memory.write_u32(client + 4, context)?;
     let stub = call
         .data
-        .allocate(call.memory, 4 * (1 + STUB_BODY.len() as u32))?;
+        .allocate_code(call.memory, 4 * (1 + STUB_BODY.len() as u32))?;
     call.memory.write_u32(stub, SC)?;
     for (index, word) in STUB_BODY.iter().enumerate() {
         call.memory

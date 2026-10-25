@@ -11,15 +11,7 @@ use crate::kernel::video;
 
 pub fn x_get_video_mode(call: &mut Call) -> Result<Outcome, Failure> {
     let out = call.argument_u32(0);
-    let fields = [
-        video::WIDTH,
-        video::HEIGHT,
-        video::INTERLACED as u32,
-        video::WIDESCREEN as u32,
-        video::HIGH_DEFINITION as u32,
-        video::REFRESH_RATE.to_bits(),
-        video::STANDARD,
-    ];
+    let fields = video::video_mode_words();
     for (index, value) in fields.iter().enumerate() {
         call.memory.write_u32(out + 4 * index as u32, *value)?;
     }

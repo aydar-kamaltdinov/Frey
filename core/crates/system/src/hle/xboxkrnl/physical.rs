@@ -8,7 +8,8 @@
 
 use super::super::{Call, Failure, Outcome};
 use crate::memory::map::{
-    PHYSICAL_16M_BASE, PHYSICAL_4K_BASE, PHYSICAL_64K_BASE, PHYSICAL_MASK, SIZE_64K,
+    physical_to_window, window_to_physical, PHYSICAL_16M_BASE, PHYSICAL_4K_BASE,
+    PHYSICAL_4K_OFFSET, PHYSICAL_64K_BASE, SIZE_64K,
 };
 
 /// Page size flags in the protect argument (winnt.h; 16 MiB is the Xbox 360 addition)
@@ -35,11 +36,22 @@ pub fn mm_allocate_physical_memory_ex(call: &mut Call) -> Result<Outcome, Failur
     let (base, page) = window(protect);
     let alignment = alignment.max(page);
     let size = size.next_multiple_of(page.max(1));
+    // The 4 KiB window cannot show the first physical page
+    let low = if base == PHYSICAL_4K_BASE {
+        low.max(PHYSICAL_4K_OFFSET)
+    } else {
+        low
+    };
     let address = call
         .memory
         .allocate_physical_range(size, alignment, low, high)
-        .map(|physical| base | physical)
+        .map(|physical| physical_to_window(physical, base))
         .unwrap_or(0);
+    if address != 0 {
+        call.kernel
+            .physical_allocations
+            .insert(address, (size, protect));
+    }
     Ok(Outcome::Return(address as u64))
 }
 
@@ -52,5 +64,5 @@ pub fn mm_free_physical_memory(call: &mut Call) -> Result<Outcome, Failure> {
 
 pub fn mm_get_physical_address(call: &mut Call) -> Result<Outcome, Failure> {
     let address = call.argument_u32(0);
-    Ok(Outcome::Return((address & PHYSICAL_MASK) as u64))
+    Ok(Outcome::Return(window_to_physical(address) as u64))
 }

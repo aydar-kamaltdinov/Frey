@@ -1,0 +1,106 @@
+//! Xenos tiled memory layout (textures, resolve destinations, the front buffer).
+//!
+//! - 32-bit texels: gpu-005 `screenshot.c` (Free60 homebrew) reads the console's tiled front
+//!   buffer this way — the reference.
+//! - Any element size (1, 2, 4, 8, 16 bytes; compressed formats tile their 4×4 blocks as
+//!   elements): [`tiled_offset`], the general form of the same layout (tiles of 32×32
+//!   elements, macro tiles of 2 KiB interleaved across rows). A test requires it to equal the
+//!   reference for 4-byte elements; other sizes are checked on real textures.
+
+/// Rows and columns are padded to whole 32×32 tiles.
+pub const TILE: u32 = 32;
+
+/// Texel index (in 32-bit words from the base) of texel (`x`, `y`) in a tiled surface `width`
+/// texels wide (padded to a multiple of 32).
+pub fn tiled_offset_32(x: u32, y: u32, width: u32) -> u32 {
+    let width = width.next_multiple_of(TILE);
+    let tile = (y & !31) * width + (x & !31) * 32;
+    let inside = ((x & 3) + ((y & 1) << 2) + ((x & 28) << 1) + ((y & 30) << 5)) ^ ((y & 8) << 2);
+    tile + inside
+}
+
+/// Element index of element (`x`, `y`) in a tiled surface `width` elements wide whose elements
+/// are `bytes` long (1, 2, 4, 8, 16).
+pub fn tiled_offset(x: u32, y: u32, width: u32, bytes: u32) -> u32 {
+    let log_bytes = bytes.trailing_zeros();
+    let aligned_width = width.next_multiple_of(TILE);
+    let macro_tile = ((x >> 5) + (y >> 5) * (aligned_width >> 5)) << (log_bytes + 7);
+    let micro = ((x & 7) + ((y & 6) << 2)) << log_bytes;
+    let offset = macro_tile
+        + ((micro & !15) << 1)
+        + (micro & 15)
+        + ((y & 8) << (3 + log_bytes))
+        + ((y & 1) << 4);
+    (((offset & !511) << 3)
+        + ((offset & 448) << 2)
+        + (offset & 63)
+        + ((y & 16) << 7)
+        + (((((y & 8) >> 2) + (x >> 3)) & 3) << 6))
+        >> log_bytes
+}
+
+/// Bytes a tiled surface of `width × height` elements of `bytes` bytes occupies.
+pub fn tiled_size(width: u32, height: u32, bytes: u32) -> u32 {
+    width.next_multiple_of(TILE) * height.next_multiple_of(TILE) * bytes
+}
+
+/// Bytes a tiled 32-bit surface occupies.
+pub fn tiled_size_32(width: u32, height: u32) -> u32 {
+    width.next_multiple_of(TILE) * height.next_multiple_of(TILE) * 4
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_texel_of_a_tile_has_its_own_slot() {
+        let mut seen = vec![false; 1024];
+        for y in 0..32 {
+            for x in 0..32 {
+                let index = tiled_offset_32(x, y, 32) as usize;
+                assert!(!seen[index], "({x}, {y}) collides");
+                seen[index] = true;
+            }
+        }
+    }
+
+    #[test]
+    fn the_general_layout_equals_the_reference_for_32_bits() {
+        for width in [32, 64, 320, 1280] {
+            for y in 0..96 {
+                for x in 0..width {
+                    assert_eq!(
+                        tiled_offset(x, y, width, 4),
+                        tiled_offset_32(x, y, width),
+                        "({x}, {y}) in {width}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_general_layout_is_a_permutation_for_every_size() {
+        for bytes in [1, 2, 4, 8, 16] {
+            let (width, height) = (64, 64);
+            let mut seen = vec![false; (width * height) as usize];
+            for y in 0..height {
+                for x in 0..width {
+                    let index = tiled_offset(x, y, width, bytes) as usize;
+                    assert!(
+                        index < seen.len() && !seen[index],
+                        "{bytes} bytes: ({x}, {y})"
+                    );
+                    seen[index] = true;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tiles_follow_each_other_along_a_row() {
+        assert_eq!(tiled_offset_32(32, 0, 1280), 1024);
+        assert_eq!(tiled_offset_32(0, 32, 1280), 1280 * 32);
+    }
+}

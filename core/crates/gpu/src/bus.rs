@@ -1,0 +1,55 @@
+//! What the GPU sees of the console: physical memory (big-endian words) and its own registers.
+//! The system implements this over guest memory; tests use a flat fake.
+
+use crate::registers::Registers;
+
+/// GPU addresses are physical: the low 29 bits of any CPU physical-window address.
+pub const PHYSICAL_MASK: u32 = 0x1FFF_FFFF;
+
+/// The 4K physical window of the CPU (0xE0000000 and up) is offset by one page; titles store
+/// addresses from it in GPU structures and the GPU follows the same mapping (NFS MW's VdSwap
+/// front buffer constant holds 0xF7797000 for the buffer its resolve writes at 0x17798000).
+const WINDOW_4K_BASE: u32 = 0xE000_0000;
+const WINDOW_4K_OFFSET: u32 = 0x1000;
+
+/// A GPU address as a physical address.
+pub fn physical_address(address: u32) -> u32 {
+    if address >= WINDOW_4K_BASE {
+        (address & PHYSICAL_MASK).wrapping_add(WINDOW_4K_OFFSET) & PHYSICAL_MASK
+    } else {
+        address & PHYSICAL_MASK
+    }
+}
+
+pub trait GpuBus {
+    fn read_physical(&mut self, physical: u32) -> u32;
+    fn write_physical(&mut self, physical: u32, value: u32);
+    fn registers(&mut self) -> &mut Registers;
+
+    /// Bytes of physical memory as they are stored (big-endian words); implementations copy
+    /// whole ranges (vertex buffers, textures).
+    fn read_bytes(&mut self, physical: u32, out: &mut [u8]) {
+        for (index, chunk) in out.chunks_mut(4).enumerate() {
+            let word = self
+                .read_physical(physical + 4 * index as u32)
+                .to_be_bytes();
+            chunk.copy_from_slice(&word[..chunk.len()]);
+        }
+    }
+
+    /// Starts reporting CPU writes to `[physical, physical + length)` (`take_dirty`).
+    fn watch(&mut self, _physical: u32, _length: u32) {}
+
+    /// Whether the range was written since it was watched or last asked; clears the mark.
+    fn take_dirty(&mut self, _physical: u32, _length: u32) -> bool {
+        true
+    }
+
+    fn write_bytes(&mut self, physical: u32, data: &[u8]) {
+        for (index, chunk) in data.chunks(4).enumerate() {
+            let mut word = [0u8; 4];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_physical(physical + 4 * index as u32, u32::from_be_bytes(word));
+        }
+    }
+}

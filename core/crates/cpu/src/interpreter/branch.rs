@@ -7,6 +7,7 @@
 
 use super::{Core, ExecResult, Flow};
 use crate::isa::fields::{bd, bi, bit30, bit31, bo, crfd, crfs, field, li};
+use crate::memory::Memory;
 
 const BO_IGNORE_CONDITION: u32 = 0b10000;
 const BO_CONDITION_VALUE: u32 = 0b01000;
@@ -15,7 +16,7 @@ const BO_CTR_ZERO: u32 = 0b00010;
 /// Branch targets are word aligned
 const TARGET_ALIGNMENT_MASK: u64 = !0x3;
 
-impl Core<'_> {
+impl<M: Memory> Core<'_, M> {
     /// Applies BO/BI: decrements CTR if asked and says whether the branch is taken.
     fn branch_condition(&mut self, word: u32, may_decrement: bool) -> bool {
         let bo = bo(word);
@@ -42,7 +43,7 @@ impl Core<'_> {
     }
 }
 
-pub fn b(core: &mut Core, word: u32) -> ExecResult {
+pub fn b<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let displacement = li(word) as u32;
     let target = if bit30(word) {
         displacement
@@ -53,7 +54,7 @@ pub fn b(core: &mut Core, word: u32) -> ExecResult {
     Ok(Flow::Branch(target))
 }
 
-pub fn bc(core: &mut Core, word: u32) -> ExecResult {
+pub fn bc<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let taken = core.branch_condition(word, true);
     let displacement = bd(word) as u32;
     let target = if bit30(word) {
@@ -69,7 +70,7 @@ pub fn bc(core: &mut Core, word: u32) -> ExecResult {
     })
 }
 
-pub fn bclr(core: &mut Core, word: u32) -> ExecResult {
+pub fn bclr<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     // The target is the LR before this instruction links
     let target = (core.state.lr & TARGET_ALIGNMENT_MASK) as u32;
     let taken = core.branch_condition(word, true);
@@ -81,7 +82,7 @@ pub fn bclr(core: &mut Core, word: u32) -> ExecResult {
     })
 }
 
-pub fn bcctr(core: &mut Core, word: u32) -> ExecResult {
+pub fn bcctr<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let target = (core.state.ctr & TARGET_ALIGNMENT_MASK) as u32;
     // bcctr with "decrement CTR" is an invalid form; CTR is never decremented
     let taken = core.branch_condition(word, false);
@@ -93,8 +94,8 @@ pub fn bcctr(core: &mut Core, word: u32) -> ExecResult {
     })
 }
 
-fn condition_register_logical(
-    core: &mut Core,
+fn condition_register_logical<M: Memory>(
+    core: &mut Core<M>,
     word: u32,
     operation: fn(bool, bool) -> bool,
 ) -> ExecResult {
@@ -104,39 +105,39 @@ fn condition_register_logical(
     Ok(Flow::Next)
 }
 
-pub fn crand(core: &mut Core, word: u32) -> ExecResult {
+pub fn crand<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     condition_register_logical(core, word, |a, b| a & b)
 }
 
-pub fn cror(core: &mut Core, word: u32) -> ExecResult {
+pub fn cror<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     condition_register_logical(core, word, |a, b| a | b)
 }
 
-pub fn crxor(core: &mut Core, word: u32) -> ExecResult {
+pub fn crxor<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     condition_register_logical(core, word, |a, b| a ^ b)
 }
 
-pub fn crnand(core: &mut Core, word: u32) -> ExecResult {
+pub fn crnand<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     condition_register_logical(core, word, |a, b| !(a & b))
 }
 
-pub fn crnor(core: &mut Core, word: u32) -> ExecResult {
+pub fn crnor<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     condition_register_logical(core, word, |a, b| !(a | b))
 }
 
-pub fn creqv(core: &mut Core, word: u32) -> ExecResult {
+pub fn creqv<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     condition_register_logical(core, word, |a, b| a == b)
 }
 
-pub fn crandc(core: &mut Core, word: u32) -> ExecResult {
+pub fn crandc<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     condition_register_logical(core, word, |a, b| a & !b)
 }
 
-pub fn crorc(core: &mut Core, word: u32) -> ExecResult {
+pub fn crorc<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     condition_register_logical(core, word, |a, b| a | !b)
 }
 
-pub fn mcrf(core: &mut Core, word: u32) -> ExecResult {
+pub fn mcrf<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let value = core.state.cr_field(crfs(word));
     core.state.set_cr_field(crfd(word), value);
     Ok(Flow::Next)

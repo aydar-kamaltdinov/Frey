@@ -7,6 +7,7 @@
 use super::arithmetic::{mask64, replicate_word};
 use super::{Core, ExecResult, Flow};
 use crate::isa::fields::{bit31, mb5, mb6, me5, ra, rb, rt, sh5, sh6};
+use crate::memory::Memory;
 
 /// The 32-bit rotate masks start at IBM bit 32
 const WORD_MASK_OFFSET: u32 = 32;
@@ -14,7 +15,7 @@ const WORD_MASK_OFFSET: u32 = 32;
 const WORD_SHIFT_MASK: u64 = 0x3F;
 const DOUBLEWORD_SHIFT_MASK: u64 = 0x7F;
 
-impl Core<'_> {
+impl<M: Memory> Core<'_, M> {
     fn write_ra(&mut self, word: u32, value: u64) -> ExecResult {
         self.set_gpr(ra(word), value);
         if bit31(word) {
@@ -32,42 +33,42 @@ fn word_mask(word: u32) -> u64 {
     mask64(mb5(word) + WORD_MASK_OFFSET, me5(word) + WORD_MASK_OFFSET)
 }
 
-pub fn rlwinm(core: &mut Core, word: u32) -> ExecResult {
+pub fn rlwinm<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let rotated = rotate_word(core.gpr(rt(word)), sh5(word));
     core.write_ra(word, rotated & word_mask(word))
 }
 
-pub fn rlwnm(core: &mut Core, word: u32) -> ExecResult {
+pub fn rlwnm<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let amount = (core.gpr(rb(word)) & 0x1F) as u32;
     let rotated = rotate_word(core.gpr(rt(word)), amount);
     core.write_ra(word, rotated & word_mask(word))
 }
 
-pub fn rlwimi(core: &mut Core, word: u32) -> ExecResult {
+pub fn rlwimi<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let rotated = rotate_word(core.gpr(rt(word)), sh5(word));
     let mask = word_mask(word);
     let value = (rotated & mask) | (core.gpr(ra(word)) & !mask);
     core.write_ra(word, value)
 }
 
-pub fn rldicl(core: &mut Core, word: u32) -> ExecResult {
+pub fn rldicl<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let rotated = core.gpr(rt(word)).rotate_left(sh6(word));
     core.write_ra(word, rotated & mask64(mb6(word), 63))
 }
 
 /// rldicr: the 6-bit field holds ME
-pub fn rldicr(core: &mut Core, word: u32) -> ExecResult {
+pub fn rldicr<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let rotated = core.gpr(rt(word)).rotate_left(sh6(word));
     core.write_ra(word, rotated & mask64(0, mb6(word)))
 }
 
-pub fn rldic(core: &mut Core, word: u32) -> ExecResult {
+pub fn rldic<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let shift = sh6(word);
     let rotated = core.gpr(rt(word)).rotate_left(shift);
     core.write_ra(word, rotated & mask64(mb6(word), 63 - shift))
 }
 
-pub fn rldimi(core: &mut Core, word: u32) -> ExecResult {
+pub fn rldimi<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let shift = sh6(word);
     let rotated = core.gpr(rt(word)).rotate_left(shift);
     let mask = mask64(mb6(word), 63 - shift);
@@ -75,19 +76,19 @@ pub fn rldimi(core: &mut Core, word: u32) -> ExecResult {
     core.write_ra(word, value)
 }
 
-pub fn rldcl(core: &mut Core, word: u32) -> ExecResult {
+pub fn rldcl<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let amount = (core.gpr(rb(word)) & 0x3F) as u32;
     let rotated = core.gpr(rt(word)).rotate_left(amount);
     core.write_ra(word, rotated & mask64(mb6(word), 63))
 }
 
-pub fn rldcr(core: &mut Core, word: u32) -> ExecResult {
+pub fn rldcr<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let amount = (core.gpr(rb(word)) & 0x3F) as u32;
     let rotated = core.gpr(rt(word)).rotate_left(amount);
     core.write_ra(word, rotated & mask64(0, mb6(word)))
 }
 
-pub fn slw(core: &mut Core, word: u32) -> ExecResult {
+pub fn slw<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let amount = core.gpr(rb(word)) & WORD_SHIFT_MASK;
     let value = if amount >= 32 {
         0
@@ -97,7 +98,7 @@ pub fn slw(core: &mut Core, word: u32) -> ExecResult {
     core.write_ra(word, value)
 }
 
-pub fn srw(core: &mut Core, word: u32) -> ExecResult {
+pub fn srw<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let amount = core.gpr(rb(word)) & WORD_SHIFT_MASK;
     let value = if amount >= 32 {
         0
@@ -109,7 +110,7 @@ pub fn srw(core: &mut Core, word: u32) -> ExecResult {
 
 /// Algebraic word shift: the result is sign-extended to 64 bits; CA is set when the source is
 /// negative and any 1 bit was shifted out.
-fn shift_right_algebraic_word(core: &mut Core, word: u32, amount: u64) -> ExecResult {
+fn shift_right_algebraic_word<M: Memory>(core: &mut Core<M>, word: u32, amount: u64) -> ExecResult {
     let source = core.gpr(rt(word)) as i32;
     let (value, lost) = if amount >= 32 {
         (if source < 0 { -1i64 } else { 0 }, source != 0)
@@ -121,16 +122,16 @@ fn shift_right_algebraic_word(core: &mut Core, word: u32, amount: u64) -> ExecRe
     core.write_ra(word, value as u64)
 }
 
-pub fn sraw(core: &mut Core, word: u32) -> ExecResult {
+pub fn sraw<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let amount = core.gpr(rb(word)) & WORD_SHIFT_MASK;
     shift_right_algebraic_word(core, word, amount)
 }
 
-pub fn srawi(core: &mut Core, word: u32) -> ExecResult {
+pub fn srawi<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     shift_right_algebraic_word(core, word, sh5(word) as u64)
 }
 
-pub fn sld(core: &mut Core, word: u32) -> ExecResult {
+pub fn sld<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let amount = core.gpr(rb(word)) & DOUBLEWORD_SHIFT_MASK;
     let value = if amount >= 64 {
         0
@@ -140,7 +141,7 @@ pub fn sld(core: &mut Core, word: u32) -> ExecResult {
     core.write_ra(word, value)
 }
 
-pub fn srd(core: &mut Core, word: u32) -> ExecResult {
+pub fn srd<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let amount = core.gpr(rb(word)) & DOUBLEWORD_SHIFT_MASK;
     let value = if amount >= 64 {
         0
@@ -150,7 +151,11 @@ pub fn srd(core: &mut Core, word: u32) -> ExecResult {
     core.write_ra(word, value)
 }
 
-fn shift_right_algebraic_doubleword(core: &mut Core, word: u32, amount: u64) -> ExecResult {
+fn shift_right_algebraic_doubleword<M: Memory>(
+    core: &mut Core<M>,
+    word: u32,
+    amount: u64,
+) -> ExecResult {
     let source = core.gpr(rt(word)) as i64;
     let (value, lost) = if amount >= 64 {
         (if source < 0 { -1 } else { 0 }, source != 0)
@@ -162,11 +167,11 @@ fn shift_right_algebraic_doubleword(core: &mut Core, word: u32, amount: u64) -> 
     core.write_ra(word, value as u64)
 }
 
-pub fn srad(core: &mut Core, word: u32) -> ExecResult {
+pub fn srad<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let amount = core.gpr(rb(word)) & DOUBLEWORD_SHIFT_MASK;
     shift_right_algebraic_doubleword(core, word, amount)
 }
 
-pub fn sradi(core: &mut Core, word: u32) -> ExecResult {
+pub fn sradi<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     shift_right_algebraic_doubleword(core, word, sh6(word) as u64)
 }

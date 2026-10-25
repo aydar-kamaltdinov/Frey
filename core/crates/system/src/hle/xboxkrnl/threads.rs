@@ -127,15 +127,27 @@ pub fn ke_query_base_priority_thread(call: &mut Call) -> Result<Outcome, Failure
     Ok(Outcome::Return(priority as i64 as u64))
 }
 
-/// KeSetAffinityThread(PKTHREAD, affinity, PULONG previous) → NTSTATUS
+/// KeSetAffinityThread(PKTHREAD, affinity, PULONG previous) → NTSTATUS. The thread moves to
+/// the lowest processor in the mask: its PRCB.Number changes (threads still share one host
+/// thread; the number is what guest code sees).
 pub fn ke_set_affinity_thread(call: &mut Call) -> Result<Outcome, Failure> {
+    use crate::kernel::layout::pcr;
     let kthread = call.argument_u32(0);
     let affinity = call.argument_u32(1);
     let previous_out = call.argument_u32(2);
-    let previous = match call.kernel.scheduler.by_kthread(kthread) {
-        Some(thread) => std::mem::replace(&mut thread.affinity, affinity),
+    let (previous, pcr_address) = match call.kernel.scheduler.by_kthread(kthread) {
+        Some(thread) => (
+            std::mem::replace(&mut thread.affinity, affinity),
+            thread.block.pcr,
+        ),
         None => return Ok(Outcome::Return(status::INVALID_HANDLE as u64)),
     };
+    if affinity != 0 {
+        call.memory.write_u8(
+            pcr_address + pcr::PROCESSOR_NUMBER,
+            affinity.trailing_zeros() as u8,
+        )?;
+    }
     if previous_out != 0 {
         call.memory.write_u32(previous_out, previous)?;
     }
@@ -148,4 +160,23 @@ pub fn ex_terminate_thread(call: &mut Call) -> Result<Outcome, Failure> {
 
 pub fn nt_yield_execution(_call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Yield(status::SUCCESS as u64))
+}
+
+/// KeEnterCriticalRegion / KeLeaveCriticalRegion: KTHREAD.KernelApcDisable counts down on
+/// entry, up on leaving (NT). APCs are not delivered yet, so this only keeps the field right.
+fn adjust_apc_disable(call: &mut Call, delta: i32) -> Result<Outcome, Failure> {
+    use crate::kernel::layout::thread;
+    let field = call.current_thread() + thread::KERNEL_APC_DISABLE;
+    let value = call.memory.read_u32(field)? as i32;
+    call.memory
+        .write_u32(field, value.wrapping_add(delta) as u32)?;
+    Ok(Outcome::Return(0))
+}
+
+pub fn ke_enter_critical_region(call: &mut Call) -> Result<Outcome, Failure> {
+    adjust_apc_disable(call, -1)
+}
+
+pub fn ke_leave_critical_region(call: &mut Call) -> Result<Outcome, Failure> {
+    adjust_apc_disable(call, 1)
 }

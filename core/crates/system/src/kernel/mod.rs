@@ -3,7 +3,9 @@
 
 pub mod audio;
 pub mod files;
+pub mod graphics;
 pub mod handles;
+pub mod input;
 pub mod layout;
 pub mod notifications;
 pub mod objects;
@@ -13,6 +15,7 @@ pub mod thread_block;
 pub mod time;
 pub mod timers;
 pub mod tls;
+pub mod variables;
 pub mod video;
 pub mod virtual_memory;
 pub mod xconfig;
@@ -21,9 +24,16 @@ pub mod xconfig;
 pub struct Kernel {
     pub virtual_memory: virtual_memory::VirtualMemory,
     pub tls: tls::Tls,
+    pub variables: variables::Variables,
+    /// Physical allocations by window address: (size, protection)
+    pub physical_allocations: std::collections::BTreeMap<u32, (u32, u32)>,
     pub clock: time::Clock,
     pub handles: handles::Handles,
     pub audio: audio::Audio,
+    pub input: input::Input,
+    pub graphics: graphics::Graphics,
+    /// Guest block holding the graphics interrupt callback for the interrupt thread
+    pub graphics_callback_block: Option<u32>,
     pub profiles: profiles::Profiles,
     pub notifications: notifications::Notifications,
     pub files: files::FileSystem,
@@ -35,7 +45,7 @@ pub struct Kernel {
     pub default_stack_size: u32,
     pub next_thread_id: u32,
     /// System stubs: address of their `sc` → the HLE function it calls
-    pub internal_calls: std::collections::HashMap<u32, crate::hle::Function>,
+    pub internal_calls: crate::address_map::AddressMap<crate::hle::Function>,
     /// Notable kernel events for reports (services answered as unavailable, ...)
     pub log: Vec<String>,
 }

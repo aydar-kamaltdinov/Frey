@@ -1,0 +1,812 @@
+//! Guest block → host code (AArch64).
+//!
+//! A block is the guest instructions from its start up to a branch, `sc`,
+//! [`MAX_BLOCK_INSTRUCTIONS`] or the end of its 4 KiB page. Its code is a function
+//! `extern "C" fn(state: *mut ThreadState, context: *mut Context) -> u64` returning 0 when the
+//! block ran to its end (`state.pc` says where to go next) and nonzero when an exit happened
+//! (the context holds it).
+//!
+//! Guest registers live in `ThreadState`; each translated instruction loads what it reads into
+//! scratch registers and stores what it writes. The semantics are the interpreter's, in 32-bit
+//! mode (MSR[SF] = 0; `Jit::run` leaves 64-bit mode to the interpreter):
+//! - **Native**: integer immediates and logic, rlwinm, compares, loads and stores, LR/CTR
+//!   moves and the branches.
+//! - **Everything else**: a direct call of the interpreter's handler for the instruction
+//!   (`fallback`), known when the block is compiled: no fetch, no decode, no dispatch.
+//! - **Memory**: the guest page table of [`FastTables`](crate::memory::FastTables) gives the
+//!   physical page; a missing entry, an access crossing the page or a store to a page holding
+//!   code takes the slow path through `Memory` (`read_memory` / `write_memory`), which reports
+//!   faults exactly as the interpreter would.
+//!
+//! Retired instructions: a block adds its length at its end; helpers that leave the block early
+//! add the instructions before them themselves.
+
+use super::arm64::{self, cond, Assembler, Label, Logic, Reg, FP, LR, SP, ZR};
+use crate::interpreter::mask64;
+use crate::isa::fields::{
+    bd, bi, bit21, bit30, bit31, bo, crfd, ds14, li, mb5, me5, ra, rb, rt, sh5, simm16, spr, uimm16,
+};
+use crate::state::ThreadState;
+use std::mem::offset_of;
+
+pub const MAX_BLOCK_INSTRUCTIONS: usize = 64;
+const PAGE_SHIFT: u32 = 12;
+const PAGE_BYTES: u32 = 1 << PAGE_SHIFT;
+
+/// Host registers the generated code uses.
+mod host {
+    use super::Reg;
+    /// Callee-saved: survive helper calls
+    pub const STATE: Reg = 19;
+    pub const CONTEXT: Reg = 20;
+    pub const PAGES: Reg = 21;
+    pub const PHYSICAL: Reg = 22;
+    pub const CODE_PAGES: Reg = 23;
+    /// The effective address of the current access
+    pub const ADDRESS: Reg = 24;
+    /// The block lookup cache (chaining), and its pair partner
+    pub const LOOKUP: Reg = 25;
+    pub const SPARE: Reg = 26;
+    /// Scratch
+    pub const A: Reg = 9;
+    pub const B: Reg = 10;
+    pub const C: Reg = 11;
+    pub const VALUE: Reg = 12;
+    pub const D: Reg = 13;
+    pub const E: Reg = 14;
+    pub const CONSTANT: Reg = 15;
+    /// Helper addresses for BLR (IP0)
+    pub const CALL: Reg = 16;
+}
+
+/// Stack frame: FP/LR and x19-x26.
+const FRAME_BYTES: i32 = 80;
+/// Instructions of the prologue: a block chained to is entered after it (the first block of
+/// a run made the frame and loaded the registers, and every block's frame is the same).
+const PROLOGUE_INSTRUCTIONS: usize = 12;
+pub const PROLOGUE_BYTES: u32 = 4 * PROLOGUE_INSTRUCTIONS as u32;
+/// Entries of the lookup cache, log2 (a slot is 16 bytes: guest pc, entry)
+pub const LOOKUP_BITS: u32 = 16;
+
+/// Offsets in `ThreadState` and the context.
+fn gpr(register: usize) -> u32 {
+    (offset_of!(ThreadState, gpr) + 8 * register) as u32
+}
+fn lr() -> u32 {
+    offset_of!(ThreadState, lr) as u32
+}
+fn ctr() -> u32 {
+    offset_of!(ThreadState, ctr) as u32
+}
+fn cr() -> u32 {
+    offset_of!(ThreadState, cr) as u32
+}
+fn summary_overflow() -> u32 {
+    (offset_of!(ThreadState, xer) + offset_of!(crate::state::Xer, so)) as u32
+}
+fn pc() -> u32 {
+    offset_of!(ThreadState, pc) as u32
+}
+fn retired() -> u32 {
+    offset_of!(ThreadState, retired_instructions) as u32
+}
+
+/// Addresses of the helpers generated code calls (`jit::mod`).
+#[derive(Clone, Copy)]
+pub struct Helpers {
+    pub fallback: u64,
+    pub read: u64,
+    pub write: u64,
+}
+
+/// Where the context keeps what generated code reads (`Context` is repr(C), these first).
+pub const CONTEXT_PAGES: u32 = 0;
+pub const CONTEXT_PHYSICAL: u32 = 8;
+pub const CONTEXT_CODE_PAGES: u32 = 16;
+pub const CONTEXT_LOOKUP: u32 = 24;
+/// Retired count at which blocks stop going on to the next block themselves
+pub const CONTEXT_LIMIT: u32 = 32;
+/// Nonzero when guest code changed: blocks return instead of chaining
+pub const CONTEXT_STOP_CHAINING: u32 = 40;
+
+/// What the translator needs to know about one guest instruction.
+pub struct Decoded {
+    pub mnemonic: &'static str,
+    /// The interpreter's handler, as an address
+    pub handler: u64,
+}
+
+pub struct Translation {
+    pub code: Vec<u32>,
+    pub instructions: usize,
+}
+
+/// How a load or store forms its address.
+#[derive(Clone, Copy)]
+enum Form {
+    Displacement,
+    DisplacementDs,
+    Indexed,
+}
+
+#[derive(Clone, Copy)]
+struct Access {
+    form: Form,
+    bytes: u32,
+    store: bool,
+    signed: bool,
+    update: bool,
+}
+
+/// The natively translated loads and stores.
+fn access(mnemonic: &str) -> Option<Access> {
+    use Form::*;
+    let (form, bytes, store, signed, update) = match mnemonic {
+        "lbz" => (Displacement, 1, false, false, false),
+        "lbzu" => (Displacement, 1, false, false, true),
+        "lhz" => (Displacement, 2, false, false, false),
+        "lhzu" => (Displacement, 2, false, false, true),
+        "lha" => (Displacement, 2, false, true, false),
+        "lhau" => (Displacement, 2, false, true, true),
+        "lwz" => (Displacement, 4, false, false, false),
+        "lwzu" => (Displacement, 4, false, false, true),
+        "ld" => (DisplacementDs, 8, false, false, false),
+        "ldu" => (DisplacementDs, 8, false, false, true),
+        "lwa" => (DisplacementDs, 4, false, true, false),
+        "lbzx" => (Indexed, 1, false, false, false),
+        "lbzux" => (Indexed, 1, false, false, true),
+        "lhzx" => (Indexed, 2, false, false, false),
+        "lhzux" => (Indexed, 2, false, false, true),
+        "lhax" => (Indexed, 2, false, true, false),
+        "lhaux" => (Indexed, 2, false, true, true),
+        "lwzx" => (Indexed, 4, false, false, false),
+        "lwzux" => (Indexed, 4, false, false, true),
+        "lwax" => (Indexed, 4, false, true, false),
+        "lwaux" => (Indexed, 4, false, true, true),
+        "ldx" => (Indexed, 8, false, false, false),
+        "ldux" => (Indexed, 8, false, false, true),
+        "stb" => (Displacement, 1, true, false, false),
+        "stbu" => (Displacement, 1, true, false, true),
+        "sth" => (Displacement, 2, true, false, false),
+        "sthu" => (Displacement, 2, true, false, true),
+        "stw" => (Displacement, 4, true, false, false),
+        "stwu" => (Displacement, 4, true, false, true),
+        "std" => (DisplacementDs, 8, true, false, false),
+        "stdu" => (DisplacementDs, 8, true, false, true),
+        "stbx" => (Indexed, 1, true, false, false),
+        "stbux" => (Indexed, 1, true, false, true),
+        "sthx" => (Indexed, 2, true, false, false),
+        "sthux" => (Indexed, 2, true, false, true),
+        "stwx" => (Indexed, 4, true, false, false),
+        "stwux" => (Indexed, 4, true, false, true),
+        "stdx" => (Indexed, 8, true, false, false),
+        "stdux" => (Indexed, 8, true, false, true),
+        _ => return None,
+    };
+    Some(Access {
+        form,
+        bytes,
+        store,
+        signed,
+        update,
+    })
+}
+
+/// Instructions after which a block ends: only these handlers change the PC.
+fn ends_block(mnemonic: &str) -> bool {
+    matches!(mnemonic, "b" | "bc" | "bclr" | "bcctr" | "sc")
+}
+
+/// `or r31,r31,r31` (interpreter `integer::or`)
+const YIELD_HINT: u32 = 0x7FFF_FB78;
+
+/// SPR numbers moved natively
+const SPR_LR: u16 = 8;
+const SPR_CTR: u16 = 9;
+
+/// BO bits (see interpreter `branch`)
+const BO_IGNORE_CONDITION: u32 = 0b10000;
+const BO_CONDITION_VALUE: u32 = 0b01000;
+const BO_KEEP_CTR: u32 = 0b00100;
+const BO_CTR_ZERO: u32 = 0b00010;
+/// The L bit of compares (doubleword)
+const COMPARE_DOUBLEWORD: u32 = 1 << 21;
+
+/// A slow path emitted after the block's main code.
+enum Slow {
+    Access {
+        entry: Label,
+        join: Label,
+        access: Access,
+        pc: u32,
+        index: usize,
+    },
+}
+
+struct Emitter {
+    asm: Assembler,
+    helpers: Helpers,
+    fast: bool,
+    /// x0 holds a helper's nonzero code: 1 = branched (state set), 2 = exit
+    exit_code: Label,
+    /// A helper failed and recorded the exit
+    exit_one: Label,
+    epilogue: Label,
+    slow: Vec<Slow>,
+}
+
+/// Translates the block at `pc`. `fetch` reads instruction words, `decode` describes them
+/// (None: undefined or without a handler — the block ends before it). None when not even the
+/// first instruction can be translated.
+pub fn translate(
+    start: u32,
+    mut fetch: impl FnMut(u32) -> Option<u32>,
+    decode: impl Fn(u32) -> Option<Decoded>,
+    helpers: Helpers,
+    fast: bool,
+) -> Option<Translation> {
+    let mut asm = Assembler::default();
+    let exit_code = asm.label();
+    let exit_one = asm.label();
+    let epilogue = asm.label();
+    let mut emitter = Emitter {
+        asm,
+        helpers,
+        fast,
+        exit_code,
+        exit_one,
+        epilogue,
+        slow: Vec::new(),
+    };
+    emitter.prologue();
+    let mut count = 0usize;
+    let mut ended = false;
+    while count < MAX_BLOCK_INSTRUCTIONS {
+        let pc = start.wrapping_add(4 * count as u32);
+        if count > 0 && (pc ^ start) >> PAGE_SHIFT != 0 {
+            break;
+        }
+        let Some(word) = fetch(pc) else { break };
+        let Some(decoded) = decode(word) else { break };
+        let terminator = emitter.instruction(&decoded, word, pc, count);
+        count += 1;
+        if terminator {
+            ended = true;
+            break;
+        }
+        if ends_block(decoded.mnemonic) {
+            // A fallback that fell through (a branch not taken)
+            emitter.set_pc(pc.wrapping_add(4));
+            ended = true;
+            break;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    if !ended {
+        emitter.set_pc(start.wrapping_add(4 * count as u32));
+    }
+    emitter.finish_block(count);
+    Some(Translation {
+        code: emitter.finish(),
+        instructions: count,
+    })
+}
+
+impl Emitter {
+    fn emit(&mut self, word: u32) {
+        self.asm.emit(word);
+    }
+
+    fn prologue(&mut self) {
+        use host::*;
+        self.emit(arm64::stp_pre(FP, LR, -FRAME_BYTES));
+        self.emit(arm64::mov_sp(FP, SP));
+        self.emit(arm64::stp(STATE, CONTEXT, 16));
+        self.emit(arm64::stp(PAGES, PHYSICAL, 32));
+        self.emit(arm64::stp(CODE_PAGES, ADDRESS, 48));
+        self.emit(arm64::stp(LOOKUP, SPARE, 64));
+        self.emit(arm64::mov(STATE, 0));
+        self.emit(arm64::mov(CONTEXT, 1));
+        self.emit(arm64::ldr_x(PAGES, CONTEXT, CONTEXT_PAGES));
+        self.emit(arm64::ldr_x(PHYSICAL, CONTEXT, CONTEXT_PHYSICAL));
+        self.emit(arm64::ldr_x(CODE_PAGES, CONTEXT, CONTEXT_CODE_PAGES));
+        self.emit(arm64::ldr_x(LOOKUP, CONTEXT, CONTEXT_LOOKUP));
+        // Chained blocks enter past exactly this many instructions: checked in release too
+        assert_eq!(self.asm.code.len(), PROLOGUE_INSTRUCTIONS);
+    }
+
+    /// Adds the block's instructions to the retired count and returns 0; then the shared
+    /// epilogue and exits, then the slow paths.
+    fn finish_block(&mut self, count: usize) {
+        use host::*;
+        self.emit(arm64::ldr_x(A, STATE, retired()));
+        self.add_constant(true, A, A, count as i64);
+        self.emit(arm64::str_x(A, STATE, retired()));
+        // Chaining: below the limit, code unchanged and the next block in the lookup cache →
+        // jump into it past its prologue
+        let done = self.asm.label();
+        self.emit(arm64::ldr_x(B, CONTEXT, CONTEXT_LIMIT));
+        self.emit(arm64::cmp_reg(true, A, B));
+        self.asm.b_cond_to(cond::HS, done);
+        self.emit(arm64::ldr_x(B, CONTEXT, CONTEXT_STOP_CHAINING));
+        self.asm.compare_zero_to(B, true, true, done);
+        self.emit(arm64::ldr_w(C, STATE, pc()));
+        self.emit(arm64::ubfx(false, VALUE, C, 2, LOOKUP_BITS));
+        self.emit(arm64::add_reg(true, VALUE, LOOKUP, VALUE, 4));
+        self.emit(arm64::ldr_x(D, VALUE, 0));
+        self.emit(arm64::cmp_reg(true, D, C));
+        self.asm.b_cond_to(cond::NE, done);
+        self.emit(arm64::ldr_x(E, VALUE, 8));
+        self.emit(arm64::add_imm(true, E, E, PROLOGUE_BYTES));
+        self.emit(arm64::br(E));
+        self.asm.bind(done);
+        self.emit(arm64::movz(true, 0, 0, 0));
+        self.asm.bind(self.epilogue);
+        self.emit(arm64::ldp(LOOKUP, SPARE, 64));
+        self.emit(arm64::ldp(CODE_PAGES, ADDRESS, 48));
+        self.emit(arm64::ldp(PAGES, PHYSICAL, 32));
+        self.emit(arm64::ldp(STATE, CONTEXT, 16));
+        self.emit(arm64::ldp_post(FP, LR, FRAME_BYTES));
+        self.emit(arm64::ret());
+        // Helper codes 1 (branched: the block's work is done) → 0, 2 (exit) → 1
+        self.asm.bind(self.exit_code);
+        self.emit(arm64::sub_imm(true, 0, 0, 1));
+        self.asm.b_to(self.epilogue);
+        self.asm.bind(self.exit_one);
+        self.emit(arm64::movz(true, 0, 1, 0));
+        self.asm.b_to(self.epilogue);
+        for slow in std::mem::take(&mut self.slow) {
+            self.slow_path(slow);
+        }
+    }
+
+    fn finish(self) -> Vec<u32> {
+        self.asm.finish()
+    }
+
+    // Small building blocks
+
+    fn load_gpr(&mut self, d: Reg, register: usize) {
+        self.emit(arm64::ldr_x(d, host::STATE, gpr(register)));
+    }
+
+    /// The low word of a GPR (little-endian host: the first four bytes).
+    fn load_gpr_word(&mut self, d: Reg, register: usize) {
+        self.emit(arm64::ldr_w(d, host::STATE, gpr(register)));
+    }
+
+    fn store_gpr(&mut self, s: Reg, register: usize) {
+        self.emit(arm64::str_x(s, host::STATE, gpr(register)));
+    }
+
+    /// d = n + imm, in 32 or 64 bits.
+    fn add_constant(&mut self, wide: bool, d: Reg, n: Reg, imm: i64) {
+        if (0..4096).contains(&imm) {
+            self.emit(arm64::add_imm(wide, d, n, imm as u32));
+        } else if (-4095..0).contains(&imm) {
+            self.emit(arm64::sub_imm(wide, d, n, (-imm) as u32));
+        } else {
+            self.asm.load_constant(wide, host::CONSTANT, imm as u64);
+            self.emit(arm64::add_reg(wide, d, n, host::CONSTANT, 0));
+        }
+    }
+
+    fn set_pc(&mut self, pc: u32) {
+        self.asm.load_constant(false, host::A, pc as u64);
+        self.emit(arm64::str_w(host::A, host::STATE, self::pc()));
+    }
+
+    /// Calls a helper whose arguments are in place (x0 = context set here).
+    fn call(&mut self, helper: u64) {
+        self.emit(arm64::mov(0, host::CONTEXT));
+        self.asm.load_constant(true, host::CALL, helper);
+        self.emit(arm64::blr(host::CALL));
+    }
+
+    /// Writes CR field `field` from the 4-bit value in `value` (clobbers D).
+    fn set_cr_field(&mut self, field: u32, value: Reg) {
+        use host::*;
+        self.emit(arm64::ldr_w(D, STATE, cr()));
+        self.emit(arm64::bfi(false, D, value, (7 - field) * 4, 4));
+        self.emit(arm64::str_w(D, STATE, cr()));
+    }
+
+    /// The CR field of the flags of a compare just made: LT/GT/EQ by `signed` order, SO
+    /// from XER, into `field`.
+    fn compare_field(&mut self, field: u32, signed: bool) {
+        use host::*;
+        let (less, greater) = if signed {
+            (cond::LT, cond::GT)
+        } else {
+            (cond::LO, cond::HI)
+        };
+        self.emit(arm64::cset(C, less));
+        self.emit(arm64::cset(E, greater));
+        self.emit(arm64::lsl(false, C, C, 3));
+        self.emit(arm64::add_reg(false, C, C, E, 2));
+        self.emit(arm64::cset(E, cond::EQ));
+        self.emit(arm64::add_reg(false, C, C, E, 1));
+        self.emit(arm64::ldrb(E, STATE, summary_overflow()));
+        self.emit(arm64::add_reg(false, C, C, E, 0));
+        self.set_cr_field(field, C);
+    }
+
+    /// CR0 of a record form from the result in `value` (32-bit mode: its low word, signed).
+    fn record(&mut self, value: Reg) {
+        self.emit(arm64::cmp_imm(false, value, 0));
+        self.compare_field(0, true);
+    }
+
+    // Instructions
+
+    /// Emits one instruction; true when it ended the block (a native branch).
+    fn instruction(&mut self, decoded: &Decoded, word: u32, pc: u32, index: usize) -> bool {
+        use host::*;
+        let rc = bit31(word);
+        let oe = bit21(word);
+        match decoded.mnemonic {
+            "addi" | "addis" => {
+                let imm = if decoded.mnemonic == "addi" {
+                    simm16(word)
+                } else {
+                    simm16(word) << 16
+                };
+                if ra(word) == 0 {
+                    self.asm.load_constant(true, A, imm as u64);
+                } else {
+                    self.load_gpr(A, ra(word));
+                    self.add_constant(true, A, A, imm);
+                }
+                self.store_gpr(A, rt(word));
+            }
+            "ori" | "oris" | "xori" | "xoris" | "andi." | "andis." => {
+                let shifted = matches!(decoded.mnemonic, "oris" | "xoris" | "andis.");
+                let imm = uimm16(word) << if shifted { 16 } else { 0 };
+                let op = match decoded.mnemonic {
+                    "ori" | "oris" => Logic::Orr,
+                    "xori" | "xoris" => Logic::Eor,
+                    _ => Logic::And,
+                };
+                self.load_gpr(A, rt(word));
+                self.asm.load_constant(true, B, imm);
+                self.emit(arm64::logic_reg(true, op, false, A, A, B));
+                self.store_gpr(A, ra(word));
+                if matches!(op, Logic::And) {
+                    self.record(A);
+                }
+            }
+            // The yield hint goes through the interpreter, which reports Exit::Yield
+            "or" if word == YIELD_HINT => self.fallback(decoded, word, pc, index),
+            "or" | "and" | "xor" | "nor" | "andc" | "orc" => {
+                let (op, invert) = match decoded.mnemonic {
+                    "or" | "nor" => (Logic::Orr, false),
+                    "orc" => (Logic::Orr, true),
+                    "and" => (Logic::And, false),
+                    "andc" => (Logic::And, true),
+                    _ => (Logic::Eor, false),
+                };
+                self.load_gpr(A, rt(word));
+                self.load_gpr(B, rb(word));
+                self.emit(arm64::logic_reg(true, op, invert, A, A, B));
+                if decoded.mnemonic == "nor" {
+                    self.emit(arm64::logic_reg(true, Logic::Orr, true, A, ZR, A));
+                }
+                self.store_gpr(A, ra(word));
+                if rc {
+                    self.record(A);
+                }
+            }
+            "extsb" | "extsh" | "extsw" => {
+                let bits = match decoded.mnemonic {
+                    "extsb" => 8,
+                    "extsh" => 16,
+                    _ => 32,
+                };
+                self.load_gpr(A, rt(word));
+                self.emit(arm64::sign_extend(A, A, bits));
+                self.store_gpr(A, ra(word));
+                if rc {
+                    self.record(A);
+                }
+            }
+            "add" | "subf" | "neg" if !oe => {
+                self.load_gpr(A, ra(word));
+                match decoded.mnemonic {
+                    "add" => {
+                        self.load_gpr(B, rb(word));
+                        self.emit(arm64::add_reg(true, A, A, B, 0));
+                    }
+                    "subf" => {
+                        self.load_gpr(B, rb(word));
+                        self.emit(arm64::sub_reg(true, A, B, A));
+                    }
+                    _ => self.emit(arm64::sub_reg(true, A, ZR, A)),
+                }
+                self.store_gpr(A, rt(word));
+                if rc {
+                    self.record(A);
+                }
+            }
+            "mullw" if !oe => {
+                self.load_gpr_word(A, ra(word));
+                self.load_gpr_word(B, rb(word));
+                self.emit(arm64::sign_extend(A, A, 32));
+                self.emit(arm64::sign_extend(B, B, 32));
+                self.emit(arm64::mul(true, A, A, B));
+                self.store_gpr(A, rt(word));
+                if rc {
+                    self.record(A);
+                }
+            }
+            "rlwinm" => {
+                // The low word replicated in both halves, rotated, masked (interpreter `rotate`)
+                self.load_gpr_word(A, rt(word));
+                self.emit(arm64::bfi(true, A, A, 32, 32));
+                let amount = sh5(word);
+                if amount != 0 {
+                    self.emit(arm64::ror_x(A, A, 64 - amount));
+                }
+                self.asm
+                    .load_constant(true, B, mask64(mb5(word) + 32, me5(word) + 32));
+                self.emit(arm64::logic_reg(true, Logic::And, false, A, A, B));
+                self.store_gpr(A, ra(word));
+                if rc {
+                    self.record(A);
+                }
+            }
+            "cmpi" | "cmpli" | "cmp" | "cmpl" if word & COMPARE_DOUBLEWORD == 0 => {
+                let signed = matches!(decoded.mnemonic, "cmpi" | "cmp");
+                self.load_gpr_word(A, ra(word));
+                match decoded.mnemonic {
+                    "cmpi" => self.asm.load_constant(false, B, simm16(word) as u32 as u64),
+                    "cmpli" => self.asm.load_constant(false, B, uimm16(word)),
+                    _ => self.load_gpr_word(B, rb(word)),
+                }
+                self.emit(arm64::cmp_reg(false, A, B));
+                self.compare_field(crfd(word), signed);
+            }
+            "mfspr" if matches!(spr(word), SPR_LR | SPR_CTR) => {
+                let offset = if spr(word) == SPR_LR { lr() } else { ctr() };
+                self.emit(arm64::ldr_x(A, STATE, offset));
+                self.store_gpr(A, rt(word));
+            }
+            "mtspr" if matches!(spr(word), SPR_LR | SPR_CTR) => {
+                let offset = if spr(word) == SPR_LR { lr() } else { ctr() };
+                self.load_gpr(A, rt(word));
+                self.emit(arm64::str_x(A, STATE, offset));
+            }
+            "b" => {
+                let displacement = li(word) as u32;
+                let target = if bit30(word) {
+                    displacement
+                } else {
+                    pc.wrapping_add(displacement)
+                };
+                self.link(word, pc);
+                self.set_pc(target);
+                return true;
+            }
+            "bc" | "bclr" | "bcctr" => {
+                self.branch_conditional(decoded.mnemonic, word, pc);
+                return true;
+            }
+            mnemonic => match access(mnemonic) {
+                Some(access) => self.memory_access(access, word, pc, index),
+                None => self.fallback(decoded, word, pc, index),
+            },
+        }
+        false
+    }
+
+    /// LR = the next instruction, for LK = 1.
+    fn link(&mut self, word: u32, pc: u32) {
+        if bit31(word) {
+            self.asm
+                .load_constant(true, host::A, pc.wrapping_add(4) as u64);
+            self.emit(arm64::str_x(host::A, host::STATE, lr()));
+        }
+    }
+
+    fn branch_conditional(&mut self, mnemonic: &str, word: u32, pc: u32) {
+        use host::*;
+        let bo = bo(word);
+        // Target into E, from LR/CTR before this instruction links (bclr) or decrements
+        match mnemonic {
+            "bc" => {
+                let displacement = bd(word) as u32;
+                let target = if bit30(word) {
+                    displacement
+                } else {
+                    pc.wrapping_add(displacement)
+                };
+                self.asm.load_constant(false, E, target as u64);
+            }
+            _ => {
+                let offset = if mnemonic == "bclr" { lr() } else { ctr() };
+                self.emit(arm64::ldr_x(E, STATE, offset));
+                self.emit(arm64::lsr(false, E, E, 2));
+                self.emit(arm64::lsl(false, E, E, 2));
+            }
+        }
+        // Taken flag into C (1 = taken); bcctr never decrements CTR
+        let decrement = bo & BO_KEEP_CTR == 0 && mnemonic != "bcctr";
+        let test_condition = bo & BO_IGNORE_CONDITION == 0;
+        if decrement {
+            self.emit(arm64::ldr_x(A, STATE, ctr()));
+            self.emit(arm64::sub_imm(true, A, A, 1));
+            self.emit(arm64::str_x(A, STATE, ctr()));
+            // 32-bit mode: the low word is tested
+            self.emit(arm64::cmp_imm(false, A, 0));
+            let when = if bo & BO_CTR_ZERO != 0 {
+                cond::EQ
+            } else {
+                cond::NE
+            };
+            self.emit(arm64::cset(C, when));
+        } else {
+            self.emit(arm64::movz(false, C, 1, 0));
+        }
+        if test_condition {
+            self.emit(arm64::ldr_w(B, STATE, cr()));
+            self.emit(arm64::ubfx(false, B, B, 31 - bi(word), 1));
+            if bo & BO_CONDITION_VALUE == 0 {
+                self.emit(arm64::eor_one(B, B));
+            }
+            self.emit(arm64::logic_reg(false, Logic::And, false, C, C, B));
+        }
+        self.link(word, pc);
+        self.asm.load_constant(false, D, pc.wrapping_add(4) as u64);
+        self.emit(arm64::cmp_imm(false, C, 0));
+        self.emit(arm64::csel(false, E, E, D, cond::NE));
+        self.emit(arm64::str_w(E, STATE, self::pc()));
+    }
+
+    /// The interpreter's handler, called directly.
+    fn fallback(&mut self, decoded: &Decoded, word: u32, pc: u32, index: usize) {
+        self.asm.load_constant(true, 1, decoded.handler);
+        self.asm.load_constant(true, 2, word as u64);
+        self.asm.load_constant(true, 3, pc as u64);
+        self.asm.load_constant(true, 4, index as u64);
+        self.call(self.helpers.fallback);
+        self.asm.compare_zero_to(0, true, true, self.exit_code);
+    }
+
+    /// The effective address into ADDRESS (32 bits, zero-extended).
+    fn effective_address(&mut self, form: Form, word: u32) {
+        use host::*;
+        match form {
+            Form::Displacement | Form::DisplacementDs => {
+                let displacement = match form {
+                    Form::Displacement => simm16(word),
+                    _ => ds14(word),
+                };
+                if ra(word) == 0 {
+                    self.asm
+                        .load_constant(false, ADDRESS, displacement as u32 as u64);
+                } else {
+                    self.load_gpr_word(A, ra(word));
+                    self.add_constant(false, ADDRESS, A, displacement);
+                }
+            }
+            Form::Indexed => {
+                self.load_gpr_word(B, rb(word));
+                if ra(word) == 0 {
+                    self.emit(arm64::logic_reg(false, Logic::Orr, false, ADDRESS, ZR, B));
+                } else {
+                    self.load_gpr_word(A, ra(word));
+                    self.emit(arm64::add_reg(false, ADDRESS, A, B, 0));
+                }
+            }
+        }
+    }
+
+    fn memory_access(&mut self, access: Access, word: u32, pc: u32, index: usize) {
+        use host::*;
+        self.effective_address(access.form, word);
+        if access.store {
+            self.load_gpr(VALUE, rt(word));
+        }
+        let entry = self.asm.label();
+        let join = self.asm.label();
+        if self.fast {
+            // Physical page from the page table; slow path when unmapped or crossing a page
+            self.emit(arm64::lsr(false, A, ADDRESS, PAGE_SHIFT));
+            self.emit(arm64::load_store_register(4, true, B, PAGES, A, true));
+            self.asm.compare_zero_to(B, false, false, entry);
+            self.emit(arm64::ubfx(false, C, ADDRESS, 0, PAGE_SHIFT));
+            if access.bytes > 1 {
+                self.emit(arm64::cmp_imm(false, C, PAGE_BYTES - access.bytes));
+                self.asm.b_cond_to(cond::HI, entry);
+            }
+            self.emit(arm64::sub_imm(false, B, B, 1));
+            if access.store {
+                // Stores to pages holding decoded code go through Memory (invalidation)
+                self.emit(arm64::load_store_register(1, true, D, CODE_PAGES, B, false));
+                self.asm.compare_zero_to(D, false, true, entry);
+            }
+            self.emit(arm64::add_reg(true, B, C, B, PAGE_SHIFT));
+            if access.store {
+                let source = if access.bytes > 1 {
+                    self.emit(arm64::rev(access.bytes, D, VALUE));
+                    D
+                } else {
+                    VALUE
+                };
+                self.emit(arm64::load_store_register(
+                    access.bytes,
+                    false,
+                    source,
+                    PHYSICAL,
+                    B,
+                    false,
+                ));
+            } else {
+                self.emit(arm64::load_store_register(
+                    access.bytes,
+                    true,
+                    VALUE,
+                    PHYSICAL,
+                    B,
+                    false,
+                ));
+                if access.bytes > 1 {
+                    self.emit(arm64::rev(access.bytes, VALUE, VALUE));
+                }
+            }
+        } else {
+            self.asm.b_to(entry);
+        }
+        self.asm.bind(join);
+        if !access.store {
+            if access.signed {
+                self.emit(arm64::sign_extend(VALUE, VALUE, access.bytes * 8));
+            }
+            self.store_gpr(VALUE, rt(word));
+        }
+        if access.update {
+            self.store_gpr(ADDRESS, ra(word));
+        }
+        self.slow.push(Slow::Access {
+            entry,
+            join,
+            access,
+            pc,
+            index,
+        });
+    }
+
+    fn slow_path(&mut self, slow: Slow) {
+        use host::*;
+        match slow {
+            Slow::Access {
+                entry,
+                join,
+                access,
+                pc,
+                index,
+            } => {
+                self.asm.bind(entry);
+                self.emit(arm64::mov(1, ADDRESS));
+                self.emit(arm64::movz(true, 2, access.bytes, 0));
+                if access.store {
+                    // write(context, address, bytes, value, pc, index) -> failed
+                    self.emit(arm64::mov(3, VALUE));
+                    self.asm.load_constant(true, 4, pc as u64);
+                    self.asm.load_constant(true, 5, index as u64);
+                    self.call(self.helpers.write);
+                    self.asm.compare_zero_to(0, true, true, self.exit_one);
+                } else {
+                    // read(context, address, bytes, pc, index) -> (value, failed)
+                    self.asm.load_constant(true, 3, pc as u64);
+                    self.asm.load_constant(true, 4, index as u64);
+                    self.call(self.helpers.read);
+                    self.asm.compare_zero_to(1, true, true, self.exit_one);
+                    self.emit(arm64::mov(VALUE, 0));
+                }
+                self.asm.b_to(join);
+            }
+        }
+    }
+}

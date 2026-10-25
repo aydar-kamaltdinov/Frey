@@ -12,6 +12,8 @@ path = "src/inspect.rs"
 frey-formats = { path = "../formats" }
 frey-cpu = { path = "../cpu" }
 frey-system = { path = "../system" }
+frey-gpu = { path = "../gpu" }
+frey-vulkan = { path = "../vulkan" }
 
 [[bin]]
 name = "frey-disasm"

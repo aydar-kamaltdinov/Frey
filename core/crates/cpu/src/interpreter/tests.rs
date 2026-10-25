@@ -14,7 +14,7 @@ fn run(
     words: &[u32],
     setup: impl FnOnce(&mut ThreadState, &mut FlatMemory),
 ) -> (ThreadState, FlatMemory) {
-    let interpreter = Interpreter::new();
+    let mut interpreter = Interpreter::new();
     let mut memory = FlatMemory::new(BASE, SIZE);
     for (index, word) in words.iter().enumerate() {
         memory.write_u32(BASE + 4 * index as u32, *word).unwrap();
@@ -38,9 +38,9 @@ fn run(
 
 #[test]
 fn every_handler_name_is_a_table_row() {
-    for (name, _) in super::handlers::HANDLERS {
+    for (name, _) in super::handlers::handlers::<FlatMemory>() {
         assert!(
-            table::all().any(|row| row.mnemonic == *name),
+            table::all().any(|row| row.mnemonic == name),
             "{name} is not in the table"
         );
     }
@@ -103,7 +103,7 @@ fn compare_word_ignores_the_high_half() {
 fn branch_and_link_then_return() {
     // bl +8 ; (skipped) ; blr target returns past the skipped word
     let words = [0x4800_0009, 0x3860_0001, 0x4E80_0020];
-    let interpreter = Interpreter::new();
+    let mut interpreter = Interpreter::new();
     let mut memory = FlatMemory::new(BASE, SIZE);
     for (index, word) in words.iter().enumerate() {
         memory.write_u32(BASE + 4 * index as u32, *word).unwrap();
@@ -202,7 +202,7 @@ fn single_load_converts_to_double() {
 
 #[test]
 fn system_call_stops_past_the_instruction() {
-    let interpreter = Interpreter::new();
+    let mut interpreter = Interpreter::new();
     let mut memory = FlatMemory::new(BASE, SIZE);
     memory.write_u32(BASE, 0x4400_0002).unwrap();
     let mut state = ThreadState {
@@ -218,7 +218,7 @@ fn system_call_stops_past_the_instruction() {
 
 #[test]
 fn unimplemented_rows_name_themselves() {
-    let interpreter = Interpreter::new();
+    let mut interpreter = Interpreter::new();
     let mut memory = FlatMemory::new(BASE, SIZE);
     // vpkd3d128 v0,v0,0,0,0 (D3D packing has no handler yet)
     memory.write_u32(BASE, (6 << 26) | 0x610).unwrap();
@@ -231,11 +231,17 @@ fn unimplemented_rows_name_themselves() {
         matches!(
             exit,
             Some(Exit::Unimplemented {
-                mnemonic: "vpkd3d128",
+                mnemonic: &"vpkd3d128",
                 ..
             })
         ),
         "{exit:?}"
     );
     assert_eq!(state.pc, BASE);
+}
+
+/// Handler results must fit two registers (decision F8)
+#[test]
+fn exec_result_fits_two_registers() {
+    assert!(std::mem::size_of::<super::ExecResult>() <= 16);
 }

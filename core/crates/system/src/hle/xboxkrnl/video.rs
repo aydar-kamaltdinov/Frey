@@ -1,0 +1,340 @@
+//! Graphics functions of xboxkrnl.exe (Vd*), see `kernel::graphics` and `frey_gpu`.
+//! Signatures from NFS call sites: VdInitializeEngines(flags, PVOID init callback, ...)
+//! (825A860C: the callback writes GPU registers), VdSetGraphicsInterruptCallback(callback,
+//! context) (825A8620; the callback takes (source, context), 825979A8).
+//!
+//! The interrupt thread runs this stub (`r31` = the block `{callback}`):
+//! `sc` (wait for an interrupt) · `sc` (take one: r3 = source or -1, r4 = context) ·
+//! `cmpwi r3,-1` · `beq` back · `lwz r12,0(r31)` · `mtctr r12` · `bctrl` · `b` back.
+
+use frey_cpu::memory::Memory;
+
+use super::super::{status, Call, Failure, Outcome};
+use crate::kernel::objects::{self, ObjectType, EVENT_SIZE};
+use crate::kernel::scheduler::{Wait, WaitKind};
+use crate::system::create_thread;
+
+const SC: u32 = 0x4400_0002;
+/// Stub words after the two `sc`
+const STUB_BODY: [u32; 6] = [
+    0x2C03_FFFF,
+    0x4182_FFF4,
+    0x819F_0000,
+    0x7D89_03A6,
+    0x4E80_0421,
+    0x4BFF_FFE4,
+];
+const NO_SOURCE: u64 = u32::MAX as u64;
+const CALLBACK_REGISTER: usize = 31;
+const STUB_STACK_SIZE: u32 = 0x4000;
+
+/// VdInitializeEngines: the title's init callback programs GPU registers; it runs in place of
+/// the kernel function and returns straight to the caller
+pub fn vd_initialize_engines(call: &mut Call) -> Result<Outcome, Failure> {
+    let callback = call.argument_u32(1);
+    if callback == 0 {
+        return Ok(Outcome::Return(1));
+    }
+    Ok(Outcome::TailCall {
+        target: callback,
+        arguments: Vec::new(),
+    })
+}
+
+pub fn vd_shutdown_engines(_call: &mut Call) -> Result<Outcome, Failure> {
+    Ok(Outcome::Return(0))
+}
+
+/// Internal call: wait until an interrupt is pending
+pub fn wait_for_interrupt(call: &mut Call) -> Result<Outcome, Failure> {
+    if !call.kernel.graphics.pending.is_empty() {
+        return Ok(Outcome::Return(status::SUCCESS as u64));
+    }
+    Ok(Outcome::Wait(Wait {
+        objects: vec![call.kernel.graphics.interrupt_event],
+        kind: WaitKind::Any,
+        deadline: None,
+    }))
+}
+
+/// Internal call: take the next source (r3) with the callback's context (r4)
+pub fn take_interrupt(call: &mut Call) -> Result<Outcome, Failure> {
+    let graphics = &mut call.kernel.graphics;
+    let Some((_, context)) = graphics.interrupt_callback else {
+        return Ok(Outcome::Return(NO_SOURCE));
+    };
+    let Some(source) = graphics.pending.pop_front() else {
+        return Ok(Outcome::Return(NO_SOURCE));
+    };
+    // The handler tells a vblank from a command processor interrupt by this status bit
+    let status = if source == crate::kernel::graphics::SOURCE_VBLANK {
+        frey_gpu::registers::DISPLAY_VBLANK_PENDING
+    } else {
+        0
+    };
+    call.memory
+        .gpu_registers
+        .set(frey_gpu::registers::DISPLAY_INTERRUPT_STATUS, status);
+    let graphics = &mut call.kernel.graphics;
+    if graphics.pending.is_empty() {
+        let event = graphics.interrupt_event;
+        objects::set_signal_state(call.memory, event, 0)?;
+    }
+    call.state.gpr[4] = context as u64;
+    if let Some(count) = call.kernel.graphics.delivered.get_mut(source as usize) {
+        *count += 1;
+    }
+    Ok(Outcome::Return(source as u64))
+}
+
+/// VdSetGraphicsInterruptCallback(callback, context)
+pub fn vd_set_graphics_interrupt_callback(call: &mut Call) -> Result<Outcome, Failure> {
+    let callback = call.argument_u32(0);
+    let context = call.argument_u32(1);
+    let first = call.kernel.graphics.interrupt_callback.is_none();
+    call.kernel.graphics.interrupt_callback = (callback != 0).then_some((callback, context));
+    if !first || callback == 0 {
+        if let Some(block) = call.kernel.graphics_callback_block {
+            call.memory.write_u32(block, callback)?;
+        }
+        return Ok(Outcome::Return(0));
+    }
+    let event = call.data.allocate(call.memory, EVENT_SIZE)?;
+    objects::initialize(call.memory, event, ObjectType::SynchronizationEvent, 0)?;
+    let block = call.data.allocate(call.memory, 4)?;
+    call.memory.write_u32(block, callback)?;
+    let stub = call
+        .data
+        .allocate_code(call.memory, 4 * (2 + STUB_BODY.len() as u32))?;
+    call.memory.write_u32(stub, SC)?;
+    call.memory.write_u32(stub + 4, SC)?;
+    for (index, word) in STUB_BODY.iter().enumerate() {
+        call.memory.write_u32(stub + 8 + 4 * index as u32, *word)?;
+    }
+    call.kernel.internal_calls.insert(stub, wait_for_interrupt);
+    call.kernel.internal_calls.insert(stub + 4, take_interrupt);
+    call.kernel.graphics.interrupt_event = event;
+    call.kernel.graphics.next_vblank = call.kernel.clock.system_time();
+    call.kernel.graphics_callback_block = Some(block);
+    // Interrupts arrive on the processor that registered the callback (assumption: NFS's D3D
+    // worker waits on the per-processor event of the registering processor)
+    let processor_address =
+        call.state.gpr[13] as u32 + crate::kernel::layout::pcr::PROCESSOR_NUMBER;
+    let processor = call.memory.read_u8(processor_address)?;
+    let index = create_thread(
+        call.memory,
+        call.data,
+        call.kernel,
+        STUB_STACK_SIZE,
+        stub,
+        &[],
+        false,
+    )?;
+    let thread = &call.kernel.scheduler.threads[index];
+    let interrupt_pcr = thread.block.pcr;
+    call.kernel.scheduler.threads[index].state.gpr[CALLBACK_REGISTER] = block as u64;
+    call.memory.write_u8(
+        interrupt_pcr + crate::kernel::layout::pcr::PROCESSOR_NUMBER,
+        processor,
+    )?;
+    call.kernel
+        .log
+        .push(format!("graphics interrupts on processor {processor}"));
+    Ok(Outcome::Return(0))
+}
+
+/// Words a title reserves for VdSwap's packets (NFS 82598B60 reserves 64 before calling it)
+const SWAP_PACKET_WORDS: u32 = 64;
+/// VdSwap writes one PM4 NOP over its reserved space; the payload starts with this marker so
+/// the command processor knows where a frame ends. Real hardware would skip a NOP the same way.
+pub use frey_gpu::pm4::SWAP_MARKER;
+/// Type-3 NOP header with `count` payload words
+const fn nop_header(count: u32) -> u32 {
+    0xC000_0000 | ((count - 1) << 16) | (0x10 << 8)
+}
+
+/// VdSetSystemCommandBuffer(descriptor): recorded only
+pub fn vd_set_system_command_buffer(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel.log.push(format!(
+        "VdSetSystemCommandBuffer({:08X})",
+        call.argument_u32(0)
+    ));
+    Ok(Outcome::Return(0))
+}
+
+/// VdSetSystemCommandBufferGpuIdentifierAddress(address): recorded only
+pub fn vd_set_system_command_buffer_gpu_identifier_address(
+    call: &mut Call,
+) -> Result<Outcome, Failure> {
+    call.kernel.log.push(format!(
+        "VdSetSystemCommandBufferGpuIdentifierAddress({:08X})",
+        call.argument_u32(0)
+    ));
+    Ok(Outcome::Return(0))
+}
+
+/// VdInitializeRingBuffer(physical base, log2 of the size in qwords) (NFS 82598430)
+pub fn vd_initialize_ring_buffer(call: &mut Call) -> Result<Outcome, Failure> {
+    let base = call.argument_u32(0);
+    let size_log2 = call.argument_u32(1);
+    let dwords = 1u32 << (size_log2 + 1);
+    call.kernel.graphics.processor.set_ring(base, dwords);
+    call.memory
+        .gpu_registers
+        .set(frey_gpu::registers::CP_RB_WPTR, 0);
+    call.kernel
+        .log
+        .push(format!("ring buffer {base:08X}, {dwords:#x} dwords"));
+    Ok(Outcome::Return(0))
+}
+
+/// VdEnableRingBufferRPtrWriteBack(physical address, log2 block size) (NFS 82598468)
+pub fn vd_enable_ring_buffer_rptr_write_back(call: &mut Call) -> Result<Outcome, Failure> {
+    let address = call.argument_u32(0) & frey_gpu::bus::PHYSICAL_MASK;
+    call.kernel.graphics.processor.read_pointer_writeback = Some(address);
+    call.kernel.log.push(format!(
+        "rptr write-back {address:08X} (block log2 {})",
+        call.argument_u32(1)
+    ));
+    Ok(Outcome::Return(0))
+}
+
+/// VdGetSystemCommandBuffer(PVOID* buffer, DWORD* value): semantics unknown, zeros reported
+pub fn vd_get_system_command_buffer(call: &mut Call) -> Result<Outcome, Failure> {
+    for index in 0..2 {
+        let out = call.argument_u32(index);
+        if out != 0 {
+            call.memory.write_u32(out, 0)?;
+        }
+    }
+    call.kernel
+        .log
+        .push("VdGetSystemCommandBuffer answered zeros (semantics unknown)".into());
+    Ok(Outcome::Return(0))
+}
+
+/// VdSwap(command buffer, ...): writes the frame marker NOP into the reserved space; the other
+/// arguments (front buffer fetch constant, sizes) are kept in its payload for the renderer
+pub fn vd_swap(call: &mut Call) -> Result<Outcome, Failure> {
+    let buffer = call.argument_u32(0);
+    let payload = SWAP_PACKET_WORDS - 1;
+    call.memory.write_u32(buffer, nop_header(payload))?;
+    let mut words = vec![0u32; payload as usize];
+    words[..2].copy_from_slice(&SWAP_MARKER);
+    for index in 1..8 {
+        words[1 + index] = call.argument_u32(index);
+    }
+    for (index, word) in words.iter().enumerate() {
+        call.memory
+            .write_u32(buffer + 4 * (index as u32 + 1), *word)?;
+    }
+    call.kernel.graphics.swaps_requested += 1;
+    // r4: the front buffer's texture fetch constant (NFS 82598B98: device + 0x10)
+    call.kernel.graphics.front_buffer_constant = Some(call.argument_u32(1));
+    Ok(Outcome::Return(0))
+}
+
+/// VdPersistDisplay: nothing to keep across titles
+pub fn vd_persist_display(_call: &mut Call) -> Result<Outcome, Failure> {
+    Ok(Outcome::Return(0))
+}
+
+/// Ordinal 0x1DF: unnamed in the name table (idaxex placeholder "KiApcNormalRoutineNop_0"); it
+/// sits between VdTurnDisplayOn and VdWriteDVERegisterUlong in the alphabetical export order,
+/// so it is a Vd* function. NFS (82598540-825985B4) builds a 19-word ME_INIT packet on the stack,
+/// passes (packet, 19) here, then copies the same packet into the ring buffer: the kernel adjusts
+/// the microcode init for the console. Our command processor needs no adjustment: no-op.
+pub fn vd_prepare_me_init(_call: &mut Call) -> Result<Outcome, Failure> {
+    Ok(Outcome::Return(0))
+}
+
+/// VdQueryVideoMode(XVIDEO_MODE*): the same answer as XGetVideoMode
+pub fn vd_query_video_mode(call: &mut Call) -> Result<Outcome, Failure> {
+    let out = call.argument_u32(0);
+    for (index, value) in crate::kernel::video::video_mode_words().iter().enumerate() {
+        call.memory.write_u32(out + 4 * index as u32, *value)?;
+    }
+    Ok(Outcome::Return(0))
+}
+
+pub fn vd_query_video_flags(_call: &mut Call) -> Result<Outcome, Failure> {
+    Ok(Outcome::Return(crate::kernel::video::video_flags() as u64))
+}
+
+/// VdCallGraphicsNotificationRoutines(type, data): calls routines registered with
+/// VdRegisterGraphicsNotification. NFS registers none and the system (dashboard) side does not
+/// exist, so the list is empty.
+pub fn vd_call_graphics_notification_routines(_call: &mut Call) -> Result<Outcome, Failure> {
+    Ok(Outcome::Return(0))
+}
+
+/// Graphics ASIC revision reported to titles. NFS (825A8834) takes an extra hardware-setup path
+/// when it is 16 or more; we report an early revision so no console-specific setup runs
+/// (assumption: the exact numbering is unknown).
+const GRAPHICS_ASIC_ID: u64 = 0x01;
+
+pub fn vd_get_graphics_asic_id(_call: &mut Call) -> Result<Outcome, Failure> {
+    Ok(Outcome::Return(GRAPHICS_ASIC_ID))
+}
+
+/// EDRAM and HSIO link bring-up (VdInitializeEDRAM, VdRetrainEDRAM, VdRetrainEDRAMWorker,
+/// VdEnableDisableClockGating): analog training of the console's GPU links; there is nothing to
+/// train, it always succeeds.
+pub fn vd_hardware_setup_succeeds(_call: &mut Call) -> Result<Outcome, Failure> {
+    Ok(Outcome::Return(0))
+}
+
+/// VdIsHSIOTrainingSucceeded → TRUE
+pub fn vd_is_hsio_training_succeeded(_call: &mut Call) -> Result<Outcome, Failure> {
+    Ok(Outcome::Return(1))
+}
+
+/// VdGetCurrentDisplayGamma(DWORD* type, float* power) (NFS 825A2008 then builds a 256-entry
+/// gamma ramp from the power). Assumption: type 1 with a TV power curve of 2.22.
+const DISPLAY_GAMMA_TYPE: u32 = 1;
+const DISPLAY_GAMMA_POWER: f32 = 2.22;
+
+pub fn vd_get_current_display_gamma(call: &mut Call) -> Result<Outcome, Failure> {
+    let type_out = call.argument_u32(0);
+    let power_out = call.argument_u32(1);
+    call.memory.write_u32(type_out, DISPLAY_GAMMA_TYPE)?;
+    call.memory
+        .write_u32(power_out, DISPLAY_GAMMA_POWER.to_bits())?;
+    Ok(Outcome::Return(0))
+}
+
+/// VdSetDisplayMode(...): the output mode is fixed (`kernel::video`), nothing changes
+pub fn vd_set_display_mode(_call: &mut Call) -> Result<Outcome, Failure> {
+    Ok(Outcome::Return(0))
+}
+
+/// VdGetCurrentDisplayInformation(info*). Fields NFS reads (825A85A0), with their meaning taken
+/// from the defaults it writes on another path (825A827C-825A8294): +0x48 frame width,
+/// +0x4A frame height, +0x56 output width (compared with the frame width to decide scaling),
+/// +0x04 a byte whose default comes from the title's presentation parameters (meaning unknown, 0).
+/// The structure size is unknown; the region NFS reads (up to +0x58) is zeroed first.
+const DISPLAY_INFORMATION_SPAN: u32 = 0x58;
+const DISPLAY_INFORMATION_FRAME_WIDTH: u32 = 0x48;
+const DISPLAY_INFORMATION_FRAME_HEIGHT: u32 = 0x4A;
+const DISPLAY_INFORMATION_OUTPUT_WIDTH: u32 = 0x56;
+
+pub fn vd_get_current_display_information(call: &mut Call) -> Result<Outcome, Failure> {
+    use crate::kernel::video::{HEIGHT, WIDTH};
+    let info = call.argument_u32(0);
+    call.memory
+        .write_bytes(info, &[0; DISPLAY_INFORMATION_SPAN as usize])?;
+    call.memory
+        .write_u16(info + DISPLAY_INFORMATION_FRAME_WIDTH, WIDTH as u16)?;
+    call.memory
+        .write_u16(info + DISPLAY_INFORMATION_FRAME_HEIGHT, HEIGHT as u16)?;
+    call.memory
+        .write_u16(info + DISPLAY_INFORMATION_OUTPUT_WIDTH, WIDTH as u16)?;
+    Ok(Outcome::Return(0))
+}
+
+/// VdInitializeScalerCommandBuffer(source rect, sizes..., output buffer (r9), ...) → number of
+/// dwords written (NFS 825A7DAC copies that many words from the buffer into its own command
+/// stream). The console's output scaler does not exist here; no commands are produced.
+pub fn vd_initialize_scaler_command_buffer(_call: &mut Call) -> Result<Outcome, Failure> {
+    Ok(Outcome::Return(0))
+}

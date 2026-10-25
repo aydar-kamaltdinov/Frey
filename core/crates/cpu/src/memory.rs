@@ -10,6 +10,19 @@ pub struct MemoryFault {
     pub write: bool,
 }
 
+/// Host pointers that generated code accesses guest memory through directly (decision F8):
+/// a 4 KiB page table over the 32-bit address space, the physical memory, and flags marking
+/// physical pages that hold decoded code. Anything the tables do not cover (an entry of 0, a
+/// set code flag) goes through [`Memory`] instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FastTables {
+    /// Per guest page: physical page number + 1, or 0
+    pub pages: *const u32,
+    pub physical: *mut u8,
+    /// Per physical page: nonzero when stores must take the slow path (decoded code there)
+    pub code_pages: *const u8,
+}
+
 pub trait Memory {
     fn read(&mut self, address: u32, buffer: &mut [u8]) -> Result<(), MemoryFault>;
     fn write(&mut self, address: u32, data: &[u8]) -> Result<(), MemoryFault>;
@@ -64,6 +77,19 @@ pub trait Memory {
         self.write(address, &value.to_be_bytes())
     }
 
+    /// Marks the page holding `address` as holding decoded code: a later change of its bytes
+    /// or mapping must change [`Memory::code_epoch`].
+    fn watch_code(&mut self, _address: u32) {}
+
+    /// A value that changes whenever watched code may have changed (decode caches drop
+    /// their contents then).
+    fn code_epoch(&self) -> u64;
+
+    /// Direct access for generated code, when this memory offers it.
+    fn fast_tables(&mut self) -> Option<FastTables> {
+        None
+    }
+
     /// Stores the low `size` bytes (4 or 8) of `new` if memory still holds `expected` there;
     /// true when it did. Implementations shared between threads make this atomic; this default
     /// serves memories only one thread uses.
@@ -93,6 +119,8 @@ pub trait Memory {
 pub struct FlatMemory {
     pub base: u32,
     pub bytes: Vec<u8>,
+    /// Counts writes: tests write code freely, so every write counts as a code change
+    writes: u64,
 }
 
 impl FlatMemory {
@@ -100,6 +128,7 @@ impl FlatMemory {
         Self {
             base,
             bytes: vec![0; size],
+            writes: 0,
         }
     }
 
@@ -129,6 +158,11 @@ impl Memory for FlatMemory {
     fn write(&mut self, address: u32, data: &[u8]) -> Result<(), MemoryFault> {
         let range = self.range(address, data.len(), true)?;
         self.bytes[range].copy_from_slice(data);
+        self.writes += 1;
         Ok(())
+    }
+
+    fn code_epoch(&self) -> u64 {
+        self.writes
     }
 }

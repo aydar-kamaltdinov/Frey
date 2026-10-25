@@ -20,8 +20,10 @@ pub const SECURED_GAME_REGION: u16 = 0x3;
 /// Language: English (XC_LANGUAGE numbering assumed: 1 English ... 12 Russian; to be a user
 /// setting)
 const LANGUAGE_ENGLISH: u32 = 1;
-/// Video flags: widescreen (0x00040000, unconfirmed; carried over from the previous project)
-const VIDEO_FLAGS_WIDESCREEN: u32 = 0x0004_0000;
+/// Video flags: widescreen | 720p, assuming the 360 kept the original Xbox AV flag layout
+/// (OpenXDK: WIDESCREEN 0x00010000, HDTV_720p 0x00020000). Unverified: NFS stores the value
+/// (825A86F8 → device +0x3D00) without a bit test we could find.
+const VIDEO_FLAGS_WIDESCREEN: u32 = 0x0003_0000;
 /// Retail flags: out-of-box experience has run (xkelib XC_MISC_FLAG_OOBE_HAS_RUN)
 const RETAIL_FLAGS: u32 = 0x40;
 /// Game region: all regions

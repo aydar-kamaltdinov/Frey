@@ -1,0 +1,20 @@
+//! The Xenos GPU (Obsidian "Frey/10 GPU Xenos").
+//!
+//! - [`registers`]: the register file games reach through the MMIO window, named registers;
+//! - [`pm4`]: command packets (type 0/1/2/3) and type-3 opcodes;
+//! - [`command_processor`]: executes the ring buffer and indirect buffers against a [`bus::GpuBus`]
+//!   (physical memory + registers), records state and counts what it cannot do yet.
+//!
+//! Register numbers and opcodes come from freedreno's rnndb (`adreno-a2xx.xml`,
+//! `adreno-common.xml`, `adreno-pm4.xml`, MIT): Adreno 2xx descends from Xenos. Behaviour of the
+//! ring buffer follows the homebrew drivers libxenon and gpu-005 (Free60).
+
+pub mod bus;
+pub mod command_processor;
+pub mod compressed;
+pub mod pm4;
+pub mod registers;
+pub mod renderer;
+pub mod shader;
+pub mod texture;
+pub mod tiling;

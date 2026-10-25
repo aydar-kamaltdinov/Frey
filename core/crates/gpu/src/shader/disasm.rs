@@ -1,0 +1,286 @@
+//! Text form of Xenos shader microcode, in the syntax of Mesa's `disasm-a2xx.c` so listings can
+//! be compared: CF clauses with their ALU/FETCH instructions indented under them.
+
+use std::fmt::Write as _;
+
+use super::ucode::*;
+
+const CHANNELS: [char; 4] = ['x', 'y', 'z', 'w'];
+/// Fetch destination channel selects
+const FETCH_CHANNELS: [char; 8] = ['x', 'y', 'z', 'w', '0', '1', '?', '_'];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stage {
+    Vertex,
+    Pixel,
+}
+
+/// The 96-bit slots of a shader.
+pub fn slots(words: &[u32]) -> Vec<Slot> {
+    words
+        .chunks_exact(3)
+        .map(|chunk| Slot::from_words([chunk[0], chunk[1], chunk[2]]))
+        .collect()
+}
+
+fn source(text: &mut String, source: AluSource) {
+    if source.negate {
+        text.push('-');
+    }
+    if source.absolute {
+        text.push('|');
+    }
+    let _ = write!(
+        text,
+        "{}{}",
+        if source.temporary { 'R' } else { 'C' },
+        source.index
+    );
+    if source.swizzle != 0 {
+        text.push('.');
+        for channel in source.channels() {
+            text.push(CHANNELS[channel as usize]);
+        }
+    }
+    if source.absolute {
+        text.push('|');
+    }
+}
+
+fn destination(text: &mut String, index: u32, mask: u32, export: bool) {
+    let _ = write!(text, "{}{index}", if export { "export" } else { "R" });
+    if mask != 0xF {
+        text.push('.');
+        for (channel, name) in CHANNELS.iter().enumerate() {
+            text.push(if mask & (1 << channel) != 0 {
+                *name
+            } else {
+                '_'
+            });
+        }
+    }
+}
+
+fn export_comment(text: &mut String, stage: Stage, index: u32) {
+    let name = match (stage, index) {
+        (Stage::Vertex, 62) => "position",
+        (Stage::Vertex, 63) => "point size",
+        (Stage::Pixel, 0) => "color 0",
+        _ => return,
+    };
+    let _ = write!(text, "\t; {name}");
+}
+
+fn alu(text: &mut String, alu: Alu, stage: Stage, serialize: bool) {
+    let (name, sources) = VECTOR_OPCODES[alu.vector_opcode() as usize];
+    let _ = write!(
+        text,
+        "\t   {}ALU:\t{name}",
+        if serialize { "(S)" } else { "   " }
+    );
+    if alu.predicate_select() & 2 != 0 {
+        text.push_str(if alu.predicate_select() & 1 != 0 {
+            "EQ"
+        } else {
+            "NE"
+        });
+    }
+    text.push('\t');
+    destination(
+        text,
+        alu.vector_dest(),
+        alu.vector_write_mask(),
+        alu.export(),
+    );
+    text.push_str(" = ");
+    if sources == 3 {
+        source(text, alu.source(3));
+        text.push_str(", ");
+    }
+    source(text, alu.source(1));
+    if sources > 1 {
+        text.push_str(", ");
+        source(text, alu.source(2));
+    }
+    if alu.vector_clamp() {
+        text.push_str(" CLAMP");
+    }
+    if alu.export() {
+        export_comment(text, stage, alu.vector_dest());
+    }
+    text.push('\n');
+    if alu.scalar_write_mask() != 0 || alu.vector_write_mask() == 0 {
+        let _ = write!(
+            text,
+            "\t\t    \t{}\t",
+            SCALAR_OPCODES[alu.scalar_opcode() as usize]
+        );
+        destination(
+            text,
+            alu.scalar_dest(),
+            alu.scalar_write_mask(),
+            alu.export(),
+        );
+        text.push_str(" = ");
+        source(text, alu.source(3));
+        if alu.scalar_clamp() {
+            text.push_str(" CLAMP");
+        }
+        if alu.export() {
+            export_comment(text, stage, alu.scalar_dest());
+        }
+        text.push('\n');
+    }
+}
+
+fn fetch_destination(text: &mut String, fetch: Fetch) {
+    let _ = write!(text, "\tR{}.", fetch.dest_register());
+    let mut swizzle = fetch.dest_swizzle();
+    for _ in 0..4 {
+        text.push(FETCH_CHANNELS[(swizzle & 7) as usize]);
+        swizzle >>= 3;
+    }
+}
+
+fn fetch(text: &mut String, fetch: Fetch, serialize: bool) {
+    let _ = write!(
+        text,
+        "\t   {}FETCH:\t",
+        if serialize { "(S)" } else { "   " }
+    );
+    if fetch.predicate_select() {
+        text.push_str(if fetch.predicate_condition() {
+            "EQ"
+        } else {
+            "NE"
+        });
+    }
+    match fetch.opcode() {
+        FETCH_VERTEX => {
+            text.push_str("VERTEX");
+            fetch_destination(text, fetch);
+            let _ = write!(
+                text,
+                " = R{}.{} FMT({}) {}{} STRIDE({}) OFFSET({}) CONST({})",
+                fetch.source_register(),
+                CHANNELS[fetch.vertex_source_swizzle() as usize],
+                fetch.vertex_format(),
+                if fetch.vertex_signed() {
+                    "SIGNED"
+                } else {
+                    "UNSIGNED"
+                },
+                if fetch.vertex_integer() {
+                    ""
+                } else {
+                    " NORMALIZED"
+                },
+                fetch.vertex_stride(),
+                fetch.vertex_offset(),
+                fetch.vertex_constant()
+            );
+        }
+        FETCH_TEXTURE => {
+            text.push_str("SAMPLE");
+            fetch_destination(text, fetch);
+            let _ = write!(text, " = R{}.", fetch.source_register());
+            let mut swizzle = fetch.texture_source_swizzle();
+            for _ in 0..3 {
+                text.push(CHANNELS[(swizzle & 3) as usize]);
+                swizzle >>= 2;
+            }
+            let _ = write!(text, " CONST({})", fetch.texture_constant());
+        }
+        other => {
+            let _ = write!(text, "OP{other}");
+        }
+    }
+    text.push('\n');
+}
+
+fn cf(text: &mut String, cf: Cf) {
+    let opcode = cf.opcode();
+    let _ = write!(text, "{}", format!("{opcode:?}").to_uppercase());
+    if opcode.is_exec() {
+        let _ = write!(
+            text,
+            " ADDR(0x{:x}) CNT(0x{:x})",
+            cf.exec_address(),
+            cf.exec_count()
+        );
+        if cf.exec_yield() {
+            text.push_str(" YIELD");
+        }
+        if cf.exec_vertex_cache() != 0 {
+            let _ = write!(text, " VC(0x{:x})", cf.exec_vertex_cache());
+        }
+        if cf.bool_address() != 0 {
+            let _ = write!(text, " BOOL_ADDR(0x{:x})", cf.bool_address());
+        }
+        if !matches!(opcode, CfOpcode::Exec | CfOpcode::ExecEnd) {
+            let _ = write!(text, " COND({})", cf.condition() as u32);
+        }
+    }
+    match opcode {
+        CfOpcode::LoopStart | CfOpcode::LoopEnd => {
+            let _ = write!(
+                text,
+                " ADDR(0x{:x}) LOOP_ID({})",
+                cf.loop_address(),
+                cf.loop_id()
+            );
+        }
+        CfOpcode::CondCall | CfOpcode::Return | CfOpcode::CondJmp => {
+            let _ = write!(
+                text,
+                " ADDR(0x{:x}) DIR({})",
+                cf.jump_address(),
+                cf.jump_direction() as u32
+            );
+            if cf.predicated_jump() {
+                let _ = write!(text, " COND({})", cf.condition() as u32);
+            }
+        }
+        CfOpcode::Alloc => {
+            let _ = write!(
+                text,
+                " {:?} SIZE(0x{:x})",
+                cf.alloc_buffer(),
+                cf.alloc_size()
+            );
+        }
+        _ => {}
+    }
+    text.push('\n');
+}
+
+/// The listing of a shader. The CF program ends where the first EXEC's instructions begin.
+pub fn disassemble(words: &[u32], stage: Stage) -> String {
+    let slots = slots(words);
+    let mut text = String::new();
+    let cfs: Vec<Cf> = slots.iter().flat_map(|slot| cf_pair(*slot)).collect();
+    let Some(first_exec) = cfs.iter().find(|cf| cf.opcode().is_exec()) else {
+        return "no EXEC clause\n".into();
+    };
+    let cf_count = (2 * first_exec.exec_address() as usize).min(cfs.len());
+    for &clause in &cfs[..cf_count] {
+        cf(&mut text, clause);
+        if clause.opcode().is_exec() {
+            let mut sequence = clause.exec_sequence();
+            for i in 0..clause.exec_count() {
+                let address = (clause.exec_address() + i) as usize;
+                let Some(&slot) = slots.get(address) else {
+                    text.push_str("\t   (past the end)\n");
+                    break;
+                };
+                if sequence & 1 != 0 {
+                    fetch(&mut text, Fetch(slot), sequence & 2 != 0);
+                } else {
+                    alu(&mut text, Alu(slot), stage, sequence & 2 != 0);
+                }
+                sequence >>= 2;
+            }
+        }
+    }
+    text
+}

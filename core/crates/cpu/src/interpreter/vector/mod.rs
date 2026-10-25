@@ -19,7 +19,7 @@ mod permute;
 
 use super::{Core, ExecResult, Flow};
 use crate::isa::fields::{bit21, field, ra, rb, rc, rt, sign_extend, va128, vb128, vd128};
-use crate::memory::MemoryFault;
+use crate::memory::{Memory, MemoryFault};
 
 /// VSCR bits (AltiVec PEM 2.3.2)
 const VSCR_NON_JAVA: u32 = 1 << 16;
@@ -39,7 +39,7 @@ pub struct Context {
 type Binary = fn(u128, u128, &mut Context) -> u128;
 type Unary = fn(u128, &mut Context) -> u128;
 
-impl Core<'_> {
+impl<M: Memory> Core<'_, M> {
     fn vector_context(&self) -> Context {
         Context {
             non_java: self.state.vscr & VSCR_NON_JAVA != 0,
@@ -84,11 +84,12 @@ impl Core<'_> {
         Ok(Flow::Next)
     }
 
+    #[inline(always)]
     fn vector_load(
         &mut self,
         word: u32,
         d: usize,
-        load: fn(&mut Core, u32) -> Result<u128, MemoryFault>,
+        load: fn(&mut Core<M>, u32) -> Result<u128, MemoryFault>,
     ) -> ExecResult {
         let address = self.vector_address(word);
         let value = load(self, address)?;
@@ -96,11 +97,12 @@ impl Core<'_> {
         Ok(Flow::Next)
     }
 
+    #[inline(always)]
     fn vector_store(
         &mut self,
         word: u32,
         s: usize,
-        store: fn(&mut Core, u32, u128) -> Result<(), MemoryFault>,
+        store: fn(&mut Core<M>, u32, u128) -> Result<(), MemoryFault>,
     ) -> ExecResult {
         let address = self.vector_address(word);
         store(self, address, self.state.vr[s])?;
@@ -142,7 +144,7 @@ fn simm5(word: u32) -> i32 {
 macro_rules! binary_handlers {
     ($fields:ident: $($name:ident => $operation:path;)*) => {
         $(
-            pub fn $name(core: &mut Core, word: u32) -> ExecResult {
+            pub fn $name<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
                 core.binary($fields(word), $operation)
             }
         )*
@@ -152,7 +154,7 @@ macro_rules! binary_handlers {
 macro_rules! unary_handlers {
     ($fields:ident: $($name:ident => $operation:path;)*) => {
         $(
-            pub fn $name(core: &mut Core, word: u32) -> ExecResult {
+            pub fn $name<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
                 core.unary($fields(word), $operation)
             }
         )*
@@ -324,14 +326,14 @@ unary_handlers! { db128:
 
 // VA forms
 
-pub fn vmaddfp(core: &mut Core, word: u32) -> ExecResult {
+pub fn vmaddfp<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let context = core.vector_context();
     let vr = &core.state.vr;
     let value = float::multiply_add(vr[ra(word)], vr[rc(word)], vr[rb(word)], &context);
     core.finish_vector(rt(word), value, context)
 }
 
-pub fn vnmsubfp(core: &mut Core, word: u32) -> ExecResult {
+pub fn vnmsubfp<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let context = core.vector_context();
     let vr = &core.state.vr;
     let value =
@@ -339,13 +341,13 @@ pub fn vnmsubfp(core: &mut Core, word: u32) -> ExecResult {
     core.finish_vector(rt(word), value, context)
 }
 
-pub fn vsel(core: &mut Core, word: u32) -> ExecResult {
+pub fn vsel<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let vr = &core.state.vr;
     let value = permute::select(vr[ra(word)], vr[rb(word)], vr[rc(word)]);
     core.finish_vector(rt(word), value, Context::default())
 }
 
-pub fn vperm(core: &mut Core, word: u32) -> ExecResult {
+pub fn vperm<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let vr = &core.state.vr;
     let value = permute::permute(vr[ra(word)], vr[rb(word)], vr[rc(word)]);
     core.finish_vector(rt(word), value, Context::default())
@@ -356,7 +358,7 @@ fn shb(word: u32) -> u32 {
     field(word, 6, 4)
 }
 
-pub fn vsldoi(core: &mut Core, word: u32) -> ExecResult {
+pub fn vsldoi<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let vr = &core.state.vr;
     let value = permute::shift_left_double(vr[ra(word)], vr[rb(word)], shb(word));
     core.finish_vector(rt(word), value, Context::default())
@@ -364,8 +366,8 @@ pub fn vsldoi(core: &mut Core, word: u32) -> ExecResult {
 
 // Splats and conversions with an immediate
 
-fn immediate_unary(
-    core: &mut Core,
+fn immediate_unary<M: Memory>(
+    core: &mut Core<M>,
     (d, b): (usize, usize),
     value: impl FnOnce(u128, &mut Context) -> u128,
 ) -> ExecResult {
@@ -374,55 +376,55 @@ fn immediate_unary(
     core.finish_vector(d, value, context)
 }
 
-pub fn vspltb(core: &mut Core, word: u32) -> ExecResult {
+pub fn vspltb<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     immediate_unary(core, db(word), |b, _| permute::splat_u8(b, uimm5(word)))
 }
 
-pub fn vsplth(core: &mut Core, word: u32) -> ExecResult {
+pub fn vsplth<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     immediate_unary(core, db(word), |b, _| permute::splat_u16(b, uimm5(word)))
 }
 
-pub fn vspltw(core: &mut Core, word: u32) -> ExecResult {
+pub fn vspltw<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     immediate_unary(core, db(word), |b, _| permute::splat_u32(b, uimm5(word)))
 }
 
-pub fn vspltisb(core: &mut Core, word: u32) -> ExecResult {
+pub fn vspltisb<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     immediate_unary(core, db(word), |_, _| {
         permute::splat_immediate_i8(simm5(word))
     })
 }
 
-pub fn vspltish(core: &mut Core, word: u32) -> ExecResult {
+pub fn vspltish<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     immediate_unary(core, db(word), |_, _| {
         permute::splat_immediate_i16(simm5(word))
     })
 }
 
-pub fn vspltisw(core: &mut Core, word: u32) -> ExecResult {
+pub fn vspltisw<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     immediate_unary(core, db(word), |_, _| {
         permute::splat_immediate_i32(simm5(word))
     })
 }
 
-pub fn vcfsx(core: &mut Core, word: u32) -> ExecResult {
+pub fn vcfsx<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     immediate_unary(core, db(word), |b, _| {
         float::from_signed(b, uimm5(word) as i32)
     })
 }
 
-pub fn vcfux(core: &mut Core, word: u32) -> ExecResult {
+pub fn vcfux<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     immediate_unary(core, db(word), |b, _| {
         float::from_unsigned(b, uimm5(word) as i32)
     })
 }
 
-pub fn vctsxs(core: &mut Core, word: u32) -> ExecResult {
+pub fn vctsxs<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     immediate_unary(core, db(word), |b, context| {
         float::to_signed(b, uimm5(word) as i32, context)
     })
 }
 
-pub fn vctuxs(core: &mut Core, word: u32) -> ExecResult {
+pub fn vctuxs<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     immediate_unary(core, db(word), |b, context| {
         float::to_unsigned(b, uimm5(word) as i32, context)
     })
@@ -433,7 +435,7 @@ pub fn vctuxs(core: &mut Core, word: u32) -> ExecResult {
 macro_rules! compare_handlers {
     ($($name:ident => $test:path;)*) => {
         $(
-            pub fn $name(core: &mut Core, word: u32) -> ExecResult {
+            pub fn $name<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
                 let (d, a, b) = dab(word);
                 core.vector_compare(d, a, b, bit21(word), $test)
             }
@@ -457,7 +459,7 @@ compare_handlers! {
 }
 
 /// vcmpbfp: its record form reports "all in bounds" instead of all/none true
-fn bounds(core: &mut Core, d: usize, a: usize, b: usize, record: bool) -> ExecResult {
+fn bounds<M: Memory>(core: &mut Core<M>, d: usize, a: usize, b: usize, record: bool) -> ExecResult {
     let value = compare::bounds_float(core.state.vr[a], core.state.vr[b]);
     core.state.vr[d] = value;
     if record {
@@ -471,7 +473,7 @@ fn bounds(core: &mut Core, d: usize, a: usize, b: usize, record: bool) -> ExecRe
     Ok(Flow::Next)
 }
 
-pub fn vcmpbfp(core: &mut Core, word: u32) -> ExecResult {
+pub fn vcmpbfp<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let (d, a, b) = dab(word);
     bounds(core, d, a, b, bit21(word))
 }
@@ -481,12 +483,12 @@ pub fn vcmpbfp(core: &mut Core, word: u32) -> ExecResult {
 macro_rules! compare128_handlers {
     ($($name:ident, $record_name:ident => $test:path;)*) => {
         $(
-            pub fn $name(core: &mut Core, word: u32) -> ExecResult {
+            pub fn $name<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
                 let (d, a, b) = dab128(word);
                 core.vector_compare(d, a, b, word & VMX128_RECORD != 0, $test)
             }
 
-            pub fn $record_name(core: &mut Core, word: u32) -> ExecResult {
+            pub fn $record_name<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
                 $name(core, word)
             }
         )*
@@ -500,29 +502,29 @@ compare128_handlers! {
     vcmpequw128, vcmpequw128_record => compare::equal_u32;
 }
 
-pub fn vcmpbfp128(core: &mut Core, word: u32) -> ExecResult {
+pub fn vcmpbfp128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let (d, a, b) = dab128(word);
     bounds(core, d, a, b, word & VMX128_RECORD != 0)
 }
 
-pub fn vcmpbfp128_record(core: &mut Core, word: u32) -> ExecResult {
+pub fn vcmpbfp128_record<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     vcmpbfp128(core, word)
 }
 
 // Status register
 
-pub fn mfvscr(core: &mut Core, word: u32) -> ExecResult {
+pub fn mfvscr<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     core.state.vr[rt(word)] = core.state.vscr as u128;
     Ok(Flow::Next)
 }
 
-pub fn mtvscr(core: &mut Core, word: u32) -> ExecResult {
+pub fn mtvscr<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     core.state.vscr = core.state.vr[rb(word)] as u32;
     Ok(Flow::Next)
 }
 
 /// Data stream touches are cache hints
-pub fn data_stream(_core: &mut Core, _word: u32) -> ExecResult {
+pub fn data_stream<M: Memory>(_core: &mut Core<M>, _word: u32) -> ExecResult {
     Ok(Flow::Next)
 }
 
@@ -531,7 +533,7 @@ pub fn data_stream(_core: &mut Core, _word: u32) -> ExecResult {
 macro_rules! vector_loads {
     ($($name:ident => $register:expr, $load:path;)*) => {
         $(
-            pub fn $name(core: &mut Core, word: u32) -> ExecResult {
+            pub fn $name<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
                 let register: fn(u32) -> usize = $register;
                 core.vector_load(word, register(word), $load)
             }
@@ -542,7 +544,7 @@ macro_rules! vector_loads {
 macro_rules! vector_stores {
     ($($name:ident => $register:expr, $store:path;)*) => {
         $(
-            pub fn $name(core: &mut Core, word: u32) -> ExecResult {
+            pub fn $name<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
                 let register: fn(u32) -> usize = $register;
                 core.vector_store(word, register(word), $store)
             }
@@ -554,23 +556,23 @@ fn vd128_index(word: u32) -> usize {
     vd128(word) as usize
 }
 
-fn lvsl_load(_: &mut Core, address: u32) -> Result<u128, MemoryFault> {
+fn lvsl_load<M: Memory>(_: &mut Core<M>, address: u32) -> Result<u128, MemoryFault> {
     Ok(load_store::shift_left_control(address))
 }
 
-fn lvsr_load(_: &mut Core, address: u32) -> Result<u128, MemoryFault> {
+fn lvsr_load<M: Memory>(_: &mut Core<M>, address: u32) -> Result<u128, MemoryFault> {
     Ok(load_store::shift_right_control(address))
 }
 
-fn store_byte(core: &mut Core, address: u32, value: u128) -> Result<(), MemoryFault> {
+fn store_byte<M: Memory>(core: &mut Core<M>, address: u32, value: u128) -> Result<(), MemoryFault> {
     load_store::store_element(core, address, value, 1)
 }
 
-fn store_half(core: &mut Core, address: u32, value: u128) -> Result<(), MemoryFault> {
+fn store_half<M: Memory>(core: &mut Core<M>, address: u32, value: u128) -> Result<(), MemoryFault> {
     load_store::store_element(core, address, value, 2)
 }
 
-fn store_word(core: &mut Core, address: u32, value: u128) -> Result<(), MemoryFault> {
+fn store_word<M: Memory>(core: &mut Core<M>, address: u32, value: u128) -> Result<(), MemoryFault> {
     load_store::store_element(core, address, value, 4)
 }
 
@@ -618,7 +620,7 @@ vector_stores! {
 
 // VMX128 with VD as a source (VS128 is the same field)
 
-pub fn vmaddfp128(core: &mut Core, word: u32) -> ExecResult {
+pub fn vmaddfp128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let (d, a, b) = dab128(word);
     let context = core.vector_context();
     let vr = &core.state.vr;
@@ -626,7 +628,7 @@ pub fn vmaddfp128(core: &mut Core, word: u32) -> ExecResult {
     core.finish_vector(d, value, context)
 }
 
-pub fn vmaddcfp128(core: &mut Core, word: u32) -> ExecResult {
+pub fn vmaddcfp128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let (d, a, b) = dab128(word);
     let context = core.vector_context();
     let vr = &core.state.vr;
@@ -634,7 +636,7 @@ pub fn vmaddcfp128(core: &mut Core, word: u32) -> ExecResult {
     core.finish_vector(d, value, context)
 }
 
-pub fn vnmsubfp128(core: &mut Core, word: u32) -> ExecResult {
+pub fn vnmsubfp128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let (d, a, b) = dab128(word);
     let context = core.vector_context();
     let vr = &core.state.vr;
@@ -642,7 +644,7 @@ pub fn vnmsubfp128(core: &mut Core, word: u32) -> ExecResult {
     core.finish_vector(d, value, context)
 }
 
-pub fn vsel128(core: &mut Core, word: u32) -> ExecResult {
+pub fn vsel128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let (d, a, b) = dab128(word);
     let vr = &core.state.vr;
     let value = permute::select(vr[a], vr[b], vr[d]);
@@ -650,7 +652,7 @@ pub fn vsel128(core: &mut Core, word: u32) -> ExecResult {
 }
 
 /// vperm128: the control register is v0-v7 (IBM bits 23-25)
-pub fn vperm128(core: &mut Core, word: u32) -> ExecResult {
+pub fn vperm128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let (d, a, b) = dab128(word);
     let control = field(word, 6, 3) as usize;
     let vr = &core.state.vr;
@@ -658,14 +660,14 @@ pub fn vperm128(core: &mut Core, word: u32) -> ExecResult {
     core.finish_vector(d, value, Context::default())
 }
 
-pub fn vsldoi128(core: &mut Core, word: u32) -> ExecResult {
+pub fn vsldoi128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let (d, a, b) = dab128(word);
     let vr = &core.state.vr;
     let value = permute::shift_left_double(vr[a], vr[b], shb(word));
     core.finish_vector(d, value, Context::default())
 }
 
-pub fn vpermwi128(core: &mut Core, word: u32) -> ExecResult {
+pub fn vpermwi128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let control = crate::isa::fields::vperm128(word) as u32;
     immediate_unary(core, db128(word), |b, _| {
         permute::permute_words_immediate(b, control)
@@ -673,7 +675,7 @@ pub fn vpermwi128(core: &mut Core, word: u32) -> ExecResult {
 }
 
 /// vrlimi128 vD,vB,mask,rotate: mask in the UIMM field, rotate in IBM bits 24-25
-pub fn vrlimi128(core: &mut Core, word: u32) -> ExecResult {
+pub fn vrlimi128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let (d, b) = db128(word);
     let rotate = field(word, 6, 2);
     let value =
@@ -681,43 +683,124 @@ pub fn vrlimi128(core: &mut Core, word: u32) -> ExecResult {
     core.finish_vector(d, value, Context::default())
 }
 
-pub fn vspltw128(core: &mut Core, word: u32) -> ExecResult {
+pub fn vspltw128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     immediate_unary(core, db128(word), |b, _| permute::splat_u32(b, uimm5(word)))
 }
 
-pub fn vspltisw128(core: &mut Core, word: u32) -> ExecResult {
+pub fn vspltisw128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     immediate_unary(core, db128(word), |_, _| {
         permute::splat_immediate_i32(simm5(word))
     })
 }
 
 /// The scaled VMX128 conversions take a signed scale (SIMM) or an unsigned one (UIMM)
-pub fn vcsxwfp128(core: &mut Core, word: u32) -> ExecResult {
+pub fn vcsxwfp128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     immediate_unary(core, db128(word), |b, _| float::from_signed(b, simm5(word)))
 }
 
-pub fn vcuxwfp128(core: &mut Core, word: u32) -> ExecResult {
+pub fn vcuxwfp128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     immediate_unary(core, db128(word), |b, _| {
         float::from_unsigned(b, uimm5(word) as i32)
     })
 }
 
-pub fn vcfpsxws128(core: &mut Core, word: u32) -> ExecResult {
+pub fn vcfpsxws128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     immediate_unary(core, db128(word), |b, context| {
         float::to_signed(b, simm5(word), context)
     })
 }
 
-pub fn vcfpuxws128(core: &mut Core, word: u32) -> ExecResult {
+pub fn vcfpuxws128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     immediate_unary(core, db128(word), |b, context| {
         float::to_unsigned(b, uimm5(word) as i32, context)
     })
 }
 
+// D3D format packing (VMX128)
+
+/// vupkd3d128 type 4: D3DCOLOR. Representation from XNA Math's unpack constants
+/// (XM_UNPACK_FACTOR_UNSIGNED = 2^23, scale 2^23/(2^bits-1), offset -scale): an unsigned field n
+/// unpacks to the float with the bits of 1.0 plus n in the low mantissa, 0x3F800000 | n, so that
+/// `v * scale + offset = n / (2^bits - 1)`. Confirmed use: NFS 82635760 unpacks a zero vector to
+/// get 1.0 in every element. Unconfirmed: the source is VB's last word (0xAARRGGBB), the result
+/// order (R, G, B, A).
+const VUPKD3D_D3DCOLOR: u32 = 4;
+const ONE_BITS: u32 = 0x3F80_0000;
+
+pub fn vupkd3d128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
+    let (d, b) = db128(word);
+    let kind = uimm5(word);
+    let value = match kind {
+        VUPKD3D_D3DCOLOR => {
+            let color = lanes::words(core.state.vr[b])[3];
+            let [a, r, g, bl] = color.to_be_bytes();
+            lanes::from_words([r, g, bl, a].map(|byte| ONE_BITS | byte as u32))
+        }
+        _ => {
+            return Err(crate::interpreter::Exit::Unimplemented {
+                mnemonic: &VUPKD3D_TYPE_NAMES[kind as usize & 0x1F],
+                word,
+            })
+        }
+    };
+    core.finish_vector(d, value, Context::default())
+}
+
+/// Names reported for unpack types without an implementation yet
+static VUPKD3D_TYPE_NAMES: [&str; 32] = [
+    "vupkd3d128 type 0",
+    "vupkd3d128 type 1",
+    "vupkd3d128 type 2",
+    "vupkd3d128 type 3",
+    "vupkd3d128 type 4",
+    "vupkd3d128 type 5",
+    "vupkd3d128 type 6",
+    "vupkd3d128 type 7",
+    "vupkd3d128 type 8",
+    "vupkd3d128 type 9",
+    "vupkd3d128 type 10",
+    "vupkd3d128 type 11",
+    "vupkd3d128 type 12",
+    "vupkd3d128 type 13",
+    "vupkd3d128 type 14",
+    "vupkd3d128 type 15",
+    "vupkd3d128 type 16",
+    "vupkd3d128 type 17",
+    "vupkd3d128 type 18",
+    "vupkd3d128 type 19",
+    "vupkd3d128 type 20",
+    "vupkd3d128 type 21",
+    "vupkd3d128 type 22",
+    "vupkd3d128 type 23",
+    "vupkd3d128 type 24",
+    "vupkd3d128 type 25",
+    "vupkd3d128 type 26",
+    "vupkd3d128 type 27",
+    "vupkd3d128 type 28",
+    "vupkd3d128 type 29",
+    "vupkd3d128 type 30",
+    "vupkd3d128 type 31",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::isa::fields::vb128;
+
+    #[test]
+    fn d3dcolor_unpacks_into_the_mantissa_of_one() {
+        assert_eq!(f32::from_bits(ONE_BITS), 1.0);
+        let unpacked = lanes::words(lanes::from_words([
+            ONE_BITS | 0xFF,
+            ONE_BITS,
+            ONE_BITS,
+            ONE_BITS,
+        ]));
+        // 1.0 + 255 * 2^-23, scaled by 2^23/255 and offset back, is 1.0 (XNA Math)
+        let scale = (1u32 << 23) as f32 / 255.0;
+        let value = f32::from_bits(unpacked[0]) * scale - scale;
+        assert!((value - 1.0).abs() < 1e-3);
+    }
 
     #[test]
     fn vmx128_fields_reach_high_registers() {

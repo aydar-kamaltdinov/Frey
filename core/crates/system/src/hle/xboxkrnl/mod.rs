@@ -1,6 +1,6 @@
 //! xboxkrnl.exe: the kernel's exports, one module per subsystem.
 
-mod critical_section;
+pub(crate) mod critical_section;
 mod errors;
 mod executable;
 mod files;
@@ -8,6 +8,7 @@ mod irql;
 mod memory;
 mod physical;
 mod process;
+mod rtl_memory;
 mod statistics;
 mod strings;
 mod sync;
@@ -15,6 +16,7 @@ mod threads;
 mod time;
 mod timers;
 mod tls;
+mod video;
 mod xaudio;
 mod xconfig;
 mod xma;
@@ -192,4 +194,74 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
         xaudio::x_audio_query_driver_performance,
     ),
     ("ExGetXConfigSetting", xconfig::ex_get_x_config_setting),
+    ("VdInitializeEngines", video::vd_initialize_engines),
+    ("VdShutdownEngines", video::vd_shutdown_engines),
+    (
+        "VdSetGraphicsInterruptCallback",
+        video::vd_set_graphics_interrupt_callback,
+    ),
+    (
+        "VdSetSystemCommandBuffer",
+        video::vd_set_system_command_buffer,
+    ),
+    (
+        "VdSetSystemCommandBufferGpuIdentifierAddress",
+        video::vd_set_system_command_buffer_gpu_identifier_address,
+    ),
+    ("VdInitializeRingBuffer", video::vd_initialize_ring_buffer),
+    (
+        "VdEnableRingBufferRPtrWriteBack",
+        video::vd_enable_ring_buffer_rptr_write_back,
+    ),
+    (
+        "VdGetSystemCommandBuffer",
+        video::vd_get_system_command_buffer,
+    ),
+    ("VdSwap", video::vd_swap),
+    ("VdPersistDisplay", video::vd_persist_display),
+    ("KiApcNormalRoutineNop_0", video::vd_prepare_me_init),
+    ("VdQueryVideoMode", video::vd_query_video_mode),
+    ("VdQueryVideoFlags", video::vd_query_video_flags),
+    (
+        "VdCallGraphicsNotificationRoutines",
+        video::vd_call_graphics_notification_routines,
+    ),
+    ("VdGetGraphicsAsicID", video::vd_get_graphics_asic_id),
+    ("VdInitializeEDRAM", video::vd_hardware_setup_succeeds),
+    ("VdRetrainEDRAM", video::vd_hardware_setup_succeeds),
+    ("VdRetrainEDRAMWorker", video::vd_hardware_setup_succeeds),
+    (
+        "VdEnableDisableClockGating",
+        video::vd_hardware_setup_succeeds,
+    ),
+    (
+        "VdIsHSIOTrainingSucceeded",
+        video::vd_is_hsio_training_succeeded,
+    ),
+    (
+        "VdGetCurrentDisplayGamma",
+        video::vd_get_current_display_gamma,
+    ),
+    ("MmQueryAddressProtect", memory::mm_query_address_protect),
+    ("VdSetDisplayMode", video::vd_set_display_mode),
+    (
+        "VdGetCurrentDisplayInformation",
+        video::vd_get_current_display_information,
+    ),
+    ("RtlFillMemoryUlong", rtl_memory::rtl_fill_memory_ulong),
+    ("RtlFillMemory", rtl_memory::rtl_fill_memory),
+    ("RtlZeroMemory", rtl_memory::rtl_zero_memory),
+    ("RtlCopyMemory", rtl_memory::rtl_move_memory),
+    ("RtlMoveMemory", rtl_memory::rtl_move_memory),
+    ("RtlCompareMemory", rtl_memory::rtl_compare_memory),
+    (
+        "RtlCompareMemoryUlong",
+        rtl_memory::rtl_compare_memory_ulong,
+    ),
+    (
+        "VdInitializeScalerCommandBuffer",
+        video::vd_initialize_scaler_command_buffer,
+    ),
+    ("KeEnterCriticalRegion", threads::ke_enter_critical_region),
+    ("KeLeaveCriticalRegion", threads::ke_leave_critical_region),
 ];

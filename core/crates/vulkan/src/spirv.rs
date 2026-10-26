@@ -136,6 +136,7 @@ pub mod value {
     pub const DECORATION_BUFFER_BLOCK: u32 = 3;
     pub const DECORATION_ARRAY_STRIDE: u32 = 6;
     pub const DECORATION_BUILT_IN: u32 = 11;
+    pub const DECORATION_INVARIANT: u32 = 18;
     pub const DECORATION_NO_PERSPECTIVE: u32 = 13;
     pub const DECORATION_FLAT: u32 = 14;
     pub const DECORATION_LOCATION: u32 = 30;

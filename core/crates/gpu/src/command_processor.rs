@@ -60,6 +60,8 @@ pub struct Statistics {
     pub packets: u64,
     /// Predicated packets skipped by the bin mask
     pub predicated_skipped: u64,
+    /// Predicated draws by (bin select, ran): which bands the tiled passes drew in
+    pub predicated_draws: std::collections::BTreeMap<(u64, bool), u64>,
     /// Executions of each indirect buffer (base address) from its start
     pub indirect_runs: std::collections::HashMap<u32, u64>,
     /// Ring dwords the CPU made available (write pointer advances) and the processor consumed
@@ -76,6 +78,7 @@ impl Default for Statistics {
         Self {
             packets: 0,
             predicated_skipped: 0,
+            predicated_draws: Default::default(),
             indirect_runs: std::collections::HashMap::new(),
             ring_written: 0,
             ring_consumed: 0,
@@ -182,6 +185,16 @@ impl CommandProcessor {
     }
 
     /// Executes ring packets until the read pointer meets the write pointer or a wait blocks.
+    /// Whether `process` has packets to look at (the ring advanced or an indirect buffer is
+    /// in progress), for timing reports.
+    pub fn has_work(&self, bus: &mut dyn GpuBus) -> bool {
+        let Some(ring) = self.ring else {
+            return false;
+        };
+        !self.indirect_stack.is_empty()
+            || bus.registers().get(CP_RB_WPTR) % ring.size_dwords.max(1) != self.read_pointer
+    }
+
     pub fn process(&mut self, bus: &mut dyn GpuBus) -> Progress {
         let Some(ring) = self.ring else {
             return Progress::Idle;
@@ -327,7 +340,17 @@ impl CommandProcessor {
                 self.statistics.type3[opcode as usize] += 1;
                 // Predicated packets run only in the bin passes the bin mask selects (D3D's
                 // predicated tiling replays a frame once per screen band)
-                if predicated && self.bin_mask.0 & self.bin_select.0 == 0 {
+                let skipped = predicated
+                    && self.bin_mask.0 & self.bin_select.0 == 0
+;
+                if predicated && matches!(opcode, DRAW_INDX | DRAW_INDX_2) {
+                    *self
+                        .statistics
+                        .predicated_draws
+                        .entry((self.bin_select.0, !skipped))
+                        .or_default() += 1;
+                }
+                if skipped {
                     self.statistics.predicated_skipped += 1;
                     return Some(index + 1 + words);
                 }
@@ -376,7 +399,8 @@ impl CommandProcessor {
             NOP if payload.starts_with(&crate::pm4::SWAP_MARKER) => {
                 self.frames += 1;
                 if let Some(renderer) = self.renderer.as_mut() {
-                    renderer.frame_end(bus);
+                    // VdSwap's payload: marker (2 words), the front buffer image, more arguments
+                    renderer.frame_end(bus, p(2, &payload));
                 }
             }
             ME_INIT | NOP | INVALIDATE_STATE | SET_SHADER_BASES | CONTEXT_UPDATE | VIZ_QUERY
@@ -495,7 +519,12 @@ impl CommandProcessor {
                 self.interrupts.push(p(0, &payload));
             }
             COND_EXEC => self.warn("pm4: COND_EXEC not implemented"),
-            other => self.warn(format!("pm4: type-3 opcode {other:#04x} not implemented")),
+            other => {
+                if std::env::var("FREY_LOG_UNKNOWN_PM4").is_ok() && self.statistics.draws % 5000 == 0 {
+                    eprintln!("pm4 {other:#04x} payload {:08X?}", payload);
+                }
+                self.warn(format!("pm4: type-3 opcode {other:#04x} not implemented"))
+            }
         }
         self.payload = payload;
         proceed

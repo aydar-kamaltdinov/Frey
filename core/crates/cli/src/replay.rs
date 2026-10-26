@@ -1,0 +1,117 @@
+//! frey-replay: runs a recording of the renderer's inputs (`FREY_RECORD` in frey-run) through a
+//! fresh Vulkan renderer, without the CPU, kernel or the game's way to the scene.
+//!
+//! Usage: `frey-replay <recording> <out.png>` — the front buffer of the last frame. The
+//! renderer's debugging switches (FREY_SKIP_SHADER, FREY_LOG_DRAW_STATE, FREY_DUMP_DRAW, …)
+//! work as in frey-run; FREY_REPLAY_FRAMES=<dir> also saves every frame;
+//! FREY_RENDER_LOG_FILE=<file> writes the renderer's log lines; FREY_DUMP_RESOLVES=<dir> saves
+//! every resolve output at the end.
+
+use std::collections::BTreeMap;
+use std::process::ExitCode;
+use std::time::Instant;
+
+use frey_gpu::renderer::{Draw, Renderer};
+use frey_gpu::replay::{Call, Replay};
+
+fn save(renderer: &mut dyn Renderer, path: &str) -> bool {
+    let Some((width, height, rgba)) = renderer.latest_frame() else {
+        return false;
+    };
+    std::fs::write(path, frey_formats::png::encode(width, height, &rgba)).is_ok()
+}
+
+fn main() -> ExitCode {
+    let arguments: Vec<String> = std::env::args().collect();
+    let (Some(recording), Some(out)) = (arguments.get(1), arguments.get(2)) else {
+        eprintln!("usage: frey-replay <recording> <out.png>");
+        return ExitCode::from(2);
+    };
+    let mut replay = match Replay::open(recording) {
+        Ok(replay) => replay,
+        Err(error) => {
+            eprintln!("{recording}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut renderer = match frey_vulkan::renderer::VulkanRenderer::new() {
+        Ok(renderer) => renderer,
+        Err(reason) => {
+            eprintln!("renderer: {reason}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let frames_dir = std::env::var("FREY_REPLAY_FRAMES").ok();
+    if let Some(directory) = &frames_dir {
+        let _ = std::fs::create_dir_all(directory);
+    }
+    let started = Instant::now();
+    let (mut draws, mut frames) = (0u64, 0u32);
+    let mut dropped: BTreeMap<String, u64> = BTreeMap::new();
+    loop {
+        let call = match replay.next() {
+            Ok(Some(call)) => call,
+            Ok(None) => break,
+            Err(error) => {
+                eprintln!("{recording}: {error}");
+                break;
+            }
+        };
+        match call {
+            Call::Draw {
+                opcode,
+                initiator,
+                payload,
+                vertex_shader,
+                pixel_shader,
+            } => {
+                draws += 1;
+                let draw = Draw {
+                    opcode,
+                    initiator,
+                    payload: &payload,
+                    vertex_shader: &vertex_shader,
+                    pixel_shader: &pixel_shader,
+                };
+                if let Err(reason) = renderer.draw(&mut replay.bus, &draw) {
+                    *dropped.entry(reason).or_default() += 1;
+                }
+            }
+            Call::FrameEnd { front_buffer } => {
+                renderer.frame_end(&mut replay.bus, front_buffer);
+                frames += 1;
+                if let Some(directory) = &frames_dir {
+                    save(&mut renderer, &format!("{directory}/frame-{frames:03}.png"));
+                }
+            }
+        }
+    }
+    println!(
+        "replayed {frames} frames, {draws} draws in {:.2} s",
+        started.elapsed().as_secs_f64()
+    );
+    for (reason, count) in &dropped {
+        println!("  dropped {count:>8} x {reason}");
+    }
+    println!("{}", renderer.report());
+    if let Ok(path) = std::env::var("FREY_RENDER_LOG_FILE") {
+        let _ = std::fs::write(&path, renderer.log_lines().join("\n"));
+    }
+    if let Ok(directory) = std::env::var("FREY_DUMP_RESOLVES") {
+        let _ = std::fs::create_dir_all(&directory);
+        for (address, width, height, mut rgba) in renderer.resolved_images() {
+            for pixel in rgba.chunks_exact_mut(4) {
+                pixel[3] = 0xFF;
+            }
+            let path = format!("{directory}/resolve-{address:08x}-{width}x{height}.png");
+            let _ = std::fs::write(&path, frey_formats::png::encode(width, height, &rgba));
+        }
+    }
+    if save(&mut renderer, out) {
+        println!("last frame saved to {out}");
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("no frame to save");
+        ExitCode::FAILURE
+    }
+}

@@ -224,6 +224,14 @@ pub fn vd_swap(call: &mut Call) -> Result<Outcome, Failure> {
     for index in 1..8 {
         words[1 + index] = call.argument_u32(index);
     }
+    // The renderer gets the front buffer itself (physical base of the image r4's fetch
+    // constant describes), read here where guest virtual addresses resolve
+    let constant = call.argument_u32(1);
+    let mut constant_words = [0u32; frey_gpu::texture::WORDS];
+    for (index, word) in constant_words.iter_mut().enumerate() {
+        *word = call.memory.read_u32(constant + 4 * index as u32).unwrap_or(0);
+    }
+    words[2] = frey_gpu::texture::FetchConstant::decode(&constant_words).base;
     for (index, word) in words.iter().enumerate() {
         call.memory
             .write_u32(buffer + 4 * (index as u32 + 1), *word)?;

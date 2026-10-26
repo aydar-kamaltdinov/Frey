@@ -146,6 +146,20 @@ impl Random {
         }
     }
 
+    /// A vector whose elements are often at saturation edges (any lane size).
+    fn vector(&mut self) -> u128 {
+        const HALVES: [u16; 6] = [0, 1, 0x7FFF, 0x8000, 0xFFFF, 0x00FF];
+        let mut value = 0u128;
+        for half in 0..8 {
+            let lane = match self.below(3) {
+                0 => HALVES[self.below(HALVES.len() as u64) as usize],
+                _ => self.next() as u16,
+            };
+            value |= (lane as u128) << (16 * half);
+        }
+        value
+    }
+
     /// An address register value: in the data area (often near a page end), unmapped, or
     /// in the code page.
     fn address(&mut self) -> u64 {
@@ -177,6 +191,26 @@ fn random_state(random: &mut Random) -> ThreadState {
         _ => random.interesting(),
     };
     state.pc = CODE;
+    for register in state.vr.iter_mut() {
+        *register = random.vector();
+    }
+    const FLOATS: [u64; 8] = [
+        0,
+        0x8000_0000_0000_0000,
+        0x3FF0_0000_0000_0000,
+        0x7FF0_0000_0000_0000,
+        0x7FF8_0000_0000_0001,
+        0x7FF0_0000_0000_0001,
+        0x0000_0000_0000_0001,
+        0x47EF_FFFF_E000_0000,
+    ];
+    for register in state.fpr.iter_mut() {
+        *register = f64::from_bits(match random.below(3) {
+            0 => FLOATS[random.below(FLOATS.len() as u64) as usize],
+            1 => (random.next() as u32 as f32 as f64).to_bits(),
+            _ => random.next(),
+        });
+    }
     state
 }
 
@@ -216,6 +250,21 @@ fn assert_states_match(case: &str, jit: &ThreadState, interpreter: &ThreadState)
             "retired",
             jit.retired_instructions.to_string(),
             interpreter.retired_instructions.to_string(),
+        ),
+        (
+            "fpr",
+            format!("{:x?}", jit.fpr.map(f64::to_bits)),
+            format!("{:x?}", interpreter.fpr.map(f64::to_bits)),
+        ),
+        (
+            "vr",
+            format!("{:032x?}", jit.vr),
+            format!("{:032x?}", interpreter.vr),
+        ),
+        (
+            "vscr",
+            format!("{:x}", jit.vscr),
+            format!("{:x}", interpreter.vscr),
         ),
     ];
     for (name, ours, theirs) in fields {
@@ -534,6 +583,123 @@ fn chained_loops_match_the_interpreter() {
             state.gpr[4] = SC as u64;
             let seed = random.next();
             compare_budget(&mut pair, &program, state, seed, true, 1_000_000);
+        }
+    }
+}
+
+/// The natively translated vector instructions (`translate::vector`).
+const VECTOR_NATIVE: &[&str] = &[
+    "vaddubm", "vadduhm", "vadduwm", "vsububm", "vsubuhm", "vsubuwm", "vaddubs", "vadduhs",
+    "vadduws", "vaddsbs", "vaddshs", "vaddsws", "vsububs", "vsubuhs", "vsubuws", "vsubsbs",
+    "vsubshs", "vsubsws", "vmaxub", "vmaxuh", "vmaxuw", "vmaxsb", "vmaxsh", "vmaxsw", "vminub",
+    "vminuh", "vminuw", "vminsb", "vminsh", "vminsw", "vavgub", "vavguh", "vavguw", "vavgsb",
+    "vavgsh", "vavgsw", "vand", "vandc", "vor", "vxor", "vnor", "vand128", "vandc128", "vor128",
+    "vxor128", "vnor128", "vslb", "vslh", "vslw", "vsrb", "vsrh", "vsrw", "vsrab", "vsrah",
+    "vsraw", "vslw128", "vsrw128", "vsraw128", "vpkuhum", "vpkuwum", "vpkshss", "vpkswss",
+    "vpkuhus", "vpkuwus", "vpkshus", "vpkswus", "vpkuhum128", "vpkuwum128", "vpkshss128",
+    "vpkswss128", "vpkuhus128", "vpkuwus128", "vpkshus128", "vpkswus128", "vsel", "vsel128",
+    "vperm", "vperm128", "vsldoi", "vsldoi128", "vmrghb", "vmrghh", "vmrghw", "vmrghw128",
+    "vmrglb", "vmrglh", "vmrglw", "vmrglw128", "vupkhsb", "vupkhsb128", "vupklsb", "vupklsb128",
+    "vupkhsh", "vupklsh", "vspltb", "vsplth", "vspltw", "vspltw128", "vspltisb", "vspltish",
+    "vspltisw", "vspltisw128", "lvx", "lvxl", "lvx128", "lvxl128", "stvx", "stvxl", "stvx128",
+    "stvxl128", "stvewx", "stvewx128",
+];
+
+/// Random words the decoder reads as `mnemonic` (any field values), found by search: the
+/// encodings come from the instruction table itself.
+fn vector_instances(
+    decoder: &crate::isa::decode::Decoder,
+    mnemonic: &str,
+    random: &mut Random,
+    count: usize,
+) -> Vec<u32> {
+    let primary = if mnemonic.ends_with("128") || mnemonic.starts_with('v') {
+        None
+    } else {
+        // Found once by trying every primary opcode
+        let mut primary = None;
+        while primary.is_none() {
+            let low = random.next() as u32 & 0x03FF_FFFF;
+            primary = (0..64u32).find(|&op| {
+                decoder.decode(op << 26 | low).map(|i| i.opcode.mnemonic) == Some(mnemonic)
+            });
+        }
+        primary
+    };
+    let mut found = Vec::new();
+    let mut tries = 0u64;
+    while found.len() < count {
+        tries += 1;
+        assert!(tries < 50_000_000, "{mnemonic}: no encoding found");
+        let low = random.next() as u32 & 0x03FF_FFFF;
+        let words: Vec<u32> = match primary {
+            Some(op) => vec![op << 26 | low],
+            None => vec![4 << 26 | low, 5 << 26 | low, 6 << 26 | low],
+        };
+        for word in words {
+            if decoder.decode(word).map(|i| i.opcode.mnemonic) == Some(mnemonic) {
+                found.push(word);
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn vector_instructions_match_the_interpreter() {
+    let Some(mut pair) = Pair::new() else { return };
+    let decoder = crate::isa::decode::Decoder::new();
+    let mut random = Random(0x7EC7_0125);
+    for mnemonic in VECTOR_NATIVE {
+        for (iteration, word) in vector_instances(&decoder, mnemonic, &mut random, 120)
+            .into_iter()
+            .enumerate()
+        {
+            let mut state = random_state(&mut random);
+            if access_like(mnemonic) {
+                // (RA|0) small, RB an address: mapped, unmapped, code page, page edges
+                let (ra, rb) = (
+                    crate::isa::fields::ra(word),
+                    crate::isa::fields::rb(word),
+                );
+                state.gpr[ra] = random.below(64);
+                state.gpr[rb] = random.address();
+            }
+            let seed = random.next();
+            compare(&mut pair, &[word], state.clone(), seed, iteration % 4 != 0);
+            // In a block, after another vector instruction
+            let first = vector_instances(&decoder, "vadduhm", &mut random, 1)[0];
+            compare(&mut pair, &[first, word], state, seed, true);
+        }
+    }
+}
+
+/// The natively translated scalar instructions found by decoder search (no hand encodings).
+const SCALAR_NATIVE: &[&str] = &[
+    "srawi", "slw", "srw", "sld", "rldicl", "rldicr", "rlwimi", "addic", "addic.", "subfic",
+    "mulli", "cntlzw", "dcbt", "crand", "cror", "crxor", "crnand", "crnor", "creqv", "crandc",
+    "crorc", "lfs", "lfsu", "lfd", "lfdu", "stfs", "stfsu", "stfd", "stfdu", "lfsx", "lfsux",
+    "lfdx", "stfsx", "stfsux", "stfdx",
+];
+
+#[test]
+fn scalar_instructions_match_the_interpreter() {
+    let Some(mut pair) = Pair::new() else { return };
+    let decoder = crate::isa::decode::Decoder::new();
+    let mut random = Random(0x5CA1_A2);
+    for mnemonic in SCALAR_NATIVE {
+        for (iteration, word) in vector_instances(&decoder, mnemonic, &mut random, 150)
+            .into_iter()
+            .enumerate()
+        {
+            let mut state = random_state(&mut random);
+            if access_like(mnemonic) {
+                aim_registers(&mut state, &mut random);
+            }
+            let seed = random.next();
+            compare(&mut pair, &[word], state.clone(), seed, iteration % 4 != 0);
+            let first = instance("addi", &mut random);
+            compare(&mut pair, &[first, word], state, seed, true);
         }
     }
 }

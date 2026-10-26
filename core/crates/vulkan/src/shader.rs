@@ -51,14 +51,62 @@ const VERTEX_FETCH_MINI_BIT: u32 = 32 + 30;
 /// a2xx_sq_surfaceformat values the vertex fetch converts
 mod format {
     pub const K_8_8_8_8: u32 = 6;
+    pub const K_2_10_10_10: u32 = 7;
+    pub const K_16_16: u32 = 25;
+    pub const K_16_16_16_16: u32 = 26;
+    pub const K_16_16_FLOAT: u32 = 31;
+    pub const K_16_16_16_16_FLOAT: u32 = 32;
+    pub const K_32: u32 = 33;
+    pub const K_32_32: u32 = 34;
+    pub const K_32_32_32_32: u32 = 35;
     pub const K_32_FLOAT: u32 = 36;
     pub const K_32_32_FLOAT: u32 = 37;
     pub const K_32_32_32_32_FLOAT: u32 = 38;
     pub const K_32_32_32_FLOAT: u32 = 57;
 }
 
+/// How a packed vertex format lays out its components: (word, bit offset, bits) each, from
+/// the least significant bits (component 0 lowest, as FMT_8_8_8_8 reads), and whether the
+/// fields are half floats.
+fn packed_layout(format: u32) -> Option<(Vec<(u32, u32, u32)>, bool)> {
+    use format::*;
+    let fields = |words: &[&[u32]]| -> Vec<(u32, u32, u32)> {
+        let mut out = Vec::new();
+        for (word, widths) in words.iter().enumerate() {
+            let mut offset = 0;
+            for &bits in widths.iter() {
+                out.push((word as u32, offset, bits));
+                offset += bits;
+            }
+        }
+        out
+    };
+    Some(match format {
+        K_8_8_8_8 => (fields(&[&[8, 8, 8, 8]]), false),
+        K_2_10_10_10 => (fields(&[&[10, 10, 10, 2]]), false),
+        K_16_16 => (fields(&[&[16, 16]]), false),
+        K_16_16_16_16 => (fields(&[&[16, 16], &[16, 16]]), false),
+        K_16_16_FLOAT => (fields(&[&[16, 16]]), true),
+        K_16_16_16_16_FLOAT => (fields(&[&[16, 16], &[16, 16]]), true),
+        K_32 => (fields(&[&[32]]), false),
+        K_32_32 => (fields(&[&[32], &[32]]), false),
+        K_32_32_32_32 => (fields(&[&[32], &[32], &[32], &[32]]), false),
+        _ => return None,
+    })
+}
+
 /// The scalar opcode of ALU instructions without a scalar operation
 const SCALAR_NONE: u32 = 63;
+/// TEX_SET_TEX_LOD (instr_fetch_opc_t)
+const FETCH_SET_TEXTURE_LOD: u32 = 24;
+/// PRED_SETEs .. PRED_SETGTEs: compare the operand with 0
+const PREDICATE_SET_FIRST: u32 = 27;
+const PREDICATE_SET_LAST: u32 = 30;
+/// MUL_CONST_0 .. SUB_CONST_1 (`constant_scalar`)
+const CONSTANT_SCALAR_FIRST: u32 = 42;
+const CONSTANT_SCALAR_LAST: u32 = 47;
+/// RETAIN_PREV: writes its operand, leaves PS unchanged
+const RETAIN_PREVIOUS: u32 = 50;
 
 /// Fetch destination selects
 const SELECT_ZERO: u32 = 4;
@@ -87,41 +135,106 @@ pub struct Translated {
 
 /// Translates `words` for `stage`. A pixel shader is built against the interpolants the
 /// vertex shader writes (`interpolants`, from its [`Translated`]).
-pub fn translate(words: &[u32], stage: Stage, interpolants: u32) -> Result<Translated, String> {
+///
+/// `volumes` / `cubes` have bit n set when texture fetch constant n is a 3D / cube texture:
+/// the fetch instruction does not say, the constant does, so a shader is translated per kind
+/// of texture it is drawn with (2D otherwise).
+pub fn translate(
+    words: &[u32],
+    stage: Stage,
+    interpolants: u32,
+    volumes: u32,
+    cubes: u32,
+) -> Result<Translated, String> {
     let slots = slots(words);
     let cfs: Vec<Cf> = slots.iter().flat_map(|slot| cf_pair(*slot)).collect();
     let mut builder = Builder::new(stage, interpolants);
-    let mut ended = false;
-    for clause in cfs {
-        let opcode = clause.opcode();
-        match opcode {
-            CfOpcode::Nop | CfOpcode::Alloc | CfOpcode::MarkVsFetchDone => {}
-            CfOpcode::Exec | CfOpcode::ExecEnd => {
-                let mut sequence = clause.exec_sequence();
-                for i in 0..clause.exec_count() {
-                    let address = (clause.exec_address() + i) as usize;
-                    let slot = *slots
-                        .get(address)
-                        .ok_or_else(|| format!("instruction {address} past the end"))?;
-                    if sequence & 1 != 0 {
-                        builder.fetch(Fetch(slot))?;
-                    } else {
-                        builder.alu(Alu(slot))?;
-                    }
-                    sequence >>= 2;
-                }
-                if opcode.is_end() {
-                    ended = true;
-                    break;
-                }
-            }
-            other => return Err(format!("control flow {other:?}")),
-        }
-    }
-    if !ended {
+    builder.volumes = volumes;
+    builder.cubes = cubes;
+    if !emit_clauses(&mut builder, &cfs, &slots, 0, cfs.len())? {
         return Err("no EXEC_END".into());
     }
     Ok(builder.finish())
+}
+
+/// Translates control flow clauses `start..end`; true once an EXEC_END was reached (at this
+/// level). Forward conditional jumps become structured selections: the clauses they skip run
+/// where the jump is not taken, nested jumps must stay inside (checked).
+fn emit_clauses(
+    builder: &mut Builder,
+    cfs: &[Cf],
+    slots: &[Slot],
+    start: usize,
+    end: usize,
+) -> Result<bool, String> {
+    let mut index = start;
+    while index < end {
+        let clause = cfs[index];
+        let opcode = clause.opcode();
+        match opcode {
+            CfOpcode::Nop | CfOpcode::Alloc | CfOpcode::MarkVsFetchDone => {}
+            CfOpcode::Exec
+            | CfOpcode::ExecEnd
+            | CfOpcode::CondPredExec
+            | CfOpcode::CondPredExecEnd
+            | CfOpcode::CondExecPredClean
+            | CfOpcode::CondExecPredCleanEnd => {
+                let run = |builder: &mut Builder| -> Result<(), String> {
+                    let mut sequence = clause.exec_sequence();
+                    for i in 0..clause.exec_count() {
+                        let address = (clause.exec_address() + i) as usize;
+                        let slot = *slots
+                            .get(address)
+                            .ok_or_else(|| format!("instruction {address} past the end"))?;
+                        if sequence & 1 != 0 {
+                            builder.fetch(Fetch(slot))?;
+                        } else {
+                            builder.alu(Alu(slot))?;
+                        }
+                        sequence >>= 2;
+                    }
+                    Ok(())
+                };
+                if matches!(opcode, CfOpcode::Exec | CfOpcode::ExecEnd) {
+                    run(builder)?;
+                } else {
+                    // Predicated clauses run where the predicate equals the clause's condition
+                    builder.when_predicate(clause.condition(), run)?;
+                }
+                if opcode.is_end() {
+                    return Ok(true);
+                }
+            }
+            CfOpcode::CondJmp => {
+                let target = clause.jump_address() as usize;
+                if clause.jump_direction() || target <= index || target > end {
+                    return Err(format!("jump {index} -> {target} (backward or crossing)"));
+                }
+                if clause.force_call() {
+                    // Taken always: the clauses in between never run
+                    index = target;
+                    continue;
+                }
+                if !clause.predicated_jump() {
+                    return Err("jump on a boolean constant".into());
+                }
+                // Taken where the predicate equals the condition: the region runs otherwise
+                let mut ended = false;
+                builder.when_predicate(!clause.condition(), |builder| {
+                    ended = emit_clauses(builder, cfs, slots, index + 1, target)?;
+                    Ok(())
+                })?;
+                if ended {
+                    return Err("EXEC_END inside a jumped-over region".into());
+                }
+                index = target;
+                continue;
+            }
+            other => return Err(format!("control flow {other:?}")),
+        }
+        index += 1;
+    }
+    Ok(false)
 }
 
 struct Builder {
@@ -137,6 +250,11 @@ struct Builder {
     /// Function variables: register file (vec4[64]), previous scalar, raw position
     registers: Id,
     previous: Id,
+    /// The predicate register (PRED_SET*, predicated instructions and clauses)
+    predicate: Id,
+    /// Texture fetch constants that are 3D / cube textures (bit per constant)
+    volumes: u32,
+    cubes: u32,
     raw_position: Id,
     raw_point_size: Id,
     constants: Id,
@@ -176,6 +294,7 @@ impl Builder {
         let main = m.id();
         let registers = m.id();
         let previous = m.id();
+        let predicate = m.id();
         let raw_position = m.id();
         let raw_point_size = m.id();
         // Constants: uniform block { vec4 c[512] }
@@ -200,6 +319,9 @@ impl Builder {
             uint,
             registers,
             previous,
+            predicate,
+            volumes: 0,
+            cubes: 0,
             raw_position,
             raw_point_size,
             constants,
@@ -237,6 +359,11 @@ impl Builder {
                     value::DECORATION_BUILT_IN,
                     &[value::BUILT_IN_POSITION],
                 );
+                // Multipass rendering (NFS MW's car: body, livery, reflections) tests depth
+                // EQUAL against earlier passes drawn with other vertex shaders: the same
+                // position math must give the same bits, as on the console
+                self.m
+                    .decorate(self.position, value::DECORATION_INVARIANT, &[]);
                 self.interface.push(self.position);
                 for location in 0..INTERPOLANTS {
                     let variable = self.m.global(output, value::STORAGE_OUTPUT);
@@ -497,8 +624,36 @@ impl Builder {
 
     fn alu(&mut self, alu: Alu) -> Result<(), String> {
         if alu.predicate_select() & 2 != 0 {
-            return Err("predicated ALU".into());
+            let wanted = alu.predicate_select() & 1 != 0;
+            return self.when_predicate(wanted, |builder| builder.alu_body(alu));
         }
+        self.alu_body(alu)
+    }
+
+    /// Runs `body` only where the predicate register equals `wanted` (a structured selection).
+    fn when_predicate(
+        &mut self,
+        wanted: bool,
+        body: impl FnOnce(&mut Self) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let boolean = self.boolean;
+        let predicate = self.compute(op::LOAD, boolean, &[self.predicate]);
+        let condition = if wanted {
+            predicate
+        } else {
+            self.compute(op::LOGICAL_NOT, boolean, &[predicate])
+        };
+        let (then, merge) = (self.m.id(), self.m.id());
+        self.code(op::SELECTION_MERGE, &[merge, value::SELECTION_CONTROL_NONE]);
+        self.code(op::BRANCH_CONDITIONAL, &[condition, then, merge]);
+        self.label(then);
+        body(self)?;
+        self.code(op::BRANCH, &[merge]);
+        self.label(merge);
+        Ok(())
+    }
+
+    fn alu_body(&mut self, alu: Alu) -> Result<(), String> {
         // Relative addressing applies to registers; NFS sets the scalar bit on an export
         // (RETAIN_PREV export0.w), where no register is addressed — ignored there
         if !alu.export() && (alu.vector_dest_relative() || alu.scalar_dest_relative()) {
@@ -530,10 +685,12 @@ impl Builder {
         } else {
             None
         };
-        let scalar = if scalar_active {
-            self.scalar_operation(scalar_opcode, src3.expect("scalar source"))?
-        } else {
+        let scalar = if !scalar_active {
             None
+        } else if (CONSTANT_SCALAR_FIRST..=CONSTANT_SCALAR_LAST).contains(&scalar_opcode) {
+            Some(self.constant_scalar(alu, scalar_opcode, src3.expect("scalar source")))
+        } else {
+            self.scalar_operation(scalar_opcode, src3.expect("scalar source"))?
         };
         if let Some(mut result) = vector {
             if alu.vector_clamp() {
@@ -554,7 +711,9 @@ impl Builder {
                 let float = self.float;
                 result = self.glsl(float, glsl::F_CLAMP, &[result, zero, one]);
             }
-            self.code(op::STORE, &[self.previous, result]);
+            if scalar_opcode != RETAIN_PREVIOUS {
+                self.code(op::STORE, &[self.previous, result]);
+            }
             let splat = self.splat(result);
             self.write(
                 alu.scalar_dest(),
@@ -628,6 +787,7 @@ impl Builder {
                 let sum = self.compute(op::F_ADD, float, &[dot, addend]);
                 self.splat(sum)
             }
+            18 => self.cube(a),
             19 => {
                 let parts: Vec<Id> = (0..4).map(|i| self.component(a, i)).collect();
                 let xy = self.glsl(float, glsl::F_MAX, &[parts[0], parts[1]]);
@@ -661,6 +821,88 @@ impl Builder {
         Ok(Some(result))
     }
 
+    /// MUL/ADD/SUB_CONST_0/1: a constant channel with a register channel. Mesa names these
+    /// ops but not their operands; the encoding is derived from NFS MW's shaders:
+    /// - the constant is c[src3 byte] (also when src3's select bit is set), its channel the
+    ///   swizzle's W slot, negated by src3's negate bit;
+    /// - the register is (opcode bit 0) | (swizzle Y bits << 1) | (src3 select << 2) |
+    ///   (swizzle Z bits << 3), its channel the swizzle's X bits.
+    /// Read this way the game's shaders make sense: R7 = C5.yxz * R1.y next to R10 = C6.yxz *
+    /// R1.y (vs 0fa57320), pow() as exp(C12.x * log x), Schlick's Fresnel C5.x + R7.y next to
+    /// C5.y + R1.x and C5.z + R1.y (car paint ps b8b2790c), clamp(C254.y * R7.x) with R7.x =
+    /// N.L (ps 1ff73a4e). SUB is constant - register (not confirmed).
+    fn constant_scalar(&mut self, alu: Alu, opcode: u32, _source: Id) -> Id {
+        let float = self.float;
+        let source = alu.source(3);
+        let swizzle = source.swizzle;
+        let byte = alu.0.bits(64, 8);
+        let select = alu.0.bit(64 + 29) as u32;
+        let constant = self.load_constant(byte);
+        let constant_channel = ((swizzle >> 6) + 3) & 3;
+        let mut a = self.component(constant, constant_channel);
+        if source.negate {
+            a = self.compute(op::F_NEGATE, float, &[a]);
+        }
+        let register = (opcode & 1)
+            | ((swizzle >> 2) & 3) << 1
+            | select << 2
+            | ((swizzle >> 4) & 3) << 3;
+        let channel = swizzle & 3;
+        let value = self.load_register(register);
+        let b = self.component(value, channel);
+        match opcode - CONSTANT_SCALAR_FIRST {
+            0 | 1 => self.compute(op::F_MUL, float, &[a, b]),
+            2 | 3 => self.compute(op::F_ADD, float, &[a, b]),
+            _ => self.compute(op::F_SUB, float, &[a, b]),
+        }
+    }
+
+    /// CUBEv: cube map face coordinates of a direction, as AMD's R600 ISA defines CUBE (the
+    /// same family): the vector comes in as src1 = (z, z, x, y) (src2 = (y, x, z, z) repeats
+    /// it); the result is (tc, sc, 2 * major axis, face id 0..5 for +x -x +y -y +z -z).
+    fn cube(&mut self, source: Id) -> Id {
+        let (float, boolean, vec4) = (self.float, self.boolean, self.vec4);
+        let (z, x, y) = (
+            self.component(source, 0),
+            self.component(source, 2),
+            self.component(source, 3),
+        );
+        let absolute = |builder: &mut Self, v: Id| builder.glsl(float, glsl::F_ABS, &[v]);
+        let (ax, ay, az) = (absolute(self, x), absolute(self, y), absolute(self, z));
+        let zero = self.fconst(0.0);
+        let ge = |builder: &mut Self, a: Id, b: Id| builder.compute(op::F_ORD_GREATER_THAN_EQUAL, boolean, &[a, b]);
+        let (z_over_x, z_over_y, y_over_x) = (ge(self, az, ax), ge(self, az, ay), ge(self, ay, ax));
+        let z_major = self.compute(op::LOGICAL_AND, boolean, &[z_over_x, z_over_y]);
+        let (x_positive, y_positive, z_positive) = (ge(self, x, zero), ge(self, y, zero), ge(self, z, zero));
+        let negate = |builder: &mut Self, v: Id| builder.compute(op::F_NEGATE, float, &[v]);
+        let (nx, ny, nz) = (negate(self, x), negate(self, y), negate(self, z));
+        let select = |builder: &mut Self, c: Id, a: Id, b: Id| builder.compute(op::SELECT, float, &[c, a, b]);
+        // Y major unless Z major; X major otherwise
+        let tc_y = select(self, y_positive, z, nz);
+        let tc_xy = select(self, y_over_x, tc_y, ny);
+        let tc = select(self, z_major, ny, tc_xy);
+        let sc_z = select(self, z_positive, x, nx);
+        let sc_x = select(self, x_positive, nz, z);
+        let sc_xy = select(self, y_over_x, x, sc_x);
+        let sc = select(self, z_major, sc_z, sc_xy);
+        let major_xy = select(self, y_over_x, y, x);
+        let major = select(self, z_major, z, major_xy);
+        let two = self.fconst(2.0);
+        let ma = self.compute(op::F_MUL, float, &[major, two]);
+        let face = |builder: &mut Self, positive: Id, plus: f32, minus: f32| {
+            let (p, m) = (builder.fconst(plus), builder.fconst(minus));
+            builder.compute(op::SELECT, float, &[positive, p, m])
+        };
+        let (face_x, face_y, face_z) = (
+            face(self, x_positive, 0.0, 1.0),
+            face(self, y_positive, 2.0, 3.0),
+            face(self, z_positive, 4.0, 5.0),
+        );
+        let face_xy = select(self, y_over_x, face_y, face_x);
+        let face_id = select(self, z_major, face_z, face_xy);
+        self.compute(op::COMPOSITE_CONSTRUCT, vec4, &[tc, sc, ma, face_id])
+    }
+
     fn scalar_operation(&mut self, opcode: u32, source: Id) -> Result<Option<Id>, String> {
         let float = self.float;
         // One operand from W, two from Z and W
@@ -685,6 +927,19 @@ impl Builder {
                 ][opcode as usize - 7];
                 let condition = self.compare(compare, a, zero, false);
                 self.select_one(condition, false)
+            }
+            PREDICATE_SET_FIRST..=PREDICATE_SET_LAST => {
+                // The predicate takes the comparison; the result is 0 where it holds, else 1
+                // (AMD R600 ISA, PRED_SET*: same family, single operand against 0 here)
+                let compare = [
+                    op::F_ORD_EQUAL,
+                    op::F_ORD_NOT_EQUAL,
+                    op::F_ORD_GREATER_THAN,
+                    op::F_ORD_GREATER_THAN_EQUAL,
+                ][(opcode - PREDICATE_SET_FIRST) as usize];
+                let condition = self.compare(compare, a, zero, false);
+                self.code(op::STORE, &[self.predicate, condition]);
+                self.compute(op::SELECT, float, &[condition, zero, one])
             }
             11 => self.glsl(float, glsl::FRACT, &[a]),
             12 => self.glsl(float, glsl::TRUNC, &[a]),
@@ -713,7 +968,11 @@ impl Builder {
             40 => self.glsl(float, glsl::SQRT, &[a]),
             48 => self.glsl(float, glsl::SIN, &[a]),
             49 => self.glsl(float, glsl::COS, &[a]),
-            50 => previous,
+            // RETAIN_PREV: the operand passes through and PS keeps its value (see `alu`). As
+            // "the previous scalar" it squared NFS MW's movies: their pixel shader writes
+            // export0.w with it from C0 (a fade, 1.0) and blends by source alpha, while PS
+            // still held luma
+            50 => a,
             other => return Err(format!("scalar {}", SCALAR_OPCODES[other as usize])),
         };
         Ok(Some(result))
@@ -723,9 +982,16 @@ impl Builder {
 
     fn fetch(&mut self, fetch: Fetch) -> Result<(), String> {
         if fetch.predicate_select() {
-            return Err("predicated fetch".into());
+            let wanted = fetch.predicate_condition();
+            return self.when_predicate(wanted, |builder| builder.fetch_body(fetch));
         }
+        self.fetch_body(fetch)
+    }
+
+    fn fetch_body(&mut self, fetch: Fetch) -> Result<(), String> {
         match fetch.opcode() {
+            // Mips are not uploaded: every sample reads level 0, so a set LOD changes nothing
+            FETCH_SET_TEXTURE_LOD => Ok(()),
             FETCH_VERTEX => self.vertex_fetch(fetch),
             FETCH_TEXTURE => self.texture_fetch(fetch),
             other => Err(format!("fetch opcode {other}")),
@@ -820,7 +1086,9 @@ impl Builder {
             format::K_32_32_FLOAT => 2,
             format::K_32_32_32_FLOAT => 3,
             format::K_32_32_32_32_FLOAT => 4,
-            _ => 1,
+            other => packed_layout(other)
+                .map(|(fields, _)| fields.iter().map(|f| f.0 + 1).max().unwrap_or(1))
+                .unwrap_or(1),
         };
         let used = stride.max(fetch.vertex_offset() + format_words);
         if self.position_fetch.is_none() && fetch.vertex_format() != format::K_8_8_8_8 {
@@ -845,26 +1113,53 @@ impl Builder {
                     })
                     .collect()
             }
-            format::K_8_8_8_8 => {
-                let bits = word(self, 0);
+            other => {
+                let Some((fields, half)) = packed_layout(other) else {
+                    return Err(format!("vertex format {other}"));
+                };
                 let signed = fetch.vertex_signed();
-                (0..4)
-                    .map(|k| {
-                        let (offset, count) = (self.m.int_constant(8 * k), self.m.int_constant(8));
+                let integer = fetch.vertex_integer();
+                let vec2 = self.m.vector(float, 2);
+                fields
+                    .iter()
+                    .map(|&(index, offset, bits)| {
+                        let raw = word(self, index);
+                        if half {
+                            // Two half floats per word, component 0 in the low half
+                            let pair = self.glsl(vec2, glsl::UNPACK_HALF_2X16, &[raw]);
+                            return self.component(pair, offset / 16);
+                        }
+                        let (at, count) = (
+                            self.m.int_constant(offset as i32),
+                            self.m.int_constant(bits as i32),
+                        );
                         let value = if signed {
-                            let bits = self.compute(op::BITCAST, int, &[bits]);
-                            let field =
-                                self.compute(op::BIT_FIELD_S_EXTRACT, int, &[bits, offset, count]);
+                            let raw = self.compute(op::BITCAST, int, &[raw]);
+                            let field = if bits == 32 {
+                                raw
+                            } else {
+                                self.compute(op::BIT_FIELD_S_EXTRACT, int, &[raw, at, count])
+                            };
                             self.compute(op::CONVERT_S_TO_F, float, &[field])
                         } else {
-                            let field =
-                                self.compute(op::BIT_FIELD_U_EXTRACT, uint, &[bits, offset, count]);
+                            let field = if bits == 32 {
+                                raw
+                            } else {
+                                self.compute(op::BIT_FIELD_U_EXTRACT, uint, &[raw, at, count])
+                            };
                             self.compute(op::CONVERT_U_TO_F, float, &[field])
                         };
-                        if fetch.vertex_integer() {
+                        if integer {
                             value
                         } else {
-                            let scale = self.fconst(if signed { 1.0 / 127.0 } else { 1.0 / 255.0 });
+                            // Normalized: signed to [-1, 1] by 2^(bits-1) - 1, unsigned to
+                            // [0, 1] by 2^bits - 1
+                            let range = if signed {
+                                ((1u64 << (bits - 1)) - 1) as f32
+                            } else {
+                                ((1u64 << bits) - 1) as f32
+                            };
+                            let scale = self.fconst(1.0 / range);
                             let scaled = self.compute(op::F_MUL, float, &[value, scale]);
                             let (low, high) = (self.fconst(-1.0), self.fconst(1.0));
                             self.glsl(float, glsl::F_CLAMP, &[scaled, low, high])
@@ -872,7 +1167,6 @@ impl Builder {
                     })
                     .collect()
             }
-            other => return Err(format!("vertex format {other}")),
         };
         self.write_fetched(fetch, &components)
     }
@@ -889,7 +1183,14 @@ impl Builder {
             Some(&(_, variable, sampled)) => (variable, sampled),
             None => {
                 let binding = BINDING_FIRST_TEXTURE + self.samplers.len() as u32;
-                let sampled = self.m.sampled_image_2d();
+                let dimension = if self.volumes & (1 << constant) != 0 {
+                    value::DIM_3D
+                } else if self.cubes & (1 << constant) != 0 {
+                    value::DIM_CUBE
+                } else {
+                    value::DIM_2D
+                };
+                let sampled = self.m.sampled_image(dimension, false);
                 let pointer = self.m.pointer(value::STORAGE_UNIFORM_CONSTANT, sampled);
                 let variable = self.m.global(pointer, value::STORAGE_UNIFORM_CONSTANT);
                 self.m
@@ -906,13 +1207,60 @@ impl Builder {
             self.component(source, swizzle & 3),
             self.component(source, (swizzle >> 2) & 3),
         );
-        let vec2 = self.m.vector(self.float, 2);
-        let coordinates = self.compute(op::COMPOSITE_CONSTRUCT, vec2, &[s, t]);
+        let coordinates = if self.cubes & (1 << constant) != 0 {
+            let face = self.component(source, (swizzle >> 4) & 3);
+            self.cube_direction(s, t, face)
+        } else if self.volumes & (1 << constant) != 0 {
+            let r = self.component(source, (swizzle >> 4) & 3);
+            let vec3 = self.m.vector(self.float, 3);
+            self.compute(op::COMPOSITE_CONSTRUCT, vec3, &[s, t, r])
+        } else {
+            let vec2 = self.m.vector(self.float, 2);
+            self.compute(op::COMPOSITE_CONSTRUCT, vec2, &[s, t])
+        };
         let image = self.compute(op::LOAD, sampled_type, &[variable]);
         let vec4 = self.vec4;
         let texel = self.compute(op::IMAGE_SAMPLE_IMPLICIT_LOD, vec4, &[image, coordinates]);
         let components: Vec<Id> = (0..4).map(|i| self.component(texel, i)).collect();
         self.write_fetched(fetch, &components)
+    }
+
+    /// The direction a cube fetch's (s, t, face) stands for. After CUBEv, shaders scale the
+    /// face coordinates by 1 / |2 * major axis| and add 1.5 (NFS MW ps 55b8a730), so s and t
+    /// lie in [1, 2]; faces follow CUBEv's ids with the usual cube map orientation (+X: sc =
+    /// -z, tc = -y, ...), which Vulkan's cube sampling shares.
+    fn cube_direction(&mut self, s: Id, t: Id, face: Id) -> Id {
+        let float = self.float;
+        let (centre, two) = (self.fconst(1.5), self.fconst(2.0));
+        let unit = |builder: &mut Self, v: Id| {
+            let centred = builder.compute(op::F_SUB, float, &[v, centre]);
+            builder.compute(op::F_MUL, float, &[centred, two])
+        };
+        let (sc, tc) = (unit(self, s), unit(self, t));
+        let negate = |builder: &mut Self, v: Id| builder.compute(op::F_NEGATE, float, &[v]);
+        let (nsc, ntc) = (negate(self, sc), negate(self, tc));
+        let (one, minus_one) = (self.fconst(1.0), self.fconst(-1.0));
+        // Per face id 0..5: (x, y, z)
+        let directions = [
+            [one, ntc, nsc],
+            [minus_one, ntc, sc],
+            [sc, one, tc],
+            [sc, minus_one, ntc],
+            [sc, ntc, one],
+            [nsc, ntc, minus_one],
+        ];
+        let rounded = self.glsl(float, glsl::ROUND_EVEN, &[face]);
+        let boolean = self.boolean;
+        let mut axes = directions[0];
+        for (id, direction) in directions.iter().enumerate().skip(1) {
+            let id_value = self.fconst(id as f32);
+            let is_face = self.compute(op::F_ORD_EQUAL, boolean, &[rounded, id_value]);
+            for axis in 0..3 {
+                axes[axis] = self.compute(op::SELECT, float, &[is_face, direction[axis], axes[axis]]);
+            }
+        }
+        let vec3 = self.m.vector(float, 3);
+        self.compute(op::COMPOSITE_CONSTRUCT, vec3, &axes)
     }
 
     // Assembly
@@ -924,6 +1272,8 @@ impl Builder {
         let registers_pointer = self.m.pointer(value::STORAGE_FUNCTION, register_array);
         let vec4_pointer = self.m.pointer(value::STORAGE_FUNCTION, vec4);
         let float_pointer = self.m.pointer(value::STORAGE_FUNCTION, float);
+        let boolean = self.boolean;
+        let bool_pointer = self.m.pointer(value::STORAGE_FUNCTION, boolean);
         let model = match self.stage {
             Stage::Vertex => value::EXECUTION_MODEL_VERTEX,
             Stage::Pixel => value::EXECUTION_MODEL_FRAGMENT,
@@ -945,6 +1295,7 @@ impl Builder {
         let prologue: Vec<_> = self.body.drain(prologue_start..).collect();
         self.epilogue();
         let epilogue = std::mem::take(&mut self.body);
+        let predicate = self.predicate;
         let (registers, previous, raw_position, raw_point_size) = (
             self.registers,
             self.previous,
@@ -965,6 +1316,10 @@ impl Builder {
         m.code(
             op::VARIABLE,
             &[float_pointer, previous, value::STORAGE_FUNCTION],
+        );
+        m.code(
+            op::VARIABLE,
+            &[bool_pointer, predicate, value::STORAGE_FUNCTION],
         );
         m.code(
             op::VARIABLE,
@@ -993,6 +1348,8 @@ impl Builder {
 
     /// Registers start at 0; VS R0.x = vertex index, PS R(n) = interpolant n; position (0,0,0,1).
     fn prologue(&mut self, zero: Id, one: Id) {
+        let false_value = self.m.bool_constant(false);
+        self.code(op::STORE, &[self.predicate, false_value]);
         let vec4 = self.vec4;
         let zeros = self.compute(op::COMPOSITE_CONSTRUCT, vec4, &[zero, zero, zero, zero]);
         for register in 0..REGISTERS {

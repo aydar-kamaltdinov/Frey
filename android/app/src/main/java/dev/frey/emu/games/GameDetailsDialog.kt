@@ -12,7 +12,7 @@ import dev.frey.emu.library.Game
 import dev.frey.emu.library.NameSource
 
 @Composable
-fun GameDetailsDialog(game: Game, onDismiss: () -> Unit) {
+fun GameDetailsDialog(game: Game, onLaunch: () -> Unit, onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(game.title) },
@@ -25,10 +25,11 @@ fun GameDetailsDialog(game: Game, onDismiss: () -> Unit) {
                 if (game.note.isNotBlank()) {
                     Text("Метаданные прочитаны частично: ${game.note}", style = MaterialTheme.typography.bodySmall)
                 }
-                Text("Запуск игр пока не реализован: эмулятор в разработке.")
+                Text("Эмулятор в разработке: запуск — для проверки.")
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Закрыть") } },
+        confirmButton = { TextButton(onClick = onLaunch) { Text("Запустить") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Закрыть") } },
     )
 }
 

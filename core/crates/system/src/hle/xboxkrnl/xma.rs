@@ -36,8 +36,124 @@ fn set_enabled(call: &mut Call, enabled: bool) -> Result<Outcome, Failure> {
     let context = call.argument_u32(0);
     if let Some(state) = call.kernel.audio.contexts.get_mut(&context) {
         state.enabled = enabled;
+        state.consume();
     }
     Ok(Outcome::Return(0))
+}
+
+/// Applies `change` to the context in r3 (unknown contexts are ignored) and returns `result`
+/// of it; logs once that decoding is silent.
+fn with_context<T: Into<u64>>(
+    call: &mut Call,
+    change: impl FnOnce(&mut crate::kernel::audio::XmaContext) -> T,
+) -> Result<Outcome, Failure> {
+    const NOTE: &str = "XMA: decoding is silent (input consumed at once, no output)";
+    call.kernel.note_once(NOTE);
+    let context = call.argument_u32(0);
+    let result = match call.kernel.audio.contexts.get_mut(&context) {
+        Some(state) => {
+            let result = change(state).into();
+            state.consume();
+            result
+        }
+        None => 0,
+    };
+    Ok(Outcome::Return(result))
+}
+
+/// XMAInitializeContext(XMA_CONTEXT*, XMA_CONTEXT_INIT*) → NTSTATUS: a fresh context
+pub fn xma_initialize_context(call: &mut Call) -> Result<Outcome, Failure> {
+    with_context(call, |state| {
+        *state = crate::kernel::audio::XmaContext::default();
+        status::SUCCESS
+    })
+}
+
+/// XMASetInputBuffer0/1(XMA_CONTEXT*, buffer, packet count)
+pub fn xma_set_input_buffer0(call: &mut Call) -> Result<Outcome, Failure> {
+    let (buffer, size) = (call.argument_u32(1), call.argument_u32(2));
+    with_context(call, |state| {
+        state.input[0] = (buffer, size);
+        0u32
+    })
+}
+
+pub fn xma_set_input_buffer1(call: &mut Call) -> Result<Outcome, Failure> {
+    let (buffer, size) = (call.argument_u32(1), call.argument_u32(2));
+    with_context(call, |state| {
+        state.input[1] = (buffer, size);
+        0u32
+    })
+}
+
+/// XMASetInputBuffer0/1Valid(XMA_CONTEXT*)
+pub fn xma_set_input_buffer0_valid(call: &mut Call) -> Result<Outcome, Failure> {
+    with_context(call, |state| {
+        state.input_valid[0] = true;
+        0u32
+    })
+}
+
+pub fn xma_set_input_buffer1_valid(call: &mut Call) -> Result<Outcome, Failure> {
+    with_context(call, |state| {
+        state.input_valid[1] = true;
+        0u32
+    })
+}
+
+/// XMAIsInputBuffer0/1Valid(XMA_CONTEXT*) → BOOL
+pub fn xma_is_input_buffer0_valid(call: &mut Call) -> Result<Outcome, Failure> {
+    with_context(call, |state| state.input_valid[0] as u32)
+}
+
+pub fn xma_is_input_buffer1_valid(call: &mut Call) -> Result<Outcome, Failure> {
+    with_context(call, |state| state.input_valid[1] as u32)
+}
+
+/// XMASetOutputBufferValid(XMA_CONTEXT*)
+pub fn xma_set_output_buffer_valid(call: &mut Call) -> Result<Outcome, Failure> {
+    with_context(call, |state| {
+        state.output_valid = true;
+        0u32
+    })
+}
+
+/// XMAIsOutputBufferValid(XMA_CONTEXT*) → BOOL
+pub fn xma_is_output_buffer_valid(call: &mut Call) -> Result<Outcome, Failure> {
+    with_context(call, |state| state.output_valid as u32)
+}
+
+/// XMAGetOutputBufferReadOffset / XMAGetOutputBufferWriteOffset(XMA_CONTEXT*): the same while
+/// nothing is decoded
+pub fn xma_get_output_buffer_read_offset(call: &mut Call) -> Result<Outcome, Failure> {
+    with_context(call, |state| state.output_read_offset)
+}
+
+pub fn xma_get_output_buffer_write_offset(call: &mut Call) -> Result<Outcome, Failure> {
+    with_context(call, |state| state.output_read_offset)
+}
+
+/// XMASetOutputBufferReadOffset(XMA_CONTEXT*, offset)
+pub fn xma_set_output_buffer_read_offset(call: &mut Call) -> Result<Outcome, Failure> {
+    let offset = call.argument_u32(1);
+    with_context(call, |state| {
+        state.output_read_offset = offset;
+        0u32
+    })
+}
+
+/// XMASetInputBufferReadOffset(XMA_CONTEXT*, offset)
+pub fn xma_set_input_buffer_read_offset(call: &mut Call) -> Result<Outcome, Failure> {
+    let offset = call.argument_u32(1);
+    with_context(call, |state| {
+        state.input_read_offset = offset;
+        0u32
+    })
+}
+
+/// XMASetLoopData(XMA_CONTEXT*, XMA_LOOP_DATA*): looping is not decoded
+pub fn xma_set_loop_data(call: &mut Call) -> Result<Outcome, Failure> {
+    with_context(call, |_| 0u32)
 }
 
 /// XMAEnableContext(XMA_CONTEXT*)

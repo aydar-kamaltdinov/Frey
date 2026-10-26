@@ -80,9 +80,7 @@ pub fn rtl_enter_critical_section(call: &mut Call) -> Result<Outcome, Failure> {
         let note = format!(
             "critical section {section:08X} contended, owner KTHREAD {owner:08X}, lock count {lock_count}, recursion {recursion}"
         );
-        if !call.kernel.log.contains(&note) {
-            call.kernel.log.push(note);
-        }
+        call.kernel.note_once(&note);
         return Ok(Outcome::Retry);
     }
     Ok(Outcome::Return(0))

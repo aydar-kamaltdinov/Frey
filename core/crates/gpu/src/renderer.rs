@@ -38,8 +38,15 @@ pub trait Renderer {
     /// Executes `draw`; an error names why it was dropped (reported once per reason).
     fn draw(&mut self, bus: &mut dyn GpuBus, draw: &Draw) -> Result<(), String>;
 
-    /// The end of a frame (VdSwap marker): finish pending GPU work.
-    fn frame_end(&mut self, _bus: &mut dyn GpuBus) {}
+    /// The end of a frame (VdSwap marker): finish pending GPU work. `front_buffer` is the
+    /// address of the front buffer image (from VdSwap's fetch constant), which the renderer
+    /// keeps for `latest_frame`.
+    fn frame_end(&mut self, _bus: &mut dyn GpuBus, _front_buffer: u32) {}
+
+    /// The front buffer of the last frame as RGBA8, copied at its end (no GPU wait here).
+    fn latest_frame(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+        None
+    }
 
     /// The image a resolve wrote at `address` as RGBA8 (debug captures), if there is one.
     fn capture(&mut self, _address: u32) -> Option<(u32, u32, Vec<u8>)> {

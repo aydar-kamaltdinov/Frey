@@ -3,7 +3,8 @@
 //! - [`registers`]: the register file games reach through the MMIO window, named registers;
 //! - [`pm4`]: command packets (type 0/1/2/3) and type-3 opcodes;
 //! - [`command_processor`]: executes the ring buffer and indirect buffers against a [`bus::GpuBus`]
-//!   (physical memory + registers), records state and counts what it cannot do yet.
+//!   (physical memory + registers), records state and counts what it cannot do yet;
+//! - [`replay`]: recording the renderer's inputs and replaying them (`frey-replay`).
 //!
 //! Register numbers and opcodes come from freedreno's rnndb (`adreno-a2xx.xml`,
 //! `adreno-common.xml`, `adreno-pm4.xml`, MIT): Adreno 2xx descends from Xenos. Behaviour of the
@@ -15,6 +16,7 @@ pub mod compressed;
 pub mod pm4;
 pub mod registers;
 pub mod renderer;
+pub mod replay;
 pub mod shader;
 pub mod texture;
 pub mod tiling;

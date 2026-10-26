@@ -17,14 +17,17 @@ android {
         applicationId = "dev.frey.emu"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.0.1"
+        versionCode = 12
+        versionName = "0.0.12"
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
             signingConfig = signingConfigs.getByName("debug")
+            // RenderDoc injects its layer only into debuggable apps (as in Loki); the core is
+            // native and built optimized either way
+            isDebuggable = true
         }
     }
 

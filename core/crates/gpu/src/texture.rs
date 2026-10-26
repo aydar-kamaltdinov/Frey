@@ -4,6 +4,8 @@
 //! (bits 13-25).
 
 pub const WORDS: usize = 6;
+/// FMT_8: one 8-bit channel (a2xx_sq_surfaceformat)
+pub const FORMAT_8: u32 = 2;
 /// FMT_8_8_8_8 (a2xx_sq_surfaceformat)
 pub const FORMAT_8_8_8_8: u32 = 6;
 

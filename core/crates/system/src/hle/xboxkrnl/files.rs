@@ -146,7 +146,10 @@ fn open(
     call.kernel
         .files
         .log
-        .push(format!("open {name:?} -> {code:08X}"));
+        .push(format!(
+            "open {name:?} -> {code:08X} at {:.2} s",
+            call.kernel.clock.elapsed_nanos() as f64 / 1e9
+        ));
     Ok(Outcome::Return(code as u64))
 }
 
@@ -203,6 +206,7 @@ pub fn nt_read_file(call: &mut Call) -> Result<Outcome, Failure> {
     } else {
         None
     };
+    let caller = call.state.lr as u32;
     let Some(file) = open_file(call, handle) else {
         return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
     };
@@ -214,6 +218,11 @@ pub fn nt_read_file(call: &mut Call) -> Result<Outcome, Failure> {
     let available = storage.len().saturating_sub(position);
     let count = (length as u64).min(available) as usize;
     file.position = position + count as u64;
+    let note = format!(
+        "read {:?} at {position:#x} length {length:#x} -> {count:#x} (lr {caller:08X}, event {event:08X})",
+        file.path
+    );
+    call.kernel.files.log.push(note);
     if count == 0 && length > 0 {
         call.write_io_status(io_status, status::END_OF_FILE, 0)?;
         return Ok(Outcome::Return(status::END_OF_FILE as u64));

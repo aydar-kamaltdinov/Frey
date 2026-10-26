@@ -1,9 +1,11 @@
 //! xam.xex: system services of the dashboard library, one module per area.
 
+mod content;
 mod input;
 mod loader;
 mod messages;
 mod notify;
+mod overlapped;
 mod user;
 mod video;
 
@@ -23,6 +25,20 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ("XamUserGetXUID", user::xam_user_get_xuid),
     ("XamUserGetName", user::xam_user_get_name),
     ("XamUserGetSigninInfo", user::xam_user_get_signin_info),
+    ("XamUserReadProfileSettings", user::xam_user_read_profile_settings),
+    (
+        "XamContentCreateEnumerator",
+        content::xam_content_create_enumerator,
+    ),
+    ("XamEnumerate", content::xam_enumerate),
+    (
+        "XamContentGetDeviceState",
+        content::xam_content_get_device_state,
+    ),
+    (
+        "XamShowDeviceSelectorUI",
+        content::xam_show_device_selector_ui,
+    ),
     ("XamUserCheckPrivilege", user::xam_user_check_privilege),
     ("XamInputGetState", input::xam_input_get_state),
     ("XamInputSetState", input::xam_input_set_state),

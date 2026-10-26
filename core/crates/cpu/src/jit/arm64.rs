@@ -234,6 +234,189 @@ pub fn ret() -> u32 {
     0xD65F_03C0
 }
 
+/// LSLV/LSRV/ASRV Xd, Xn, Xm (64-bit; the amount is taken modulo 64)
+pub fn lslv(d: Reg, n: Reg, m: Reg) -> u32 {
+    0x9AC0_2000 | (m << 16) | (n << 5) | d
+}
+pub fn lsrv(d: Reg, n: Reg, m: Reg) -> u32 {
+    0x9AC0_2400 | (m << 16) | (n << 5) | d
+}
+pub fn asr_x(d: Reg, n: Reg, shift: u32) -> u32 {
+    sbfm(true, d, n, shift, 63)
+}
+
+/// ADDS/SUBS Wd, Wn, Wm (32-bit, flags)
+pub fn adds_w(d: Reg, n: Reg, m: Reg) -> u32 {
+    0x2B00_0000 | (m << 16) | (n << 5) | d
+}
+pub fn subs_w(d: Reg, n: Reg, m: Reg) -> u32 {
+    0x6B00_0000 | (m << 16) | (n << 5) | d
+}
+
+/// CLZ Wd, Wn
+pub fn clz_w(d: Reg, n: Reg) -> u32 {
+    0x5AC0_1000 | (n << 5) | d
+}
+
+/// STRB Wt, [Xn, #offset]
+pub fn strb(t: Reg, n: Reg, offset: u32) -> u32 {
+    load_store_offset(1, false, t, n, offset)
+}
+
+/// LDR/STR Dt, [Xn, #offset]; `offset` a multiple of 8.
+pub fn ldr_d(t: Reg, n: Reg, offset: u32) -> u32 {
+    debug_assert!(offset % 8 == 0 && offset / 8 < 4096);
+    0xFD40_0000 | ((offset / 8) << 10) | (n << 5) | t
+}
+pub fn str_d(t: Reg, n: Reg, offset: u32) -> u32 {
+    debug_assert!(offset % 8 == 0 && offset / 8 < 4096);
+    0xFD00_0000 | ((offset / 8) << 10) | (n << 5) | t
+}
+
+/// FMOV Sd, Wn
+pub fn fmov_from_general(d: Reg, n: Reg) -> u32 {
+    0x1E27_0000 | (n << 5) | d
+}
+
+/// FCVT Dd, Sn / FCVT Sd, Dn
+pub fn fcvt_single_to_double(d: Reg, n: Reg) -> u32 {
+    0x1E22_C000 | (n << 5) | d
+}
+pub fn fcvt_double_to_single(d: Reg, n: Reg) -> u32 {
+    0x1E62_4000 | (n << 5) | d
+}
+
+// Advanced SIMD (128-bit vectors, ARM ARM C7). `size` is the lane size: 0 = 16 bytes,
+// 1 = 8 halfwords, 2 = 4 words, 3 = 2 doublewords.
+
+/// LDR/STR Qt, [Xn, #offset]; `offset` a multiple of 16.
+pub fn ldr_q(t: Reg, n: Reg, offset: u32) -> u32 {
+    debug_assert!(offset % 16 == 0 && offset / 16 < 4096);
+    0x3DC0_0000 | ((offset / 16) << 10) | (n << 5) | t
+}
+pub fn str_q(t: Reg, n: Reg, offset: u32) -> u32 {
+    debug_assert!(offset % 16 == 0 && offset / 16 < 4096);
+    0x3D80_0000 | ((offset / 16) << 10) | (n << 5) | t
+}
+/// LDR/STR Qt, [Xn, Xm]
+pub fn ldr_q_reg(t: Reg, n: Reg, m: Reg) -> u32 {
+    0x3CE0_6800 | (m << 16) | (n << 5) | t
+}
+pub fn str_q_reg(t: Reg, n: Reg, m: Reg) -> u32 {
+    0x3CA0_6800 | (m << 16) | (n << 5) | t
+}
+
+/// Three registers of the same arrangement (`op` one of `simd::*`).
+pub fn simd3(op: u32, size: u32, d: Reg, n: Reg, m: Reg) -> u32 {
+    op | (size << 22) | (m << 16) | (n << 5) | d
+}
+
+/// Two registers, same arrangement (`op` one of `simd::NEG`, `NOT`, `REV64`).
+pub fn simd2(op: u32, size: u32, d: Reg, n: Reg) -> u32 {
+    op | (size << 22) | (n << 5) | d
+}
+
+/// Opcodes for [`simd3`] and [`simd2`] (Q = 1).
+pub mod simd {
+    pub const ADD: u32 = 0x4E20_8400;
+    pub const SUB: u32 = 0x6E20_8400;
+    pub const SQADD: u32 = 0x4E20_0C00;
+    pub const UQADD: u32 = 0x6E20_0C00;
+    pub const SQSUB: u32 = 0x4E20_2C00;
+    pub const UQSUB: u32 = 0x6E20_2C00;
+    pub const SSHL: u32 = 0x4E20_4400;
+    pub const USHL: u32 = 0x6E20_4400;
+    pub const SMAX: u32 = 0x4E20_6400;
+    pub const UMAX: u32 = 0x6E20_6400;
+    pub const SMIN: u32 = 0x4E20_6C00;
+    pub const UMIN: u32 = 0x6E20_6C00;
+    pub const SRHADD: u32 = 0x4E20_1400;
+    pub const URHADD: u32 = 0x6E20_1400;
+    pub const ZIP1: u32 = 0x4E00_3800;
+    pub const ZIP2: u32 = 0x4E00_7800;
+    /// Logic: the size field is part of the opcode (use size 0)
+    pub const AND: u32 = 0x4E20_1C00;
+    pub const BIC: u32 = 0x4E60_1C00;
+    pub const ORR: u32 = 0x4EA0_1C00;
+    pub const EOR: u32 = 0x6E20_1C00;
+    /// Vd = (Vd & Vn) | (!Vd & Vm)
+    pub const BSL: u32 = 0x6E60_1C00;
+    pub const NEG: u32 = 0x6E20_B800;
+    pub const NOT: u32 = 0x6E20_5800;
+    pub const REV64: u32 = 0x4E20_0800;
+}
+
+/// Narrowing to the lower half (`upper` false, the upper half zeroed) or the upper half
+/// (`upper`, the "2" form); `size` is the narrow lane size (0 bytes, 1 halfwords).
+pub fn narrow(op: Narrow, upper: bool, size: u32, d: Reg, n: Reg) -> u32 {
+    let base = match op {
+        Narrow::Truncate => 0x0E21_2800,
+        Narrow::SignedSaturate => 0x0E21_4800,
+        Narrow::UnsignedSaturate => 0x2E21_4800,
+        Narrow::SignedToUnsignedSaturate => 0x2E21_2800,
+    };
+    base | ((upper as u32) << 30) | (size << 22) | (n << 5) | d
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Narrow {
+    /// XTN
+    Truncate,
+    /// SQXTN
+    SignedSaturate,
+    /// UQXTN
+    UnsignedSaturate,
+    /// SQXTUN
+    SignedToUnsignedSaturate,
+}
+
+/// SXTL (SSHLL #0) of the lower or upper half; `size` is the source lane size (0, 1).
+pub fn sign_extend_long(upper: bool, size: u32, d: Reg, n: Reg) -> u32 {
+    0x0F00_A400 | ((upper as u32) << 30) | ((1 << (3 + size)) << 16) | (n << 5) | d
+}
+
+/// EXT Vd.16B, Vn.16B, Vm.16B, #imm: bytes imm.. of Vn then Vm.
+pub fn ext(d: Reg, n: Reg, m: Reg, imm: u32) -> u32 {
+    debug_assert!(imm < 16);
+    0x6E00_0000 | (m << 16) | (imm << 11) | (n << 5) | d
+}
+
+/// TBL Vd.16B, {Vn.16B, Vn+1.16B}, Vm.16B
+pub fn tbl2(d: Reg, n: Reg, m: Reg) -> u32 {
+    0x4E00_2000 | (m << 16) | (n << 5) | d
+}
+
+/// DUP Vd.<size>, Wn
+pub fn dup_general(size: u32, d: Reg, n: Reg) -> u32 {
+    0x4E00_0C00 | ((1 << size) << 16) | (n << 5) | d
+}
+
+/// DUP Vd.<size>, Vn.<size>[index]
+pub fn dup_element(size: u32, d: Reg, n: Reg, index: u32) -> u32 {
+    let imm5 = (index << (size + 1)) | (1 << size);
+    0x4E00_0400 | (imm5 << 16) | (n << 5) | d
+}
+
+/// MOVI Vd.<size>, #imm8 (size 0, 1 or 2; no shift)
+pub fn movi(size: u32, d: Reg, imm8: u32) -> u32 {
+    let cmode = match size {
+        0 => 0xE,
+        1 => 0x8,
+        _ => 0x0,
+    };
+    0x4F00_0400 | ((imm8 >> 5) << 16) | (cmode << 12) | ((imm8 & 0x1F) << 5) | d
+}
+
+/// UMAXV Bd, Vn.16B
+pub fn umaxv_bytes(d: Reg, n: Reg) -> u32 {
+    0x6E30_A800 | (n << 5) | d
+}
+
+/// FMOV Wd, Sn
+pub fn fmov_to_general(d: Reg, n: Reg) -> u32 {
+    0x1E26_0000 | (n << 5) | d
+}
+
 fn b(offset: i32) -> u32 {
     0x1400_0000 | ((offset as u32) & 0x03ff_ffff)
 }
@@ -435,6 +618,72 @@ mod system_assembler {
             (br(14), "br x14"),
             (cmp_reg(true, 13, 11), "cmp x13, x11"),
             (ubfx(false, 12, 11, 2, 16), "ubfx w12, w11, #2, #16"),
+            (lslv(9, 10, 11), "lsl x9, x10, x11"),
+            (lsrv(9, 10, 11), "lsr x9, x10, x11"),
+            (asr_x(9, 9, 7), "asr x9, x9, #7"),
+            (adds_w(11, 9, 10), "adds w11, w9, w10"),
+            (subs_w(11, 10, 9), "subs w11, w10, w9"),
+            (clz_w(9, 9), "clz w9, w9"),
+            (strb(11, 19, 0x105), "strb w11, [x19, #0x105]"),
+            (ldr_d(0, 19, 0x108), "ldr d0, [x19, #0x108]"),
+            (str_d(0, 19, 0x1f8), "str d0, [x19, #0x1f8]"),
+            (fmov_from_general(0, 12), "fmov s0, w12"),
+            (fcvt_single_to_double(0, 0), "fcvt d0, s0"),
+            (fcvt_double_to_single(0, 0), "fcvt s0, d0"),
+            (ldr_q(0, 19, 0x200), "ldr q0, [x19, #0x200]"),
+            (str_q(5, 19, 0x7f0), "str q5, [x19, #0x7f0]"),
+            (ldr_q_reg(1, 22, 10), "ldr q1, [x22, x10]"),
+            (str_q_reg(1, 22, 10), "str q1, [x22, x10]"),
+            (simd3(simd::ADD, 1, 0, 1, 2), "add v0.8h, v1.8h, v2.8h"),
+            (simd3(simd::SUB, 2, 0, 1, 2), "sub v0.4s, v1.4s, v2.4s"),
+            (simd3(simd::SQADD, 1, 0, 1, 2), "sqadd v0.8h, v1.8h, v2.8h"),
+            (simd3(simd::UQADD, 0, 0, 1, 2), "uqadd v0.16b, v1.16b, v2.16b"),
+            (simd3(simd::SQSUB, 2, 3, 4, 5), "sqsub v3.4s, v4.4s, v5.4s"),
+            (simd3(simd::UQSUB, 1, 3, 4, 5), "uqsub v3.8h, v4.8h, v5.8h"),
+            (simd3(simd::SSHL, 1, 0, 1, 3), "sshl v0.8h, v1.8h, v3.8h"),
+            (simd3(simd::USHL, 2, 0, 1, 3), "ushl v0.4s, v1.4s, v3.4s"),
+            (simd3(simd::SMAX, 1, 0, 1, 2), "smax v0.8h, v1.8h, v2.8h"),
+            (simd3(simd::UMAX, 0, 0, 1, 2), "umax v0.16b, v1.16b, v2.16b"),
+            (simd3(simd::SMIN, 2, 0, 1, 2), "smin v0.4s, v1.4s, v2.4s"),
+            (simd3(simd::UMIN, 1, 0, 1, 2), "umin v0.8h, v1.8h, v2.8h"),
+            (simd3(simd::SRHADD, 0, 0, 1, 2), "srhadd v0.16b, v1.16b, v2.16b"),
+            (simd3(simd::URHADD, 2, 0, 1, 2), "urhadd v0.4s, v1.4s, v2.4s"),
+            (simd3(simd::ZIP1, 1, 0, 2, 1), "zip1 v0.8h, v2.8h, v1.8h"),
+            (simd3(simd::ZIP2, 2, 0, 2, 1), "zip2 v0.4s, v2.4s, v1.4s"),
+            (simd3(simd::AND, 0, 0, 1, 2), "and v0.16b, v1.16b, v2.16b"),
+            (simd3(simd::BIC, 0, 3, 4, 3), "bic v3.16b, v4.16b, v3.16b"),
+            (simd3(simd::ORR, 0, 0, 1, 2), "orr v0.16b, v1.16b, v2.16b"),
+            (simd3(simd::EOR, 0, 5, 5, 0), "eor v5.16b, v5.16b, v0.16b"),
+            (simd3(simd::BSL, 0, 0, 2, 1), "bsl v0.16b, v2.16b, v1.16b"),
+            (simd2(simd::NEG, 1, 3, 3), "neg v3.8h, v3.8h"),
+            (simd2(simd::NOT, 0, 0, 0), "mvn v0.16b, v0.16b"),
+            (simd2(simd::REV64, 0, 0, 0), "rev64 v0.16b, v0.16b"),
+            (narrow(Narrow::Truncate, false, 0, 0, 2), "xtn v0.8b, v2.8h"),
+            (narrow(Narrow::Truncate, true, 1, 0, 1), "xtn2 v0.8h, v1.4s"),
+            (narrow(Narrow::SignedSaturate, false, 0, 0, 2), "sqxtn v0.8b, v2.8h"),
+            (narrow(Narrow::SignedSaturate, true, 1, 0, 1), "sqxtn2 v0.8h, v1.4s"),
+            (narrow(Narrow::UnsignedSaturate, false, 1, 0, 2), "uqxtn v0.4h, v2.4s"),
+            (narrow(Narrow::UnsignedSaturate, true, 0, 0, 1), "uqxtn2 v0.16b, v1.8h"),
+            (narrow(Narrow::SignedToUnsignedSaturate, false, 0, 0, 2), "sqxtun v0.8b, v2.8h"),
+            (narrow(Narrow::SignedToUnsignedSaturate, true, 0, 0, 1), "sqxtun2 v0.16b, v1.8h"),
+            (sign_extend_long(false, 0, 0, 1), "sxtl v0.8h, v1.8b"),
+            (sign_extend_long(true, 0, 0, 1), "sxtl2 v0.8h, v1.16b"),
+            (sign_extend_long(false, 1, 0, 1), "sxtl v0.4s, v1.4h"),
+            (sign_extend_long(true, 1, 0, 1), "sxtl2 v0.4s, v1.8h"),
+            (ext(0, 1, 2, 12), "ext v0.16b, v1.16b, v2.16b, #12"),
+            (ext(0, 0, 0, 8), "ext v0.16b, v0.16b, v0.16b, #8"),
+            (tbl2(0, 1, 3), "tbl v0.16b, { v1.16b, v2.16b }, v3.16b"),
+            (dup_general(0, 0, 9), "dup v0.16b, w9"),
+            (dup_general(1, 0, 9), "dup v0.8h, w9"),
+            (dup_general(2, 0, 9), "dup v0.4s, w9"),
+            (dup_element(0, 0, 1, 13), "dup v0.16b, v1.b[13]"),
+            (dup_element(1, 0, 1, 5), "dup v0.8h, v1.h[5]"),
+            (dup_element(2, 0, 1, 3), "dup v0.4s, v1.s[3]"),
+            (movi(0, 4, 31), "movi v4.16b, #31"),
+            (movi(1, 4, 15), "movi v4.8h, #15"),
+            (movi(2, 4, 0xe1), "movi v4.4s, #0xe1"),
+            (umaxv_bytes(5, 5), "umaxv b5, v5.16b"),
+            (fmov_to_general(9, 5), "fmov w9, s5"),
         ];
         let dir = std::env::temp_dir().join(format!("frey-arm64-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

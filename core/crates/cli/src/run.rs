@@ -161,33 +161,131 @@ fn run_with_frames(system: &mut System, steps: u64, directory: &str) -> Stop {
         .ok()
         .and_then(|text| text.parse().ok())
         .unwrap_or(16);
+    // Every n-th presented frame only (env `FREY_FRAMES_EVERY`, default 1): long runs
+    let every: u64 = std::env::var("FREY_FRAMES_EVERY")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(1)
+        .max(1);
     let _ = std::fs::create_dir_all(directory);
+    let started = Instant::now();
     let mut saved = 0;
     let mut last_swaps = 0;
+    let script = PressScript::from_env();
+    let slice = if script.is_some() {
+        SCRIPT_SLICE
+    } else {
+        FRAME_SLICE
+    };
     let mut remaining = steps;
     loop {
+        if let Some(script) = &script {
+            script.apply(system);
+        }
         let before = system.retired_instructions;
-        let stop = system.run(remaining.min(FRAME_SLICE));
+        let stop = system.run(remaining.min(slice));
         remaining -= (system.retired_instructions - before).min(remaining);
         let swaps = system.kernel.graphics.swaps_requested;
-        if swaps != last_swaps && saved < max {
+        if swaps / every != last_swaps / every && saved < max {
             last_swaps = swaps;
             let path = format!("{directory}/frame-{swaps:05}.png");
             match save_front_buffer(system, &path) {
-                Ok(summary) => println!("frame {swaps}: {path} ({summary})"),
+                Ok(summary) => println!(
+                    "frame {swaps} at {:.1} s: {path} ({summary})",
+                    started.elapsed().as_secs_f64()
+                ),
                 Err(reason) => println!("frame {swaps}: not saved: {reason}"),
             }
             saved += 1;
         }
-        if !matches!(stop, Stop::StepLimit) || remaining == 0 {
+        if !matches!(stop, Stop::StepLimit) || remaining == 0 || out_of_time(started) {
             return stop;
         }
     }
 }
 
+/// True once the run took `FREY_SECONDS` of real time (the run then stops like a step limit).
+fn out_of_time(started: Instant) -> bool {
+    std::env::var("FREY_SECONDS")
+        .ok()
+        .and_then(|text| text.parse::<f64>().ok())
+        .is_some_and(|limit| started.elapsed().as_secs_f64() >= limit)
+}
+
+/// Scripted controller presses (env `FREY_PRESS`): `BUTTON@seconds[:hold]`, comma-separated,
+/// seconds of real time since the run started, hold 0.25 s by default; e.g. `START@25,A@30:0.5`.
+struct PressScript {
+    presses: Vec<(u16, f64, f64)>,
+    started: Instant,
+}
+
+impl PressScript {
+    const DEFAULT_HOLD: f64 = 0.25;
+
+    fn from_env() -> Option<Self> {
+        let text = std::env::var("FREY_PRESS").ok()?;
+        let presses = text
+            .split(',')
+            .filter_map(|item| {
+                let (name, when) = item.trim().split_once('@')?;
+                let (at, hold) = match when.split_once(':') {
+                    Some((at, hold)) => (at.parse().ok()?, hold.parse().ok()?),
+                    None => (when.parse().ok()?, Self::DEFAULT_HOLD),
+                };
+                let button = frey_system::kernel::input::button_named(name);
+                if button.is_none() {
+                    println!("FREY_PRESS: unknown button {name}");
+                }
+                Some((button?, at, hold))
+            })
+            .collect();
+        Some(Self {
+            presses,
+            started: Instant::now(),
+        })
+    }
+
+    /// Sets pad 0 to the buttons held now.
+    fn apply(&self, system: &mut System) {
+        let now = self.started.elapsed().as_secs_f64();
+        let buttons = self
+            .presses
+            .iter()
+            .filter(|(_, at, hold)| (*at..at + hold).contains(&now))
+            .fold(0, |buttons, (button, _, _)| buttons | button);
+        system.kernel.input.pads[0].apply(frey_system::kernel::input::Controls {
+            buttons,
+            ..Default::default()
+        });
+    }
+}
+
+/// Instructions per slice between scripted input updates
+const SCRIPT_SLICE: u64 = 20_000_000;
+
 fn run_limited(system: &mut System, steps: u64) -> Stop {
     if let Ok(directory) = std::env::var("FREY_FRAMES_DIR") {
         return run_with_frames(system, steps, &directory);
+    }
+    let script = PressScript::from_env().or_else(|| {
+        // A real-time limit alone runs in slices too
+        std::env::var("FREY_SECONDS").is_ok().then(|| PressScript {
+            presses: Vec::new(),
+            started: Instant::now(),
+        })
+    });
+    if let Some(script) = script {
+        let mut remaining = steps;
+        loop {
+            script.apply(system);
+            let before = system.retired_instructions;
+            let stop = system.run(remaining.min(SCRIPT_SLICE));
+            remaining -= (system.retired_instructions - before).min(remaining);
+            if !matches!(stop, Stop::StepLimit) || remaining == 0 || out_of_time(script.started)
+            {
+                return stop;
+            }
+        }
     }
     let limit = std::env::var("FREY_CPU_LIMIT")
         .ok()
@@ -229,6 +327,22 @@ fn save_front_buffer(system: &mut System, path: &str) -> std::result::Result<Str
             .map_err(|e| format!("{e:?}"))?;
     }
     let constant = FetchConstant::decode(&words);
+    // The frame the renderer copied at its end (the app's path), else a capture
+    if let Some((width, height, mut rgba)) = system
+        .kernel
+        .graphics
+        .processor
+        .renderer
+        .as_mut()
+        .and_then(|renderer| renderer.latest_frame())
+    {
+        for pixel in rgba.chunks_exact_mut(4) {
+            pixel[3] = 0xFF;
+        }
+        let png = frey_formats::png::encode(width, height, &rgba);
+        std::fs::write(path, png).map_err(|e| e.to_string())?;
+        return Ok(format!("{width}x{height}, the renderer's last frame"));
+    }
     // The renderer keeps resolves on the GPU: capture its image of the front buffer
     if let Some(renderer) = system.kernel.graphics.processor.renderer.as_mut() {
         if let Some((width, height, mut rgba)) = renderer.capture(constant.base) {
@@ -311,7 +425,26 @@ fn run(arguments: &[String]) -> Result<()> {
         match frey_vulkan::renderer::VulkanRenderer::new() {
             Ok(renderer) => {
                 println!("renderer: vulkan on {}", renderer.device_name());
-                system.kernel.graphics.processor.renderer = Some(Box::new(renderer));
+                // FREY_RECORD=<file>,<seconds>,<frames>: record the renderer's inputs for
+                // frey-replay, beginning at the first frame end after <seconds>
+                let recording = std::env::var("FREY_RECORD").ok().and_then(|spec| {
+                    let mut parts = spec.split(',');
+                    let path = parts.next()?.to_string();
+                    let seconds: f64 = parts.next()?.parse().ok()?;
+                    let frames: u32 = parts.next().and_then(|n| n.parse().ok()).unwrap_or(1);
+                    Some((path, seconds, frames))
+                });
+                system.kernel.graphics.processor.renderer = Some(match recording {
+                    Some((path, seconds, frames)) => {
+                        Box::new(frey_gpu::replay::RecordingRenderer::new(
+                            Box::new(renderer),
+                            &path,
+                            std::time::Duration::from_secs_f64(seconds),
+                            frames,
+                        ))
+                    }
+                    None => Box::new(renderer),
+                });
             }
             Err(reason) => println!("renderer: none ({reason})"),
         }
@@ -333,6 +466,29 @@ fn run(arguments: &[String]) -> Result<()> {
         system.interpreter().decode_cache_flushes()
     );
     let jit = system.cpu().statistics();
+    let profile = frey_cpu::jit::fallback_profile();
+    if !profile.is_empty() {
+        // By mnemonic: what the JIT should translate natively next
+        let mut by_mnemonic: std::collections::HashMap<&str, u64> = Default::default();
+        let decoder = system.cpu().interpreter().decoder();
+        for (word, count) in &profile {
+            let name = decoder
+                .decode(*word)
+                .map(|instruction| instruction.opcode.mnemonic)
+                .unwrap_or("?");
+            *by_mnemonic.entry(name).or_default() += count;
+        }
+        let total: u64 = by_mnemonic.values().sum();
+        let mut sorted: Vec<_> = by_mnemonic.into_iter().collect();
+        sorted.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        println!("jit fallbacks: {total} in all");
+        for (name, count) in sorted.iter().take(40) {
+            println!(
+                "  {name:<14} {count:>12}  {:>5.1}%",
+                *count as f64 * 100.0 / total.max(1) as f64
+            );
+        }
+    }
     if system.cpu().enabled() {
         println!(
             "jit: {} blocks, {} guest instructions ({:.1} per block), {} KiB code, {} flushes",
@@ -621,6 +777,77 @@ fn run(arguments: &[String]) -> Result<()> {
     println!("file requests: {}", log.len());
     for line in log.iter().rev().take(FILE_LOG_SHOWN).rev() {
         println!("  {line}");
+    }
+    let display = &system.memory.gpu_registers.display_writes;
+    if !display.is_empty() {
+        let mut counts: std::collections::BTreeMap<u32, (u64, u32)> = Default::default();
+        for &(register, value) in display {
+            let entry = counts.entry(register * 4).or_default();
+            entry.0 += 1;
+            entry.1 = value;
+        }
+        // The last 256 gamma LUT colors (DC_LUT_30_COLOR: 10 bits each of R, G, B)
+        let lut: Vec<u32> = display
+            .iter()
+            .filter(|(register, _)| register * 4 == 0x6494)
+            .map(|&(_, value)| value)
+            .collect();
+        if lut.len() >= 256 {
+            let last = &lut[lut.len() - 256..];
+            let samples: Vec<String> = [0usize, 16, 32, 64, 96, 128, 160, 192, 224, 255]
+                .iter()
+                .map(|&i| {
+                    let v = last[i];
+                    format!("{i}:{}/{}/{}", v >> 20 & 0x3FF, v >> 10 & 0x3FF, v & 0x3FF)
+                })
+                .collect();
+            println!("gamma LUT (last upload, index:r/g/b of 1023): {}", samples.join(" "));
+        }
+        println!("display register writes (byte offset: count, last value):");
+        for (offset, (count, value)) in counts {
+            println!("  {offset:04X}: {count:>5}  {value:08X}");
+        }
+    }
+    for ((select, ran), count) in &system.kernel.graphics.processor.statistics.predicated_draws {
+        println!("  predicated draws, bin select {select:016X}: {count} {}", if *ran { "drawn" } else { "skipped" });
+    }
+    if std::env::var("FREY_PACING").is_ok() {
+        // Per second: frames presented, longest interval, intervals over 50 ms
+        let times = &system.kernel.graphics.present_times;
+        let mut second = 0u64;
+        let (mut count, mut longest, mut long) = (0u32, 0u64, 0u32);
+        println!("pacing (second: frames, longest interval ms, intervals > 50 ms):");
+        for pair in times.windows(2) {
+            let at = pair[1] / 1_000_000_000;
+            if at != second {
+                println!("  {second:>4}: {count:>3} {:>6.1} {long:>3}", longest as f64 / 1e6);
+                (second, count, longest, long) = (at, 0, 0, 0);
+            }
+            let interval = pair[1] - pair[0];
+            count += 1;
+            longest = longest.max(interval);
+            long += (interval > 50_000_000) as u32;
+        }
+    }
+    let mut turns: Vec<_> = system.thread_time.iter().collect();
+    turns.sort_by_key(|(_, (_, _, nanos))| std::cmp::Reverse(*nanos));
+    println!("host time by thread (turns, instructions, instructions per turn, seconds):");
+    for (thread, (count, instructions, nanos)) in turns.iter().take(16) {
+        println!(
+            "  thread {thread:>2}  {count:>10}  {:>7.2}G  {:>7}  {:>7.2} s",
+            *instructions as f64 / 1e9,
+            instructions / (*count).max(1),
+            *nanos as f64 / 1e9
+        );
+    }
+    let mut waits: Vec<_> = system.kernel.scheduler.wait_profile.iter().collect();
+    waits.sort_by_key(|(_, (_, ticks))| std::cmp::Reverse(*ticks));
+    println!("waits (thread, call, caller: count, total ms):");
+    for ((thread, call, caller), (count, ticks)) in waits.iter().take(24) {
+        println!(
+            "  thread {thread:>2}  {call:08X} {caller:08X}  {count:>8}  {:>9.1} ms",
+            *ticks as f64 / 10_000.0
+        );
     }
     let mut samples: Vec<_> = system.samples.iter().collect();
     samples.sort_by_key(|(_, count)| std::cmp::Reverse(**count));

@@ -37,9 +37,13 @@ pub struct Context<M: Memory> {
     limit: u64,
     /// Set by helpers when guest code changed: blocks return instead of chaining
     stop_chaining: u64,
+    /// 16 bytes generated code stores a vector through (an element store picks its word)
+    scratch: [u64; 2],
     state: *mut ThreadState,
     memory: *mut M,
     exit: Option<Exit>,
+    /// Count interpreted instructions (`FREY_JIT_PROFILE=1`)
+    profile: bool,
 }
 
 const _: () = {
@@ -66,6 +70,10 @@ const _: () = {
     assert!(
         std::mem::offset_of!(Context<crate::memory::FlatMemory>, stop_chaining)
             == translate::CONTEXT_STOP_CHAINING as usize
+    );
+    assert!(
+        std::mem::offset_of!(Context<crate::memory::FlatMemory>, scratch)
+            == translate::CONTEXT_SCRATCH as usize
     );
 };
 
@@ -99,6 +107,20 @@ const HELPER_EXIT: u64 = 2;
 
 /// Runs one instruction through its interpreter handler. Codes: next instruction, branched
 /// (pc and retired set), exit (in the context; pc and retired set as the interpreter would).
+/// Debugging (env `FREY_JIT_PROFILE=1`): how often each instruction word went through the
+/// interpreter, to choose what to translate natively next.
+static FALLBACK_PROFILE: std::sync::Mutex<Option<std::collections::HashMap<u32, u64>>> =
+    std::sync::Mutex::new(None);
+
+/// The interpreted instruction words with their counts (empty unless profiling).
+pub fn fallback_profile() -> Vec<(u32, u64)> {
+    let profile = FALLBACK_PROFILE.lock().unwrap_or_else(|poison| poison.into_inner());
+    profile
+        .as_ref()
+        .map(|map| map.iter().map(|(&word, &count)| (word, count)).collect())
+        .unwrap_or_default()
+}
+
 extern "C" fn fallback<M: Memory>(
     context: *mut Context<M>,
     handler: usize,
@@ -112,6 +134,10 @@ extern "C" fn fallback<M: Memory>(
     let handler: Handler<M> = unsafe { std::mem::transmute(handler) };
     let (state, memory) = unsafe { (&mut *context.state, &mut *context.memory) };
     let pc = pc as u32;
+    if context.profile {
+        let mut profile = FALLBACK_PROFILE.lock().unwrap_or_else(|poison| poison.into_inner());
+        *profile.get_or_insert_with(Default::default).entry(word as u32).or_default() += 1;
+    }
     let epoch = memory.code_epoch();
     let mut core = Core { state, memory, pc };
     let result = handler(&mut core, word as u32);
@@ -243,6 +269,7 @@ pub struct Jit<M: Memory> {
     lookup: Box<[Lookup<M>]>,
     epoch: u64,
     statistics: JitStatistics,
+    profile: bool,
 }
 
 impl<M: Memory> Default for Jit<M> {
@@ -272,6 +299,7 @@ impl<M: Memory> Jit<M> {
             .into_boxed_slice(),
             epoch: 0,
             statistics: JitStatistics::default(),
+            profile: std::env::var("FREY_JIT_PROFILE").is_ok_and(|value| value == "1"),
         }
     }
 
@@ -430,9 +458,11 @@ impl<M: Memory> Jit<M> {
                 lookup: self.lookup.as_ptr(),
                 limit: start.saturating_add(budget),
                 stop_chaining: 0,
+                scratch: [0; 2],
                 state: state_pointer,
                 memory,
                 exit: None,
+                profile: self.profile,
             };
             // SAFETY: the block was generated for this state layout and memory type; the
             // context outlives the call and nothing else touches the state or memory meanwhile

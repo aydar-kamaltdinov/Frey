@@ -10,4 +10,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 frey-formats = { path = "../formats" }
+frey-cpu = { path = "../cpu" }
+frey-gpu = { path = "../gpu" }
+frey-system = { path = "../system" }
+frey-vulkan = { path = "../vulkan" }
 jni = "0.21"

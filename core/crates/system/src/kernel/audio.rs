@@ -14,6 +14,23 @@ pub const CONTEXT_SIZE: u32 = 0x40;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct XmaContext {
     pub enabled: bool,
+    /// Input buffers (address, size argument) and whether each is valid (not consumed yet)
+    pub input: [(u32, u32); 2],
+    pub input_valid: [bool; 2],
+    pub input_read_offset: u32,
+    pub output_valid: bool,
+    /// Output offsets: write stays equal to read while nothing is decoded (silence)
+    pub output_read_offset: u32,
+}
+
+impl XmaContext {
+    /// The silent decoder: an enabled context consumes its valid input buffers at once and
+    /// produces no output, so title streaming keeps going without sound.
+    pub fn consume(&mut self) {
+        if self.enabled {
+            self.input_valid = [false; 2];
+        }
+    }
 }
 
 #[derive(Default)]

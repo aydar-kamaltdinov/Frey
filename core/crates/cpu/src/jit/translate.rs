@@ -24,10 +24,13 @@
 use super::arm64::{self, cond, Assembler, Label, Logic, Reg, FP, LR, SP, ZR};
 use crate::interpreter::mask64;
 use crate::isa::fields::{
-    bd, bi, bit21, bit30, bit31, bo, crfd, ds14, li, mb5, me5, ra, rb, rt, sh5, simm16, spr, uimm16,
+    bd, bi, bit21, bit30, bit31, bo, crfd, ds14, field, li, mb5, mb6, me5, ra, rb, rt, sh5, sh6,
+    simm16, spr, uimm16,
 };
 use crate::state::ThreadState;
 use std::mem::offset_of;
+
+mod vector;
 
 pub const MAX_BLOCK_INSTRUCTIONS: usize = 64;
 const PAGE_SHIFT: u32 = 12;
@@ -81,6 +84,12 @@ fn ctr() -> u32 {
 fn cr() -> u32 {
     offset_of!(ThreadState, cr) as u32
 }
+fn fpr(register: usize) -> u32 {
+    (offset_of!(ThreadState, fpr) + 8 * register) as u32
+}
+fn carry() -> u32 {
+    (offset_of!(ThreadState, xer) + offset_of!(crate::state::Xer, ca)) as u32
+}
 fn summary_overflow() -> u32 {
     (offset_of!(ThreadState, xer) + offset_of!(crate::state::Xer, so)) as u32
 }
@@ -108,6 +117,8 @@ pub const CONTEXT_LOOKUP: u32 = 24;
 pub const CONTEXT_LIMIT: u32 = 32;
 /// Nonzero when guest code changed: blocks return instead of chaining
 pub const CONTEXT_STOP_CHAINING: u32 = 40;
+/// 16 bytes of scratch (vector element stores)
+pub const CONTEXT_SCRATCH: u32 = 48;
 
 /// What the translator needs to know about one guest instruction.
 pub struct Decoded {
@@ -136,6 +147,8 @@ struct Access {
     store: bool,
     signed: bool,
     update: bool,
+    /// An FPR access: 4 bytes are a single (converted to and from double), 8 a double
+    float: bool,
 }
 
 /// The natively translated loads and stores.
@@ -189,6 +202,37 @@ fn access(mnemonic: &str) -> Option<Access> {
         store,
         signed,
         update,
+        float: false,
+    })
+}
+
+/// The natively translated floating-point loads and stores.
+fn float_access(mnemonic: &str) -> Option<Access> {
+    use Form::*;
+    let (form, bytes, store, update) = match mnemonic {
+        "lfs" => (Displacement, 4, false, false),
+        "lfsu" => (Displacement, 4, false, true),
+        "lfd" => (Displacement, 8, false, false),
+        "lfdu" => (Displacement, 8, false, true),
+        "stfs" => (Displacement, 4, true, false),
+        "stfsu" => (Displacement, 4, true, true),
+        "stfd" => (Displacement, 8, true, false),
+        "stfdu" => (Displacement, 8, true, true),
+        "lfsx" => (Indexed, 4, false, false),
+        "lfsux" => (Indexed, 4, false, true),
+        "lfdx" => (Indexed, 8, false, false),
+        "stfsx" => (Indexed, 4, true, false),
+        "stfsux" => (Indexed, 4, true, true),
+        "stfdx" => (Indexed, 8, true, false),
+        _ => return None,
+    };
+    Some(Access {
+        form,
+        bytes,
+        store,
+        signed: false,
+        update,
+        float: true,
     })
 }
 
@@ -218,6 +262,15 @@ enum Slow {
         entry: Label,
         join: Label,
         access: Access,
+        pc: u32,
+        index: usize,
+    },
+    /// The whole instruction through the interpreter's handler
+    Handler {
+        entry: Label,
+        join: Label,
+        handler: u64,
+        word: u32,
         pc: u32,
         index: usize,
     },
@@ -567,6 +620,153 @@ impl Emitter {
                 self.emit(arm64::cmp_reg(false, A, B));
                 self.compare_field(crfd(word), signed);
             }
+            "srawi" => {
+                // CA: a negative source lost 1 bits
+                let amount = sh5(word);
+                self.load_gpr_word(A, rt(word));
+                self.emit(arm64::sign_extend(A, A, 32));
+                if amount == 0 {
+                    self.emit(arm64::movz(false, C, 0, 0));
+                } else {
+                    self.asm.load_constant(false, B, (1u64 << amount) - 1);
+                    self.emit(arm64::logic_reg(false, Logic::And, false, C, A, B));
+                    self.emit(arm64::cmp_imm(false, C, 0));
+                    self.emit(arm64::cset(C, cond::NE));
+                    self.emit(arm64::lsr(false, D, A, 31));
+                    self.emit(arm64::logic_reg(false, Logic::And, false, C, C, D));
+                }
+                self.emit(arm64::strb(C, STATE, carry()));
+                self.emit(arm64::asr_x(A, A, amount));
+                self.store_gpr(A, ra(word));
+                if rc {
+                    self.record(A);
+                }
+            }
+            "slw" | "srw" => {
+                // Amounts 32-63 shift everything out of the zero-extended word
+                self.load_gpr_word(A, rt(word));
+                self.load_gpr(B, rb(word));
+                self.asm.load_constant(false, C, 0x3F);
+                self.emit(arm64::logic_reg(true, Logic::And, false, B, B, C));
+                if decoded.mnemonic == "slw" {
+                    self.emit(arm64::lslv(A, A, B));
+                    self.emit(arm64::logic_reg(false, Logic::Orr, false, A, ZR, A));
+                } else {
+                    self.emit(arm64::lsrv(A, A, B));
+                }
+                self.store_gpr(A, ra(word));
+                if rc {
+                    self.record(A);
+                }
+            }
+            "sld" => {
+                // Amounts 64-127 give zero
+                self.load_gpr(A, rt(word));
+                self.load_gpr(B, rb(word));
+                self.emit(arm64::lslv(A, A, B));
+                self.emit(arm64::ubfx(false, C, B, 6, 1));
+                self.emit(arm64::cmp_imm(false, C, 0));
+                self.emit(arm64::csel(true, A, A, ZR, cond::EQ));
+                self.store_gpr(A, ra(word));
+                if rc {
+                    self.record(A);
+                }
+            }
+            "rldicl" | "rldicr" => {
+                let amount = sh6(word);
+                self.load_gpr(A, rt(word));
+                if amount != 0 {
+                    self.emit(arm64::ror_x(A, A, 64 - amount));
+                }
+                let mask = if decoded.mnemonic == "rldicl" {
+                    mask64(mb6(word), 63)
+                } else {
+                    mask64(0, mb6(word))
+                };
+                self.asm.load_constant(true, B, mask);
+                self.emit(arm64::logic_reg(true, Logic::And, false, A, A, B));
+                self.store_gpr(A, ra(word));
+                if rc {
+                    self.record(A);
+                }
+            }
+            "rlwimi" => {
+                self.load_gpr_word(A, rt(word));
+                self.emit(arm64::bfi(true, A, A, 32, 32));
+                let amount = sh5(word);
+                if amount != 0 {
+                    self.emit(arm64::ror_x(A, A, 64 - amount));
+                }
+                self.asm
+                    .load_constant(true, B, mask64(mb5(word) + 32, me5(word) + 32));
+                self.load_gpr(C, ra(word));
+                self.emit(arm64::logic_reg(true, Logic::And, false, A, A, B));
+                self.emit(arm64::logic_reg(true, Logic::And, true, C, C, B));
+                self.emit(arm64::logic_reg(true, Logic::Orr, false, A, A, C));
+                self.store_gpr(A, ra(word));
+                if rc {
+                    self.record(A);
+                }
+            }
+            "addic" | "addic." | "subfic" => {
+                // 32-bit mode: CA is the carry out of the low words
+                self.load_gpr(A, ra(word));
+                self.asm.load_constant(true, B, simm16(word) as u64);
+                if decoded.mnemonic == "subfic" {
+                    // !RA + imm + 1 = imm - RA, carrying when imm >= RA (unsigned words)
+                    self.emit(arm64::subs_w(C, B, A));
+                    self.emit(arm64::sub_reg(true, A, B, A));
+                } else {
+                    self.emit(arm64::adds_w(C, A, B));
+                    self.emit(arm64::add_reg(true, A, A, B, 0));
+                }
+                self.emit(arm64::cset(C, cond::HS));
+                self.emit(arm64::strb(C, STATE, carry()));
+                self.store_gpr(A, rt(word));
+                if decoded.mnemonic == "addic." {
+                    self.record(A);
+                }
+            }
+            "mulli" => {
+                self.load_gpr(A, ra(word));
+                self.asm.load_constant(true, B, simm16(word) as u64);
+                self.emit(arm64::mul(true, A, A, B));
+                self.store_gpr(A, rt(word));
+            }
+            "cntlzw" => {
+                self.load_gpr_word(A, rt(word));
+                self.emit(arm64::clz_w(A, A));
+                self.store_gpr(A, ra(word));
+                if rc {
+                    self.record(A);
+                }
+            }
+            // Cache hints
+            "dcbt" | "dcbtst" => {}
+            "crand" | "cror" | "crxor" | "crnand" | "crnor" | "creqv" | "crandc" | "crorc" => {
+                // CR bit i (IBM numbering) is bit 31 - i of the register
+                let (target, a, b) = (field(word, 21, 5), field(word, 16, 5), field(word, 11, 5));
+                self.emit(arm64::ldr_w(A, STATE, cr()));
+                self.emit(arm64::ubfx(false, B, A, 31 - a, 1));
+                self.emit(arm64::ubfx(false, C, A, 31 - b, 1));
+                let (op, invert_b, invert_result) = match decoded.mnemonic {
+                    "crand" => (Logic::And, false, false),
+                    "cror" => (Logic::Orr, false, false),
+                    "crxor" => (Logic::Eor, false, false),
+                    "crnand" => (Logic::And, false, true),
+                    "crnor" => (Logic::Orr, false, true),
+                    "creqv" => (Logic::Eor, false, true),
+                    "crandc" => (Logic::And, true, false),
+                    _ => (Logic::Orr, true, false),
+                };
+                self.emit(arm64::logic_reg(false, op, invert_b, B, B, C));
+                if invert_result {
+                    self.emit(arm64::eor_one(B, B));
+                }
+                self.emit(arm64::ubfx(false, B, B, 0, 1));
+                self.emit(arm64::bfi(false, A, B, 31 - target, 1));
+                self.emit(arm64::str_w(A, STATE, cr()));
+            }
             "mfspr" if matches!(spr(word), SPR_LR | SPR_CTR) => {
                 let offset = if spr(word) == SPR_LR { lr() } else { ctr() };
                 self.emit(arm64::ldr_x(A, STATE, offset));
@@ -592,9 +792,17 @@ impl Emitter {
                 self.branch_conditional(decoded.mnemonic, word, pc);
                 return true;
             }
-            mnemonic => match access(mnemonic) {
+            mnemonic => match access(mnemonic).or_else(|| float_access(mnemonic)) {
+                // Update forms with RA = 0 are invalid: the interpreter decides
+                Some(access) if access.update && ra(word) == 0 => {
+                    self.fallback(decoded, word, pc, index)
+                }
                 Some(access) => self.memory_access(access, word, pc, index),
-                None => self.fallback(decoded, word, pc, index),
+                None => {
+                    if !self.vector(decoded.handler, mnemonic, word, pc, index) {
+                        self.fallback(decoded, word, pc, index);
+                    }
+                }
             },
         }
         false
@@ -665,7 +873,11 @@ impl Emitter {
 
     /// The interpreter's handler, called directly.
     fn fallback(&mut self, decoded: &Decoded, word: u32, pc: u32, index: usize) {
-        self.asm.load_constant(true, 1, decoded.handler);
+        self.fallback_handler(decoded.handler, word, pc, index);
+    }
+
+    fn fallback_handler(&mut self, handler: u64, word: u32, pc: u32, index: usize) {
+        self.asm.load_constant(true, 1, handler);
         self.asm.load_constant(true, 2, word as u64);
         self.asm.load_constant(true, 3, pc as u64);
         self.asm.load_constant(true, 4, index as u64);
@@ -706,7 +918,17 @@ impl Emitter {
         use host::*;
         self.effective_address(access.form, word);
         if access.store {
-            self.load_gpr(VALUE, rt(word));
+            if access.float {
+                if access.bytes == 4 {
+                    self.emit(arm64::ldr_d(0, STATE, fpr(rt(word))));
+                    self.emit(arm64::fcvt_double_to_single(0, 0));
+                    self.emit(arm64::fmov_to_general(VALUE, 0));
+                } else {
+                    self.emit(arm64::ldr_x(VALUE, STATE, fpr(rt(word))));
+                }
+            } else {
+                self.load_gpr(VALUE, rt(word));
+            }
         }
         let entry = self.asm.label();
         let join = self.asm.label();
@@ -759,7 +981,15 @@ impl Emitter {
             self.asm.b_to(entry);
         }
         self.asm.bind(join);
-        if !access.store {
+        if !access.store && access.float {
+            if access.bytes == 4 {
+                self.emit(arm64::fmov_from_general(0, VALUE));
+                self.emit(arm64::fcvt_single_to_double(0, 0));
+                self.emit(arm64::str_d(0, STATE, fpr(rt(word))));
+            } else {
+                self.emit(arm64::str_x(VALUE, STATE, fpr(rt(word))));
+            }
+        } else if !access.store {
             if access.signed {
                 self.emit(arm64::sign_extend(VALUE, VALUE, access.bytes * 8));
             }
@@ -805,6 +1035,18 @@ impl Emitter {
                     self.asm.compare_zero_to(1, true, true, self.exit_one);
                     self.emit(arm64::mov(VALUE, 0));
                 }
+                self.asm.b_to(join);
+            }
+            Slow::Handler {
+                entry,
+                join,
+                handler,
+                word,
+                pc,
+                index,
+            } => {
+                self.asm.bind(entry);
+                self.fallback_handler(handler, word, pc, index);
                 self.asm.b_to(join);
             }
         }

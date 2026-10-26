@@ -49,6 +49,8 @@ pub struct GuestThread {
     pub suspend_count: u32,
     pub priority: i32,
     pub affinity: u32,
+    /// When (FILETIME) and where (the waiting call's return address) the current wait began
+    pub waiting_since: Option<(u64, u32, u32)>,
 }
 
 impl GuestThread {
@@ -60,6 +62,9 @@ impl GuestThread {
 #[derive(Default)]
 pub struct Scheduler {
     pub threads: Vec<GuestThread>,
+    /// Finished waits by (thread id, return address, its caller): count and total FILETIME ticks — where
+    /// threads spend their time when they are not running (reports)
+    pub wait_profile: std::collections::HashMap<(u32, u32, u32), (u64, u64)>,
     /// Where the round-robin search starts next
     cursor: usize,
 }
@@ -145,6 +150,14 @@ impl Scheduler {
             if let Some(result) = evaluate(memory, wait, thread.block.kthread, now)? {
                 thread.state.gpr[3] = result as u64;
                 thread.status = ThreadStatus::Ready;
+                if let Some((since, call, caller)) = thread.waiting_since.take() {
+                    let entry = self
+                        .wait_profile
+                        .entry((thread.block.id, call, caller))
+                        .or_default();
+                    entry.0 += 1;
+                    entry.1 += now.saturating_sub(since);
+                }
             }
         }
         Ok(())

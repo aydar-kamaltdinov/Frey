@@ -22,4 +22,38 @@ object NativeCore {
 
     /** Library metadata record, see [dev.frey.emu.library.MetadataRecord]. */
     external fun readMetadata(fd: Int, kind: Int): ByteArray?
+
+    /**
+     * Opens the game at [path] (dump folder, disc image or package); a handle for the calls
+     * below. Throws IllegalArgumentException when it cannot be loaded.
+     */
+    external fun openSession(path: String): Long
+
+    /** Runs the game for [millis] ms of real time; false once it has stopped. */
+    external fun runSession(session: Long, millis: Long): Boolean
+
+    /** Frames go to [surface] from now on (null: nowhere). Any thread. */
+    external fun setSurface(session: Long, surface: android.view.Surface?)
+
+    /**
+     * The controller (pad 0): XINPUT_GAMEPAD [buttons], triggers 0..255, sticks
+     * -32768..32767 with up and right positive. Any thread.
+     */
+    external fun setInput(
+        session: Long,
+        buttons: Int,
+        leftTrigger: Int,
+        rightTrigger: Int,
+        leftX: Int,
+        leftY: Int,
+        rightX: Int,
+        rightY: Int,
+    )
+
+    /** Frames the game presented so far. Any thread. */
+    external fun framesPresented(session: Long): Long
+
+    external fun sessionReport(session: Long): String
+
+    external fun closeSession(session: Long)
 }

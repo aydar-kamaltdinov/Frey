@@ -724,14 +724,19 @@ pub fn vcfpuxws128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
 /// `v * scale + offset = n / (2^bits - 1)`. Confirmed use: NFS 82635760 unpacks a zero vector to
 /// get 1.0 in every element. Unconfirmed: the source is VB's last word (0xAARRGGBB), the result
 /// order (R, G, B, A).
+///
+/// Immediate 0 unpacks the same way: NFS 8245D7A0 (a clear color) turns the result into
+/// n / 255 with `v0 - v * v0`, v0 = -2^23/255 (0xC7008081) in every element, which fixes the
+/// representation and 8-bit fields. What tells immediates 0 and 4 apart is not known yet.
 const VUPKD3D_D3DCOLOR: u32 = 4;
+const VUPKD3D_D3DCOLOR_0: u32 = 0;
 const ONE_BITS: u32 = 0x3F80_0000;
 
 pub fn vupkd3d128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let (d, b) = db128(word);
     let kind = uimm5(word);
     let value = match kind {
-        VUPKD3D_D3DCOLOR => {
+        VUPKD3D_D3DCOLOR | VUPKD3D_D3DCOLOR_0 => {
             let color = lanes::words(core.state.vr[b])[3];
             let [a, r, g, bl] = color.to_be_bytes();
             lanes::from_words([r, g, bl, a].map(|byte| ONE_BITS | byte as u32))

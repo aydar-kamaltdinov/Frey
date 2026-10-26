@@ -42,7 +42,10 @@ pub fn nt_allocate_virtual_memory(call: &mut Call) -> Result<Outcome, Failure> {
         PageSize::Small
     };
     let vm = &mut call.kernel.virtual_memory;
-    let base = if kind & allocation::RESERVE != 0 {
+    // A commit without a base reserves too: only a commit at a given address needs an
+    // existing reservation (VirtualAlloc, MEM_COMMIT; NFS MW's movie buffer, 82632D08)
+    let reserves = kind & allocation::RESERVE != 0 || requested_base == 0;
+    let base = if reserves {
         match vm.reserve(
             requested_base,
             requested_size,
@@ -58,7 +61,14 @@ pub fn nt_allocate_virtual_memory(call: &mut Call) -> Result<Outcome, Failure> {
     let (base, size) = if kind & allocation::COMMIT != 0 {
         match vm.commit(call.memory, base, requested_size) {
             Ok(range) => range,
-            Err(error) => return Ok(Outcome::Return(status_of(error) as u64)),
+            Err(error) => {
+                call.kernel.log.push(format!(
+                    "NtAllocateVirtualMemory: commit {base:08X}+{requested_size:#x} type {kind:08X} \
+                     failed: {error:?} (lr {:08X})",
+                    call.state.lr as u32
+                ));
+                return Ok(Outcome::Return(status_of(error) as u64));
+            }
         }
     } else {
         (base, requested_size.next_multiple_of(page_size.bytes()))

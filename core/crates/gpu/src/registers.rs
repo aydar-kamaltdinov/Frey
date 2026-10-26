@@ -58,12 +58,21 @@ pub const RBBM_STATUS_IDLE: u32 = 0;
 
 pub struct Registers {
     values: Vec<u32>,
+    /// Writes to the display controller block (bytes 0x6000-0x67FF: scanout, gamma LUT), in
+    /// order, the first `DISPLAY_LOG_LIMIT` — what the display hardware is told
+    pub display_writes: Vec<(u32, u32)>,
 }
+
+/// Display controller registers (dword index): bytes 0x6000-0x67FF
+const DISPLAY_FIRST: u32 = 0x6000 / 4;
+const DISPLAY_END: u32 = 0x6800 / 4;
+const DISPLAY_LOG_LIMIT: usize = 4096;
 
 impl Default for Registers {
     fn default() -> Self {
         Self {
             values: vec![0; REGISTER_COUNT],
+            display_writes: Vec::new(),
         }
     }
 }
@@ -74,6 +83,11 @@ impl Registers {
     }
 
     pub fn set(&mut self, register: u32, value: u32) {
+        if (DISPLAY_FIRST..DISPLAY_END).contains(&register)
+            && self.display_writes.len() < DISPLAY_LOG_LIMIT
+        {
+            self.display_writes.push((register, value));
+        }
         if let Some(slot) = self.values.get_mut(register as usize) {
             *slot = value;
         }

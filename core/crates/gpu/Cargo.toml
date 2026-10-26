@@ -5,3 +5,4 @@ edition.workspace = true
 description = "Xenos GPU of the Frey core: registers, PM4 command processor, frame state"
 
 [dependencies]
+lz4_flex = "0.11"

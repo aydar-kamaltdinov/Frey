@@ -21,6 +21,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.SportsEsports
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -43,10 +44,13 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.frey.emu.library.Game
+import dev.frey.emu.settings.AppSettings
+import dev.frey.emu.settings.SettingsDialog
 import dev.frey.emu.library.LibraryViewModel
 
 private const val MAX_WARNINGS_SHOWN = 10
@@ -54,10 +58,13 @@ private const val MAX_WARNINGS_SHOWN = 10
 /** The main screen: the game library as a grid of covers (look of frey_old / Loki). */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun GameListScreen(model: LibraryViewModel, onChooseFolder: () -> Unit) {
+fun GameListScreen(model: LibraryViewModel, onChooseFolder: () -> Unit, onLaunch: (Game) -> Unit) {
     var searching by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     var selected by remember { mutableStateOf<Game?>(null) }
+    var showSettings by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val settings = remember { AppSettings(context.applicationContext) }
     var showWarnings by remember { mutableStateOf(false) }
 
     BackHandler(enabled = searching || model.busy) {
@@ -106,6 +113,9 @@ fun GameListScreen(model: LibraryViewModel, onChooseFolder: () -> Unit) {
                             if (model.busy) "Отменить сканирование" else "Обновить библиотеку",
                         )
                     }
+                    IconButton(onClick = { showSettings = true }) {
+                        Icon(Icons.Outlined.Settings, "Настройки")
+                    }
                 },
             )
         },
@@ -135,7 +145,10 @@ fun GameListScreen(model: LibraryViewModel, onChooseFolder: () -> Unit) {
         }
     }
 
-    selected?.let { game -> GameDetailsDialog(game) { selected = null } }
+    if (showSettings) SettingsDialog(settings) { showSettings = false }
+    selected?.let { game ->
+        GameDetailsDialog(game, onLaunch = { selected = null; onLaunch(game) }) { selected = null }
+    }
     if (showWarnings) {
         AlertDialog(
             onDismissRequest = { showWarnings = false },

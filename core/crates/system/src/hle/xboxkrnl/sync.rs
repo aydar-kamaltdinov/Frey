@@ -111,7 +111,13 @@ pub fn ke_delay_execution_thread(call: &mut Call) -> Result<Outcome, Failure> {
     if interval == 0 {
         return Ok(Outcome::Yield(status::SUCCESS as u64));
     }
-    wait(call, Vec::new(), WaitKind::Delay, interval)
+    // A delay that is already over (Sleep(0): the interval's value is 0) gives up the rest of
+    // the quantum, as on the console; returning at once let NFS MW's main thread spin whole
+    // quanta of Sleep(0) (390 million calls per 100 s) while movie decoders waited their turn
+    match wait(call, Vec::new(), WaitKind::Delay, interval)? {
+        Outcome::Return(result) => Ok(Outcome::Yield(result)),
+        other => Ok(other),
+    }
 }
 
 // Creating objects through handles

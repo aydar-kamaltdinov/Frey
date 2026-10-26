@@ -42,6 +42,11 @@ impl Clock {
         self.elapsed = self.started.elapsed().as_nanos() as u64;
     }
 
+    /// Host nanoseconds since the title started, as of the last refresh
+    pub fn elapsed_nanos(&self) -> u64 {
+        self.elapsed
+    }
+
     pub fn system_time(&self) -> u64 {
         self.start_filetime + self.elapsed / 100
     }

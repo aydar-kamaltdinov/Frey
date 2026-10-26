@@ -1,0 +1,358 @@
+package dev.frey.emu.run
+
+import android.app.Activity
+import android.net.Uri
+import android.os.Environment
+import android.provider.DocumentsContract
+import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.SportsEsports
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import dev.frey.emu.core.ControllerState
+import dev.frey.emu.core.NativeCore
+import dev.frey.emu.settings.AppSettings
+import java.io.File
+import java.util.concurrent.Executors
+import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
+
+/** Real time per NativeCore.runSession: leaving the screen waits at most this long. */
+private const val RUN_MILLIS = 250L
+
+/** Runs between refreshes of the overlay and report file. */
+private const val REPORT_REFRESH_RUNS = 4
+
+/** The console's screen: 1280x720. */
+private const val SCREEN_ASPECT_RATIO = 16f / 9f
+
+/** How long the FPS counter averages over. */
+private const val FPS_WINDOW_NANOS = 1_000_000_000L
+
+/** Translucency of what lies over the game frame. */
+private const val OVERLAY_ALPHA = 0.6f
+
+/** The session's report, in the app's external files directory (reachable by `adb pull`). */
+private const val REPORT_FILE = "report.txt"
+
+/** The one thread that touches sessions. */
+private val emulation = Executors.newSingleThreadExecutor { Thread(it, "frey-emulation") }
+    .asCoroutineDispatcher()
+
+/**
+ * The file behind a SAF document of the external storage provider: the core reads dumps
+ * (folders with their content) through paths, which needs the all-files access grant.
+ * For an extracted game the document is its `default.xex`; the dump is its folder.
+ */
+fun dumpPath(uri: String): String? {
+    val id = runCatching { DocumentsContract.getDocumentId(Uri.parse(uri)) }.getOrNull() ?: return null
+    val volume = id.substringBefore(':')
+    val relative = id.substringAfter(':', "")
+    val root = if (volume.equals("primary", ignoreCase = true)) {
+        Environment.getExternalStorageDirectory().path
+    } else {
+        "/storage/$volume"
+    }
+    val file = File(root, relative)
+    return if (file.name.equals("default.xex", ignoreCase = true)) file.parent else file.path
+}
+
+/**
+ * Runs a game and shows its frames (layout and controls as in Loki's RunScreen): full screen,
+ * a physical controller through key and joystick events, on-screen controls over the frame, a
+ * corner menu (back, on-screen controls, log) and the FPS counter. Back asks before closing.
+ * Leaving the screen stops the emulation (the loop checks for cancellation between runs).
+ */
+@Composable
+fun RunScreen(path: String, onBack: () -> Unit) {
+    val context = LocalContext.current
+    var surface by remember { mutableStateOf<Surface?>(null) }
+    var session by remember { mutableStateOf(0L) }
+    var report by remember { mutableStateOf("") }
+    var failed by remember { mutableStateOf(false) }
+    // Frames the game presented per second of real time, over FPS_WINDOW_NANOS
+    var fps by remember { mutableStateOf<Float?>(null) }
+    var presented by remember { mutableStateOf(false) }
+    val settings = remember { AppSettings(context.applicationContext) }
+    val showFps = remember { settings.showFps }
+    var showLog by remember { mutableStateOf(settings.showReport) }
+    val controller = remember { ControllerState() }
+    var showTouchControls by remember { mutableStateOf(!GamepadInput.hasGamepad()) }
+    val focus = remember { FocusRequester() }
+    val view = LocalView.current
+
+    // Joystick axes arrive as generic motion events on the view
+    DisposableEffect(view) {
+        view.setOnGenericMotionListener { _, event -> GamepadInput.applyMotion(event, controller) }
+        onDispose { view.setOnGenericMotionListener(null) }
+    }
+    LaunchedEffect(Unit) { focus.requestFocus() }
+
+    LaunchedEffect(path) {
+        withContext(emulation) {
+            val handle = try {
+                NativeCore.openSession(path)
+            } catch (error: Exception) {
+                withContext(Dispatchers.Main) {
+                    report = "Не загрузилось: ${error.message}"
+                    failed = true
+                }
+                return@withContext
+            }
+            val reportFile = File(context.getExternalFilesDir(null), REPORT_FILE)
+            try {
+                withContext(Dispatchers.Main) { session = handle }
+                var runs = 0
+                while (coroutineContext.isActive) {
+                    val running = NativeCore.runSession(handle, RUN_MILLIS)
+                    runs++
+                    if (running && runs % REPORT_REFRESH_RUNS != 0) continue
+                    val text = NativeCore.sessionReport(handle)
+                    runCatching { reportFile.writeText(text) }
+                    withContext(Dispatchers.Main) {
+                        report = text
+                        if (!running) failed = true
+                    }
+                    if (!running) break
+                }
+            } finally {
+                withContext(Dispatchers.Main + kotlinx.coroutines.NonCancellable) { session = 0L }
+                NativeCore.setSurface(handle, null)
+                runCatching { reportFile.writeText(NativeCore.sessionReport(handle)) }
+                NativeCore.closeSession(handle)
+            }
+        }
+    }
+
+    // Frames go straight from the core into this surface while both exist
+    LaunchedEffect(session, surface) {
+        if (session != 0L) NativeCore.setSurface(session, surface)
+    }
+
+    // Once per display frame while the game runs: input in, the frame count out
+    LaunchedEffect(session) {
+        val handle = session
+        if (handle == 0L) return@LaunchedEffect
+        var windowStart = System.nanoTime()
+        var windowFrames = NativeCore.framesPresented(handle)
+        // `session` turns 0 on this (main) thread before the handle is closed
+        while (isActive && session == handle) {
+            withFrameNanos { }
+            if (session != handle) break
+            controller.applyTo(handle)
+            val count = NativeCore.framesPresented(handle)
+            if (count > 0) presented = true
+            val now = System.nanoTime()
+            if (now - windowStart < FPS_WINDOW_NANOS) continue
+            fps = (count - windowFrames) / ((now - windowStart) / 1e9f)
+            windowStart = now
+            windowFrames = count
+        }
+    }
+
+    // Full screen while running: the system bars come back with a swipe from the edge
+    FullScreen()
+    var confirmClose by remember { mutableStateOf(false) }
+    BackHandler { confirmClose = true }
+    if (confirmClose) {
+        AlertDialog(
+            onDismissRequest = { confirmClose = false },
+            title = { Text("Игра") },
+            text = { Text("Закрыть игру?") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmClose = false
+                    onBack()
+                }) { Text("Закрыть") }
+            },
+            dismissButton = { TextButton(onClick = { confirmClose = false }) { Text("Продолжить") } },
+        )
+    }
+
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .fillMaxSize()
+                .focusRequester(focus)
+                .focusable()
+                .onKeyEvent { event ->
+                    GamepadInput.applyKey(
+                        event.nativeKeyEvent.keyCode,
+                        event.type == KeyEventType.KeyDown,
+                        controller,
+                    )
+                },
+        ) {
+            // The game's 16:9 screen, as large as fits
+            AndroidView(
+                modifier = Modifier.aspectRatio(SCREEN_ASPECT_RATIO),
+                factory = { viewContext ->
+                    SurfaceView(viewContext).apply {
+                        holder.addCallback(object : SurfaceHolder.Callback {
+                            override fun surfaceCreated(holder: SurfaceHolder) {
+                                surface = holder.surface
+                            }
+
+                            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                                surface = holder.surface
+                            }
+
+                            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                                // The core must stop drawing into it before it goes
+                                if (session != 0L) NativeCore.setSurface(session, null)
+                                surface = null
+                            }
+                        })
+                    }
+                },
+            )
+            if (!presented && !failed) {
+                CircularProgressIndicator()
+            }
+            // Over the frame, like a handheld's buttons: the frame keeps its full size
+            if (showTouchControls) {
+                TouchControls(controller, Modifier.align(Alignment.BottomCenter))
+            }
+        }
+        // The log lies over the frame when asked for, and once the run stopped
+        if (showLog || failed) {
+            Text(
+                text = report,
+                color = Color.White,
+                fontFamily = FontFamily.Monospace,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .heightIn(max = 240.dp)
+                    .background(Color.Black.copy(alpha = OVERLAY_ALPHA))
+                    .verticalScroll(rememberScrollState())
+                    .padding(12.dp),
+            )
+        }
+        fps?.takeIf { showFps }?.let { value ->
+            Text(
+                text = "FPS %.1f".format(value),
+                color = Color.White,
+                fontFamily = FontFamily.Monospace,
+                style = MaterialTheme.typography.labelMedium,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(8.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color.Black.copy(alpha = OVERLAY_ALPHA))
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+            )
+        }
+        RunMenu(
+            onBack = { confirmClose = true },
+            onToggleControls = { showTouchControls = !showTouchControls },
+            onToggleLog = { showLog = !showLog },
+            modifier = Modifier.align(Alignment.TopEnd).padding(8.dp),
+        )
+    }
+}
+
+/**
+ * A small button in the corner that opens the run actions: back, on-screen controls, the log.
+ * Kept closed so the frame is unobstructed (as in Loki).
+ */
+@Composable
+private fun RunMenu(
+    onBack: () -> Unit,
+    onToggleControls: () -> Unit,
+    onToggleLog: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var open by remember { mutableStateOf(false) }
+    Row(
+        modifier
+            .clip(RoundedCornerShape(50))
+            .background(Color.Black.copy(alpha = OVERLAY_ALPHA)),
+    ) {
+        if (open) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Назад", tint = Color.White)
+            }
+            IconButton(onClick = onToggleControls) {
+                Icon(Icons.Filled.SportsEsports, contentDescription = "Экранные кнопки", tint = Color.White)
+            }
+            IconButton(onClick = onToggleLog) {
+                Icon(Icons.Filled.Description, contentDescription = "Отчёт", tint = Color.White)
+            }
+        }
+        IconButton(onClick = { open = !open }) {
+            Icon(
+                if (open) Icons.Filled.Close else Icons.Filled.MoreVert,
+                contentDescription = "Меню",
+                tint = Color.White,
+            )
+        }
+    }
+}
+
+/** Hides the status and navigation bars while on screen; a swipe shows them for a moment. */
+@Composable
+private fun FullScreen() {
+    val view = LocalView.current
+    DisposableEffect(view) {
+        val window = (view.context as? Activity)?.window
+        val controller = window?.let { WindowCompat.getInsetsController(it, view) }
+        controller?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller?.hide(WindowInsetsCompat.Type.systemBars())
+        onDispose { controller?.show(WindowInsetsCompat.Type.systemBars()) }
+    }
+}

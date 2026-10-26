@@ -48,4 +48,17 @@ pub struct Kernel {
     pub internal_calls: crate::address_map::AddressMap<crate::hle::Function>,
     /// Notable kernel events for reports (services answered as unavailable, ...)
     pub log: Vec<String>,
+    /// Lines `note_once` already logged (hot HLE paths note approximations without scanning
+    /// the log)
+    pub noted: std::collections::HashSet<String>,
+}
+
+impl Kernel {
+    /// Logs `note` the first time only.
+    pub fn note_once(&mut self, note: &str) {
+        if !self.noted.contains(note) {
+            self.noted.insert(note.to_string());
+            self.log.push(note.to_string());
+        }
+    }
 }

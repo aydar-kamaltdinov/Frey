@@ -5,6 +5,7 @@
 use frey_cpu::memory::Memory;
 
 use super::super::{Call, Failure, Outcome};
+use super::overlapped::{complete_overlapped, ERROR_IO_PENDING};
 use crate::kernel::profiles::{self, GAMERTAG_CAPACITY};
 
 /// Win32 results of the XamUser* functions
@@ -87,5 +88,80 @@ pub fn xam_user_check_privilege(call: &mut Call) -> Result<Outcome, Failure> {
         return Ok(Outcome::Return(ERROR_NOT_LOGGED_ON));
     }
     call.memory.write_u32(out, 0)?;
+    Ok(Outcome::Return(ERROR_SUCCESS))
+}
+
+// Profile settings (layouts: XDK/GFWL public documentation of xonline.h)
+
+/// XUSER_READ_PROFILE_SETTING_RESULT: settings count, XUSER_PROFILE_SETTING* (8 bytes)
+const RESULT_HEADER_SIZE: u32 = 8;
+/// XUSER_PROFILE_SETTING: source 0, user (XUID, 8-aligned) 8, setting id 16, XUSER_DATA 24
+/// (type byte, then the value union at +8, zero = the default) — 40 bytes
+const SETTING_SIZE: u32 = 40;
+const SETTING_USER: u32 = 8;
+const SETTING_ID: u32 = 16;
+const SETTING_DATA_TYPE: u32 = 24;
+/// XUSER_PROFILE_SOURCE
+const SOURCE_NO_VALUE: u32 = 0;
+const SOURCE_DEFAULT: u32 = 1;
+/// XUSER_DATA_TYPE_BINARY: title data blobs (saved settings)
+const DATA_TYPE_BINARY: u8 = 6;
+/// Setting ids carry their data type in bits 28-31
+const SETTING_TYPE_SHIFT: u32 = 28;
+/// XamUserReadProfileSettings(title id, user index, xuid count, XUID*, setting count,
+/// setting ids, results size*, results, XOVERLAPPED* [stack]). No profile is stored yet:
+/// plain settings read as their default (zero), title data blobs as "no value", so titles
+/// start from their own defaults; each setting id is logged once as an approximation.
+pub fn xam_user_read_profile_settings(call: &mut Call) -> Result<Outcome, Failure> {
+    let user = call.argument_u32(1);
+    let xuid_count = call.argument_u32(2);
+    let xuids = call.argument_u32(3);
+    let count = call.argument_u32(4);
+    let ids = call.argument_u32(5);
+    let size_pointer = call.argument_u32(6);
+    let results = call.argument_u32(7);
+    let overlapped = call.stack_argument(8)?;
+    let profiles_asked = xuid_count.max(1);
+    let needed = RESULT_HEADER_SIZE + SETTING_SIZE * count * profiles_asked;
+    let available = call.memory.read_u32(size_pointer)?;
+    if results == 0 || available < needed {
+        call.memory.write_u32(size_pointer, needed)?;
+        return Ok(Outcome::Return(ERROR_INSUFFICIENT_BUFFER));
+    }
+    let settings = results + RESULT_HEADER_SIZE;
+    call.memory.write_u32(results, count * profiles_asked)?;
+    call.memory.write_u32(results + 4, settings)?;
+    for profile in 0..profiles_asked {
+        let xuid = if xuid_count == 0 {
+            0
+        } else {
+            call.memory.read_u64(xuids + 8 * profile)?
+        };
+        for index in 0..count {
+            let id = call.memory.read_u32(ids + 4 * index)?;
+            let data_type = (id >> SETTING_TYPE_SHIFT) as u8;
+            let at = settings + SETTING_SIZE * (profile * count + index);
+            call.memory.write_bytes(at, &[0; SETTING_SIZE as usize])?;
+            let source = if data_type == DATA_TYPE_BINARY {
+                SOURCE_NO_VALUE
+            } else {
+                SOURCE_DEFAULT
+            };
+            call.memory.write_u32(at, source)?;
+            if xuid_count == 0 {
+                call.memory.write_u32(at + SETTING_USER, user)?;
+            } else {
+                call.memory.write_u64(at + SETTING_USER, xuid)?;
+            }
+            call.memory.write_u32(at + SETTING_ID, id)?;
+            call.memory.write_u8(at + SETTING_DATA_TYPE, data_type)?;
+            let note = format!("profile setting {id:08X} read as its default (no profile stored)");
+            call.kernel.note_once(&note);
+        }
+    }
+    if overlapped != 0 {
+        complete_overlapped(call, overlapped, ERROR_SUCCESS as u32, 0)?;
+        return Ok(Outcome::Return(ERROR_IO_PENDING));
+    }
     Ok(Outcome::Return(ERROR_SUCCESS))
 }

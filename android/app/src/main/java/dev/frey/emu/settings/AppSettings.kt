@@ -1,0 +1,25 @@
+package dev.frey.emu.settings
+
+import android.content.Context
+import androidx.core.content.edit
+
+/** App options chosen in the settings dialog; read when a game starts. */
+class AppSettings(context: Context) {
+    private val prefs = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+
+    /** The frame rate over the game. */
+    var showFps: Boolean
+        get() = prefs.getBoolean(SHOW_FPS, true)
+        set(value) = prefs.edit { putBoolean(SHOW_FPS, value) }
+
+    /** The core's report (frames, CPU rate, missing features) over the game. */
+    var showReport: Boolean
+        get() = prefs.getBoolean(SHOW_REPORT, false)
+        set(value) = prefs.edit { putBoolean(SHOW_REPORT, value) }
+
+    private companion object {
+        const val PREFERENCES = "settings"
+        const val SHOW_FPS = "show_fps"
+        const val SHOW_REPORT = "show_report"
+    }
+}

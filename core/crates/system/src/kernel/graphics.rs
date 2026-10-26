@@ -27,6 +27,8 @@ pub struct Graphics {
     pub next_vblank: u64,
     pub vblanks: u64,
     pub swaps_requested: u64,
+    /// Host time (ns since start) of each frame the GPU presented, for pacing reports
+    pub present_times: Vec<u64>,
     /// The vblank period (`VBLANK_TICKS`; `FREY_VBLANK_HZ` overrides it for experiments)
     pub vblank_ticks: u64,
     /// How often the command processor ended a scheduler round in each state

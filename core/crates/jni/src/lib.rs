@@ -2,12 +2,19 @@
 //!
 //! The app walks the games directory through the Storage Access Framework and hands us one
 //! descriptor per candidate; we take ownership of it, read the metadata and close it.
+//!
+//! A game runs as a session (`session::Session`) behind a `jlong` handle: opened, run, reported
+//! on and closed from the app's one emulation thread; only `setSurface` comes from the UI
+//! thread, and it touches the display slot alone, never the running system.
 
 mod record;
+mod session;
+mod window;
 
 use std::fs::File;
 use std::os::fd::FromRawFd;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use frey_formats::game::{self, DumpFormat};
 use frey_formats::storage::{FileStorage, ReadAt};
@@ -15,8 +22,8 @@ use frey_formats::volume::gdfx::GdfxVolume;
 use frey_formats::volume::Volume;
 use frey_formats::xcontent::{self, VolumeDescriptor, XContentHeader};
 use frey_formats::Result;
-use jni::objects::JClass;
-use jni::sys::{jbyteArray, jint};
+use jni::objects::{JClass, JObject, JString};
+use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 
 /// What the descriptor is, as the app found it (`NativeCore.KIND_*`).
@@ -72,5 +79,162 @@ pub extern "system" fn Java_dev_frey_emu_core_NativeCore_readMetadata(
     match env.byte_array_from_slice(&bytes) {
         Ok(array) => array.into_raw(),
         Err(_) => std::ptr::null_mut(),
+    }
+}
+
+const ILLEGAL_ARGUMENT: &str = "java/lang/IllegalArgumentException";
+
+struct Handle {
+    session: session::Session,
+    display: Arc<Mutex<Option<window::Display>>>,
+    presented: Arc<std::sync::atomic::AtomicU64>,
+    controls: Arc<Mutex<frey_system::kernel::input::Controls>>,
+}
+
+/// # Safety
+/// `handle` is a live value from `openSession`, used from the emulation thread.
+unsafe fn handle<'a>(handle: jlong) -> &'a mut Handle {
+    &mut *(handle as *mut Handle)
+}
+
+/// Opens the game at `path` (a dump folder, disc image or package). Throws
+/// IllegalArgumentException when it cannot be loaded.
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_openSession(
+    mut env: JNIEnv,
+    _class: JClass,
+    path: JString,
+) -> jlong {
+    let path: String = match env.get_string(&path) {
+        Ok(text) => text.into(),
+        Err(_) => return 0,
+    };
+    match session::Session::open(std::path::Path::new(&path)) {
+        Ok(session) => {
+            let display = session.display();
+            let presented = session.presented();
+            let controls = session.controls();
+            Box::into_raw(Box::new(Handle {
+                session,
+                display,
+                presented,
+                controls,
+            })) as jlong
+        }
+        Err(message) => {
+            let _ = env.throw_new(ILLEGAL_ARGUMENT, message);
+            0
+        }
+    }
+}
+
+/// Runs the game for `millis` milliseconds; false once it has stopped.
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_runSession(
+    _env: JNIEnv,
+    _class: JClass,
+    session: jlong,
+    millis: jlong,
+) -> jboolean {
+    // SAFETY: see `handle`
+    let running = unsafe { handle(session) }
+        .session
+        .run(Duration::from_millis(millis.max(0) as u64));
+    if running {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+/// Frames go to `surface` from now on (null: nowhere). Any thread.
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_setSurface(
+    env: JNIEnv,
+    _class: JClass,
+    session: jlong,
+    surface: JObject,
+) {
+    // SAFETY: the handle lives until closeSession, which the app orders after this; only the
+    // display slot is touched
+    let slot = unsafe { &(*(session as *const Handle)).display };
+    let display = if surface.is_null() {
+        None
+    } else {
+        // SAFETY: a valid env and Surface reference from the JVM
+        unsafe { window::Window::from_surface(env.get_raw().cast(), surface.as_raw().cast()) }
+            .map(window::Display::start)
+    };
+    // The old display (and its window) goes away outside the lock
+    let old = std::mem::replace(
+        &mut *slot.lock().unwrap_or_else(|poison| poison.into_inner()),
+        display,
+    );
+    drop(old);
+}
+
+/// The controller (pad 0): XINPUT_GAMEPAD buttons, triggers 0..=255, sticks
+/// -32768..=32767 with up and right positive. Any thread; the game sees it from the next slice.
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_setInput(
+    _env: JNIEnv,
+    _class: JClass,
+    session: jlong,
+    buttons: jint,
+    left_trigger: jint,
+    right_trigger: jint,
+    left_x: jint,
+    left_y: jint,
+    right_x: jint,
+    right_y: jint,
+) {
+    // SAFETY: as in setSurface; only the controls slot is touched
+    let slot = unsafe { &(*(session as *const Handle)).controls };
+    let axis = |value: jint| value.clamp(i16::MIN as jint, i16::MAX as jint) as i16;
+    let trigger = |value: jint| value.clamp(0, u8::MAX as jint) as u8;
+    *slot.lock().unwrap_or_else(|poison| poison.into_inner()) =
+        frey_system::kernel::input::Controls {
+            buttons: buttons as u16,
+            left_trigger: trigger(left_trigger),
+            right_trigger: trigger(right_trigger),
+            thumbs: [axis(left_x), axis(left_y), axis(right_x), axis(right_y)],
+        };
+}
+
+/// Frames the game presented so far. Any thread.
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_framesPresented(
+    _env: JNIEnv,
+    _class: JClass,
+    session: jlong,
+) -> jlong {
+    // SAFETY: as in setSurface; only the counter is touched
+    let presented = unsafe { &(*(session as *const Handle)).presented };
+    presented.load(std::sync::atomic::Ordering::Relaxed) as jlong
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_sessionReport(
+    env: JNIEnv,
+    _class: JClass,
+    session: jlong,
+) -> jstring {
+    // SAFETY: see `handle`
+    let report = unsafe { handle(session) }.session.report();
+    env.new_string(report)
+        .map(|text| text.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_closeSession(
+    _env: JNIEnv,
+    _class: JClass,
+    session: jlong,
+) {
+    if session != 0 {
+        // SAFETY: the value from openSession, closed once
+        drop(unsafe { Box::from_raw(session as *mut Handle) });
     }
 }

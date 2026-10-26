@@ -5,6 +5,9 @@ use ash::vk;
 
 use crate::device::{Device, DeviceError};
 
+/// Faces of a cube image
+pub const CUBE_FACES: u32 = 6;
+
 pub struct Context {
     pub device: Device,
     pub pool: vk::CommandPool,
@@ -158,6 +161,134 @@ impl Context {
         }
     }
 
+    /// A 2D colour image whose view maps its components (`components`): one-channel
+    /// textures read through the fetch swizzle without expanding texels.
+    pub fn image_mapped(
+        &self,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        components: vk::ComponentMapping,
+    ) -> Result<Image, vk::Result> {
+        let plain = self.image(width, height, format, usage, vk::ImageAspectFlags::COLOR)?;
+        // SAFETY: a second view of our image replaces the identity one
+        unsafe {
+            self.vk().destroy_image_view(plain.view, None);
+            let view = self.vk().create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(plain.image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(format)
+                    .components(components)
+                    .subresource_range(range(vk::ImageAspectFlags::COLOR)),
+                None,
+            )?;
+            Ok(Image { view, ..plain })
+        }
+    }
+
+    /// A sampled cube image (6 layers, +X -X +Y -Y +Z -Z) with a cube view.
+    pub fn image_cube(
+        &self,
+        size: u32,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<Image, vk::Result> {
+        // SAFETY: object creation with valid infos; the memory is bound once
+        unsafe {
+            let image = self.vk().create_image(
+                &vk::ImageCreateInfo::default()
+                    .flags(vk::ImageCreateFlags::CUBE_COMPATIBLE)
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(vk::Extent3D {
+                        width: size,
+                        height: size,
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(CUBE_FACES)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(usage)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )?;
+            let requirements = self.vk().get_image_memory_requirements(image);
+            let memory = self.allocate(requirements, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+            self.vk().bind_image_memory(image, memory, 0)?;
+            let view = self.vk().create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(vk::ImageViewType::CUBE)
+                    .format(format)
+                    .subresource_range(range(vk::ImageAspectFlags::COLOR)),
+                None,
+            )?;
+            Ok(Image {
+                image,
+                memory,
+                view,
+                format,
+                width: size,
+                height: size,
+                aspect: vk::ImageAspectFlags::COLOR,
+            })
+        }
+    }
+
+    /// A sampled 3D image (`depth` slices) with a 3D view of all of it.
+    pub fn image_3d(
+        &self,
+        width: u32,
+        height: u32,
+        depth: u32,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<Image, vk::Result> {
+        // SAFETY: object creation with valid infos; the memory is bound once
+        unsafe {
+            let image = self.vk().create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_3D)
+                    .format(format)
+                    .extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(usage)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )?;
+            let requirements = self.vk().get_image_memory_requirements(image);
+            let memory = self.allocate(requirements, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+            self.vk().bind_image_memory(image, memory, 0)?;
+            let view = self.vk().create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(vk::ImageViewType::TYPE_3D)
+                    .format(format)
+                    .subresource_range(range(vk::ImageAspectFlags::COLOR)),
+                None,
+            )?;
+            Ok(Image {
+                image,
+                memory,
+                view,
+                format,
+                width,
+                height,
+                aspect: vk::ImageAspectFlags::COLOR,
+            })
+        }
+    }
+
     /// Records `record` into a fresh command buffer, submits it and waits.
     pub fn submit_and_wait(
         &self,
@@ -267,11 +398,12 @@ impl Drop for Context {
     }
 }
 
+/// The first mip level and every array layer (cube faces included).
 pub fn range(aspect: vk::ImageAspectFlags) -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange::default()
         .aspect_mask(aspect)
         .level_count(1)
-        .layer_count(1)
+        .layer_count(vk::REMAINING_ARRAY_LAYERS)
 }
 
 pub fn layers(aspect: vk::ImageAspectFlags) -> vk::ImageSubresourceLayers {

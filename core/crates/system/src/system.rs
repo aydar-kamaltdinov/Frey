@@ -85,7 +85,22 @@ pub struct System {
     pub samples: std::collections::HashMap<(u32, u32), u64>,
     /// Debugging: an import whose calls are logged with their arguments (env `FREY_TRACE_IMPORT`)
     trace_import: Option<String>,
+    /// Per thread id: quanta run, instructions, host nanoseconds of its scheduler turns (the
+    /// quantum plus the scheduler work around it) — where wall time goes
+    pub thread_time: std::collections::HashMap<u32, (u64, u64, u64)>,
+    /// Host nanoseconds in the command processor and renderer (when they had work)
+    pub graphics_nanos: u64,
+    /// With `FREY_TRACE_IMPORT=*`: tracing of every import starts once a file whose name
+    /// contains this text is opened (env `FREY_TRACE_AFTER`; empty: from the start)
+    trace_after: Option<String>,
+    /// Calls traced so far in `*` mode
+    traced: u64,
+    /// The call being made is traced: its result is logged too
+    tracing_call: bool,
 }
+
+/// Presented frame times kept for reports
+const PRESENT_LOG_LIMIT: usize = 1 << 20;
 
 /// Calls logged per traced import
 const TRACE_LIMIT: u64 = 100_000;
@@ -130,6 +145,7 @@ pub fn create_thread(
         suspend_count: suspended as u32,
         priority: 0,
         affinity: 0,
+        waiting_since: None,
     }))
 }
 
@@ -192,6 +208,11 @@ impl System {
             import_by_site,
             retired_instructions: 0,
             trace_import: std::env::var("FREY_TRACE_IMPORT").ok(),
+            thread_time: Default::default(),
+            graphics_nanos: 0,
+            trace_after: std::env::var("FREY_TRACE_AFTER").ok().filter(|text| !text.is_empty()),
+            traced: 0,
+            tracing_call: false,
             samples: std::collections::HashMap::new(),
         })
     }
@@ -212,18 +233,33 @@ impl System {
     /// Runs the guest threads for at most `max_steps` instructions in total.
     pub fn run(&mut self, max_steps: u64) -> Stop {
         let mut steps = 0u64;
+        // The thread of the previous turn and when that turn began (host ns)
+        let mut previous: Option<(u32, u64, u64)> = None;
         loop {
             if steps >= max_steps {
                 return Stop::StepLimit;
             }
             self.kernel.clock.refresh();
+            let graphics_began = self.kernel.clock.elapsed_nanos();
+            if let Some((thread, began, instructions)) = previous.take() {
+                let entry = self.thread_time.entry(thread).or_default();
+                entry.0 += 1;
+                entry.1 += instructions;
+                entry.2 += self.kernel.clock.elapsed_nanos().saturating_sub(began);
+            }
             let now = self.kernel.clock.system_time();
+            let pending = self.kernel.graphics.processor.has_work(&mut self.memory);
             if let Err(fault) = self.service_graphics(now) {
                 return Stop::Cpu {
                     exit: Exit::MemoryFault(fault),
                     pc: 0,
                     thread: 0,
                 };
+            }
+            if pending {
+                // The command processor and renderer ran: their host time apart from threads
+                self.kernel.clock.refresh();
+                self.graphics_nanos += self.kernel.clock.elapsed_nanos() - graphics_began;
             }
             let woken = self
                 .kernel
@@ -252,7 +288,10 @@ impl System {
                 }
             };
             let budget = QUANTUM.min(max_steps - steps);
+            let began = self.kernel.clock.elapsed_nanos();
+            let thread_id = self.kernel.scheduler.threads[index].block.id;
             let (ran, stop) = self.run_thread(index, budget);
+            previous = Some((thread_id, began, ran));
             steps += ran;
             if let Some(stop) = stop {
                 return stop;
@@ -272,7 +311,11 @@ impl System {
             )?;
         }
         let graphics = &mut self.kernel.graphics;
+        let frames_before = graphics.processor.frames;
         let progress = graphics.processor.process(&mut self.memory);
+        if graphics.processor.frames != frames_before && graphics.present_times.len() < PRESENT_LOG_LIMIT {
+            graphics.present_times.push(self.kernel.clock.elapsed_nanos());
+        }
         // Where the command processor waits, for reports
         let key = match progress {
             frey_gpu::command_processor::Progress::Idle => "idle (ring empty)".to_string(),
@@ -382,10 +425,27 @@ impl System {
         let entry = &mut self.imports[slot];
         entry.calls += 1;
         let (calls, function) = (entry.calls, entry.function);
-        if self.trace_import.is_some()
-            && self.trace_import.as_deref() == self.imports[slot].import.name
-            && calls <= TRACE_LIMIT
+        let all = self.trace_import.as_deref() == Some("*");
+        if all {
+            if let Some(text) = &self.trace_after {
+                let opened = self.kernel.files.log.iter().rev().take(1).any(|line| {
+                    line.starts_with("open") && line.to_ascii_lowercase().contains(text.as_str())
+                });
+                if opened {
+                    self.trace_after = None;
+                }
+            }
+        }
+        let traced_all = all && self.trace_after.is_none() && self.traced < TRACE_LIMIT;
+        if traced_all {
+            self.traced += 1;
+        }
+        if traced_all
+            || (self.trace_import.is_some()
+                && self.trace_import.as_deref() == self.imports[slot].import.name
+                && calls <= TRACE_LIMIT)
         {
+            self.tracing_call = true;
             let name = self.imports[slot].import.display_name();
             self.kernel.log.push(format!(
                 "trace {name}: thread {thread_id} r3-r6 {:08X} {:08X} {:08X} {:08X} lr {:08X}",
@@ -434,6 +494,14 @@ impl System {
             image: &self.image,
         };
         let outcome = function(&mut call);
+        if std::mem::take(&mut self.tracing_call) {
+            let result = match &outcome {
+                Ok(Outcome::Return(value)) | Ok(Outcome::Yield(value)) => format!("{value:#x}"),
+                Ok(other) => format!("{other:?}"),
+                Err(error) => format!("{error:?}"),
+            };
+            self.kernel.log.push(format!("  -> {result}"));
+        }
         match outcome {
             Ok(Outcome::Return(value)) => {
                 state.gpr[3] = value;
@@ -455,7 +523,22 @@ impl System {
                 AfterCall::EndQuantum
             }
             Ok(Outcome::Wait(wait)) => {
-                self.kernel.scheduler.threads[index].status = ThreadStatus::Waiting(wait);
+                // The wrapper's caller too (wait wrappers are shared): its LR is saved at -8 of
+                // the frame above (back chain at 0(r1))
+                use frey_cpu::memory::Memory;
+                let caller = self
+                    .memory
+                    .read_u32(state.gpr[1] as u32)
+                    .and_then(|frame| self.memory.read_u32(frame.wrapping_sub(8)))
+                    .unwrap_or(0);
+                let since = (
+                    self.kernel.clock.system_time(),
+                    state.lr as u32,
+                    caller,
+                );
+                let thread = &mut self.kernel.scheduler.threads[index];
+                thread.status = ThreadStatus::Waiting(wait);
+                thread.waiting_since = Some(since);
                 AfterCall::EndQuantum
             }
             Ok(Outcome::ExitThread(code)) => match self.exit_thread(index, code) {

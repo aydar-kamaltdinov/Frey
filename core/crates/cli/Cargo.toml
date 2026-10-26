@@ -22,3 +22,7 @@ path = "src/disasm.rs"
 [[bin]]
 name = "frey-run"
 path = "src/run.rs"
+
+[[bin]]
+name = "frey-replay"
+path = "src/replay.rs"

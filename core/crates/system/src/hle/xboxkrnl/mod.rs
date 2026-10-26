@@ -142,6 +142,7 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ("NtReadFile", files::nt_read_file),
     ("NtQueryInformationFile", files::nt_query_information_file),
     ("NtSetInformationFile", files::nt_set_information_file),
+    ("NtWriteFile", files::nt_write_file),
     (
         "NtQueryFullAttributesFile",
         files::nt_query_full_attributes_file,

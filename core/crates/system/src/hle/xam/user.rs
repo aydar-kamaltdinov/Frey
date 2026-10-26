@@ -155,8 +155,10 @@ pub fn xam_user_read_profile_settings(call: &mut Call) -> Result<Outcome, Failur
             }
             call.memory.write_u32(at + SETTING_ID, id)?;
             call.memory.write_u8(at + SETTING_DATA_TYPE, data_type)?;
-            let note = format!("profile setting {id:08X} read as its default (no profile stored)");
-            call.kernel.note_once(&note);
+            call.kernel
+                .note_once_keyed(crate::kernel::NOTE_PROFILE_SETTING | id as u64, || {
+                    format!("profile setting {id:08X} read as its default (no profile stored)")
+                });
         }
     }
     if overlapped != 0 {

@@ -36,6 +36,16 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
         content::xam_content_get_device_state,
     ),
     (
+        "XamContentGetDeviceName",
+        content::xam_content_get_device_name,
+    ),
+    (
+        "XamContentGetDeviceData",
+        content::xam_content_get_device_data,
+    ),
+    ("XamContentCreate", content::xam_content_create),
+    ("XamContentClose", content::xam_content_close),
+    (
         "XamShowDeviceSelectorUI",
         content::xam_show_device_selector_ui,
     ),

@@ -2,6 +2,7 @@
 //! One module per subsystem.
 
 pub mod audio;
+pub mod content;
 pub mod files;
 pub mod graphics;
 pub mod handles;
@@ -51,9 +52,25 @@ pub struct Kernel {
     /// Lines `note_once` already logged (hot HLE paths note approximations without scanning
     /// the log)
     pub noted: std::collections::HashSet<String>,
+    /// Keys `note_once_keyed` already logged
+    pub noted_keys: std::collections::HashSet<u64, std::hash::BuildHasherDefault<crate::address_map::AddressHasher>>,
 }
 
+/// `note_once_keyed` tags (bits 32 and up)
+pub const NOTE_XMA_SILENT: u64 = 1 << 32;
+pub const NOTE_CRITICAL_SECTION: u64 = 2 << 32;
+pub const NOTE_PROFILE_SETTING: u64 = 3 << 32;
+pub const NOTE_CONTENT: u64 = 4 << 32;
+
 impl Kernel {
+    /// Logs the note `make` builds the first time `key` comes: for hot paths (no text is
+    /// built or hashed on later calls). Keys: a `NOTE_*` tag in the top bits, a value below.
+    pub fn note_once_keyed(&mut self, key: u64, make: impl FnOnce() -> String) {
+        if self.noted_keys.insert(key) {
+            self.log.push(make());
+        }
+    }
+
     /// Logs `note` the first time only.
     pub fn note_once(&mut self, note: &str) {
         if !self.noted.contains(note) {

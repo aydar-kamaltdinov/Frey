@@ -15,6 +15,8 @@ use std::sync::Arc;
 use frey_formats::storage::ReadAt;
 use frey_formats::volume::{Entry, Volume};
 
+use super::content::{Content, ContentFile, ContentVolume};
+
 /// The disc device and the aliases titles use for it
 pub const DISC_DEVICE: &str = "\\device\\cdrom0";
 const DISC_ALIASES: [&str; 2] = ["game:", "d:"];
@@ -28,6 +30,9 @@ pub enum Node {
 
 pub struct OpenFile {
     pub volume: Arc<dyn Volume>,
+    /// The package the file is in, if any, and the file itself then (writable)
+    pub content: Option<Arc<ContentVolume>>,
+    pub writable: Option<Arc<ContentFile>>,
     /// Path inside the volume, `/`-separated, empty for the root
     pub path: String,
     pub node: Node,
@@ -45,12 +50,16 @@ pub struct FileSystem {
     pub open: HashMap<u32, OpenFile>,
     /// Every path the title asked for, with the outcome, for `frey-run` reports
     pub log: Vec<String>,
+    /// Content packages (saves) and their mount roots
+    pub content: Content,
 }
 
 /// Where a guest path points.
 pub struct Resolved {
     pub volume: Arc<dyn Volume>,
     pub path: String,
+    /// The package when the path is in a mounted content package (files may be created)
+    pub content: Option<Arc<ContentVolume>>,
 }
 
 impl FileSystem {
@@ -85,6 +94,18 @@ impl FileSystem {
                 break;
             }
         }
+        for (root, package) in &self.content.mounts {
+            let rest = (path == *root)
+                .then_some("")
+                .or_else(|| path.strip_prefix(&format!("{root}\\")));
+            if let Some(rest) = rest {
+                return Some(Resolved {
+                    volume: package.clone(),
+                    path: rest.trim_matches('\\').replace('\\', "/"),
+                    content: Some(package.clone()),
+                });
+            }
+        }
         let rest = DISC_ALIASES
             .iter()
             .chain(std::iter::once(&DISC_DEVICE))
@@ -96,6 +117,7 @@ impl FileSystem {
         Some(Resolved {
             volume: self.disc.clone()?,
             path: rest.trim_matches('\\').replace('\\', "/"),
+            content: None,
         })
     }
 

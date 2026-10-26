@@ -89,6 +89,7 @@ pub mod op {
     pub const F_ORD_NOT_EQUAL: u16 = 182;
     pub const F_ORD_GREATER_THAN: u16 = 186;
     pub const F_ORD_GREATER_THAN_EQUAL: u16 = 190;
+    pub const F_ORD_LESS_THAN_EQUAL: u16 = 188;
     pub const ANY: u16 = 154;
     pub const SHIFT_RIGHT_LOGICAL: u16 = 194;
     pub const SHIFT_RIGHT_ARITHMETIC: u16 = 195;
@@ -176,6 +177,7 @@ pub mod glsl {
     pub const U_MAX: u32 = 41;
     pub const S_MAX: u32 = 42;
     pub const F_CLAMP: u32 = 43;
+    pub const S_CLAMP: u32 = 45;
     pub const FRACT: u32 = 10;
     pub const F_MIN: u32 = 37;
     pub const F_MAX: u32 = 40;

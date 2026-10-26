@@ -451,6 +451,7 @@ pub(super) fn handlers<M: Memory>() -> Vec<(&'static str, Handler<M>)> {
         ("vxor", vector::vxor),
         ("vxor128", vector::vxor128),
         ("vupkd3d128", vector::vupkd3d128),
+        ("vpkd3d128", vector::vpkd3d128),
         // cache hints, barriers and data stream touches
         ("sync", system::no_operation),
         ("eieio", system::no_operation),

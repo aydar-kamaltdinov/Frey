@@ -19,9 +19,24 @@ impl Context {
     }
 }
 
+/// The first NaN of `operands` in VMX order (vA, vB, vC), quieted: the result of any
+/// operation with a NaN operand (AltiVec PEM 6.2: operand order decides, not which NaN is
+/// signaling). Explicit, as host instructions order NaNs their own way (ARM: signaling
+/// first, a multiply-add's addend first) and compilers commute operands.
+fn first_nan(operands: &[f32]) -> Option<f32> {
+    const QUIET: u32 = 0x0040_0000;
+    operands
+        .iter()
+        .find(|value| value.is_nan())
+        .map(|value| f32::from_bits(value.to_bits() | QUIET))
+}
+
 fn map2(a: u128, b: u128, context: &Context, f: impl Fn(f32, f32) -> f32) -> u128 {
     let (a, b) = (floats(a), floats(b));
     from_floats(std::array::from_fn(|i| {
+        if let Some(nan) = first_nan(&[a[i], b[i]]) {
+            return nan;
+        }
         context.flush(f(context.flush(a[i]), context.flush(b[i])))
     }))
 }
@@ -70,6 +85,9 @@ pub fn minimum(a: u128, b: u128, context: &mut Context) -> u128 {
 pub fn multiply_add(a: u128, c: u128, b: u128, context: &Context) -> u128 {
     let (a, c, b) = (floats(a), floats(c), floats(b));
     from_floats(std::array::from_fn(|i| {
+        if let Some(nan) = first_nan(&[a[i], b[i], c[i]]) {
+            return nan;
+        }
         let value = context
             .flush(a[i])
             .mul_add(context.flush(c[i]), context.flush(b[i]));
@@ -81,6 +99,9 @@ pub fn multiply_add(a: u128, c: u128, b: u128, context: &Context) -> u128 {
 pub fn negative_multiply_subtract(a: u128, c: u128, b: u128, context: &Context) -> u128 {
     let (a, c, b) = (floats(a), floats(c), floats(b));
     from_floats(std::array::from_fn(|i| {
+        if let Some(nan) = first_nan(&[a[i], b[i], c[i]]) {
+            return nan;
+        }
         let value = -context
             .flush(a[i])
             .mul_add(context.flush(c[i]), -context.flush(b[i]));

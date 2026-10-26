@@ -334,7 +334,10 @@ fn save_front_buffer(system: &mut System, path: &str) -> std::result::Result<Str
         .processor
         .renderer
         .as_mut()
-        .and_then(|renderer| renderer.latest_frame())
+        .and_then(|renderer| {
+            renderer.finish();
+            renderer.latest_frame()
+        })
     {
         for pixel in rgba.chunks_exact_mut(4) {
             pixel[3] = 0xFF;
@@ -636,7 +639,10 @@ fn run(arguments: &[String]) -> Result<()> {
     let mut states: Vec<_> = graphics.processor_states.iter().collect();
     states.sort_by_key(|(_, count)| std::cmp::Reverse(**count));
     for (state, count) in states.iter().take(6) {
-        println!("  processor state {count:>9}: {state}");
+        match state {
+            Some(wait) => println!("  processor state {count:>9}: {wait}"),
+            None => println!("  processor state {count:>9}: idle (ring empty)"),
+        }
     }
     println!(
         "  predicated packets skipped: {}",
@@ -665,8 +671,7 @@ fn run(arguments: &[String]) -> Result<()> {
         graphics
             .processor
             .waiting_on
-            .as_deref()
-            .unwrap_or("nothing")
+            .map_or("nothing".to_string(), |wait| wait.to_string())
     );
     if let Some(renderer) = &graphics.processor.renderer {
         println!("  {}", renderer.report());
@@ -718,6 +723,14 @@ fn run(arguments: &[String]) -> Result<()> {
             "draw log: {} draws in {path}",
             system.kernel.graphics.processor.draw_log.len()
         );
+    }
+    if !system.kernel.audio.contexts.is_empty() {
+        println!("xma contexts:");
+        let mut contexts: Vec<_> = system.kernel.audio.contexts.iter().collect();
+        contexts.sort_by_key(|(address, _)| **address);
+        for (address, context) in contexts {
+            println!("  {address:08X} {context:?}");
+        }
     }
     if let Ok(path) = std::env::var("FREY_RENDER_LOG_FILE") {
         if let Some(renderer) = system.kernel.graphics.processor.renderer.as_ref() {
@@ -777,6 +790,17 @@ fn run(arguments: &[String]) -> Result<()> {
     println!("file requests: {}", log.len());
     for line in log.iter().rev().take(FILE_LOG_SHOWN).rev() {
         println!("  {line}");
+    }
+    // Saves: every content package call and write, wherever they are in the log
+    let saves: Vec<&String> = log
+        .iter()
+        .filter(|line| line.starts_with("content ") || line.starts_with("write "))
+        .collect();
+    if !saves.is_empty() {
+        println!("save requests: {}", saves.len());
+        for line in saves.iter().take(FILE_LOG_SHOWN) {
+            println!("  {line}");
+        }
     }
     let display = &system.memory.gpu_registers.display_writes;
     if !display.is_empty() {

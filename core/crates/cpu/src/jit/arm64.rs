@@ -26,6 +26,49 @@ pub mod cond {
     pub const LT: u32 = 11;
     pub const GT: u32 = 12;
     pub const LE: u32 = 13;
+    /// Negative (after FCMP: less than) / overflow set and clear (after FCMP: unordered)
+    pub const MI: u32 = 4;
+    pub const VS: u32 = 6;
+    pub const VC: u32 = 7;
+}
+
+/// Scalar double-precision data processing (ARM ARM C7.2): FADD/FSUB/FMUL Dd, Dn, Dm
+pub mod fp {
+    pub const FADD: u32 = 0x1E60_2800;
+    pub const FSUB: u32 = 0x1E60_3800;
+    pub const FMUL: u32 = 0x1E60_0800;
+}
+
+pub fn fp3(op: u32, d: Reg, n: Reg, m: Reg) -> u32 {
+    op | (m << 16) | (n << 5) | d
+}
+
+/// FMADD Dd, Dn, Dm, Da: Da + Dn × Dm, one rounding
+pub fn fmadd(d: Reg, n: Reg, m: Reg, a: Reg) -> u32 {
+    0x1F40_0000 | (m << 16) | (a << 10) | (n << 5) | d
+}
+
+/// FCMP Dn, Dm
+pub fn fcmp(n: Reg, m: Reg) -> u32 {
+    0x1E60_2000 | (m << 16) | (n << 5)
+}
+
+/// SCVTF Dd, Xn
+pub fn scvtf_double(d: Reg, n: Reg) -> u32 {
+    0x9E62_0000 | (n << 5) | d
+}
+
+/// FCVTZS Wd, Dn (saturating; NaN gives 0)
+pub fn fcvtzs_word(d: Reg, n: Reg) -> u32 {
+    0x1E78_0000 | (n << 5) | d
+}
+
+/// FMOV Xd, Dn and FMOV Dd, Xn
+pub fn fmov_double_to_general(d: Reg, n: Reg) -> u32 {
+    0x9E66_0000 | (n << 5) | d
+}
+pub fn fmov_general_to_double(d: Reg, n: Reg) -> u32 {
+    0x9E67_0000 | (n << 5) | d
 }
 
 // Loads and stores, unsigned scaled offset
@@ -111,6 +154,10 @@ pub fn sub_reg(wide: bool, d: Reg, n: Reg, m: Reg) -> u32 {
 /// CMP Rn, Rm (SUBS ZR).
 pub fn cmp_reg(wide: bool, n: Reg, m: Reg) -> u32 {
     sf(wide) | 0x6B00_001F | (m << 16) | (n << 5)
+}
+/// UDIV Rd, Rn, Rm (a zero divisor gives 0)
+pub fn udiv(wide: bool, d: Reg, n: Reg, m: Reg) -> u32 {
+    sf(wide) | 0x1AC0_0800 | (m << 16) | (n << 5) | d
 }
 /// MUL Rd, Rn, Rm (MADD with ZR).
 pub fn mul(wide: bool, d: Reg, n: Reg, m: Reg) -> u32 {
@@ -344,6 +391,42 @@ pub mod simd {
     pub const NEG: u32 = 0x6E20_B800;
     pub const NOT: u32 = 0x6E20_5800;
     pub const REV64: u32 = 0x4E20_0800;
+    /// Single-precision (4S; use size 0): FADD, FSUB, FMUL, FMLA (Vd += Vn * Vm), FCMGE,
+    /// FCMGT; CMHI (unsigned higher, with a lane size)
+    pub const FADD: u32 = 0x4E20_D400;
+    pub const FSUB: u32 = 0x4EA0_D400;
+    pub const FMUL: u32 = 0x6E20_DC00;
+    pub const FMLA: u32 = 0x4E20_CC00;
+    pub const FCMGE: u32 = 0x6E20_E400;
+    pub const FCMGT: u32 = 0x6EA0_E400;
+    pub const CMHI: u32 = 0x6E20_3400;
+    pub const FCMEQ: u32 = 0x4E20_E400;
+    /// Integer lane compares (with a lane size): equal, signed greater
+    pub const CMEQ: u32 = 0x6E20_8C00;
+    pub const CMGT: u32 = 0x4E20_3400;
+}
+
+/// TBL Vd.16B, {Vn.16B}, Vm.16B (out-of-range indices give 0)
+pub fn tbl1(d: Reg, n: Reg, m: Reg) -> u32 {
+    0x4E00_0000 | (m << 16) | (n << 5) | d
+}
+
+/// SCVTF Vd.4S, Vn.4S (with `fbits` fraction bits: fixed point, 0..=32)
+pub fn scvtf_vector(d: Reg, n: Reg, fbits: u32) -> u32 {
+    if fbits == 0 {
+        0x4E21_D800 | (n << 5) | d
+    } else {
+        0x4F00_E400 | ((64 - fbits) << 16) | (n << 5) | d
+    }
+}
+
+/// FCVTZS Vd.4S, Vn.4S (with `fbits` fraction bits: fixed point, 0..=32), saturating
+pub fn fcvtzs_vector(d: Reg, n: Reg, fbits: u32) -> u32 {
+    if fbits == 0 {
+        0x4EA1_B800 | (n << 5) | d
+    } else {
+        0x4F00_FC00 | ((64 - fbits) << 16) | (n << 5) | d
+    }
 }
 
 /// Narrowing to the lower half (`upper` false, the upper half zeroed) or the upper half
@@ -410,6 +493,11 @@ pub fn movi(size: u32, d: Reg, imm8: u32) -> u32 {
 /// UMAXV Bd, Vn.16B
 pub fn umaxv_bytes(d: Reg, n: Reg) -> u32 {
     0x6E30_A800 | (n << 5) | d
+}
+
+/// UMINV Bd, Vn.16B
+pub fn uminv_bytes(d: Reg, n: Reg) -> u32 {
+    0x6E31_A800 | (n << 5) | d
 }
 
 /// FMOV Wd, Sn

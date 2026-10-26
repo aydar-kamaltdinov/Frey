@@ -13,6 +13,17 @@ pub struct Draw<'a> {
     pub payload: &'a [u32],
     pub vertex_shader: &'a [u32],
     pub pixel_shader: &'a [u32],
+    /// `shader_hash` of the two
+    pub vertex_hash: u64,
+    pub pixel_hash: u64,
+}
+
+/// The hash of shader words that names shaders (dumps, debugging switches) and keys caches
+pub fn shader_hash(words: &[u32]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    words.to_vec().hash(&mut hasher);
+    hasher.finish()
 }
 
 impl Draw<'_> {
@@ -43,7 +54,11 @@ pub trait Renderer {
     /// keeps for `latest_frame`.
     fn frame_end(&mut self, _bus: &mut dyn GpuBus, _front_buffer: u32) {}
 
-    /// The front buffer of the last frame as RGBA8, copied at its end (no GPU wait here).
+    /// Waits until the GPU finished everything submitted (before reading results now, as a
+    /// last screenshot): frames are otherwise shown once their submission finished.
+    fn finish(&mut self) {}
+
+    /// The front buffer of the last finished frame as RGBA8 (no GPU wait here).
     fn latest_frame(&mut self) -> Option<(u32, u32, Vec<u8>)> {
         None
     }

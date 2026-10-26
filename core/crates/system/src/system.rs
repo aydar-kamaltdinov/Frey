@@ -25,6 +25,16 @@ pub const STACK_RESERVE: u32 = 0x100;
 pub const VSCR_NON_JAVA: u32 = 1 << 16;
 /// Longest host sleep while every thread waits for a deadline
 const MAX_IDLE_SLEEP: Duration = Duration::from_millis(5);
+/// Turns between wait checks when nothing announced a change (a backstop)
+const WAKE_CHECK_TURNS: u64 = 64;
+/// A turn that ends in a yield after at most this many instructions did no work (a
+/// `Sleep(0)` / spin-hint loop)
+const IDLE_TURN_INSTRUCTIONS: u64 = 256;
+/// Longest host sleep for a lone spinning thread: it may poll the clock or a register that
+/// changes with time
+const SPIN_SLEEP: Duration = Duration::from_micros(500);
+/// How long a spinning thread is passed over while others can run (FILETIME ticks: 200 µs)
+const SPIN_BACKOFF_TICKS: u64 = 200 * TICKS_PER_MICROSECOND;
 /// FILETIME ticks per microsecond
 const TICKS_PER_MICROSECOND: u64 = 10;
 
@@ -82,12 +92,23 @@ pub struct System {
     import_by_site: crate::address_map::AddressMap<usize>,
     pub retired_instructions: u64,
     /// Samples of (thread id, pc at the end of a quantum), counted: a cheap profile
-    pub samples: std::collections::HashMap<(u32, u32), u64>,
+    pub samples: std::collections::HashMap<
+        (u32, u32),
+        u64,
+        std::hash::BuildHasherDefault<crate::address_map::AddressHasher>,
+    >,
+    /// Something may have satisfied a wait since the last check (a kernel call, an interrupt
+    /// event): `Scheduler::wake` reads every waiting thread's objects, so it runs only then,
+    /// at a deadline, or every `WAKE_CHECK_TURNS` turns
+    wake_pending: bool,
+    turns: u64,
+    /// The last turn ended in a yield (`run_thread`)
+    yielded: bool,
     /// Debugging: an import whose calls are logged with their arguments (env `FREY_TRACE_IMPORT`)
     trace_import: Option<String>,
     /// Per thread id: quanta run, instructions, host nanoseconds of its scheduler turns (the
     /// quantum plus the scheduler work around it) — where wall time goes
-    pub thread_time: std::collections::HashMap<u32, (u64, u64, u64)>,
+    pub thread_time: crate::address_map::AddressMap<(u64, u64, u64)>,
     /// Host nanoseconds in the command processor and renderer (when they had work)
     pub graphics_nanos: u64,
     /// With `FREY_TRACE_IMPORT=*`: tracing of every import starts once a file whose name
@@ -146,6 +167,7 @@ pub fn create_thread(
         priority: 0,
         affinity: 0,
         waiting_since: None,
+        backoff_until: 0,
     }))
 }
 
@@ -213,7 +235,10 @@ impl System {
             trace_after: std::env::var("FREY_TRACE_AFTER").ok().filter(|text| !text.is_empty()),
             traced: 0,
             tracing_call: false,
-            samples: std::collections::HashMap::new(),
+            samples: Default::default(),
+            wake_pending: true,
+            turns: 0,
+            yielded: false,
         })
     }
 
@@ -235,6 +260,8 @@ impl System {
         let mut steps = 0u64;
         // The thread of the previous turn and when that turn began (host ns)
         let mut previous: Option<(u32, u64, u64)> = None;
+        // The thread and instruction count of the last turn (kept after `previous` is booked)
+        let mut last_turn: Option<(u32, u64)> = None;
         loop {
             if steps >= max_steps {
                 return Stop::StepLimit;
@@ -242,6 +269,7 @@ impl System {
             self.kernel.clock.refresh();
             let graphics_began = self.kernel.clock.elapsed_nanos();
             if let Some((thread, began, instructions)) = previous.take() {
+                last_turn = Some((thread, instructions));
                 let entry = self.thread_time.entry(thread).or_default();
                 entry.0 += 1;
                 entry.1 += instructions;
@@ -261,11 +289,25 @@ impl System {
                 self.kernel.clock.refresh();
                 self.graphics_nanos += self.kernel.clock.elapsed_nanos() - graphics_began;
             }
-            let woken = self
-                .kernel
-                .timers
-                .fire(&mut self.memory, now)
-                .and_then(|()| self.kernel.scheduler.wake(&mut self.memory, now));
+            self.turns += 1;
+            let due = [
+                self.kernel.timers.earliest(),
+                self.kernel.scheduler.earliest_deadline(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|deadline| deadline <= now);
+            let woken = if std::mem::take(&mut self.wake_pending)
+                || due
+                || self.turns % WAKE_CHECK_TURNS == 0
+            {
+                self.kernel
+                    .timers
+                    .fire(&mut self.memory, now)
+                    .and_then(|()| self.kernel.scheduler.wake(&mut self.memory, now))
+            } else {
+                Ok(())
+            };
             if let Err(fault) = woken {
                 return Stop::Cpu {
                     exit: Exit::MemoryFault(fault),
@@ -273,7 +315,7 @@ impl System {
                     thread: 0,
                 };
             }
-            let Some(index) = self.kernel.scheduler.next_runnable() else {
+            let Some(index) = self.kernel.scheduler.next_runnable(now) else {
                 let deadlines = [
                     self.kernel.scheduler.earliest_deadline(),
                     self.kernel.timers.earliest(),
@@ -287,10 +329,44 @@ impl System {
                     None => return Stop::Deadlock,
                 }
             };
+            // A thread spinning on Sleep(0) alone: as the console would, it gets nothing new
+            // until an event (deadline, timer, vblank, interrupt), so the host sleeps until the
+            // nearest one instead of turning the loop
+            if let Some((previous_thread, instructions)) = last_turn {
+                let thread_id = self.kernel.scheduler.threads[index].block.id;
+                if self.yielded
+                    && previous_thread == thread_id
+                    && instructions <= IDLE_TURN_INSTRUCTIONS
+                    && self.kernel.scheduler.runnable_count() == 1
+                {
+                    let events = [
+                        self.kernel.scheduler.earliest_deadline(),
+                        self.kernel.timers.earliest(),
+                        self.kernel
+                            .graphics
+                            .interrupt_callback
+                            .map(|_| self.kernel.graphics.next_vblank),
+                    ];
+                    let nearest = events.into_iter().flatten().min().unwrap_or(u64::MAX);
+                    let wait = Duration::from_micros(
+                        nearest.saturating_sub(now) / TICKS_PER_MICROSECOND,
+                    );
+                    if !wait.is_zero() {
+                        std::thread::sleep(wait.min(SPIN_SLEEP));
+                    }
+                }
+            }
             let budget = QUANTUM.min(max_steps - steps);
             let began = self.kernel.clock.elapsed_nanos();
             let thread_id = self.kernel.scheduler.threads[index].block.id;
             let (ran, stop) = self.run_thread(index, budget);
+            // A yield after (almost) no work: a spin loop (Sleep(0), spin hints)
+            self.kernel.scheduler.threads[index].backoff_until =
+                if self.yielded && ran <= IDLE_TURN_INSTRUCTIONS {
+                    now + SPIN_BACKOFF_TICKS
+                } else {
+                    0
+                };
             previous = Some((thread_id, began, ran));
             steps += ran;
             if let Some(stop) = stop {
@@ -318,10 +394,8 @@ impl System {
         }
         // Where the command processor waits, for reports
         let key = match progress {
-            frey_gpu::command_processor::Progress::Idle => "idle (ring empty)".to_string(),
-            frey_gpu::command_processor::Progress::Waiting => {
-                graphics.processor.waiting_on.clone().unwrap_or_default()
-            }
+            frey_gpu::command_processor::Progress::Idle => None,
+            frey_gpu::command_processor::Progress::Waiting => graphics.processor.waiting_on,
         };
         *graphics.processor_states.entry(key).or_default() += 1;
         for _ in graphics.processor.take_interrupts() {
@@ -340,6 +414,7 @@ impl System {
         }
         if !graphics.pending.is_empty() && graphics.interrupt_event != 0 {
             objects::set_signal_state(&mut self.memory, graphics.interrupt_event, 1)?;
+            self.wake_pending = true;
         }
         Ok(())
     }
@@ -352,6 +427,7 @@ impl System {
         let before = state.retired_instructions;
         let mut stop = None;
         let mut steps = 0;
+        self.yielded = false;
         while steps < budget {
             let (ran, exit) = self.cpu.run(&mut state, &mut self.memory, budget - steps);
             steps += ran;
@@ -362,6 +438,7 @@ impl System {
                 steps += 1;
             }
             if exit == Exit::Yield {
+                self.yielded = true;
                 break;
             }
             let Exit::SystemCall { .. } = exit else {
@@ -380,7 +457,10 @@ impl System {
             }
             match self.call_import(index, &mut state, call_site) {
                 AfterCall::Continue => {}
-                AfterCall::EndQuantum => break,
+                AfterCall::EndQuantum => {
+                    self.yielded = true;
+                    break;
+                }
                 AfterCall::Stop(reason) => {
                     stop = Some(reason);
                     break;
@@ -397,6 +477,7 @@ impl System {
 
     /// Ends thread `index`: its object becomes signaled; the main thread ends the run.
     fn exit_thread(&mut self, index: usize, code: u32) -> Option<Stop> {
+        self.wake_pending = true;
         let kthread = self.kernel.scheduler.threads[index].block.kthread;
         self.kernel.scheduler.threads[index].status = ThreadStatus::Exited(code);
         if let Err(fault) = objects::set_signal_state(&mut self.memory, kthread, 1) {
@@ -411,6 +492,8 @@ impl System {
 
     /// Runs the HLE function behind the thunk at `call_site` for thread `index`.
     fn call_import(&mut self, index: usize, state: &mut ThreadState, call_site: u32) -> AfterCall {
+        // A kernel call may signal objects other threads wait on
+        self.wake_pending = true;
         let thread_id = self.kernel.scheduler.threads[index].block.id;
         if let Some(function) = self.kernel.internal_calls.get(&call_site).copied() {
             return self.finish_call(index, state, call_site, None, function);
@@ -448,7 +531,8 @@ impl System {
             self.tracing_call = true;
             let name = self.imports[slot].import.display_name();
             self.kernel.log.push(format!(
-                "trace {name}: thread {thread_id} r3-r6 {:08X} {:08X} {:08X} {:08X} lr {:08X}",
+                "trace {:.3} s {name}: thread {thread_id} r3-r6 {:08X} {:08X} {:08X} {:08X} lr {:08X}",
+                self.kernel.clock.elapsed_nanos() as f64 / 1e9,
                 state.gpr[3] as u32,
                 state.gpr[4] as u32,
                 state.gpr[5] as u32,

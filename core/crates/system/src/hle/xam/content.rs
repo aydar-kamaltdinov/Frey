@@ -1,5 +1,6 @@
-//! Content (saves, downloads) of xam.xex. No content is stored yet: enumerations are empty,
-//! so titles take the "no save" path. XContentCreateEnumerator arguments (NFS 825B5910):
+//! Content (saves, downloads) of xam.xex. Packages a title creates live in memory for the run
+//! (`kernel::content`); enumerations are still empty, so at boot titles take the "no save"
+//! path. XContentCreateEnumerator arguments (NFS 825B5910):
 //! user, device id, content type, flags, item count, buffer size*, HANDLE* (XDK public docs).
 
 use frey_cpu::memory::Memory;
@@ -26,7 +27,8 @@ pub fn xam_content_create_enumerator(call: &mut Call) -> Result<Outcome, Failure
     let handle = call.kernel.handles.insert(object);
     call.memory.write_u32(handle_out, handle)?;
     const NOTE: &str = "content: no saves or downloads stored (enumerations are empty)";
-    call.kernel.note_once(NOTE);
+    call.kernel
+        .note_once_keyed(crate::kernel::NOTE_CONTENT, || NOTE.to_string());
     Ok(Outcome::Return(ERROR_SUCCESS))
 }
 
@@ -61,6 +63,154 @@ pub fn xam_show_device_selector_ui(call: &mut Call) -> Result<Outcome, Failure> 
 }
 
 const ERROR_DEVICE_NOT_CONNECTED: u64 = 0x48F;
+
+/// The name the console gives its hard drive (shown by titles in save messages)
+const HARD_DRIVE_NAME: &str = "Hard Drive";
+
+/// XamContentGetDeviceName(device id, WCHAR* name, length in characters) → ERROR_SUCCESS;
+/// the name in UTF-16 (big-endian, as guest WCHARs), cut to fit with its terminator. NFS MW
+/// asks for it when a new profile is saved (caller 825B... with length 28).
+pub fn xam_content_get_device_name(call: &mut Call) -> Result<Outcome, Failure> {
+    let (device, buffer, length) = (
+        call.argument_u32(0),
+        call.argument_u32(1),
+        call.argument_u32(2),
+    );
+    if device != HARD_DRIVE_DEVICE {
+        return Ok(Outcome::Return(ERROR_DEVICE_NOT_CONNECTED));
+    }
+    if buffer != 0 && length != 0 {
+        let units: Vec<u16> = HARD_DRIVE_NAME.encode_utf16().take(length as usize - 1).collect();
+        for (index, unit) in units.iter().chain(std::iter::once(&0)).enumerate() {
+            call.memory.write_u16(buffer + 2 * index as u32, *unit)?;
+        }
+    }
+    Ok(Outcome::Return(ERROR_SUCCESS))
+}
+
+/// Size and free space the hard drive reports: enough for profiles and saves
+const HARD_DRIVE_BYTES: u64 = 2 << 30;
+const HARD_DRIVE_FREE_BYTES: u64 = 3 << 29;
+/// Device type of the hard drive in XamContentGetDeviceData
+const DEVICE_TYPE_HARD_DRIVE: u32 = 1;
+
+/// XamContentGetDeviceData(device id, data*) → ERROR_SUCCESS: +0 device id, +4 type, +8 size
+/// (u64), +16 free bytes (u64; NFS MW 825BB7D8 compares it in 4 KB blocks with a save's
+/// size), +24 name (UTF-16).
+pub fn xam_content_get_device_data(call: &mut Call) -> Result<Outcome, Failure> {
+    let (device, data) = (call.argument_u32(0), call.argument_u32(1));
+    if device != HARD_DRIVE_DEVICE {
+        return Ok(Outcome::Return(ERROR_DEVICE_NOT_CONNECTED));
+    }
+    if data != 0 {
+        call.memory.write_u32(data, device)?;
+        call.memory.write_u32(data + 4, DEVICE_TYPE_HARD_DRIVE)?;
+        call.memory.write_u64(data + 8, HARD_DRIVE_BYTES)?;
+        call.memory.write_u64(data + 16, HARD_DRIVE_FREE_BYTES)?;
+        for (index, unit) in HARD_DRIVE_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .enumerate()
+        {
+            call.memory.write_u16(data + 24 + 2 * index as u32, unit)?;
+        }
+    }
+    Ok(Outcome::Return(ERROR_SUCCESS))
+}
+
+/// XCONTENT_DATA fields: content type, file name CHAR[42]
+const CONTENT_DATA_TYPE: u32 = 0x4;
+const CONTENT_DATA_FILE_NAME: u32 = 0x108;
+const CONTENT_FILE_NAME_LENGTH: usize = 42;
+/// Longest root name read (`save`)
+const ROOT_NAME_LIMIT: usize = 64;
+/// XamContentCreate creation dispositions (flags & 0xF) and its dispositions out
+const CREATE_NEW: u32 = 1;
+const CREATE_ALWAYS: u32 = 2;
+const OPEN_EXISTING: u32 = 3;
+const TRUNCATE_EXISTING: u32 = 5;
+const CREATION_MASK: u32 = 0xF;
+const DISPOSITION_CREATED: u32 = 1;
+const DISPOSITION_OPENED: u32 = 2;
+const ERROR_FILE_NOT_FOUND: u64 = 2;
+const ERROR_ALREADY_EXISTS: u64 = 0xB7;
+
+fn root_name(call: &mut Call, address: u32) -> Result<String, Failure> {
+    let bytes = call.memory.read_c_string(address, ROOT_NAME_LIMIT)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// XamContentCreate(user, root name, XCONTENT_DATA*, flags, DWORD* disposition, DWORD*
+/// license, XOVERLAPPED*) (NFS MW 825B4B04, saving a new profile): creates or opens the
+/// package named by the content data and mounts it at `<root name>:`.
+pub fn xam_content_create(call: &mut Call) -> Result<Outcome, Failure> {
+    let name_address = call.argument_u32(1);
+    let data = call.argument_u32(2);
+    let flags = call.argument_u32(3);
+    let disposition_out = call.argument_u32(4);
+    let license_out = call.argument_u32(5);
+    let overlapped = call.argument_u32(6);
+    let root = root_name(call, name_address)?;
+    let content_type = call.memory.read_u32(data + CONTENT_DATA_TYPE)?;
+    let file_name = call
+        .memory
+        .read_c_string(data + CONTENT_DATA_FILE_NAME, CONTENT_FILE_NAME_LENGTH)?;
+    let file_name = String::from_utf8_lossy(&file_name).into_owned();
+    let content = &mut call.kernel.files.content;
+    let existing = content.package(content_type, &file_name);
+    let creation = flags & CREATION_MASK;
+    let outcome = match (creation, existing) {
+        (CREATE_NEW, Some(_)) => Err(ERROR_ALREADY_EXISTS),
+        (OPEN_EXISTING | TRUNCATE_EXISTING, None) => Err(ERROR_FILE_NOT_FOUND),
+        (CREATE_ALWAYS | TRUNCATE_EXISTING, Some(_)) | (_, None) => Ok((
+            content.create(content_type, &file_name),
+            DISPOSITION_CREATED,
+        )),
+        (_, Some(package)) => Ok((package, DISPOSITION_OPENED)),
+    };
+    let result = match outcome {
+        Ok((package, disposition)) => {
+            content.mount(&root, package);
+            if disposition_out != 0 {
+                call.memory.write_u32(disposition_out, disposition)?;
+            }
+            if license_out != 0 {
+                call.memory.write_u32(license_out, 0)?;
+            }
+            ERROR_SUCCESS
+        }
+        Err(error) => error,
+    };
+    call.kernel.files.log.push(format!(
+        "content create {root:?} type {content_type:08X} {file_name:?} flags {flags:#x} -> {result:#x}"
+    ));
+    if overlapped != 0 {
+        complete_overlapped(call, overlapped, result as u32, 0)?;
+        return Ok(Outcome::Return(ERROR_IO_PENDING));
+    }
+    Ok(Outcome::Return(result))
+}
+
+/// XamContentClose(root name, XOVERLAPPED*): unmounts the package (its files stay).
+pub fn xam_content_close(call: &mut Call) -> Result<Outcome, Failure> {
+    let name_address = call.argument_u32(0);
+    let overlapped = call.argument_u32(1);
+    let root = root_name(call, name_address)?;
+    let result = if call.kernel.files.content.unmount(&root) {
+        ERROR_SUCCESS
+    } else {
+        ERROR_FILE_NOT_FOUND
+    };
+    call.kernel
+        .files
+        .log
+        .push(format!("content close {root:?} -> {result:#x}"));
+    if overlapped != 0 {
+        complete_overlapped(call, overlapped, result as u32, 0)?;
+        return Ok(Outcome::Return(ERROR_IO_PENDING));
+    }
+    Ok(Outcome::Return(result))
+}
 
 /// XamContentGetDeviceState(device id, XOVERLAPPED*) → ERROR_SUCCESS when it is present
 pub fn xam_content_get_device_state(call: &mut Call) -> Result<Outcome, Failure> {

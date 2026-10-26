@@ -266,6 +266,10 @@ impl Renderer for RecordingRenderer {
         }
     }
 
+    fn finish(&mut self) {
+        self.inner.finish();
+    }
+
     fn latest_frame(&mut self) -> Option<(u32, u32, Vec<u8>)> {
         self.inner.latest_frame()
     }

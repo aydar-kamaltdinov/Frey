@@ -14,6 +14,7 @@ pub struct Context {
 }
 
 /// A buffer with its memory, host-visible (mapped) or device-local.
+#[derive(Default)]
 pub struct Buffer {
     pub buffer: vk::Buffer,
     pub memory: vk::DeviceMemory,
@@ -31,6 +32,8 @@ pub struct Image {
     pub width: u32,
     pub height: u32,
     pub aspect: vk::ImageAspectFlags,
+    /// Mip levels (1: the base level only)
+    pub levels: u32,
 }
 
 impl Context {
@@ -119,6 +122,19 @@ impl Context {
         usage: vk::ImageUsageFlags,
         aspect: vk::ImageAspectFlags,
     ) -> Result<Image, vk::Result> {
+        self.image_levels(width, height, format, usage, aspect, 1)
+    }
+
+    /// A 2D image with `levels` mip levels, its view covering them all.
+    pub fn image_levels(
+        &self,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        aspect: vk::ImageAspectFlags,
+        levels: u32,
+    ) -> Result<Image, vk::Result> {
         // SAFETY: object creation with valid infos; the memory is bound once
         unsafe {
             let image = self.vk().create_image(
@@ -130,7 +146,7 @@ impl Context {
                         height,
                         depth: 1,
                     })
-                    .mip_levels(1)
+                    .mip_levels(levels)
                     .array_layers(1)
                     .samples(vk::SampleCountFlags::TYPE_1)
                     .tiling(vk::ImageTiling::OPTIMAL)
@@ -157,6 +173,7 @@ impl Context {
                 width,
                 height,
                 aspect,
+                levels,
             })
         }
     }
@@ -234,6 +251,7 @@ impl Context {
                 width: size,
                 height: size,
                 aspect: vk::ImageAspectFlags::COLOR,
+                levels: 1,
             })
         }
     }
@@ -285,6 +303,7 @@ impl Context {
                 width,
                 height,
                 aspect: vk::ImageAspectFlags::COLOR,
+                levels: 1,
             })
         }
     }
@@ -402,8 +421,85 @@ impl Drop for Context {
 pub fn range(aspect: vk::ImageAspectFlags) -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange::default()
         .aspect_mask(aspect)
-        .level_count(1)
+        .level_count(vk::REMAINING_MIP_LEVELS)
         .layer_count(vk::REMAINING_ARRAY_LAYERS)
+}
+
+/// Fills levels 1.. of `image` (all in TRANSFER_DST, level 0 written) by halving blits of the
+/// level above, then makes every level SHADER_READ_ONLY. Barriers are full, as `barrier`.
+pub fn generate_mips(device: &ash::Device, command: vk::CommandBuffer, image: &Image) {
+    let level_barrier = |base: u32, count: u32, from: vk::ImageLayout, to: vk::ImageLayout| {
+        vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+            .old_layout(from)
+            .new_layout(to)
+            .image(image.image)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(image.aspect)
+                    .base_mip_level(base)
+                    .level_count(count)
+                    .layer_count(vk::REMAINING_ARRAY_LAYERS),
+            )
+    };
+    let size = |level: u32| {
+        (
+            (image.width >> level).max(1) as i32,
+            (image.height >> level).max(1) as i32,
+        )
+    };
+    // SAFETY: recording into a command buffer being recorded; the levels are in the layouts
+    // the barriers name
+    unsafe {
+        for level in 1..image.levels {
+            let barriers = [level_barrier(
+                level - 1,
+                1,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            )];
+            device.cmd_pipeline_barrier2(
+                command,
+                &vk::DependencyInfo::default().image_memory_barriers(&barriers),
+            );
+            let ((sw, sh), (dw, dh)) = (size(level - 1), size(level));
+            let blit = vk::ImageBlit::default()
+                .src_subresource(layers(image.aspect).mip_level(level - 1))
+                .src_offsets([vk::Offset3D::default(), vk::Offset3D { x: sw, y: sh, z: 1 }])
+                .dst_subresource(layers(image.aspect).mip_level(level))
+                .dst_offsets([vk::Offset3D::default(), vk::Offset3D { x: dw, y: dh, z: 1 }]);
+            device.cmd_blit_image(
+                command,
+                image.image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                image.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[blit],
+                vk::Filter::LINEAR,
+            );
+        }
+        let barriers = [
+            level_barrier(
+                0,
+                image.levels - 1,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            ),
+            level_barrier(
+                image.levels - 1,
+                1,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            ),
+        ];
+        device.cmd_pipeline_barrier2(
+            command,
+            &vk::DependencyInfo::default().image_memory_barriers(&barriers),
+        );
+    }
 }
 
 pub fn layers(aspect: vk::ImageAspectFlags) -> vk::ImageSubresourceLayers {

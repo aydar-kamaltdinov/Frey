@@ -72,6 +72,23 @@ fn single(value: f64) -> f64 {
     value as f32 as f64
 }
 
+/// The first NaN of `operands` in operand order (frA, frB, frC), quieted: what an arithmetic
+/// instruction with NaN operands returns (Book I 4.3.6). Explicit, as host instructions order
+/// NaNs their own way (ARM: signaling first, an FMADD's addend first) and compilers commute
+/// operands.
+fn first_nan(operands: &[f64]) -> Option<f64> {
+    const QUIET: u64 = 1 << 51;
+    operands
+        .iter()
+        .find(|value| value.is_nan())
+        .map(|value| f64::from_bits(value.to_bits() | QUIET))
+}
+
+/// `operation` unless an operand is a NaN (operands in frA, frB, frC order)
+fn propagate(operands: &[f64], operation: impl FnOnce() -> f64) -> f64 {
+    first_nan(operands).unwrap_or_else(operation)
+}
+
 // Loads and stores
 
 fn load_single<M: Memory>(core: &mut Core<M>, word: u32, address: u32, update: bool) -> ExecResult {
@@ -173,23 +190,23 @@ macro_rules! binary {
 }
 
 binary! {
-    fadd => |a, b| a + b;
-    fsub => |a, b| a - b;
-    fdiv => |a, b| a / b;
-    fadds => |a, b| single(a + b);
-    fsubs => |a, b| single(a - b);
-    fdivs => |a, b| single(a / b);
+    fadd => |a, b| propagate(&[a, b], || a + b);
+    fsub => |a, b| propagate(&[a, b], || a - b);
+    fdiv => |a, b| propagate(&[a, b], || a / b);
+    fadds => |a, b| single(propagate(&[a, b], || a + b));
+    fsubs => |a, b| single(propagate(&[a, b], || a - b));
+    fdivs => |a, b| single(propagate(&[a, b], || a / b));
 }
 
 /// Multiplies take FRA and FRC
 pub fn fmul<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
-    let value = core.fpr(ra(word)) * core.fpr(rc(word));
-    core.finish_float(word, value)
+    let (a, c) = (core.fpr(ra(word)), core.fpr(rc(word)));
+    core.finish_float(word, propagate(&[a, c], || a * c))
 }
 
 pub fn fmuls<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
-    let value = single(core.fpr(ra(word)) * core.fpr(rc(word)));
-    core.finish_float(word, value)
+    let (a, c) = (core.fpr(ra(word)), core.fpr(rc(word)));
+    core.finish_float(word, single(propagate(&[a, c], || a * c)))
 }
 
 macro_rules! fused {
@@ -206,12 +223,12 @@ macro_rules! fused {
 }
 
 fused! {
-    fmadd => |a, c, b| a.mul_add(c, b);
-    fmsub => |a, c, b| a.mul_add(c, -b);
+    fmadd => |a, c, b| propagate(&[a, b, c], || a.mul_add(c, b));
+    fmsub => |a, c, b| propagate(&[a, b, c], || a.mul_add(c, -b));
     fnmadd => |a, c, b| -a.mul_add(c, b);
     fnmsub => |a, c, b| -a.mul_add(c, -b);
-    fmadds => |a, c, b| single(a.mul_add(c, b));
-    fmsubs => |a, c, b| single(a.mul_add(c, -b));
+    fmadds => |a, c, b| single(propagate(&[a, b, c], || a.mul_add(c, b)));
+    fmsubs => |a, c, b| single(propagate(&[a, b, c], || a.mul_add(c, -b)));
     fnmadds => |a, c, b| single(-a.mul_add(c, b));
     fnmsubs => |a, c, b| single(-a.mul_add(c, -b));
     fsel => |a, c, b| if a >= 0.0 { c } else { b };

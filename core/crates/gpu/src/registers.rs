@@ -82,6 +82,13 @@ impl Registers {
         self.values.get(register as usize).copied().unwrap_or(0)
     }
 
+    /// `count` registers from `first` (for copying constant blocks at once)
+    pub fn range(&self, first: u32, count: u32) -> &[u32] {
+        let start = (first as usize).min(self.values.len());
+        let end = (start + count as usize).min(self.values.len());
+        &self.values[start..end]
+    }
+
     pub fn set(&mut self, register: u32, value: u32) {
         if (DISPLAY_FIRST..DISPLAY_END).contains(&register)
             && self.display_writes.len() < DISPLAY_LOG_LIMIT

@@ -77,10 +77,13 @@ pub fn rtl_enter_critical_section(call: &mut Call) -> Result<Outcome, Failure> {
         let owner = call.memory.read_u32(section + OWNING_THREAD)?;
         let lock_count = call.memory.read_u32(section + LOCK_COUNT)? as i32;
         let recursion = call.memory.read_u32(section + RECURSION_COUNT)?;
-        let note = format!(
-            "critical section {section:08X} contended, owner KTHREAD {owner:08X}, lock count {lock_count}, recursion {recursion}"
-        );
-        call.kernel.note_once(&note);
+        // Once per section (a contended section is retried every turn)
+        call.kernel
+            .note_once_keyed(crate::kernel::NOTE_CRITICAL_SECTION | section as u64, || {
+                format!(
+                    "critical section {section:08X} contended, owner KTHREAD {owner:08X}, lock count {lock_count}, recursion {recursion}"
+                )
+            });
         return Ok(Outcome::Retry);
     }
     Ok(Outcome::Return(0))

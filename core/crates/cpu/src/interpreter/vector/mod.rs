@@ -7,8 +7,8 @@
 //!
 //! VMX128 specifics whose semantics are not in a document we hold (vrlimi128, vpermwi128,
 //! vmsum3fp128/vmsum4fp128, the scaled conversions) follow their names and use in games, and
-//! are marked where implemented; vpkd3d128/vupkd3d128 (D3D format packing) stay unimplemented
-//! until a title reaches them with data to check against.
+//! are marked where implemented; vpkd3d128/vupkd3d128 (D3D format packing) implement the
+//! formats titles reached, each derived from the code that feeds them.
 
 mod compare;
 mod float;
@@ -751,6 +751,114 @@ pub fn vupkd3d128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     core.finish_vector(d, value, Context::default())
 }
 
+/// vpkd3d128 data types. Derived from NFS MW's code around each use:
+/// - 4 (NORMSHORT4): 8245CD8C feeds `3.0 + n * 2^-22`, n = a unit normal times 32767
+///   (constant 0xBBFFFE00 = -32767 * 2^-22 in vnmsubfp with 3.0), so a field is the low
+///   bits of the word: `bits - 0x40400000`, a signed 16-bit value;
+/// - 0 (D3DCOLOR): 826E7CE8 feeds `3.0 + c * 255 * 2^-22` (0xB87F0000), an 8-bit field the
+///   same way; byte order 0xAARRGGBB from (R, G, B, A) as vupkd3d128 unpacks it (unconfirmed);
+/// - 3 (FLOAT16_2) and 5 (FLOAT16_4): 82592358 / 8263480C feed plain floats (a float read
+///   from memory, no bias) and read 16-bit halves back, so a field is the float as IEEE half
+///   (unconfirmed: whether Xenos halves keep infinities and NaNs);
+/// - 1 (NORMSHORT2): by analogy with 4, not seen yet.
+const VPKD3D_D3DCOLOR: u32 = 0;
+const VPKD3D_NORMSHORT2: u32 = 1;
+const VPKD3D_FLOAT16_2: u32 = 3;
+const VPKD3D_NORMSHORT4: u32 = 4;
+const VPKD3D_FLOAT16_4: u32 = 5;
+/// 3.0: its mantissa step is 2^-22, so `3.0 + n * 2^-22` holds n in the low bits
+const THREE_BITS: i32 = 0x4040_0000;
+
+/// The field biased into the low mantissa bits of 3.0, clamped to `min..=max`.
+fn biased_field(word: u32, min: i32, max: i32) -> u32 {
+    (word as i32).wrapping_sub(THREE_BITS).clamp(min, max) as u32
+}
+
+fn short_pair(first: u32, second: u32) -> u32 {
+    let field = |word| biased_field(word, -i16::MAX as i32, i16::MAX as i32) & 0xFFFF;
+    field(first) << 16 | field(second)
+}
+
+fn half_pair(first: u32, second: u32) -> u32 {
+    (float_to_half(first) as u32) << 16 | float_to_half(second) as u32
+}
+
+/// IEEE single to IEEE half, rounding to nearest even.
+fn float_to_half(bits: u32) -> u16 {
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exponent = ((bits >> 23) & 0xFF) as i32;
+    let mantissa = bits & 0x7F_FFFF;
+    if exponent == 0xFF {
+        return sign | 0x7C00 | if mantissa != 0 { 0x200 } else { 0 };
+    }
+    let round = |value: u32, shift: u32| {
+        let (kept, rest, halfway) = (value >> shift, value & ((1 << shift) - 1), 1 << (shift - 1));
+        kept + (rest > halfway || (rest == halfway && kept & 1 == 1)) as u32
+    };
+    let biased = exponent - 127 + 15;
+    if biased >= 0x1F {
+        return sign | 0x7C00;
+    }
+    if biased <= 0 {
+        // A subnormal half: units of 2^-24
+        if biased < -10 {
+            return sign;
+        }
+        return sign | round(mantissa | 0x80_0000, (14 - biased) as u32) as u16;
+    }
+    // A carry out of the mantissa steps the exponent (up to infinity), as it should
+    sign | round((biased as u32) << 23 | mantissa, 13) as u16
+}
+
+/// vpkd3d128 vD,vB,type,pack,shift: packs vB into `pack` words (1: 32 bits, 2: 64 bits), put
+/// at the end of a vector, rotated left by `shift` words and inserted into vD. NFS MW uses
+/// pack 1 shift 3 and pack 2 shift 2, then reads words 0 (and 1), which fixes this placement
+/// for them.
+pub fn vpkd3d128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
+    let (d, b) = db128(word);
+    let (kind, pack, shift) = (field(word, 18, 3), field(word, 16, 2), field(word, 6, 2));
+    let [x, y, z, w] = lanes::words(core.state.vr[b]);
+    let packed: Vec<u32> = match kind {
+        VPKD3D_D3DCOLOR => {
+            let byte = |word| biased_field(word, 0, u8::MAX as i32);
+            vec![byte(w) << 24 | byte(x) << 16 | byte(y) << 8 | byte(z)]
+        }
+        VPKD3D_NORMSHORT2 => vec![short_pair(x, y)],
+        VPKD3D_FLOAT16_2 => vec![half_pair(x, y)],
+        VPKD3D_NORMSHORT4 => vec![short_pair(x, y), short_pair(z, w)],
+        VPKD3D_FLOAT16_4 => vec![half_pair(x, y), half_pair(z, w)],
+        _ => {
+            return Err(crate::interpreter::Exit::Unimplemented {
+                mnemonic: &VPKD3D_TYPE_NAMES[kind as usize],
+                word,
+            })
+        }
+    };
+    if pack as usize != packed.len() {
+        return Err(crate::interpreter::Exit::Unimplemented {
+            mnemonic: &"vpkd3d128 pack size other than the type's",
+            word,
+        });
+    }
+    let mut value = lanes::words(core.state.vr[d]);
+    let start = 4 - packed.len();
+    for (index, packed) in packed.iter().enumerate() {
+        value[(start + index + 4 - shift as usize) % 4] = *packed;
+    }
+    core.finish_vector(d, lanes::from_words(value), Context::default())
+}
+
+static VPKD3D_TYPE_NAMES: [&str; 8] = [
+    "vpkd3d128 type 0",
+    "vpkd3d128 type 1",
+    "vpkd3d128 type 2",
+    "vpkd3d128 type 3",
+    "vpkd3d128 type 4",
+    "vpkd3d128 type 5",
+    "vpkd3d128 type 6",
+    "vpkd3d128 type 7",
+];
+
 /// Names reported for unpack types without an implementation yet
 static VUPKD3D_TYPE_NAMES: [&str; 32] = [
     "vupkd3d128 type 0",
@@ -790,6 +898,28 @@ static VUPKD3D_TYPE_NAMES: [&str; 32] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn halves_round_to_nearest_even() {
+        assert_eq!(float_to_half(1.0f32.to_bits()), 0x3C00);
+        assert_eq!(float_to_half((-2.5f32).to_bits()), 0xC100);
+        assert_eq!(float_to_half(65504.0f32.to_bits()), 0x7BFF);
+        assert_eq!(float_to_half(65520.0f32.to_bits()), 0x7C00);
+        assert_eq!(float_to_half(2f32.powi(-24).to_bits()), 0x0001);
+        assert_eq!(float_to_half(2f32.powi(-14).to_bits()), 0x0400);
+        assert_eq!(float_to_half((1.0f32 + 2f32.powi(-11)).to_bits()), 0x3C00);
+        assert_eq!(float_to_half(f32::NAN.to_bits()) & 0x7C00, 0x7C00);
+    }
+
+    #[test]
+    fn normshort4_takes_the_fields_from_three_plus_n_steps() {
+        // NFS 8245CD8C: 3.0 + n * 2^-22 for n = 32767, -32767, 0, 1 (and one out of range)
+        let biased = |n: i32| (0x4040_0000 + n) as u32;
+        assert_eq!(short_pair(biased(32767), biased(-32767)), 0x7FFF_8001);
+        assert_eq!(short_pair(biased(0), biased(1)), 0x0000_0001);
+        assert_eq!(short_pair(biased(40000), biased(-40000)), 0x7FFF_8001);
+        assert_eq!(biased_field(biased(300), 0, 255), 255);
+    }
     use crate::isa::fields::vb128;
 
     #[test]

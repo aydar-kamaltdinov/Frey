@@ -35,6 +35,11 @@ pub const BINDING_FIRST_TEXTURE: u32 = 2;
 /// Float constants of one stage; pixel shader constants follow the vertex shader's
 pub const STAGE_CONSTANTS: u32 = 256;
 pub const CONSTANT_VECTORS: u32 = 2 * STAGE_CONSTANTS;
+/// After the constants: the alpha test (x = RB_COLORCONTROL ALPHA_FUNC, 7 when disabled;
+/// y = RB_ALPHA_REF), set by the renderer per draw
+pub const ALPHA_TEST_VECTOR: u32 = CONSTANT_VECTORS;
+/// Vectors of the uniform block
+pub const UNIFORM_VECTORS: u32 = CONSTANT_VECTORS + 1;
 /// Vertex buffers (fetch constants) one shader may use
 pub const VERTEX_SLOTS: usize = 8;
 pub const PUSH_BYTES: u32 = 64;
@@ -107,6 +112,26 @@ const CONSTANT_SCALAR_FIRST: u32 = 42;
 const CONSTANT_SCALAR_LAST: u32 = 47;
 /// RETAIN_PREV: writes its operand, leaves PS unchanged
 const RETAIN_PREVIOUS: u32 = 50;
+/// MOVAs / MOVA_FLOORs: the operand rounded (to nearest / down) into the address register a0
+const MOVE_ADDRESS: u32 = 23;
+const MOVE_ADDRESS_FLOOR: u32 = 24;
+/// a0's range (AMD R600 ISA, MOVA)
+const ADDRESS_MIN: i32 = -256;
+const ADDRESS_MAX: i32 = 255;
+/// PRED_SET_INVs, PRED_SET_CLRs, PRED_SET_RESTOREs (AMD R600 ISA, same family)
+const PREDICATE_INVERT: u32 = 31;
+const PREDICATE_POP: u32 = 32;
+const PREDICATE_CLEAR: u32 = 33;
+const PREDICATE_RESTORE: u32 = 34;
+/// PRED_SETE_PUSHv .. PRED_SETGTE_PUSHv
+const PREDICATE_PUSH_FIRST: u32 = 20;
+const PREDICATE_PUSH_LAST: u32 = 23;
+/// Relative constant addressing (ALU bit 61): bit 63 makes the instruction's first constant
+/// operand c[index + a0], bit 62 its second. Derived from NFS MW's pixel shaders (ps
+/// 120d0132): after `MOVAs R1.z`, `ADD C7.x, C254.z` sets 61 and 63 (C7 is a table, C254
+/// fixed numbers), `MAX C13.x, C13.x` sets 61, 62 and 63, `MUL C13.x, C0.x` 61 and 63.
+const RELATIVE_FIRST_CONSTANT: u32 = 63;
+const RELATIVE_SECOND_CONSTANT: u32 = 62;
 
 /// Fetch destination selects
 const SELECT_ZERO: u32 = 4;
@@ -131,6 +156,8 @@ pub struct Translated {
     pub interpolants: u32,
     /// PS: color targets written
     pub colors: u32,
+    /// Constants the shader reads: its stage's highest index + 1 (indices are static)
+    pub constants: u32,
 }
 
 /// Translates `words` for `stage`. A pixel shader is built against the interpolants the
@@ -252,6 +279,8 @@ struct Builder {
     previous: Id,
     /// The predicate register (PRED_SET*, predicated instructions and clauses)
     predicate: Id,
+    /// The address register a0 (MOVA*, relative constant addressing)
+    address: Id,
     /// Texture fetch constants that are 3D / cube textures (bit per constant)
     volumes: u32,
     cubes: u32,
@@ -276,6 +305,8 @@ struct Builder {
     last_fetch: Option<(u32, u32)>,
     interpolants_written: u32,
     colors_written: u32,
+    /// Constants read: the highest index of the stage + 1
+    constants_read: u32,
     main: Id,
     /// Code of `main` after its variables (SPIR-V wants these first): (opcode, operands)
     body: Vec<(u16, Vec<u32>)>,
@@ -295,10 +326,11 @@ impl Builder {
         let registers = m.id();
         let previous = m.id();
         let predicate = m.id();
+        let address = m.id();
         let raw_position = m.id();
         let raw_point_size = m.id();
         // Constants: uniform block { vec4 c[512] }
-        let array = m.array(vec4, CONSTANT_VECTORS);
+        let array = m.array(vec4, UNIFORM_VECTORS);
         m.decorate(array, value::DECORATION_ARRAY_STRIDE, &[16]);
         let block = m.structure(&[array]);
         m.decorate(block, value::DECORATION_BLOCK, &[]);
@@ -319,6 +351,7 @@ impl Builder {
             uint,
             registers,
             previous,
+            address,
             predicate,
             volumes: 0,
             cubes: 0,
@@ -341,6 +374,7 @@ impl Builder {
             last_fetch: None,
             interpolants_written: 0,
             colors_written: 0,
+            constants_read: 0,
             main,
             body: Vec::new(),
         };
@@ -508,6 +542,44 @@ impl Builder {
         self.compute(opcode, result, &[a, b])
     }
 
+    /// The alpha test on color 0's alpha: the function's bits pass when alpha is less (1),
+    /// equal (2) or greater (4) than the reference (adreno_compare_func: LEQUAL 3, NOTEQUAL
+    /// 5, GEQUAL 6, ALWAYS 7, NEVER 0); a failing pixel is discarded.
+    fn alpha_test(&mut self) {
+        if self.colors_written & 1 == 0 {
+            return;
+        }
+        let (float, uint, vec4, boolean) = (self.float, self.uint, self.vec4, self.boolean);
+        let color = self.compute(op::LOAD, vec4, &[self.outputs[0]]);
+        let alpha = self.component(color, 3);
+        let pointer = self.m.pointer(value::STORAGE_UNIFORM, vec4);
+        let (zero, index) = (
+            self.m.int_constant(0),
+            self.m.int_constant(ALPHA_TEST_VECTOR as i32),
+        );
+        let constants = self.constants;
+        let element = self.compute(op::ACCESS_CHAIN, pointer, &[constants, zero, index]);
+        let test = self.compute(op::LOAD, vec4, &[element]);
+        let function = self.component(test, 0);
+        let function = self.compute(op::CONVERT_F_TO_U, uint, &[function]);
+        let reference = self.component(test, 1);
+        let less = self.compute(op::F_ORD_GREATER_THAN, boolean, &[reference, alpha]);
+        let equal = self.compute(op::F_ORD_EQUAL, boolean, &[alpha, reference]);
+        let greater = self.compute(op::F_ORD_GREATER_THAN, boolean, &[alpha, reference]);
+        let uint_zero = self.m.uint_constant(0);
+        let mut pass = self.m.bool_constant(false);
+        for (bit, holds) in [(1u32, less), (2, equal), (4, greater)] {
+            let mask = self.m.uint_constant(bit);
+            let masked = self.compute(op::BITWISE_AND, uint, &[function, mask]);
+            let selected = self.compute(op::I_NOT_EQUAL, boolean, &[masked, uint_zero]);
+            let both = self.compute(op::LOGICAL_AND, boolean, &[selected, holds]);
+            pass = self.compute(op::LOGICAL_OR, boolean, &[pass, both]);
+        }
+        let _ = float;
+        let fail = self.compute(op::LOGICAL_NOT, boolean, &[pass]);
+        self.kill_if(fail);
+    }
+
     /// Discards the pixel when `condition` (bool) holds.
     fn kill_if(&mut self, condition: Id) {
         let (kill, merge) = (self.m.id(), self.m.id());
@@ -534,15 +606,36 @@ impl Builder {
     }
 
     fn load_constant(&mut self, index: u32) -> Id {
-        let index = index
-            + if self.stage == Stage::Pixel {
-                STAGE_CONSTANTS
-            } else {
-                0
-            };
+        self.load_constant_at(index, false)
+    }
+
+    /// Constant `index` of the stage, plus a0 when `relative` (then any constant of the stage
+    /// may be read: all are uploaded, and the index is kept inside the stage's constants).
+    fn load_constant_at(&mut self, index: u32, relative: bool) -> Id {
+        let base = if self.stage == Stage::Pixel {
+            STAGE_CONSTANTS
+        } else {
+            0
+        };
         let pointer = self.m.pointer(value::STORAGE_UNIFORM, self.vec4);
         let zero = self.m.int_constant(0);
-        let index = self.m.int_constant(index as i32);
+        let index = if relative {
+            self.constants_read = STAGE_CONSTANTS;
+            let int = self.int;
+            let address = self.compute(op::LOAD, int, &[self.address]);
+            let offset = self.m.int_constant(index as i32);
+            let sum = self.compute(op::I_ADD, int, &[address, offset]);
+            let (low, high) = (
+                self.m.int_constant(0),
+                self.m.int_constant(STAGE_CONSTANTS as i32 - 1),
+            );
+            let clamped = self.glsl(int, glsl::S_CLAMP, &[sum, low, high]);
+            let base = self.m.int_constant(base as i32);
+            self.compute(op::I_ADD, int, &[clamped, base])
+        } else {
+            self.constants_read = self.constants_read.max(index + 1);
+            self.m.int_constant((index + base) as i32)
+        };
         let constants = self.constants;
         let element = self.compute(op::ACCESS_CHAIN, pointer, &[constants, zero, index]);
         let vec4 = self.vec4;
@@ -564,10 +657,18 @@ impl Builder {
         let raw = if source.temporary {
             self.load_register(source.index)
         } else {
-            if alu.relative_address() {
-                return Err("relative constant addressing".into());
-            }
-            self.load_constant(source.index)
+            let relative = alu.relative_address() && {
+                // The constant's place among the instruction's constant operands
+                let earlier = (1..number).filter(|&n| !alu.source(n).temporary).count();
+                match earlier {
+                    0 => alu.0.bit(RELATIVE_FIRST_CONSTANT),
+                    1 => alu.0.bit(RELATIVE_SECOND_CONSTANT),
+                    // A third constant is read by a scalar op that writes nothing
+                    // (RETAIN_PREV after a two-constant vector op): no bit for it
+                    _ => false,
+                }
+            };
+            self.load_constant_at(source.index, relative)
         };
         let mut value = self.shuffle(raw, source.channels());
         let vec4 = self.vec4;
@@ -662,7 +763,10 @@ impl Builder {
         let vector_opcode = alu.vector_opcode();
         let scalar_opcode = alu.scalar_opcode();
         let (_, source_count) = VECTOR_OPCODES[vector_opcode as usize];
-        let vector_active = alu.vector_write_mask() != 0 || matches!(vector_opcode, 24..=27);
+        // Kills and predicate pushes act without writing a register
+        let vector_active = alu.vector_write_mask() != 0
+            || matches!(vector_opcode, 24..=27)
+            || (PREDICATE_PUSH_FIRST..=PREDICATE_PUSH_LAST).contains(&vector_opcode);
         let scalar_active = scalar_opcode != SCALAR_NONE;
         // Read every source first: vector and scalar results are written together
         let src1 = if vector_active && source_count >= 1 {
@@ -811,6 +915,29 @@ impl Builder {
                 self.kill_if(any);
                 self.select_one(condition, true)
             }
+            PREDICATE_PUSH_FIRST..=PREDICATE_PUSH_LAST => {
+                // A nested condition (AMD R600 ISA, PRED_SET*_PUSH; mesa's ir2 emits it for a
+                // nested if with the counter in src1 and the condition in src2, as NFS MW's
+                // ps 3742ffc4 does): execute where the condition holds and the counter is 0,
+                // result 0; else skip, result counter + 1. X of each source.
+                let compare = [
+                    op::F_ORD_EQUAL,
+                    op::F_ORD_NOT_EQUAL,
+                    op::F_ORD_GREATER_THAN,
+                    op::F_ORD_GREATER_THAN_EQUAL,
+                ][(opcode - PREDICATE_PUSH_FIRST) as usize];
+                let (counter, condition) = (self.component(a, 0), self.component(b, 0));
+                let zero = self.fconst(0.0);
+                let one = self.fconst(1.0);
+                let holds = self.compare(compare, condition, zero, false);
+                let outermost = self.compare(op::F_ORD_EQUAL, counter, zero, false);
+                let boolean = self.boolean;
+                let execute = self.compute(op::LOGICAL_AND, boolean, &[holds, outermost]);
+                self.code(op::STORE, &[self.predicate, execute]);
+                let deeper = self.compute(op::F_ADD, float, &[counter, one]);
+                let result = self.compute(op::SELECT, float, &[execute, zero, deeper]);
+                self.splat(result)
+            }
             other => {
                 return Err(format!(
                     "vector {}",
@@ -940,6 +1067,51 @@ impl Builder {
                 let condition = self.compare(compare, a, zero, false);
                 self.code(op::STORE, &[self.predicate, condition]);
                 self.compute(op::SELECT, float, &[condition, zero, one])
+            }
+            MOVE_ADDRESS | MOVE_ADDRESS_FLOOR => {
+                let rounding = if opcode == MOVE_ADDRESS {
+                    glsl::ROUND_EVEN
+                } else {
+                    glsl::FLOOR
+                };
+                let rounded = self.glsl(float, rounding, &[a]);
+                let int = self.int;
+                let whole = self.compute(op::CONVERT_F_TO_S, int, &[rounded]);
+                let (low, high) = (
+                    self.m.int_constant(ADDRESS_MIN),
+                    self.m.int_constant(ADDRESS_MAX),
+                );
+                let address = self.glsl(int, glsl::S_CLAMP, &[whole, low, high]);
+                self.code(op::STORE, &[self.address, address]);
+                self.compute(op::CONVERT_S_TO_F, float, &[address])
+            }
+            PREDICATE_INVERT => {
+                // 1 → 0 and execute; else skip, 0 → 1, other values kept
+                let condition = self.compare(op::F_ORD_EQUAL, a, one, false);
+                self.code(op::STORE, &[self.predicate, condition]);
+                let boolean = self.boolean;
+                let was_zero = self.compute(op::F_ORD_EQUAL, boolean, &[a, zero]);
+                let skipped = self.compute(op::SELECT, float, &[was_zero, one, a]);
+                self.compute(op::SELECT, float, &[condition, zero, skipped])
+            }
+            PREDICATE_POP => {
+                // Leaves one nesting level (R600's POP with one level; NFS MW's ps 3742ffc4
+                // closes PUSH / INV with it): a counter <= 1 executes with 0, a deeper one
+                // skips with counter - 1
+                let condition = self.compare(op::F_ORD_LESS_THAN_EQUAL, a, one, false);
+                self.code(op::STORE, &[self.predicate, condition]);
+                let outer = self.compute(op::F_SUB, float, &[a, one]);
+                self.compute(op::SELECT, float, &[condition, zero, outer])
+            }
+            PREDICATE_CLEAR => {
+                let false_value = self.m.bool_constant(false);
+                self.code(op::STORE, &[self.predicate, false_value]);
+                self.fconst(f32::MAX)
+            }
+            PREDICATE_RESTORE => {
+                let condition = self.compare(op::F_ORD_EQUAL, a, zero, false);
+                self.code(op::STORE, &[self.predicate, condition]);
+                self.compute(op::SELECT, float, &[condition, zero, a])
             }
             11 => self.glsl(float, glsl::FRACT, &[a]),
             12 => self.glsl(float, glsl::TRUNC, &[a]),
@@ -1296,6 +1468,8 @@ impl Builder {
         self.epilogue();
         let epilogue = std::mem::take(&mut self.body);
         let predicate = self.predicate;
+        let (address, int) = (self.address, self.int);
+        let int_pointer = self.m.pointer(value::STORAGE_FUNCTION, int);
         let (registers, previous, raw_position, raw_point_size) = (
             self.registers,
             self.previous,
@@ -1321,6 +1495,7 @@ impl Builder {
             op::VARIABLE,
             &[bool_pointer, predicate, value::STORAGE_FUNCTION],
         );
+        m.code(op::VARIABLE, &[int_pointer, address, value::STORAGE_FUNCTION]);
         m.code(
             op::VARIABLE,
             &[vec4_pointer, raw_position, value::STORAGE_FUNCTION],
@@ -1343,6 +1518,7 @@ impl Builder {
             textures: self.samplers.iter().map(|s| s.0).collect(),
             interpolants: self.interpolants_written,
             colors: self.colors_written,
+            constants: self.constants_read,
         }
     }
 
@@ -1350,6 +1526,8 @@ impl Builder {
     fn prologue(&mut self, zero: Id, one: Id) {
         let false_value = self.m.bool_constant(false);
         self.code(op::STORE, &[self.predicate, false_value]);
+        let zero_address = self.m.int_constant(0);
+        self.code(op::STORE, &[self.address, zero_address]);
         let vec4 = self.vec4;
         let zeros = self.compute(op::COMPOSITE_CONSTRUCT, vec4, &[zero, zero, zero, zero]);
         for register in 0..REGISTERS {
@@ -1381,7 +1559,8 @@ impl Builder {
 
     /// VS: gl_Position from the raw position and the push-constant transform.
     fn epilogue(&mut self) {
-        if self.stage != Stage::Vertex {
+        if self.stage == Stage::Pixel {
+            self.alpha_test();
             return;
         }
         let (float, vec4) = (self.float, self.vec4);
@@ -1449,7 +1628,7 @@ mod tests {
 
     #[test]
     fn nfs_vertex_shader_translates_and_validates() {
-        let translated = translate(&VERTEX, Stage::Vertex, 0).unwrap();
+        let translated = translate(&VERTEX, Stage::Vertex, 0, 0, 0).unwrap();
         assert_eq!(translated.vertex_slots, vec![0]);
         assert_eq!(translated.interpolants, 1);
         validate(&translated.spirv);
@@ -1486,7 +1665,7 @@ mod tests {
             } else {
                 Stage::Vertex
             };
-            match translate(&words, stage, 0xFFFF) {
+            match translate(&words, stage, 0xFFFF, 0, 0) {
                 Ok(translated) => {
                     validate(&translated.spirv);
                     eprintln!(

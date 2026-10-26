@@ -194,6 +194,8 @@ fn random_state(random: &mut Random) -> ThreadState {
     for register in state.vr.iter_mut() {
         *register = random.vector();
     }
+    // VSCR[NJ] (bit 16) either way: vector float flushes denormals only with it set
+    state.vscr = (random.below(2) as u32) << 16;
     const FLOATS: [u64; 8] = [
         0,
         0x8000_0000_0000_0000,
@@ -479,7 +481,7 @@ fn native_instructions_match_the_interpreter() {
 }
 
 fn access_like(mnemonic: &str) -> bool {
-    mnemonic.starts_with('l') || mnemonic.starts_with("st")
+    mnemonic.starts_with('l') || mnemonic.starts_with("st") || mnemonic.starts_with("dcbz")
 }
 
 #[test]
@@ -602,7 +604,12 @@ const VECTOR_NATIVE: &[&str] = &[
     "vmrglb", "vmrglh", "vmrglw", "vmrglw128", "vupkhsb", "vupkhsb128", "vupklsb", "vupklsb128",
     "vupkhsh", "vupklsh", "vspltb", "vsplth", "vspltw", "vspltw128", "vspltisb", "vspltish",
     "vspltisw", "vspltisw128", "lvx", "lvxl", "lvx128", "lvxl128", "stvx", "stvxl", "stvx128",
-    "stvxl128", "stvewx", "stvewx128",
+    "stvxl128", "stvewx", "stvewx128", "vaddfp", "vsubfp", "vaddfp128", "vsubfp128", "vmulfp128",
+    "vmaddfp", "vmaddfp128", "vmaddcfp128", "vcfsx", "vctsxs", "lvsl", "lvsr", "lvsl128",
+    "lvsr128", "lvlx", "lvlxl", "lvrx", "lvrxl", "lvlx128", "lvlxl128", "lvrx128", "lvrxl128",
+    "vcmpequb", "vcmpequh", "vcmpequw", "vcmpgtub", "vcmpgtuh", "vcmpgtuw", "vcmpgtsb",
+    "vcmpgtsh", "vcmpgtsw", "vpermwi128", "vrlimi128", "stvlx", "stvlxl", "stvrx", "stvrxl",
+    "stvlx128", "stvlxl128", "stvrx128", "stvrxl128",
 ];
 
 /// Random words the decoder reads as `mnemonic` (any field values), found by search: the
@@ -651,6 +658,9 @@ fn vector_instructions_match_the_interpreter() {
     let decoder = crate::isa::decode::Decoder::new();
     let mut random = Random(0x7EC7_0125);
     for mnemonic in VECTOR_NATIVE {
+        if std::env::var_os("FREY_TEST_TRACE").is_some() {
+            eprintln!("vector test: {mnemonic}");
+        }
         for (iteration, word) in vector_instances(&decoder, mnemonic, &mut random, 120)
             .into_iter()
             .enumerate()
@@ -679,8 +689,25 @@ const SCALAR_NATIVE: &[&str] = &[
     "srawi", "slw", "srw", "sld", "rldicl", "rldicr", "rlwimi", "addic", "addic.", "subfic",
     "mulli", "cntlzw", "dcbt", "crand", "cror", "crxor", "crnand", "crnor", "creqv", "crandc",
     "crorc", "lfs", "lfsu", "lfd", "lfdu", "stfs", "stfsu", "stfd", "stfdu", "lfsx", "lfsux",
-    "lfdx", "stfsx", "stfsux", "stfdx",
+    "lfdx", "stfsx", "stfsux", "stfdx", "fadd", "fsub", "fmul", "fadds", "fsubs", "fmuls",
+    "fmadd", "fmadds", "fmr", "fneg", "fabs", "frsp", "fcfid", "fctiwz", "fcmpu", "fcmpo",
+    "srd", "divwu", "cmp", "cmpl", "cmpi", "cmpli", "dcbz", "mfocrf",
 ];
+
+#[test]
+fn dcbz128_matches_the_interpreter() {
+    let Some(mut pair) = Pair::new() else { return };
+    let mut random = Random(0xDCB2_128);
+    for iteration in 0..200 {
+        // dcbz128 RA,RB: dcbz with IBM bit 10 (the RT field's low bit) set
+        let (ra, rb) = (random.below(32) as u32, random.below(32) as u32);
+        let word = 0x7C20_07EC | ra << 16 | rb << 11;
+        let mut state = random_state(&mut random);
+        aim_registers(&mut state, &mut random);
+        let seed = random.next();
+        compare(&mut pair, &[word], state, seed, iteration % 4 != 0);
+    }
+}
 
 #[test]
 fn scalar_instructions_match_the_interpreter() {

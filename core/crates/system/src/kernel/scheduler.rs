@@ -51,6 +51,9 @@ pub struct GuestThread {
     pub affinity: u32,
     /// When (FILETIME) and where (the waiting call's return address) the current wait began
     pub waiting_since: Option<(u64, u32, u32)>,
+    /// A spinning thread (yields without work) is passed over until then (FILETIME) while
+    /// other threads can run: on the console they run on other hardware threads at once
+    pub backoff_until: u64,
 }
 
 impl GuestThread {
@@ -163,12 +166,22 @@ impl Scheduler {
         Ok(())
     }
 
-    /// The next runnable thread after the previous one, round-robin.
-    pub fn next_runnable(&mut self) -> Option<usize> {
+    /// Threads that could run now
+    pub fn runnable_count(&self) -> usize {
+        self.threads.iter().filter(|thread| thread.runnable()).count()
+    }
+
+    /// The next runnable thread after the previous one, round-robin; threads backing off
+    /// (`backoff_until` after `now`) only when no other can run.
+    pub fn next_runnable(&mut self, now: u64) -> Option<usize> {
         let count = self.threads.len();
-        let found = (0..count)
-            .map(|offset| (self.cursor + offset) % count)
-            .find(|&index| self.threads[index].runnable())?;
+        let order = |cursor: usize| (0..count).map(move |offset| (cursor + offset) % count);
+        let found = order(self.cursor)
+            .find(|&index| {
+                let thread = &self.threads[index];
+                thread.runnable() && thread.backoff_until <= now
+            })
+            .or_else(|| order(self.cursor).find(|&index| self.threads[index].runnable()))?;
         self.cursor = (found + 1) % count;
         Some(found)
     }

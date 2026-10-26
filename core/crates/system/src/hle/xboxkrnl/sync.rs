@@ -111,6 +111,18 @@ pub fn ke_delay_execution_thread(call: &mut Call) -> Result<Outcome, Failure> {
     if interval == 0 {
         return Ok(Outcome::Yield(status::SUCCESS as u64));
     }
+    static LOG_LONG_DELAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *LOG_LONG_DELAYS.get_or_init(|| std::env::var_os("FREY_LOG_LONG_DELAYS").is_some()) {
+        // Debugging: delays over 50 ms (relative: negative 100 ns units)
+        let value = call.memory.read_u64(interval)? as i64;
+        if value < -500_000 || value > 0 {
+            eprintln!(
+                "long delay {value} ({:.1} ms relative) lr {:08X}",
+                -value as f64 / 10_000.0,
+                call.state.lr as u32
+            );
+        }
+    }
     // A delay that is already over (Sleep(0): the interval's value is 0) gives up the rest of
     // the quantum, as on the console; returning at once let NFS MW's main thread spin whole
     // quanta of Sleep(0) (390 million calls per 100 s) while movie decoders waited their turn

@@ -47,24 +47,51 @@ fn with_context<T: Into<u64>>(
     call: &mut Call,
     change: impl FnOnce(&mut crate::kernel::audio::XmaContext) -> T,
 ) -> Result<Outcome, Failure> {
-    const NOTE: &str = "XMA: decoding is silent (input consumed at once, no output)";
-    call.kernel.note_once(NOTE);
+    call.kernel.note_once_keyed(crate::kernel::NOTE_XMA_SILENT, || {
+        "XMA: decoding is silent (input consumed at once, the output ring filled with silence)".to_string()
+    });
     let context = call.argument_u32(0);
-    let result = match call.kernel.audio.contexts.get_mut(&context) {
+    let (result, silence) = match call.kernel.audio.contexts.get_mut(&context) {
         Some(state) => {
             let result = change(state).into();
-            state.consume();
-            result
+            (result, state.consume())
         }
-        None => 0,
+        None => (0, Vec::new()),
     };
+    for (address, length) in silence {
+        for offset in (0..length).step_by(4) {
+            call.memory.write_u32(address + offset, 0)?;
+        }
+    }
     Ok(Outcome::Return(result))
 }
 
 /// XMAInitializeContext(XMA_CONTEXT*, XMA_CONTEXT_INIT*) → NTSTATUS: a fresh context
+/// XMA_CONTEXT_INIT as NFS MW fills it (825E0E8C): +0/+8 input buffers 0/1, +4/+12 their
+/// packet counts, +16 input read offset (bits), +20 output buffer, +24 its size in 256-byte
+/// blocks, +28 work buffer, +32 subframes, +36 channels - 1, +40 sample rate.
 pub fn xma_initialize_context(call: &mut Call) -> Result<Outcome, Failure> {
+    let init = call.argument_u32(1);
+    let read = |call: &mut Call, offset: u32| -> Result<u32, Failure> {
+        if init == 0 {
+            return Ok(0);
+        }
+        Ok(call.memory.read_u32(init + offset)?)
+    };
+    let input = [
+        (read(call, 0)?, read(call, 4)?),
+        (read(call, 8)?, read(call, 12)?),
+    ];
+    let input_read_offset = read(call, 16)?;
+    let (output_buffer, output_blocks) = (read(call, 20)?, read(call, 24)?);
     with_context(call, |state| {
-        *state = crate::kernel::audio::XmaContext::default();
+        *state = crate::kernel::audio::XmaContext {
+            input,
+            input_read_offset,
+            output_buffer,
+            output_blocks,
+            ..Default::default()
+        };
         status::SUCCESS
     })
 }
@@ -123,14 +150,14 @@ pub fn xma_is_output_buffer_valid(call: &mut Call) -> Result<Outcome, Failure> {
     with_context(call, |state| state.output_valid as u32)
 }
 
-/// XMAGetOutputBufferReadOffset / XMAGetOutputBufferWriteOffset(XMA_CONTEXT*): the same while
-/// nothing is decoded
+/// XMAGetOutputBufferReadOffset / XMAGetOutputBufferWriteOffset(XMA_CONTEXT*): in 256-byte
+/// blocks
 pub fn xma_get_output_buffer_read_offset(call: &mut Call) -> Result<Outcome, Failure> {
     with_context(call, |state| state.output_read_offset)
 }
 
 pub fn xma_get_output_buffer_write_offset(call: &mut Call) -> Result<Outcome, Failure> {
-    with_context(call, |state| state.output_read_offset)
+    with_context(call, |state| state.output_write_offset)
 }
 
 /// XMASetOutputBufferReadOffset(XMA_CONTEXT*, offset)

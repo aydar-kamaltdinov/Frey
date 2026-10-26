@@ -220,8 +220,8 @@ fn system_call_stops_past_the_instruction() {
 fn unimplemented_rows_name_themselves() {
     let mut interpreter = Interpreter::new();
     let mut memory = FlatMemory::new(BASE, SIZE);
-    // vpkd3d128 v0,v0,0,0,0 (D3D packing has no handler yet)
-    memory.write_u32(BASE, (6 << 26) | 0x610).unwrap();
+    // vpkd3d128 v0,v0,2,1,0 (NORMPACKED32 has no implementation yet)
+    memory.write_u32(BASE, (6 << 26) | 0x610 | (2 << 18) | (1 << 16)).unwrap();
     let mut state = ThreadState {
         pc: BASE,
         ..ThreadState::default()
@@ -231,7 +231,7 @@ fn unimplemented_rows_name_themselves() {
         matches!(
             exit,
             Some(Exit::Unimplemented {
-                mnemonic: &"vpkd3d128",
+                mnemonic: &"vpkd3d128 type 2",
                 ..
             })
         ),

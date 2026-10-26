@@ -32,7 +32,9 @@ pub struct Graphics {
     /// The vblank period (`VBLANK_TICKS`; `FREY_VBLANK_HZ` overrides it for experiments)
     pub vblank_ticks: u64,
     /// How often the command processor ended a scheduler round in each state
-    pub processor_states: std::collections::HashMap<String, u64>,
+    /// (None = idle, the ring empty)
+    pub processor_states:
+        std::collections::HashMap<Option<frey_gpu::command_processor::WaitState>, u64>,
     /// Guest address of the front buffer's texture fetch constant at the last VdSwap
     pub front_buffer_constant: Option<u32>,
     /// Interrupts handed to the title's callback, by source (vblank, command processor)

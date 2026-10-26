@@ -29,6 +29,77 @@ const SECOND: Reg = 2;
 const THIRD: Reg = 3;
 const TEMP: Reg = 4;
 const WRAPPED: Reg = 5;
+/// Non-Java flush: `FLUSH_MASK` is 0x7FFFFFFF in each lane when VSCR[NJ] is set (else 0),
+/// `SMALLEST_NORMAL` 0x00800000
+const FLUSH_MASK: Reg = 6;
+const SMALLEST_NORMAL: Reg = 7;
+
+/// VSCR[NJ] (bit 16 of the word)
+const VSCR_NON_JAVA_BIT: u32 = 16;
+
+/// Host lane i holds i (TBL indices for lvlx/lvrx: guest element 15 - i)
+static ASCENDING: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+/// TBL indices of vpermwi128 by its 8-bit control: guest word i takes source word
+/// (control >> (6 - 2i)) & 3; host word lane j is guest word 3 - j
+fn permute_words_table() -> &'static [[u8; 16]; 256] {
+    static TABLE: std::sync::OnceLock<Box<[[u8; 16]; 256]>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        Box::new(std::array::from_fn(|control| {
+            std::array::from_fn(|byte| {
+                let (lane, within) = (byte / 4, byte % 4);
+                let guest = 3 - lane;
+                let source = (control >> (6 - 2 * guest)) & 3;
+                (4 * (3 - source) + within) as u8
+            })
+        }))
+    })
+}
+
+/// vrlimi128 by (mask, rotate): TBL indices of the rotated source (guest word i takes word
+/// (i + rotate) % 4), and the byte mask of the words inserted (mask bit 3 = guest word 0)
+fn rotate_insert_table() -> &'static [[([u8; 16], [u8; 16]); 4]; 16] {
+    static TABLE: std::sync::OnceLock<Box<[[([u8; 16], [u8; 16]); 4]; 16]>> =
+        std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        Box::new(std::array::from_fn(|mask| {
+            std::array::from_fn(|rotate| {
+                let indices = std::array::from_fn(|byte| {
+                    let (lane, within) = (byte / 4, byte % 4);
+                    let source = (3 - lane + rotate) % 4;
+                    (4 * (3 - source) + within) as u8
+                });
+                let select = std::array::from_fn(|byte| {
+                    let guest = 3 - byte / 4;
+                    if mask & (0b1000 >> guest) != 0 {
+                        0xFF
+                    } else {
+                        0
+                    }
+                });
+                (indices, select)
+            })
+        }))
+    })
+}
+
+/// Integer vector compares: NEON op (operands as given or swapped) and lane size
+fn compare(mnemonic: &str) -> Option<(u32, u32)> {
+    Some(match mnemonic.trim_end_matches('.') {
+        "vcmpequb" => (simd::CMEQ, 0),
+        "vcmpequh" => (simd::CMEQ, 1),
+        "vcmpequw" => (simd::CMEQ, 2),
+        "vcmpgtub" => (simd::CMHI, 0),
+        "vcmpgtuh" => (simd::CMHI, 1),
+        "vcmpgtuw" => (simd::CMHI, 2),
+        "vcmpgtsb" => (simd::CMGT, 0),
+        "vcmpgtsh" => (simd::CMGT, 1),
+        "vcmpgtsw" => (simd::CMGT, 2),
+        _ => return None,
+    })
+}
+
+/// Host lane i holds 15 - i (lvsl/lvsr: guest element j holds j)
+static DESCENDING: [u8; 16] = [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0];
 
 /// VSCR[SAT] (AltiVec PEM 2.3.2)
 const VSCR_SATURATED: u64 = 1;
@@ -173,6 +244,32 @@ fn access(mnemonic: &str) -> Option<(bool, u32, bool)> {
     })
 }
 
+/// A single-precision lane operation and its operand order: d = op(a, b), or a fused
+/// multiply-add d = x * y + z with (x, y, z) as register indices
+enum FloatOp {
+    Binary(u32, usize, usize),
+    MultiplyAdd(usize, usize, usize),
+}
+
+/// Single-precision operations (`interpreter::vector::float`): the register fields decide
+/// the operands. VMX128 multiply-adds use VD as an operand.
+fn float_op(mnemonic: &str, word: u32) -> Option<(usize, FloatOp)> {
+    let (cd, ca, cb) = classic(word);
+    let (d, a, b) = vmx128(word);
+    Some(match mnemonic {
+        "vaddfp" => (cd, FloatOp::Binary(simd::FADD, ca, cb)),
+        "vsubfp" => (cd, FloatOp::Binary(simd::FSUB, ca, cb)),
+        "vaddfp128" => (d, FloatOp::Binary(simd::FADD, a, b)),
+        "vsubfp128" => (d, FloatOp::Binary(simd::FSUB, a, b)),
+        "vmulfp128" => (d, FloatOp::Binary(simd::FMUL, a, b)),
+        // vD = vA * vC + vB
+        "vmaddfp" => (cd, FloatOp::MultiplyAdd(ca, rc(word), cb)),
+        "vmaddfp128" => (d, FloatOp::MultiplyAdd(a, b, d)),
+        "vmaddcfp128" => (d, FloatOp::MultiplyAdd(a, d, b)),
+        _ => return None,
+    })
+}
+
 impl Emitter {
     fn load_vr(&mut self, host: Reg, register: usize) {
         self.emit(arm64::ldr_q(host, host::STATE, vr(register)));
@@ -257,6 +354,62 @@ impl Emitter {
             };
             self.emit(arm64::simd3(op, size, RESULT, TABLE, SECOND));
             self.store_vr(RESULT, d);
+            return true;
+        }
+        if let Some((op, size)) = compare(mnemonic) {
+            // All ones where true; the record form sets CR6: 8 all true, 2 none
+            self.load_vr(TABLE, a);
+            self.load_vr(SECOND, b);
+            self.emit(arm64::simd3(op, size, RESULT, TABLE, SECOND));
+            self.store_vr(RESULT, d);
+            if crate::isa::fields::bit21(word) {
+                use host::*;
+                self.emit(arm64::uminv_bytes(TEMP, RESULT));
+                self.emit(arm64::fmov_to_general(A, TEMP));
+                self.emit(arm64::umaxv_bytes(TEMP, RESULT));
+                self.emit(arm64::fmov_to_general(B, TEMP));
+                // all: min byte 0xFF; none: max byte 0
+                self.emit(arm64::cmp_imm(false, A, 0xFF));
+                self.emit(arm64::cset(C, arm64::cond::EQ));
+                self.emit(arm64::lsl(false, C, C, 3));
+                self.emit(arm64::cmp_imm(false, B, 0));
+                self.emit(arm64::cset(E, arm64::cond::EQ));
+                self.emit(arm64::add_reg(false, C, C, E, 1));
+                self.set_cr_field(6, C);
+            }
+            return true;
+        }
+        if let Some((destination, op)) = float_op(mnemonic, word) {
+            self.flush_constants();
+            match op {
+                FloatOp::Binary(op, x, y) => {
+                    self.load_vr(TABLE, x);
+                    self.load_vr(SECOND, y);
+                    self.flush(TABLE);
+                    self.flush(SECOND);
+                    self.emit(arm64::simd3(op, 0, RESULT, TABLE, SECOND));
+                    self.flush(RESULT);
+                    // NaNs in VMX operand order: vA, then vB
+                    self.nan_override(SECOND);
+                    self.nan_override(TABLE);
+                }
+                FloatOp::MultiplyAdd(x, y, z) => {
+                    self.load_vr(TABLE, x);
+                    self.load_vr(SECOND, y);
+                    self.load_vr(THIRD, z);
+                    self.flush(TABLE);
+                    self.flush(SECOND);
+                    self.flush(THIRD);
+                    self.emit(arm64::simd3(simd::ORR, 0, RESULT, THIRD, THIRD));
+                    self.emit(arm64::simd3(simd::FMLA, 0, RESULT, TABLE, SECOND));
+                    self.flush(RESULT);
+                    // NaNs in VMX operand order: the first factor, the addend, the second factor
+                    self.nan_override(SECOND);
+                    self.nan_override(THIRD);
+                    self.nan_override(TABLE);
+                }
+            }
+            self.store_vr(RESULT, destination);
             return true;
         }
         if let Some((op, size)) = pack(mnemonic) {
@@ -368,6 +521,76 @@ impl Emitter {
                 self.emit(arm64::dup_general(size, RESULT, host::A));
                 self.store_vr(RESULT, d);
             }
+            "vpermwi128" => {
+                let control = crate::isa::fields::vperm128(word) as usize;
+                self.load_vr(TABLE, b);
+                self.load_constant_vector(THIRD, &permute_words_table()[control]);
+                self.emit(arm64::tbl1(RESULT, TABLE, THIRD));
+                self.store_vr(RESULT, d);
+            }
+            "vrlimi128" => {
+                let (mask, rotate) = (ra(word) & 0xF, field(word, 6, 2) as usize);
+                let (indices, select) = &rotate_insert_table()[mask][rotate];
+                self.load_vr(TABLE, b);
+                self.load_constant_vector(THIRD, indices);
+                self.emit(arm64::tbl1(SECOND, TABLE, THIRD));
+                self.load_vr(RESULT, d);
+                self.load_constant_vector(TEMP, select);
+                // TEMP = select ? rotated : d
+                self.emit(arm64::simd3(simd::BSL, 0, TEMP, SECOND, RESULT));
+                self.store_vr(TEMP, d);
+            }
+            "stvlx" | "stvlxl" | "stvrx" | "stvrxl" | "stvlx128" | "stvlxl128" | "stvrx128"
+            | "stvrxl128" => {
+                let left = mnemonic.starts_with("stvl");
+                self.vector_shifted_store(handler, left, d, word, pc, index);
+            }
+            "vcfsx" => {
+                // Signed words / 2^UIMM (exact to single, as SCVTF's fixed point)
+                let scale = ra(word) as u32;
+                self.load_vr(TABLE, b);
+                self.emit(arm64::scvtf_vector(RESULT, TABLE, scale));
+                self.store_vr(RESULT, d);
+            }
+            "vctsxs" => {
+                // Floats × 2^UIMM truncated and saturated (FCVTZS; NaN gives 0); VSCR[SAT]
+                // where the value is NaN or outside [-2^31, 2^31) before scaling back
+                let scale = ra(word) as u32;
+                self.load_vr(TABLE, b);
+                self.emit(arm64::fcvtzs_vector(RESULT, TABLE, scale));
+                let limit = ((127 + 31 - scale) << 23) as u64;
+                self.asm.load_constant(false, host::A, limit);
+                self.emit(arm64::dup_general(2, SECOND, host::A));
+                self.asm.load_constant(false, host::A, limit | 1 << 31);
+                self.emit(arm64::dup_general(2, THIRD, host::A));
+                // In range: x >= -2^(31-s) and 2^(31-s) > x
+                self.emit(arm64::simd3(simd::FCMGE, 0, TEMP, TABLE, THIRD));
+                self.emit(arm64::simd3(simd::FCMGT, 0, WRAPPED, SECOND, TABLE));
+                self.emit(arm64::simd3(simd::AND, 0, WRAPPED, WRAPPED, TEMP));
+                self.emit(arm64::simd2(simd::NOT, 0, WRAPPED, WRAPPED));
+                self.store_vr(RESULT, d);
+                self.saturated_if_nonzero();
+            }
+            "lvsl" | "lvsr" | "lvsl128" | "lvsr128" => {
+                // Guest element j: sh + j (lvsl) or 16 - sh + j (lvsr); host lane i is
+                // element 15 - i: DESCENDING + the splatted base
+                use host::*;
+                self.effective_address(super::Form::Indexed, word);
+                self.emit(arm64::ubfx(false, A, ADDRESS, 0, 4));
+                if mnemonic.starts_with("lvsr") {
+                    self.asm.load_constant(false, B, 16);
+                    self.emit(arm64::sub_reg(false, A, B, A));
+                }
+                self.emit(arm64::dup_general(0, SECOND, A));
+                self.load_constant_vector(TABLE, &DESCENDING);
+                self.emit(arm64::simd3(simd::ADD, 0, RESULT, TABLE, SECOND));
+                self.store_vr(RESULT, d);
+            }
+            "lvlx" | "lvlxl" | "lvrx" | "lvrxl" | "lvlx128" | "lvlxl128" | "lvrx128"
+            | "lvrxl128" => {
+                let left = mnemonic.starts_with("lvl");
+                self.vector_shifted_load(handler, left, d, word, pc, index);
+            }
             _ => match access(mnemonic) {
                 Some((store, bytes, wide_field)) => {
                     let register = if wide_field { vd128(word) as usize } else { rt(word) };
@@ -397,6 +620,178 @@ impl Emitter {
         let word = arm64::sign_extend_long(upper, size, d, n);
         // UXTL is USHLL: the U bit (29) set
         self.emit(if signed { word } else { word | 1 << 29 });
+    }
+
+    /// `FLUSH_MASK` and `SMALLEST_NORMAL` for `flush` (VSCR[NJ] read now: mtvscr may change it)
+    fn flush_constants(&mut self) {
+        use host::*;
+        self.emit(arm64::ldr_w(A, STATE, vscr()));
+        self.emit(arm64::ubfx(false, A, A, VSCR_NON_JAVA_BIT, 1));
+        // 0 or all ones, then the magnitude bits
+        self.emit(arm64::sub_reg(false, A, 31, A));
+        self.asm.load_constant(false, B, 0x7FFF_FFFF);
+        self.emit(arm64::logic_reg(false, arm64::Logic::And, false, A, A, B));
+        self.emit(arm64::dup_general(2, FLUSH_MASK, A));
+        self.asm.load_constant(false, A, 0x0080_0000);
+        self.emit(arm64::dup_general(2, SMALLEST_NORMAL, A));
+    }
+
+    /// Non-Java mode: denormal lanes of `v` become zero of their sign (clobbers TEMP)
+    fn flush(&mut self, v: Reg) {
+        // |v| bits below the smallest normal (zero included: unchanged by clearing)
+        self.emit(arm64::simd3(simd::AND, 0, TEMP, v, FLUSH_MASK));
+        self.emit(arm64::simd3(simd::CMHI, 2, TEMP, SMALLEST_NORMAL, TEMP));
+        self.emit(arm64::simd3(simd::AND, 0, TEMP, TEMP, FLUSH_MASK));
+        self.emit(arm64::simd3(simd::BIC, 0, v, v, TEMP));
+    }
+
+    /// RESULT = v quieted in the lanes where `v` is a NaN (applied from the lowest-priority
+    /// operand up, so the first NaN in operand order wins; clobbers v, TEMP, WRAPPED)
+    fn nan_override(&mut self, v: Reg) {
+        // TEMP = lanes that are NaN (not equal to themselves)
+        self.emit(arm64::simd3(simd::FCMEQ, 0, TEMP, v, v));
+        self.emit(arm64::simd2(simd::NOT, 0, TEMP, TEMP));
+        self.asm.load_constant(false, host::A, 0x0040_0000);
+        self.emit(arm64::dup_general(2, WRAPPED, host::A));
+        self.emit(arm64::simd3(simd::ORR, 0, v, v, WRAPPED));
+        self.emit(arm64::simd3(simd::BSL, 0, TEMP, v, RESULT));
+        self.emit(arm64::simd3(simd::ORR, 0, RESULT, TEMP, TEMP));
+    }
+
+    /// Loads a 16-byte table into `v` (its address as a constant; clobbers CONSTANT only, so
+    /// the address registers of an access stay intact).
+    fn load_constant_vector(&mut self, v: Reg, bytes: &'static [u8; 16]) {
+        self.asm
+            .load_constant(true, host::CONSTANT, bytes.as_ptr() as u64);
+        self.emit(arm64::ldr_q(v, host::CONSTANT, 0));
+    }
+
+    /// lvlx / lvrx: the aligned 16 bytes holding the address, shifted by its offset sh
+    /// (`interpreter::vector::load_store`). With host lane i = guest element 15 - i of the
+    /// loaded block, result lane i is block lane i - sh (lvlx) or i + 16 - sh (lvrx); TBL
+    /// gives 0 for indices past 15 (the zero fill).
+    fn vector_shifted_load(
+        &mut self,
+        handler: u64,
+        left: bool,
+        register: usize,
+        word: u32,
+        pc: u32,
+        index: usize,
+    ) {
+        use host::*;
+        if !self.fast {
+            self.fallback_handler(handler, word, pc, index);
+            return;
+        }
+        self.effective_address(super::Form::Indexed, word);
+        self.emit(arm64::ubfx(false, VALUE, ADDRESS, 0, 4));
+        self.emit(arm64::lsr(false, ADDRESS, ADDRESS, 4));
+        self.emit(arm64::lsl(false, ADDRESS, ADDRESS, 4));
+        let entry = self.asm.label();
+        let join = self.asm.label();
+        self.emit(arm64::lsr(false, A, ADDRESS, PAGE_SHIFT));
+        self.emit(arm64::load_store_register(4, true, B, PAGES, A, true));
+        self.asm.compare_zero_to(B, false, false, entry);
+        self.emit(arm64::ubfx(false, C, ADDRESS, 0, PAGE_SHIFT));
+        self.emit(arm64::sub_imm(false, B, B, 1));
+        self.emit(arm64::add_reg(true, B, C, B, PAGE_SHIFT));
+        self.emit(arm64::ldr_q_reg(TABLE, PHYSICAL, B));
+        self.reverse_vector(TABLE);
+        if left {
+            // i - sh
+            self.emit(arm64::dup_general(0, SECOND, VALUE));
+            self.load_constant_vector(THIRD, &ASCENDING);
+            self.emit(arm64::simd3(simd::SUB, 0, THIRD, THIRD, SECOND));
+        } else {
+            // i + 16 - sh
+            self.asm.load_constant(false, A, 16);
+            self.emit(arm64::sub_reg(false, A, A, VALUE));
+            self.emit(arm64::dup_general(0, SECOND, A));
+            self.load_constant_vector(THIRD, &ASCENDING);
+            self.emit(arm64::simd3(simd::ADD, 0, THIRD, THIRD, SECOND));
+        }
+        self.emit(arm64::tbl1(RESULT, TABLE, THIRD));
+        self.store_vr(RESULT, register);
+        self.asm.bind(join);
+        self.slow.push(Slow::Handler {
+            entry,
+            join,
+            handler,
+            word,
+            pc,
+            index,
+        });
+    }
+
+    /// stvlx / stvrx: the register's bytes from the start (stvlx: to the address's block
+    /// end) or its end (stvrx: the block's bytes before the address), merged into the aligned
+    /// block by a byte mask. With host lane i = guest element 15 - i: block lane i takes
+    /// register lane i + sh (stvlx, where i < 16 - sh) or i + sh - 16 (stvrx, where
+    /// i >= 16 - sh).
+    fn vector_shifted_store(
+        &mut self,
+        handler: u64,
+        left: bool,
+        register: usize,
+        word: u32,
+        pc: u32,
+        index: usize,
+    ) {
+        use host::*;
+        if !self.fast {
+            self.fallback_handler(handler, word, pc, index);
+            return;
+        }
+        self.effective_address(super::Form::Indexed, word);
+        self.emit(arm64::ubfx(false, VALUE, ADDRESS, 0, 4));
+        self.emit(arm64::lsr(false, ADDRESS, ADDRESS, 4));
+        self.emit(arm64::lsl(false, ADDRESS, ADDRESS, 4));
+        let entry = self.asm.label();
+        let join = self.asm.label();
+        self.emit(arm64::lsr(false, A, ADDRESS, PAGE_SHIFT));
+        self.emit(arm64::load_store_register(4, true, B, PAGES, A, true));
+        self.asm.compare_zero_to(B, false, false, entry);
+        self.emit(arm64::ubfx(false, C, ADDRESS, 0, PAGE_SHIFT));
+        self.emit(arm64::sub_imm(false, B, B, 1));
+        self.emit(arm64::load_store_register(1, true, D, CODE_PAGES, B, false));
+        self.asm.compare_zero_to(D, false, true, entry);
+        self.emit(arm64::add_reg(true, B, C, B, PAGE_SHIFT));
+        // The block in register order
+        self.emit(arm64::ldr_q_reg(WRAPPED, PHYSICAL, B));
+        self.reverse_vector(WRAPPED);
+        self.load_vr(TABLE, register);
+        self.load_constant_vector(THIRD, &ASCENDING);
+        // TBL indices: lane + sh (- 16 for stvrx)
+        self.emit(arm64::dup_general(0, SECOND, VALUE));
+        self.emit(arm64::simd3(simd::ADD, 0, SECOND, THIRD, SECOND));
+        if !left {
+            self.emit(arm64::movi(0, TEMP, 16));
+            self.emit(arm64::simd3(simd::SUB, 0, SECOND, SECOND, TEMP));
+        }
+        self.emit(arm64::tbl1(RESULT, TABLE, SECOND));
+        // Mask: lanes i < 16 - sh (stvlx) or i >= 16 - sh (stvrx)
+        self.asm.load_constant(false, A, 16);
+        self.emit(arm64::sub_reg(false, A, A, VALUE));
+        self.emit(arm64::dup_general(0, TEMP, A));
+        if left {
+            self.emit(arm64::simd3(simd::CMHI, 0, TEMP, TEMP, THIRD));
+        } else {
+            self.emit(arm64::simd3(simd::CMHI, 0, TEMP, TEMP, THIRD));
+            self.emit(arm64::simd2(simd::NOT, 0, TEMP, TEMP));
+        }
+        self.emit(arm64::simd3(simd::BSL, 0, TEMP, RESULT, WRAPPED));
+        self.reverse_vector(TEMP);
+        self.emit(arm64::str_q_reg(TEMP, PHYSICAL, B));
+        self.asm.bind(join);
+        self.slow.push(Slow::Handler {
+            entry,
+            join,
+            handler,
+            word,
+            pc,
+            index,
+        });
     }
 
     /// lvx/stvx (aligned 16 bytes) and stvewx (the word element at the address).

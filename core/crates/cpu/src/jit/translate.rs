@@ -30,6 +30,7 @@ use crate::isa::fields::{
 use crate::state::ThreadState;
 use std::mem::offset_of;
 
+mod float;
 mod vector;
 
 pub const MAX_BLOCK_INSTRUCTIONS: usize = 64;
@@ -609,6 +610,28 @@ impl Emitter {
                     self.record(A);
                 }
             }
+            "cmpi" | "cmpli" | "cmp" | "cmpl" if word & COMPARE_DOUBLEWORD != 0 => {
+                // L = 1: the whole doublewords
+                let signed = matches!(decoded.mnemonic, "cmpi" | "cmp");
+                self.load_gpr(A, ra(word));
+                match decoded.mnemonic {
+                    "cmpi" => self.asm.load_constant(true, B, simm16(word) as u64),
+                    "cmpli" => self.asm.load_constant(true, B, uimm16(word)),
+                    _ => self.load_gpr(B, rb(word)),
+                }
+                self.emit(arm64::cmp_reg(true, A, B));
+                self.compare_field(crfd(word), signed);
+            }
+            "divwu" if !oe => {
+                // A zero divisor gives 0 (the interpreter's choice; UDIV's too)
+                self.load_gpr_word(A, ra(word));
+                self.load_gpr_word(B, rb(word));
+                self.emit(arm64::udiv(false, A, A, B));
+                self.store_gpr(A, rt(word));
+                if rc {
+                    self.record(A);
+                }
+            }
             "cmpi" | "cmpli" | "cmp" | "cmpl" if word & COMPARE_DOUBLEWORD == 0 => {
                 let signed = matches!(decoded.mnemonic, "cmpi" | "cmp");
                 self.load_gpr_word(A, ra(word));
@@ -659,11 +682,15 @@ impl Emitter {
                     self.record(A);
                 }
             }
-            "sld" => {
+            "sld" | "srd" => {
                 // Amounts 64-127 give zero
                 self.load_gpr(A, rt(word));
                 self.load_gpr(B, rb(word));
-                self.emit(arm64::lslv(A, A, B));
+                if decoded.mnemonic == "sld" {
+                    self.emit(arm64::lslv(A, A, B));
+                } else {
+                    self.emit(arm64::lsrv(A, A, B));
+                }
                 self.emit(arm64::ubfx(false, C, B, 6, 1));
                 self.emit(arm64::cmp_imm(false, C, 0));
                 self.emit(arm64::csel(true, A, A, ZR, cond::EQ));
@@ -743,6 +770,21 @@ impl Emitter {
             }
             // Cache hints
             "dcbt" | "dcbtst" => {}
+            "dcbz" | "dcbz128" => {
+                let bytes = if decoded.mnemonic == "dcbz" { 32 } else { 128 };
+                self.zero_block(decoded.handler, bytes, word, pc, index);
+            }
+            "mfocrf" => {
+                // The selected fields of CR, the others zero (the interpreter's choice)
+                let fxm = field(word, 12, 8);
+                let mask = (0..8)
+                    .filter(|field| fxm & (0x80 >> field) != 0)
+                    .fold(0u32, |mask, field| mask | (0xF000_0000 >> (field * 4)));
+                self.emit(arm64::ldr_w(A, STATE, cr()));
+                self.asm.load_constant(false, B, mask as u64);
+                self.emit(arm64::logic_reg(false, Logic::And, false, A, A, B));
+                self.store_gpr(A, rt(word));
+            }
             "crand" | "cror" | "crxor" | "crnand" | "crnor" | "creqv" | "crandc" | "crorc" => {
                 // CR bit i (IBM numbering) is bit 31 - i of the register
                 let (target, a, b) = (field(word, 21, 5), field(word, 16, 5), field(word, 11, 5));
@@ -799,7 +841,9 @@ impl Emitter {
                 }
                 Some(access) => self.memory_access(access, word, pc, index),
                 None => {
-                    if !self.vector(decoded.handler, mnemonic, word, pc, index) {
+                    let native = (!rc && self.scalar_float(mnemonic, word))
+                        || self.vector(decoded.handler, mnemonic, word, pc, index);
+                    if !native {
                         self.fallback(decoded, word, pc, index);
                     }
                 }
@@ -912,6 +956,43 @@ impl Emitter {
                 }
             }
         }
+    }
+
+    /// dcbz / dcbz128: the aligned 32 / 128 bytes holding the address are zeroed (never across
+    /// a page); pages with code and unmapped ones go to the interpreter's handler.
+    fn zero_block(&mut self, handler: u64, bytes: u32, word: u32, pc: u32, index: usize) {
+        use host::*;
+        if !self.fast {
+            self.fallback_handler(handler, word, pc, index);
+            return;
+        }
+        self.effective_address(Form::Indexed, word);
+        self.emit(arm64::lsr(false, ADDRESS, ADDRESS, bytes.trailing_zeros()));
+        self.emit(arm64::lsl(false, ADDRESS, ADDRESS, bytes.trailing_zeros()));
+        let entry = self.asm.label();
+        let join = self.asm.label();
+        self.emit(arm64::lsr(false, A, ADDRESS, PAGE_SHIFT));
+        self.emit(arm64::load_store_register(4, true, B, PAGES, A, true));
+        self.asm.compare_zero_to(B, false, false, entry);
+        self.emit(arm64::ubfx(false, C, ADDRESS, 0, PAGE_SHIFT));
+        self.emit(arm64::sub_imm(false, B, B, 1));
+        self.emit(arm64::load_store_register(1, true, D, CODE_PAGES, B, false));
+        self.asm.compare_zero_to(D, false, true, entry);
+        self.emit(arm64::add_reg(true, B, C, B, PAGE_SHIFT));
+        self.emit(arm64::add_reg(true, B, PHYSICAL, B, 0));
+        self.emit(arm64::movi(0, 0, 0));
+        for offset in (0..bytes).step_by(16) {
+            self.emit(arm64::str_q(0, B, offset));
+        }
+        self.asm.bind(join);
+        self.slow.push(Slow::Handler {
+            entry,
+            join,
+            handler,
+            word,
+            pc,
+            index,
+        });
     }
 
     fn memory_access(&mut self, access: Access, word: u32, pc: u32, index: usize) {

@@ -5,7 +5,7 @@
 //! renderer's debugging switches (FREY_SKIP_SHADER, FREY_LOG_DRAW_STATE, FREY_DUMP_DRAW, …)
 //! work as in frey-run; FREY_REPLAY_FRAMES=<dir> also saves every frame;
 //! FREY_RENDER_LOG_FILE=<file> writes the renderer's log lines; FREY_DUMP_RESOLVES=<dir> saves
-//! every resolve output at the end.
+//! every resolve output at the end; FREY_REPLAY_REPEAT=<n> replays it n more times.
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
@@ -15,6 +15,7 @@ use frey_gpu::renderer::{Draw, Renderer};
 use frey_gpu::replay::{Call, Replay};
 
 fn save(renderer: &mut dyn Renderer, path: &str) -> bool {
+    renderer.finish();
     let Some((width, height, rgba)) = renderer.latest_frame() else {
         return false;
     };
@@ -45,12 +46,28 @@ fn main() -> ExitCode {
     if let Some(directory) = &frames_dir {
         let _ = std::fs::create_dir_all(directory);
     }
+    // FREY_REPLAY_REPEAT=n: the recording n more times on the same renderer (profiling)
+    let mut repeats: u32 = std::env::var("FREY_REPLAY_REPEAT")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
     let started = Instant::now();
     let (mut draws, mut frames) = (0u64, 0u32);
     let mut dropped: BTreeMap<String, u64> = BTreeMap::new();
     loop {
         let call = match replay.next() {
             Ok(Some(call)) => call,
+            Ok(None) if repeats > 0 => {
+                repeats -= 1;
+                match Replay::open(recording) {
+                    Ok(again) => replay = again,
+                    Err(error) => {
+                        eprintln!("{recording}: {error}");
+                        break;
+                    }
+                }
+                continue;
+            }
             Ok(None) => break,
             Err(error) => {
                 eprintln!("{recording}: {error}");
@@ -72,6 +89,8 @@ fn main() -> ExitCode {
                     payload: &payload,
                     vertex_shader: &vertex_shader,
                     pixel_shader: &pixel_shader,
+                    vertex_hash: frey_gpu::renderer::shader_hash(&vertex_shader),
+                    pixel_hash: frey_gpu::renderer::shader_hash(&pixel_shader),
                 };
                 if let Err(reason) = renderer.draw(&mut replay.bus, &draw) {
                     *dropped.entry(reason).or_default() += 1;

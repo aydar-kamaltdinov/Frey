@@ -33,6 +33,11 @@ const WAIT_MEMORY_SPACE: u32 = 1 << 4;
 const COND_WRITE_MEMORY: u32 = 1 << 8;
 /// Memory addresses in packets carry an endian-swap mode in their low two bits
 const ADDRESS_MASK: u32 = PHYSICAL_MASK & !0x3;
+/// RB_SAMPLE_COUNT_ADDR (NFS writes it before each ZPASS_DONE event write)
+const RB_SAMPLE_COUNT_ADDR: u32 = 0x2325;
+/// Occlusion counter entries and the samples a draw counts for (see EVENT_WRITE_ZPD)
+const SAMPLE_COUNT_ENTRIES: u32 = 4;
+const SAMPLES_PER_DRAW: u32 = 1024;
 /// IM_LOAD shader types
 const SHADER_VERTEX: u32 = 0;
 const SHADER_PIXEL: u32 = 1;
@@ -90,6 +95,33 @@ impl Default for Statistics {
     }
 }
 
+/// A WAIT_REG_MEM the command processor is stopped on: memory or register `address & mask`
+/// read as `value`, compared by `function` with `reference`
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WaitState {
+    pub memory: bool,
+    pub address: u32,
+    pub mask: u32,
+    pub value: u32,
+    pub function: u32,
+    pub reference: u32,
+}
+
+impl std::fmt::Display for WaitState {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "{} {:#x} & {:#x} = {:#x}, function {} reference {:#x}",
+            if self.memory { "memory" } else { "register" },
+            self.address,
+            self.mask,
+            self.value,
+            self.function,
+            self.reference
+        )
+    }
+}
+
 #[derive(Default)]
 pub struct CommandProcessor {
     /// Executes draws (the Vulkan renderer); None counts and drops them
@@ -101,6 +133,9 @@ pub struct CommandProcessor {
     /// Last loaded shader microcode
     pub vertex_shader: Vec<u32>,
     pub pixel_shader: Vec<u32>,
+    /// Hashes of the loaded shaders' words (as shader dump names), made once per load
+    pub vertex_shader_hash: u64,
+    pub pixel_shader_hash: u64,
     /// Every distinct shader loaded so far, for listings: (pixel, words) by hash
     pub loaded_shaders: std::collections::HashMap<u64, (bool, Vec<u32>)>,
     /// CP interrupts raised since the last `take_interrupts`
@@ -123,7 +158,7 @@ pub struct CommandProcessor {
     /// VdSwap markers seen: the frame number in draw logs
     pub frames: u64,
     /// The WAIT_REG_MEM the processor is stopped on, for reports
-    pub waiting_on: Option<String>,
+    pub waiting_on: Option<WaitState>,
     /// Where that packet is: stream base, its size in dwords, packet index, ring (wraps)
     pub waiting_at: Option<(u32, u32, u32, bool)>,
     payload: Vec<u32>,
@@ -418,19 +453,14 @@ impl CommandProcessor {
                 let info = p(0, &payload);
                 let value = Self::poll(bus, info, p(1, &payload)) & p(3, &payload);
                 proceed = compare(info & WAIT_FUNCTION_MASK, value, p(2, &payload));
-                self.waiting_on = (!proceed).then(|| {
-                    let space = if info & WAIT_MEMORY_SPACE != 0 {
-                        "memory"
-                    } else {
-                        "register"
-                    };
-                    format!(
-                        "{space} {:#x} & {:#x} = {value:#x}, function {} reference {:#x}",
-                        p(1, &payload),
-                        p(3, &payload),
-                        info & WAIT_FUNCTION_MASK,
-                        p(2, &payload)
-                    )
+                // A plain value (no text built on every poll: the processor polls each turn)
+                self.waiting_on = (!proceed).then(|| WaitState {
+                    memory: info & WAIT_MEMORY_SPACE != 0,
+                    address: p(1, &payload),
+                    mask: p(3, &payload),
+                    value,
+                    function: info & WAIT_FUNCTION_MASK,
+                    reference: p(2, &payload),
                 });
             }
             REG_RMW => {
@@ -464,8 +494,25 @@ impl CommandProcessor {
             EVENT_WRITE_SHD => {
                 bus.write_physical(p(1, &payload) & ADDRESS_MASK, p(2, &payload));
             }
-            EVENT_WRITE_CFL | EVENT_WRITE_ZPD => {
+            EVENT_WRITE_CFL => {
                 self.warn(format!("pm4: event write {opcode:#x} has no effect yet"));
+            }
+            EVENT_WRITE_ZPD => {
+                // ZPASS_DONE: the sample counter goes to RB_SAMPLE_COUNT_ADDR, four 8-byte
+                // entries of two little-endian words. Layout from NFS MW's D3D query code: it
+                // fills the words at +0, +8, +16, +24 of the end block with 0xFFFFFEED and
+                // waits until all are overwritten (8258FA4C), then sums (w16 + w20) of the
+                // end block minus the same of the begin block 0x20 bytes on (8258FAB4).
+                // Approximation: no real sample count yet; the counter grows by
+                // SAMPLES_PER_DRAW a draw, so a query is visible when anything was drawn
+                // between its begin and end.
+                self.warn("pm4: occlusion query counts draws, not samples (approximation)");
+                let address = bus.registers().get(RB_SAMPLE_COUNT_ADDR) & ADDRESS_MASK;
+                let counter = (self.statistics.draws as u32).wrapping_mul(SAMPLES_PER_DRAW);
+                for entry in 0..SAMPLE_COUNT_ENTRIES {
+                    bus.write_physical(address + 8 * entry, counter.swap_bytes());
+                    bus.write_physical(address + 8 * entry + 4, 0);
+                }
             }
             SET_CONSTANT => {
                 let target = p(0, &payload);
@@ -554,6 +601,8 @@ impl CommandProcessor {
             payload: rest,
             vertex_shader: &self.vertex_shader,
             pixel_shader: &self.pixel_shader,
+            vertex_hash: self.vertex_shader_hash,
+            pixel_hash: self.pixel_shader_hash,
         };
         if let Err(reason) = renderer.draw(bus, &draw) {
             self.warn(format!("draw dropped: {reason}"));
@@ -610,17 +659,15 @@ impl CommandProcessor {
     }
 
     fn store_shader(&mut self, kind: u32, words: Vec<u32>) {
+        let hash = crate::renderer::shader_hash(&words);
         if kind == SHADER_VERTEX || kind == SHADER_PIXEL {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            words.hash(&mut hasher);
             self.loaded_shaders
-                .entry(hasher.finish())
+                .entry(hash)
                 .or_insert_with(|| (kind == SHADER_PIXEL, words.clone()));
         }
         match kind {
-            SHADER_VERTEX => self.vertex_shader = words,
-            SHADER_PIXEL => self.pixel_shader = words,
+            SHADER_VERTEX => (self.vertex_shader, self.vertex_shader_hash) = (words, hash),
+            SHADER_PIXEL => (self.pixel_shader, self.pixel_shader_hash) = (words, hash),
             other => self.warn(format!("pm4: IM_LOAD shader type {other}")),
         }
     }

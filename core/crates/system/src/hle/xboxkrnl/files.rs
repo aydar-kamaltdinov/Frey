@@ -16,10 +16,15 @@ const ATTRIBUTES_NAME: u32 = 0x4;
 const IO_STATUS: u32 = 0x0;
 const IO_INFORMATION: u32 = 0x4;
 /// IO_STATUS_BLOCK.Information after a successful open
+const FILE_SUPERSEDED: u32 = 0;
 const FILE_OPENED: u32 = 1;
+const FILE_CREATED: u32 = 2;
+const FILE_OVERWRITTEN: u32 = 3;
+const FILE_SUPERSEDE: u32 = 0;
 /// Create dispositions that create a missing file
 const FILE_CREATE: u32 = 2;
 const FILE_OPEN_IF: u32 = 3;
+const FILE_OVERWRITE: u32 = 4;
 const FILE_OVERWRITE_IF: u32 = 5;
 /// Create options
 const FILE_DIRECTORY_FILE: u32 = 0x1;
@@ -73,8 +78,8 @@ fn object_path(call: &mut Call, attributes: u32) -> Result<(String, Option<Resol
             .handles
             .object(root)
             .and_then(|object| call.kernel.files.open.get(&object))
-            .map(|file| (file.volume.clone(), file.path.clone()));
-        let Some((volume, base)) = base else {
+            .map(|file| (file.volume.clone(), file.path.clone(), file.content.clone()));
+        let Some((volume, base, content)) = base else {
             // Not a directory we opened (an object directory pseudo-handle): the name is absolute
             let resolved = call.kernel.files.resolve(&name);
             return Ok((format!("{name} (root {root:08X})"), resolved));
@@ -86,7 +91,14 @@ fn object_path(call: &mut Call, attributes: u32) -> Result<(String, Option<Resol
             .copied()
             .collect::<Vec<_>>()
             .join("/");
-        return Ok((name, Some(Resolved { volume, path })));
+        return Ok((
+            name,
+            Some(Resolved {
+                volume,
+                path,
+                content,
+            }),
+        ));
     }
     let resolved = call.kernel.files.resolve(&name);
     Ok((name, resolved))
@@ -101,11 +113,57 @@ fn open(
     options: u32,
 ) -> Result<Outcome, Failure> {
     let (name, resolved) = object_path(call, attributes)?;
-    let opened = resolved
+    let mut opened = resolved
         .as_ref()
         .and_then(|resolved| FileSystem::open_node(resolved).map(|(node, _)| node));
+    // Content packages are writable: files and directories are created there
+    let mut information = FILE_OPENED;
+    let mut collision = false;
+    let mut writable = None;
+    if let Some(Resolved {
+        path,
+        content: Some(package),
+        ..
+    }) = &resolved
+    {
+        let creates = matches!(
+            disposition,
+            FILE_SUPERSEDE | FILE_CREATE | FILE_OPEN_IF | FILE_OVERWRITE_IF
+        );
+        match &opened {
+            None if creates && options & FILE_DIRECTORY_FILE != 0 => {
+                package.create_directory(path);
+                opened = Some(Node::Directory);
+                information = FILE_CREATED;
+            }
+            None if creates => {
+                let file = package.create(path, false);
+                opened = Some(Node::File(file.clone()));
+                writable = Some(file);
+                information = FILE_CREATED;
+            }
+            Some(_) if disposition == FILE_CREATE => collision = true,
+            Some(Node::File(_)) => {
+                writable = package.file(path);
+                let truncate = matches!(
+                    disposition,
+                    FILE_SUPERSEDE | FILE_OVERWRITE | FILE_OVERWRITE_IF
+                );
+                if let (true, Some(file)) = (truncate, &writable) {
+                    file.set_len(0);
+                    information = if disposition == FILE_SUPERSEDE {
+                        FILE_SUPERSEDED
+                    } else {
+                        FILE_OVERWRITTEN
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
     let result = match (&resolved, opened) {
         (None, _) => Err(status::OBJECT_PATH_NOT_FOUND),
+        (Some(_), Some(_)) if collision => Err(status::OBJECT_NAME_COLLISION),
         (Some(_), None)
             if matches!(disposition, FILE_CREATE | FILE_OPEN_IF | FILE_OVERWRITE_IF) =>
         {
@@ -127,6 +185,8 @@ fn open(
                 object,
                 OpenFile {
                     volume: resolved.volume.clone(),
+                    content: resolved.content.clone(),
+                    writable,
                     path: resolved.path.clone(),
                     node,
                     position: 0,
@@ -135,7 +195,7 @@ fn open(
             );
             let handle = call.kernel.handles.insert(object);
             call.memory.write_u32(handle_out, handle)?;
-            call.write_io_status(io_status, status::SUCCESS, FILE_OPENED)?;
+            call.write_io_status(io_status, status::SUCCESS, information)?;
             status::SUCCESS
         }
         Err(code) => {
@@ -241,9 +301,57 @@ pub fn nt_read_file(call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(status::SUCCESS as u64))
 }
 
+/// NtWriteFile(handle, event, APC routine, APC context, io status, buffer, length,
+/// PLARGE_INTEGER offset): files of content packages only (the disc is read-only)
+pub fn nt_write_file(call: &mut Call) -> Result<Outcome, Failure> {
+    let handle = call.argument_u32(0);
+    let event = call.argument_u32(1);
+    let routine = call.argument_u32(2);
+    let io_status = call.argument_u32(4);
+    let buffer = call.argument_u32(5);
+    let length = call.argument_u32(6);
+    let offset_pointer = call.argument_u32(7);
+    if routine != 0 {
+        return Err(Failure::Unsupported(format!(
+            "write completion APC {routine:08X}"
+        )));
+    }
+    let offset = if offset_pointer != 0 {
+        Some(call.memory.read_u64(offset_pointer)?)
+    } else {
+        None
+    };
+    let mut bytes = Vec::with_capacity(length as usize);
+    for index in 0..length {
+        bytes.push(call.memory.read_u8(buffer + index)?);
+    }
+    let Some(file) = open_file(call, handle) else {
+        return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
+    };
+    let Some(writable) = file.writable.clone() else {
+        return Ok(Outcome::Return(status::MEDIA_WRITE_PROTECTED as u64));
+    };
+    let position = offset.unwrap_or(file.position);
+    writable.write_at(position, &bytes);
+    file.position = position + length as u64;
+    let note = format!("write {:?} at {position:#x} length {length:#x}", file.path);
+    call.kernel.files.log.push(note);
+    call.write_io_status(io_status, status::SUCCESS, length)?;
+    if event != 0 {
+        if let Some(object) = call.kernel.handles.object(event) {
+            crate::kernel::objects::set_signal_state(call.memory, object, 1)?;
+        }
+    }
+    Ok(Outcome::Return(status::SUCCESS as u64))
+}
+
+/// FILE_ATTRIBUTE_NORMAL: a writable file without other attributes
+const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+
 /// Size and attributes of an open file.
 fn describe(file: &OpenFile) -> (u64, u32) {
     match &file.node {
+        Node::File(storage) if file.writable.is_some() => (storage.len(), FILE_ATTRIBUTE_NORMAL),
         Node::File(storage) => (storage.len(), FILE_ATTRIBUTE_READONLY),
         Node::Directory => (0, FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY),
     }
@@ -324,9 +432,10 @@ pub fn nt_set_information_file(call: &mut Call) -> Result<Outcome, Failure> {
     };
     match class {
         FILE_POSITION_INFORMATION => file.position = value,
-        FILE_END_OF_FILE_INFORMATION => {
-            return Ok(Outcome::Return(status::MEDIA_WRITE_PROTECTED as u64))
-        }
+        FILE_END_OF_FILE_INFORMATION => match &file.writable {
+            Some(writable) => writable.set_len(value),
+            None => return Ok(Outcome::Return(status::MEDIA_WRITE_PROTECTED as u64)),
+        },
         other => {
             return Err(Failure::Unsupported(format!(
                 "set file information class {other}"

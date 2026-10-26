@@ -35,13 +35,27 @@ const CLIENT_REGISTER: usize = 31;
 const DRIVER_HANDLE_BASE: u32 = 0x4155_0000;
 const STUB_STACK_SIZE: u32 = 0x4000;
 
-/// Internal call at the top of the stub: wait until the next audio frame.
+/// Frames the schedule may fall behind before it restarts from now (instead of calling the
+/// title back in a burst)
+const MAX_FRAMES_BEHIND: u64 = 8;
+
+/// Internal call at the top of the stub: wait until the next audio frame. Frames are due on a
+/// fixed schedule (the previous deadline + one frame): waiting a frame from the call drifted
+/// late by the scheduling latency each time (177 frames/s instead of 187.5 — the title's audio
+/// clock, which its movie player follows, ran slow).
 pub fn wait_for_frame(call: &mut Call) -> Result<Outcome, Failure> {
     let now = call.kernel.clock.system_time();
+    let client = call.state.gpr[CLIENT_REGISTER] as u32;
+    let previous = call.kernel.audio.frame_deadlines.get(&client).copied();
+    let mut deadline = previous.map_or(now, |due| due + FRAME_TICKS);
+    if deadline + MAX_FRAMES_BEHIND * FRAME_TICKS < now {
+        deadline = now;
+    }
+    call.kernel.audio.frame_deadlines.insert(client, deadline);
     Ok(Outcome::Wait(Wait {
         objects: Vec::new(),
         kind: WaitKind::Delay,
-        deadline: Some(now + FRAME_TICKS),
+        deadline: Some(deadline),
     }))
 }
 

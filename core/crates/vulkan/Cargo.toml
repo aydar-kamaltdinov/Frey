@@ -8,3 +8,7 @@ description = "Frey's Vulkan renderer: Xenos draws on the host GPU (MoltenVK on 
 frey-gpu = { path = "../gpu" }
 # Vulkan bindings; the loader is found at run time (as in Loki)
 ash = "0.38"
+
+[target.'cfg(target_os = "android")'.dependencies]
+# dlopen / dlsym of RenderDoc's layer (renderdoc.rs)
+libc = "0.2"

@@ -9,6 +9,8 @@
 
 mod record;
 mod session;
+#[cfg(target_os = "android")]
+mod sound;
 mod window;
 
 use std::fs::File;
@@ -88,6 +90,7 @@ struct Handle {
     session: session::Session,
     display: Arc<Mutex<Option<window::Display>>>,
     presented: Arc<std::sync::atomic::AtomicU64>,
+    capture: Arc<std::sync::atomic::AtomicBool>,
     controls: Arc<Mutex<frey_system::kernel::input::Controls>>,
 }
 
@@ -113,11 +116,13 @@ pub extern "system" fn Java_dev_frey_emu_core_NativeCore_openSession(
         Ok(session) => {
             let display = session.display();
             let presented = session.presented();
+            let capture = session.capture_flag();
             let controls = session.controls();
             Box::into_raw(Box::new(Handle {
                 session,
                 display,
                 presented,
+                capture,
                 controls,
             })) as jlong
         }
@@ -225,6 +230,20 @@ pub extern "system" fn Java_dev_frey_emu_core_NativeCore_sessionReport(
     env.new_string(report)
         .map(|text| text.into_raw())
         .unwrap_or(std::ptr::null_mut())
+}
+
+/// Asks for a RenderDoc capture of the next whole frame (taken by the emulation thread;
+/// without RenderDoc in the process it only logs). Any thread.
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_captureFrame(
+    _env: JNIEnv,
+    _class: JClass,
+    session: jlong,
+) -> jboolean {
+    // SAFETY: as in framesPresented; only the flag is touched
+    let capture = unsafe { &(*(session as *const Handle)).capture };
+    capture.store(true, std::sync::atomic::Ordering::Relaxed);
+    JNI_TRUE
 }
 
 #[no_mangle]

@@ -256,6 +256,34 @@ impl System {
     }
 
     /// Runs the guest threads for at most `max_steps` instructions in total.
+    /// Return addresses of a guest thread's calls, innermost first: the back chain from r1
+    /// (each frame's word 0 is the caller's r1) and the link register each function saved at
+    /// -8 of its caller's frame (the Xbox 360 prologue: mflr r12, stw r12,-8(r1), stwu).
+    pub fn backtrace(&mut self, thread_index: usize) -> Vec<u32> {
+        const FRAMES: usize = 16;
+        const SAVED_LINK: u32 = 8;
+        use frey_cpu::memory::Memory;
+        let mut frames = Vec::new();
+        let Some(thread) = self.kernel.scheduler.threads.get(thread_index) else {
+            return frames;
+        };
+        let mut frame = thread.state.gpr[1] as u32;
+        for _ in 0..FRAMES {
+            let Ok(caller) = self.memory.read_u32(frame) else {
+                break;
+            };
+            if caller <= frame || caller == 0 {
+                break;
+            }
+            let Ok(link) = self.memory.read_u32(caller - SAVED_LINK) else {
+                break;
+            };
+            frames.push(link);
+            frame = caller;
+        }
+        frames
+    }
+
     pub fn run(&mut self, max_steps: u64) -> Stop {
         let mut steps = 0u64;
         // The thread of the previous turn and when that turn began (host ns)

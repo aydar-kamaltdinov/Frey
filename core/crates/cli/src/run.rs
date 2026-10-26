@@ -214,9 +214,60 @@ fn out_of_time(started: Instant) -> bool {
 
 /// Scripted controller presses (env `FREY_PRESS`): `BUTTON@seconds[:hold]`, comma-separated,
 /// seconds of real time since the run started, hold 0.25 s by default; e.g. `START@25,A@30:0.5`.
+/// `BUTTON@f<frame>[:<frames>]` times a press by frames the game presented instead (hold 15
+/// frames by default): independent of the host's speed, as scenarios need
+/// (frey-private/scenarios, tools/refshots.py).
 struct PressScript {
-    presses: Vec<(u16, f64, f64)>,
+    presses: Vec<(u16, When)>,
     started: Instant,
+}
+
+/// When a scripted press is held: real seconds from the start, or presented frames
+#[derive(Clone, Copy)]
+enum When {
+    Seconds(f64, f64),
+    Frames(u64, u64),
+}
+
+/// Frames a frame-timed press is held unless given
+const DEFAULT_HOLD_FRAMES: u64 = 15;
+
+/// Screenshots at presented frames (env `FREY_SHOTS` = `name@f<frame>,...`, saved as
+/// `FREY_SHOTS_DIR/<name>.png`); the run stops once all are taken.
+struct Shots {
+    pending: Vec<(String, u64)>,
+    directory: String,
+}
+
+impl Shots {
+    fn from_env() -> Option<Self> {
+        let text = std::env::var("FREY_SHOTS").ok()?;
+        let directory = std::env::var("FREY_SHOTS_DIR").unwrap_or_else(|_| ".".into());
+        let _ = std::fs::create_dir_all(&directory);
+        let mut pending: Vec<(String, u64)> = text
+            .split(',')
+            .filter_map(|item| {
+                let (name, frame) = item.trim().split_once("@f")?;
+                Some((name.to_string(), frame.parse().ok()?))
+            })
+            .collect();
+        pending.sort_by_key(|(_, frame)| *frame);
+        Some(Self { pending, directory })
+    }
+
+    /// Takes the shots whose frame has come; true once none are left.
+    fn take(&mut self, system: &mut System) -> bool {
+        let frame = system.kernel.graphics.processor.frames;
+        while self.pending.first().is_some_and(|(_, at)| *at <= frame) {
+            let (name, at) = self.pending.remove(0);
+            let path = format!("{}/{name}.png", self.directory);
+            match save_front_buffer(system, &path) {
+                Ok(_) => println!("shot {name} at frame {frame} (asked {at}): {path}"),
+                Err(reason) => println!("shot {name} at frame {frame} not saved: {reason}"),
+            }
+        }
+        self.pending.is_empty()
+    }
 }
 
 impl PressScript {
@@ -229,14 +280,24 @@ impl PressScript {
             .filter_map(|item| {
                 let (name, when) = item.trim().split_once('@')?;
                 let (at, hold) = match when.split_once(':') {
-                    Some((at, hold)) => (at.parse().ok()?, hold.parse().ok()?),
-                    None => (when.parse().ok()?, Self::DEFAULT_HOLD),
+                    Some((at, hold)) => (at, Some(hold)),
+                    None => (when, None),
+                };
+                let when = match at.strip_prefix('f') {
+                    Some(frame) => When::Frames(
+                        frame.parse().ok()?,
+                        hold.map_or(Some(DEFAULT_HOLD_FRAMES), |h| h.parse().ok())?,
+                    ),
+                    None => When::Seconds(
+                        at.parse().ok()?,
+                        hold.map_or(Some(Self::DEFAULT_HOLD), |h| h.parse().ok())?,
+                    ),
                 };
                 let button = frey_system::kernel::input::button_named(name);
                 if button.is_none() {
                     println!("FREY_PRESS: unknown button {name}");
                 }
-                Some((button?, at, hold))
+                Some((button?, when))
             })
             .collect();
         Some(Self {
@@ -248,11 +309,15 @@ impl PressScript {
     /// Sets pad 0 to the buttons held now.
     fn apply(&self, system: &mut System) {
         let now = self.started.elapsed().as_secs_f64();
+        let frame = system.kernel.graphics.processor.frames;
         let buttons = self
             .presses
             .iter()
-            .filter(|(_, at, hold)| (*at..at + hold).contains(&now))
-            .fold(0, |buttons, (button, _, _)| buttons | button);
+            .filter(|(_, when)| match *when {
+                When::Seconds(at, hold) => (at..at + hold).contains(&now),
+                When::Frames(at, hold) => (at..at + hold).contains(&frame),
+            })
+            .fold(0, |buttons, (button, _)| buttons | button);
         system.kernel.input.pads[0].apply(frey_system::kernel::input::Controls {
             buttons,
             ..Default::default()
@@ -267,9 +332,10 @@ fn run_limited(system: &mut System, steps: u64) -> Stop {
     if let Ok(directory) = std::env::var("FREY_FRAMES_DIR") {
         return run_with_frames(system, steps, &directory);
     }
+    let mut shots = Shots::from_env();
     let script = PressScript::from_env().or_else(|| {
-        // A real-time limit alone runs in slices too
-        std::env::var("FREY_SECONDS").is_ok().then(|| PressScript {
+        // A real-time limit or screenshots alone run in slices too
+        (std::env::var("FREY_SECONDS").is_ok() || shots.is_some()).then(|| PressScript {
             presses: Vec::new(),
             started: Instant::now(),
         })
@@ -281,7 +347,11 @@ fn run_limited(system: &mut System, steps: u64) -> Stop {
             let before = system.retired_instructions;
             let stop = system.run(remaining.min(SCRIPT_SLICE));
             remaining -= (system.retired_instructions - before).min(remaining);
-            if !matches!(stop, Stop::StepLimit) || remaining == 0 || out_of_time(script.started)
+            let shots_done = shots.as_mut().is_some_and(|shots| shots.take(system));
+            if !matches!(stop, Stop::StepLimit)
+                || remaining == 0
+                || out_of_time(script.started)
+                || shots_done
             {
                 return stop;
             }
@@ -586,16 +656,20 @@ fn run(arguments: &[String]) -> Result<()> {
             println!("thread {id} registers: {}", gprs.join(" "));
         }
     }
-    for thread in &system.kernel.scheduler.threads {
+    for index in 0..system.kernel.scheduler.threads.len() {
+        let calls = system.backtrace(index);
+        let thread = &system.kernel.scheduler.threads[index];
+        let calls: Vec<String> = calls.iter().map(|a| format!("{a:08X}")).collect();
         println!(
-            "thread {:>2}  {:>6.2}G instr  kthread {:08X}  pc {:08X}  lr {:08X}  suspend {}  {:?}",
+            "thread {:>2}  {:>6.2}G instr  kthread {:08X}  pc {:08X}  lr {:08X}  suspend {}  {:?}  calls {}",
             thread.block.id,
             thread.state.retired_instructions as f64 / 1e9,
             thread.block.kthread,
             thread.state.pc,
             thread.state.lr,
             thread.suspend_count,
-            thread.status
+            thread.status,
+            calls.join(" ")
         );
     }
     let state = &system.kernel.scheduler.threads[focus].state;

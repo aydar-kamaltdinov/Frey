@@ -43,9 +43,15 @@ pub const BLOCKS_PER_PACKET: u32 = 128;
 impl XmaContext {
     /// The silent decoder: valid input packets are consumed at once, each granting
     /// `BLOCKS_PER_PACKET` blocks of output; while the output ring is valid the granted blocks
-    /// are written as silence into its free space (from the write offset up to the read
-    /// offset), and a ring filled up becomes not valid until the title frees it. A stream ends
-    /// when its input and grant run out, as a real one does.
+    /// are written as silence into its free space (from the write offset up to the block
+    /// before the read offset), and a ring filled up becomes not valid until the title frees
+    /// it. A stream ends when its input and grant run out, as a real one does.
+    ///
+    /// One block stays free: write == read must mean "empty" to a reader of the offsets.
+    /// Filling up to the read offset made a full ring look empty to NFS MW's XAudio voices
+    /// (which then never consumed it nor called back: the sound engine thread waited for
+    /// them forever and loading a race hung, now and then); NFS's race loader also sees a
+    /// not valid ring as full (825E1E14), which both ways satisfy.
     /// Returns the byte ranges to clear (address, length).
     pub fn consume(&mut self) -> Vec<(u32, u32)> {
         let mut silence = Vec::new();
@@ -62,7 +68,7 @@ impl XmaContext {
             return silence;
         }
         let blocks = self.output_blocks;
-        let free = (self.output_read_offset + blocks - self.output_write_offset - 1) % blocks + 1;
+        let free = (self.output_read_offset + blocks - self.output_write_offset - 1) % blocks;
         let count = free.min(self.pending_blocks);
         let mut at = self.output_write_offset % blocks;
         for _ in 0..count {
@@ -78,8 +84,65 @@ impl XmaContext {
     }
 }
 
+/// The guest's sound on its way to the host: interleaved stereo PCM16 at 48 kHz, taken by
+/// the host's output stream when it needs more (as in Loki: the emulation never waits for
+/// it; the stream plays silence for what has not come yet).
+#[derive(Default)]
+pub struct AudioOutput {
+    samples: std::sync::Mutex<std::collections::VecDeque<i16>>,
+    wanted: std::sync::atomic::AtomicBool,
+}
+
+/// Samples kept at most (both channels): 200 ms; older ones are dropped, so a stalled host
+/// stream does not build up latency
+const KEPT_SAMPLES: usize = 48_000 * 2 / 5;
+
+impl AudioOutput {
+    /// Host side: whether an output stream takes the sound (nothing is kept otherwise).
+    pub fn set_wanted(&self, wanted: bool) {
+        self.wanted.store(wanted, std::sync::atomic::Ordering::Relaxed);
+        if !wanted {
+            self.lock().clear();
+        }
+    }
+
+    pub fn wanted(&self) -> bool {
+        self.wanted.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::VecDeque<i16>> {
+        self.samples.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Guest side: interleaved stereo samples.
+    pub fn push(&self, samples: impl IntoIterator<Item = i16>) {
+        if !self.wanted() {
+            return;
+        }
+        let mut queue = self.lock();
+        queue.extend(samples);
+        let excess = queue.len().saturating_sub(KEPT_SAMPLES);
+        let dropped = excess.next_multiple_of(2).min(queue.len());
+        queue.drain(..dropped);
+    }
+
+    /// Host side: fills `out` with the oldest samples, the rest with silence; returns how
+    /// many there were.
+    pub fn pull(&self, out: &mut [i16]) -> usize {
+        let mut queue = self.lock();
+        let count = out.len().min(queue.len());
+        for (slot, sample) in out.iter_mut().zip(queue.drain(..count)) {
+            *slot = sample;
+        }
+        out[count..].fill(0);
+        count
+    }
+}
+
 #[derive(Default)]
 pub struct Audio {
+    /// Mixed frames the title submits, for the host's output stream
+    pub output: std::sync::Arc<AudioOutput>,
     pub contexts: crate::address_map::AddressMap<XmaContext>,
     /// Render driver clients: driver handle → index of their system thread
     pub render_clients: HashMap<u32, usize>,

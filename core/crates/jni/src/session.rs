@@ -26,6 +26,10 @@ const MAX_SHOWN_PER_SECOND: u32 = 60;
 
 pub struct Session {
     system: System,
+    /// The sound output stream while the session lives (none on the desktop or without an
+    /// audio device)
+    #[cfg(target_os = "android")]
+    _sound: Option<crate::sound::Sound>,
     /// The renderer's device, for the report.
     renderer: String,
     /// Set from the UI thread while `run` goes on the emulation thread.
@@ -34,6 +38,10 @@ pub struct Session {
     controls: Arc<Mutex<Controls>>,
     /// Frames the GPU presented (swap markers executed), readable from any thread.
     presented: Arc<AtomicU64>,
+    /// A RenderDoc capture asked for from the UI thread, taken by `run`
+    capture: Arc<std::sync::atomic::AtomicBool>,
+    /// RenderDoc capture requests: refused (RenderDoc not in the process), taken
+    captures: [u32; 2],
     /// Swaps counted when the last frame was shown.
     shown_swaps: u64,
     last_shown: Option<Instant>,
@@ -71,11 +79,17 @@ impl Session {
         let renderer = frey_vulkan::renderer::VulkanRenderer::new()?;
         let name = renderer.device_name().to_string();
         system.kernel.graphics.processor.renderer = Some(Box::new(renderer));
+        #[cfg(target_os = "android")]
+        let sound = crate::sound::Sound::start(system.kernel.audio.output.clone());
         Ok(Self {
+            #[cfg(target_os = "android")]
+            _sound: sound,
             system,
             renderer: name,
             display: Arc::default(),
             presented: Arc::default(),
+            capture: Arc::default(),
+            captures: [0; 2],
             controls: Arc::default(),
             shown_swaps: 0,
             last_shown: None,
@@ -114,6 +128,10 @@ impl Session {
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             self.system.kernel.input.pads[0].apply(controls);
+            if self.capture.swap(false, Ordering::Relaxed) {
+                let taken = self.request_capture();
+                self.captures[taken as usize] += 1;
+            }
             let stop = self.system.run(SLICE_STEPS);
             self.show_new_frame();
             self.presented
@@ -159,6 +177,73 @@ impl Session {
             height,
             rgba,
         })
+    }
+
+    /// Where the run stands: the GPU's wait, each thread's place and status, the hottest code
+    /// and kernel calls (what a hang or a slow scene needs, without a desktop rerun).
+    fn state_lines(&mut self) -> Vec<String> {
+        const HOT_SPOTS: usize = 12;
+        const CALLS: usize = 12;
+        let backtraces: Vec<Vec<u32>> = (0..self.system.kernel.scheduler.threads.len())
+            .map(|index| self.system.backtrace(index))
+            .collect();
+        let system = &self.system;
+        let processor = &system.kernel.graphics.processor;
+        let mut lines = vec![format!(
+            "gpu waiting on: {:?} at {:?}",
+            processor.waiting_on, processor.waiting_at
+        )];
+        lines.push("threads (id, instructions, pc, lr, status):".into());
+        for (thread, calls) in system.kernel.scheduler.threads.iter().zip(&backtraces) {
+            if matches!(thread.status, frey_system::kernel::scheduler::ThreadStatus::Exited(_)) {
+                continue;
+            }
+            let calls: Vec<String> = calls.iter().map(|a| format!("{a:08X}")).collect();
+            lines.push(format!(
+                "  t{:<2} {:>6.2}G  pc {:08X}  lr {:08X}  {:?}  calls {}",
+                thread.block.id,
+                thread.state.retired_instructions as f64 / 1e9,
+                thread.state.pc,
+                thread.state.lr,
+                thread.status,
+                calls.join(" ")
+            ));
+        }
+        let mut samples: Vec<_> = system.samples.iter().collect();
+        samples.sort_by_key(|(_, count)| std::cmp::Reverse(**count));
+        lines.push("hot spots (count, thread, pc at quantum end):".into());
+        for ((thread, pc), count) in samples.iter().take(HOT_SPOTS) {
+            lines.push(format!("  {count:>12}  t{thread:<2} {pc:08X}"));
+        }
+        let mut calls: Vec<_> = system
+            .imports
+            .iter()
+            .filter(|slot| slot.calls > 0)
+            .map(|slot| (slot.import.display_name(), slot.calls))
+            .collect();
+        calls.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        lines.push("kernel calls (most frequent):".into());
+        for (name, count) in calls.iter().take(CALLS) {
+            lines.push(format!("  {count:>12}  {name}"));
+        }
+        lines
+    }
+
+    /// The capture request flag, set from the UI thread (`captureFrame`).
+    pub fn capture_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.capture.clone()
+    }
+
+    /// Asks the renderer for a RenderDoc capture of the next whole frame (false without
+    /// RenderDoc in the process or a renderer).
+    fn request_capture(&mut self) -> bool {
+        self.system
+            .kernel
+            .graphics
+            .processor
+            .renderer
+            .as_mut()
+            .is_some_and(|renderer| renderer.request_capture())
     }
 
     pub fn report(&mut self) -> String {
@@ -218,6 +303,12 @@ impl Session {
         if let Some(stop) = &self.stop {
             lines.push(format!("stopped: {stop}"));
         }
+        if self.captures != [0; 2] {
+            lines.push(format!(
+                "RenderDoc captures: {} taken, {} refused (the app was not started from RenderDoc)",
+                self.captures[1], self.captures[0]
+            ));
+        }
         if let Some(renderer) = &graphics.processor.renderer {
             lines.push(renderer.report());
         }
@@ -232,6 +323,7 @@ impl Session {
         ));
         lines.push("history (running time: frames/s, host time by guest thread):".into());
         lines.extend(self.history.iter().cloned());
+        lines.extend(self.state_lines());
         lines.join("\n")
     }
 }

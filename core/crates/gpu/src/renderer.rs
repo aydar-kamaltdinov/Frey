@@ -58,6 +58,12 @@ pub trait Renderer {
     /// last screenshot): frames are otherwise shown once their submission finished.
     fn finish(&mut self) {}
 
+    /// Asks for a RenderDoc capture of the next whole frame; false when RenderDoc is not in
+    /// the process.
+    fn request_capture(&mut self) -> bool {
+        false
+    }
+
     /// The front buffer of the last finished frame as RGBA8 (no GPU wait here).
     fn latest_frame(&mut self) -> Option<(u32, u32, Vec<u8>)> {
         None

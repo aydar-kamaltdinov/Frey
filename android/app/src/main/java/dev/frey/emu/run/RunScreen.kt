@@ -205,6 +205,12 @@ fun RunScreen(path: String, onBack: () -> Unit) {
     // Full screen while running: the system bars come back with a swipe from the edge
     FullScreen()
     var confirmClose by remember { mutableStateOf(false) }
+    // A RenderDoc capture of the next whole frame (works when the app was started from RenderDoc)
+    val captureFrame = {
+        if (session != 0L) NativeCore.captureFrame(session)
+        android.widget.Toast.makeText(context, "Снимок RenderDoc: следующий кадр", android.widget.Toast.LENGTH_SHORT).show()
+    }
+    // Back opens the menu: close the game, or a RenderDoc capture for finding drawing bugs
     BackHandler { confirmClose = true }
     if (confirmClose) {
         AlertDialog(
@@ -217,7 +223,15 @@ fun RunScreen(path: String, onBack: () -> Unit) {
                     onBack()
                 }) { Text("Закрыть") }
             },
-            dismissButton = { TextButton(onClick = { confirmClose = false }) { Text("Продолжить") } },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = {
+                        confirmClose = false
+                        captureFrame()
+                    }) { Text("Снимок RenderDoc") }
+                    TextButton(onClick = { confirmClose = false }) { Text("Продолжить") }
+                }
+            },
         )
     }
 

@@ -158,6 +158,7 @@ version = "0.0.1"
 dependencies = [
  "ash",
  "frey-gpu",
+ "libc",
 ]
 
 [[package]]

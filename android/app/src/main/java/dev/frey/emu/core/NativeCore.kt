@@ -55,5 +55,8 @@ object NativeCore {
 
     external fun sessionReport(session: Long): String
 
+    /** A RenderDoc capture of the next whole frame; false unless started from RenderDoc. */
+    external fun captureFrame(session: Long): Boolean
+
     external fun closeSession(session: Long)
 }

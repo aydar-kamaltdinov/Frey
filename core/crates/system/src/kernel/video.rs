@@ -10,9 +10,17 @@ pub const REFRESH_RATE: f32 = 60.0;
 /// Video standard: NTSC-M (assumption: 1 = NTSC-M, 2 = NTSC-J, 3 = PAL-I)
 pub const STANDARD: u32 = 1;
 
+/// XVIDEO_MODE +0x1C: the pixel clock in MHz. Derived from NFS MW (825A76AC): it divides
+/// VdGpuClockInMHz by this word (GPU clocks per pixel; a 0 there trapped as a division by
+/// zero, twi at 825A76A0, entering a quick race). 1280x720 at 60 Hz has a 74.25 MHz pixel
+/// clock (CEA-861). Approximation: the field's meaning is not documented in a source we hold.
+pub const PIXEL_CLOCK_MHZ: u32 = 74;
+
 /// XVIDEO_MODE fields as written by XGetVideoMode and VdQueryVideoMode (see `hle::xam::video`):
-/// width, height, interlaced, widescreen, high definition, refresh rate (float), standard.
-pub fn video_mode_words() -> [u32; 7] {
+/// width, height, interlaced, widescreen, high definition, refresh rate (float), standard,
+/// pixel clock, then reserved words written as 0 (the structure is 0x30 bytes with
+/// Reserved[5] after the standard; callers keep it on the stack, so nothing is left unset).
+pub fn video_mode_words() -> [u32; 12] {
     [
         WIDTH,
         HEIGHT,
@@ -21,6 +29,11 @@ pub fn video_mode_words() -> [u32; 7] {
         HIGH_DEFINITION as u32,
         REFRESH_RATE.to_bits(),
         STANDARD,
+        PIXEL_CLOCK_MHZ,
+        0,
+        0,
+        0,
+        0,
     ]
 }
 

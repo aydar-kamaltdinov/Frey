@@ -17,8 +17,8 @@ android {
         applicationId = "dev.frey.emu"
         minSdk = 29
         targetSdk = 35
-        versionCode = 21
-        versionName = "0.0.21"
+        versionCode = 26
+        versionName = "0.0.26"
     }
 
     buildTypes {

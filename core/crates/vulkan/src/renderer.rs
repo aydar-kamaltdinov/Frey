@@ -59,6 +59,9 @@ mod reg {
 const MAX_TARGETS: usize = 4;
 /// RB_COLOR_INFO of render targets 0-3 (1-3 follow RB_DEPTH_INFO: NFS MW's bloom writes its
 /// second target at the EDRAM tile there while RB_COLOR_MASK enables it)
+/// SQ_VS_CONST / SQ_PS_CONST (BASE 0-8, SIZE 12-20): the stages' windows into the constants
+const SQ_VS_CONST: u32 = 0x2307;
+const SQ_PS_CONST: u32 = 0x2308;
 const COLOR_INFO_REGISTERS: [u32; MAX_TARGETS] = [0x2001, 0x2003, 0x2004, 0x2005];
 /// RB_BLENDCONTROL of render targets 0-3
 const BLEND_REGISTERS: [u32; MAX_TARGETS] = [0x2201, 0x2209, 0x220A, 0x220B];
@@ -289,8 +292,19 @@ struct Garbage {
     buffers: Vec<crate::context::Buffer>,
 }
 
+/// A RenderDoc capture in progress (`request_capture`): asked for, then the frame after the
+/// next frame end is captured whole.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Capture {
+    Idle,
+    Asked,
+    Capturing,
+}
+
 pub struct VulkanRenderer {
     context: Context,
+    renderdoc: Option<crate::renderdoc::RenderDoc>,
+    capture: Capture,
     set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     sampler: vk::Sampler,
@@ -422,8 +436,11 @@ impl VulkanRenderer {
                     vk::ImageAspectFlags::COLOR,
                 )
                 .map_err(|e| e.to_string())?;
+            let renderdoc = crate::renderdoc::RenderDoc::find(context.device.instance.handle());
             let mut renderer = Self {
                 context,
+                renderdoc,
+                capture: Capture::Idle,
                 set_layout,
                 pipeline_layout,
                 sampler,
@@ -817,6 +834,9 @@ impl VulkanRenderer {
             ^ (volumes as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
             ^ (cubes as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
         if !self.shaders.contains_key(&key) {
+            let show = std::env::var("FREY_PS_SHOW_HASH")
+                .is_ok_and(|prefix| format!("{words_hash:016x}").starts_with(&prefix));
+            shader::SHOW_THIS.with(|this| this.set(show));
             let result = shader::translate(words, stage, interpolants, volumes, cubes).and_then(|translated| {
                 // SAFETY: valid SPIR-V (the translator's output)
                 let module = unsafe {
@@ -1907,9 +1927,11 @@ impl VulkanRenderer {
             };
             let r = bus.registers();
             let line = format!(
-                "draw state: vs {:016x} ps {:016x} colorcontrol {:08X} alpharef {} blend {:08X} color {:08X} rt-regs {:08X?} mask {:08X} mode {:08X} depth {:08X} offset front {} {} back {} {}",
+                "draw state: vs {:016x} ps {:016x} const vs {:08X} ps {:08X} colorcontrol {:08X} alpharef {} blend {:08X} color {:08X} rt-regs {:08X?} mask {:08X} mode {:08X} depth {:08X} offset front {} {} back {} {}",
                 dump_hash(draw.vertex_shader),
                 dump_hash(draw.pixel_shader),
+                r.get(SQ_VS_CONST),
+                r.get(SQ_PS_CONST),
                 r.get(reg::RB_COLORCONTROL),
                 f32::from_bits(r.get(RB_ALPHA_REF)),
                 r.get(reg::RB_BLEND_CONTROL),
@@ -2956,6 +2978,29 @@ impl Renderer for VulkanRenderer {
         let _ = self.flush();
         self.poll();
         self.write_back(bus);
+        if let Some(renderdoc) = &self.renderdoc {
+            match self.capture {
+                Capture::Asked => {
+                    renderdoc.start();
+                    self.capture = Capture::Capturing;
+                }
+                Capture::Capturing => {
+                    renderdoc.end();
+                    self.capture = Capture::Idle;
+                }
+                Capture::Idle => {}
+            }
+        }
+    }
+
+    fn request_capture(&mut self) -> bool {
+        if self.renderdoc.is_none() {
+            return false;
+        }
+        if self.capture == Capture::Idle {
+            self.capture = Capture::Asked;
+        }
+        true
     }
 
     fn finish(&mut self) {

@@ -3,8 +3,8 @@
 //! A title registers a callback `{function, context}`; the console's driver calls it once per
 //! audio frame (256 samples at 48 kHz = 5.33 ms) and the title submits each mixed frame with
 //! XAudioSubmitRenderDriverFrame. We keep that rhythm with a system guest thread running a small
-//! stub, so the title's audio engine advances; submitted frames are dropped until the audio
-//! stage.
+//! stub, so the title's audio engine advances; submitted frames go to the host's output
+//! (`kernel::audio::AudioOutput`), mixed down to stereo.
 //!
 //! Stub (in system data, `r31` = the client block `{function, context}`):
 //! `sc` (wait for the next frame) · `lwz r12,0(r31)` · `lwz r3,4(r31)` · `mtctr r12` · `bctrl` ·
@@ -106,8 +106,53 @@ pub fn x_audio_unregister_render_driver_client(call: &mut Call) -> Result<Outcom
     Ok(Outcome::Return(status::SUCCESS as u64))
 }
 
-/// XAudioSubmitRenderDriverFrame(driver, samples): dropped while audio is silent
-pub fn x_audio_submit_render_driver_frame(_call: &mut Call) -> Result<Outcome, Failure> {
+/// A submitted frame: 6 channels one after another, 256 big-endian floats each. Derived from
+/// NFS MW's intro movie: channels 0 and 1 carry the stereo sound, 2-5 stay 0, and the
+/// signal is continuous across frames only read this way. The order 5.1 (front left, front
+/// right, center, low frequency, surround left, surround right) is the console's usual one,
+/// unconfirmed by a title yet.
+const FRAME_CHANNELS: u32 = 6;
+const FRAME_SAMPLES: u32 = 256;
+const CHANNEL_FRONT_LEFT: usize = 0;
+const CHANNEL_FRONT_RIGHT: usize = 1;
+const CHANNEL_CENTER: usize = 2;
+const CHANNEL_SURROUND_LEFT: usize = 4;
+const CHANNEL_SURROUND_RIGHT: usize = 5;
+/// Center and surround channels go into both sides at -3 dB
+const SIDE_MIX: f32 = std::f32::consts::FRAC_1_SQRT_2;
+
+/// XAudioSubmitRenderDriverFrame(driver, samples): the frame, mixed down to stereo PCM16,
+/// to the host's output. Debugging (env FREY_AUDIO_DUMP=<file>): its raw bytes are appended.
+pub fn x_audio_submit_render_driver_frame(call: &mut Call) -> Result<Outcome, Failure> {
+    static DUMP: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let dump = DUMP.get_or_init(|| std::env::var("FREY_AUDIO_DUMP").ok());
+    let output = call.kernel.audio.output.clone();
+    if !output.wanted() && dump.is_none() {
+        return Ok(Outcome::Return(status::SUCCESS as u64));
+    }
+    let samples = call.argument_u32(1);
+    let mut frame = [[0f32; FRAME_SAMPLES as usize]; FRAME_CHANNELS as usize];
+    for (channel, values) in frame.iter_mut().enumerate() {
+        for (index, value) in values.iter_mut().enumerate() {
+            let address = samples + 4 * (channel as u32 * FRAME_SAMPLES + index as u32);
+            *value = f32::from_bits(call.memory.read_u32(address)?);
+        }
+    }
+    if let Some(path) = dump {
+        let bytes: Vec<u8> = frame.iter().flatten().flat_map(|v| v.to_bits().to_be_bytes()).collect();
+        use std::io::Write;
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = file.write_all(&bytes);
+        }
+    }
+    let pcm = |value: f32| (value.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+    output.push((0..FRAME_SAMPLES as usize).flat_map(|i| {
+        let center = frame[CHANNEL_CENTER][i] * SIDE_MIX;
+        let left = frame[CHANNEL_FRONT_LEFT][i] + center + frame[CHANNEL_SURROUND_LEFT][i] * SIDE_MIX;
+        let right =
+            frame[CHANNEL_FRONT_RIGHT][i] + center + frame[CHANNEL_SURROUND_RIGHT][i] * SIDE_MIX;
+        [pcm(left), pcm(right)]
+    }));
     Ok(Outcome::Return(status::SUCCESS as u64))
 }
 

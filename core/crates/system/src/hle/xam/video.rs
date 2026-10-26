@@ -2,7 +2,7 @@
 //!
 //! XVIDEO_MODE as NFS reads it (8244032C: width at +0x0 compared with 1280, widescreen flag at
 //! +0xC): width, height, interlaced, widescreen, high definition, refresh rate (float),
-//! video standard. Only these 7 fields (0x1C bytes) are written; the full size is unconfirmed.
+//! video standard, then the pixel clock and reserved words (`kernel::video::video_mode_words`).
 
 use frey_cpu::memory::Memory;
 

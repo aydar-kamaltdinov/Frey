@@ -60,6 +60,7 @@ pub mod op {
     pub const S_NEGATE: u16 = 126;
     pub const F_NEGATE: u16 = 127;
     pub const I_ADD: u16 = 128;
+    pub const VECTOR_TIMES_SCALAR: u16 = 142;
     pub const I_SUB: u16 = 130;
     pub const I_MUL: u16 = 132;
     pub const F_ADD: u16 = 129;

@@ -138,6 +138,12 @@ const SELECT_ZERO: u32 = 4;
 const SELECT_ONE: u32 = 5;
 const SELECT_KEEP: u32 = 7;
 
+thread_local! {
+    /// Whether the shader being translated is the one FREY_PS_SHOW_HASH names (set by the
+    /// renderer around `translate`)
+    pub static SHOW_THIS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// A translated shader and what the renderer must bind for it.
 #[derive(Clone, Debug)]
 pub struct Translated {
@@ -1032,9 +1038,14 @@ impl Builder {
 
     fn scalar_operation(&mut self, opcode: u32, source: Id) -> Result<Option<Id>, String> {
         let float = self.float;
-        // One operand from W, two from Z and W
+        // One operand from W; two from X and W. Mesa's ir2 lays two operands out A, B, A, B
+        // ("hardware seems to take from ZW"), which X and W read the same way; NFS MW's
+        // shaders (Microsoft's compiler) lay them out A, A, B, B: `MULs C44.xxww`,
+        // `C44.yyww`, `C44.zzww` in vs 370481 are the tint C44.xyz * C44.w only when read
+        // from X and W (from Z and W all three were C44.w * C44.w, and lighting came out
+        // several times too bright: white trees and signs)
         let a = self.component(source, 3);
-        let (z, w) = (self.component(source, 2), a);
+        let (z, w) = (self.component(source, 0), a);
         let previous = self.compute(op::LOAD, float, &[self.previous]);
         let zero = self.fconst(0.0);
         let one = self.fconst(1.0);
@@ -1548,8 +1559,21 @@ impl Builder {
                 self.code(op::STORE, &[pointer, r0]);
             }
             Stage::Pixel => {
+                // Debugging (env FREY_PS_SWAP=a,b with FREY_PS_SHOW_HASH): swap two inputs
+                let swap: Option<(u32, u32)> = std::env::var("FREY_PS_SWAP")
+                    .ok()
+                    .filter(|_| SHOW_THIS.with(|show| show.get()))
+                    .and_then(|text| {
+                        let (a, b) = text.split_once(',')?;
+                        Some((a.parse().ok()?, b.parse().ok()?))
+                    });
                 for (location, variable) in self.inputs.clone() {
                     let value = self.compute(op::LOAD, vec4, &[variable]);
+                    let location = match swap {
+                        Some((a, b)) if location == a => b,
+                        Some((a, b)) if location == b => a,
+                        _ => location,
+                    };
                     let pointer = self.register_pointer(location);
                     self.code(op::STORE, &[pointer, value]);
                 }
@@ -1557,9 +1581,61 @@ impl Builder {
         }
     }
 
+    /// Debugging (env FREY_PS_SHOW=r<n> or c<n>, FREY_PS_SHOW_SCALE, default 1/16,
+    /// FREY_PS_SHOW_HASH=<hash prefix>): that pixel shader writes that register or constant, scaled, as color 0 (alpha 1), to see
+    /// which term of a shader's result is off.
+    fn show_register(&mut self) {
+        let Ok(what) = std::env::var("FREY_PS_SHOW") else {
+            return;
+        };
+        if !SHOW_THIS.with(|show| show.get()) {
+            return;
+        }
+        if self.colors_written & 1 == 0 {
+            return;
+        }
+        // r<n>.<x|y|z|w> shows one component in all three channels
+        let (name, component) = match what.split_once('.') {
+            Some((name, c)) => (name, "xyzw".find(c).map(|i| i as u32)),
+            None => (what.as_str(), None),
+        };
+        let Ok(index) = name[1..].parse::<u32>() else {
+            return;
+        };
+        let scale: f32 = std::env::var("FREY_PS_SHOW_SCALE")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1.0 / 16.0);
+        let value = if what.starts_with('c') {
+            self.load_constant(index)
+        } else {
+            self.load_register(index)
+        };
+        let (vec4, float) = (self.vec4, self.float);
+        let factor = self.fconst(scale);
+        let one = self.fconst(1.0);
+        let value = match component {
+            Some(c) => {
+                let one = self.component(value, c);
+                self.compute(op::COMPOSITE_CONSTRUCT, vec4, &[one, one, one, one])
+            }
+            None => value,
+        };
+        let scaled = self.compute(op::VECTOR_TIMES_SCALAR, vec4, &[value, factor]);
+        let (x, y, z) = (
+            self.component(scaled, 0),
+            self.component(scaled, 1),
+            self.component(scaled, 2),
+        );
+        let _ = float;
+        let color = self.compute(op::COMPOSITE_CONSTRUCT, vec4, &[x, y, z, one]);
+        self.code(op::STORE, &[self.outputs[0], color]);
+    }
+
     /// VS: gl_Position from the raw position and the push-constant transform.
     fn epilogue(&mut self) {
         if self.stage == Stage::Pixel {
+            self.show_register();
             self.alpha_test();
             return;
         }

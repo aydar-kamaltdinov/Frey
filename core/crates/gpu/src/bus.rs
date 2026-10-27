@@ -37,6 +37,17 @@ pub trait GpuBus {
         }
     }
 
+    /// `length` bytes of physical memory in place, when the bus can lend them (whole guest
+    /// memory behind it): a reader converts them on the way out instead of copying them twice.
+    /// None near the end of memory or when the bus has no such view.
+    fn physical_bytes(&self, _physical: u32, _length: usize) -> Option<&[u8]> {
+        None
+    }
+
+    /// Asks (`on`) that a CPU write to the page holding `physical` wake the thread running the
+    /// command processor (a wait packet waits on it), or stops asking.
+    fn wake_on_write(&mut self, _physical: u32, _on: bool) {}
+
     /// Starts reporting CPU writes to `[physical, physical + length)` (`take_dirty`).
     fn watch(&mut self, _physical: u32, _length: u32) {}
 

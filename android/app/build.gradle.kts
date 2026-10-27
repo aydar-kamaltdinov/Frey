@@ -17,8 +17,8 @@ android {
         applicationId = "dev.frey.emu"
         minSdk = 29
         targetSdk = 35
-        versionCode = 26
-        versionName = "0.0.26"
+        versionCode = 41
+        versionName = "0.0.41"
     }
 
     buildTypes {
@@ -61,7 +61,8 @@ val buildRustCore by tasks.registering(Exec::class) {
         "--target", "arm64-v8a",
         "--platform", "29",
         "--output-dir", rustJniLibs.get().asFile.absolutePath,
-        "build", "--release", "--package", "frey-jni",
+        // libhardware.so too: user-chosen Vulkan drivers link it (frey-hardware-stub)
+        "build", "--release", "--package", "frey-jni", "--package", "frey-hardware-stub",
     ))
 }
 

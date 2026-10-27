@@ -61,6 +61,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import dev.frey.emu.core.ControllerState
 import dev.frey.emu.core.NativeCore
 import dev.frey.emu.settings.AppSettings
+import dev.frey.emu.settings.DriverStore
 import java.io.File
 import java.util.concurrent.Executors
 import kotlin.coroutines.coroutineContext
@@ -143,6 +144,9 @@ fun RunScreen(path: String, onBack: () -> Unit) {
     LaunchedEffect(path) {
         withContext(emulation) {
             val handle = try {
+                NativeCore.setVulkanDriver(
+                    DriverStore(context).find(settings.vulkanDriver)?.library?.absolutePath,
+                )
                 NativeCore.openSession(path)
             } catch (error: Exception) {
                 withContext(Dispatchers.Main) {

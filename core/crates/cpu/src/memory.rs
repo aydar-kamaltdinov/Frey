@@ -81,6 +81,11 @@ pub trait Memory {
     /// or mapping must change [`Memory::code_epoch`].
     fn watch_code(&mut self, _address: u32) {}
 
+    /// The interpreter's next instruction and link register, for debugging aids that name
+    /// the code behind an access (`FREY_WATCH`).
+    #[inline(always)]
+    fn note_instruction(&mut self, _pc: u32, _lr: u32) {}
+
     /// A value that changes whenever watched code may have changed (decode caches drop
     /// their contents then).
     fn code_epoch(&self) -> u64;

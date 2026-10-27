@@ -46,6 +46,13 @@ pub struct Session {
     shown_swaps: u64,
     last_shown: Option<Instant>,
     frames_shown: u64,
+    /// Shown frames that were (almost) all black after the first lit one: running time and
+    /// the swap count then (the latest `BLACK_FRAMES_LISTED`), and how many in all
+    black_frames: std::collections::VecDeque<(Duration, u64)>,
+    black_frame_count: u64,
+    /// The latest frames handed to the display (it queues a few)
+    recent_frames: std::collections::VecDeque<Arc<Frame>>,
+    lit_frame_seen: bool,
     stop: Option<String>,
     running_time: Duration,
     /// The previous report's snapshot (frames, running time, host ns per guest thread): the
@@ -54,6 +61,15 @@ pub struct Session {
     /// The per-window lines so far (the newest `HISTORY_LINES`), oldest first
     history: std::collections::VecDeque<String>,
 }
+
+/// Shown frames kept until the display (which queues up to 3) has surely let go of them
+const RECENT_FRAMES: usize = 5;
+/// Black shown frames listed in the report
+const BLACK_FRAMES_LISTED: usize = 32;
+/// Points sampled across a shown frame (a grid), and the brightest channel value they may
+/// all stay below to count as black
+const BLACK_GRID: usize = 16;
+const BLACK_LEVEL: u8 = 8;
 
 /// Window lines kept in the report (about two minutes at one report a second)
 const HISTORY_LINES: usize = 120;
@@ -78,7 +94,10 @@ impl Session {
         let mut system = System::load(&xex, disc).map_err(|e| format!("load: {e:?}"))?;
         let renderer = frey_vulkan::renderer::VulkanRenderer::new()?;
         let name = renderer.device_name().to_string();
-        system.kernel.graphics.processor.renderer = Some(Box::new(renderer));
+        system.kernel.graphics.processor().renderer = Some(Box::new(renderer));
+        if frey_system::gpu_thread::wanted() {
+            system.start_gpu_thread();
+        }
         #[cfg(target_os = "android")]
         let sound = crate::sound::Sound::start(system.kernel.audio.output.clone());
         Ok(Self {
@@ -94,6 +113,10 @@ impl Session {
             shown_swaps: 0,
             last_shown: None,
             frames_shown: 0,
+            black_frames: Default::default(),
+            black_frame_count: 0,
+            recent_frames: Default::default(),
+            lit_frame_seen: false,
             stop: None,
             running_time: Duration::ZERO,
             last_report: None,
@@ -135,7 +158,7 @@ impl Session {
             let stop = self.system.run(SLICE_STEPS);
             self.show_new_frame();
             self.presented
-                .store(self.system.kernel.graphics.processor.frames, Ordering::Relaxed);
+                .store(self.system.kernel.graphics.frames(), Ordering::Relaxed);
             if !matches!(stop, Stop::StepLimit) {
                 self.stop = Some(format!("{stop:?}"));
                 break;
@@ -158,9 +181,45 @@ impl Session {
         self.last_shown = Some(Instant::now());
         if let Some(frame) = self.front_buffer() {
             self.frames_shown += 1;
+            self.note_black(&frame, swaps);
+            let frame = Arc::new(frame);
             if let Some(display) = self.lock_display().as_ref() {
-                display.show(&Arc::new(frame));
+                display.show(&frame);
             }
+            // Frames the display has let go of: their vectors go back to the GPU thread
+            self.recent_frames.push_back(frame);
+            while self.recent_frames.len() > RECENT_FRAMES {
+                let old = self.recent_frames.pop_front().expect("non-empty");
+                if let (Ok(old), Some(thread)) =
+                    (Arc::try_unwrap(old), &self.system.kernel.graphics.gpu_thread)
+                {
+                    thread.recycle(old.rgba);
+                }
+            }
+        }
+    }
+
+    /// Counts a shown frame that is black on a grid of points, once frames have been lit
+    /// (boot and fades before the first picture do not count): a flash of black in play
+    fn note_black(&mut self, frame: &Frame, swaps: u64) {
+        let (width, height) = (frame.width as usize, frame.height as usize);
+        if width == 0 || height == 0 || frame.rgba.len() < width * height * 4 {
+            return;
+        }
+        let black = (0..BLACK_GRID * BLACK_GRID).all(|point| {
+            let x = (point % BLACK_GRID * 2 + 1) * width / (BLACK_GRID * 2);
+            let y = (point / BLACK_GRID * 2 + 1) * height / (BLACK_GRID * 2);
+            let at = (y * width + x) * 4;
+            frame.rgba[at..at + 3].iter().all(|&channel| channel < BLACK_LEVEL)
+        });
+        if !black {
+            self.lit_frame_seen = true;
+        } else if self.lit_frame_seen {
+            self.black_frame_count += 1;
+            if self.black_frames.len() == BLACK_FRAMES_LISTED {
+                self.black_frames.pop_front();
+            }
+            self.black_frames.push_back((self.running_time, swaps));
         }
     }
 
@@ -170,8 +229,12 @@ impl Session {
 
     /// The front buffer of the last frame the GPU finished (copied at its end).
     fn front_buffer(&mut self) -> Option<Frame> {
-        let renderer = self.system.kernel.graphics.processor.renderer.as_mut()?;
-        let (width, height, rgba) = renderer.latest_frame()?;
+        let graphics = &self.system.kernel.graphics;
+        let (width, height, rgba) = match &graphics.gpu_thread {
+            // Handed over by the GPU thread (its lock may be held for a while)
+            Some(thread) => thread.latest_frame()?,
+            None => graphics.processor().renderer.as_mut()?.latest_frame()?,
+        };
         Some(Frame {
             width,
             height,
@@ -188,10 +251,12 @@ impl Session {
             .map(|index| self.system.backtrace(index))
             .collect();
         let system = &self.system;
-        let processor = &system.kernel.graphics.processor;
+        let (waiting_on, waiting_at) = {
+            let processor = system.kernel.graphics.processor();
+            (processor.waiting_on, processor.waiting_at)
+        };
         let mut lines = vec![format!(
-            "gpu waiting on: {:?} at {:?}",
-            processor.waiting_on, processor.waiting_at
+            "gpu waiting on: {waiting_on:?} at {waiting_at:?}"
         )];
         lines.push("threads (id, instructions, pc, lr, status):".into());
         for (thread, calls) in system.kernel.scheduler.threads.iter().zip(&backtraces) {
@@ -240,7 +305,7 @@ impl Session {
         self.system
             .kernel
             .graphics
-            .processor
+            .processor()
             .renderer
             .as_mut()
             .is_some_and(|renderer| renderer.request_capture())
@@ -253,9 +318,9 @@ impl Session {
             format!("renderer: {}", self.renderer),
             format!(
                 "frames: {} presented, {} shown, {:.1} presented/s",
-                graphics.processor.frames,
+                graphics.frames(),
                 self.frames_shown,
-                graphics.processor.frames as f64 / seconds
+                graphics.frames() as f64 / seconds
             ),
             format!(
                 "cpu: {} instructions in {:.1} s ({:.0} M/s)",
@@ -290,18 +355,35 @@ impl Session {
             if self.history.len() == HISTORY_LINES {
                 self.history.pop_front();
             }
-            let graphics_share =
-                self.system.graphics_nanos.saturating_sub(*graphics_before) as f64 / 1e9 / window;
+            let graphics_share = self.system.graphics_busy_nanos().saturating_sub(*graphics_before)
+                as f64
+                / 1e9
+                / window;
+            // What the CPU thread did not spend running guest threads: idle waits, scheduling
+            let guest: f64 = shares.iter().map(|(_, share)| share).sum();
             self.history.push_back(format!(
-                "{:>6.1} s: {:>5.1} frames/s; GPU commands+renderer {:.0}%; host time by guest thread (incl. renderer): {}",
+                "{:>6.1} s: {:>5.1} frames/s; GPU commands+renderer {:.0}%; CPU thread not in guest code {:.0}%; host time by guest thread (incl. renderer): {}",
                 self.running_time.as_secs_f64(),
-                (graphics.processor.frames - frames) as f64 / window,
+                (graphics.frames() - frames) as f64 / window,
                 graphics_share * 100.0,
+                (1.0 - guest).max(0.0) * 100.0,
                 listed.join(", ")
             ));
         }
         if let Some(stop) = &self.stop {
             lines.push(format!("stopped: {stop}"));
+        }
+        if self.black_frame_count > 0 {
+            let listed: Vec<String> = self
+                .black_frames
+                .iter()
+                .map(|(time, swaps)| format!("{:.1} s (swap {swaps})", time.as_secs_f64()))
+                .collect();
+            lines.push(format!(
+                "black frames shown: {} (the latest: {})",
+                self.black_frame_count,
+                listed.join(", ")
+            ));
         }
         if self.captures != [0; 2] {
             lines.push(format!(
@@ -309,17 +391,23 @@ impl Session {
                 self.captures[1], self.captures[0]
             ));
         }
-        if let Some(renderer) = &graphics.processor.renderer {
-            lines.push(renderer.report());
+        if let Some(thread) = &graphics.gpu_thread {
+            lines.extend(thread.time_report());
         }
-        for (warning, count) in &graphics.processor.warnings {
-            lines.push(format!("missing {count} x {warning}"));
+        {
+            let processor = graphics.processor();
+            if let Some(renderer) = &processor.renderer {
+                lines.push(renderer.report());
+            }
+            for (warning, count) in &processor.warnings {
+                lines.push(format!("missing {count} x {warning}"));
+            }
         }
         self.last_report = Some((
-            graphics.processor.frames,
+            graphics.frames(),
             self.running_time,
             threads,
-            self.system.graphics_nanos,
+            self.system.graphics_busy_nanos(),
         ));
         lines.push("history (running time: frames/s, host time by guest thread):".into());
         lines.extend(self.history.iter().cloned());

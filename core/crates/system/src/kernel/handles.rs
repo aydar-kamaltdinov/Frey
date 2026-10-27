@@ -2,7 +2,6 @@
 //! Handle values look like the console's (high, multiples of 4) so they never collide with
 //! small integers titles use as sentinels.
 
-use std::collections::HashMap;
 
 /// First handle value and spacing
 const FIRST_HANDLE: u32 = 0xF800_0004;
@@ -13,14 +12,14 @@ pub const CURRENT_PROCESS: u32 = 0xFFFF_FFFF;
 
 pub struct Handles {
     next: u32,
-    objects: HashMap<u32, u32>,
+    objects: crate::address_map::AddressMap<u32>,
 }
 
 impl Default for Handles {
     fn default() -> Self {
         Self {
             next: FIRST_HANDLE,
-            objects: HashMap::new(),
+            objects: Default::default(),
         }
     }
 }

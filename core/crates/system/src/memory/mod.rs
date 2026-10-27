@@ -6,6 +6,11 @@
 //! Accesses to unmapped pages fault, so wild pointers surface immediately instead of reading 0.
 
 pub mod map;
+mod pages;
+
+pub use pages::GpuView;
+use pages::PageState;
+use std::sync::Arc;
 
 use frey_cpu::memory::{FastTables, Memory, MemoryFault};
 use frey_gpu::bus::GpuBus;
@@ -22,20 +27,22 @@ pub struct GuestMemory {
     pub watch: Option<u32>,
     /// Recorded writes to the watched word: (by GPU, value)
     pub watch_log: Vec<(bool, u32)>,
+    /// The code behind recorded CPU writes, under the interpreter (`FREY_INTERPRETER=1`):
+    /// (pc, lr, value)
+    pub watch_sites: Vec<(u32, u32, u32)>,
+    /// The instruction the interpreter runs, while a word is watched
+    watch_instruction: (u32, u32),
     /// The GPU register file behind the MMIO window (`map::GPU_REGISTERS_BASE`)
     pub gpu_registers: Registers,
+    /// The GPU thread, woken when the CPU writes CP_RB_WPTR (`gpu_thread`)
+    pub gpu_kick: Option<std::thread::Thread>,
     pages: Vec<PageEntry>,
     /// Physical pages handed out, for the bump allocator below
     physical_used: Vec<bool>,
     next_physical: usize,
-    /// Physical pages holding code the interpreter decoded (`Memory::watch_code`)
-    /// Per physical page: PAGE_CODE (decoded by the CPU), PAGE_GPU (a GPU resource is made
-    /// from it). Stores to flagged pages take the slow path (`Memory::fast_tables`).
-    page_flags: Vec<u8>,
-    /// GPU resource pages written since the renderer last looked (`GpuBus::take_dirty`)
-    gpu_dirty: Vec<bool>,
-    /// Changes when a code page is written or remapped (`Memory::code_epoch`)
-    code_epoch: u64,
+    /// Code and GPU resource marks of physical pages, shared with the GPU thread (`pages`).
+    /// Stores to flagged pages take the slow path (`Memory::fast_tables`).
+    pages_state: Arc<PageState>,
 }
 
 impl Default for GuestMemory {
@@ -52,13 +59,14 @@ impl GuestMemory {
                 .ok()
                 .and_then(|text| u32::from_str_radix(text.trim_start_matches("0x"), 16).ok()),
             watch_log: Vec::new(),
+            watch_sites: Vec::new(),
+            watch_instruction: (0, 0),
             gpu_registers: Registers::default(),
+            gpu_kick: None,
             pages: vec![0; PAGE_COUNT],
             physical_used: vec![false; PHYSICAL_PAGE_COUNT],
             next_physical: 0,
-            page_flags: vec![0; PHYSICAL_PAGE_COUNT],
-            gpu_dirty: vec![false; PHYSICAL_PAGE_COUNT],
-            code_epoch: 0,
+            pages_state: Arc::default(),
         };
         // The physical windows translate arithmetically; their page table entries serve only
         // generated code, which looks up every address the same way (`fast_tables`)
@@ -88,58 +96,47 @@ impl GuestMemory {
         }
     }
 
-    /// Notes a write to physical bytes `start..start + length`: decoded code there is stale.
+    /// Debugging aid (`FREY_SHOTS_MEMORY`): physical memory to `<path>.mem` and the page
+    /// table (one big-endian word per 4 KB virtual page: physical page + 1, 0 unmapped) to
+    /// `<path>.pages` and the GPU register file to `<path>.regs` (big-endian words), for offline
+    /// searches of guest data.
+    pub fn dump(&self, path: &str) -> std::io::Result<()> {
+        std::fs::write(format!("{path}.mem"), &self.physical)?;
+        let table: Vec<u8> = self.pages.iter().flat_map(|entry| entry.to_be_bytes()).collect();
+        std::fs::write(format!("{path}.pages"), table)?;
+        let registers = self.gpu_registers.range(0, frey_gpu::registers::REGISTER_COUNT as u32);
+        let registers: Vec<u8> = registers.iter().flat_map(|value| value.to_be_bytes()).collect();
+        std::fs::write(format!("{path}.regs"), registers)
+    }
+
+    /// Notes a write to physical bytes `start..start + length` (`PageState::touch`).
     #[inline(always)]
     fn touch(&mut self, start: usize, length: usize) {
-        let first = start >> PAGE_SHIFT;
-        let last = (start + length.max(1) - 1) >> PAGE_SHIFT;
-        if self.page_flags[first] | self.page_flags[last] != 0 {
-            self.flagged_write(first..last + 1);
-        }
+        self.pages_state.touch(start, length);
     }
 
     /// `touch` for an access inside one page (the fast paths).
     #[inline(always)]
     fn touch_page(&mut self, start: usize) {
         let page = start >> PAGE_SHIFT;
-        if self.page_flags[page] != 0 {
-            self.flagged_write(page..page + 1);
-        }
-    }
-
-    /// A write to flagged pages: code there is stale, GPU resources made from them dirty.
-    #[cold]
-    fn flagged_write(&mut self, pages: std::ops::Range<usize>) {
-        let mut code = false;
-        for page in pages {
-            let flags = self.page_flags[page];
-            code |= flags & PAGE_CODE != 0;
-            if flags & PAGE_GPU != 0 {
-                self.gpu_dirty[page] = true;
-            }
-        }
-        if code {
-            self.code_changed();
-        }
-    }
-
-    /// Drops all code marks; the decode cache re-marks pages as it decodes them again.
-    #[cold]
-    fn code_changed(&mut self) {
-        self.code_epoch += 1;
-        for flags in &mut self.page_flags {
-            *flags &= !PAGE_CODE;
+        if self.pages_state.flags(page) != 0 {
+            self.pages_state.written(page..page + 1);
         }
     }
 
     /// Notes a change to physical pages `range` (zeroing, freeing).
     fn touch_pages(&mut self, range: std::ops::Range<usize>) {
-        if self.page_flags[range.clone()]
-            .iter()
-            .any(|&flags| flags != 0)
-        {
-            self.flagged_write(range);
-        }
+        self.pages_state.touch_pages(range);
+    }
+
+    /// Guest memory for a command processor on another thread (`GpuView`). The view must not
+    /// outlive this memory.
+    pub fn gpu_view(&mut self) -> GpuView {
+        GpuView::new(
+            self.physical.as_mut_ptr(),
+            self.pages_state.clone(),
+            self.gpu_registers.clone(),
+        )
     }
 
     /// Physical pages handed out so far
@@ -300,9 +297,6 @@ fn gpu_address(address: u32) -> usize {
     frey_gpu::bus::physical_address(address) as usize
 }
 
-/// Page flags (`GuestMemory::page_flags`)
-const PAGE_CODE: u8 = 1 << 0;
-const PAGE_GPU: u8 = 1 << 1;
 
 impl GpuBus for GuestMemory {
     fn read_physical(&mut self, physical: u32) -> u32 {
@@ -315,8 +309,8 @@ impl GpuBus for GuestMemory {
             self.watch_log.push((true, value));
         }
         let start = gpu_address(physical);
-        self.touch(start, 4);
         self.physical[start..start + 4].copy_from_slice(&value.to_be_bytes());
+        self.touch(start, 4);
     }
 
     fn registers(&mut self) -> &mut Registers {
@@ -330,23 +324,21 @@ impl GpuBus for GuestMemory {
         out[end - start..].fill(0);
     }
 
+    fn physical_bytes(&self, physical: u32, length: usize) -> Option<&[u8]> {
+        let start = gpu_address(physical);
+        self.physical.get(start..start.checked_add(length)?)
+    }
+
     fn watch(&mut self, physical: u32, length: u32) {
         let start = gpu_address(physical);
         let end = (start + length.max(1) as usize).min(PHYSICAL_SIZE);
-        for page in start >> PAGE_SHIFT..=(end - 1) >> PAGE_SHIFT {
-            self.page_flags[page] |= PAGE_GPU;
-            self.gpu_dirty[page] = false;
-        }
+        self.pages_state.watch(start, end);
     }
 
     fn take_dirty(&mut self, physical: u32, length: u32) -> bool {
         let start = gpu_address(physical);
         let end = (start + length.max(1) as usize).min(PHYSICAL_SIZE);
-        let mut dirty = false;
-        for page in start >> PAGE_SHIFT..=(end - 1) >> PAGE_SHIFT {
-            dirty |= std::mem::take(&mut self.gpu_dirty[page]);
-        }
-        dirty
+        self.pages_state.take_dirty(start, end)
     }
 
     fn write_bytes(&mut self, physical: u32, data: &[u8]) {
@@ -389,8 +381,8 @@ impl GuestMemory {
             let in_page = (PAGE_SIZE - (current & (PAGE_SIZE - 1))) as usize;
             let chunk = in_page.min(data.len() - done);
             let start = self.translate(current, true)?;
-            self.touch(start, chunk);
             self.physical[start..start + chunk].copy_from_slice(&data[done..done + chunk]);
+            self.touch(start, chunk);
             done += chunk;
         }
         Ok(())
@@ -405,8 +397,10 @@ impl GuestMemory {
             if Self::is_physical_window(target) && window_to_physical(target) & !3 == watch
                 || self.translate(target, false).ok() == Some(watch as usize)
             {
-                self.watch_log
-                    .push((false, u32::from_be_bytes(word.try_into().unwrap())));
+                let value = u32::from_be_bytes(word.try_into().unwrap());
+                self.watch_log.push((false, value));
+                let (pc, lr) = self.watch_instruction;
+                self.watch_sites.push((pc, lr, value));
             }
         }
     }
@@ -440,8 +434,8 @@ impl GuestMemory {
         }
         if (address & (PAGE_SIZE - 1)) as usize + N <= PAGE_SIZE as usize {
             let start = self.translate(address, true)?;
-            self.touch_page(start);
             self.physical[start..start + N].copy_from_slice(&bytes);
+            self.touch_page(start);
             Ok(())
         } else {
             self.write_slow(address, &bytes)
@@ -450,15 +444,22 @@ impl GuestMemory {
 }
 
 impl Memory for GuestMemory {
+    #[inline(always)]
+    fn note_instruction(&mut self, pc: u32, lr: u32) {
+        if self.watch.is_some() {
+            self.watch_instruction = (pc, lr);
+        }
+    }
+
     fn watch_code(&mut self, address: u32) {
         if let Ok(start) = self.translate(address, false) {
-            self.page_flags[start >> PAGE_SHIFT] |= PAGE_CODE;
+            self.pages_state.mark_code(start >> PAGE_SHIFT);
         }
     }
 
     #[inline(always)]
     fn code_epoch(&self) -> u64 {
-        self.code_epoch
+        self.pages_state.code_epoch()
     }
 
     fn fast_tables(&mut self) -> Option<FastTables> {
@@ -469,7 +470,7 @@ impl Memory for GuestMemory {
         Some(FastTables {
             pages: self.pages.as_ptr(),
             physical: self.physical.as_mut_ptr(),
-            code_pages: self.page_flags.as_ptr(),
+            code_pages: self.pages_state.flags_pointer(),
         })
     }
 
@@ -491,7 +492,13 @@ impl Memory for GuestMemory {
         if is_gpu_register(address) {
             let register = self.gpu_register_access(address, data.len(), true)?;
             let value = u32::from_be_bytes(data.try_into().unwrap());
+            // The ring's packets were written before: published with the register
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
             self.gpu_registers.set(register, value);
+            // New ring packets (CP_RB_WPTR) or a register a wait packet may wait for
+            if let Some(thread) = &self.gpu_kick {
+                thread.unpark();
+            }
             return Ok(());
         }
         if self.watch.is_some() {
@@ -499,8 +506,9 @@ impl Memory for GuestMemory {
         }
         if (address & (PAGE_SIZE - 1)) as usize + data.len() <= PAGE_SIZE as usize {
             let start = self.translate(address, true)?;
-            self.touch_page(start);
             self.physical[start..start + data.len()].copy_from_slice(data);
+            // After the bytes: a woken GPU thread reads the new value (PAGE_WAKE)
+            self.touch_page(start);
             return Ok(());
         }
         self.write_slow(address, data)

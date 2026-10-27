@@ -94,6 +94,10 @@ fn compare(mnemonic: &str) -> Option<(u32, u32)> {
         "vcmpgtsb" => (simd::CMGT, 0),
         "vcmpgtsh" => (simd::CMGT, 1),
         "vcmpgtsw" => (simd::CMGT, 2),
+        // Floats: false where either is NaN, as the interpreter's `compare_floats`
+        "vcmpeqfp" | "vcmpeqfp128" => (simd::FCMEQ, 0),
+        "vcmpgefp" | "vcmpgefp128" => (simd::FCMGE, 0),
+        "vcmpgtfp" | "vcmpgtfp128" => (simd::FCMGT, 0),
         _ => return None,
     })
 }
@@ -249,6 +253,9 @@ fn access(mnemonic: &str) -> Option<(bool, u32, bool)> {
 enum FloatOp {
     Binary(u32, usize, usize),
     MultiplyAdd(usize, usize, usize),
+    /// vmsum3fp128 / vmsum4fp128: products of the first `count` elements summed in element
+    /// order (interpreter `dot3` / `dot4`), in every element
+    Dot(u32, usize, usize),
 }
 
 /// Single-precision operations (`interpreter::vector::float`): the register fields decide
@@ -262,6 +269,12 @@ fn float_op(mnemonic: &str, word: u32) -> Option<(usize, FloatOp)> {
         "vaddfp128" => (d, FloatOp::Binary(simd::FADD, a, b)),
         "vsubfp128" => (d, FloatOp::Binary(simd::FSUB, a, b)),
         "vmulfp128" => (d, FloatOp::Binary(simd::FMUL, a, b)),
+        "vmaxfp" => (cd, FloatOp::Binary(simd::FMAX, ca, cb)),
+        "vminfp" => (cd, FloatOp::Binary(simd::FMIN, ca, cb)),
+        "vmaxfp128" => (d, FloatOp::Binary(simd::FMAX, a, b)),
+        "vminfp128" => (d, FloatOp::Binary(simd::FMIN, a, b)),
+        "vmsum3fp128" => (d, FloatOp::Dot(3, a, b)),
+        "vmsum4fp128" => (d, FloatOp::Dot(4, a, b)),
         // vD = vA * vC + vB
         "vmaddfp" => (cd, FloatOp::MultiplyAdd(ca, rc(word), cb)),
         "vmaddfp128" => (d, FloatOp::MultiplyAdd(a, b, d)),
@@ -270,7 +283,7 @@ fn float_op(mnemonic: &str, word: u32) -> Option<(usize, FloatOp)> {
     })
 }
 
-impl Emitter {
+impl Emitter<'_> {
     fn load_vr(&mut self, host: Reg, register: usize) {
         self.emit(arm64::ldr_q(host, host::STATE, vr(register)));
     }
@@ -307,7 +320,8 @@ impl Emitter {
 
     /// Translates a vector instruction natively; false when it is not one of those.
     pub(super) fn vector(&mut self, handler: u64, mnemonic: &str, word: u32, pc: u32, index: usize) -> bool {
-        let fields = if mnemonic.ends_with("128") {
+        // VMX128 record forms are instructions of their own, named with a '.'
+        let fields = if mnemonic.trim_end_matches('.').ends_with("128") {
             vmx128(word)
         } else {
             classic(word)
@@ -362,7 +376,12 @@ impl Emitter {
             self.load_vr(SECOND, b);
             self.emit(arm64::simd3(op, size, RESULT, TABLE, SECOND));
             self.store_vr(RESULT, d);
-            if crate::isa::fields::bit21(word) {
+            let record = if mnemonic.trim_end_matches('.').ends_with("128") {
+                mnemonic.ends_with('.')
+            } else {
+                crate::isa::fields::bit21(word)
+            };
+            if record {
                 use host::*;
                 self.emit(arm64::uminv_bytes(TEMP, RESULT));
                 self.emit(arm64::fmov_to_general(A, TEMP));
@@ -407,6 +426,27 @@ impl Emitter {
                     self.nan_override(SECOND);
                     self.nan_override(THIRD);
                     self.nan_override(TABLE);
+                }
+                FloatOp::Dot(count, x, y) => {
+                    // Flushed factors, products rounded each, summed element 0 first (host
+                    // lane 3: elements are stored from the top lane down), the sum flushed
+                    self.load_vr(TABLE, x);
+                    self.load_vr(SECOND, y);
+                    self.flush(TABLE);
+                    self.flush(SECOND);
+                    // Products with VMX NaN order (interpreter `ordered`), kept in THIRD
+                    self.emit(arm64::simd3(simd::FMUL, 0, RESULT, TABLE, SECOND));
+                    self.nan_override(SECOND);
+                    self.nan_override(TABLE);
+                    self.emit(arm64::simd3(simd::ORR, 0, THIRD, RESULT, RESULT));
+                    // FADD of quiet NaNs keeps the first (the sum so far)
+                    self.emit(arm64::dup_scalar_word(RESULT, THIRD, 3));
+                    for element in 1..count {
+                        self.emit(arm64::dup_scalar_word(TEMP, THIRD, 3 - element));
+                        self.emit(arm64::fadd_single(RESULT, RESULT, TEMP));
+                    }
+                    self.flush(RESULT);
+                    self.emit(arm64::dup_element(2, RESULT, RESULT, 0));
                 }
             }
             self.store_vr(RESULT, destination);
@@ -550,6 +590,13 @@ impl Emitter {
                 let scale = ra(word) as u32;
                 self.load_vr(TABLE, b);
                 self.emit(arm64::scvtf_vector(RESULT, TABLE, scale));
+                self.store_vr(RESULT, d);
+            }
+            "vcfux" => {
+                // Unsigned words / 2^UIMM (exact to single, as UCVTF's fixed point)
+                let scale = ra(word) as u32;
+                self.load_vr(TABLE, b);
+                self.emit(arm64::ucvtf_vector(RESULT, TABLE, scale));
                 self.store_vr(RESULT, d);
             }
             "vctsxs" => {
@@ -813,46 +860,68 @@ impl Emitter {
         }
         self.effective_address(super::Form::Indexed, word);
         // Aligned to the access: it never crosses a page
-        self.emit(arm64::lsr(false, ADDRESS, ADDRESS, bytes.trailing_zeros()));
-        self.emit(arm64::lsl(false, ADDRESS, ADDRESS, bytes.trailing_zeros()));
+        self.emit(arm64::clear_low_bits(ADDRESS, ADDRESS, bytes.trailing_zeros()));
         let entry = self.asm.label();
         let join = self.asm.label();
-        self.emit(arm64::lsr(false, A, ADDRESS, PAGE_SHIFT));
-        self.emit(arm64::load_store_register(4, true, B, PAGES, A, true));
-        self.asm.compare_zero_to(B, false, false, entry);
-        self.emit(arm64::ubfx(false, C, ADDRESS, 0, PAGE_SHIFT));
-        self.emit(arm64::sub_imm(false, B, B, 1));
+        // Registers either way changes; what else is known survives (the slow path reloads it)
+        let changed: Vec<(bool, Reg)> = [T0, T1, T2, T3, VALUE]
+            .map(|register| (false, register))
+            .into_iter()
+            .chain([(true, RESULT)])
+            .collect();
+        let known: Vec<arm64::Known> = self
+            .asm
+            .snapshot()
+            .into_iter()
+            .filter(|known| !changed.contains(&(known.vector, known.register)))
+            .collect();
+        self.emit(arm64::lsr(false, T0, ADDRESS, PAGE_SHIFT));
+        self.emit(arm64::load_store_register(4, true, T1, PAGES, T0, true));
+        self.asm.compare_zero_to(T1, false, false, entry);
+        self.emit(arm64::ubfx(false, T2, ADDRESS, 0, PAGE_SHIFT));
+        self.emit(arm64::sub_imm(false, T1, T1, 1));
         if store {
-            self.emit(arm64::load_store_register(1, true, D, CODE_PAGES, B, false));
-            self.asm.compare_zero_to(D, false, true, entry);
+            self.emit(arm64::load_store_register(1, true, T3, CODE_PAGES, T1, false));
+            self.asm.compare_zero_to(T3, false, true, entry);
         }
-        self.emit(arm64::add_reg(true, B, C, B, PAGE_SHIFT));
+        self.emit(arm64::add_reg(true, T1, T2, T1, PAGE_SHIFT));
         if store {
             self.load_vr(RESULT, register);
             self.reverse_vector(RESULT);
             if bytes == VECTOR_BYTES {
-                self.emit(arm64::str_q_reg(RESULT, PHYSICAL, B));
+                self.emit(arm64::str_q_reg(RESULT, PHYSICAL, T1));
             } else {
                 // The element's word in guest order, through the context's scratch
                 self.emit(arm64::str_q(RESULT, CONTEXT, super::CONTEXT_SCRATCH));
-                self.emit(arm64::ubfx(false, C, ADDRESS, 0, 4));
-                self.emit(arm64::add_imm(true, D, CONTEXT, super::CONTEXT_SCRATCH));
-                self.emit(arm64::load_store_register(4, true, VALUE, D, C, false));
-                self.emit(arm64::load_store_register(4, false, VALUE, PHYSICAL, B, false));
+                self.emit(arm64::ubfx(false, T2, ADDRESS, 0, 4));
+                self.emit(arm64::add_imm(true, T3, CONTEXT, super::CONTEXT_SCRATCH));
+                self.emit(arm64::load_store_register(4, true, VALUE, T3, T2, false));
+                self.emit(arm64::load_store_register(4, false, VALUE, PHYSICAL, T1, false));
             }
         } else {
-            self.emit(arm64::ldr_q_reg(RESULT, PHYSICAL, B));
+            self.emit(arm64::ldr_q_reg(RESULT, PHYSICAL, T1));
             self.reverse_vector(RESULT);
-            self.store_vr(RESULT, register);
         }
         self.asm.bind(join);
-        self.slow.push(Slow::Handler {
+        self.asm.restore(known.clone(), &[]);
+        if !store {
+            // Both ways: RESULT holds the loaded vector (the slow path read it from the state)
+            self.store_vr(RESULT, register);
+        }
+        self.slow.push(Slow::HandlerKeeping {
             entry,
             join,
             handler,
             word,
             pc,
             index,
+            // The handler wrote the destination: what was known of it is old
+            known: known
+                .into_iter()
+                .filter(|known| store || !known.covers(vr(register), VECTOR_BYTES))
+                .collect(),
+            result: (!store).then(|| vr(register)),
         });
     }
+
 }

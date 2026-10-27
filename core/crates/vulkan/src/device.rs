@@ -54,6 +54,11 @@ pub struct Device {
 }
 
 fn load_entry() -> Result<ash::Entry, DeviceError> {
+    // A driver the user chose in the app (`driver`): straight from its library
+    #[cfg(target_os = "android")]
+    if let Some(path) = crate::driver::chosen() {
+        return crate::driver::load(&path).map_err(DeviceError::Loader);
+    }
     // SAFETY: loading the Vulkan loader runs its initializers, which is what it is for
     match unsafe { ash::Entry::load() } {
         Ok(entry) => Ok(entry),
@@ -153,7 +158,10 @@ impl Device {
                 .fragment_stores_and_atomics(supported.fragment_stores_and_atomics != 0)
                 .vertex_pipeline_stores_and_atomics(
                     supported.vertex_pipeline_stores_and_atomics != 0,
-                );
+                )
+                // Render targets of one draw blend each their own way (Xenos RB_BLENDCONTROL
+                // per target)
+                .independent_blend(supported.independent_blend != 0);
             let device = instance.create_device(
                 physical,
                 &vk::DeviceCreateInfo::default()

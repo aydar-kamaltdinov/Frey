@@ -98,7 +98,7 @@ fn dump_ring(system: &mut System, path: &str) -> std::io::Result<()> {
     use frey_gpu::bus::GpuBus;
     use frey_gpu::pm4::{opcodes, Packet};
     use std::fmt::Write as _;
-    let Some(ring) = system.kernel.graphics.processor.ring else {
+    let Some(ring) = system.kernel.graphics.processor().ring else {
         return Ok(());
     };
     let end = system
@@ -233,10 +233,14 @@ enum When {
 const DEFAULT_HOLD_FRAMES: u64 = 15;
 
 /// Screenshots at presented frames (env `FREY_SHOTS` = `name@f<frame>,...`, saved as
-/// `FREY_SHOTS_DIR/<name>.png`); the run stops once all are taken.
+/// `FREY_SHOTS_DIR/<name>.png`); the run stops once all are taken. `FREY_SHOTS_MEMORY=1`
+/// also saves guest memory with each shot (`GuestMemory::dump`).
 struct Shots {
     pending: Vec<(String, u64)>,
     directory: String,
+    /// The run's start, for the time of each shot (the frames between two shots over the
+    /// seconds between them: the speed of a scene)
+    started: Instant,
 }
 
 impl Shots {
@@ -252,22 +256,49 @@ impl Shots {
             })
             .collect();
         pending.sort_by_key(|(_, frame)| *frame);
-        Some(Self { pending, directory })
+        Some(Self {
+            pending,
+            directory,
+            started: Instant::now(),
+        })
     }
 
     /// Takes the shots whose frame has come; true once none are left.
     fn take(&mut self, system: &mut System) -> bool {
-        let frame = system.kernel.graphics.processor.frames;
+        let frame = system.kernel.graphics.frames();
         while self.pending.first().is_some_and(|(_, at)| *at <= frame) {
             let (name, at) = self.pending.remove(0);
             let path = format!("{}/{name}.png", self.directory);
             match save_front_buffer(system, &path) {
-                Ok(_) => println!("shot {name} at frame {frame} (asked {at}): {path}"),
+                Ok(_) => println!(
+                    "shot {name} at frame {frame} (asked {at}) after {:.2} s (cpu {:.2} s): {path}",
+                    self.started.elapsed().as_secs_f64(),
+                    process_cpu_seconds()
+                ),
                 Err(reason) => println!("shot {name} at frame {frame} not saved: {reason}"),
+            }
+            if std::env::var("FREY_SHOTS_MEMORY").is_ok_and(|value| value == "1") {
+                let base = format!("{}/{name}", self.directory);
+                if let Err(reason) = system.memory.dump(&base) {
+                    println!("memory of shot {name} not saved: {reason}");
+                }
             }
         }
         self.pending.is_empty()
     }
+}
+
+/// User and system CPU time of the process so far: speed comparisons that other programs
+/// competing for the cores disturb less than wall time
+fn process_cpu_seconds() -> f64 {
+    // SAFETY: getrusage fills the zeroed struct it is given
+    let usage = unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_SELF, &mut usage);
+        usage
+    };
+    let seconds = |time: libc::timeval| time.tv_sec as f64 + time.tv_usec as f64 / 1e6;
+    seconds(usage.ru_utime) + seconds(usage.ru_stime)
 }
 
 impl PressScript {
@@ -309,7 +340,7 @@ impl PressScript {
     /// Sets pad 0 to the buttons held now.
     fn apply(&self, system: &mut System) {
         let now = self.started.elapsed().as_secs_f64();
-        let frame = system.kernel.graphics.processor.frames;
+        let frame = system.kernel.graphics.frames();
         let buttons = self
             .presses
             .iter()
@@ -328,6 +359,29 @@ impl PressScript {
 /// Instructions per slice between scripted input updates
 const SCRIPT_SLICE: u64 = 20_000_000;
 
+/// The registers of every live thread when frames stopped (`FREY_STALL_DUMP`)
+fn print_stall(system: &System, frame: u64, seconds: f64) {
+    println!("stall: no frame after {frame} for {seconds} s");
+    for thread in &system.kernel.scheduler.threads {
+        if matches!(thread.status, frey_system::kernel::scheduler::ThreadStatus::Exited(_)) {
+            continue;
+        }
+        let state = &thread.state;
+        let registers: Vec<String> = (0..32)
+            .map(|index| format!("r{index}={:08X}", state.gpr[index] as u32))
+            .collect();
+        println!(
+            "stall thread {} pc {:08X} lr {:08X} ctr {:08X} {:?}\n  {}",
+            thread.block.id,
+            state.pc,
+            state.lr as u32,
+            state.ctr as u32,
+            thread.status,
+            registers.join(" ")
+        );
+    }
+}
+
 fn run_limited(system: &mut System, steps: u64) -> Stop {
     if let Ok(directory) = std::env::var("FREY_FRAMES_DIR") {
         return run_with_frames(system, steps, &directory);
@@ -340,9 +394,24 @@ fn run_limited(system: &mut System, steps: u64) -> Stop {
             started: Instant::now(),
         })
     });
+    // FREY_STALL_DUMP=<seconds>: frames stopped that long → print every thread's registers
+    // and stop (rare hangs caught unattended)
+    let stall_limit = std::env::var("FREY_STALL_DUMP")
+        .ok()
+        .and_then(|text| text.parse::<f64>().ok());
+    let mut last_frame = (0u64, Instant::now());
     if let Some(script) = script {
         let mut remaining = steps;
         loop {
+            if let Some(limit) = stall_limit {
+                let frame = system.kernel.graphics.frames();
+                if frame != last_frame.0 {
+                    last_frame = (frame, Instant::now());
+                } else if last_frame.1.elapsed().as_secs_f64() > limit {
+                    print_stall(system, frame, limit);
+                    return Stop::StepLimit;
+                }
+            }
             script.apply(system);
             let before = system.retired_instructions;
             let stop = system.run(remaining.min(SCRIPT_SLICE));
@@ -401,7 +470,7 @@ fn save_front_buffer(system: &mut System, path: &str) -> std::result::Result<Str
     if let Some((width, height, mut rgba)) = system
         .kernel
         .graphics
-        .processor
+        .processor()
         .renderer
         .as_mut()
         .and_then(|renderer| {
@@ -417,7 +486,7 @@ fn save_front_buffer(system: &mut System, path: &str) -> std::result::Result<Str
         return Ok(format!("{width}x{height}, the renderer's last frame"));
     }
     // The renderer keeps resolves on the GPU: capture its image of the front buffer
-    if let Some(renderer) = system.kernel.graphics.processor.renderer.as_mut() {
+    if let Some(renderer) = system.kernel.graphics.processor().renderer.as_mut() {
         if let Some((width, height, mut rgba)) = renderer.capture(constant.base) {
             for pixel in rgba.chunks_exact_mut(4) {
                 pixel[3] = 0xFF;
@@ -507,7 +576,7 @@ fn run(arguments: &[String]) -> Result<()> {
                     let frames: u32 = parts.next().and_then(|n| n.parse().ok()).unwrap_or(1);
                     Some((path, seconds, frames))
                 });
-                system.kernel.graphics.processor.renderer = Some(match recording {
+                system.kernel.graphics.processor().renderer = Some(match recording {
                     Some((path, seconds, frames)) => {
                         Box::new(frey_gpu::replay::RecordingRenderer::new(
                             Box::new(renderer),
@@ -523,7 +592,15 @@ fn run(arguments: &[String]) -> Result<()> {
         }
     }
     if let Ok(count) = std::env::var("FREY_LOG_DRAWS") {
-        system.kernel.graphics.processor.draw_log_remaining = count.parse().unwrap_or(64);
+        system.kernel.graphics.processor().draw_log_remaining = count.parse().unwrap_or(64);
+        // FREY_LOG_DRAWS_FROM=<frame>: describe draws from that presented frame on
+        if let Some(frame) = std::env::var("FREY_LOG_DRAWS_FROM").ok().and_then(|v| v.parse().ok()) {
+            system.kernel.graphics.processor().draw_log_from = frame;
+        }
+    }
+    if frey_system::gpu_thread::wanted() {
+        system.start_gpu_thread();
+        println!("gpu: on its own thread");
     }
     let started = Instant::now();
     let stop = run_limited(&mut system, steps);
@@ -691,14 +768,16 @@ fn run(arguments: &[String]) -> Result<()> {
             println!("  {address:08X}  {text}");
         }
     }
+    let processor = system.kernel.graphics.processor.clone();
+    let processor = processor.lock().unwrap_or_else(|e| e.into_inner());
     let graphics = &system.kernel.graphics;
-    let statistics = &graphics.processor.statistics;
+    let statistics = &processor.statistics;
     println!(
         "gpu: {} packets, {} register writes, {} draws, rptr {:#x}, vblanks {}, swaps {}",
         statistics.packets,
         statistics.register_writes,
         statistics.draws,
-        graphics.processor.read_pointer,
+        processor.read_pointer,
         graphics.vblanks,
         graphics.swaps_requested
     );
@@ -724,7 +803,7 @@ fn run(arguments: &[String]) -> Result<()> {
     );
     println!(
         "  frames the GPU presented (swap markers executed): {}",
-        graphics.processor.frames
+        processor.frames
     );
     println!(
         "  ring: {} dwords written by the CPU, {} consumed",
@@ -742,19 +821,22 @@ fn run(arguments: &[String]) -> Result<()> {
             .memory
             .gpu_registers
             .get(frey_gpu::registers::CP_RB_WPTR),
-        graphics
-            .processor
+        processor
             .waiting_on
             .map_or("nothing".to_string(), |wait| wait.to_string())
     );
-    if let Some(renderer) = &graphics.processor.renderer {
+    if let Some(renderer) = &processor.renderer {
         println!("  {}", renderer.report());
     }
-    let wait_at = graphics
-        .processor
+    if let Some(thread) = &system.kernel.graphics.gpu_thread {
+        for line in thread.time_report() {
+            println!("  {line}");
+        }
+    }
+    let wait_at = processor
         .waiting_on
         .as_ref()
-        .and(graphics.processor.waiting_at);
+        .and(processor.waiting_at);
     for (opcode, count) in statistics
         .type3
         .iter()
@@ -763,11 +845,13 @@ fn run(arguments: &[String]) -> Result<()> {
     {
         println!("  type-3 {opcode:#04x}: {count}");
     }
-    let mut missing: Vec<_> = graphics.processor.warnings.iter().collect();
+    let mut missing: Vec<_> = processor.warnings.iter().collect();
     missing.sort_by_key(|(_, count)| std::cmp::Reverse(**count));
     for (reason, count) in missing {
         println!("  missing {count:>9} x {reason}");
     }
+    // The helpers below lock the processor themselves
+    drop(processor);
     if let Some(watch) = system.memory.watch {
         let log = &system.memory.watch_log;
         let gpu = log.iter().filter(|(by_gpu, _)| *by_gpu).count();
@@ -777,6 +861,16 @@ fn run(arguments: &[String]) -> Result<()> {
         );
         for (by_gpu, value) in log.iter().skip(log.len().saturating_sub(12)) {
             println!("  {} {value:#x}", if *by_gpu { "gpu" } else { "cpu" });
+        }
+        // The code behind the CPU writes (interpreter runs only): count, pc, lr, last value
+        let mut sites: std::collections::BTreeMap<(u32, u32), (usize, u32)> = Default::default();
+        for &(pc, lr, value) in &system.memory.watch_sites {
+            let site = sites.entry((pc, lr)).or_default();
+            site.0 += 1;
+            site.1 = value;
+        }
+        for ((pc, lr), (count, value)) in sites {
+            println!("  written at pc {pc:08X} (lr {lr:08X}): {count} times, last {value:#x}");
         }
     }
     for line in &system.kernel.log {
@@ -791,11 +885,11 @@ fn run(arguments: &[String]) -> Result<()> {
         print_wait_context(&mut system, base, size, index, ring);
     }
     if let Ok(path) = std::env::var("FREY_DRAW_LOG_FILE") {
-        let text = system.kernel.graphics.processor.draw_log.join("\n");
+        let text = system.kernel.graphics.processor().draw_log.join("\n");
         let _ = std::fs::write(&path, text);
         println!(
             "draw log: {} draws in {path}",
-            system.kernel.graphics.processor.draw_log.len()
+            system.kernel.graphics.processor().draw_log.len()
         );
     }
     if !system.kernel.audio.contexts.is_empty() {
@@ -807,13 +901,13 @@ fn run(arguments: &[String]) -> Result<()> {
         }
     }
     if let Ok(path) = std::env::var("FREY_RENDER_LOG_FILE") {
-        if let Some(renderer) = system.kernel.graphics.processor.renderer.as_ref() {
+        if let Some(renderer) = system.kernel.graphics.processor().renderer.as_ref() {
             let _ = std::fs::write(&path, renderer.log_lines().join("\n"));
         }
     }
     if let Ok(directory) = std::env::var("FREY_DUMP_RESOLVES") {
         let _ = std::fs::create_dir_all(&directory);
-        if let Some(renderer) = system.kernel.graphics.processor.renderer.as_mut() {
+        if let Some(renderer) = system.kernel.graphics.processor().renderer.as_mut() {
             for (address, width, height, mut rgba) in renderer.resolved_images() {
                 let nonzero = rgba.chunks_exact(4).filter(|p| p[..3] != [0, 0, 0]).count();
                 for pixel in rgba.chunks_exact_mut(4) {
@@ -828,7 +922,7 @@ fn run(arguments: &[String]) -> Result<()> {
     if let Ok(directory) = std::env::var("FREY_DUMP_SHADERS") {
         use frey_gpu::shader::disasm::{disassemble, Stage};
         let _ = std::fs::create_dir_all(&directory);
-        let shaders = &system.kernel.graphics.processor.loaded_shaders;
+        let shaders = &system.kernel.graphics.processor().loaded_shaders;
         for (hash, (pixel, words)) in shaders {
             let stage = if *pixel { Stage::Pixel } else { Stage::Vertex };
             let name = format!("{}-{hash:016x}", if *pixel { "ps" } else { "vs" });
@@ -876,7 +970,7 @@ fn run(arguments: &[String]) -> Result<()> {
             println!("  {line}");
         }
     }
-    let display = &system.memory.gpu_registers.display_writes;
+    let display = &system.memory.gpu_registers.display_writes();
     if !display.is_empty() {
         let mut counts: std::collections::BTreeMap<u32, (u64, u32)> = Default::default();
         for &(register, value) in display {
@@ -906,7 +1000,7 @@ fn run(arguments: &[String]) -> Result<()> {
             println!("  {offset:04X}: {count:>5}  {value:08X}");
         }
     }
-    for ((select, ran), count) in &system.kernel.graphics.processor.statistics.predicated_draws {
+    for ((select, ran), count) in &system.kernel.graphics.processor().statistics.predicated_draws {
         println!("  predicated draws, bin select {select:016X}: {count} {}", if *ran { "drawn" } else { "skipped" });
     }
     if std::env::var("FREY_PACING").is_ok() {

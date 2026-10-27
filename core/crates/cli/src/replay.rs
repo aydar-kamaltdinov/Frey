@@ -53,6 +53,8 @@ fn main() -> ExitCode {
         .unwrap_or(0);
     let started = Instant::now();
     let (mut draws, mut frames) = (0u64, 0u32);
+    // Host time inside the renderer's calls (the rest is reading the recording)
+    let mut rendering = std::time::Duration::ZERO;
     let mut dropped: BTreeMap<String, u64> = BTreeMap::new();
     loop {
         let call = match replay.next() {
@@ -92,12 +94,16 @@ fn main() -> ExitCode {
                     vertex_hash: frey_gpu::renderer::shader_hash(&vertex_shader),
                     pixel_hash: frey_gpu::renderer::shader_hash(&pixel_shader),
                 };
+                let began = Instant::now();
                 if let Err(reason) = renderer.draw(&mut replay.bus, &draw) {
                     *dropped.entry(reason).or_default() += 1;
                 }
+                rendering += began.elapsed();
             }
             Call::FrameEnd { front_buffer } => {
+                let began = Instant::now();
                 renderer.frame_end(&mut replay.bus, front_buffer);
+                rendering += began.elapsed();
                 frames += 1;
                 if let Some(directory) = &frames_dir {
                     save(&mut renderer, &format!("{directory}/frame-{frames:03}.png"));
@@ -106,8 +112,10 @@ fn main() -> ExitCode {
         }
     }
     println!(
-        "replayed {frames} frames, {draws} draws in {:.2} s",
-        started.elapsed().as_secs_f64()
+        "replayed {frames} frames, {draws} draws in {:.2} s ({:.2} s in the renderer, {:.2} µs a draw)",
+        started.elapsed().as_secs_f64(),
+        rendering.as_secs_f64(),
+        rendering.as_secs_f64() * 1e6 / draws.max(1) as f64
     );
     for (reason, count) in &dropped {
         println!("  dropped {count:>8} x {reason}");

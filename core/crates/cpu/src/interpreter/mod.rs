@@ -238,6 +238,7 @@ impl<M: Memory> Interpreter<M> {
             },
         };
         let next = pc.wrapping_add(INSTRUCTION_BYTES);
+        memory.note_instruction(pc, state.lr as u32);
         let mut core = Core { state, memory, pc };
         match handler(&mut core, word) {
             Ok(Flow::Next) => {

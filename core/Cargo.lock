@@ -106,6 +106,7 @@ dependencies = [
  "frey-gpu",
  "frey-system",
  "frey-vulkan",
+ "libc",
 ]
 
 [[package]]
@@ -130,6 +131,10 @@ version = "0.0.1"
 dependencies = [
  "lz4_flex",
 ]
+
+[[package]]
+name = "frey-hardware-stub"
+version = "0.0.1"
 
 [[package]]
 name = "frey-jni"

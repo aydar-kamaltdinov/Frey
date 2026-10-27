@@ -143,6 +143,8 @@ extern "C" fn fallback<M: Memory>(
     let result = handler(&mut core, word as u32);
     if unsafe { &*context.memory }.code_epoch() != epoch {
         context.stop_chaining = 1;
+        // Generated code checks only the limit at block ends: this one stops it
+        context.limit = 0;
     }
     let state = unsafe { &mut *context.state };
     match result {
@@ -236,6 +238,8 @@ extern "C" fn write_memory<M: Memory>(
     };
     if memory.code_epoch() != epoch {
         context.stop_chaining = 1;
+        // Generated code checks only the limit at block ends: this one stops it
+        context.limit = 0;
     }
     match written {
         Ok(()) => 0,
@@ -270,6 +274,45 @@ pub struct Jit<M: Memory> {
     epoch: u64,
     statistics: JitStatistics,
     profile: bool,
+    /// Debugging (env `FREY_JIT_MAP=<file>`): a line per compiled block, "host address,
+    /// bytes, guest pc, offset in <file>.code" in hex, and "flush" when the code memory was
+    /// reused; the block's instructions go to <file>.code. Host profiler samples of generated
+    /// code map back to guest code (and to the host instruction) through it
+    map: Option<BlockMap>,
+}
+
+/// `Jit::map`: the map file, the code file and how much code it holds
+struct BlockMap {
+    lines: std::fs::File,
+    code: std::fs::File,
+    code_bytes: u64,
+}
+
+impl BlockMap {
+    fn create(path: &str) -> Option<Self> {
+        Some(Self {
+            lines: std::fs::File::create(path).ok()?,
+            code: std::fs::File::create(format!("{path}.code")).ok()?,
+            code_bytes: 0,
+        })
+    }
+
+    fn block(&mut self, entry: usize, pc: u32, code: &[u32]) {
+        use std::io::Write;
+        let bytes: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let line = format!(
+            "{entry:x} {:x} {pc:08x} {:x}\n",
+            bytes.len(),
+            self.code_bytes
+        );
+        let _ = self.lines.write_all(line.as_bytes());
+        let _ = self.code.write_all(&bytes);
+        self.code_bytes += bytes.len() as u64;
+    }
+
+    fn flush(&mut self) {
+        let _ = std::io::Write::write_all(&mut self.lines, b"flush\n");
+    }
 }
 
 impl<M: Memory> Default for Jit<M> {
@@ -300,6 +343,9 @@ impl<M: Memory> Jit<M> {
             epoch: 0,
             statistics: JitStatistics::default(),
             profile: std::env::var("FREY_JIT_PROFILE").is_ok_and(|value| value == "1"),
+            map: std::env::var("FREY_JIT_MAP")
+                .ok()
+                .and_then(|path| BlockMap::create(&path)),
         }
     }
 
@@ -334,6 +380,9 @@ impl<M: Memory> Jit<M> {
             entry: None,
         });
         self.statistics.flushes += 1;
+        if let Some(map) = &mut self.map {
+            map.flush();
+        }
     }
 
     fn lookup(&mut self, pc: u32) -> Option<BlockFunction<M>> {
@@ -370,6 +419,11 @@ impl<M: Memory> Jit<M> {
             write: write_memory::<M> as *const () as usize as u64,
         };
         let interpreter = &self.interpreter;
+        let blocks = &self.blocks;
+        let linked = |target: u32| -> Option<u64> {
+            let page = blocks[(target >> PAGE_SHIFT) as usize].as_deref()?;
+            page[(target >> 2) as usize & (SLOTS - 1)].map(|entry| entry as usize as u64)
+        };
         let translation = translate::translate(
             pc,
             |address| memory.read_u32(address).ok(),
@@ -382,6 +436,7 @@ impl<M: Memory> Jit<M> {
             },
             helpers,
             fast,
+            &linked,
         )?;
         // The block stays inside its page: one mark covers it
         memory.watch_code(pc);
@@ -391,6 +446,9 @@ impl<M: Memory> Jit<M> {
             self.flush();
         }
         let entry = self.code.as_mut()?.append(&translation.code)?;
+        if let Some(map) = &mut self.map {
+            map.block(entry as usize, pc, &translation.code);
+        }
         self.statistics.blocks += 1;
         self.statistics.guest_instructions += translation.instructions as u64;
         self.statistics.code_bytes += bytes as u64;

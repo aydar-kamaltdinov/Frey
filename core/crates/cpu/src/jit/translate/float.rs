@@ -34,6 +34,7 @@ fn fpscr() -> u32 {
 enum Arithmetic {
     Binary(u32),
     MultiplyAdd,
+    MultiplySubtract,
 }
 
 fn arithmetic(mnemonic: &str) -> Option<(Arithmetic, bool)> {
@@ -46,11 +47,15 @@ fn arithmetic(mnemonic: &str) -> Option<(Arithmetic, bool)> {
         "fmuls" => (Arithmetic::Binary(fp::FMUL), true),
         "fmadd" => (Arithmetic::MultiplyAdd, false),
         "fmadds" => (Arithmetic::MultiplyAdd, true),
+        "fdiv" => (Arithmetic::Binary(fp::FDIV), false),
+        "fdivs" => (Arithmetic::Binary(fp::FDIV), true),
+        "fmsub" => (Arithmetic::MultiplySubtract, false),
+        "fmsubs" => (Arithmetic::MultiplySubtract, true),
         _ => return None,
     })
 }
 
-impl Emitter {
+impl Emitter<'_> {
     fn load_fpr(&mut self, host: Reg, register: usize) {
         self.emit(arm64::ldr_d(host, host::STATE, fpr(register)));
     }
@@ -72,6 +77,24 @@ impl Emitter {
         self.asm.bind(skip);
     }
 
+    /// The NaN rules for RESULT of an operation on `operands` (lowest priority first): only
+    /// when RESULT is a NaN (a NaN operand always gives one) is it worked out which operand's
+    /// NaN it must be; a number result goes straight on, knowing what it knew.
+    fn float_nan_priority(&mut self, operands: &[Reg]) {
+        use host::*;
+        let done = self.asm.label();
+        self.emit(arm64::fcmp(RESULT, RESULT));
+        self.asm.b_cond_to(cond::VC, done);
+        let known = self.asm.snapshot();
+        for &operand in operands {
+            self.float_nan_override(operand);
+        }
+        self.asm.bind(done);
+        // Both ways in: the NaN path changed only RESULT and the scratch A, B
+        self.asm
+            .restore(known, &[(true, RESULT), (false, A), (false, B)]);
+    }
+
     /// Rounds RESULT to single precision and back
     fn round_single(&mut self) {
         self.emit(arm64::fcvt_double_to_single(RESULT, RESULT));
@@ -90,8 +113,7 @@ impl Emitter {
                     self.load_fpr(FIRST, ra(word));
                     self.load_fpr(SECOND, second);
                     self.emit(arm64::fp3(op, RESULT, FIRST, SECOND));
-                    self.float_nan_override(SECOND);
-                    self.float_nan_override(FIRST);
+                    self.float_nan_priority(&[SECOND, FIRST]);
                 }
                 Arithmetic::MultiplyAdd => {
                     // frA × frC + frB; NaN priority frA, frB, frC
@@ -99,9 +121,15 @@ impl Emitter {
                     self.load_fpr(SECOND, rb(word));
                     self.load_fpr(THIRD, rc(word));
                     self.emit(arm64::fmadd(RESULT, FIRST, THIRD, SECOND));
-                    self.float_nan_override(THIRD);
-                    self.float_nan_override(SECOND);
-                    self.float_nan_override(FIRST);
+                    self.float_nan_priority(&[THIRD, SECOND, FIRST]);
+                }
+                Arithmetic::MultiplySubtract => {
+                    // frA × frC - frB; NaN priority frA, frB, frC (frB itself, not negated)
+                    self.load_fpr(FIRST, ra(word));
+                    self.load_fpr(SECOND, rb(word));
+                    self.load_fpr(THIRD, rc(word));
+                    self.emit(arm64::fnmsub(RESULT, FIRST, THIRD, SECOND));
+                    self.float_nan_priority(&[THIRD, SECOND, FIRST]);
                 }
             }
             if single {
@@ -111,6 +139,36 @@ impl Emitter {
             return true;
         }
         match mnemonic {
+            "fnmadd" | "fnmadds" | "fnmsub" | "fnmsubs" => {
+                // -(frA × frC ± frB) with NaN priority frA, frB, frC; a NaN result keeps its
+                // sign (interpreter `negate_unless_nan`)
+                self.load_fpr(FIRST, ra(word));
+                self.load_fpr(SECOND, rb(word));
+                self.load_fpr(THIRD, rc(word));
+                if mnemonic.starts_with("fnmsub") {
+                    self.emit(arm64::fnmsub(RESULT, FIRST, THIRD, SECOND));
+                } else {
+                    self.emit(arm64::fmadd(RESULT, FIRST, THIRD, SECOND));
+                }
+                self.float_nan_priority(&[THIRD, SECOND, FIRST]);
+                let keep = self.asm.label();
+                self.emit(arm64::fcmp(RESULT, RESULT));
+                self.asm.b_cond_to(cond::VS, keep);
+                self.emit(arm64::fneg_d(RESULT, RESULT));
+                self.asm.bind(keep);
+                if mnemonic.ends_with('s') {
+                    self.round_single();
+                }
+                self.store_fpr(RESULT, rt(word));
+            }
+            "fsqrt" | "fsqrts" => {
+                self.load_fpr(FIRST, rb(word));
+                self.emit(arm64::fsqrt_d(RESULT, FIRST));
+                if mnemonic == "fsqrts" {
+                    self.round_single();
+                }
+                self.store_fpr(RESULT, rt(word));
+            }
             "fmr" => {
                 self.emit(arm64::ldr_x(A, STATE, fpr(rb(word))));
                 self.emit(arm64::str_x(A, STATE, fpr(rt(word))));

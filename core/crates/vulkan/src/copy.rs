@@ -1,0 +1,214 @@
+//! Image copies by drawing: a triangle over the destination rectangle whose pixels fetch the
+//! source texels (`copy/copy.vert`, `copy/copy.frag`, compiled with
+//! `glslangValidator -V --target-env vulkan1.1 <file> -o <file>.spv`).
+//!
+//! Resolves and cube faces were vkCmdCopyImage; Adreno's driver maps fresh GPU memory for every
+//! such copy and unmaps it when the command pool resets (over a third of the GPU thread in an
+//! NFS MW race, simpleperf). A draw needs nothing from the driver's allocator.
+
+use ash::vk;
+
+const VERTEX_SPIRV: &[u8] = include_bytes!("copy/copy.vert.spv");
+const FRAGMENT_SPIRV: &[u8] = include_bytes!("copy/copy.frag.spv");
+/// The fragment shader's push constant: the source origin minus the destination origin
+const PUSH_BYTES: u32 = 8;
+/// Destinations are 8:8:8:8 images (resolve outputs)
+const FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+/// One triangle covers the viewport
+const VERTICES: u32 = 3;
+
+pub struct CopyPipeline {
+    pub set_layout: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+}
+
+fn words(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .chunks_exact(4)
+        .map(|chunk| u32::from_le_bytes(chunk.try_into().expect("4 bytes")))
+        .collect()
+}
+
+impl CopyPipeline {
+    pub fn new(device: &ash::Device) -> Result<Self, vk::Result> {
+        // SAFETY: object creation with valid infos; destroyed in `destroy`
+        unsafe {
+            let bindings = [vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+            let set_layout = device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )?;
+            let set_layouts = [set_layout];
+            let ranges = [vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+                .size(PUSH_BYTES)];
+            let layout = device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&set_layouts)
+                    .push_constant_ranges(&ranges),
+                None,
+            )?;
+            let (vertex_words, fragment_words) = (words(VERTEX_SPIRV), words(FRAGMENT_SPIRV));
+            let vertex = device.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(&vertex_words),
+                None,
+            )?;
+            let fragment = device.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(&fragment_words),
+                None,
+            )?;
+            let stages = [
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::VERTEX)
+                    .module(vertex)
+                    .name(c"main"),
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::FRAGMENT)
+                    .module(fragment)
+                    .name(c"main"),
+            ];
+            let formats = [FORMAT];
+            let mut rendering =
+                vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
+            let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+            let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+                .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            let viewport = vk::PipelineViewportStateCreateInfo::default()
+                .viewport_count(1)
+                .scissor_count(1);
+            let raster = vk::PipelineRasterizationStateCreateInfo::default()
+                .polygon_mode(vk::PolygonMode::FILL)
+                .cull_mode(vk::CullModeFlags::NONE)
+                .line_width(1.0);
+            let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+                .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            let attachments = [vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(vk::ColorComponentFlags::RGBA)];
+            let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
+            let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+            let dynamic =
+                vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+            let depth = vk::PipelineDepthStencilStateCreateInfo::default();
+            let info = vk::GraphicsPipelineCreateInfo::default()
+                .stages(&stages)
+                .vertex_input_state(&vertex_input)
+                .input_assembly_state(&assembly)
+                .viewport_state(&viewport)
+                .rasterization_state(&raster)
+                .multisample_state(&multisample)
+                .color_blend_state(&blend)
+                .depth_stencil_state(&depth)
+                .dynamic_state(&dynamic)
+                .layout(layout)
+                .push_next(&mut rendering);
+            let pipeline = device
+                .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+                .map_err(|(_, e)| e)?[0];
+            device.destroy_shader_module(vertex, None);
+            device.destroy_shader_module(fragment, None);
+            Ok(Self {
+                set_layout,
+                layout,
+                pipeline,
+            })
+        }
+    }
+
+    /// A descriptor set for sampling `view` (in SHADER_READ_ONLY_OPTIMAL), from `pool`.
+    pub fn set(
+        &self,
+        device: &ash::Device,
+        pool: vk::DescriptorPool,
+        view: vk::ImageView,
+        sampler: vk::Sampler,
+    ) -> Result<vk::DescriptorSet, vk::Result> {
+        let layouts = [self.set_layout];
+        // SAFETY: allocation from a pool of the caller's, then a valid write into the new set
+        unsafe {
+            let set = device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(pool)
+                    .set_layouts(&layouts),
+            )?[0];
+            let image = [vk::DescriptorImageInfo::default()
+                .sampler(sampler)
+                .image_view(view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let writes = [vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&image)];
+            device.update_descriptor_sets(&writes, &[]);
+            Ok(set)
+        }
+    }
+
+    /// Records the copy of the source behind `set` into `target` (a COLOR_ATTACHMENT_OPTIMAL
+    /// view): the destination rectangle `area` gets the texels from `area`'s origin moved by
+    /// `delta` (source origin minus destination origin). Outside any rendering pass; binds its
+    /// own pipeline and set (the caller rebinds its own afterwards).
+    pub fn record(
+        &self,
+        device: &ash::Device,
+        command: vk::CommandBuffer,
+        set: vk::DescriptorSet,
+        target: vk::ImageView,
+        area: vk::Rect2D,
+        delta: [i32; 2],
+    ) {
+        let attachments = [vk::RenderingAttachmentInfo::default()
+            .image_view(target)
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::STORE)];
+        let push: Vec<u8> = delta.iter().flat_map(|value| value.to_le_bytes()).collect();
+        // SAFETY: recording into a command buffer being recorded, outside rendering
+        unsafe {
+            device.cmd_begin_rendering(
+                command,
+                &vk::RenderingInfo::default()
+                    .render_area(area)
+                    .layer_count(1)
+                    .color_attachments(&attachments),
+            );
+            device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
+            device.cmd_bind_descriptor_sets(
+                command,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.layout,
+                0,
+                &[set],
+                &[],
+            );
+            device.cmd_push_constants(command, self.layout, vk::ShaderStageFlags::FRAGMENT, 0, &push);
+            device.cmd_set_viewport(
+                command,
+                0,
+                &[vk::Viewport::default()
+                    .x(area.offset.x as f32)
+                    .y(area.offset.y as f32)
+                    .width(area.extent.width as f32)
+                    .height(area.extent.height as f32)
+                    .max_depth(1.0)],
+            );
+            device.cmd_set_scissor(command, 0, &[area]);
+            device.cmd_draw(command, VERTICES, 1, 0, 0);
+            device.cmd_end_rendering(command);
+        }
+    }
+
+    pub fn destroy(&self, device: &ash::Device) {
+        // SAFETY: the GPU is idle (the renderer's drop waited)
+        unsafe {
+            device.destroy_pipeline(self.pipeline, None);
+            device.destroy_pipeline_layout(self.layout, None);
+            device.destroy_descriptor_set_layout(self.set_layout, None);
+        }
+    }
+}

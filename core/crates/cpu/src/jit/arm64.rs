@@ -37,6 +37,7 @@ pub mod fp {
     pub const FADD: u32 = 0x1E60_2800;
     pub const FSUB: u32 = 0x1E60_3800;
     pub const FMUL: u32 = 0x1E60_0800;
+    pub const FDIV: u32 = 0x1E60_1800;
 }
 
 pub fn fp3(op: u32, d: Reg, n: Reg, m: Reg) -> u32 {
@@ -46,6 +47,26 @@ pub fn fp3(op: u32, d: Reg, n: Reg, m: Reg) -> u32 {
 /// FMADD Dd, Dn, Dm, Da: Da + Dn × Dm, one rounding
 pub fn fmadd(d: Reg, n: Reg, m: Reg, a: Reg) -> u32 {
     0x1F40_0000 | (m << 16) | (a << 10) | (n << 5) | d
+}
+
+/// FNMSUB Dd, Dn, Dm, Da: Dn × Dm - Da, one rounding
+pub fn fnmsub(d: Reg, n: Reg, m: Reg, a: Reg) -> u32 {
+    0x1F60_8000 | (m << 16) | (a << 10) | (n << 5) | d
+}
+
+/// FSQRT Dd, Dn
+pub fn fsqrt_d(d: Reg, n: Reg) -> u32 {
+    0x1E61_C000 | (n << 5) | d
+}
+
+/// FNEG Dd, Dn
+pub fn fneg_d(d: Reg, n: Reg) -> u32 {
+    0x1E61_4000 | (n << 5) | d
+}
+
+/// CLZ Xd, Xn
+pub fn clz_x(d: Reg, n: Reg) -> u32 {
+    0xDAC0_1000 | (n << 5) | d
 }
 
 /// FCMP Dn, Dm
@@ -144,6 +165,12 @@ pub fn cmp_imm(wide: bool, n: Reg, imm: u32) -> u32 {
     sf(wide) | 0x7100_001F | (imm << 10) | (n << 5)
 }
 
+/// CMN Rn, #imm12 (ADDS ZR, Rn, #imm): compares with -imm.
+pub fn cmn_imm(wide: bool, n: Reg, imm: u32) -> u32 {
+    debug_assert!(imm < 4096);
+    sf(wide) | 0x3100_001F | (imm << 10) | (n << 5)
+}
+
 /// ADD / SUB Rd, Rn, Rm, LSL #shift.
 pub fn add_reg(wide: bool, d: Reg, n: Reg, m: Reg, shift: u32) -> u32 {
     sf(wide) | 0x0B00_0000 | (m << 16) | (shift << 10) | (n << 5) | d
@@ -158,6 +185,14 @@ pub fn cmp_reg(wide: bool, n: Reg, m: Reg) -> u32 {
 /// UDIV Rd, Rn, Rm (a zero divisor gives 0)
 pub fn udiv(wide: bool, d: Reg, n: Reg, m: Reg) -> u32 {
     sf(wide) | 0x1AC0_0800 | (m << 16) | (n << 5) | d
+}
+/// SDIV Rd, Rn, Rm (a zero divisor gives 0; MIN / -1 gives MIN)
+pub fn sdiv(wide: bool, d: Reg, n: Reg, m: Reg) -> u32 {
+    sf(wide) | 0x1AC0_0C00 | (m << 16) | (n << 5) | d
+}
+/// SMULL Xd, Wn, Wm (signed 32 × 32 → 64)
+pub fn smull(d: Reg, n: Reg, m: Reg) -> u32 {
+    0x9B20_7C00 | (m << 16) | (n << 5) | d
 }
 /// MUL Rd, Rn, Rm (MADD with ZR).
 pub fn mul(wide: bool, d: Reg, n: Reg, m: Reg) -> u32 {
@@ -181,6 +216,14 @@ pub fn logic_reg(wide: bool, op: Logic, invert: bool, d: Reg, n: Reg, m: Reg) ->
         | (m << 16)
         | (n << 5)
         | d
+}
+
+/// AND Wd, Wn, #~(2^bits - 1) (bits 1-31): the low `bits` bits cleared, one instruction
+/// (bitmask immediate: 32 - bits ones rotated right by 32 - bits).
+pub fn clear_low_bits(d: Reg, n: Reg, bits: u32) -> u32 {
+    debug_assert!((1..32).contains(&bits));
+    let ones = 32 - bits;
+    0x1200_0000 | (((32 - bits) % 32) << 16) | ((ones - 1) << 10) | (n << 5) | d
 }
 
 /// MOV Xd, Xm.
@@ -288,6 +331,9 @@ pub fn lslv(d: Reg, n: Reg, m: Reg) -> u32 {
 pub fn lsrv(d: Reg, n: Reg, m: Reg) -> u32 {
     0x9AC0_2400 | (m << 16) | (n << 5) | d
 }
+pub fn asrv(d: Reg, n: Reg, m: Reg) -> u32 {
+    0x9AC0_2800 | (m << 16) | (n << 5) | d
+}
 pub fn asr_x(d: Reg, n: Reg, shift: u32) -> u32 {
     sbfm(true, d, n, shift, 63)
 }
@@ -298,6 +344,15 @@ pub fn adds_w(d: Reg, n: Reg, m: Reg) -> u32 {
 }
 pub fn subs_w(d: Reg, n: Reg, m: Reg) -> u32 {
     0x6B00_0000 | (m << 16) | (n << 5) | d
+}
+
+/// ADC / ADCS / SBC / SBCS (with carry in from the host C flag; S sets the flags):
+/// Rd = Rn + Rm + C, Rn - Rm - !C
+pub fn adc(sf: bool, set_flags: bool, d: Reg, n: Reg, m: Reg) -> u32 {
+    (sf as u32) << 31 | (set_flags as u32) << 29 | 0x1A00_0000 | (m << 16) | (n << 5) | d
+}
+pub fn sbc(sf: bool, set_flags: bool, d: Reg, n: Reg, m: Reg) -> u32 {
+    (sf as u32) << 31 | 1 << 30 | (set_flags as u32) << 29 | 0x1A00_0000 | (m << 16) | (n << 5) | d
 }
 
 /// CLZ Wd, Wn
@@ -401,6 +456,9 @@ pub mod simd {
     pub const FCMGT: u32 = 0x6EA0_E400;
     pub const CMHI: u32 = 0x6E20_3400;
     pub const FCMEQ: u32 = 0x4E20_E400;
+    /// FMAX / FMIN (4S): NaNs propagate as FADD's, +0 above -0
+    pub const FMAX: u32 = 0x4E20_F400;
+    pub const FMIN: u32 = 0x4EA0_F400;
     /// Integer lane compares (with a lane size): equal, signed greater
     pub const CMEQ: u32 = 0x6E20_8C00;
     pub const CMGT: u32 = 0x4E20_3400;
@@ -412,6 +470,25 @@ pub fn tbl1(d: Reg, n: Reg, m: Reg) -> u32 {
 }
 
 /// SCVTF Vd.4S, Vn.4S (with `fbits` fraction bits: fixed point, 0..=32)
+/// UCVTF Vd.4S, Vn.4S (unsigned; `fbits` fraction bits: fixed point)
+pub fn ucvtf_vector(d: Reg, n: Reg, fbits: u32) -> u32 {
+    if fbits == 0 {
+        0x6E21_D800 | (n << 5) | d
+    } else {
+        0x6F00_E400 | ((64 - fbits) << 16) | (n << 5) | d
+    }
+}
+
+/// DUP Sd, Vn.S[index] (one lane as a scalar, the rest of Vd cleared)
+pub fn dup_scalar_word(d: Reg, n: Reg, index: u32) -> u32 {
+    0x5E00_0400 | (((index << 3) | 0b100) << 16) | (n << 5) | d
+}
+
+/// FADD Sd, Sn, Sm (single precision)
+pub fn fadd_single(d: Reg, n: Reg, m: Reg) -> u32 {
+    0x1E20_2800 | (m << 16) | (n << 5) | d
+}
+
 pub fn scvtf_vector(d: Reg, n: Reg, fbits: u32) -> u32 {
     if fbits == 0 {
         0x4E21_D800 | (n << 5) | d
@@ -534,11 +611,193 @@ pub struct Assembler {
     /// Where each label was bound (instruction index)
     labels: Vec<Option<usize>>,
     sites: Vec<(Label, Site)>,
+    /// Store-to-load forwarding (`forward_state`): the base registers of the guest state and of
+    /// guest memory, and which host registers hold which state bytes now
+    state: Option<(Reg, Reg)>,
+    known: Vec<Known>,
+    /// Loads of state bytes a register already held: dropped or made a register move
+    pub forwarded: u64,
+}
+
+/// A host register (`vector`: a SIMD/FP one) holding `bytes` state bytes from `offset`, as
+/// written by a store or read by a load since nothing changed either.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Known {
+    pub vector: bool,
+    pub register: Reg,
+    offset: u32,
+    bytes: u32,
+}
+
+impl Known {
+    /// Whether it holds any of the state bytes `offset..offset + bytes`
+    pub fn covers(&self, offset: u32, bytes: u32) -> bool {
+        self.offset < offset + bytes && offset < self.offset + self.bytes
+    }
+
+    /// The load that puts the known bytes into the register again from the state at `base`
+    pub fn reload(&self, base: Reg) -> u32 {
+        match (self.vector, self.bytes) {
+            (true, 16) => ldr_q(self.register, base, self.offset),
+            (true, _) => ldr_d(self.register, base, self.offset),
+            (false, 8) => ldr_x(self.register, base, self.offset),
+            (false, _) => ldr_w(self.register, base, self.offset),
+        }
+    }
+}
+
+/// An unsigned-offset load or store of the guest state (LDR/STR Xt, Wt, Dt, Qt, [base, #imm])
+struct StateAccess {
+    load: bool,
+    vector: bool,
+    register: Reg,
+    offset: u32,
+    bytes: u32,
+}
+
+/// The load/store unsigned-offset class: size(31-30) 111 V(26) 01 opc(23-22) imm12 Rn Rt
+fn unsigned_offset_access(word: u32) -> Option<(u32, bool, u32, Reg, Reg, u32)> {
+    (word & 0x3B00_0000 == 0x3900_0000).then(|| {
+        let (size, vector, opc) = (word >> 30, word & (1 << 26) != 0, (word >> 22) & 3);
+        let bytes = if vector && size == 0 && opc >= 2 { 16 } else { 1 << size };
+        let offset = ((word >> 10) & 0xFFF) * bytes;
+        (size, vector, opc, (word >> 5) & 31, word & 31, offset)
+    })
 }
 
 impl Assembler {
+    /// The guest state access `word` is, if it is a plain one of 4, 8 or 16 bytes from `state`
+    fn state_access(word: u32, state: Reg) -> Option<StateAccess> {
+        let (size, vector, opc, base, register, offset) = unsigned_offset_access(word)?;
+        if base != state {
+            return None;
+        }
+        let (load, bytes) = match (vector, size, opc) {
+            (false, 2 | 3, 0) => (false, 1 << size),
+            (false, 2 | 3, 1) => (true, 1 << size),
+            (true, 3, 0) => (false, 8),
+            (true, 3, 1) => (true, 8),
+            (true, 0, 2) => (false, 16),
+            (true, 0, 3) => (true, 16),
+            _ => return None,
+        };
+        Some(StateAccess {
+            load,
+            vector,
+            register,
+            offset,
+            bytes,
+        })
+    }
+
+    /// Turns on store-to-load forwarding for the guest state at `base`: a load of state bytes a
+    /// host register holds since a store or load of them becomes a register move (or nothing).
+    /// Stores are all kept (the state stays current for exits, helpers and faults).
+    pub fn forward_state(&mut self, base: Reg, guest_memory: Reg) {
+        self.state = Some((base, guest_memory));
+        self.known.clear();
+    }
+
+    /// What is known now, for `restore` at a join whose other ways in only changed some
+    /// registers
+    pub fn snapshot(&self) -> Vec<Known> {
+        self.known.clone()
+    }
+
+    /// At a label just bound (`bind` forgot everything): what was known at `snapshot`, but
+    /// for the (`vector`, register) pairs in `changed`. Only right when every way into the
+    /// label starts from the snapshot's point and changes nothing else.
+    pub fn restore(&mut self, known: Vec<Known>, changed: &[(bool, Reg)]) {
+        self.known = known
+            .into_iter()
+            .filter(|k| !changed.contains(&(k.vector, k.register)))
+            .collect();
+    }
+
+    fn forget_register(&mut self, register: Reg) {
+        self.known.retain(|known| known.register != register);
+    }
+
+    fn forget_bytes(&mut self, offset: u32, bytes: u32) {
+        self.known
+            .retain(|known| known.offset + known.bytes <= offset || offset + bytes <= known.offset);
+    }
+
+    /// What `word` does to the known registers; Some(replacement) when it is a forwarded load
+    /// (empty: drop it).
+    fn track(&mut self, word: u32) -> Option<Option<u32>> {
+        let (state, guest_memory) = self.state?;
+        if let Some(access) = Self::state_access(word, state) {
+            let (vector, register) = (access.vector, access.register);
+            if access.load {
+                let held = self.known.iter().copied().find(|known| {
+                    known.vector == vector
+                        && known.offset == access.offset
+                        && (known.bytes == access.bytes
+                            // The low word of a doubleword (little-endian host)
+                            || (!vector && known.bytes == 8 && access.bytes == 4))
+                });
+                self.known
+                    .retain(|known| !(known.vector == vector && known.register == register));
+                self.known.push(Known {
+                    vector,
+                    register,
+                    offset: access.offset,
+                    bytes: access.bytes,
+                });
+                if let Some(held) = held {
+                    self.forwarded += 1;
+                    if held.register == register && held.bytes == access.bytes {
+                        return Some(None);
+                    }
+                    return Some(Some(match (vector, access.bytes) {
+                        (true, _) => simd3(simd::ORR, 0, register, held.register, held.register),
+                        (false, 8) => mov(register, held.register),
+                        (false, _) => logic_reg(false, Logic::Orr, false, register, ZR, held.register),
+                    }));
+                }
+                return None;
+            }
+            self.forget_bytes(access.offset, access.bytes);
+            self.known
+                .retain(|known| !(known.vector == vector && known.register == register));
+            self.known.push(Known {
+                vector,
+                register,
+                offset: access.offset,
+                bytes: access.bytes,
+            });
+            return None;
+        }
+        // Calls (BL, BLR): helpers may change any state and scratch register
+        if word & 0xFC00_0000 == 0x9400_0000 || word & 0xFFFF_FC1F == 0xD63F_0000 {
+            self.known.clear();
+            return None;
+        }
+        // Anything else may write its first register field (Rd / Rt) in either register file
+        self.forget_register(word & 31);
+        // Loads and stores (op0 x1x0): pairs, write-back bases and exclusive status registers
+        // too; a store through anything but the guest memory or stack base may hit the state
+        if word & 0x0A00_0000 == 0x0800_0000 {
+            for field in [5, 10, 16] {
+                self.forget_register((word >> field) & 31);
+            }
+            // Bit 22 is set for loads in every form used (L, or opc's low bit); signed loads
+            // without it count as stores, which only forgets more
+            let base = (word >> 5) & 31;
+            if word & (1 << 22) == 0 && base != guest_memory && base != SP {
+                self.known.clear();
+            }
+        }
+        None
+    }
+
     pub fn emit(&mut self, word: u32) {
-        self.code.push(word);
+        match self.track(word) {
+            Some(Some(replacement)) => self.code.push(replacement),
+            Some(None) => {}
+            None => self.code.push(word),
+        }
     }
 
     pub fn label(&mut self) -> Label {
@@ -546,8 +805,9 @@ impl Assembler {
         Label(self.labels.len() - 1)
     }
 
-    /// Places `label` at the next instruction.
+    /// Places `label` at the next instruction (other paths join here: nothing is known).
     pub fn bind(&mut self, label: Label) {
+        self.known.clear();
         debug_assert!(self.labels[label.0].is_none());
         self.labels[label.0] = Some(self.code.len());
     }
@@ -627,6 +887,8 @@ mod system_assembler {
     fn encodings_against_clang() {
         let cases: Vec<(u32, &str)> = vec![
             (ldr_w(9, 19, 0x24), "ldr w9, [x19, #0x24]"),
+            (clear_low_bits(24, 24, 4), "and w24, w24, #0xfffffff0"),
+            (clear_low_bits(3, 9, 12), "and w3, w9, #0xfffff000"),
             (load_store_offset(2, true, 3, 4, 6), "ldrh w3, [x4, #6]"),
             (load_store_offset(8, false, 3, 4, 16), "str x3, [x4, #16]"),
             (

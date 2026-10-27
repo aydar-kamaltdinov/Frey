@@ -45,7 +45,7 @@ impl Draw<'_> {
     }
 }
 
-pub trait Renderer {
+pub trait Renderer: Send {
     /// Executes `draw`; an error names why it was dropped (reported once per reason).
     fn draw(&mut self, bus: &mut dyn GpuBus, draw: &Draw) -> Result<(), String>;
 
@@ -67,6 +67,14 @@ pub trait Renderer {
     /// The front buffer of the last finished frame as RGBA8 (no GPU wait here).
     fn latest_frame(&mut self) -> Option<(u32, u32, Vec<u8>)> {
         None
+    }
+
+    /// `latest_frame` into `rgba`, reusing its allocation (a frame each shown picture: a
+    /// fresh multi-megabyte vector each time costs page faults on Android); width and height.
+    fn latest_frame_into(&mut self, rgba: &mut Vec<u8>) -> Option<(u32, u32)> {
+        let (width, height, frame) = self.latest_frame()?;
+        *rgba = frame;
+        Some((width, height))
     }
 
     /// The image a resolve wrote at `address` as RGBA8 (debug captures), if there is one.

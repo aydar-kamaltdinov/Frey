@@ -24,6 +24,12 @@ object NativeCore {
     external fun readMetadata(fd: Int, kind: Int): ByteArray?
 
     /**
+     * The Vulkan driver library sessions opened from now on render with (an installed
+     * driver's file); null: the system driver.
+     */
+    external fun setVulkanDriver(path: String?)
+
+    /**
      * Opens the game at [path] (dump folder, disc image or package); a handle for the calls
      * below. Throws IllegalArgumentException when it cannot be loaded.
      */

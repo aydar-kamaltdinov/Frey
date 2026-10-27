@@ -1,0 +1,10 @@
+[package]
+name = "frey-hardware-stub"
+version.workspace = true
+edition.workspace = true
+description = "libhardware.so for user-chosen Vulkan drivers: Mesa's Android build links it for hw_get_module, which an app may not load from the system"
+
+[lib]
+name = "hardware"
+crate-type = ["cdylib"]
+path = "src/lib.rs"

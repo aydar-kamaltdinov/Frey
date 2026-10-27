@@ -13,6 +13,7 @@
 pub mod bus;
 pub mod command_processor;
 pub mod compressed;
+pub mod fast_hash;
 pub mod pm4;
 pub mod registers;
 pub mod renderer;

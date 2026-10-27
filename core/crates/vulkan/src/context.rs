@@ -23,6 +23,10 @@ pub struct Buffer {
     pub mapped: Option<*mut u8>,
 }
 
+// SAFETY: the mapping belongs to the buffer's memory, which moves with it; whoever owns the
+// buffer is the only one writing through it
+unsafe impl Send for Buffer {}
+
 /// An image with its memory and a view of all of it.
 pub struct Image {
     pub image: vk::Image,
@@ -72,6 +76,46 @@ impl Context {
                     .memory_type_index(index),
                 None,
             )
+        }
+    }
+
+    /// A host-visible, mapped buffer the CPU reads (GPU results): cached memory where the
+    /// device has coherent cached memory (Adreno), else plain coherent memory. Uncached
+    /// memory reads a word at a time from DRAM: copying a 1280x720 frame out of it took
+    /// several percent of the GPU thread on the phone.
+    pub fn readback_buffer(
+        &self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<Buffer, vk::Result> {
+        let cached = vk::MemoryPropertyFlags::HOST_VISIBLE
+            | vk::MemoryPropertyFlags::HOST_COHERENT
+            | vk::MemoryPropertyFlags::HOST_CACHED;
+        // SAFETY: object creation with valid infos; the memory is bound once
+        unsafe {
+            let buffer = self.vk().create_buffer(
+                &vk::BufferCreateInfo::default().size(size).usage(usage),
+                None,
+            )?;
+            let requirements = self.vk().get_buffer_memory_requirements(buffer);
+            let memory = match self.allocate(requirements, cached) {
+                Ok(memory) => memory,
+                Err(_) => self.allocate(
+                    requirements,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                )?,
+            };
+            self.vk().bind_buffer_memory(buffer, memory, 0)?;
+            let mapped = self
+                .vk()
+                .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?
+                .cast::<u8>();
+            Ok(Buffer {
+                buffer,
+                memory,
+                size,
+                mapped: Some(mapped),
+            })
         }
     }
 

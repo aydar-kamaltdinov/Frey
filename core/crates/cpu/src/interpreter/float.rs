@@ -89,6 +89,17 @@ fn propagate(operands: &[f64], operation: impl FnOnce() -> f64) -> f64 {
     first_nan(operands).unwrap_or_else(operation)
 }
 
+/// fnmadd / fnmsub: the result negated, but a NaN passes with its sign as it is (Book I:
+/// "QNaNs propagate with no effect on their sign bit"). Negating with Rust's `-` left the
+/// NaN's sign to the compiler's choice of instruction (FNMADD negates NaN operands).
+fn negate_unless_nan(value: f64) -> f64 {
+    if value.is_nan() {
+        value
+    } else {
+        -value
+    }
+}
+
 // Loads and stores
 
 fn load_single<M: Memory>(core: &mut Core<M>, word: u32, address: u32, update: bool) -> ExecResult {
@@ -225,12 +236,12 @@ macro_rules! fused {
 fused! {
     fmadd => |a, c, b| propagate(&[a, b, c], || a.mul_add(c, b));
     fmsub => |a, c, b| propagate(&[a, b, c], || a.mul_add(c, -b));
-    fnmadd => |a, c, b| -a.mul_add(c, b);
-    fnmsub => |a, c, b| -a.mul_add(c, -b);
+    fnmadd => |a, c, b| negate_unless_nan(propagate(&[a, b, c], || a.mul_add(c, b)));
+    fnmsub => |a, c, b| negate_unless_nan(propagate(&[a, b, c], || a.mul_add(c, -b)));
     fmadds => |a, c, b| single(propagate(&[a, b, c], || a.mul_add(c, b)));
     fmsubs => |a, c, b| single(propagate(&[a, b, c], || a.mul_add(c, -b)));
-    fnmadds => |a, c, b| single(-a.mul_add(c, b));
-    fnmsubs => |a, c, b| single(-a.mul_add(c, -b));
+    fnmadds => |a, c, b| single(negate_unless_nan(propagate(&[a, b, c], || a.mul_add(c, b))));
+    fnmsubs => |a, c, b| single(negate_unless_nan(propagate(&[a, b, c], || a.mul_add(c, -b))));
     fsel => |a, c, b| if a >= 0.0 { c } else { b };
 }
 

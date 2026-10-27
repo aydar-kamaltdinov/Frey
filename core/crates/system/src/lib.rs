@@ -5,6 +5,7 @@
 //! come in later stages (Obsidian "Frey/03 План этапов").
 
 pub mod address_map;
+pub mod gpu_thread;
 pub mod hle;
 pub mod kernel;
 pub mod loader;

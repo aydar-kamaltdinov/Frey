@@ -31,6 +31,24 @@ fn first_nan(operands: &[f32]) -> Option<f32> {
         .map(|value| f32::from_bits(value.to_bits() | QUIET))
 }
 
+/// The NaN an operation makes from non-NaN operands (inf * 0, inf - inf): ARM's default NaN,
+/// fixed here so the result does not depend on the host
+const DEFAULT_NAN: u32 = 0x7FC0_0000;
+
+/// `operation` on x and y, or the first NaN of them quieted; a NaN the operation makes is
+/// the default NaN. Explicit, as compilers commute `+` and `*` operands (which NaN wins).
+fn ordered(x: f32, y: f32, operation: impl FnOnce() -> f32) -> f32 {
+    if let Some(nan) = first_nan(&[x, y]) {
+        return nan;
+    }
+    let value = operation();
+    if value.is_nan() {
+        f32::from_bits(DEFAULT_NAN)
+    } else {
+        value
+    }
+}
+
 fn map2(a: u128, b: u128, context: &Context, f: impl Fn(f32, f32) -> f32) -> u128 {
     let (a, b) = (floats(a), floats(b));
     from_floats(std::array::from_fn(|i| {
@@ -183,24 +201,28 @@ pub fn to_unsigned(b: u128, scale: i32, context: &mut Context) -> u128 {
 
 /// vmsum3fp128: dot product of elements 0-2, in every element
 pub fn dot3(a: u128, b: u128, context: &mut Context) -> u128 {
+    dot(a, b, 3, context)
+}
+
+/// Products of the first `count` elements (flushed factors, each rounded) summed in element
+/// order, the sum flushed, in every element; NaNs by `ordered` at each step
+fn dot(a: u128, b: u128, count: usize, context: &Context) -> u128 {
     let (a, b) = (floats(a), floats(b));
-    let sum = context.flush(
-        (0..3)
-            .map(|i| context.flush(a[i]) * context.flush(b[i]))
-            .sum(),
-    );
-    from_floats([sum; 4])
+    let product = |i: usize| {
+        let (x, y) = (context.flush(a[i]), context.flush(b[i]));
+        ordered(x, y, || x * y)
+    };
+    let mut sum = product(0);
+    for i in 1..count {
+        let term = product(i);
+        sum = ordered(sum, term, || sum + term);
+    }
+    from_floats([context.flush(sum); 4])
 }
 
 /// vmsum4fp128: dot product of all four elements, in every element
 pub fn dot4(a: u128, b: u128, context: &mut Context) -> u128 {
-    let (a, b) = (floats(a), floats(b));
-    let sum = context.flush(
-        (0..4)
-            .map(|i| context.flush(a[i]) * context.flush(b[i]))
-            .sum(),
-    );
-    from_floats([sum; 4])
+    dot(a, b, 4, context)
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 package dev.frey.emu.settings
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -16,6 +17,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 
 /** Settings that take effect when a game starts. */
@@ -23,12 +25,33 @@ import androidx.compose.ui.unit.dp
 fun SettingsDialog(settings: AppSettings, onDismiss: () -> Unit) {
     var showFps by remember { mutableStateOf(settings.showFps) }
     var showReport by remember { mutableStateOf(settings.showReport) }
+    var choosingDriver by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    var driverName by remember {
+        mutableStateOf(DriverStore(context.applicationContext).find(settings.vulkanDriver)?.name ?: "Системный")
+    }
+    if (choosingDriver) {
+        DriverDialog(settings) {
+            choosingDriver = false
+            driverName = DriverStore(context.applicationContext).find(settings.vulkanDriver)?.name ?: "Системный"
+        }
+        return
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         confirmButton = { TextButton(onClick = onDismiss) { Text("Готово") } },
         title = { Text("Настройки") },
         text = {
             Column {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable { choosingDriver = true }
+                        .padding(vertical = 8.dp),
+                ) {
+                    Text("Драйвер GPU", style = MaterialTheme.typography.bodyLarge)
+                    Text(driverName, style = MaterialTheme.typography.bodySmall)
+                }
                 OptionRow(
                     title = "Показывать FPS",
                     summary = "Частота кадров игры поверх картинки",

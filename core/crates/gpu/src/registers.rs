@@ -1,6 +1,9 @@
 //! The Xenos register file: 0x8000 dword registers, byte offset = number × 4 in the MMIO window.
 //! Numbers from freedreno rnndb (`adreno-common.xml`, `adreno-a2xx.xml`).
 
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
 /// Registers in the file (the MMIO window is 0x20000 bytes)
 pub const REGISTER_COUNT: usize = 0x8000;
 
@@ -56,11 +59,15 @@ pub const VERTEX_FETCH_CONSTANTS: u32 = 0x4800;
 /// RBBM_STATUS: GUI_ACTIVE (bit 31) clear means idle
 pub const RBBM_STATUS_IDLE: u32 = 0;
 
+/// The register file. Clones share it: the CPU's MMIO window and a command processor on its
+/// own thread see one set of values. Values are relaxed atomics (plain loads and stores on the
+/// host); whoever hands work across threads orders it with fences (`frey_system::gpu_thread`).
+#[derive(Clone)]
 pub struct Registers {
-    values: Vec<u32>,
+    values: Arc<[AtomicU32]>,
     /// Writes to the display controller block (bytes 0x6000-0x67FF: scanout, gamma LUT), in
     /// order, the first `DISPLAY_LOG_LIMIT` — what the display hardware is told
-    pub display_writes: Vec<(u32, u32)>,
+    display_writes: Arc<Mutex<Vec<(u32, u32)>>>,
 }
 
 /// Display controller registers (dword index): bytes 0x6000-0x67FF
@@ -71,32 +78,71 @@ const DISPLAY_LOG_LIMIT: usize = 4096;
 impl Default for Registers {
     fn default() -> Self {
         Self {
-            values: vec![0; REGISTER_COUNT],
-            display_writes: Vec::new(),
+            values: (0..REGISTER_COUNT).map(|_| AtomicU32::new(0)).collect(),
+            display_writes: Arc::default(),
         }
     }
 }
 
 impl Registers {
     pub fn get(&self, register: u32) -> u32 {
-        self.values.get(register as usize).copied().unwrap_or(0)
+        self.values
+            .get(register as usize)
+            .map_or(0, |value| value.load(Ordering::Relaxed))
     }
 
     /// `count` registers from `first` (for copying constant blocks at once)
     pub fn range(&self, first: u32, count: u32) -> &[u32] {
         let start = (first as usize).min(self.values.len());
         let end = (start + count as usize).min(self.values.len());
-        &self.values[start..end]
+        let values = &self.values[start..end];
+        // SAFETY: AtomicU32 has the layout of u32. The CPU writes only MMIO registers, never
+        // the constant blocks this reads, so nothing changes them meanwhile
+        unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u32>(), values.len()) }
     }
 
     pub fn set(&mut self, register: u32, value: u32) {
-        if (DISPLAY_FIRST..DISPLAY_END).contains(&register)
-            && self.display_writes.len() < DISPLAY_LOG_LIMIT
-        {
-            self.display_writes.push((register, value));
+        if (DISPLAY_FIRST..DISPLAY_END).contains(&register) {
+            let mut writes = self.display_writes.lock().unwrap_or_else(|e| e.into_inner());
+            if writes.len() < DISPLAY_LOG_LIMIT {
+                writes.push((register, value));
+            }
         }
-        if let Some(slot) = self.values.get_mut(register as usize) {
-            *slot = value;
+        if let Some(slot) = self.values.get(register as usize) {
+            slot.store(value, Ordering::Relaxed);
         }
+    }
+
+    /// Writes `values` to the registers from `first` on (`one_register`: all to `first`) in
+    /// one go: for runs without registers that need more than the store (`set` logs display
+    /// controller writes; the command processor handles scratch and interrupt registers).
+    pub fn set_run(&mut self, first: u32, values: &[u32], one_register: bool) {
+        if one_register {
+            if let (Some(slot), Some(&last)) = (self.values.get(first as usize), values.last()) {
+                slot.store(last, Ordering::Relaxed);
+            }
+            return;
+        }
+        let start = first as usize;
+        let end = (start + values.len()).min(self.values.len());
+        if start < end {
+            for (slot, &value) in self.values[start..end].iter().zip(values) {
+                slot.store(value, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Whether `set_run` may write `first..first + count` (no display controller register)
+    pub fn plain_run(first: u32, count: u32) -> bool {
+        let end = first.saturating_add(count);
+        end <= DISPLAY_FIRST || first >= DISPLAY_END
+    }
+
+    /// The display controller writes logged so far
+    pub fn display_writes(&self) -> Vec<(u32, u32)> {
+        self.display_writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }

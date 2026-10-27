@@ -34,6 +34,11 @@ mod float;
 mod vector;
 
 pub const MAX_BLOCK_INSTRUCTIONS: usize = 64;
+
+thread_local! {
+    /// Side exits for conditional branches (`FREY_JIT_NO_SIDE_EXITS=1` turns them off)
+    static SIDE_EXITS: bool = std::env::var("FREY_JIT_NO_SIDE_EXITS").is_err();
+}
 const PAGE_SHIFT: u32 = 12;
 const PAGE_BYTES: u32 = 1 << PAGE_SHIFT;
 
@@ -61,6 +66,12 @@ mod host {
     pub const CONSTANT: Reg = 15;
     /// Helper addresses for BLR (IP0)
     pub const CALL: Reg = 16;
+    /// Address translation of guest memory accesses (argument registers, free outside helper
+    /// calls): apart from A-E, so guest registers loaded there stay known across accesses
+    pub const T0: Reg = 3;
+    pub const T1: Reg = 4;
+    pub const T2: Reg = 5;
+    pub const T3: Reg = 6;
 }
 
 /// Stack frame: FP/LR and x19-x26.
@@ -150,6 +161,8 @@ struct Access {
     update: bool,
     /// An FPR access: 4 bytes are a single (converted to and from double), 8 a double
     float: bool,
+    /// stfiwx: the low word of the FPR's bits, stored as they are
+    fpr_bits: bool,
 }
 
 /// The natively translated loads and stores.
@@ -204,6 +217,7 @@ fn access(mnemonic: &str) -> Option<Access> {
         signed,
         update,
         float: false,
+        fpr_bits: false,
     })
 }
 
@@ -225,6 +239,7 @@ fn float_access(mnemonic: &str) -> Option<Access> {
         "stfsx" => (Indexed, 4, true, false),
         "stfsux" => (Indexed, 4, true, true),
         "stfdx" => (Indexed, 8, true, false),
+        "stfiwx" => (Indexed, 4, true, false),
         _ => return None,
     };
     Some(Access {
@@ -234,6 +249,7 @@ fn float_access(mnemonic: &str) -> Option<Access> {
         signed: false,
         update,
         float: true,
+        fpr_bits: mnemonic == "stfiwx",
     })
 }
 
@@ -265,6 +281,29 @@ enum Slow {
         access: Access,
         pc: u32,
         index: usize,
+        /// What the fast path knew before the access (`arm64::Assembler::snapshot`): the slow
+        /// path reloads those registers after its call, so both ways into `join` keep it
+        known: Vec<arm64::Known>,
+    },
+    /// The whole instruction through the interpreter's handler, after which the registers
+    /// known before it are reloaded from the state and `result` (a vector register's state
+    /// offset) is loaded into the vector register RESULT (0): the fast path's way
+    HandlerKeeping {
+        entry: Label,
+        join: Label,
+        handler: u64,
+        word: u32,
+        pc: u32,
+        index: usize,
+        known: Vec<arm64::Known>,
+        result: Option<u32>,
+    },
+    /// A conditional branch taken in the middle of a block: pc = `target`, the instructions
+    /// up to it retired, then on to the target's block like a block end
+    SideExit {
+        entry: Label,
+        target: u32,
+        executed: usize,
     },
     /// The whole instruction through the interpreter's handler
     Handler {
@@ -277,15 +316,33 @@ enum Slow {
     },
 }
 
-struct Emitter {
+/// Where a block goes next, as far as known when it is translated: blocks already
+/// translated there are entered directly instead of through the lookup cache.
+#[derive(Clone, Copy)]
+enum BlockEnd {
+    /// Only the pc in the state says (bclr, bcctr taken)
+    Unknown,
+    Jump(u32),
+    /// A conditional branch: C holds 1 when taken (`branch_conditional`)
+    Branch { taken: Option<u32>, not_taken: u32 },
+}
+
+struct Emitter<'a> {
     asm: Assembler,
     helpers: Helpers,
     fast: bool,
+    end: BlockEnd,
+    /// Host entry of the translated block at a guest pc, if there is one
+    linked: &'a dyn Fn(u32) -> Option<u64>,
     /// x0 holds a helper's nonzero code: 1 = branched (state set), 2 = exit
     exit_code: Label,
     /// A helper failed and recorded the exit
     exit_one: Label,
     epilogue: Label,
+    /// Returns 0 to the run loop (the block's normal way out when it does not chain)
+    return_zero: Label,
+    /// The last instruction translated was a bc with a side exit: the block goes on
+    side_exit: bool,
     slow: Vec<Slow>,
 }
 
@@ -298,18 +355,27 @@ pub fn translate(
     decode: impl Fn(u32) -> Option<Decoded>,
     helpers: Helpers,
     fast: bool,
+    linked: &dyn Fn(u32) -> Option<u64>,
 ) -> Option<Translation> {
     let mut asm = Assembler::default();
+    if std::env::var("FREY_JIT_NO_FORWARD").is_err() {
+        asm.forward_state(host::STATE, host::PHYSICAL);
+    }
     let exit_code = asm.label();
     let exit_one = asm.label();
     let epilogue = asm.label();
+    let return_zero = asm.label();
     let mut emitter = Emitter {
         asm,
         helpers,
         fast,
+        end: BlockEnd::Unknown,
+        linked,
         exit_code,
         exit_one,
         epilogue,
+        return_zero,
+        side_exit: false,
         slow: Vec::new(),
     };
     emitter.prologue();
@@ -328,9 +394,14 @@ pub fn translate(
             ended = true;
             break;
         }
+        if std::mem::take(&mut emitter.side_exit) {
+            // A conditional branch left by a side exit when taken: on with the fallthrough
+            continue;
+        }
         if ends_block(decoded.mnemonic) {
             // A fallback that fell through (a branch not taken)
             emitter.set_pc(pc.wrapping_add(4));
+            emitter.end = BlockEnd::Jump(pc.wrapping_add(4));
             ended = true;
             break;
         }
@@ -340,6 +411,7 @@ pub fn translate(
     }
     if !ended {
         emitter.set_pc(start.wrapping_add(4 * count as u32));
+        emitter.end = BlockEnd::Jump(start.wrapping_add(4 * count as u32));
     }
     emitter.finish_block(count);
     Some(Translation {
@@ -348,7 +420,7 @@ pub fn translate(
     })
 }
 
-impl Emitter {
+impl Emitter<'_> {
     fn emit(&mut self, word: u32) {
         self.asm.emit(word);
     }
@@ -378,23 +450,34 @@ impl Emitter {
         self.emit(arm64::ldr_x(A, STATE, retired()));
         self.add_constant(true, A, A, count as i64);
         self.emit(arm64::str_x(A, STATE, retired()));
-        // Chaining: below the limit, code unchanged and the next block in the lookup cache →
-        // jump into it past its prologue
-        let done = self.asm.label();
+        // Chaining: below the limit and the next block in the lookup cache → jump into it past
+        // its prologue (changed code sets the limit to 0 with `stop_chaining`)
+        let done = self.return_zero;
         self.emit(arm64::ldr_x(B, CONTEXT, CONTEXT_LIMIT));
         self.emit(arm64::cmp_reg(true, A, B));
         self.asm.b_cond_to(cond::HS, done);
-        self.emit(arm64::ldr_x(B, CONTEXT, CONTEXT_STOP_CHAINING));
-        self.asm.compare_zero_to(B, true, true, done);
-        self.emit(arm64::ldr_w(C, STATE, pc()));
-        self.emit(arm64::ubfx(false, VALUE, C, 2, LOOKUP_BITS));
-        self.emit(arm64::add_reg(true, VALUE, LOOKUP, VALUE, 4));
-        self.emit(arm64::ldr_x(D, VALUE, 0));
-        self.emit(arm64::cmp_reg(true, D, C));
-        self.asm.b_cond_to(cond::NE, done);
-        self.emit(arm64::ldr_x(E, VALUE, 8));
-        self.emit(arm64::add_imm(true, E, E, PROLOGUE_BYTES));
-        self.emit(arm64::br(E));
+        // Static targets already translated: straight into them
+        match self.end {
+            BlockEnd::Unknown => {}
+            BlockEnd::Jump(target) => self.jump_to_block(target),
+            BlockEnd::Branch { taken, not_taken } => {
+                let (taken, not_taken) = (taken.and_then(self.linked), (self.linked)(not_taken));
+                if taken.is_some() || not_taken.is_some() {
+                    let other = self.asm.label();
+                    self.asm.compare_zero_to(C, false, false, other);
+                    if let Some(entry) = taken {
+                        self.jump_to_entry(entry);
+                    } else {
+                        self.lookup_next(done);
+                    }
+                    self.asm.bind(other);
+                    if let Some(entry) = not_taken {
+                        self.jump_to_entry(entry);
+                    }
+                }
+            }
+        }
+        self.lookup_next(done);
         self.asm.bind(done);
         self.emit(arm64::movz(true, 0, 0, 0));
         self.asm.bind(self.epilogue);
@@ -414,6 +497,36 @@ impl Emitter {
         for slow in std::mem::take(&mut self.slow) {
             self.slow_path(slow);
         }
+    }
+
+    /// The next block through the lookup cache by the state's pc, or to `miss`.
+    fn lookup_next(&mut self, miss: Label) {
+        use host::*;
+        self.emit(arm64::ldr_w(C, STATE, pc()));
+        self.emit(arm64::ubfx(false, VALUE, C, 2, LOOKUP_BITS));
+        self.emit(arm64::add_reg(true, VALUE, LOOKUP, VALUE, 4));
+        self.emit(arm64::ldr_x(D, VALUE, 0));
+        self.emit(arm64::cmp_reg(true, D, C));
+        self.asm.b_cond_to(cond::NE, miss);
+        self.emit(arm64::ldr_x(E, VALUE, 8));
+        self.emit(arm64::add_imm(true, E, E, PROLOGUE_BYTES));
+        self.emit(arm64::br(E));
+    }
+
+    /// Into the translated block at `target` if there is one (else nothing is emitted).
+    fn jump_to_block(&mut self, target: u32) {
+        if let Some(entry) = (self.linked)(target) {
+            self.jump_to_entry(entry);
+        }
+    }
+
+    /// Into a translated block's code past its prologue. Blocks are only ever dropped all
+    /// together with the code memory (`Jit::flush`), so the entry stays valid.
+    fn jump_to_entry(&mut self, entry: u64) {
+        use host::*;
+        self.asm
+            .load_constant(true, E, entry + u64::from(PROLOGUE_BYTES));
+        self.emit(arm64::br(E));
     }
 
     fn finish(self) -> Vec<u32> {
@@ -487,6 +600,38 @@ impl Emitter {
         self.set_cr_field(field, C);
     }
 
+    /// Compares A (loaded, `wide`) with the second operand of cmp/cmpl (rB) or cmpi/cmpli (the
+    /// immediate: CMP/CMN #imm12 when it fits, no constant register).
+    fn compare_operand(&mut self, wide: bool, mnemonic: &str, word: u32) {
+        use host::*;
+        let immediate = match mnemonic {
+            "cmpi" => Some(simm16(word) as i64),
+            "cmpli" => Some(uimm16(word) as i64),
+            _ => None,
+        };
+        match immediate {
+            Some(value) if (0..4096).contains(&value) => {
+                self.emit(arm64::cmp_imm(wide, A, value as u32))
+            }
+            Some(value) if (-4095..0).contains(&value) => {
+                self.emit(arm64::cmn_imm(wide, A, (-value) as u32))
+            }
+            Some(value) => {
+                let bits = if wide { value as u64 } else { value as u32 as u64 };
+                self.asm.load_constant(wide, B, bits);
+                self.emit(arm64::cmp_reg(wide, A, B));
+            }
+            None => {
+                if wide {
+                    self.load_gpr(B, rb(word));
+                } else {
+                    self.load_gpr_word(B, rb(word));
+                }
+                self.emit(arm64::cmp_reg(wide, A, B));
+            }
+        }
+    }
+
     /// CR0 of a record form from the result in `value` (32-bit mode: its low word, signed).
     fn record(&mut self, value: Reg) {
         self.emit(arm64::cmp_imm(false, value, 0));
@@ -533,18 +678,18 @@ impl Emitter {
             }
             // The yield hint goes through the interpreter, which reports Exit::Yield
             "or" if word == YIELD_HINT => self.fallback(decoded, word, pc, index),
-            "or" | "and" | "xor" | "nor" | "andc" | "orc" => {
+            "or" | "and" | "xor" | "nor" | "andc" | "orc" | "nand" | "eqv" => {
                 let (op, invert) = match decoded.mnemonic {
                     "or" | "nor" => (Logic::Orr, false),
                     "orc" => (Logic::Orr, true),
-                    "and" => (Logic::And, false),
+                    "and" | "nand" => (Logic::And, false),
                     "andc" => (Logic::And, true),
                     _ => (Logic::Eor, false),
                 };
                 self.load_gpr(A, rt(word));
                 self.load_gpr(B, rb(word));
                 self.emit(arm64::logic_reg(true, op, invert, A, A, B));
-                if decoded.mnemonic == "nor" {
+                if matches!(decoded.mnemonic, "nor" | "nand" | "eqv") {
                     self.emit(arm64::logic_reg(true, Logic::Orr, true, A, ZR, A));
                 }
                 self.store_gpr(A, ra(word));
@@ -614,13 +759,61 @@ impl Emitter {
                 // L = 1: the whole doublewords
                 let signed = matches!(decoded.mnemonic, "cmpi" | "cmp");
                 self.load_gpr(A, ra(word));
-                match decoded.mnemonic {
-                    "cmpi" => self.asm.load_constant(true, B, simm16(word) as u64),
-                    "cmpli" => self.asm.load_constant(true, B, uimm16(word)),
-                    _ => self.load_gpr(B, rb(word)),
-                }
-                self.emit(arm64::cmp_reg(true, A, B));
+                self.compare_operand(true, decoded.mnemonic, word);
                 self.compare_field(crfd(word), signed);
+            }
+            "divw" if !oe => {
+                // A zero divisor or MIN / -1 gives 0 (the interpreter's choice); the quotient
+                // zero-extended
+                self.load_gpr_word(A, ra(word));
+                self.load_gpr_word(B, rb(word));
+                self.emit(arm64::sdiv(false, C, A, B));
+                self.asm.load_constant(false, D, 0x8000_0000);
+                self.emit(arm64::cmp_reg(false, A, D));
+                self.emit(arm64::cset(E, cond::EQ));
+                self.asm.load_constant(false, D, 0xFFFF_FFFF);
+                self.emit(arm64::cmp_reg(false, B, D));
+                self.emit(arm64::cset(D, cond::EQ));
+                self.emit(arm64::logic_reg(false, Logic::And, false, E, E, D));
+                self.emit(arm64::cmp_imm(false, E, 0));
+                self.emit(arm64::csel(false, C, C, ZR, cond::EQ));
+                self.store_gpr(C, rt(word));
+                if rc {
+                    self.record(C);
+                }
+            }
+            "mulhw" if !oe => {
+                // The high word of the signed product, sign-extended
+                self.load_gpr_word(A, ra(word));
+                self.load_gpr_word(B, rb(word));
+                self.emit(arm64::smull(A, A, B));
+                self.emit(arm64::asr_x(A, A, 32));
+                self.store_gpr(A, rt(word));
+                if rc {
+                    self.record(A);
+                }
+            }
+            "sraw" => {
+                // The word sign-extended, shifted by 0-63 (32-63 fill with the sign); CA: a
+                // negative source lost 1 bits (interpreter `shift_right_algebraic_word`)
+                self.load_gpr_word(A, rt(word));
+                self.emit(arm64::sign_extend(A, A, 32));
+                self.load_gpr(C, rb(word));
+                self.asm.load_constant(true, B, 0x3F);
+                self.emit(arm64::logic_reg(true, Logic::And, false, C, C, B));
+                self.asm.load_constant(true, D, u64::MAX);
+                self.emit(arm64::lslv(D, D, C));
+                self.emit(arm64::logic_reg(true, Logic::And, true, D, A, D));
+                self.emit(arm64::asrv(A, A, C));
+                self.emit(arm64::cmp_imm(true, D, 0));
+                self.emit(arm64::cset(D, cond::NE));
+                self.emit(arm64::lsr(true, E, A, 63));
+                self.emit(arm64::logic_reg(false, Logic::And, false, D, D, E));
+                self.emit(arm64::strb(D, STATE, carry()));
+                self.store_gpr(A, ra(word));
+                if rc {
+                    self.record(A);
+                }
             }
             "divwu" if !oe => {
                 // A zero divisor gives 0 (the interpreter's choice; UDIV's too)
@@ -635,12 +828,7 @@ impl Emitter {
             "cmpi" | "cmpli" | "cmp" | "cmpl" if word & COMPARE_DOUBLEWORD == 0 => {
                 let signed = matches!(decoded.mnemonic, "cmpi" | "cmp");
                 self.load_gpr_word(A, ra(word));
-                match decoded.mnemonic {
-                    "cmpi" => self.asm.load_constant(false, B, simm16(word) as u32 as u64),
-                    "cmpli" => self.asm.load_constant(false, B, uimm16(word)),
-                    _ => self.load_gpr_word(B, rb(word)),
-                }
-                self.emit(arm64::cmp_reg(false, A, B));
+                self.compare_operand(false, decoded.mnemonic, word);
                 self.compare_field(crfd(word), signed);
             }
             "srawi" => {
@@ -754,11 +942,78 @@ impl Emitter {
                     self.record(A);
                 }
             }
+            "subfc" | "subfe" | "addze" if !oe => {
+                // 32-bit mode, as addic: CA is the carry out of the low words. subfc: RB - RA
+                // (!RA + RB + 1); subfe: !RA + RB + CA; addze: RA + CA. The host C flag
+                // carries CA in (AArch64 SBC is Rn - Rm - !C = Rn + !Rm + C, as PowerPC's)
+                let extended = !decoded.mnemonic.starts_with("subfc");
+                if extended {
+                    self.emit(arm64::ldrb(D, STATE, carry()));
+                    // C = (D >= 1) = CA
+                    self.emit(arm64::cmp_imm(false, D, 1));
+                }
+                self.load_gpr(A, ra(word));
+                if decoded.mnemonic.starts_with("addze") {
+                    // The 64-bit value first (ADC leaves the flags), then the low-word carry
+                    self.emit(arm64::adc(true, false, B, A, ZR));
+                    self.emit(arm64::adc(false, true, C, A, ZR));
+                } else {
+                    self.load_gpr(C, rb(word));
+                    if extended {
+                        self.emit(arm64::sbc(true, false, B, C, A));
+                        self.emit(arm64::sbc(false, true, D, C, A));
+                    } else {
+                        self.emit(arm64::sub_reg(true, B, C, A));
+                        self.emit(arm64::subs_w(D, C, A));
+                    }
+                }
+                self.emit(arm64::cset(C, cond::HS));
+                self.emit(arm64::strb(C, STATE, carry()));
+                self.store_gpr(B, rt(word));
+                if rc {
+                    self.record(B);
+                }
+            }
             "mulli" => {
                 self.load_gpr(A, ra(word));
                 self.asm.load_constant(true, B, simm16(word) as u64);
                 self.emit(arm64::mul(true, A, A, B));
                 self.store_gpr(A, rt(word));
+            }
+            "cntlzd" => {
+                self.load_gpr(A, rt(word));
+                self.emit(arm64::clz_x(A, A));
+                self.store_gpr(A, ra(word));
+                if rc {
+                    self.record(A);
+                }
+            }
+            "srad" => {
+                // Amounts 64-127 fill with the sign; CA: a negative source lost 1 bits
+                // (interpreter `shift_right_algebraic_doubleword`)
+                self.load_gpr(A, rt(word));
+                self.load_gpr(B, rb(word));
+                self.asm.load_constant(true, C, 0x7F);
+                self.emit(arm64::logic_reg(true, Logic::And, false, B, B, C));
+                self.emit(arm64::cmp_imm(true, B, 63));
+                self.asm.load_constant(true, C, 63);
+                self.emit(arm64::csel(true, C, C, B, cond::HI));
+                // D = bits shifted out: A & ((1 << amount) - 1), all of A from 64 on
+                self.asm.load_constant(true, D, u64::MAX);
+                self.emit(arm64::lslv(D, D, C));
+                self.emit(arm64::logic_reg(true, Logic::And, true, D, A, D));
+                self.emit(arm64::csel(true, D, A, D, cond::HI));
+                self.emit(arm64::asrv(A, A, C));
+                // CA = source negative (now: A's sign) and D != 0
+                self.emit(arm64::cmp_imm(true, D, 0));
+                self.emit(arm64::cset(D, cond::NE));
+                self.emit(arm64::lsr(true, E, A, 63));
+                self.emit(arm64::logic_reg(false, Logic::And, false, D, D, E));
+                self.emit(arm64::strb(D, STATE, carry()));
+                self.store_gpr(A, ra(word));
+                if rc {
+                    self.record(A);
+                }
             }
             "cntlzw" => {
                 self.load_gpr_word(A, rt(word));
@@ -828,9 +1083,16 @@ impl Emitter {
                 };
                 self.link(word, pc);
                 self.set_pc(target);
+                self.end = BlockEnd::Jump(target);
                 return true;
             }
             "bc" | "bclr" | "bcctr" => {
+                // A bc to a known target without linking: a side exit, the block goes on
+                if decoded.mnemonic == "bc" && !bit31(word) && SIDE_EXITS.with(|on| *on) {
+                    self.side_exit_branch(word, pc, index);
+                    self.side_exit = true;
+                    return false;
+                }
                 self.branch_conditional(decoded.mnemonic, word, pc);
                 return true;
             }
@@ -861,10 +1123,55 @@ impl Emitter {
         }
     }
 
+    /// bc (LK = 0) leaving the block when taken (`Slow::SideExit`), falling through in it
+    fn side_exit_branch(&mut self, word: u32, pc: u32, index: usize) {
+        use host::*;
+        let bo = bo(word);
+        let displacement = bd(word) as u32;
+        let target = if bit30(word) {
+            displacement
+        } else {
+            pc.wrapping_add(displacement)
+        };
+        // Taken flag into C (1 = taken), as in `branch_conditional`
+        let decrement = bo & BO_KEEP_CTR == 0;
+        let test_condition = bo & BO_IGNORE_CONDITION == 0;
+        if decrement {
+            self.emit(arm64::ldr_x(A, STATE, ctr()));
+            self.emit(arm64::sub_imm(true, A, A, 1));
+            self.emit(arm64::str_x(A, STATE, ctr()));
+            self.emit(arm64::cmp_imm(false, A, 0));
+            let when = if bo & BO_CTR_ZERO != 0 {
+                cond::EQ
+            } else {
+                cond::NE
+            };
+            self.emit(arm64::cset(C, when));
+        } else {
+            self.emit(arm64::movz(false, C, 1, 0));
+        }
+        if test_condition {
+            self.emit(arm64::ldr_w(B, STATE, cr()));
+            self.emit(arm64::ubfx(false, B, B, 31 - bi(word), 1));
+            if bo & BO_CONDITION_VALUE == 0 {
+                self.emit(arm64::eor_one(B, B));
+            }
+            self.emit(arm64::logic_reg(false, Logic::And, false, C, C, B));
+        }
+        let entry = self.asm.label();
+        self.asm.compare_zero_to(C, false, true, entry);
+        self.slow.push(Slow::SideExit {
+            entry,
+            target,
+            executed: index + 1,
+        });
+    }
+
     fn branch_conditional(&mut self, mnemonic: &str, word: u32, pc: u32) {
         use host::*;
         let bo = bo(word);
         // Target into E, from LR/CTR before this instruction links (bclr) or decrements
+        let mut static_target = None;
         match mnemonic {
             "bc" => {
                 let displacement = bd(word) as u32;
@@ -873,6 +1180,7 @@ impl Emitter {
                 } else {
                     pc.wrapping_add(displacement)
                 };
+                static_target = Some(target);
                 self.asm.load_constant(false, E, target as u64);
             }
             _ => {
@@ -913,6 +1221,10 @@ impl Emitter {
         self.emit(arm64::cmp_imm(false, C, 0));
         self.emit(arm64::csel(false, E, E, D, cond::NE));
         self.emit(arm64::str_w(E, STATE, self::pc()));
+        self.end = BlockEnd::Branch {
+            taken: static_target,
+            not_taken: pc.wrapping_add(4),
+        };
     }
 
     /// The interpreter's handler, called directly.
@@ -967,8 +1279,7 @@ impl Emitter {
             return;
         }
         self.effective_address(Form::Indexed, word);
-        self.emit(arm64::lsr(false, ADDRESS, ADDRESS, bytes.trailing_zeros()));
-        self.emit(arm64::lsl(false, ADDRESS, ADDRESS, bytes.trailing_zeros()));
+        self.emit(arm64::clear_low_bits(ADDRESS, ADDRESS, bytes.trailing_zeros()));
         let entry = self.asm.label();
         let join = self.asm.label();
         self.emit(arm64::lsr(false, A, ADDRESS, PAGE_SHIFT));
@@ -999,7 +1310,9 @@ impl Emitter {
         use host::*;
         self.effective_address(access.form, word);
         if access.store {
-            if access.float {
+            if access.fpr_bits {
+                self.emit(arm64::ldr_x(VALUE, STATE, fpr(rt(word))));
+            } else if access.float {
                 if access.bytes == 4 {
                     self.emit(arm64::ldr_d(0, STATE, fpr(rt(word))));
                     self.emit(arm64::fcvt_double_to_single(0, 0));
@@ -1013,27 +1326,30 @@ impl Emitter {
         }
         let entry = self.asm.label();
         let join = self.asm.label();
+        // Registers the access changes either way; the rest of what is known survives it
+        let changed = [T0, T1, T2, T3, VALUE].map(|register| (false, register));
+        let known = self.asm.snapshot();
         if self.fast {
             // Physical page from the page table; slow path when unmapped or crossing a page
-            self.emit(arm64::lsr(false, A, ADDRESS, PAGE_SHIFT));
-            self.emit(arm64::load_store_register(4, true, B, PAGES, A, true));
-            self.asm.compare_zero_to(B, false, false, entry);
-            self.emit(arm64::ubfx(false, C, ADDRESS, 0, PAGE_SHIFT));
+            self.emit(arm64::lsr(false, T0, ADDRESS, PAGE_SHIFT));
+            self.emit(arm64::load_store_register(4, true, T1, PAGES, T0, true));
+            self.asm.compare_zero_to(T1, false, false, entry);
+            self.emit(arm64::ubfx(false, T2, ADDRESS, 0, PAGE_SHIFT));
             if access.bytes > 1 {
-                self.emit(arm64::cmp_imm(false, C, PAGE_BYTES - access.bytes));
+                self.emit(arm64::cmp_imm(false, T2, PAGE_BYTES - access.bytes));
                 self.asm.b_cond_to(cond::HI, entry);
             }
-            self.emit(arm64::sub_imm(false, B, B, 1));
+            self.emit(arm64::sub_imm(false, T1, T1, 1));
             if access.store {
                 // Stores to pages holding decoded code go through Memory (invalidation)
-                self.emit(arm64::load_store_register(1, true, D, CODE_PAGES, B, false));
-                self.asm.compare_zero_to(D, false, true, entry);
+                self.emit(arm64::load_store_register(1, true, T3, CODE_PAGES, T1, false));
+                self.asm.compare_zero_to(T3, false, true, entry);
             }
-            self.emit(arm64::add_reg(true, B, C, B, PAGE_SHIFT));
+            self.emit(arm64::add_reg(true, T1, T2, T1, PAGE_SHIFT));
             if access.store {
                 let source = if access.bytes > 1 {
-                    self.emit(arm64::rev(access.bytes, D, VALUE));
-                    D
+                    self.emit(arm64::rev(access.bytes, T3, VALUE));
+                    T3
                 } else {
                     VALUE
                 };
@@ -1042,7 +1358,7 @@ impl Emitter {
                     false,
                     source,
                     PHYSICAL,
-                    B,
+                    T1,
                     false,
                 ));
             } else {
@@ -1051,7 +1367,7 @@ impl Emitter {
                     true,
                     VALUE,
                     PHYSICAL,
-                    B,
+                    T1,
                     false,
                 ));
                 if access.bytes > 1 {
@@ -1062,6 +1378,11 @@ impl Emitter {
             self.asm.b_to(entry);
         }
         self.asm.bind(join);
+        let known: Vec<arm64::Known> = known
+            .into_iter()
+            .filter(|known| !changed.contains(&(known.vector, known.register)))
+            .collect();
+        self.asm.restore(known.clone(), &[]);
         if !access.store && access.float {
             if access.bytes == 4 {
                 self.emit(arm64::fmov_from_general(0, VALUE));
@@ -1085,6 +1406,7 @@ impl Emitter {
             access,
             pc,
             index,
+            known,
         });
     }
 
@@ -1097,6 +1419,7 @@ impl Emitter {
                 access,
                 pc,
                 index,
+                known,
             } => {
                 self.asm.bind(entry);
                 self.emit(arm64::mov(1, ADDRESS));
@@ -1115,6 +1438,47 @@ impl Emitter {
                     self.call(self.helpers.read);
                     self.asm.compare_zero_to(1, true, true, self.exit_one);
                     self.emit(arm64::mov(VALUE, 0));
+                }
+                // The registers the fast path knew, from the state the helper left alone
+                for held in known {
+                    self.emit(held.reload(STATE));
+                }
+                self.asm.b_to(join);
+            }
+            Slow::SideExit {
+                entry,
+                target,
+                executed,
+            } => {
+                self.asm.bind(entry);
+                self.set_pc(target);
+                self.emit(arm64::ldr_x(A, STATE, retired()));
+                self.add_constant(true, A, A, executed as i64);
+                self.emit(arm64::str_x(A, STATE, retired()));
+                let done = self.return_zero;
+                self.emit(arm64::ldr_x(B, CONTEXT, CONTEXT_LIMIT));
+                self.emit(arm64::cmp_reg(true, A, B));
+                self.asm.b_cond_to(cond::HS, done);
+                self.jump_to_block(target);
+                self.lookup_next(done);
+            }
+            Slow::HandlerKeeping {
+                entry,
+                join,
+                handler,
+                word,
+                pc,
+                index,
+                known,
+                result,
+            } => {
+                self.asm.bind(entry);
+                self.fallback_handler(handler, word, pc, index);
+                for held in known {
+                    self.emit(held.reload(STATE));
+                }
+                if let Some(offset) = result {
+                    self.emit(arm64::ldr_q(0, STATE, offset));
                 }
                 self.asm.b_to(join);
             }

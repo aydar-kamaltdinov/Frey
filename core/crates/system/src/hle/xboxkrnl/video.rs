@@ -178,7 +178,7 @@ pub fn vd_initialize_ring_buffer(call: &mut Call) -> Result<Outcome, Failure> {
     let base = call.argument_u32(0);
     let size_log2 = call.argument_u32(1);
     let dwords = 1u32 << (size_log2 + 1);
-    call.kernel.graphics.processor.set_ring(base, dwords);
+    call.kernel.graphics.processor().set_ring(base, dwords);
     call.memory
         .gpu_registers
         .set(frey_gpu::registers::CP_RB_WPTR, 0);
@@ -191,7 +191,7 @@ pub fn vd_initialize_ring_buffer(call: &mut Call) -> Result<Outcome, Failure> {
 /// VdEnableRingBufferRPtrWriteBack(physical address, log2 block size) (NFS 82598468)
 pub fn vd_enable_ring_buffer_rptr_write_back(call: &mut Call) -> Result<Outcome, Failure> {
     let address = call.argument_u32(0) & frey_gpu::bus::PHYSICAL_MASK;
-    call.kernel.graphics.processor.read_pointer_writeback = Some(address);
+    call.kernel.graphics.processor().read_pointer_writeback = Some(address);
     call.kernel.log.push(format!(
         "rptr write-back {address:08X} (block log2 {})",
         call.argument_u32(1)

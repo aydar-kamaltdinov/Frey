@@ -54,9 +54,39 @@ pub struct GuestThread {
     /// A spinning thread (yields without work) is passed over until then (FILETIME) while
     /// other threads can run: on the console they run on other hardware threads at once
     pub backoff_until: u64,
+    /// Where its last full quanta ended (a ring, `quantum_end_count` written so far): a thread
+    /// whose full quanta keep ending at the same few places is polling in a loop
+    pub quantum_ends: [u32; SPIN_WINDOW],
+    pub quantum_end_count: usize,
 }
 
+/// Full quanta looked at, and at most this many distinct end addresses among them, for a
+/// thread to count as polling (NFS MW's render thread waiting for ring space ends its quanta
+/// at two addresses)
+pub const SPIN_WINDOW: usize = 8;
+const SPIN_DISTINCT_ENDS: usize = 2;
+
 impl GuestThread {
+    /// Notes where a full quantum ended; true when the last `SPIN_WINDOW` full quanta ended at
+    /// no more than `SPIN_DISTINCT_ENDS` addresses.
+    pub fn note_quantum_end(&mut self, pc: u32) -> bool {
+        self.quantum_ends[self.quantum_end_count % SPIN_WINDOW] = pc;
+        self.quantum_end_count += 1;
+        if self.quantum_end_count < SPIN_WINDOW {
+            return false;
+        }
+        let mut distinct: Vec<u32> = Vec::with_capacity(SPIN_WINDOW);
+        for &end in &self.quantum_ends {
+            if !distinct.contains(&end) {
+                distinct.push(end);
+                if distinct.len() > SPIN_DISTINCT_ENDS {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     pub fn runnable(&self) -> bool {
         self.suspend_count == 0 && matches!(self.status, ThreadStatus::Ready)
     }
@@ -67,7 +97,7 @@ pub struct Scheduler {
     pub threads: Vec<GuestThread>,
     /// Finished waits by (thread id, return address, its caller): count and total FILETIME ticks — where
     /// threads spend their time when they are not running (reports)
-    pub wait_profile: std::collections::HashMap<(u32, u32, u32), (u64, u64)>,
+    pub wait_profile: frey_gpu::fast_hash::FastMap<(u32, u32, u32), (u64, u64)>,
     /// Where the round-robin search starts next
     cursor: usize,
 }

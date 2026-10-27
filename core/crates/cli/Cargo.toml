@@ -14,6 +14,7 @@ frey-cpu = { path = "../cpu" }
 frey-system = { path = "../system" }
 frey-gpu = { path = "../gpu" }
 frey-vulkan = { path = "../vulkan" }
+libc = "0.2"
 
 [[bin]]
 name = "frey-disasm"

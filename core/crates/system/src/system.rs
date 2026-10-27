@@ -23,16 +23,11 @@ const QUANTUM: u64 = 10_000;
 pub const STACK_RESERVE: u32 = 0x100;
 /// VSCR non-Java mode: Xenon vector code runs with denormals flushed
 pub const VSCR_NON_JAVA: u32 = 1 << 16;
-/// Longest host sleep while every thread waits for a deadline
-const MAX_IDLE_SLEEP: Duration = Duration::from_millis(5);
 /// Turns between wait checks when nothing announced a change (a backstop)
 const WAKE_CHECK_TURNS: u64 = 64;
 /// A turn that ends in a yield after at most this many instructions did no work (a
 /// `Sleep(0)` / spin-hint loop)
 const IDLE_TURN_INSTRUCTIONS: u64 = 256;
-/// Longest host sleep for a lone spinning thread: it may poll the clock or a register that
-/// changes with time
-const SPIN_SLEEP: Duration = Duration::from_micros(500);
 /// How long a spinning thread is passed over while others can run (FILETIME ticks: 200 µs)
 const SPIN_BACKOFF_TICKS: u64 = 200 * TICKS_PER_MICROSECOND;
 /// FILETIME ticks per microsecond
@@ -168,10 +163,21 @@ pub fn create_thread(
         affinity: 0,
         waiting_since: None,
         backoff_until: 0,
+        quantum_ends: [0; crate::kernel::scheduler::SPIN_WINDOW],
+        quantum_end_count: 0,
     }))
 }
 
 impl System {
+    /// Host time spent on GPU commands and the renderer: the GPU thread's busy time when it
+    /// runs, else the system loop's time servicing graphics
+    pub fn graphics_busy_nanos(&self) -> u64 {
+        match &self.kernel.graphics.gpu_thread {
+            Some(thread) => thread.busy_nanos(),
+            None => self.graphics_nanos,
+        }
+    }
+
     /// Loads `xex`; `disc` is the game's volume, mounted as the disc device.
     pub fn load(
         xex: &Xex,
@@ -284,6 +290,18 @@ impl System {
         frames
     }
 
+    /// Moves the command processor (with its renderer, installed by now) to its own thread
+    /// (`gpu_thread`).
+    pub fn start_gpu_thread(&mut self) {
+        if self.kernel.graphics.gpu_thread.is_some() {
+            return;
+        }
+        let view = self.memory.gpu_view();
+        let thread = crate::gpu_thread::GpuThread::start(self.kernel.graphics.processor.clone(), view);
+        self.memory.gpu_kick = thread.thread();
+        self.kernel.graphics.gpu_thread = Some(thread);
+    }
+
     pub fn run(&mut self, max_steps: u64) -> Stop {
         let mut steps = 0u64;
         // The thread of the previous turn and when that turn began (host ns)
@@ -304,7 +322,9 @@ impl System {
                 entry.2 += self.kernel.clock.elapsed_nanos().saturating_sub(began);
             }
             let now = self.kernel.clock.system_time();
-            let pending = self.kernel.graphics.processor.has_work(&mut self.memory);
+            // (With the GPU thread the processor runs there: nothing to time here)
+            let pending = self.kernel.graphics.gpu_thread.is_none()
+                && self.kernel.graphics.processor().has_work(&mut self.memory);
             if let Err(fault) = self.service_graphics(now) {
                 return Stop::Cpu {
                     exit: Exit::MemoryFault(fault),
@@ -344,14 +364,24 @@ impl System {
                 };
             }
             let Some(index) = self.kernel.scheduler.next_runnable(now) else {
+                // Nothing to run: sleep until the next event (a deadline, a timer, the vertical
+                // blank) or until the GPU thread wakes this one (interrupts, finished packets)
                 let deadlines = [
                     self.kernel.scheduler.earliest_deadline(),
                     self.kernel.timers.earliest(),
+                    self.kernel
+                        .graphics
+                        .interrupt_callback
+                        .map(|_| self.kernel.graphics.next_vblank),
                 ];
                 match deadlines.into_iter().flatten().min() {
                     Some(deadline) => {
                         let wait = deadline.saturating_sub(now) / TICKS_PER_MICROSECOND;
-                        std::thread::sleep(Duration::from_micros(wait).min(MAX_IDLE_SLEEP));
+                        std::thread::park_timeout(Duration::from_micros(wait));
+                        continue;
+                    }
+                    None if self.kernel.graphics.gpu_thread.is_some() => {
+                        std::thread::park();
                         continue;
                     }
                     None => return Stop::Deadlock,
@@ -362,10 +392,12 @@ impl System {
             // nearest one instead of turning the loop
             if let Some((previous_thread, instructions)) = last_turn {
                 let thread_id = self.kernel.scheduler.threads[index].block.id;
+                // Only with the GPU on its own thread: otherwise this loop is what runs the GPU
                 if self.yielded
                     && previous_thread == thread_id
                     && instructions <= IDLE_TURN_INSTRUCTIONS
                     && self.kernel.scheduler.runnable_count() == 1
+                    && self.kernel.graphics.gpu_thread.is_some()
                 {
                     let events = [
                         self.kernel.scheduler.earliest_deadline(),
@@ -379,8 +411,10 @@ impl System {
                     let wait = Duration::from_micros(
                         nearest.saturating_sub(now) / TICKS_PER_MICROSECOND,
                     );
+                    // Until the nearest event, or the GPU thread's wake-up (finished packets,
+                    // interrupts): what such a thread polls for
                     if !wait.is_zero() {
-                        std::thread::sleep(wait.min(SPIN_SLEEP));
+                        std::thread::park_timeout(wait);
                     }
                 }
             }
@@ -388,13 +422,17 @@ impl System {
             let began = self.kernel.clock.elapsed_nanos();
             let thread_id = self.kernel.scheduler.threads[index].block.id;
             let (ran, stop) = self.run_thread(index, budget);
-            // A yield after (almost) no work: a spin loop (Sleep(0), spin hints)
-            self.kernel.scheduler.threads[index].backoff_until =
-                if self.yielded && ran <= IDLE_TURN_INSTRUCTIONS {
-                    now + SPIN_BACKOFF_TICKS
-                } else {
-                    0
-                };
+            // A yield after (almost) no work: a spin loop (Sleep(0), spin hints); or full
+            // quanta that keep ending in the same loop: polling memory another thread or the
+            // GPU will change (on the console the others run meanwhile on other hardware
+            // threads; here the poller would take its share of the one host thread)
+            let thread = &mut self.kernel.scheduler.threads[index];
+            let polling = ran >= budget && thread.note_quantum_end(thread.state.pc);
+            thread.backoff_until = if self.yielded && ran <= IDLE_TURN_INSTRUCTIONS || polling {
+                now + SPIN_BACKOFF_TICKS
+            } else {
+                0
+            };
             previous = Some((thread_id, began, ran));
             steps += ran;
             if let Some(stop) = stop {
@@ -415,18 +453,26 @@ impl System {
             )?;
         }
         let graphics = &mut self.kernel.graphics;
-        let frames_before = graphics.processor.frames;
-        let progress = graphics.processor.process(&mut self.memory);
-        if graphics.processor.frames != frames_before && graphics.present_times.len() < PRESENT_LOG_LIMIT {
+        let frames_before = graphics.last_frames;
+        let (raised, frames) = match &graphics.gpu_thread {
+            Some(thread) => (thread.take_interrupts(), thread.frames()),
+            None => {
+                let mut processor = graphics.processor.lock().unwrap_or_else(|e| e.into_inner());
+                let progress = processor.process(&mut self.memory);
+                // Where the command processor waits, for reports
+                let key = match progress {
+                    frey_gpu::command_processor::Progress::Idle => None,
+                    frey_gpu::command_processor::Progress::Waiting => processor.waiting_on,
+                };
+                *graphics.processor_states.entry(key).or_default() += 1;
+                (processor.take_interrupts().len() as u64, processor.frames)
+            }
+        };
+        graphics.last_frames = frames;
+        if graphics.last_frames != frames_before && graphics.present_times.len() < PRESENT_LOG_LIMIT {
             graphics.present_times.push(self.kernel.clock.elapsed_nanos());
         }
-        // Where the command processor waits, for reports
-        let key = match progress {
-            frey_gpu::command_processor::Progress::Idle => None,
-            frey_gpu::command_processor::Progress::Waiting => graphics.processor.waiting_on,
-        };
-        *graphics.processor_states.entry(key).or_default() += 1;
-        for _ in graphics.processor.take_interrupts() {
+        for _ in 0..raised {
             graphics
                 .pending
                 .push_back(graphics::SOURCE_COMMAND_PROCESSOR);
@@ -499,6 +545,19 @@ impl System {
         // Weighted by the instructions of the quantum: where time goes, not where quanta end
         *self.samples.entry((thread_id, state.pc)).or_default() +=
             state.retired_instructions - before;
+        // Debugging (env FREY_REGS_AT=<hex pc>): a thread's registers the first few times a
+        // quantum ends there — the state of a loop the hot spots point at
+        static REGS_AT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        static REGS_PRINTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if let Some(at) = *REGS_AT.get_or_init(|| {
+            std::env::var("FREY_REGS_AT").ok().and_then(|v| u32::from_str_radix(&v, 16).ok())
+        }) {
+            if state.pc == at && REGS_PRINTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+                let gprs: Vec<String> =
+                    (0..32).map(|i| format!("r{i}={:08X}", state.gpr[i] as u32)).collect();
+                println!("regs at {at:08X} thread {thread_id}: {}", gprs.join(" "));
+            }
+        }
         self.kernel.scheduler.threads[index].state = state;
         (steps, stop)
     }
@@ -668,5 +727,13 @@ impl System {
                 thread: thread_id,
             }),
         }
+    }
+}
+
+impl Drop for System {
+    /// The GPU thread reads guest memory: it stops before the memory goes
+    fn drop(&mut self) {
+        self.memory.gpu_kick = None;
+        self.kernel.graphics.gpu_thread = None;
     }
 }

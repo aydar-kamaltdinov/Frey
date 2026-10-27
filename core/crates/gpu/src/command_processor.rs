@@ -68,7 +68,7 @@ pub struct Statistics {
     /// Predicated draws by (bin select, ran): which bands the tiled passes drew in
     pub predicated_draws: std::collections::BTreeMap<(u64, bool), u64>,
     /// Executions of each indirect buffer (base address) from its start
-    pub indirect_runs: std::collections::HashMap<u32, u64>,
+    pub indirect_runs: crate::fast_hash::FastMap<u32, u64>,
     /// Ring dwords the CPU made available (write pointer advances) and the processor consumed
     pub ring_written: u64,
     pub ring_consumed: u64,
@@ -84,7 +84,7 @@ impl Default for Statistics {
             packets: 0,
             predicated_skipped: 0,
             predicated_draws: Default::default(),
-            indirect_runs: std::collections::HashMap::new(),
+            indirect_runs: Default::default(),
             ring_written: 0,
             ring_consumed: 0,
             last_write_pointer: 0,
@@ -137,13 +137,13 @@ pub struct CommandProcessor {
     pub vertex_shader_hash: u64,
     pub pixel_shader_hash: u64,
     /// Every distinct shader loaded so far, for listings: (pixel, words) by hash
-    pub loaded_shaders: std::collections::HashMap<u64, (bool, Vec<u32>)>,
+    pub loaded_shaders: crate::fast_hash::FastMap<u64, (bool, Vec<u32>)>,
     /// CP interrupts raised since the last `take_interrupts`
     pub interrupts: Vec<u32>,
     pub statistics: Statistics,
     /// Each warning once (reason text)
     /// Missing features and dropped work, by reason, with how often each happened
-    pub warnings: BTreeMap<String, u64>,
+    pub warnings: BTreeMap<std::borrow::Cow<'static, str>, u64>,
     /// Indirect buffers being executed when a wait stopped the processor: (base, size, next
     /// index), outermost first, the innermost last; execution resumes from the last
     indirect_stack: Vec<(u32, u32, u32)>,
@@ -154,6 +154,8 @@ pub struct CommandProcessor {
     bin_select: BinRegister,
     /// Draws to describe (`FREY_LOG_DRAWS`): how many more, and the descriptions
     pub draw_log_remaining: usize,
+    /// The first frame whose draws are described (`FREY_LOG_DRAWS_FROM`)
+    pub draw_log_from: u64,
     pub draw_log: Vec<String>,
     /// VdSwap markers seen: the frame number in draw logs
     pub frames: u64,
@@ -202,6 +204,19 @@ fn compare(function: u32, value: u32, reference: u32) -> bool {
     }
 }
 
+/// "type-3 opcode … not implemented", made once per opcode (NFS MW sends 0x5A ~10 000 times a
+/// second)
+fn unknown_opcode_warning(opcode: u8) -> &'static str {
+    static TEXTS: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    TEXTS.get_or_init(|| {
+        (0..=u8::MAX)
+            .map(|opcode| {
+                &*Box::leak(format!("pm4: type-3 opcode {opcode:#04x} not implemented").into_boxed_str())
+            })
+            .collect()
+    })[opcode as usize]
+}
+
 impl CommandProcessor {
     pub fn set_ring(&mut self, base: u32, size_dwords: u32) {
         self.ring = Some(Ring {
@@ -215,7 +230,9 @@ impl CommandProcessor {
         self.waiting_on = None;
     }
 
-    fn warn(&mut self, reason: impl Into<String>) {
+    /// Counts a gap or approximation; fixed reasons cost no allocation (some come thousands
+    /// of times a second)
+    fn warn(&mut self, reason: impl Into<std::borrow::Cow<'static, str>>) {
         *self.warnings.entry(reason.into()).or_default() += 1;
     }
 
@@ -257,7 +274,11 @@ impl CommandProcessor {
             match self.execute(bus, stream, self.read_pointer, 0) {
                 Some(next) => {
                     self.statistics.ring_consumed += (next - self.read_pointer) as u64;
-                    self.read_pointer = next % ring.size_dwords
+                    self.read_pointer = next % ring.size_dwords;
+                    // The hardware writes the read pointer back as it reads, not once the ring
+                    // is empty: titles that wait for ring space spin on it (NFS MW's render
+                    // thread did while a busy GPU kept the old value)
+                    self.publish_read_pointer(bus);
                 }
                 None => {
                     self.publish_read_pointer(bus);
@@ -348,20 +369,30 @@ impl CommandProcessor {
         let packet = Packet::decode(header);
         let words = packet.payload_words();
         self.payload.clear();
-        for offset in 0..words {
-            let word = bus.read_physical(stream.address(index + 1 + offset));
-            self.payload.push(word);
+        // The payload in one piece when it does not wrap around the ring
+        let first = stream.address(index + 1);
+        let contiguous = !stream.wrap || index + 1 + words <= stream.size;
+        match bus.physical_bytes(first, 4 * words as usize).filter(|_| contiguous) {
+            Some(bytes) => self.payload.extend(
+                bytes
+                    .chunks_exact(4)
+                    .map(|word| u32::from_be_bytes(word.try_into().expect("4 bytes"))),
+            ),
+            None => {
+                for offset in 0..words {
+                    let word = bus.read_physical(stream.address(index + 1 + offset));
+                    self.payload.push(word);
+                }
+            }
         }
         self.statistics.packets += 1;
         match packet {
             Packet::Type0 {
                 base, one_register, ..
             } => {
-                for offset in 0..words {
-                    let register = if one_register { base } else { base + offset };
-                    let value = self.payload[offset as usize];
-                    self.write_register(bus, register, value);
-                }
+                let payload = std::mem::take(&mut self.payload);
+                self.write_registers(bus, base, &payload, one_register);
+                self.payload = payload;
             }
             Packet::Type1 { first, second } => {
                 let (a, b) = (self.payload[0], self.payload[1]);
@@ -396,6 +427,26 @@ impl CommandProcessor {
             }
         }
         Some(index + 1 + words)
+    }
+
+    /// `values` into the registers from `first` on (`one_register`: all into `first`): one
+    /// store run when none of them needs more than the store, else register by register.
+    fn write_registers(&mut self, bus: &mut dyn GpuBus, first: u32, values: &[u32], one_register: bool) {
+        let count = if one_register { 1 } else { values.len() as u32 };
+        let end = first.saturating_add(count);
+        let scratch_end = SCRATCH_REG0 + SCRATCH_REGISTER_COUNT;
+        let special = (first < scratch_end && end > SCRATCH_REG0)
+            || (first <= CP_INT_ACK && end > CP_INT_ACK)
+            || !Registers::plain_run(first, count);
+        if special {
+            for (offset, &value) in values.iter().enumerate() {
+                let register = if one_register { first } else { first + offset as u32 };
+                self.write_register(bus, register, value);
+            }
+            return;
+        }
+        self.statistics.register_writes += values.len() as u64;
+        bus.registers().set_run(first, values, one_register);
     }
 
     fn write_register(&mut self, bus: &mut dyn GpuBus, register: u32, value: u32) {
@@ -520,9 +571,7 @@ impl CommandProcessor {
                 match CONSTANT_BASES.get(kind) {
                     Some(base) => {
                         let first = base + (target & CONSTANT_OFFSET_MASK);
-                        for (offset, value) in payload.iter().skip(1).enumerate() {
-                            self.write_register(bus, first + offset as u32, *value);
-                        }
+                        self.write_registers(bus, first, payload.get(1..).unwrap_or(&[]), false);
                     }
                     None => self.warn(format!("pm4: SET_CONSTANT type {kind}")),
                 }
@@ -540,10 +589,28 @@ impl CommandProcessor {
                 let kind = p(0, &payload) & SHADER_TYPE_MASK;
                 let address = p(0, &payload) & ADDRESS_MASK;
                 let size = p(1, &payload) & IMMEDIATE_SIZE_MASK;
-                let words: Vec<u32> = (0..size)
-                    .map(|i| bus.read_physical(address + 4 * i))
-                    .collect();
-                self.store_shader(kind, words);
+                // The loaded shader again (titles load it before each draw): compared in
+                // place, nothing to copy
+                let current = match kind {
+                    SHADER_VERTEX => &self.vertex_shader,
+                    SHADER_PIXEL => &self.pixel_shader,
+                    _ => &Vec::new(),
+                };
+                let same = current.len() == size as usize
+                    && size > 0
+                    && match bus.physical_bytes(address, 4 * size as usize) {
+                        Some(bytes) => bytes
+                            .chunks_exact(4)
+                            .zip(current)
+                            .all(|(word, &known)| u32::from_be_bytes(word.try_into().expect("4 bytes")) == known),
+                        None => (0..size).all(|i| bus.read_physical(address + 4 * i) == current[i as usize]),
+                    };
+                if !same {
+                    let words: Vec<u32> = (0..size)
+                        .map(|i| bus.read_physical(address + 4 * i))
+                        .collect();
+                    self.store_shader(kind, words);
+                }
             }
             IM_LOAD_IMMEDIATE => {
                 let kind = p(0, &payload) & SHADER_TYPE_MASK;
@@ -553,7 +620,7 @@ impl CommandProcessor {
             }
             DRAW_INDX | DRAW_INDX_2 | DRAW_INDX_BIN | DRAW_INDX_2_BIN => {
                 self.statistics.draws += 1;
-                if self.draw_log_remaining > 0 {
+                if self.draw_log_remaining > 0 && self.frames >= self.draw_log_from {
                     self.draw_log_remaining -= 1;
                     let line = self.describe_draw(bus, opcode, &payload);
                     self.draw_log.push(line);
@@ -567,10 +634,12 @@ impl CommandProcessor {
             }
             COND_EXEC => self.warn("pm4: COND_EXEC not implemented"),
             other => {
-                if std::env::var("FREY_LOG_UNKNOWN_PM4").is_ok() && self.statistics.draws % 5000 == 0 {
+                static LOG_UNKNOWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let log = *LOG_UNKNOWN.get_or_init(|| std::env::var("FREY_LOG_UNKNOWN_PM4").is_ok());
+                if log && self.statistics.draws % 5000 == 0 {
                     eprintln!("pm4 {other:#04x} payload {:08X?}", payload);
                 }
-                self.warn(format!("pm4: type-3 opcode {other:#04x} not implemented"))
+                self.warn(unknown_opcode_warning(other))
             }
         }
         self.payload = payload;
@@ -613,6 +682,9 @@ impl CommandProcessor {
     /// One line about a draw for `FREY_LOG_DRAWS`: initiator, render target, copy (resolve)
     /// state, viewport, shaders, the first vertex fetch constants.
     fn describe_draw(&self, bus: &mut dyn GpuBus, opcode: u8, payload: &[u32]) -> String {
+        // PA_SC_WINDOW_OFFSET, then PA_SC_WINDOW_SCISSOR_TL and _BR; PA_CL_VTE_CNTL (rnndb)
+        const PA_SC_WINDOW_OFFSET_REGISTER: u32 = 0x2080;
+        const PA_CL_VTE_CNTL_REGISTER: u32 = 0x2206;
         use std::hash::{Hash, Hasher};
         let hash = |words: &Vec<u32>| {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -633,8 +705,18 @@ impl CommandProcessor {
                 format!("vf{slot} {:08X} {:08X}", r.get(base), r.get(base + 1))
             })
             .collect();
+        // Texture fetch constants 0-15 (6 words from VERTEX_FETCH_CONSTANTS each; type 2 in
+        // word 0's low bits): slot, base address, packed size word
+        let textures: Vec<String> = (0..16u32)
+            .filter_map(|slot| {
+                let base = VERTEX_FETCH_CONSTANTS + 6 * slot;
+                (r.get(base) & 3 == 2).then(|| {
+                    format!("t{slot} {:08X} {:08X}", r.get(base + 1) & !0xFFF, r.get(base + 2))
+                })
+            })
+            .collect();
         format!(
-            "frame {} op {opcode:#x} prim {} src {} count {} | surface {:08X} color {:08X} depth {:08X} mode {} | copy {:08X} dest {:08X} pitch {:08X} info {:08X} | vport x {}*{} y {}*{} | vs {:04x} ps {:04x} | {} | payload {:08X?}",
+            "frame {} op {opcode:#x} prim {} src {} count {} | surface {:08X} color {:08X} depth {:08X} mode {} | window offset {:08X} scissor {:08X}-{:08X} vte {:08X} | copy {:08X} dest {:08X} pitch {:08X} info {:08X} | vport x {}*{} y {}*{} | vs {:04x} ps {:04x} | {} | {} | payload {:08X?}",
             self.frames,
             initiator & 0x3F,
             (initiator >> 6) & 0x3,
@@ -643,6 +725,10 @@ impl CommandProcessor {
             r.get(RB_COLOR_INFO),
             r.get(RB_DEPTH_INFO),
             r.get(RB_MODECONTROL) & 0x7,
+            r.get(PA_SC_WINDOW_OFFSET_REGISTER),
+            r.get(PA_SC_WINDOW_OFFSET_REGISTER + 1),
+            r.get(PA_SC_WINDOW_OFFSET_REGISTER + 2),
+            r.get(PA_CL_VTE_CNTL_REGISTER),
             r.get(RB_COPY_CONTROL),
             r.get(RB_COPY_DEST_BASE),
             r.get(RB_COPY_DEST_PITCH),
@@ -654,11 +740,21 @@ impl CommandProcessor {
             hash(&self.vertex_shader),
             hash(&self.pixel_shader),
             fetch.join(", "),
+            textures.join(", "),
             &payload[..payload.len().min(4)]
         )
     }
 
     fn store_shader(&mut self, kind: u32, words: Vec<u32>) {
+        // The same shader again (titles load it before each draw that uses it): nothing to hash
+        let current = match kind {
+            SHADER_VERTEX => &self.vertex_shader,
+            SHADER_PIXEL => &self.pixel_shader,
+            _ => &Vec::new(),
+        };
+        if !words.is_empty() && *current == words {
+            return;
+        }
         let hash = crate::renderer::shader_hash(&words);
         if kind == SHADER_VERTEX || kind == SHADER_PIXEL {
             self.loaded_shaders

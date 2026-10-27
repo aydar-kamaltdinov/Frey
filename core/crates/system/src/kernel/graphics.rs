@@ -6,6 +6,9 @@
 //! (no preemption yet), like the console's ISR → DPC path but without its latency guarantees.
 
 use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use crate::gpu_thread::GpuThread;
 
 use frey_gpu::command_processor::CommandProcessor;
 
@@ -16,7 +19,12 @@ pub const VBLANK_TICKS: u64 = 166_667;
 
 #[derive(Default)]
 pub struct Graphics {
-    pub processor: CommandProcessor,
+    /// The command processor: run between CPU turns, or by `gpu_thread` on its own thread
+    /// (then locked only now and then: setup, reports, screenshots)
+    pub processor: Arc<Mutex<CommandProcessor>>,
+    pub gpu_thread: Option<GpuThread>,
+    /// The frame count at the last service, to notice new frames
+    pub last_frames: u64,
     /// (function, context) from VdSetGraphicsInterruptCallback
     pub interrupt_callback: Option<(u32, u32)>,
     /// Sources waiting for the callback
@@ -39,4 +47,19 @@ pub struct Graphics {
     pub front_buffer_constant: Option<u32>,
     /// Interrupts handed to the title's callback, by source (vblank, command processor)
     pub delivered: [u64; 2],
+}
+
+impl Graphics {
+    /// The command processor, locked (waits while the GPU thread is processing)
+    pub fn processor(&self) -> MutexGuard<'_, CommandProcessor> {
+        self.processor.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Frames the command processor finished, without waiting for the GPU thread
+    pub fn frames(&self) -> u64 {
+        match &self.gpu_thread {
+            Some(thread) => thread.frames(),
+            None => self.processor().frames,
+        }
+    }
 }

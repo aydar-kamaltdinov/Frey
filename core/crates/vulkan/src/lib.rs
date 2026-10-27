@@ -3,10 +3,14 @@
 //! - `device`: instance, device and queue (from Loki; MoltenVK on macOS)
 //! - `spirv`: the SPIR-V module builder (from Loki)
 //! - `context`: buffers, images, one-time submissions
+//! - `driver`: a Vulkan driver the user chose (Android: a HAL library loaded directly)
 //! - `renderdoc`: RenderDoc captures of a guest frame (from Loki)
 
 pub mod context;
+pub mod copy;
 pub mod device;
+#[cfg(target_os = "android")]
+pub mod driver;
 pub mod renderdoc;
 pub mod renderer;
 pub mod shader;

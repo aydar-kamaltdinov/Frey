@@ -9,6 +9,10 @@ Scenario file (frey-private/scenarios/*.txt), one step per line, '#' starts a co
 
     <frame> [t=<seconds>] press <BUTTON> [<hold frames>]
     <frame> [t=<seconds>] shot <name>
+    <frame> [t=<seconds>] record <name> <seconds>
+
+record: the reference run records the screen (screenrecord) for <seconds> from that step on,
+in the background, and saves <name>.mp4 at the end; Frey runs ignore it.
 
 <frame> counts frames the game presented: Frey times presses and shots by it, independent
 of the host's speed. The reference emulator's frame count cannot be read from outside, so
@@ -74,6 +78,8 @@ SCROLL_SWIPE = ("960", "800", "960", "350", "300")
 # from an intent)
 FREY_LAUNCH_BUTTON = ("1166", "758")
 GAME_TIMEOUT = 60
+# How long the game list takes to show before a --tile tap
+TILE_WAIT_SECONDS = 15
 # How often the reference run checks for the game screen while waiting
 POLL_SECONDS = 0.5
 COMPARE_HEIGHT = 540
@@ -118,13 +124,15 @@ def read_scenario(path):
         seconds = None
         if words and words[0].startswith("t="):
             seconds = float(words.pop(0)[2:])
-        if not words or words[0] not in ("press", "shot"):
-            sys.exit(f"{path}:{number}: expected press or shot: {line}")
+        if not words or words[0] not in ("press", "shot", "record"):
+            sys.exit(f"{path}:{number}: expected press, shot or record: {line}")
         action, args = words[0], words[1:]
         if action == "press" and (not args or args[0].upper() not in KEYCODES):
             sys.exit(f"{path}:{number}: unknown button: {line}")
         if action == "shot" and len(args) != 1:
             sys.exit(f"{path}:{number}: shot takes a name: {line}")
+        if action == "record" and (len(args) != 2 or not args[1].isdigit()):
+            sys.exit(f"{path}:{number}: record takes a name and seconds: {line}")
         steps.append(Step(frame, seconds, action, args))
     return sorted(steps, key=lambda step: step.frame)
 
@@ -224,7 +232,12 @@ def start_reference_game(args, launcher=REFERENCE_LAUNCHER, launch_fallback=None
                 adb(args.device, "shell", "input", "swipe", *SCROLL_SWIPE)
         return place
 
-    place = wait_until(game_tile, LIST_TIMEOUT)
+    # uiautomator may fail to read the screen for a whole session: --tile gives the spot
+    place = getattr(args, "tile", None)
+    if place:
+        time.sleep(TILE_WAIT_SECONDS)
+    else:
+        place = wait_until(game_tile, LIST_TIMEOUT)
     if place is None:
         sys.exit(f"no '{args.game_title}' in the reference emulator's game list")
     adb(args.device, "shell", "input", "tap", str(place[0]), str(place[1]))
@@ -260,6 +273,7 @@ def play_reference(args):
         sys.exit("the game screen did not come up")
     started = time.monotonic()
     print("game screen is up: playing the scenario")
+    recordings = []
     for step in steps:
         due = started + step.seconds * args.time_scale
         time.sleep(max(0.0, due - time.monotonic()))
@@ -269,11 +283,24 @@ def play_reference(args):
             millis = int(hold_frames(step) * 1000 / FRAMES_PER_SECOND)
             adb(args.device, "shell", "input", "gamepad", "keyevent", "--duration", str(millis), KEYCODES[button])
             print(f"{step.seconds:7.1f} s  press {button} ({late:+.2f} s)")
+        elif step.action == "record":
+            name, seconds = step.args[0], min(int(step.args[1]), RECORD_LIMIT_SECONDS)
+            device_path = f"/sdcard/Movies/refshots-{name}.mp4"
+            recorder = subprocess.Popen(
+                ["adb", "-s", args.device, "shell", "screenrecord", "--time-limit", str(seconds), device_path]
+            )
+            recordings.append((recorder, device_path, os.path.join(args.out, f"{name}.mp4")))
+            print(f"{step.seconds:7.1f} s  record {name} for {seconds} s ({late:+.2f} s)")
         else:
             png = adb_output(args.device, "exec-out", "screencap", "-p")
             path = os.path.join(args.out, f"{step.args[0]}.png")
             open(path, "wb").write(png)
             print(f"{step.seconds:7.1f} s  shot {path} ({late:+.2f} s)")
+    for recorder, device_path, path in recordings:
+        recorder.wait()
+        adb(args.device, "pull", device_path, path)
+        adb(args.device, "shell", "rm", device_path)
+        print(f"saved {path}")
 
 
 def record(args):
@@ -339,6 +366,8 @@ def main():
     reference.add_argument("--device", default=DEFAULT_DEVICE)
     reference.add_argument("--time-scale", type=float, default=1.0)
     reference.add_argument("--game-title", default=DEFAULT_GAME_TITLE)
+    reference.add_argument("--tile", type=lambda text: tuple(map(int, text.split(","))),
+                           help="X,Y of the game's tile, tapped after a few seconds instead of finding it")
     footage = commands.add_parser("record")
     footage.add_argument("app", choices=["reference", "frey"])
     footage.add_argument("out")

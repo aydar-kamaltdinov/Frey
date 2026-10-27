@@ -100,6 +100,25 @@ unsafe fn handle<'a>(handle: jlong) -> &'a mut Handle {
     &mut *(handle as *mut Handle)
 }
 
+/// The Vulkan driver library the next session renders with (null: the system driver), from
+/// the app's driver list (`frey_vulkan::driver`).
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_setVulkanDriver(
+    mut env: JNIEnv,
+    _class: JClass,
+    path: JString,
+) {
+    let path: Option<String> = if path.is_null() {
+        None
+    } else {
+        env.get_string(&path).ok().map(Into::into)
+    };
+    #[cfg(target_os = "android")]
+    frey_vulkan::driver::choose(path);
+    #[cfg(not(target_os = "android"))]
+    let _ = path;
+}
+
 /// Opens the game at `path` (a dump folder, disc image or package). Throws
 /// IllegalArgumentException when it cannot be loaded.
 #[no_mangle]

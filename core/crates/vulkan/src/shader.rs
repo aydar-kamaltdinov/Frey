@@ -32,6 +32,9 @@ use crate::spirv::{glsl, op, value, Id, Module};
 pub const BINDING_CONSTANTS: u32 = 0;
 pub const BINDING_VERTICES: u32 = 1;
 pub const BINDING_FIRST_TEXTURE: u32 = 2;
+/// Descriptor sets: 0 holds the constants and vertices, 1 the textures (bound separately:
+/// textures change less often than the constant block's offset)
+pub const TEXTURE_SET: u32 = 1;
 /// Float constants of one stage; pixel shader constants follow the vertex shader's
 pub const STAGE_CONSTANTS: u32 = 256;
 pub const CONSTANT_VECTORS: u32 = 2 * STAGE_CONSTANTS;
@@ -1377,7 +1380,7 @@ impl Builder {
                 let pointer = self.m.pointer(value::STORAGE_UNIFORM_CONSTANT, sampled);
                 let variable = self.m.global(pointer, value::STORAGE_UNIFORM_CONSTANT);
                 self.m
-                    .decorate(variable, value::DECORATION_DESCRIPTOR_SET, &[0]);
+                    .decorate(variable, value::DECORATION_DESCRIPTOR_SET, &[TEXTURE_SET]);
                 self.m
                     .decorate(variable, value::DECORATION_BINDING, &[binding]);
                 self.samplers.push((constant, variable, sampled));

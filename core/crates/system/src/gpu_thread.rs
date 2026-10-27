@@ -1,0 +1,282 @@
+//! The GPU command processor (and renderer) on its own host thread, beside the CPU (`wanted`:
+//! on in the Android app, `FREY_GPU_THREAD=1` on the desktop; otherwise the system loop runs
+//! it between CPU turns).
+//!
+//! The thread owns nothing the CPU needs: the processor stays behind its mutex (the system and
+//! tools lock it now and then), memory is reached through a `GpuView`. Handing work over:
+//! - CPU → GPU: the title writes the ring, then CP_RB_WPTR through the MMIO window; the write
+//!   wakes the thread (`kick`); it sleeps until such an event, not for a period (wait packets:
+//!   the CPU's write to the watched page or register wakes it, `PAGE_WAKE`).
+//! - GPU → CPU: interrupts are counted here and the frame number published; the system loop
+//!   takes them (`take_interrupts`, `frames`) and queues the title's callbacks.
+//!   Fences and other memory the GPU writes are ordered before them by the atomics' release.
+//! - The shown picture: asked for with `latest_frame`, copied by the thread after its next
+//!   round (the app never waits for the processor's lock while it works).
+//!
+//! Runs are no longer repeatable to the instruction: debugging that needs that (recordings,
+//! replays, watches) stays single-threaded.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use frey_gpu::bus::GpuBus;
+use frey_gpu::command_processor::{CommandProcessor, Progress};
+
+use crate::memory::GpuView;
+
+/// A wait packet whose wake-up source is not known (none expected): looked at again after this
+const UNKNOWN_WAIT_POLL: Duration = Duration::from_millis(1);
+
+/// Whether runs should use the GPU thread: env `FREY_GPU_THREAD` 1 / 0, else on in the
+/// Android app (speed) and off on the desktop (repeatable runs for debugging)
+pub fn wanted() -> bool {
+    match std::env::var("FREY_GPU_THREAD").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => cfg!(target_os = "android"),
+    }
+}
+
+/// What the thread publishes for the system loop
+#[derive(Default)]
+struct Shared {
+    stop: AtomicBool,
+    interrupts: AtomicU64,
+    frames: AtomicU64,
+    /// The app wants the renderer's latest frame (`latest_frame`)
+    want_frame: AtomicBool,
+    latest: Mutex<Option<Frame>>,
+    /// Frame vectors the app is done with, filled again by later frames
+    spare: Mutex<Vec<Vec<u8>>>,
+    /// Time spent sleeping with an empty ring
+    idle_nanos: AtomicU64,
+    /// Time spent sleeping on a wait packet, by what it waits for (memory or register
+    /// address): rounds, nanoseconds
+    waits: Mutex<std::collections::HashMap<(bool, u32), (u64, u64)>>,
+    /// Time spent on rounds (commands, renderer, the driver), not sleeping: the thread's load
+    busy_nanos: AtomicU64,
+}
+
+/// Width, height, RGBA8 (`Renderer::latest_frame`)
+type Frame = (u32, u32, Vec<u8>);
+
+/// Spare frame vectors kept for reuse at most
+const SPARE_FRAMES: usize = 4;
+
+fn recycle(shared: &Shared, rgba: Vec<u8>) {
+    let mut spare = shared.spare.lock().unwrap_or_else(|e| e.into_inner());
+    if spare.len() < SPARE_FRAMES && rgba.capacity() > 0 {
+        spare.push(rgba);
+    }
+}
+
+pub struct GpuThread {
+    shared: Arc<Shared>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl GpuThread {
+    /// Starts the thread; the calling thread (the system loop's) is woken when an interrupt
+    /// is raised (it idles in `park_timeout`).
+    pub fn start(processor: Arc<Mutex<CommandProcessor>>, mut view: GpuView) -> Self {
+        let shared = Arc::new(Shared::default());
+        let cpu = std::thread::current();
+        let published = shared.clone();
+        let handle = std::thread::Builder::new()
+            .name("frey-gpu".into())
+            .spawn(move || {
+                let mut time_from: Option<u64> =
+                    std::env::var("FREY_GPU_TIME_FROM").ok().and_then(|v| v.parse().ok());
+                // CPU writes to the page a wait packet watches wake this thread
+                view.wake_this_thread();
+                let mut armed: Option<u32> = None;
+                let mut consumed = 0u64;
+                while !published.stop.load(Ordering::Acquire) {
+                    let began = std::time::Instant::now();
+                    let (progress, waiting_on) = {
+                        let mut processor = processor.lock().unwrap_or_else(|e| e.into_inner());
+                        let progress = processor.process(&mut view);
+                        let waiting_on = processor.waiting_on.map(|wait| (wait.memory, wait.address));
+                        let raised = processor.take_interrupts().len() as u64;
+                        // Packets done: fences and read pointers moved, a polling CPU thread
+                        // has something new to see
+                        if processor.statistics.ring_consumed != consumed {
+                            consumed = processor.statistics.ring_consumed;
+                            cpu.unpark();
+                        }
+                        published.frames.store(processor.frames, Ordering::Release);
+                        // FREY_GPU_TIME_FROM=<frame>: the time report covers frames from there on
+                        if Some(processor.frames) == time_from.take_if(|from| *from <= processor.frames).map(|_| processor.frames) {
+                            published.busy_nanos.store(0, Ordering::Relaxed);
+                            published.idle_nanos.store(0, Ordering::Relaxed);
+                            published.waits.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                        }
+                        if raised > 0 {
+                            published.interrupts.fetch_add(raised, Ordering::Release);
+                            cpu.unpark();
+                        }
+                        if published.want_frame.swap(false, Ordering::AcqRel) {
+                            let mut rgba = published
+                                .spare
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .pop()
+                                .unwrap_or_default();
+                            let size = processor
+                                .renderer
+                                .as_mut()
+                                .and_then(|renderer| renderer.latest_frame_into(&mut rgba));
+                            match size {
+                                Some((width, height)) => {
+                                    let old = published
+                                        .latest
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .replace((width, height, rgba));
+                                    // A frame the app never took: its vector goes back
+                                    if let Some((_, _, rgba)) = old {
+                                        recycle(&published, rgba);
+                                    }
+                                }
+                                None => {
+                                    recycle(&published, rgba);
+                                    published.want_frame.store(true, Ordering::Release)
+                                }
+                            }
+                        }
+                        (progress, waiting_on)
+                    };
+                    published
+                        .busy_nanos
+                        .fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    // Sleep until an event, not a period: new packets, a register write
+                    // (MMIO wakes), a CPU write to the page a wait packet watches
+                    // (PAGE_WAKE), a frame asked for, the end
+                    let watched = match (progress, waiting_on) {
+                        (Progress::Waiting, Some((true, address))) => Some(address),
+                        _ => None,
+                    };
+                    if watched != armed {
+                        if let Some(old) = armed {
+                            view.wake_on_write(old, false);
+                        }
+                        if let Some(address) = watched {
+                            view.wake_on_write(address, true);
+                        }
+                        armed = watched;
+                        if watched.is_some() {
+                            // A write between the check and the mark woke nobody: look again
+                            continue;
+                        }
+                    }
+                    let slept = std::time::Instant::now();
+                    match (progress, waiting_on) {
+                        (Progress::Idle, _) | (Progress::Waiting, Some(_)) => std::thread::park(),
+                        // A wait without a known source (none expected): looked at again soon
+                        (Progress::Waiting, None) => std::thread::park_timeout(UNKNOWN_WAIT_POLL),
+                    }
+                    let slept = slept.elapsed().as_nanos() as u64;
+                    match (progress, waiting_on) {
+                        (Progress::Waiting, Some(key)) => {
+                            let mut waits =
+                                published.waits.lock().unwrap_or_else(|e| e.into_inner());
+                            let entry = waits.entry(key).or_default();
+                            entry.0 += 1;
+                            entry.1 += slept;
+                        }
+                        _ => {
+                            published.idle_nanos.fetch_add(slept, Ordering::Relaxed);
+                        }
+                    }
+                }
+            })
+            .expect("GPU thread");
+        Self {
+            shared,
+            handle: Some(handle),
+        }
+    }
+
+    /// The ring has new packets (CP_RB_WPTR written)
+    pub fn kick(&self) {
+        if let Some(handle) = &self.handle {
+            handle.thread().unpark();
+        }
+    }
+
+    /// The thread's handle, for waking it from the MMIO window (`kick`)
+    pub fn thread(&self) -> Option<std::thread::Thread> {
+        self.handle.as_ref().map(|handle| handle.thread().clone())
+    }
+
+    /// Interrupts raised since the last call
+    pub fn take_interrupts(&self) -> u64 {
+        self.shared.interrupts.swap(0, Ordering::AcqRel)
+    }
+
+    /// The renderer's latest frame copied since the last call, if any; asks for the next one
+    pub fn latest_frame(&self) -> Option<Frame> {
+        self.shared.want_frame.store(true, Ordering::Release);
+        self.kick();
+        self.shared
+            .latest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    /// Where the thread's time went: working, idle with an empty ring, and waiting on each wait
+    /// packet's address (the longest first)
+    pub fn time_report(&self) -> Vec<String> {
+        let ms = |nanos: u64| nanos as f64 / 1e6;
+        let mut lines = vec![format!(
+            "gpu thread: working {:.0} ms, ring empty {:.0} ms",
+            ms(self.shared.busy_nanos.load(Ordering::Relaxed)),
+            ms(self.shared.idle_nanos.load(Ordering::Relaxed))
+        )];
+        let mut waits: Vec<_> = self
+            .shared
+            .waits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(&key, &value)| (key, value))
+            .collect();
+        waits.sort_by_key(|(_, (_, nanos))| std::cmp::Reverse(*nanos));
+        for ((memory, address), (rounds, nanos)) in waits.into_iter().take(8) {
+            lines.push(format!(
+                "  waiting on {} {address:08X}: {:.0} ms in {rounds} sleeps",
+                if memory { "memory" } else { "register" },
+                ms(nanos)
+            ));
+        }
+        lines
+    }
+
+    /// Time the thread has spent working (not sleeping) so far
+    pub fn busy_nanos(&self) -> u64 {
+        self.shared.busy_nanos.load(Ordering::Relaxed)
+    }
+
+    /// Gives a shown frame's vector back for a later frame
+    pub fn recycle(&self, rgba: Vec<u8>) {
+        recycle(&self.shared, rgba);
+    }
+
+    /// Frames the command processor has finished
+    pub fn frames(&self) -> u64 {
+        self.shared.frames.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for GpuThread {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            handle.thread().unpark();
+            let _ = handle.join();
+        }
+    }
+}

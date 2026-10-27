@@ -17,8 +17,14 @@ class AppSettings(context: Context) {
         get() = prefs.getBoolean(SHOW_REPORT, false)
         set(value) = prefs.edit { putBoolean(SHOW_REPORT, value) }
 
+    /** The installed Vulkan driver games render with ([DriverStore] id); null: the system's. */
+    var vulkanDriver: String?
+        get() = prefs.getString(VULKAN_DRIVER, null)
+        set(value) = prefs.edit { putString(VULKAN_DRIVER, value) }
+
     private companion object {
         const val PREFERENCES = "settings"
+        const val VULKAN_DRIVER = "vulkan_driver"
         const val SHOW_FPS = "show_fps"
         const val SHOW_REPORT = "show_report"
     }

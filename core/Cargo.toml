@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/formats", "crates/cpu", "crates/system", "crates/gpu", "crates/vulkan", "crates/cli", "crates/jni"]
+members = ["crates/formats", "crates/cpu", "crates/system", "crates/gpu", "crates/vulkan", "crates/cli", "crates/jni", "crates/hardware-stub"]
 
 [workspace.package]
 version = "0.0.1"

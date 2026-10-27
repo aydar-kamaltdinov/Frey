@@ -606,6 +606,9 @@ const VECTOR_NATIVE: &[&str] = &[
     "vspltisw", "vspltisw128", "lvx", "lvxl", "lvx128", "lvxl128", "stvx", "stvxl", "stvx128",
     "stvxl128", "stvewx", "stvewx128", "vaddfp", "vsubfp", "vaddfp128", "vsubfp128", "vmulfp128",
     "vmaddfp", "vmaddfp128", "vmaddcfp128", "vcfsx", "vctsxs", "lvsl", "lvsr", "lvsl128",
+    "vmaxfp", "vminfp", "vmaxfp128", "vminfp128", "vmsum3fp128", "vmsum4fp128", "vcfux",
+    "vcmpeqfp", "vcmpgefp", "vcmpgtfp", "vcmpeqfp128", "vcmpgefp128", "vcmpgtfp128",
+    "vcmpeqfp128.", "vcmpgefp128.", "vcmpgtfp128.",
     "lvsr128", "lvlx", "lvlxl", "lvrx", "lvrxl", "lvlx128", "lvlxl128", "lvrx128", "lvrxl128",
     "vcmpequb", "vcmpequh", "vcmpequw", "vcmpgtub", "vcmpgtuh", "vcmpgtuw", "vcmpgtsb",
     "vcmpgtsh", "vcmpgtsw", "vpermwi128", "vrlimi128", "stvlx", "stvlxl", "stvrx", "stvrxl",
@@ -691,7 +694,9 @@ const SCALAR_NATIVE: &[&str] = &[
     "crorc", "lfs", "lfsu", "lfd", "lfdu", "stfs", "stfsu", "stfd", "stfdu", "lfsx", "lfsux",
     "lfdx", "stfsx", "stfsux", "stfdx", "fadd", "fsub", "fmul", "fadds", "fsubs", "fmuls",
     "fmadd", "fmadds", "fmr", "fneg", "fabs", "frsp", "fcfid", "fctiwz", "fcmpu", "fcmpo",
-    "srd", "divwu", "cmp", "cmpl", "cmpi", "cmpli", "dcbz", "mfocrf",
+    "srd", "divwu", "cmp", "cmpl", "cmpi", "cmpli", "dcbz", "mfocrf", "subfc", "subfe", "addze",
+    "fdiv", "fdivs", "fmsub", "fmsubs", "fnmadd", "fnmadds", "fnmsub", "fnmsubs", "fsqrt", "fsqrts",
+    "cntlzd", "srad", "stfiwx", "divw", "mulhw", "nand", "eqv", "sraw",
 ];
 
 #[test]

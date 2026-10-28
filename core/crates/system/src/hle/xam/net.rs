@@ -78,3 +78,9 @@ pub fn wsa_set_last_error(call: &mut Call) -> Result<Outcome, Failure> {
     call.kernel.network_error = call.argument_u32(0);
     Ok(Outcome::Return(0))
 }
+
+/// NetDll_XNetGetEthernetLinkStatus(caller) -> link flags; 0: no cable (no network here)
+pub fn xnet_get_ethernet_link_status(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel.note_once("XNetGetEthernetLinkStatus: no link");
+    Ok(Outcome::Return(0))
+}

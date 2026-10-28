@@ -167,3 +167,16 @@ pub fn xam_user_read_profile_settings(call: &mut Call) -> Result<Outcome, Failur
     }
     Ok(Outcome::Return(ERROR_SUCCESS))
 }
+
+/// XamUserWriteProfileSettings(title id, user index, setting count, settings, XOVERLAPPED*):
+/// profiles are not stored yet, so the write is accepted and forgotten (reads still give the
+/// defaults); completes at once, through the overlapped block when one is given
+pub fn xam_user_write_profile_settings(call: &mut Call) -> Result<Outcome, Failure> {
+    let overlapped = call.argument_u32(4);
+    call.kernel.note_once("XamUserWriteProfileSettings: accepted, profiles not stored");
+    if overlapped != 0 {
+        complete_overlapped(call, overlapped, ERROR_SUCCESS as u32, 0)?;
+        return Ok(Outcome::Return(ERROR_IO_PENDING));
+    }
+    Ok(Outcome::Return(ERROR_SUCCESS))
+}

@@ -12,6 +12,7 @@ mod process;
 mod rtl_memory;
 mod statistics;
 mod strings;
+mod slist;
 pub(crate) mod sync;
 mod threads;
 mod time;
@@ -71,6 +72,7 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
         time::ke_query_performance_frequency,
     ),
     ("XexGetModuleHandle", executable::xex_get_module_handle),
+    ("XexGetModuleSection", executable::xex_get_module_section),
     (
         "XexCheckExecutablePrivilege",
         executable::xex_check_executable_privilege,
@@ -82,6 +84,16 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
         "ExRegisterTitleTerminateNotification",
         process::ex_register_title_terminate_notification,
     ),
+    ("FscSetCacheElementCount", files::fsc_set_cache_element_count),
+    ("RtlTimeToTimeFields", time::rtl_time_to_time_fields),
+    ("RtlTimeFieldsToTime", time::rtl_time_fields_to_time),
+    ("InterlockedPushEntrySList", slist::interlocked_push_entry_s_list),
+    ("InterlockedPopEntrySList", slist::interlocked_pop_entry_s_list),
+    ("InterlockedFlushSList", slist::interlocked_flush_s_list),
+    ("RtlMultiByteToUnicodeN", strings::rtl_multi_byte_to_unicode_n),
+    ("RtlUnicodeToMultiByteN", strings::rtl_unicode_to_multi_byte_n),
+    ("MmSetAddressProtect", memory::mm_set_address_protect),
+    ("KeEnableFpuExceptions", threads::ke_enable_fpu_exceptions),
     ("ExTerminateThread", threads::ex_terminate_thread),
     ("KeResumeThread", threads::ke_resume_thread),
     ("KeSuspendThread", threads::ke_suspend_thread),

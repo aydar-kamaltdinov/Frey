@@ -31,3 +31,29 @@ pub fn xex_get_module_handle(call: &mut Call) -> Result<Outcome, Failure> {
         .note_once("XexGetModuleHandle: module lookups unsupported, reported not found");
     Ok(Outcome::Return(status::DLL_NOT_FOUND as u64))
 }
+
+/// XexGetModuleSection(module, name, data*, size*): a named resource of the title's own image
+/// (XEX resource info), whatever module handle comes (only the title is loaded). Section names
+/// are C strings of up to 8 characters.
+pub fn xex_get_module_section(call: &mut Call) -> Result<Outcome, Failure> {
+    const NAME_LENGTH: u32 = 8;
+    let (name_at, data_out, size_out) = (call.argument_u32(1), call.argument_u32(2), call.argument_u32(3));
+    let mut name = String::new();
+    for offset in 0..NAME_LENGTH {
+        match call.memory.read_u8(name_at + offset)? {
+            0 => break,
+            byte => name.push(byte as char),
+        }
+    }
+    let Some(&(_, address, size)) = call.image.resources.iter().find(|(n, _, _)| *n == name) else {
+        call.kernel.note_once(&format!("XexGetModuleSection: no section {name:?}"));
+        return Ok(Outcome::Return(status::NOT_FOUND as u64));
+    };
+    if data_out != 0 {
+        call.memory.write_u32(data_out, address)?;
+    }
+    if size_out != 0 {
+        call.memory.write_u32(size_out, size)?;
+    }
+    Ok(Outcome::Return(status::SUCCESS as u64))
+}

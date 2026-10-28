@@ -55,3 +55,10 @@ pub fn x_notify_get_next(call: &mut Call) -> Result<Outcome, Failure> {
     }
     Ok(Outcome::Return(1))
 }
+
+/// XNotifyPositionUI(position): where system notifications appear; there is no system UI
+/// here, so the position is accepted (no result)
+pub fn x_notify_position_ui(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel.note_once("XNotifyPositionUI: accepted, no system notification UI");
+    Ok(Outcome::Return(0))
+}

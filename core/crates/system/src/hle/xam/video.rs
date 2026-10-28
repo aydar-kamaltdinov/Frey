@@ -24,3 +24,13 @@ pub fn x_get_av_pack(call: &mut Call) -> Result<Outcome, Failure> {
         .note_once("XGetAVPack: reported pack 6 (assumed HDMI-like; values undocumented here)");
     Ok(Outcome::Return(video::AV_PACK as u64))
 }
+
+/// The console's game region XGetGameRegion reports: North America (the low byte for its
+/// countries, as region masks have them; an approximation, any region-free title accepts it)
+const GAME_REGION: u32 = 0x00FF;
+
+/// XGetGameRegion() -> the console's game region
+pub fn x_get_game_region(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel.note_once("XGetGameRegion: reported 0x00FF (North America, assumed)");
+    Ok(Outcome::Return(GAME_REGION as u64))
+}

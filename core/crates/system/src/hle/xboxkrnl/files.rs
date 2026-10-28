@@ -470,3 +470,10 @@ pub fn nt_query_full_attributes_file(call: &mut Call) -> Result<Outcome, Failure
         .push(format!("attributes {name:?} -> {code:08X}"));
     Ok(Outcome::Return(code as u64))
 }
+
+/// FscSetCacheElementCount(partition, count): the file system cache's size. Files are read
+/// from the host without a guest-side cache, so the request is accepted (STATUS_SUCCESS).
+pub fn fsc_set_cache_element_count(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel.note_once("FscSetCacheElementCount: accepted, no file system cache");
+    Ok(Outcome::Return(status::SUCCESS as u64))
+}

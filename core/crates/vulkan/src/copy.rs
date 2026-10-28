@@ -13,7 +13,12 @@ const FRAGMENT_SPIRV: &[u8] = include_bytes!("copy/copy.frag.spv");
 /// The fragment shader's push constant: the source origin minus the destination origin
 const PUSH_BYTES: u32 = 8;
 /// Destination formats (resolve outputs): 8:8:8:8 and 16:16:16:16 float, one pipeline each
-pub const FORMATS: [vk::Format; 2] = [vk::Format::R8G8B8A8_UNORM, vk::Format::R16G16B16A16_SFLOAT];
+pub const FORMATS: [vk::Format; 4] = [
+    vk::Format::R8G8B8A8_UNORM,
+    vk::Format::R16G16B16A16_SFLOAT,
+    vk::Format::A2B10G10R10_UNORM_PACK32,
+    vk::Format::R16G16_SFLOAT,
+];
 /// One triangle covers the viewport
 const VERTICES: u32 = 3;
 

@@ -132,3 +132,46 @@ pub fn rtl_unicode_string_to_ansi_string(call: &mut Call) -> Result<Outcome, Fai
     call.memory.write_bytes(buffer, &bytes)?;
     Ok(Outcome::Return(status::SUCCESS as u64))
 }
+
+/// RtlMultiByteToUnicodeN(unicode*, max bytes, written bytes*, multibyte*, bytes): bytes
+/// widened one by one (Latin-1 as the code page), as many as fit; written bytes optional
+pub fn rtl_multi_byte_to_unicode_n(call: &mut Call) -> Result<Outcome, Failure> {
+    let (out, max_bytes, written_out, source, length) = (
+        call.argument_u32(0),
+        call.argument_u32(1),
+        call.argument_u32(2),
+        call.argument_u32(3),
+        call.argument_u32(4),
+    );
+    let count = length.min(max_bytes / 2);
+    for index in 0..count {
+        let byte = call.memory.read_u8(source + index)?;
+        call.memory.write_u16(out + 2 * index, byte as u16)?;
+    }
+    if written_out != 0 {
+        call.memory.write_u32(written_out, count * 2)?;
+    }
+    Ok(Outcome::Return(status::SUCCESS as u64))
+}
+
+/// RtlUnicodeToMultiByteN(multibyte*, max bytes, written bytes*, unicode*, bytes): characters
+/// narrowed one by one (above 0xFF become '?'), as many as fit; written bytes optional
+pub fn rtl_unicode_to_multi_byte_n(call: &mut Call) -> Result<Outcome, Failure> {
+    let (out, max_bytes, written_out, source, length) = (
+        call.argument_u32(0),
+        call.argument_u32(1),
+        call.argument_u32(2),
+        call.argument_u32(3),
+        call.argument_u32(4),
+    );
+    let count = (length / 2).min(max_bytes);
+    for index in 0..count {
+        let unit = call.memory.read_u16(source + 2 * index)?;
+        let byte = if unit > 0xFF { b'?' } else { unit as u8 };
+        call.memory.write_u8(out + index, byte)?;
+    }
+    if written_out != 0 {
+        call.memory.write_u32(written_out, count)?;
+    }
+    Ok(Outcome::Return(status::SUCCESS as u64))
+}

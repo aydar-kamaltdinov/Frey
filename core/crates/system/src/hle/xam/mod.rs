@@ -26,6 +26,9 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ("XMsgSendMessage", messages::x_msg_send_message),
     ("XGetVideoMode", video::x_get_video_mode),
     ("XGetAVPack", video::x_get_av_pack),
+    ("XGetGameRegion", video::x_get_game_region),
+    ("XNotifyPositionUI", notify::x_notify_position_ui),
+    ("XamUserWriteProfileSettings", user::xam_user_write_profile_settings),
     ("XamGetSystemVersion", loader::xam_get_system_version),
     ("XamAlloc", heap::xam_alloc),
     ("XamFree", heap::xam_free),
@@ -37,6 +40,7 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ("NetDll_WSAStartup", net::wsa_startup),
     ("NetDll_WSACleanup", net::net_cleanup),
     ("NetDll_XNetGetTitleXnAddr", net::xnet_get_title_xn_addr),
+    ("NetDll_XNetGetEthernetLinkStatus", net::xnet_get_ethernet_link_status),
     ("NetDll_WSAGetLastError", net::wsa_get_last_error),
     ("NetDll_WSASetLastError", net::wsa_set_last_error),
     (
@@ -74,6 +78,8 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
         content::xam_content_get_device_data,
     ),
     ("XamContentCreate", content::xam_content_create),
+    ("XamContentCreateEx", content::xam_content_create_ex),
+    ("XamContentDelete", content::xam_content_delete),
     ("XamContentClose", content::xam_content_close),
     (
         "XamShowDeviceSelectorUI",

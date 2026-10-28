@@ -452,6 +452,15 @@ impl Fetch {
     pub fn texture_unnormalized(self) -> bool {
         self.0.bit(25)
     }
+    /// Texel offsets x, y, z added to the coordinates: 5-bit signed, in half texels
+    pub fn texture_offsets(self) -> [i32; 3] {
+        let signed = |bits: u32| ((bits << 27) as i32) >> 27;
+        [
+            signed(self.0.bits(64 + 16, 5)),
+            signed(self.0.bits(64 + 21, 5)),
+            signed(self.0.bits(64 + 26, 5)),
+        ]
+    }
 }
 
 #[cfg(test)]

@@ -8,6 +8,13 @@ pub const USER: u16 = 0x3;
 
 /// USER keys
 pub const USER_TIME_ZONE_BIAS: u16 = 0x1;
+/// Time zone names (CHAR[4]), change dates and biases (4 bytes each), keys 2-7 in order
+pub const USER_TIME_ZONE_STD_NAME: u16 = 0x2;
+pub const USER_TIME_ZONE_DLT_NAME: u16 = 0x3;
+pub const USER_TIME_ZONE_STD_DATE: u16 = 0x4;
+pub const USER_TIME_ZONE_DLT_DATE: u16 = 0x5;
+pub const USER_TIME_ZONE_STD_BIAS: u16 = 0x6;
+pub const USER_TIME_ZONE_DLT_BIAS: u16 = 0x7;
 pub const USER_LANGUAGE: u16 = 0x9;
 pub const USER_VIDEO_FLAGS: u16 = 0xA;
 pub const USER_AUDIO_FLAGS: u16 = 0xB;
@@ -29,6 +36,8 @@ const RETAIL_FLAGS: u32 = 0x40;
 /// Country: the United States (one byte; XONLINE country numbering assumed, 103 = US;
 /// Beyond Good & Evil HD reads it at start)
 const COUNTRY_UNITED_STATES: u8 = 103;
+/// Time zone: GMT, no daylight saving (names and changes of a zone without them)
+const TIME_ZONE_NAME: [u8; 4] = *b"GMT\0";
 /// Game region: all regions
 const GAME_REGION_ALL: u32 = 0x0000_00FF;
 
@@ -37,6 +46,14 @@ pub fn setting(category: u16, key: u16) -> Option<Vec<u8>> {
     let word = |value: u32| Some(value.to_be_bytes().to_vec());
     match (category, key) {
         (USER, USER_TIME_ZONE_BIAS) => word(0),
+        (USER, USER_TIME_ZONE_STD_NAME | USER_TIME_ZONE_DLT_NAME) => Some(TIME_ZONE_NAME.to_vec()),
+        (
+            USER,
+            USER_TIME_ZONE_STD_DATE
+            | USER_TIME_ZONE_DLT_DATE
+            | USER_TIME_ZONE_STD_BIAS
+            | USER_TIME_ZONE_DLT_BIAS,
+        ) => word(0),
         (USER, USER_LANGUAGE) => word(LANGUAGE_ENGLISH),
         (USER, USER_VIDEO_FLAGS) => word(VIDEO_FLAGS_WIDESCREEN),
         (USER, USER_AUDIO_FLAGS) => word(0),

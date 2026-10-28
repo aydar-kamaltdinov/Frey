@@ -180,3 +180,10 @@ pub fn ke_enter_critical_region(call: &mut Call) -> Result<Outcome, Failure> {
 pub fn ke_leave_critical_region(call: &mut Call) -> Result<Outcome, Failure> {
     adjust_apc_disable(call, 1)
 }
+
+/// KeEnableFpuExceptions(enable): floating-point exceptions are never raised here, so the
+/// setting is accepted (no result).
+pub fn ke_enable_fpu_exceptions(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel.note_once("KeEnableFpuExceptions: accepted, FPU exceptions never raised");
+    Ok(Outcome::Return(0))
+}

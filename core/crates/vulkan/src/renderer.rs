@@ -69,11 +69,29 @@ const BLEND_REGISTERS: [u32; MAX_TARGETS] = [0x2201, 0x2209, 0x220A, 0x220B];
 
 /// The image format of an RB_COLOR_INFO colour format: 8:8:8:8 (1, its gamma variant, is
 /// treated as it) and 16:16:16:16 float (7)
+/// Render target formats (RB_COLOR_INFO): 8:8:8:8 (0, 1 gamma), 2:10:10:10 (2, 10),
+/// 2:10:10:10 float (3, 12: Gears of War's HDR scene; 10-bit floats kept as 16-bit ones),
+/// 16:16 and 16:16:16:16 fixed (4, 5: kept as 16-bit floats, their -32..32 range fits),
+/// 16:16 and 16:16:16:16 float (6, 7), 32 and 32:32 float (14, 15)
 fn color_format(format: u32) -> Option<vk::Format> {
     match format {
         0 | 1 => Some(vk::Format::R8G8B8A8_UNORM),
-        7 => Some(vk::Format::R16G16B16A16_SFLOAT),
+        2 | 10 => Some(vk::Format::A2B10G10R10_UNORM_PACK32),
+        3 | 5 | 7 | 12 => Some(vk::Format::R16G16B16A16_SFLOAT),
+        4 | 6 => Some(vk::Format::R16G16_SFLOAT),
+        14 => Some(vk::Format::R32_SFLOAT),
+        15 => Some(vk::Format::R32G32_SFLOAT),
         _ => None,
+    }
+}
+
+/// One image for the formats that are views of the same EDRAM data: 2:10:10:10 float (3), its
+/// integer view (10) and its 16-bit storage (12). Gears of War draws its scene as 3 and
+/// resolves the same place as 10 and 12; apart, the resolves read never-drawn images.
+fn format_class(format: u32) -> u32 {
+    match format {
+        10 | 12 => 3,
+        other => other,
     }
 }
 
@@ -83,12 +101,26 @@ fn resolve_format(format: u32) -> Option<vk::Format> {
     match format {
         FORMAT_8_8_8_8 => Some(vk::Format::R8G8B8A8_UNORM),
         FORMAT_16_16_16_16_FLOAT => Some(vk::Format::R16G16B16A16_SFLOAT),
+        // 2:10:10:10 (Gears of War); 16:16 kept as floats, sampled as they are
+        FORMAT_2_10_10_10 => Some(vk::Format::A2B10G10R10_UNORM_PACK32),
+        FORMAT_16_16 => Some(vk::Format::R16G16_SFLOAT),
         _ => None,
     }
 }
 
+/// Fetch constant sign field (2 bits a channel, X lowest): 3 = gamma on X, Y and Z
+const GAMMA_RGB_MASK: u32 = 0x3F;
+const GAMMA_RGB: u32 = 0x3F;
+
+/// Shader bool and loop constant registers
+const BOOL_CONSTANTS: u32 = 0x4900;
+const LOOP_CONSTANTS: u32 = 0x4908;
+
 /// Texture format 16:16:16:16 float
 const FORMAT_16_16_16_16_FLOAT: u32 = 32;
+/// Texture formats 2:10:10:10 and 16:16
+const FORMAT_2_10_10_10: u32 = 7;
+const FORMAT_16_16: u32 = 25;
 
 /// PA_CL_CLIP_CNTL and its CLIP_DISABLE bit (a2xx rnndb)
 const PA_CL_CLIP_CNTL: u32 = 0x2204;
@@ -233,6 +265,14 @@ struct Target {
 struct Resolved {
     image: Image,
     layout: vk::ImageLayout,
+}
+
+/// A resolve output's top-left part at a texture's size (`cropped_texture`)
+struct Cropped {
+    image: Image,
+    layout: vk::ImageLayout,
+    /// The resolve count when it was last copied
+    copied: u64,
 }
 
 /// A cube image whose faces are copied from resolve outputs (`resolved_cube`)
@@ -405,9 +445,15 @@ pub struct VulkanRenderer {
     /// Copies between images by drawing (`copy`)
     copier: crate::copy::CopyPipeline,
     shaders: HashMap<u64, Result<Shader, String>>,
+    /// Per shader (its words' hash): the bool constants and loop ids its control flow reads
+    control_used: HashMap<u64, (Vec<u32>, Vec<u32>)>,
+    /// This draw's bool and loop constants (`control_constants`)
+    control: shader::ControlConstants,
     pipelines: HashMap<PipelineKey, vk::Pipeline>,
     targets: HashMap<TargetKey, Target>,
     resolved: HashMap<u32, Resolved>,
+    /// Resolve outputs sampled as smaller textures: (address, width, height) → the copy
+    cropped: HashMap<(u32, u32, u32), Cropped>,
     /// Resolve outputs of the other kind (colour 8:8:8:8 / depth R32F) last made at an
     /// address the current one replaced: games alternate colour and depth resolves into the
     /// same memory, and making the image again each time allocated memory every frame
@@ -600,9 +646,12 @@ impl VulkanRenderer {
                 sampler,
                 copier,
                 shaders: HashMap::default(),
+                control_used: HashMap::default(),
+                control: Default::default(),
                 pipelines: HashMap::default(),
                 targets: HashMap::default(),
                 resolved: HashMap::default(),
+                cropped: HashMap::default(),
                 parked: HashMap::default(),
                 resolved_cubes: HashMap::default(),
                 textures: HashMap::default(),
@@ -1137,15 +1186,37 @@ impl VulkanRenderer {
         (volumes, cubes): (u32, u32),
     ) -> Result<u64, String> {
         let variant = (stage == Stage::Pixel) as u64 | (interpolants as u64) << 1;
+        // The bool and loop constants the control flow reads are baked in: they key it too
+        let (bools, loops) = self
+            .control_used
+            .entry(words_hash)
+            .or_insert_with(|| shader::control_constants_used(words))
+            .clone();
+        let mut control = self.control;
+        let mut control_key = 0u64;
+        for index in &bools {
+            control_key = control_key.rotate_left(5)
+                ^ (*index as u64) << 1
+                ^ (control.bools[(*index / 32) as usize % 8] >> (index % 32) & 1) as u64;
+        }
+        for id in &loops {
+            control_key = control_key.rotate_left(7) ^ (*id as u64) << 32 ^ control.loops[*id as usize % 32] as u64;
+        }
+        if stage == Stage::Pixel {
+            control_key ^= (control.float10_targets as u64) << 56;
+        } else {
+            control.float10_targets = 0;
+        }
         let key = words_hash
             ^ variant.wrapping_mul(0xD6E8_FEB8_6659_FD93)
             ^ (volumes as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ (cubes as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+            ^ (cubes as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+            ^ control_key.wrapping_mul(0x1656_67B1_9E37_79F9);
         if !self.shaders.contains_key(&key) {
             let show = std::env::var("FREY_PS_SHOW_HASH")
                 .is_ok_and(|prefix| format!("{words_hash:016x}").starts_with(&prefix));
             shader::SHOW_THIS.with(|this| this.set(show));
-            let result = shader::translate(words, stage, interpolants, volumes, cubes).and_then(|translated| {
+            let result = shader::translate(words, stage, interpolants, volumes, cubes, &control).and_then(|translated| {
                 // SAFETY: valid SPIR-V (the translator's output)
                 let module = unsafe {
                     self.context.vk().create_shader_module(
@@ -1374,7 +1445,7 @@ impl VulkanRenderer {
         let pitch = bus.registers().get(reg::RB_SURFACE_INFO) & 0x3FFF;
         Ok(TargetKey {
             base: info & 0xFFF,
-            format,
+            format: format_class(format),
             pitch,
         })
     }
@@ -2045,6 +2116,80 @@ impl VulkanRenderer {
         Ok(())
     }
 
+    /// The top-left `width` × `height` of the resolve output at `address` (in shader-read
+    /// layout) as an image of its own, copied again after any resolve since the last copy
+    fn cropped_texture(&mut self, address: u32, width: u32, height: u32) -> Result<vk::ImageView, String> {
+        let key = (address, width, height);
+        let resolves = self.resolves;
+        let format = self.resolved[&address].image.format;
+        if let Some(cropped) = self.cropped.get(&key) {
+            if cropped.copied == resolves && cropped.image.format == format {
+                return Ok(cropped.image.view);
+            }
+        }
+        if !crate::copy::FORMATS.contains(&format) {
+            return Ok(self.resolved[&address].image.view);
+        }
+        self.end_pass();
+        if self.cropped.get(&key).is_some_and(|c| c.image.format != format) {
+            let old = self.cropped.remove(&key).expect("checked");
+            self.garbage.images.push(old.image);
+        }
+        if !self.cropped.contains_key(&key) {
+            let image = self
+                .context
+                .image(
+                    width,
+                    height,
+                    format,
+                    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                    vk::ImageAspectFlags::COLOR,
+                )
+                .map_err(|e| e.to_string())?;
+            self.cropped.insert(key, Cropped { image, layout: vk::ImageLayout::UNDEFINED, copied: 0 });
+        }
+        let source = self.resolved[&address].image.view;
+        let set = match self.slot.copy_sets.get(&source) {
+            Some(&set) => set,
+            None => {
+                let set = self
+                    .copier
+                    .set(self.context.vk(), self.slot.descriptor_pool, source, self.sampler)
+                    .map_err(|e| e.to_string())?;
+                self.slot.copy_sets.insert(source, set);
+                set
+            }
+        };
+        let (device, command) = (self.context.vk(), self.command);
+        let cropped = self.cropped.get_mut(&key).expect("made");
+        image_barrier(
+            device,
+            command,
+            cropped.image.image,
+            cropped.image.aspect,
+            cropped.layout,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        );
+        let area = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D { width, height },
+        };
+        self.copier.record(device, command, set, cropped.image.view, format, area, [0, 0]);
+        image_barrier(
+            device,
+            command,
+            cropped.image.image,
+            cropped.image.aspect,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        );
+        cropped.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        cropped.copied = resolves;
+        self.last_binding = None;
+        self.last_textures = None;
+        Ok(cropped.image.view)
+    }
+
     /// Moves the resolve output at `address` aside (`parked`), by its format; one parked
     /// image of the same format there before goes away.
     fn park(&mut self, address: u32) {
@@ -2208,7 +2353,13 @@ impl VulkanRenderer {
                 );
                 resolved.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
             }
-            return Ok(resolved.image.view);
+            let (width, height) = (resolved.image.width, resolved.image.height);
+            // A texture smaller than the output (its pitch padded: Gears of War's 322-wide
+            // bloom in a 352-wide output) samples its top-left part, not the whole image
+            if fetch.width < width || fetch.height < height {
+                return self.cropped_texture(address, fetch.width, fetch.height);
+            }
+            return Ok(self.resolved[&address].image.view);
         }
         // A texture inside a resolve output but not at its start is read from memory, which
         // may not hold that output (tiles of bands and float outputs are kept on the GPU):
@@ -2304,7 +2455,7 @@ impl VulkanRenderer {
                 .entry("cube texture with non-square faces sampled as 2D".into())
                 .or_default() += 1;
         }
-        if sign != 0 || number_format != 0 || exp_adjust != 0 {
+        if (sign != 0 && sign & GAMMA_RGB_MASK != GAMMA_RGB) || number_format != 0 || exp_adjust != 0 {
             let exp_adjust = (exp_adjust << 26) >> 26;
             *self
                 .ignored_fetch
@@ -2403,14 +2554,20 @@ impl VulkanRenderer {
             let usage = vk::ImageUsageFlags::SAMPLED
                 | vk::ImageUsageFlags::TRANSFER_DST
                 | vk::ImageUsageFlags::TRANSFER_SRC;
+            // Gamma channels (sign 3 on X, Y and Z: Gears of War's DXT colour textures) are
+            // decoded to linear when sampled: an sRGB image (its alpha stays linear)
+            let format = if sign & GAMMA_RGB_MASK == GAMMA_RGB {
+                vk::Format::R8G8B8A8_SRGB
+            } else {
+                vk::Format::R8G8B8A8_UNORM
+            };
             let image = if cube {
-                self.context
-                    .image_cube(width, vk::Format::R8G8B8A8_UNORM, usage)
+                self.context.image_cube(width, format, usage)
             } else {
                 self.context.image_levels(
                     width,
                     height,
-                    vk::Format::R8G8B8A8_UNORM,
+                    format,
                     usage,
                     vk::ImageAspectFlags::COLOR,
                     mip_levels(&words, width, height),
@@ -2574,6 +2731,16 @@ impl VulkanRenderer {
         let (target_key, scale) = self.edram_alias(bus, target_key);
         // Counted here, listed in the report (a string per draw cost an allocation each)
         self.target_formats[(target_key.format & 0xF) as usize] += 1;
+        // Bool constants 0x4900.. (8 words), loop constants 0x4908.. (32 words)
+        let r = bus.registers();
+        let float10_targets = (0..MAX_TARGETS)
+            .filter(|&i| matches!((r.get(COLOR_INFO_REGISTERS[i]) >> 16) & 0xF, 3 | 12))
+            .fold(0, |mask, i| mask | 1 << i);
+        self.control = shader::ControlConstants {
+            bools: std::array::from_fn(|i| r.get(BOOL_CONSTANTS + i as u32)),
+            loops: std::array::from_fn(|i| r.get(LOOP_CONSTANTS + i as u32)),
+            float10_targets,
+        };
         let vertex = self.shader(draw.vertex_shader, draw.vertex_hash, Stage::Vertex, 0, (0, 0))?;
         let interpolants = self.shaders[&vertex]
             .as_ref()
@@ -4198,6 +4365,9 @@ impl Drop for VulkanRenderer {
         }
         for resolved in self.resolved.values().chain(self.parked.values()) {
             self.context.destroy_image(&resolved.image);
+        }
+        for cropped in self.cropped.values() {
+            self.context.destroy_image(&cropped.image);
         }
         for cube in self.resolved_cubes.values() {
             for face in cube.faces {

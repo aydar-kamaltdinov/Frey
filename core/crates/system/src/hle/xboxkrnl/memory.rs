@@ -131,3 +131,10 @@ pub fn nt_free_virtual_memory(call: &mut Call) -> Result<Outcome, Failure> {
         Err(error) => Ok(Outcome::Return(status_of(error) as u64)),
     }
 }
+
+/// MmSetAddressProtect(address, size, protect): page protection is not modelled (every
+/// mapped page is readable, writable and executable), so the change is accepted (no result).
+pub fn mm_set_address_protect(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel.note_once("MmSetAddressProtect: accepted, page protection not modelled");
+    Ok(Outcome::Return(0))
+}

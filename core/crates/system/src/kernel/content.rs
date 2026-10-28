@@ -193,6 +193,11 @@ impl Content {
     }
 
     /// (content type, file name) of every package, for enumerations.
+    /// Removes a package (a mounted one stays usable through its mount); whether it existed
+    pub fn delete(&mut self, content_type: u32, name: &str) -> bool {
+        self.packages.remove(&(content_type, name.to_string())).is_some()
+    }
+
     pub fn list(&self) -> Vec<(u32, String)> {
         self.packages.keys().cloned().collect()
     }

@@ -52,6 +52,7 @@ pub mod op {
     pub const IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
     pub const IMAGE_FETCH: u16 = 95;
     pub const IMAGE: u16 = 100;
+    pub const IMAGE_QUERY_SIZE_LOD: u16 = 103;
     pub const CONVERT_F_TO_U: u16 = 109;
     pub const CONVERT_F_TO_S: u16 = 110;
     pub const CONVERT_S_TO_F: u16 = 111;
@@ -117,6 +118,7 @@ pub mod op {
 /// Enumerants used.
 pub mod value {
     pub const CAPABILITY_SHADER: u32 = 1;
+    pub const CAPABILITY_IMAGE_QUERY: u32 = 50;
     pub const CAPABILITY_GROUP_NON_UNIFORM: u32 = 61;
     pub const CAPABILITY_GROUP_NON_UNIFORM_QUAD: u32 = 68;
     pub const SCOPE_SUBGROUP: u32 = 3;
@@ -220,6 +222,8 @@ pub struct Module {
     glsl: Option<Id>,
     /// SPIR-V 1.3 (group operations) rather than 1.0.
     version_1_3: bool,
+    /// The ImageQuery capability is declared
+    image_query: bool,
     /// The image type of each sampled image type made.
     images: HashMap<Id, Id>,
 }
@@ -400,6 +404,14 @@ impl Module {
     pub fn int_constant(&mut self, value: i32) -> Id {
         let int = self.int();
         self.constant_of(int, value as u32)
+    }
+
+    /// Declares the image size queries (OpImageQuerySizeLod), once
+    pub fn enable_image_query(&mut self) {
+        if !self.image_query {
+            self.image_query = true;
+            instruction(&mut self.capabilities, op::CAPABILITY, &[value::CAPABILITY_IMAGE_QUERY]);
+        }
     }
 
     /// Declares the quad group operations (SPIR-V 1.3).

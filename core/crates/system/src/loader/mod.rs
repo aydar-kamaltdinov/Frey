@@ -57,6 +57,8 @@ pub struct LoadedImage {
     pub thunks: BTreeMap<u32, Import>,
     /// Variable imports → the block allocated for them
     pub variables: Vec<(Import, u32)>,
+    /// Named resources of the image (XexGetModuleSection): name, address, size
+    pub resources: Vec<(String, u32, u32)>,
 }
 
 #[derive(Debug)]
@@ -98,6 +100,12 @@ pub fn load(
         stack_size: xex.stack_size().unwrap_or(DEFAULT_STACK_SIZE),
         system_flags: xex.header.value(KEY_SYSTEM_FLAGS).unwrap_or(0),
         tls: tls_layout(xex)?,
+        resources: xex
+            .resources()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| (r.name, r.address, r.size))
+            .collect(),
         ..LoadedImage::default()
     };
     for library in xex.import_libraries()? {

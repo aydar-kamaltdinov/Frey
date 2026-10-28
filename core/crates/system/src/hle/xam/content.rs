@@ -146,12 +146,25 @@ fn root_name(call: &mut Call, address: u32) -> Result<String, Failure> {
 /// license, XOVERLAPPED*) (NFS MW 825B4B04, saving a new profile): creates or opens the
 /// package named by the content data and mounts it at `<root name>:`.
 pub fn xam_content_create(call: &mut Call) -> Result<Outcome, Failure> {
+    let overlapped = call.argument_u32(6);
+    content_create(call, overlapped)
+}
+
+/// XamContentCreateEx(user, root name, XCONTENT_DATA*, flags, DWORD* disposition, DWORD*
+/// license, cache size, content size, XOVERLAPPED* [stack]) (Gears of War 82611838): as
+/// XamContentCreate; the sizes only reserve space, which the host does not need.
+pub fn xam_content_create_ex(call: &mut Call) -> Result<Outcome, Failure> {
+    let overlapped = call.stack_argument(8)?;
+    content_create(call, overlapped)
+}
+
+/// Both creates: the arguments they share, then the XOVERLAPPED* each finds in its place
+fn content_create(call: &mut Call, overlapped: u32) -> Result<Outcome, Failure> {
     let name_address = call.argument_u32(1);
     let data = call.argument_u32(2);
     let flags = call.argument_u32(3);
     let disposition_out = call.argument_u32(4);
     let license_out = call.argument_u32(5);
-    let overlapped = call.argument_u32(6);
     let root = root_name(call, name_address)?;
     let content_type = call.memory.read_u32(data + CONTENT_DATA_TYPE)?;
     let file_name = call
@@ -273,4 +286,29 @@ pub fn xam_get_private_enum_structure_from_handle(call: &mut Call) -> Result<Out
     call.memory
         .write_u32(out, object + ENUMERATOR_OBJECT_SIZE)?;
     Ok(Outcome::Return(ERROR_SUCCESS))
+}
+
+/// XamContentDelete(user, XCONTENT_DATA*, XOVERLAPPED*) → ERROR_SUCCESS, or
+/// ERROR_FILE_NOT_FOUND when no such package exists
+pub fn xam_content_delete(call: &mut Call) -> Result<Outcome, Failure> {
+    let data = call.argument_u32(1);
+    let overlapped = call.argument_u32(2);
+    let content_type = call.memory.read_u32(data + CONTENT_DATA_TYPE)?;
+    let file_name = call
+        .memory
+        .read_c_string(data + CONTENT_DATA_FILE_NAME, CONTENT_FILE_NAME_LENGTH)?;
+    let file_name = String::from_utf8_lossy(&file_name).into_owned();
+    let result = if call.kernel.files.content.delete(content_type, &file_name) {
+        ERROR_SUCCESS
+    } else {
+        ERROR_FILE_NOT_FOUND
+    };
+    call.kernel.files.log.push(format!(
+        "content delete type {content_type:08X} {file_name:?} -> {result:#x}"
+    ));
+    if overlapped != 0 {
+        complete_overlapped(call, overlapped, result as u32, 0)?;
+        return Ok(Outcome::Return(ERROR_IO_PENDING));
+    }
+    Ok(Outcome::Return(result))
 }

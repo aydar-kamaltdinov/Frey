@@ -53,6 +53,9 @@ pub const COLOR_TARGETS: u32 = 4;
 
 const EXPORT_POSITION: u32 = 62;
 const EXPORT_POINT_SIZE: u32 = 63;
+/// Pixel shader export of the fragment's depth (its X; the vertex shader's 62 and 63 are
+/// position and point size). Gears of War writes it in ~250k draws a minute.
+const EXPORT_DEPTH: u32 = 61;
 /// Mini vertex fetches reuse the previous fetch's constant and stride (gpu-005 `is_mini`)
 const VERTEX_FETCH_MINI_BIT: u32 = 32 + 30;
 
@@ -174,6 +177,79 @@ pub struct Translated {
 /// Translates `words` for `stage`. A pixel shader is built against the interpolants the
 /// vertex shader writes (`interpolants`, from its [`Translated`]).
 ///
+/// The boolean and loop constants a shader's control flow reads (SQ bool constants 0x4900..,
+/// loop constants 0x4908..), baked into its translation: bit n of `bools[n / 32]` is bool
+/// constant n; a loop constant holds the count in bits 0-7 (start and step above, unused).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
+pub struct ControlConstants {
+    pub bools: [u32; 8],
+    pub loops: [u32; 32],
+    /// Pixel shaders: colour outputs (bit per target) drawn into 2:10:10:10 float targets,
+    /// whose stored range the output is clamped to (RGB 0..31.875 as 7e3 floats, alpha 0..1
+    /// as its two bits)
+    pub float10_targets: u32,
+}
+
+impl ControlConstants {
+    fn bool(&self, index: u32) -> bool {
+        self.bools[(index / 32) as usize % 8] & (1 << (index % 32)) != 0
+    }
+    fn loop_count(&self, id: u32) -> u32 {
+        self.loops[id as usize % 32] & 0xFF
+    }
+}
+
+/// The bool constants and loop ids a shader's control flow reads: only those enter the key of
+/// its translation
+pub fn control_constants_used(words: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    let slots = slots(words);
+    let (mut bools, mut loops) = (Vec::new(), Vec::new());
+    for clause in control_flow(&slots) {
+        match clause.opcode() {
+            CfOpcode::CondExec | CfOpcode::CondExecEnd => bools.push(clause.bool_address()),
+            CfOpcode::CondJmp if !clause.force_call() && !clause.predicated_jump() => {
+                bools.push(clause.bool_address())
+            }
+            CfOpcode::LoopStart => loops.push(clause.loop_id()),
+            _ => {}
+        }
+    }
+    (bools, loops)
+}
+
+/// The control flow clauses: two a slot, in the slots before the first instruction an EXEC
+/// names (the instructions follow them)
+fn control_flow(slots: &[Slot]) -> Vec<Cf> {
+    let all: Vec<Cf> = slots.iter().flat_map(|slot| cf_pair(*slot)).collect();
+    let is_exec = |clause: &Cf| {
+        matches!(
+            clause.opcode(),
+            CfOpcode::Exec
+                | CfOpcode::ExecEnd
+                | CfOpcode::CondExec
+                | CfOpcode::CondExecEnd
+                | CfOpcode::CondPredExec
+                | CfOpcode::CondPredExecEnd
+                | CfOpcode::CondExecPredClean
+                | CfOpcode::CondExecPredCleanEnd
+        )
+    };
+    // Up to the first EXEC_END the code is surely control flow: its EXECs bound the rest
+    let first_end = all.iter().position(|c| c.opcode().is_end()).unwrap_or(all.len());
+    let first_instruction = all[..=first_end.min(all.len().saturating_sub(1))]
+        .iter()
+        .filter(|c| is_exec(c) && c.exec_count() > 0)
+        .map(|c| c.exec_address() as usize)
+        .min()
+        .unwrap_or(slots.len());
+    all.into_iter().take((2 * first_instruction).max(first_end + 1)).collect()
+}
+
+/// Loops are unrolled up to this many iterations
+const MAX_UNROLLED_ITERATIONS: u32 = 64;
+/// `skip` once an EXEC_END ran: every clause after is skipped
+const SKIP_ALL: i32 = i32::MAX;
+
 /// `volumes` / `cubes` have bit n set when texture fetch constant n is a 3D / cube texture:
 /// the fetch instruction does not say, the constant does, so a shader is translated per kind
 /// of texture it is drawn with (2D otherwise).
@@ -183,28 +259,35 @@ pub fn translate(
     interpolants: u32,
     volumes: u32,
     cubes: u32,
+    control: &ControlConstants,
 ) -> Result<Translated, String> {
     let slots = slots(words);
-    let cfs: Vec<Cf> = slots.iter().flat_map(|slot| cf_pair(*slot)).collect();
+    let cfs = control_flow(&slots);
     let mut builder = Builder::new(stage, interpolants);
     builder.volumes = volumes;
     builder.cubes = cubes;
-    if !emit_clauses(&mut builder, &cfs, &slots, 0, cfs.len())? {
+    builder.jumps = cfs.iter().any(|clause| clause.opcode() == CfOpcode::CondJmp);
+    builder.float10_targets = control.float10_targets;
+    if !cfs.iter().any(|clause| clause.opcode().is_end()) {
         return Err("no EXEC_END".into());
     }
+    emit_clauses(&mut builder, &cfs, &slots, 0, cfs.len(), control)?;
     Ok(builder.finish())
 }
 
-/// Translates control flow clauses `start..end`; true once an EXEC_END was reached (at this
-/// level). Forward conditional jumps become structured selections: the clauses they skip run
-/// where the jump is not taken, nested jumps must stay inside (checked).
+/// Translates control flow clauses `start..end` in order. Jumps go forward only: a taken
+/// jump sets `skip` to its target and every clause runs only where `skip` is not past it
+/// (any nesting and crossing of jumps works so); an EXEC_END skips all that follows. Loops
+/// (LOOP_START..LOOP_END) are unrolled by their constant's count; bool-conditioned clauses
+/// and jumps are decided by their constant at translation.
 fn emit_clauses(
     builder: &mut Builder,
     cfs: &[Cf],
     slots: &[Slot],
     start: usize,
     end: usize,
-) -> Result<bool, String> {
+    control: &ControlConstants,
+) -> Result<(), String> {
     let mut index = start;
     while index < end {
         let clause = cfs[index];
@@ -213,6 +296,8 @@ fn emit_clauses(
             CfOpcode::Nop | CfOpcode::Alloc | CfOpcode::MarkVsFetchDone => {}
             CfOpcode::Exec
             | CfOpcode::ExecEnd
+            | CfOpcode::CondExec
+            | CfOpcode::CondExecEnd
             | CfOpcode::CondPredExec
             | CfOpcode::CondPredExecEnd
             | CfOpcode::CondExecPredClean
@@ -233,46 +318,76 @@ fn emit_clauses(
                     }
                     Ok(())
                 };
-                if matches!(opcode, CfOpcode::Exec | CfOpcode::ExecEnd) {
-                    run(builder)?;
-                } else {
-                    // Predicated clauses run where the predicate equals the clause's condition
-                    builder.when_predicate(clause.condition(), run)?;
-                }
-                if opcode.is_end() {
-                    return Ok(true);
-                }
+                let is_end = opcode.is_end();
+                builder.unless_skipped(index, |builder| {
+                    match opcode {
+                        CfOpcode::Exec | CfOpcode::ExecEnd => run(builder)?,
+                        // Bool-conditioned: run where the constant equals the condition
+                        CfOpcode::CondExec | CfOpcode::CondExecEnd => {
+                            if control.bool(clause.bool_address()) == clause.condition() {
+                                run(builder)?;
+                            }
+                        }
+                        // Predicated clauses run where the predicate equals the condition
+                        _ => builder.when_predicate(clause.condition(), run)?,
+                    }
+                    if is_end {
+                        builder.set_skip(SKIP_ALL);
+                    }
+                    Ok(())
+                })?;
             }
             CfOpcode::CondJmp => {
                 let target = clause.jump_address() as usize;
-                if clause.jump_direction() || target <= index || target > end {
-                    return Err(format!("jump {index} -> {target} (backward or crossing)"));
+                if clause.jump_direction() || target <= index {
+                    return Err(format!("jump {index} -> {target} (backward)"));
                 }
-                if clause.force_call() {
-                    // Taken always: the clauses in between never run
-                    index = target;
-                    continue;
-                }
-                if !clause.predicated_jump() {
-                    return Err("jump on a boolean constant".into());
-                }
-                // Taken where the predicate equals the condition: the region runs otherwise
-                let mut ended = false;
-                builder.when_predicate(!clause.condition(), |builder| {
-                    ended = emit_clauses(builder, cfs, slots, index + 1, target)?;
+                builder.unless_skipped(index, |builder| {
+                    if clause.force_call() {
+                        builder.set_skip(target as i32);
+                    } else if clause.predicated_jump() {
+                        builder.when_predicate(clause.condition(), |builder| {
+                            builder.set_skip(target as i32);
+                            Ok(())
+                        })?;
+                    } else if control.bool(clause.bool_address()) == clause.condition() {
+                        builder.set_skip(target as i32);
+                    }
                     Ok(())
                 })?;
-                if ended {
-                    return Err("EXEC_END inside a jumped-over region".into());
+            }
+            CfOpcode::LoopStart => {
+                // The matching LOOP_END (loops nest)
+                let mut depth = 0;
+                let close = (index + 1..end)
+                    .find(|&i| match cfs[i].opcode() {
+                        CfOpcode::LoopStart => {
+                            depth += 1;
+                            false
+                        }
+                        CfOpcode::LoopEnd if depth == 0 => true,
+                        CfOpcode::LoopEnd => {
+                            depth -= 1;
+                            false
+                        }
+                        _ => false,
+                    })
+                    .ok_or("LOOP_START without its LOOP_END")?;
+                let count = control.loop_count(clause.loop_id());
+                if count > MAX_UNROLLED_ITERATIONS {
+                    return Err(format!("loop of {count} iterations"));
                 }
-                index = target;
+                for _ in 0..count {
+                    emit_clauses(builder, cfs, slots, index + 1, close, control)?;
+                }
+                index = close + 1;
                 continue;
             }
             other => return Err(format!("control flow {other:?}")),
         }
         index += 1;
     }
-    Ok(false)
+    Ok(())
 }
 
 struct Builder {
@@ -292,11 +407,19 @@ struct Builder {
     predicate: Id,
     /// The address register a0 (MOVA*, relative constant addressing)
     address: Id,
+    /// The control flow clause execution resumes at (`emit_clauses`); used when the shader
+    /// has jumps
+    skip: Id,
+    jumps: bool,
+    /// `ControlConstants::float10_targets`
+    float10_targets: u32,
     /// Texture fetch constants that are 3D / cube textures (bit per constant)
     volumes: u32,
     cubes: u32,
     raw_position: Id,
     raw_point_size: Id,
+    /// The fragment depth output (FragDepth), made when the pixel shader exports depth
+    frag_depth: Option<Id>,
     constants: Id,
     vertices: Id,
     push: Id,
@@ -341,6 +464,7 @@ impl Builder {
         let previous = m.id();
         let predicate = m.id();
         let address = m.id();
+        let skip = m.id();
         let raw_position = m.id();
         let raw_point_size = m.id();
         // Constants: uniform block { vec4 c[512] }
@@ -366,11 +490,15 @@ impl Builder {
             registers,
             previous,
             address,
+            skip,
+            jumps: false,
+            float10_targets: 0,
             predicate,
             volumes: 0,
             cubes: 0,
             raw_position,
             raw_point_size,
+            frag_depth: None,
             constants,
             vertices: 0,
             push: 0,
@@ -570,6 +698,23 @@ impl Builder {
     /// The alpha test on color 0's alpha: the function's bits pass when alpha is less (1),
     /// equal (2) or greater (4) than the reference (adreno_compare_func: LEQUAL 3, NOTEQUAL
     /// 5, GEQUAL 6, ALWAYS 7, NEVER 0); a failing pixel is discarded.
+    /// Clamps the colours bound for 2:10:10:10 float targets to what such a target stores
+    fn clamp_float10_outputs(&mut self) {
+        const FLOAT10_MAX: f32 = 31.875;
+        for target in 0..COLOR_TARGETS {
+            if self.float10_targets & self.colors_written & (1 << target) == 0 {
+                continue;
+            }
+            let output = self.outputs[target as usize];
+            let vec4 = self.vec4;
+            let color = self.compute(op::LOAD, vec4, &[output]);
+            let low = self.vconst([0.0; 4]);
+            let high = self.vconst([FLOAT10_MAX, FLOAT10_MAX, FLOAT10_MAX, 1.0]);
+            let clamped = self.glsl(vec4, glsl::F_CLAMP, &[color, low, high]);
+            self.code(op::STORE, &[output, clamped]);
+        }
+    }
+
     fn alpha_test(&mut self) {
         if self.colors_written & 1 == 0 {
             return;
@@ -738,6 +883,18 @@ impl Builder {
                 self.interpolants_written |= 1 << n;
                 Ok(self.outputs[n as usize])
             }
+            // Kept in the point size's register (unused by pixel shaders) until the epilogue
+            (Stage::Pixel, EXPORT_DEPTH) => {
+                if self.frag_depth.is_none() {
+                    let float_output = self.m.pointer(value::STORAGE_OUTPUT, self.float);
+                    let depth = self.m.global(float_output, value::STORAGE_OUTPUT);
+                    self.m
+                        .decorate(depth, value::DECORATION_BUILT_IN, &[value::BUILT_IN_FRAG_DEPTH]);
+                    self.interface.push(depth);
+                    self.frag_depth = Some(depth);
+                }
+                Ok(self.raw_point_size)
+            }
             (Stage::Pixel, n) if n < COLOR_TARGETS => {
                 self.colors_written |= 1 << n;
                 Ok(self.outputs[n as usize])
@@ -757,6 +914,34 @@ impl Builder {
     }
 
     /// Runs `body` only where the predicate register equals `wanted` (a structured selection).
+    /// Runs `body` where clause `index` is not skipped by a jump (always when there are none)
+    fn unless_skipped(
+        &mut self,
+        index: usize,
+        body: impl FnOnce(&mut Self) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if !self.jumps {
+            return body(self);
+        }
+        let (int, boolean) = (self.int, self.boolean);
+        let skip = self.compute(op::LOAD, int, &[self.skip]);
+        let here = self.m.int_constant(index as i32);
+        let condition = self.compute(op::S_LESS_THAN_EQUAL, boolean, &[skip, here]);
+        let (then, merge) = (self.m.id(), self.m.id());
+        self.code(op::SELECTION_MERGE, &[merge, value::SELECTION_CONTROL_NONE]);
+        self.code(op::BRANCH_CONDITIONAL, &[condition, then, merge]);
+        self.label(then);
+        body(self)?;
+        self.code(op::BRANCH, &[merge]);
+        self.label(merge);
+        Ok(())
+    }
+
+    fn set_skip(&mut self, clause: i32) {
+        let value = self.m.int_constant(clause);
+        self.code(op::STORE, &[self.skip, value]);
+    }
+
     fn when_predicate(
         &mut self,
         wanted: bool,
@@ -1429,6 +1614,31 @@ impl Builder {
             self.compute(op::COMPOSITE_CONSTRUCT, vec2, &[s, t])
         };
         let image = self.compute(op::LOAD, sampled_type, &[variable]);
+        // Texel offsets (half texels) move the coordinates by offset / size: downsampling
+        // and blur filters take their neighbours so (Gears of War's 16-sample downsample)
+        let offsets = fetch.texture_offsets();
+        let is_cube = self.cubes & (1 << constant) != 0;
+        let coordinates = if offsets != [0; 3] && !is_cube {
+            let count = if self.volumes & (1 << constant) != 0 { 3 } else { 2 };
+            self.m.enable_image_query();
+            let image_type = self.m.image_of(sampled_type);
+            let plain = self.compute(op::IMAGE, image_type, &[image]);
+            let (int, float) = (self.int, self.float);
+            let ivec = self.m.vector(int, count);
+            let fvec = self.m.vector(float, count);
+            let lod = self.m.int_constant(0);
+            let size = self.compute(op::IMAGE_QUERY_SIZE_LOD, ivec, &[plain, lod]);
+            let size = self.compute(op::CONVERT_S_TO_F, fvec, &[size]);
+            let parts: Vec<Id> = offsets[..count as usize]
+                .iter()
+                .map(|&o| self.fconst(o as f32 / 2.0))
+                .collect();
+            let offset = self.compute(op::COMPOSITE_CONSTRUCT, fvec, &parts);
+            let delta = self.compute(op::F_DIV, fvec, &[offset, size]);
+            self.compute(op::F_ADD, fvec, &[coordinates, delta])
+        } else {
+            coordinates
+        };
         let vec4 = self.vec4;
         let texel = self.compute(op::IMAGE_SAMPLE_IMPLICIT_LOD, vec4, &[image, coordinates]);
         let components: Vec<Id> = (0..4).map(|i| self.component(texel, i)).collect();
@@ -1494,6 +1704,9 @@ impl Builder {
         if self.stage == Stage::Pixel {
             self.m
                 .execution_mode(main, value::EXECUTION_MODE_ORIGIN_UPPER_LEFT);
+            if self.frag_depth.is_some() {
+                self.m.execution_mode(main, value::EXECUTION_MODE_DEPTH_REPLACING);
+            }
         }
         // Constants used by the prologue and epilogue must exist before the function
         let zero4 = [0.0f32; 4].map(|v| self.m.float_constant(v));
@@ -1506,7 +1719,7 @@ impl Builder {
         self.epilogue();
         let epilogue = std::mem::take(&mut self.body);
         let predicate = self.predicate;
-        let (address, int) = (self.address, self.int);
+        let (address, skip, int) = (self.address, self.skip, self.int);
         let int_pointer = self.m.pointer(value::STORAGE_FUNCTION, int);
         let (registers, previous, raw_position, raw_point_size) = (
             self.registers,
@@ -1534,6 +1747,7 @@ impl Builder {
             &[bool_pointer, predicate, value::STORAGE_FUNCTION],
         );
         m.code(op::VARIABLE, &[int_pointer, address, value::STORAGE_FUNCTION]);
+        m.code(op::VARIABLE, &[int_pointer, skip, value::STORAGE_FUNCTION]);
         m.code(
             op::VARIABLE,
             &[vec4_pointer, raw_position, value::STORAGE_FUNCTION],
@@ -1567,6 +1781,7 @@ impl Builder {
         self.code(op::STORE, &[self.predicate, false_value]);
         let zero_address = self.m.int_constant(0);
         self.code(op::STORE, &[self.address, zero_address]);
+        self.code(op::STORE, &[self.skip, zero_address]);
         let vec4 = self.vec4;
         let zeros = self.compute(op::COMPOSITE_CONSTRUCT, vec4, &[zero, zero, zero, zero]);
         for register in 0..REGISTERS {
@@ -1665,6 +1880,12 @@ impl Builder {
         if self.stage == Stage::Pixel {
             self.show_register();
             self.alpha_test();
+            self.clamp_float10_outputs();
+            if let Some(depth) = self.frag_depth {
+                let raw = self.compute(op::LOAD, self.vec4, &[self.raw_point_size]);
+                let x = self.component(raw, 0);
+                self.code(op::STORE, &[depth, x]);
+            }
             return;
         }
         let (float, vec4) = (self.float, self.vec4);
@@ -1737,7 +1958,7 @@ mod tests {
 
     #[test]
     fn nfs_vertex_shader_translates_and_validates() {
-        let translated = translate(&VERTEX, Stage::Vertex, 0, 0, 0).unwrap();
+        let translated = translate(&VERTEX, Stage::Vertex, 0, 0, 0, &ControlConstants::default()).unwrap();
         assert_eq!(translated.vertex_slots, vec![0]);
         assert_eq!(translated.interpolants, 1);
         validate(&translated.spirv);
@@ -1774,7 +1995,7 @@ mod tests {
             } else {
                 Stage::Vertex
             };
-            match translate(&words, stage, 0xFFFF, 0, 0) {
+            match translate(&words, stage, 0xFFFF, 0, 0, &ControlConstants::default()) {
                 Ok(translated) => {
                     validate(&translated.spirv);
                     eprintln!(

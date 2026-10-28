@@ -63,9 +63,13 @@ pub fn take_interrupt(call: &mut Call) -> Result<Outcome, Failure> {
     let Some((_, context)) = graphics.interrupt_callback else {
         return Ok(Outcome::Return(NO_SOURCE));
     };
-    let Some(source) = graphics.pending.pop_front() else {
+    let Some((source, processor)) = graphics.pending.pop_front() else {
         return Ok(Outcome::Return(NO_SOURCE));
     };
+    // The handler runs as if on the interrupted processor (its PCR's processor number)
+    let processor_address =
+        call.state.gpr[13] as u32 + crate::kernel::layout::pcr::PROCESSOR_NUMBER;
+    call.memory.write_u8(processor_address, processor)?;
     // The handler tells a vblank from a command processor interrupt by this status bit
     let status = if source == crate::kernel::graphics::SOURCE_VBLANK {
         frey_gpu::registers::DISPLAY_VBLANK_PENDING
@@ -137,6 +141,7 @@ pub fn vd_set_graphics_interrupt_callback(call: &mut Call) -> Result<Outcome, Fa
         interrupt_pcr + crate::kernel::layout::pcr::PROCESSOR_NUMBER,
         processor,
     )?;
+    call.kernel.graphics.interrupt_processor = processor;
     call.kernel
         .log
         .push(format!("graphics interrupts on processor {processor}"));

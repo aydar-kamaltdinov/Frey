@@ -115,9 +115,11 @@ fn alu(text: &mut String, alu: Alu, stage: Stage, serialize: bool) {
             "\t\t    \t{}\t",
             SCALAR_OPCODES[alu.scalar_opcode() as usize]
         );
+        // An export's scalar result goes to the vector's export (as the translator writes it)
+        let scalar_dest = if alu.export() { alu.vector_dest() } else { alu.scalar_dest() };
         destination(
             text,
-            alu.scalar_dest(),
+            scalar_dest,
             alu.scalar_write_mask(),
             alu.export(),
         );
@@ -127,7 +129,7 @@ fn alu(text: &mut String, alu: Alu, stage: Stage, serialize: bool) {
             text.push_str(" CLAMP");
         }
         if alu.export() {
-            export_comment(text, stage, alu.scalar_dest());
+            export_comment(text, stage, scalar_dest);
         }
         text.push('\n');
     }

@@ -43,6 +43,12 @@ pub const SYSTEM_DATA_END: u32 = 0xA000_0000;
 pub const GPU_REGISTERS_BASE: u32 = 0x7FC8_0000;
 pub const GPU_REGISTERS_SIZE: u32 = 0x2_0000;
 
+/// The audio decoder's (XMA) registers, which titles with their own XMA code write directly
+/// (Beyond Good & Evil HD, 82736DAC: a word at +0x1804). Kept as plain storage for now, every
+/// register logged once (an approximation: nothing decodes). The size is assumed.
+pub const XMA_REGISTERS_BASE: u32 = 0x7FEA_0000;
+pub const XMA_REGISTERS_SIZE: u32 = 0x2_0000;
+
 /// The 4 KiB physical window sees physical memory one page higher
 pub const PHYSICAL_4K_OFFSET: u32 = 0x1000;
 

@@ -56,6 +56,9 @@ fn main() -> ExitCode {
     // Host time inside the renderer's calls (the rest is reading the recording)
     let mut rendering = std::time::Duration::ZERO;
     let mut dropped: BTreeMap<String, u64> = BTreeMap::new();
+    // FREY_REPLAY_SHADERS: the draws by (vertex, pixel) shader hash prefix, for FREY_SKIP_SHADER
+    let list_shaders = std::env::var("FREY_REPLAY_SHADERS").is_ok();
+    let mut shader_pairs: BTreeMap<(u64, u64), u64> = BTreeMap::new();
     loop {
         let call = match replay.next() {
             Ok(Some(call)) => call,
@@ -94,6 +97,11 @@ fn main() -> ExitCode {
                     vertex_hash: frey_gpu::renderer::shader_hash(&vertex_shader),
                     pixel_hash: frey_gpu::renderer::shader_hash(&pixel_shader),
                 };
+                if list_shaders {
+                    *shader_pairs
+                        .entry((draw.vertex_hash >> 32, draw.pixel_hash >> 32))
+                        .or_default() += 1;
+                }
                 let began = Instant::now();
                 if let Err(reason) = renderer.draw(&mut replay.bus, &draw) {
                     *dropped.entry(reason).or_default() += 1;
@@ -107,6 +115,24 @@ fn main() -> ExitCode {
                 frames += 1;
                 if let Some(directory) = &frames_dir {
                     save(&mut renderer, &format!("{directory}/frame-{frames:03}.png"));
+                    // FREY_REPLAY_RESOLVES: every resolve output after each frame too
+                    if std::env::var("FREY_REPLAY_RESOLVES").is_ok() {
+                        // FREY_REPLAY_ALPHA: alpha kept (passes that write only alpha)
+                        let keep_alpha = std::env::var("FREY_REPLAY_ALPHA").is_ok();
+                        for (address, width, height, mut rgba) in renderer.resolved_images() {
+                            for pixel in rgba.chunks_exact_mut(4) {
+                                if keep_alpha {
+                                    pixel.copy_from_slice(&[pixel[3], pixel[3], pixel[3], 0xFF]);
+                                } else {
+                                    pixel[3] = 0xFF;
+                                }
+                            }
+                            let path = format!(
+                                "{directory}/frame-{frames:03}-resolve-{address:08x}-{width}x{height}.png"
+                            );
+                            let _ = std::fs::write(&path, frey_formats::png::encode(width, height, &rgba));
+                        }
+                    }
                 }
             }
         }
@@ -117,6 +143,9 @@ fn main() -> ExitCode {
         rendering.as_secs_f64(),
         rendering.as_secs_f64() * 1e6 / draws.max(1) as f64
     );
+    for ((vertex, pixel), count) in &shader_pairs {
+        println!("  shaders vs {vertex:08x} ps {pixel:08x}: {count} draws");
+    }
     for (reason, count) in &dropped {
         println!("  dropped {count:>8} x {reason}");
     }

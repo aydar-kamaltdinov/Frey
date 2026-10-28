@@ -17,3 +17,10 @@ pub fn x_get_video_mode(call: &mut Call) -> Result<Outcome, Failure> {
     }
     Ok(Outcome::Return(0))
 }
+
+/// XGetAVPack() -> the video cable kind (`kernel::video::AV_PACK`, an approximation)
+pub fn x_get_av_pack(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel
+        .note_once("XGetAVPack: reported pack 6 (assumed HDMI-like; values undocumented here)");
+    Ok(Outcome::Return(video::AV_PACK as u64))
+}

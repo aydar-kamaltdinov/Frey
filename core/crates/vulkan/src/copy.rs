@@ -12,15 +12,16 @@ const VERTEX_SPIRV: &[u8] = include_bytes!("copy/copy.vert.spv");
 const FRAGMENT_SPIRV: &[u8] = include_bytes!("copy/copy.frag.spv");
 /// The fragment shader's push constant: the source origin minus the destination origin
 const PUSH_BYTES: u32 = 8;
-/// Destinations are 8:8:8:8 images (resolve outputs)
-const FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+/// Destination formats (resolve outputs): 8:8:8:8 and 16:16:16:16 float, one pipeline each
+pub const FORMATS: [vk::Format; 2] = [vk::Format::R8G8B8A8_UNORM, vk::Format::R16G16B16A16_SFLOAT];
 /// One triangle covers the viewport
 const VERTICES: u32 = 3;
 
 pub struct CopyPipeline {
     pub set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
-    pipeline: vk::Pipeline,
+    /// One per `FORMATS` entry
+    pipelines: [vk::Pipeline; FORMATS.len()],
 }
 
 fn words(bytes: &[u8]) -> Vec<u32> {
@@ -72,49 +73,53 @@ impl CopyPipeline {
                     .module(fragment)
                     .name(c"main"),
             ];
-            let formats = [FORMAT];
-            let mut rendering =
-                vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
-            let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
-            let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-                .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-            let viewport = vk::PipelineViewportStateCreateInfo::default()
-                .viewport_count(1)
-                .scissor_count(1);
-            let raster = vk::PipelineRasterizationStateCreateInfo::default()
-                .polygon_mode(vk::PolygonMode::FILL)
-                .cull_mode(vk::CullModeFlags::NONE)
-                .line_width(1.0);
-            let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-                .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-            let attachments = [vk::PipelineColorBlendAttachmentState::default()
-                .color_write_mask(vk::ColorComponentFlags::RGBA)];
-            let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
-            let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-            let dynamic =
-                vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-            let depth = vk::PipelineDepthStencilStateCreateInfo::default();
-            let info = vk::GraphicsPipelineCreateInfo::default()
-                .stages(&stages)
-                .vertex_input_state(&vertex_input)
-                .input_assembly_state(&assembly)
-                .viewport_state(&viewport)
-                .rasterization_state(&raster)
-                .multisample_state(&multisample)
-                .color_blend_state(&blend)
-                .depth_stencil_state(&depth)
-                .dynamic_state(&dynamic)
-                .layout(layout)
-                .push_next(&mut rendering);
-            let pipeline = device
-                .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
-                .map_err(|(_, e)| e)?[0];
+            let mut pipelines = [vk::Pipeline::null(); FORMATS.len()];
+            for (pipeline, &format) in pipelines.iter_mut().zip(FORMATS.iter()) {
+                let formats = [format];
+                let mut rendering =
+                    vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
+                let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+                let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+                    .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+                let viewport = vk::PipelineViewportStateCreateInfo::default()
+                    .viewport_count(1)
+                    .scissor_count(1);
+                let raster = vk::PipelineRasterizationStateCreateInfo::default()
+                    .polygon_mode(vk::PolygonMode::FILL)
+                    .cull_mode(vk::CullModeFlags::NONE)
+                    .line_width(1.0);
+                let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+                    .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+                let attachments = [vk::PipelineColorBlendAttachmentState::default()
+                    .color_write_mask(vk::ColorComponentFlags::RGBA)];
+                let blend =
+                    vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
+                let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+                let dynamic =
+                    vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+                let depth = vk::PipelineDepthStencilStateCreateInfo::default();
+                let info = vk::GraphicsPipelineCreateInfo::default()
+                    .stages(&stages)
+                    .vertex_input_state(&vertex_input)
+                    .input_assembly_state(&assembly)
+                    .viewport_state(&viewport)
+                    .rasterization_state(&raster)
+                    .multisample_state(&multisample)
+                    .color_blend_state(&blend)
+                    .depth_stencil_state(&depth)
+                    .dynamic_state(&dynamic)
+                    .layout(layout)
+                    .push_next(&mut rendering);
+                *pipeline = device
+                    .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+                    .map_err(|(_, e)| e)?[0];
+            }
             device.destroy_shader_module(vertex, None);
             device.destroy_shader_module(fragment, None);
             Ok(Self {
                 set_layout,
                 layout,
-                pipeline,
+                pipelines,
             })
         }
     }
@@ -150,7 +155,7 @@ impl CopyPipeline {
     }
 
     /// Records the copy of the source behind `set` into `target` (a COLOR_ATTACHMENT_OPTIMAL
-    /// view): the destination rectangle `area` gets the texels from `area`'s origin moved by
+    /// view of `format`, one of `FORMATS`): the destination rectangle `area` gets the texels from `area`'s origin moved by
     /// `delta` (source origin minus destination origin). Outside any rendering pass; binds its
     /// own pipeline and set (the caller rebinds its own afterwards).
     pub fn record(
@@ -159,9 +164,14 @@ impl CopyPipeline {
         command: vk::CommandBuffer,
         set: vk::DescriptorSet,
         target: vk::ImageView,
+        format: vk::Format,
         area: vk::Rect2D,
         delta: [i32; 2],
     ) {
+        let pipeline = FORMATS
+            .iter()
+            .position(|&f| f == format)
+            .map_or(self.pipelines[0], |index| self.pipelines[index]);
         let attachments = [vk::RenderingAttachmentInfo::default()
             .image_view(target)
             .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
@@ -177,7 +187,7 @@ impl CopyPipeline {
                     .layer_count(1)
                     .color_attachments(&attachments),
             );
-            device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
+            device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline);
             device.cmd_bind_descriptor_sets(
                 command,
                 vk::PipelineBindPoint::GRAPHICS,
@@ -206,7 +216,9 @@ impl CopyPipeline {
     pub fn destroy(&self, device: &ash::Device) {
         // SAFETY: the GPU is idle (the renderer's drop waited)
         unsafe {
-            device.destroy_pipeline(self.pipeline, None);
+            for &pipeline in &self.pipelines {
+                device.destroy_pipeline(pipeline, None);
+            }
             device.destroy_pipeline_layout(self.layout, None);
             device.destroy_descriptor_set_layout(self.set_layout, None);
         }

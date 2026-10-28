@@ -30,7 +30,9 @@ pub const IM_LOAD: u8 = 0x27;
 pub const IM_LOAD_IMMEDIATE: u8 = 0x2B;
 pub const SET_CONSTANT: u8 = 0x2D;
 pub const LOAD_CONSTANT_CONTEXT: u8 = 0x2E;
-pub const SET_BIN_DATA: u8 = 0x2F;
+/// Constants from memory: address, target (type << 16 | offset, as SET_CONSTANT), dword count
+/// (Beyond Good & Evil HD's shader literals: D3D keeps them just before the microcode)
+pub const SET_SHADER_CONSTANTS: u8 = 0x2F;
 pub const DRAW_INDX_BIN: u8 = 0x34;
 pub const DRAW_INDX_2_BIN: u8 = 0x35;
 pub const DRAW_INDX_2: u8 = 0x36;
@@ -48,10 +50,17 @@ pub const ME_INIT: u8 = 0x48;
 pub const SET_SHADER_BASES: u8 = 0x4A;
 pub const SET_BIN_MASK: u8 = 0x50;
 pub const SET_BIN_SELECT: u8 = 0x51;
+/// The halves of the bin registers one word at a time (freedreno's a2xx PM4 list:
+/// CP_SET_BIN_MASK_LO/HI, CP_SET_BIN_SELECT_LO/HI); Beyond Good & Evil HD uses these
+pub const SET_BIN_MASK_LO: u8 = 0x60;
+pub const SET_BIN_MASK_HI: u8 = 0x61;
+pub const SET_BIN_SELECT_LO: u8 = 0x62;
+pub const SET_BIN_SELECT_HI: u8 = 0x63;
 pub const WAIT_REG_EQ: u8 = 0x52;
 pub const WAIT_REG_GTE: u8 = 0x53;
 pub const EVENT_WRITE_SHD: u8 = 0x58;
 pub const EVENT_WRITE_CFL: u8 = 0x59;
+pub const EVENT_WRITE_EXT: u8 = 0x5A;
 pub const EVENT_WRITE_ZPD: u8 = 0x5B;
 pub const WAIT_UNTIL_READ: u8 = 0x5C;
 pub const CONTEXT_UPDATE: u8 = 0x5E;

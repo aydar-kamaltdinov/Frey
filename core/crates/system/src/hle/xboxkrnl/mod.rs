@@ -1,6 +1,7 @@
 //! xboxkrnl.exe: the kernel's exports, one module per subsystem.
 
 pub(crate) mod critical_section;
+mod dpc;
 mod errors;
 mod executable;
 mod files;
@@ -11,7 +12,7 @@ mod process;
 mod rtl_memory;
 mod statistics;
 mod strings;
-mod sync;
+pub(crate) mod sync;
 mod threads;
 mod time;
 mod timers;
@@ -69,11 +70,18 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
         "KeQueryPerformanceFrequency",
         time::ke_query_performance_frequency,
     ),
+    ("XexGetModuleHandle", executable::xex_get_module_handle),
     (
         "XexCheckExecutablePrivilege",
         executable::xex_check_executable_privilege,
     ),
     ("ExCreateThread", threads::ex_create_thread),
+    ("MmMapIoSpace", physical::mm_map_io_space),
+    ("KeInitializeDpc", dpc::ke_initialize_dpc),
+    (
+        "ExRegisterTitleTerminateNotification",
+        process::ex_register_title_terminate_notification,
+    ),
     ("ExTerminateThread", threads::ex_terminate_thread),
     ("KeResumeThread", threads::ke_resume_thread),
     ("KeSuspendThread", threads::ke_suspend_thread),
@@ -191,6 +199,10 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     (
         "XAudioUnregisterRenderDriverClient",
         xaudio::x_audio_unregister_render_driver_client,
+    ),
+    (
+        "XAudioGetSpeakerConfig",
+        xaudio::x_audio_get_speaker_config,
     ),
     (
         "XAudioSubmitRenderDriverFrame",

@@ -85,6 +85,18 @@ impl Default for Registers {
 }
 
 impl Registers {
+    /// Where a write of `register` is mirrored in memory: the scratch registers enabled in
+    /// SCRATCH_UMSK go to SCRATCH_ADDR + 4 x index, whoever writes them (the command stream or
+    /// the CPU: Beyond Good & Evil HD's interrupt handler clears scratch 0 by MMIO and the
+    /// stream waits on its memory copy). The physical address, or None.
+    pub fn scratch_mirror(&self, register: u32) -> Option<u32> {
+        let index = register.wrapping_sub(SCRATCH_REG0);
+        if index >= SCRATCH_REGISTER_COUNT || self.get(SCRATCH_UMSK) & (1 << index) == 0 {
+            return None;
+        }
+        Some((self.get(SCRATCH_ADDR) & crate::bus::PHYSICAL_MASK & !3) + 4 * index)
+    }
+
     pub fn get(&self, register: u32) -> u32 {
         self.values
             .get(register as usize)

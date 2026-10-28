@@ -7,8 +7,13 @@
 //! (`kernel::audio::AudioOutput`), mixed down to stereo.
 //!
 //! Stub (in system data, `r31` = the client block `{function, context}`):
-//! `sc` (wait for the next frame) · `lwz r12,0(r31)` · `lwz r3,4(r31)` · `mtctr r12` · `bctrl` ·
+//! `sc` (wait for the next frame) · `lwz r12,0(r31)` · `addi r3,r31,4` · `mtctr r12` · `bctrl` ·
 //! `b` back to the `sc`.
+//!
+//! The callback gets the address of the context word in the driver's copy of the callback
+//! block, not the context itself: Beyond Good & Evil HD's callback (82765410) loads its object
+//! from `0(r3)`, and its registered context is that object's address (the word there is a
+//! vtable). NFS MW's callback ignores r3.
 //!
 //! Signature from NFS 8285BDAC: (XAUDIO_CALLBACK*, PVOID* driver) → status (>= 0 success).
 
@@ -23,7 +28,7 @@ const FRAME_TICKS: u64 = 53_333;
 /// Stub words after the `sc`
 const STUB_BODY: [u32; 5] = [
     0x819F_0000,
-    0x807F_0004,
+    0x387F_0004,
     0x7D89_03A6,
     0x4E80_0421,
     0x4BFF_FFEC,
@@ -44,6 +49,8 @@ const MAX_FRAMES_BEHIND: u64 = 8;
 /// late by the scheduling latency each time (177 frames/s instead of 187.5 — the title's audio
 /// clock, which its movie player follows, ran slow).
 pub fn wait_for_frame(call: &mut Call) -> Result<Outcome, Failure> {
+    dump_xma_contexts(call)?;
+    call.kernel.xma_decoder.run(call.memory)?;
     let now = call.kernel.clock.system_time();
     let client = call.state.gpr[CLIENT_REGISTER] as u32;
     let previous = call.kernel.audio.frame_deadlines.get(&client).copied();
@@ -181,4 +188,42 @@ pub fn x_audio_query_driver_performance(call: &mut Call) -> Result<Outcome, Fail
         call.memory.write_bytes(out, &[0; 0x20])?;
     }
     Ok(Outcome::Return(status::SUCCESS as u64))
+}
+
+/// The speaker configuration reported: 0, plain stereo (Beyond Good & Evil HD, 82765674,
+/// tests only the top bit to pick a wider channel layout)
+const SPEAKER_CONFIG: u32 = 0;
+
+/// XAudioGetSpeakerConfig(DWORD* config) → S_OK
+pub fn x_audio_get_speaker_config(call: &mut Call) -> Result<Outcome, Failure> {
+    let out = call.argument_u32(0);
+    call.memory.write_u32(out, SPEAKER_CONFIG)?;
+    Ok(Outcome::Return(0))
+}
+
+/// Debugging (env FREY_XMA_DUMP=<frames>): every that many audio frames, the words of the
+/// contexts the title's XMA code kicked since (`memory::xma`)
+fn dump_xma_contexts(call: &mut Call) -> Result<(), Failure> {
+    static EVERY: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Some(every) = *EVERY.get_or_init(|| std::env::var("FREY_XMA_DUMP").ok().and_then(|t| t.parse().ok()))
+    else {
+        return Ok(());
+    };
+    let frame = FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if frame % every != 0 {
+        return Ok(());
+    }
+    let kicked = std::mem::take(&mut call.memory.xma.kicked);
+    let array = call.memory.xma.array;
+    for number in kicked {
+        let base = crate::memory::map::PHYSICAL_64K_BASE
+            | (array + number * crate::memory::xma::CONTEXT_BYTES);
+        let mut words = [0u32; 16];
+        for (index, word) in words.iter_mut().enumerate() {
+            *word = call.memory.read_u32(base + 4 * index as u32)?;
+        }
+        eprintln!("xma frame {frame} context {number}: {words:08X?}");
+    }
+    Ok(())
 }

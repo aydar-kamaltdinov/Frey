@@ -26,6 +26,9 @@ const LANGUAGE_ENGLISH: u32 = 1;
 const VIDEO_FLAGS_WIDESCREEN: u32 = 0x0003_0000;
 /// Retail flags: out-of-box experience has run (xkelib XC_MISC_FLAG_OOBE_HAS_RUN)
 const RETAIL_FLAGS: u32 = 0x40;
+/// Country: the United States (one byte; XONLINE country numbering assumed, 103 = US;
+/// Beyond Good & Evil HD reads it at start)
+const COUNTRY_UNITED_STATES: u8 = 103;
 /// Game region: all regions
 const GAME_REGION_ALL: u32 = 0x0000_00FF;
 
@@ -38,6 +41,7 @@ pub fn setting(category: u16, key: u16) -> Option<Vec<u8>> {
         (USER, USER_VIDEO_FLAGS) => word(VIDEO_FLAGS_WIDESCREEN),
         (USER, USER_AUDIO_FLAGS) => word(0),
         (USER, USER_RETAIL_FLAGS) => word(RETAIL_FLAGS),
+        (USER, USER_COUNTRY) => Some(vec![COUNTRY_UNITED_STATES]),
         (SECURED, SECURED_GAME_REGION) => word(GAME_REGION_ALL),
         _ => None,
     }

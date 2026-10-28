@@ -14,6 +14,8 @@ const ERROR_NO_MORE_FILES: u64 = 0x12;
 const CONTENT_DATA_SIZE: u32 = 0x134;
 /// Bytes of the object an enumeration handle names (no state: every enumeration is empty)
 const ENUMERATOR_OBJECT_SIZE: u32 = 16;
+/// Win32 ERROR_INVALID_HANDLE
+const ERROR_INVALID_HANDLE: u64 = 6;
 
 /// XamContentCreateEnumerator(user, device, type, flags, items, PDWORD buffer size, PHANDLE)
 pub fn xam_content_create_enumerator(call: &mut Call) -> Result<Outcome, Failure> {
@@ -226,4 +228,49 @@ pub fn xam_content_get_device_state(call: &mut Call) -> Result<Outcome, Failure>
         return Ok(Outcome::Return(ERROR_IO_PENDING));
     }
     Ok(Outcome::Return(result))
+}
+
+/// The license mask reported: none (a trial). Beyond Good & Evil HD (820B004C) takes exactly 1
+/// as the full game; the device reference (a black box) runs it as a trial, so the menus match.
+const LICENSE_MASK: u32 = 0;
+
+/// XamContentGetLicenseMask(mask*, XOVERLAPPED*) → ERROR_SUCCESS with the title's license bits
+pub fn xam_content_get_license_mask(call: &mut Call) -> Result<Outcome, Failure> {
+    let mask = call.argument_u32(0);
+    let overlapped = call.argument_u32(1);
+    call.memory.write_u32(mask, LICENSE_MASK)?;
+    call.kernel
+        .note_once("XamContentGetLicenseMask: reported no license (a trial)");
+    if overlapped != 0 {
+        complete_overlapped(call, overlapped, ERROR_SUCCESS as u32, 0)?;
+        return Ok(Outcome::Return(ERROR_IO_PENDING));
+    }
+    Ok(Outcome::Return(ERROR_SUCCESS))
+}
+
+/// XamCreateEnumeratorHandle(user, app id, open message, close message, private size, items,
+/// flags, HANDLE*): an enumerator a title's library fills itself (Beyond Good & Evil HD,
+/// 82809ADC); its private block (`private size` bytes) follows the object. Enumerations of it
+/// are empty, like every enumeration here.
+pub fn xam_create_enumerator_handle(call: &mut Call) -> Result<Outcome, Failure> {
+    let private_size = call.argument_u32(4);
+    let handle_out = call.argument_u32(7);
+    let object = call
+        .data
+        .allocate(call.memory, ENUMERATOR_OBJECT_SIZE + private_size)?;
+    let handle = call.kernel.handles.insert(object);
+    call.memory.write_u32(handle_out, handle)?;
+    Ok(Outcome::Return(ERROR_SUCCESS))
+}
+
+/// XamGetPrivateEnumStructureFromHandle(handle, PVOID*) → the private block's address
+pub fn xam_get_private_enum_structure_from_handle(call: &mut Call) -> Result<Outcome, Failure> {
+    let handle = call.argument_u32(0);
+    let out = call.argument_u32(1);
+    let Some(object) = call.kernel.handles.object(handle) else {
+        return Ok(Outcome::Return(ERROR_INVALID_HANDLE));
+    };
+    call.memory
+        .write_u32(out, object + ENUMERATOR_OBJECT_SIZE)?;
+    Ok(Outcome::Return(ERROR_SUCCESS))
 }

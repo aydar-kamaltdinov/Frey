@@ -14,6 +14,9 @@ use frey_gpu::command_processor::CommandProcessor;
 
 pub const SOURCE_VBLANK: u32 = 0;
 pub const SOURCE_COMMAND_PROCESSOR: u32 = 1;
+/// Hardware threads (three cores, two threads each) and the bits of an interrupt mask
+pub const PROCESSORS: u8 = 6;
+pub const PROCESSOR_MASK: u32 = (1 << PROCESSORS) - 1;
 /// FILETIME ticks between vertical blanks at 60 Hz
 pub const VBLANK_TICKS: u64 = 166_667;
 
@@ -27,8 +30,10 @@ pub struct Graphics {
     pub last_frames: u64,
     /// (function, context) from VdSetGraphicsInterruptCallback
     pub interrupt_callback: Option<(u32, u32)>,
-    /// Sources waiting for the callback
-    pub pending: VecDeque<u32>,
+    /// Interrupts waiting for the callback: (source, the processor it is delivered on)
+    pub pending: VecDeque<(u32, u8)>,
+    /// The processor that registered the callback: vblanks are delivered there
+    pub interrupt_processor: u8,
     /// Synchronization event the interrupt thread waits on (0 until it exists)
     pub interrupt_event: u32,
     /// FILETIME of the next vertical blank

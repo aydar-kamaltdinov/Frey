@@ -2,6 +2,7 @@
 //! One module per subsystem.
 
 pub mod audio;
+pub mod xma_decoder;
 pub mod content;
 pub mod files;
 pub mod graphics;
@@ -29,8 +30,12 @@ pub struct Kernel {
     /// Physical allocations by window address: (size, protection)
     pub physical_allocations: std::collections::BTreeMap<u32, (u32, u32)>,
     pub clock: time::Clock,
+    /// The network library's last error (WSAGetLastError; one for all threads, an approximation)
+    pub network_error: u32,
     pub handles: handles::Handles,
     pub audio: audio::Audio,
+    /// The XMA decoder hardware, for titles that drive it directly (`memory::xma`)
+    pub xma_decoder: xma_decoder::XmaDecoder,
     pub input: input::Input,
     pub graphics: graphics::Graphics,
     /// Guest block holding the graphics interrupt callback for the interrupt thread

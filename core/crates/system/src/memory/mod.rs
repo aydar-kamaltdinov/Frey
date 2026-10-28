@@ -7,6 +7,7 @@
 
 pub mod map;
 mod pages;
+pub mod xma;
 
 pub use pages::GpuView;
 use pages::PageState;
@@ -43,6 +44,8 @@ pub struct GuestMemory {
     /// Code and GPU resource marks of physical pages, shared with the GPU thread (`pages`).
     /// Stores to flagged pages take the slow path (`Memory::fast_tables`).
     pages_state: Arc<PageState>,
+    /// The XMA register window and context array (`map::XMA_REGISTERS_BASE`)
+    pub xma: xma::XmaHardware,
 }
 
 impl Default for GuestMemory {
@@ -67,6 +70,7 @@ impl GuestMemory {
             physical_used: vec![false; PHYSICAL_PAGE_COUNT],
             next_physical: 0,
             pages_state: Arc::default(),
+            xma: Default::default(),
         };
         // The physical windows translate arithmetically; their page table entries serve only
         // generated code, which looks up every address the same way (`fast_tables`)
@@ -270,6 +274,11 @@ impl GuestMemory {
     }
 }
 
+/// Whether `address` falls in the XMA register window (checked only after a translation fails)
+fn is_xma_register(address: u32) -> bool {
+    address.wrapping_sub(XMA_REGISTERS_BASE) < XMA_REGISTERS_SIZE
+}
+
 /// Whether `address` falls in the GPU register window: a cheap range test so ordinary accesses
 /// stay on the direct path (decision F8).
 #[inline(always)]
@@ -278,6 +287,35 @@ fn is_gpu_register(address: u32) -> bool {
 }
 
 impl GuestMemory {
+    /// An XMA register access (`xma`): little-endian words
+    fn xma_register_access(&mut self, address: u32, buffer: &mut [u8], write: bool) -> Result<(), MemoryFault> {
+        if buffer.len() != 4 || address % 4 != 0 {
+            return Err(MemoryFault { address, write });
+        }
+        let offset = address - XMA_REGISTERS_BASE;
+        if write {
+            let value = u32::from_le_bytes((&*buffer).try_into().unwrap());
+            self.xma.write(offset, value);
+        } else {
+            let mut xma = std::mem::take(&mut self.xma);
+            let value = xma.read(offset, || self.xma_context_array());
+            self.xma = xma;
+            buffer.copy_from_slice(&value.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    /// The XMA context array's physical address, allocated when first needed
+    pub fn xma_context_array(&mut self) -> u32 {
+        if self.xma.array == 0 {
+            let size = xma::CONTEXT_COUNT * xma::CONTEXT_BYTES;
+            self.xma.array = self
+                .allocate_physical_range(size, PAGE_SIZE, 0, u32::MAX)
+                .expect("physical memory for the XMA context array");
+        }
+        self.xma.array
+    }
+
     /// MMIO access: whole aligned registers only
     fn gpu_register_access(
         &mut self,
@@ -415,7 +453,10 @@ impl GuestMemory {
             return Ok(bytes);
         }
         if (address & (PAGE_SIZE - 1)) as usize + N <= PAGE_SIZE as usize {
-            let start = self.translate(address, false)?;
+            let Ok(start) = self.translate(address, false) else {
+                Memory::read(self, address, &mut bytes)?;
+                return Ok(bytes);
+            };
             bytes.copy_from_slice(&self.physical[start..start + N]);
         } else {
             self.read_slow(address, &mut bytes)?;
@@ -433,7 +474,9 @@ impl GuestMemory {
             return Memory::write(self, address, &bytes);
         }
         if (address & (PAGE_SIZE - 1)) as usize + N <= PAGE_SIZE as usize {
-            let start = self.translate(address, true)?;
+            let Ok(start) = self.translate(address, true) else {
+                return Memory::write(self, address, &bytes);
+            };
             self.physical[start..start + N].copy_from_slice(&bytes);
             self.touch_page(start);
             Ok(())
@@ -481,7 +524,13 @@ impl Memory for GuestMemory {
             return Ok(());
         }
         if (address & (PAGE_SIZE - 1)) as usize + buffer.len() <= PAGE_SIZE as usize {
-            let start = self.translate(address, false)?;
+            let start = match self.translate(address, false) {
+                Ok(start) => start,
+                Err(_) if is_xma_register(address) => {
+                    return self.xma_register_access(address, buffer, false)
+                }
+                Err(fault) => return Err(fault),
+            };
             buffer.copy_from_slice(&self.physical[start..start + buffer.len()]);
             return Ok(());
         }
@@ -495,6 +544,9 @@ impl Memory for GuestMemory {
             // The ring's packets were written before: published with the register
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
             self.gpu_registers.set(register, value);
+            if let Some(address) = self.gpu_registers.scratch_mirror(register) {
+                GpuBus::write_physical(self, address, value);
+            }
             // New ring packets (CP_RB_WPTR) or a register a wait packet may wait for
             if let Some(thread) = &self.gpu_kick {
                 thread.unpark();
@@ -505,7 +557,17 @@ impl Memory for GuestMemory {
             self.record_watch(address, data);
         }
         if (address & (PAGE_SIZE - 1)) as usize + data.len() <= PAGE_SIZE as usize {
-            let start = self.translate(address, true)?;
+            let start = match self.translate(address, true) {
+                Ok(start) => start,
+                Err(_) if is_xma_register(address) => {
+                    let mut word = [0u8; 4];
+                    word[..data.len().min(4)].copy_from_slice(&data[..data.len().min(4)]);
+                    let length = data.len();
+                    return self.xma_register_access(address, &mut word[..length.min(4)], true)
+                        .and(if length == 4 { Ok(()) } else { Err(MemoryFault { address, write: true }) });
+                }
+                Err(fault) => return Err(fault),
+            };
             self.physical[start..start + data.len()].copy_from_slice(data);
             // After the bytes: a woken GPU thread reads the new value (PAGE_WAKE)
             self.touch_page(start);

@@ -7,8 +7,9 @@
 //! - CPU → GPU: the title writes the ring, then CP_RB_WPTR through the MMIO window; the write
 //!   wakes the thread (`kick`); it sleeps until such an event, not for a period (wait packets:
 //!   the CPU's write to the watched page or register wakes it, `PAGE_WAKE`).
-//! - GPU → CPU: interrupts are counted here and the frame number published; the system loop
-//!   takes them (`take_interrupts`, `frames`) and queues the title's callbacks.
+//! - GPU → CPU: interrupts (each a processor mask) are collected here and the frame number
+//!   published; the system loop takes them (`take_interrupts`, `frames`) and queues the
+//!   title's callbacks.
 //!   Fences and other memory the GPU writes are ordered before them by the atomics' release.
 //! - The shown picture: asked for with `latest_frame`, copied by the thread after its next
 //!   round (the app never waits for the processor's lock while it works).
@@ -43,7 +44,8 @@ pub fn wanted() -> bool {
 #[derive(Default)]
 struct Shared {
     stop: AtomicBool,
-    interrupts: AtomicU64,
+    /// Processor masks of INTERRUPT packets not taken yet (rare: a lock, not an atomic count)
+    interrupts: Mutex<Vec<u32>>,
     frames: AtomicU64,
     /// The app wants the renderer's latest frame (`latest_frame`)
     want_frame: AtomicBool,
@@ -99,7 +101,7 @@ impl GpuThread {
                         let mut processor = processor.lock().unwrap_or_else(|e| e.into_inner());
                         let progress = processor.process(&mut view);
                         let waiting_on = processor.waiting_on.map(|wait| (wait.memory, wait.address));
-                        let raised = processor.take_interrupts().len() as u64;
+                        let raised = processor.take_interrupts();
                         // Packets done: fences and read pointers moved, a polling CPU thread
                         // has something new to see
                         if processor.statistics.ring_consumed != consumed {
@@ -113,8 +115,12 @@ impl GpuThread {
                             published.idle_nanos.store(0, Ordering::Relaxed);
                             published.waits.lock().unwrap_or_else(|e| e.into_inner()).clear();
                         }
-                        if raised > 0 {
-                            published.interrupts.fetch_add(raised, Ordering::Release);
+                        if !raised.is_empty() {
+                            published
+                                .interrupts
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .extend(raised);
                             cpu.unpark();
                         }
                         if published.want_frame.swap(false, Ordering::AcqRel) {
@@ -212,8 +218,8 @@ impl GpuThread {
     }
 
     /// Interrupts raised since the last call
-    pub fn take_interrupts(&self) -> u64 {
-        self.shared.interrupts.swap(0, Ordering::AcqRel)
+    pub fn take_interrupts(&self) -> Vec<u32> {
+        std::mem::take(&mut *self.shared.interrupts.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// The renderer's latest frame copied since the last call, if any; asks for the next one

@@ -57,3 +57,8 @@ pub fn initialize_display_registers(registers: &mut frey_gpu::registers::Registe
     registers.set(D1MODE_VIEWPORT_SIZE, WIDTH << 16 | HEIGHT);
     registers.set(DISPLAY_SCANLINE, 0);
 }
+
+/// XGetAVPack: the kind of video cable. Beyond Good & Evil HD (820B07E8) skips its own output
+/// setup for 3, 4, 6 and 8, so those are the digital/HD packs; 6 is taken for our HDMI-like
+/// output. Approximation: no source we hold names the values.
+pub const AV_PACK: u32 = 6;

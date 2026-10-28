@@ -22,3 +22,13 @@ pub fn xam_loader_get_launch_data_size(call: &mut Call) -> Result<Outcome, Failu
 pub fn xam_loader_get_launch_data(_call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(ERROR_NOT_FOUND))
 }
+
+/// The system version reported (major 4 bits, minor 4, build 16, fix 8): the version of the
+/// libraries the title links against (its import records, 2.0.11626.0), so the title finds a
+/// system at least as new as itself
+const SYSTEM_VERSION: u32 = 0x202D_6A00;
+
+/// XamGetSystemVersion() → the system version
+pub fn xam_get_system_version(_call: &mut Call) -> Result<Outcome, Failure> {
+    Ok(Outcome::Return(SYSTEM_VERSION as u64))
+}

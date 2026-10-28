@@ -32,6 +32,12 @@ fn wait(
         kind,
         deadline,
     };
+    if wait.objects.contains(&0) {
+        return Err(Failure::Unsupported(format!(
+            "wait on a null object: {:08X?}",
+            wait.objects
+        )));
+    }
     match scheduler::evaluate(call.memory, &wait, thread, now)? {
         Some(result) => Ok(Outcome::Return(result as u64)),
         None => Ok(Outcome::Wait(wait)),
@@ -134,7 +140,7 @@ pub fn ke_delay_execution_thread(call: &mut Call) -> Result<Outcome, Failure> {
 
 // Creating objects through handles
 
-fn create(
+pub(crate) fn create(
     call: &mut Call,
     size: u32,
     kind: ObjectType,

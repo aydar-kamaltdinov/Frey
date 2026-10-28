@@ -48,6 +48,10 @@ pub struct Device {
     pub name: String,
     /// Nanoseconds per timestamp tick, when the queue writes timestamps.
     pub timestamp_period: Option<f32>,
+    /// Occlusion queries count samples exactly (else they may answer only 0 or not 0)
+    pub precise_occlusion: bool,
+    /// Depth clamping instead of clipping (draws with Xenos clipping disabled)
+    pub depth_clamp: bool,
     /// Quad group operations work in fragment shaders (pixel programs' quad shuffles run
     /// as them).
     pub quad_operations: bool,
@@ -161,7 +165,12 @@ impl Device {
                 )
                 // Render targets of one draw blend each their own way (Xenos RB_BLENDCONTROL
                 // per target)
-                .independent_blend(supported.independent_blend != 0);
+                .independent_blend(supported.independent_blend != 0)
+                // Sample counts of ZPASS_DONE queries (HDR exposure measures brightness so)
+                .occlusion_query_precise(supported.occlusion_query_precise != 0)
+                .depth_clamp(supported.depth_clamp != 0);
+            let depth_clamp = supported.depth_clamp != 0;
+            let precise_occlusion = supported.occlusion_query_precise != 0;
             let device = instance.create_device(
                 physical,
                 &vk::DeviceCreateInfo::default()
@@ -188,6 +197,8 @@ impl Device {
                 memory_properties,
                 name,
                 timestamp_period,
+                precise_occlusion,
+                depth_clamp,
                 quad_operations,
             })
         }

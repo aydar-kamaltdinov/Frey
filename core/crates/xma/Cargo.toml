@@ -1,0 +1,7 @@
+[package]
+name = "frey-xma"
+version.workspace = true
+edition.workspace = true
+description = "XMA audio decoding for the Frey core (FFmpeg's xma2 decoder behind a small C shim)"
+build = "build.rs"
+links = "frey_xma_ffmpeg"

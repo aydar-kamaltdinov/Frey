@@ -465,20 +465,35 @@ impl System {
                     frey_gpu::command_processor::Progress::Waiting => processor.waiting_on,
                 };
                 *graphics.processor_states.entry(key).or_default() += 1;
-                (processor.take_interrupts().len() as u64, processor.frames)
+                (processor.take_interrupts(), processor.frames)
             }
         };
         graphics.last_frames = frames;
         if graphics.last_frames != frames_before && graphics.present_times.len() < PRESENT_LOG_LIMIT {
             graphics.present_times.push(self.kernel.clock.elapsed_nanos());
         }
-        for _ in 0..raised {
-            graphics
-                .pending
-                .push_back(graphics::SOURCE_COMMAND_PROCESSOR);
+        // An INTERRUPT packet's payload is a mask of the processors to interrupt: the
+        // handler runs once on each (Beyond Good & Evil HD's handler clears its processor's
+        // bit in a word the command stream then waits on, 826D3B30)
+        for mask in raised {
+            let targets = mask & graphics::PROCESSOR_MASK;
+            if targets == 0 {
+                let processor = graphics.interrupt_processor;
+                graphics
+                    .pending
+                    .push_back((graphics::SOURCE_COMMAND_PROCESSOR, processor));
+            }
+            for processor in 0..graphics::PROCESSORS {
+                if targets & (1 << processor) != 0 {
+                    graphics
+                        .pending
+                        .push_back((graphics::SOURCE_COMMAND_PROCESSOR, processor));
+                }
+            }
         }
         if graphics.interrupt_callback.is_some() && now >= graphics.next_vblank {
-            graphics.pending.push_back(graphics::SOURCE_VBLANK);
+            let processor = graphics.interrupt_processor;
+            graphics.pending.push_back((graphics::SOURCE_VBLANK, processor));
             graphics.vblanks += 1;
             let period = match graphics.vblank_ticks {
                 0 => graphics::VBLANK_TICKS,

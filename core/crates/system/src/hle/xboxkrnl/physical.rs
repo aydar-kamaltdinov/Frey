@@ -66,3 +66,16 @@ pub fn mm_get_physical_address(call: &mut Call) -> Result<Outcome, Failure> {
     let address = call.argument_u32(0);
     Ok(Outcome::Return(window_to_physical(address) as u64))
 }
+
+/// MmMapIoSpace(?, physical address, size, protection) → a virtual address of that physical
+/// memory: the 64 KiB-page window's (Beyond Good & Evil HD maps its XMA contexts with
+/// protection 0x404, 827365F4). Approximation: the window maps all of physical memory already
+/// and cache attributes are not modelled, so no new mapping is made.
+pub fn mm_map_io_space(call: &mut Call) -> Result<Outcome, Failure> {
+    let physical = call.argument_u32(1) & frey_gpu::bus::PHYSICAL_MASK;
+    call.kernel
+        .note_once("MmMapIoSpace: answered the 64 KiB window's address (no cache attributes)");
+    Ok(Outcome::Return(
+        (crate::memory::map::PHYSICAL_64K_BASE | physical) as u64,
+    ))
+}

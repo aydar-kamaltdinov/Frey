@@ -20,7 +20,7 @@
 //! - set 0, binding 1: storage buffer of vertex words (VS)
 //! - set 0, binding 2 + n: sampler2D of the n-th texture the shader uses ([`Translated::textures`])
 //! - push constants (VS, [`PUSH_BYTES`]): vec4 (Ax, Bx, Ay, By), vec4 (Az, Bz, xy as is, z as is),
-//!   uvec4 slots[2]. Vulkan clip x = ndc * w with ndc = (x / w or x) * Ax + Bx (same for y, z).
+//!   uvec4 slots[2], vec4 (point size in pixels, unused ×3). Vulkan clip x = ndc * w with ndc = (x / w or x) * Ax + Bx (same for y, z).
 //!
 //! What is not translated yet fails with a reason (the draw is dropped and reported once).
 
@@ -45,7 +45,7 @@ pub const ALPHA_TEST_VECTOR: u32 = CONSTANT_VECTORS;
 pub const UNIFORM_VECTORS: u32 = CONSTANT_VECTORS + 1;
 /// Vertex buffers (fetch constants) one shader may use
 pub const VERTEX_SLOTS: usize = 8;
-pub const PUSH_BYTES: u32 = 64;
+pub const PUSH_BYTES: u32 = 80;
 /// Registers a shader addresses (6-bit fields)
 const REGISTERS: u32 = 64;
 pub const INTERPOLANTS: u32 = 16;
@@ -57,7 +57,7 @@ const EXPORT_POINT_SIZE: u32 = 63;
 const VERTEX_FETCH_MINI_BIT: u32 = 32 + 30;
 
 /// a2xx_sq_surfaceformat values the vertex fetch converts
-mod format {
+pub mod format {
     pub const K_8_8_8_8: u32 = 6;
     pub const K_2_10_10_10: u32 = 7;
     pub const K_16_16: u32 = 25;
@@ -159,6 +159,8 @@ pub struct Translated {
     pub vertex_strides: Vec<u32>,
     /// The first vertex fetch (usually the position): slot and word offset, when it is floats
     pub position_fetch: Option<(usize, u32)>,
+    /// That fetch's vertex format (`format`)
+    pub position_format: u32,
     /// Texture fetch constant numbers, in binding order
     pub textures: Vec<u32>,
     /// VS: interpolants written (bit n = export n)
@@ -298,6 +300,8 @@ struct Builder {
     constants: Id,
     vertices: Id,
     push: Id,
+    /// The PointSize output (vertex shaders)
+    point_size: Id,
     vertex_index: Id,
     /// Outputs by location: VS interpolants, PS colors
     outputs: Vec<Id>,
@@ -311,6 +315,7 @@ struct Builder {
     vertex_words: Vec<u32>,
     vertex_strides: Vec<u32>,
     position_fetch: Option<(usize, u32)>,
+    position_format: u32,
     last_fetch: Option<(u32, u32)>,
     interpolants_written: u32,
     colors_written: u32,
@@ -369,6 +374,7 @@ impl Builder {
             constants,
             vertices: 0,
             push: 0,
+            point_size: 0,
             vertex_index: 0,
             outputs: Vec::new(),
             position: 0,
@@ -380,6 +386,7 @@ impl Builder {
             vertex_words: Vec::new(),
             vertex_strides: Vec::new(),
             position_fetch: None,
+            position_format: 0,
             last_fetch: None,
             interpolants_written: 0,
             colors_written: 0,
@@ -408,6 +415,15 @@ impl Builder {
                 self.m
                     .decorate(self.position, value::DECORATION_INVARIANT, &[]);
                 self.interface.push(self.position);
+                // Points are as large as PA_SU_POINT_SIZE says (the push constant's last vec4)
+                let float_output = self.m.pointer(value::STORAGE_OUTPUT, self.float);
+                self.point_size = self.m.global(float_output, value::STORAGE_OUTPUT);
+                self.m.decorate(
+                    self.point_size,
+                    value::DECORATION_BUILT_IN,
+                    &[value::BUILT_IN_POINT_SIZE],
+                );
+                self.interface.push(self.point_size);
                 for location in 0..INTERPOLANTS {
                     let variable = self.m.global(output, value::STORAGE_OUTPUT);
                     self.m
@@ -445,9 +461,9 @@ impl Builder {
                 let slots = self.m.array(uvec4, 2);
                 self.m
                     .decorate(slots, value::DECORATION_ARRAY_STRIDE, &[16]);
-                let push = self.m.structure(&[vec4, vec4, slots]);
+                let push = self.m.structure(&[vec4, vec4, slots, vec4]);
                 self.m.decorate(push, value::DECORATION_BLOCK, &[]);
-                for (member, offset) in [(0, 0), (1, 16), (2, 32)] {
+                for (member, offset) in [(0, 0), (1, 16), (2, 32), (3, 64)] {
                     self.m
                         .member_decorate(push, member, value::DECORATION_OFFSET, &[offset]);
                 }
@@ -828,8 +844,12 @@ impl Builder {
                 self.code(op::STORE, &[self.previous, result]);
             }
             let splat = self.splat(result);
+            // An export's scalar result goes to the vector's export: D3D splits a colour as
+            // vector .xyz + scalar .w of one export with scalar_dest 0 (Beyond Good & Evil HD's
+            // white title text came out green from export1's unset channels)
+            let dest = if alu.export() { alu.vector_dest() } else { alu.scalar_dest() };
             self.write(
-                alu.scalar_dest(),
+                dest,
                 alu.scalar_write_mask(),
                 alu.export(),
                 splat,
@@ -1134,7 +1154,10 @@ impl Builder {
             15 | 16 => self.glsl(float, glsl::LOG2, &[a]),
             17..=19 => self.compute(op::F_DIV, float, &[one, a]),
             20..=22 => self.glsl(float, glsl::INVERSE_SQRT, &[a]),
-            25 => self.compute(op::F_SUB, float, &[z, w]),
+            // The operand from W minus the one from X: Beyond Good & Evil HD's linear fog
+            // takes 1 / (end - start) from `SUBs C4.xxyy` with C4 = (start 0, end 5000); X - W
+            // gave a negative factor and every surface came out the fog colour
+            25 => self.compute(op::F_SUB, float, &[w, z]),
             26 => self.compute(op::F_SUB, float, &[a, previous]),
             35..=39 => {
                 if self.stage != Stage::Pixel {
@@ -1279,6 +1302,7 @@ impl Builder {
         let used = stride.max(fetch.vertex_offset() + format_words);
         if self.position_fetch.is_none() && fetch.vertex_format() != format::K_8_8_8_8 {
             self.position_fetch = Some((slot, fetch.vertex_offset()));
+            self.position_format = fetch.vertex_format();
         }
         self.vertex_words[slot] = self.vertex_words[slot].max(used);
         let components: Vec<Id> = match fetch.vertex_format() {
@@ -1529,6 +1553,7 @@ impl Builder {
             vertex_words: self.vertex_words,
             vertex_strides: self.vertex_strides,
             position_fetch: self.position_fetch,
+            position_format: self.position_format,
             textures: self.samplers.iter().map(|s| s.0).collect(),
             interpolants: self.interpolants_written,
             colors: self.colors_written,
@@ -1674,6 +1699,11 @@ impl Builder {
         clip.push(w);
         let position = self.compute(op::COMPOSITE_CONSTRUCT, vec4, &clip);
         self.code(op::STORE, &[self.position, position]);
+        let member3 = self.m.int_constant(3);
+        let point_pointer = self.compute(op::ACCESS_CHAIN, pointer, &[push, member3]);
+        let point = self.compute(op::LOAD, vec4, &[point_pointer]);
+        let size = self.component(point, 0);
+        self.code(op::STORE, &[self.point_size, size]);
     }
 }
 

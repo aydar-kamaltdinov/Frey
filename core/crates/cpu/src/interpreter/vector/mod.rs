@@ -312,8 +312,11 @@ unary_handlers! { db:
 }
 
 unary_handlers! { db128:
-    vupkhsb128 => unpack_high_i8;
-    vupklsb128 => unpack_low_i8;
+    // Despite their names these unpack signed halfwords to words: Beyond Good & Evil HD's
+    // XAudio converts 16-bit samples with `vupkhsb128` then `vcsxwfp128 ..,15` (82752ED8);
+    // as bytes, the sound came out 256 times too loud with 8-bit steps
+    vupkhsb128 => unpack_high_i16;
+    vupklsb128 => unpack_low_i16;
     vrefp128 => float::reciprocal_estimate;
     vrsqrtefp128 => float::reciprocal_square_root_estimate;
     vexptefp128 => float::exp2_estimate;

@@ -517,7 +517,8 @@ impl Emitter<'_> {
             }
             "vupkhsb" | "vupkhsb128" | "vupklsb" | "vupklsb128" | "vupkhsh" | "vupklsh" => {
                 // Guest high elements are the host's upper half
-                let size = if mnemonic.contains("sh") { 1 } else { 0 };
+                // The VMX128 forms unpack halfwords too (`interpreter::vector`)
+                let size = if mnemonic.contains("sh") || mnemonic.ends_with("128") { 1 } else { 0 };
                 let upper = mnemonic.starts_with("vupkh");
                 let (d, b) = if mnemonic.ends_with("128") {
                     (vd128(word) as usize, vb128(word) as usize)

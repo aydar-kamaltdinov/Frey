@@ -1,9 +1,11 @@
 //! xam.xex: system services of the dashboard library, one module per area.
 
 mod content;
+mod heap;
 mod input;
 mod loader;
 mod messages;
+mod net;
 mod notify;
 mod overlapped;
 mod user;
@@ -18,9 +20,29 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ),
     ("XNotifyGetNext", notify::x_notify_get_next),
     ("XMsgStartIORequest", messages::x_msg_start_io_request),
+    ("XMsgStartIORequestEx", messages::x_msg_start_io_request_ex),
+    ("XamSessionCreateHandle", messages::xam_session_create_handle),
     ("XMsgInProcessCall", messages::x_msg_in_process_call),
     ("XMsgSendMessage", messages::x_msg_send_message),
     ("XGetVideoMode", video::x_get_video_mode),
+    ("XGetAVPack", video::x_get_av_pack),
+    ("XamGetSystemVersion", loader::xam_get_system_version),
+    ("XamAlloc", heap::xam_alloc),
+    ("XamFree", heap::xam_free),
+    ("NetDll_WSACreateEvent", net::wsa_create_event),
+    ("NetDll_WSACloseEvent", net::wsa_close_event),
+    ("NetDll_WSAResetEvent", net::wsa_reset_event),
+    ("NetDll_XNetStartup", net::xnet_startup),
+    ("NetDll_XNetCleanup", net::net_cleanup),
+    ("NetDll_WSAStartup", net::wsa_startup),
+    ("NetDll_WSACleanup", net::net_cleanup),
+    ("NetDll_XNetGetTitleXnAddr", net::xnet_get_title_xn_addr),
+    ("NetDll_WSAGetLastError", net::wsa_get_last_error),
+    ("NetDll_WSASetLastError", net::wsa_set_last_error),
+    (
+        "XamContentGetLicenseMask",
+        content::xam_content_get_license_mask,
+    ),
     ("XamUserGetSigninState", user::xam_user_get_signin_state),
     ("XamUserGetXUID", user::xam_user_get_xuid),
     ("XamUserGetName", user::xam_user_get_name),
@@ -31,6 +53,14 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
         content::xam_content_create_enumerator,
     ),
     ("XamEnumerate", content::xam_enumerate),
+    (
+        "XamCreateEnumeratorHandle",
+        content::xam_create_enumerator_handle,
+    ),
+    (
+        "XamGetPrivateEnumStructureFromHandle",
+        content::xam_get_private_enum_structure_from_handle,
+    ),
     (
         "XamContentGetDeviceState",
         content::xam_content_get_device_state,

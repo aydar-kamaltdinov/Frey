@@ -50,12 +50,21 @@ pub struct RecordingRenderer {
     path: String,
     start: Instant,
     after: Duration,
+    /// Frames to let pass first instead of `after` (0: by time)
+    after_frames: u64,
+    frames_seen: u64,
     frames: u32,
     recording: Option<Recording>,
     finished: bool,
 }
 
 impl RecordingRenderer {
+    /// Begins at the first frame end after `frames` frames instead of after a time.
+    pub fn after_frames(mut self, frames: u64) -> Self {
+        self.after_frames = frames;
+        self
+    }
+
     /// Records `frames` frames into `path`, beginning at the first frame end `after` from now.
     pub fn new(inner: Box<dyn Renderer>, path: &str, after: Duration, frames: u32) -> Self {
         Self {
@@ -63,6 +72,8 @@ impl RecordingRenderer {
             path: path.to_string(),
             start: Instant::now(),
             after,
+            after_frames: 0,
+            frames_seen: 0,
             frames: frames.max(1),
             recording: None,
             finished: false,
@@ -244,7 +255,17 @@ impl Renderer for RecordingRenderer {
         )
     }
 
+    fn idle(&mut self, bus: &mut dyn GpuBus) {
+        self.inner.idle(bus)
+    }
+
+    fn sample_count(&mut self, bus: &mut dyn GpuBus, address: u32) -> bool {
+        // Not recorded: a replay counts no samples
+        self.inner.sample_count(bus, address)
+    }
+
     fn frame_end(&mut self, bus: &mut dyn GpuBus, front_buffer: u32) {
+        self.frames_seen += 1;
         self.recorded(
             bus,
             |renderer, bus| renderer.frame_end(bus, front_buffer),
@@ -258,7 +279,13 @@ impl Renderer for RecordingRenderer {
             if recording.frames_left == 0 {
                 self.end();
             }
-        } else if !self.finished && self.start.elapsed() >= self.after {
+        } else if !self.finished
+            && if self.after_frames > 0 {
+                self.frames_seen >= self.after_frames
+            } else {
+                self.start.elapsed() >= self.after
+            }
+        {
             if let Err(error) = self.begin(bus) {
                 println!("recording failed: {error}");
                 self.finished = true;

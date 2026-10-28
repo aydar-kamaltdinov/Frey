@@ -155,6 +155,7 @@ dependencies = [
  "frey-cpu",
  "frey-formats",
  "frey-gpu",
+ "frey-xma",
 ]
 
 [[package]]
@@ -165,6 +166,10 @@ dependencies = [
  "frey-gpu",
  "libc",
 ]
+
+[[package]]
+name = "frey-xma"
+version = "0.0.1"
 
 [[package]]
 name = "generic-array"

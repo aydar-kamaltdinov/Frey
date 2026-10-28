@@ -10,12 +10,16 @@ use crate::memory::map::PHYSICAL_64K_BASE;
 /// XMACreateContext(XMA_CONTEXT** out) → NTSTATUS (NFS 825E07E8: r3 = address of the slot)
 pub fn xma_create_context(call: &mut Call) -> Result<Outcome, Failure> {
     let out = call.argument_u32(0);
-    let Some(physical) =
-        call.memory
-            .allocate_physical_range(CONTEXT_SIZE, CONTEXT_SIZE, 0, u32::MAX)
-    else {
+    // Contexts come from the hardware's array: titles with their own XMA code number them
+    // by their place in it (`memory::xma`)
+    let array = call.memory.xma_context_array();
+    let Some(number) = call.memory.xma.take_free() else {
         return Ok(Outcome::Return(status::NO_MEMORY as u64));
     };
+    let physical = array + number * CONTEXT_SIZE;
+    for offset in (0..CONTEXT_SIZE).step_by(4) {
+        call.memory.write_u32(PHYSICAL_64K_BASE | (physical + offset), 0)?;
+    }
     let context = PHYSICAL_64K_BASE | physical;
     call.kernel
         .audio
@@ -29,6 +33,11 @@ pub fn xma_create_context(call: &mut Call) -> Result<Outcome, Failure> {
 pub fn xma_release_context(call: &mut Call) -> Result<Outcome, Failure> {
     let context = call.argument_u32(0);
     call.kernel.audio.contexts.remove(&context);
+    let array = call.memory.xma_context_array();
+    let physical = context & crate::memory::map::PHYSICAL_MASK;
+    if physical >= array {
+        call.memory.xma.release((physical - array) / CONTEXT_SIZE);
+    }
     Ok(Outcome::Return(0))
 }
 

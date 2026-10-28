@@ -567,24 +567,30 @@ fn run(arguments: &[String]) -> Result<()> {
         match frey_vulkan::renderer::VulkanRenderer::new() {
             Ok(renderer) => {
                 println!("renderer: vulkan on {}", renderer.device_name());
-                // FREY_RECORD=<file>,<seconds>,<frames>: record the renderer's inputs for
-                // frey-replay, beginning at the first frame end after <seconds>
+                // FREY_RECORD=<file>,<seconds or f<frame>>,<frames>: record the renderer's inputs
+                // for frey-replay, beginning at the first frame end after <seconds> (or after
+                // that many presented frames: independent of the host's speed)
                 let recording = std::env::var("FREY_RECORD").ok().and_then(|spec| {
                     let mut parts = spec.split(',');
                     let path = parts.next()?.to_string();
-                    let seconds: f64 = parts.next()?.parse().ok()?;
+                    let when = parts.next()?;
+                    let (seconds, after_frames) = match when.strip_prefix('f') {
+                        Some(frame) => (0.0, frame.parse().ok()?),
+                        None => (when.parse().ok()?, 0u64),
+                    };
                     let frames: u32 = parts.next().and_then(|n| n.parse().ok()).unwrap_or(1);
-                    Some((path, seconds, frames))
+                    Some((path, seconds, frames, after_frames))
                 });
                 system.kernel.graphics.processor().renderer = Some(match recording {
-                    Some((path, seconds, frames)) => {
-                        Box::new(frey_gpu::replay::RecordingRenderer::new(
+                    Some((path, seconds, frames, after_frames)) => Box::new(
+                        frey_gpu::replay::RecordingRenderer::new(
                             Box::new(renderer),
                             &path,
                             std::time::Duration::from_secs_f64(seconds),
                             frames,
-                        ))
-                    }
+                        )
+                        .after_frames(after_frames),
+                    ),
                     None => Box::new(renderer),
                 });
             }
@@ -863,14 +869,18 @@ fn run(arguments: &[String]) -> Result<()> {
             println!("  {} {value:#x}", if *by_gpu { "gpu" } else { "cpu" });
         }
         // The code behind the CPU writes (interpreter runs only): count, pc, lr, last value
-        let mut sites: std::collections::BTreeMap<(u32, u32), (usize, u32)> = Default::default();
+        let mut sites: std::collections::BTreeMap<(u32, u32), (usize, u32, std::collections::BTreeSet<u32>)> =
+            Default::default();
         for &(pc, lr, value) in &system.memory.watch_sites {
             let site = sites.entry((pc, lr)).or_default();
             site.0 += 1;
             site.1 = value;
+            if site.2.len() < 64 {
+                site.2.insert(value);
+            }
         }
-        for ((pc, lr), (count, value)) in sites {
-            println!("  written at pc {pc:08X} (lr {lr:08X}): {count} times, last {value:#x}");
+        for ((pc, lr), (count, value, values)) in sites {
+            println!("  written at pc {pc:08X} (lr {lr:08X}): {count} times, last {value:#x}, values {values:08X?}");
         }
     }
     for line in &system.kernel.log {

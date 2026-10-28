@@ -24,6 +24,22 @@ const MAX_INDIRECT_DEPTH: u32 = 4;
 /// SET_CONSTANT targets: type in the high half of the first word, offset in the low half;
 /// the type selects a register range (freedreno a2xx)
 const CONSTANT_TYPE_SHIFT: u32 = 16;
+
+/// FREY_TRACE_ADDRESS (hex), read once
+fn trace_address() -> Option<u32> {
+    static ADDRESS: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *ADDRESS.get_or_init(|| {
+        std::env::var("FREY_TRACE_ADDRESS").ok().and_then(|text| u32::from_str_radix(&text, 16).ok())
+    })
+}
+
+/// FREY_TRACE_REGISTER (hex), read once
+fn trace_register() -> Option<u32> {
+    static REGISTER: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *REGISTER.get_or_init(|| {
+        std::env::var("FREY_TRACE_REGISTER").ok().and_then(|text| u32::from_str_radix(&text, 16).ok())
+    })
+}
 const CONSTANT_OFFSET_MASK: u32 = 0x7FF;
 const CONSTANT_BASES: [u32; 5] = [0x4000, 0x4800, 0x4900, 0x4908, 0x2000];
 /// WAIT_REG_MEM / COND_WRITE: function in bits 0-2, memory (not register) when bit 4 is set
@@ -33,10 +49,14 @@ const WAIT_MEMORY_SPACE: u32 = 1 << 4;
 const COND_WRITE_MEMORY: u32 = 1 << 8;
 /// Memory addresses in packets carry an endian-swap mode in their low two bits
 const ADDRESS_MASK: u32 = PHYSICAL_MASK & !0x3;
+/// EVENT_WRITE_EXT's extents: min/max x, y (pixels, the largest surface) and z
+const WHOLE_SURFACE_EXTENTS: [u16; 6] = [0, 8191, 0, 8191, 0, 0xFFFF];
+/// The low word of a 64-bit bin register
+const LOW_WORD: u64 = 0xFFFF_FFFF;
 /// RB_SAMPLE_COUNT_ADDR (NFS writes it before each ZPASS_DONE event write)
 const RB_SAMPLE_COUNT_ADDR: u32 = 0x2325;
 /// Occlusion counter entries and the samples a draw counts for (see EVENT_WRITE_ZPD)
-const SAMPLE_COUNT_ENTRIES: u32 = 4;
+pub const SAMPLE_COUNT_ENTRIES: u32 = 4;
 const SAMPLES_PER_DRAW: u32 = 1024;
 /// IM_LOAD shader types
 const SHADER_VERTEX: u32 = 0;
@@ -248,6 +268,19 @@ impl CommandProcessor {
     }
 
     pub fn process(&mut self, bus: &mut dyn GpuBus) -> Progress {
+        let progress = self.process_ring(bus);
+        // The ring is empty: the renderer delivers results the title may be polling for
+        // (sample counts), which need its submitted work done; the title sends nothing more
+        // until they arrive
+        if progress == Progress::Idle && self.indirect_stack.is_empty() {
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.idle(bus);
+            }
+        }
+        progress
+    }
+
+    fn process_ring(&mut self, bus: &mut dyn GpuBus) -> Progress {
         let Some(ring) = self.ring else {
             return Progress::Idle;
         };
@@ -268,6 +301,17 @@ impl CommandProcessor {
         loop {
             let write_pointer = bus.registers().get(CP_RB_WPTR) % ring.size_dwords.max(1);
             if self.read_pointer == write_pointer {
+                self.publish_read_pointer(bus);
+                return Progress::Idle;
+            }
+            // A packet runs only once all its words are written: the CPU may move the write
+            // pointer past a header before its payload (Beyond Good & Evil HD), and running it
+            // early read stale words and carried the read pointer past the write pointer, after
+            // which the processor replayed the whole old ring over and over
+            let header = bus.read_physical(stream.address(self.read_pointer));
+            let words = 1 + Packet::decode(header).payload_words();
+            let available = (write_pointer + size - self.read_pointer) % size;
+            if words > available {
                 self.publish_read_pointer(bus);
                 return Progress::Idle;
             }
@@ -391,6 +435,14 @@ impl CommandProcessor {
                 base, one_register, ..
             } => {
                 let payload = std::mem::take(&mut self.payload);
+                if let Some(register) = trace_register() {
+                    if !one_register && register >= base && register < base + payload.len() as u32 {
+                        eprintln!(
+                            "trace register {register:04X} type-0 word at {:08X}",
+                            stream.address(index + 1 + register - base)
+                        );
+                    }
+                }
                 self.write_registers(bus, base, &payload, one_register);
                 self.payload = payload;
             }
@@ -404,11 +456,16 @@ impl CommandProcessor {
                 opcode, predicated, ..
             } => {
                 self.statistics.type3[opcode as usize] += 1;
+                // Debugging (env FREY_TRACE_ADDRESS=<hex physical>): packets naming that 256-byte area
+                if let Some(watched) = trace_address() {
+                    if self.payload.iter().any(|&w| (w & 0x1FFF_FF00) == watched & 0x1FFF_FF00) {
+                        eprintln!("trace address: type-3 {opcode:#04x} payload {:08X?}", &self.payload[..self.payload.len().min(8)]);
+                    }
+                }
                 // Predicated packets run only in the bin passes the bin mask selects (D3D's
                 // predicated tiling replays a frame once per screen band)
                 let skipped = predicated
-                    && self.bin_mask.0 & self.bin_select.0 == 0
-;
+                    && self.bin_mask.0 & self.bin_select.0 == 0;
                 if predicated && matches!(opcode, DRAW_INDX | DRAW_INDX_2) {
                     *self
                         .statistics
@@ -434,6 +491,15 @@ impl CommandProcessor {
     fn write_registers(&mut self, bus: &mut dyn GpuBus, first: u32, values: &[u32], one_register: bool) {
         let count = if one_register { 1 } else { values.len() as u32 };
         let end = first.saturating_add(count);
+        if let Some(register) = trace_register() {
+            if register >= first && register < end {
+                eprintln!(
+                    "trace register {register:04X} = {:08X} (write {first:04X} x{count}) draws {}",
+                    values[if one_register { values.len() - 1 } else { (register - first) as usize }],
+                    self.statistics.draws
+                );
+            }
+        }
         let scratch_end = SCRATCH_REG0 + SCRATCH_REGISTER_COUNT;
         let special = (first < scratch_end && end > SCRATCH_REG0)
             || (first <= CP_INT_ACK && end > CP_INT_ACK)
@@ -452,14 +518,8 @@ impl CommandProcessor {
     fn write_register(&mut self, bus: &mut dyn GpuBus, register: u32, value: u32) {
         self.statistics.register_writes += 1;
         bus.registers().set(register, value);
-        let scratch_end = SCRATCH_REG0 + SCRATCH_REGISTER_COUNT;
-        if (SCRATCH_REG0..scratch_end).contains(&register) {
-            let index = register - SCRATCH_REG0;
-            let mask = bus.registers().get(SCRATCH_UMSK);
-            if mask & (1 << index) != 0 {
-                let address = bus.registers().get(SCRATCH_ADDR) & ADDRESS_MASK;
-                bus.write_physical(address + 4 * index, value);
-            }
+        if let Some(address) = bus.registers().scratch_mirror(register) {
+            bus.write_physical(address, value);
         }
         if register == CP_INT_ACK {
             let status = bus.registers().get(CP_INT_STATUS);
@@ -490,7 +550,7 @@ impl CommandProcessor {
                 }
             }
             ME_INIT | NOP | INVALIDATE_STATE | SET_SHADER_BASES | CONTEXT_UPDATE | VIZ_QUERY
-            | SET_BIN_DATA | WAIT_FOR_IDLE | SET_STATE | WAIT_UNTIL_READ => {}
+            | WAIT_FOR_IDLE | SET_STATE | WAIT_UNTIL_READ => {}
             INDIRECT_BUFFER | INDIRECT_BUFFER_PFD => {
                 let (base, size) = (p(0, &payload) & ADDRESS_MASK, p(1, &payload) & 0xF_FFFF);
                 *self.statistics.indirect_runs.entry(base).or_default() += 1;
@@ -545,6 +605,19 @@ impl CommandProcessor {
             EVENT_WRITE_SHD => {
                 bus.write_physical(p(1, &payload) & ADDRESS_MASK, p(2, &payload));
             }
+            EVENT_WRITE_EXT => {
+                // Screen extents of the draws before (D3D's predicated tiling turns them into
+                // the bin masks of later bands): six 16-bit values, min x, max x, min y, max y,
+                // min z, max z (the order Beyond Good & Evil HD's masks come out right with).
+                // Approximation: the whole surface, so a draw runs in every band and the
+                // band's scissor keeps it there; exact extents would only skip work.
+                self.warn("pm4: EVENT_WRITE_EXT reports whole-surface extents (approximation)");
+                let address = p(1, &payload) & ADDRESS_MASK;
+                for (index, pair) in WHOLE_SURFACE_EXTENTS.chunks(2).enumerate() {
+                    let word = (pair[0] as u32) << 16 | pair[1] as u32;
+                    bus.write_physical(address + 4 * index as u32, word);
+                }
+            }
             EVENT_WRITE_CFL => {
                 self.warn(format!("pm4: event write {opcode:#x} has no effect yet"));
             }
@@ -554,11 +627,17 @@ impl CommandProcessor {
                 // fills the words at +0, +8, +16, +24 of the end block with 0xFFFFFEED and
                 // waits until all are overwritten (8258FA4C), then sums (w16 + w20) of the
                 // end block minus the same of the begin block 0x20 bytes on (8258FAB4).
-                // Approximation: no real sample count yet; the counter grows by
-                // SAMPLES_PER_DRAW a draw, so a query is visible when anything was drawn
-                // between its begin and end.
-                self.warn("pm4: occlusion query counts draws, not samples (approximation)");
+                // The renderer counts samples (`Renderer::sample_count`); without one the
+                // counter grows by SAMPLES_PER_DRAW a draw (an approximation), so a query is
+                // visible when anything was drawn between its begin and end.
                 let address = bus.registers().get(RB_SAMPLE_COUNT_ADDR) & ADDRESS_MASK;
+                if let Some(renderer) = self.renderer.as_mut() {
+                    if renderer.sample_count(bus, address) {
+                        self.payload = payload;
+                        return proceed;
+                    }
+                }
+                self.warn("pm4: occlusion query counts draws, not samples (approximation)");
                 let counter = (self.statistics.draws as u32).wrapping_mul(SAMPLES_PER_DRAW);
                 for entry in 0..SAMPLE_COUNT_ENTRIES {
                     bus.write_physical(address + 8 * entry, counter.swap_bytes());
@@ -571,17 +650,52 @@ impl CommandProcessor {
                 match CONSTANT_BASES.get(kind) {
                     Some(base) => {
                         let first = base + (target & CONSTANT_OFFSET_MASK);
+                        // Debugging (env FREY_TRACE_REGISTER=<hex register>): writes covering it
+                        if let Some(register) = trace_register() {
+                            let count = payload.len().saturating_sub(1) as u32;
+                            if register >= first && register < first + count {
+                                eprintln!(
+                                    "trace register {register:04X} = {:08X} (SET_CONSTANT {target:08X} x{count}) draws {}",
+                                    payload[1 + (register - first) as usize],
+                                    self.statistics.draws
+                                );
+                            }
+                        }
                         self.write_registers(bus, first, payload.get(1..).unwrap_or(&[]), false);
                     }
                     None => self.warn(format!("pm4: SET_CONSTANT type {kind}")),
                 }
             }
             LOAD_CONSTANT_CONTEXT => self.warn("pm4: LOAD_CONSTANT_CONTEXT not implemented"),
+            SET_SHADER_CONSTANTS => {
+                let (address, target, count) =
+                    (p(0, &payload) & ADDRESS_MASK, p(1, &payload), p(2, &payload));
+                let kind = (target >> CONSTANT_TYPE_SHIFT) as usize;
+                match CONSTANT_BASES.get(kind) {
+                    Some(base) => {
+                        let first = base + (target & CONSTANT_OFFSET_MASK);
+                        let values: Vec<u32> =
+                            (0..count).map(|word| bus.read_physical(address + 4 * word)).collect();
+                        self.write_registers(bus, first, &values, false);
+                    }
+                    None => self.warn(format!("pm4: SET_SHADER_CONSTANTS type {kind}")),
+                }
+            }
             SET_BIN_MASK => {
                 self.bin_mask = BinRegister(p(0, &payload) as u64 | (p(1, &payload) as u64) << 32)
             }
             SET_BIN_SELECT => {
                 self.bin_select = BinRegister(p(0, &payload) as u64 | (p(1, &payload) as u64) << 32)
+            }
+            SET_BIN_MASK_LO => self.bin_mask.0 = (self.bin_mask.0 & !LOW_WORD) | p(0, &payload) as u64,
+            SET_BIN_MASK_HI => {
+                self.bin_mask.0 = (self.bin_mask.0 & LOW_WORD) | (p(0, &payload) as u64) << 32
+            }
+            SET_BIN_SELECT_LO => {
+                self.bin_select.0 = (self.bin_select.0 & !LOW_WORD) | p(0, &payload) as u64
+            }
+            SET_BIN_SELECT_HI => {
+                self.bin_select.0 = (self.bin_select.0 & LOW_WORD) | (p(0, &payload) as u64) << 32
             }
             IM_LOAD => {
                 // Xenos: two words, address | type and start << 16 | size (NFS: 1837C001
@@ -685,12 +799,9 @@ impl CommandProcessor {
         // PA_SC_WINDOW_OFFSET, then PA_SC_WINDOW_SCISSOR_TL and _BR; PA_CL_VTE_CNTL (rnndb)
         const PA_SC_WINDOW_OFFSET_REGISTER: u32 = 0x2080;
         const PA_CL_VTE_CNTL_REGISTER: u32 = 0x2206;
-        use std::hash::{Hash, Hasher};
-        let hash = |words: &Vec<u32>| {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            words.hash(&mut hasher);
-            hasher.finish() & 0xFFFF
-        };
+        // The renderer's shader hashes, their first 8 hex digits: what FREY_SKIP_SHADER and
+        // shader dumps take as prefixes
+        let hash = |full: u64| full >> 32;
         let r = bus.registers();
         let initiator = if opcode == DRAW_INDX || opcode == DRAW_INDX_BIN {
             payload.get(1).copied().unwrap_or(0)
@@ -716,7 +827,7 @@ impl CommandProcessor {
             })
             .collect();
         format!(
-            "frame {} op {opcode:#x} prim {} src {} count {} | surface {:08X} color {:08X} depth {:08X} mode {} | window offset {:08X} scissor {:08X}-{:08X} vte {:08X} | copy {:08X} dest {:08X} pitch {:08X} info {:08X} | vport x {}*{} y {}*{} | vs {:04x} ps {:04x} | {} | {} | payload {:08X?}",
+            "frame {} op {opcode:#x} prim {} src {} count {} | surface {:08X} color {:08X} depth {:08X} mode {} mask {:08X} blend {:08X} colorcontrol {:08X} depthcontrol {:08X} | window offset {:08X} scissor {:08X}-{:08X} vte {:08X} | copy {:08X} dest {:08X} pitch {:08X} info {:08X} | vport x {}*{} y {}*{} | vs {:08x} ps {:08x} | {} | {} | payload {:08X?}",
             self.frames,
             initiator & 0x3F,
             (initiator >> 6) & 0x3,
@@ -725,6 +836,10 @@ impl CommandProcessor {
             r.get(RB_COLOR_INFO),
             r.get(RB_DEPTH_INFO),
             r.get(RB_MODECONTROL) & 0x7,
+            r.get(0x2104),
+            r.get(0x2201),
+            r.get(0x2202),
+            r.get(0x2200),
             r.get(PA_SC_WINDOW_OFFSET_REGISTER),
             r.get(PA_SC_WINDOW_OFFSET_REGISTER + 1),
             r.get(PA_SC_WINDOW_OFFSET_REGISTER + 2),
@@ -737,8 +852,8 @@ impl CommandProcessor {
             float(PA_CL_VPORT_XSCALE + 1),
             float(PA_CL_VPORT_XSCALE + 2),
             float(PA_CL_VPORT_XSCALE + 3),
-            hash(&self.vertex_shader),
-            hash(&self.pixel_shader),
+            hash(self.vertex_shader_hash),
+            hash(self.pixel_shader_hash),
             fetch.join(", "),
             textures.join(", "),
             &payload[..payload.len().min(4)]

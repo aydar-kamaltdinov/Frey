@@ -54,6 +54,17 @@ pub trait Renderer: Send {
     /// keeps for `latest_frame`.
     fn frame_end(&mut self, _bus: &mut dyn GpuBus, _front_buffer: u32) {}
 
+    /// ZPASS_DONE: the number of samples that passed depth and stencil tests so far, to be
+    /// written to `address` (`SAMPLE_COUNT_ENTRIES` entries) once the GPU counted them. False
+    /// when the renderer does not count (the command processor approximates instead).
+    fn sample_count(&mut self, _bus: &mut dyn GpuBus, _address: u32) -> bool {
+        false
+    }
+
+    /// The command processor has nothing more to do for now: results the title may poll for
+    /// (`sample_count`) are completed and written.
+    fn idle(&mut self, _bus: &mut dyn GpuBus) {}
+
     /// Waits until the GPU finished everything submitted (before reading results now, as a
     /// last screenshot): frames are otherwise shown once their submission finished.
     fn finish(&mut self) {}

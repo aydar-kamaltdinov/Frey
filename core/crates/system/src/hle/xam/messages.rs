@@ -30,3 +30,15 @@ pub fn x_msg_in_process_call(call: &mut Call) -> Result<Outcome, Failure> {
 pub fn x_msg_send_message(call: &mut Call) -> Result<Outcome, Failure> {
     unavailable(call, "XMsgSendMessage")
 }
+
+pub fn x_msg_start_io_request_ex(call: &mut Call) -> Result<Outcome, Failure> {
+    unavailable(call, "XMsgStartIORequestEx")
+}
+
+/// XamSessionCreateHandle(HANDLE*): sessions (XSession*) are a service not available here;
+/// Beyond Good & Evil HD's XSessionCreate returns the error (82785670)
+pub fn xam_session_create_handle(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel
+        .note_once("XamSessionCreateHandle: sessions unavailable, answered E_NOTIMPL");
+    Ok(Outcome::Return(E_NOTIMPL as u64))
+}

@@ -51,6 +51,14 @@ pub trait GpuBus {
     /// Starts reporting CPU writes to `[physical, physical + length)` (`take_dirty`).
     fn watch(&mut self, _physical: u32, _length: u32) {}
 
+    /// The range's write count (summed per page versions, wrapping) without locks, when the
+    /// bus keeps them: a reader compares it with the count when it copied the range instead of
+    /// asking `take_dirty` (a mutex and a map lookup per texture of every draw). None: ask
+    /// `take_dirty`.
+    fn range_version(&self, _physical: u32, _length: u32) -> Option<u32> {
+        None
+    }
+
     /// Whether the range was written since it was watched or last asked; clears the mark.
     fn take_dirty(&mut self, _physical: u32, _length: u32) -> bool {
         true

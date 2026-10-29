@@ -666,6 +666,19 @@ fn run(arguments: &[String]) -> Result<()> {
             jit.code_bytes / 1024,
             jit.flushes
         );
+        println!(
+            "jit code: {:.1} host instructions a guest instruction on main paths; memory accesses {:.1}% of guest instructions at {:.1} host instructions each ({:.0}% of main path code)",
+            jit.main_words as f64 / jit.guest_instructions.max(1) as f64,
+            100.0 * jit.memory_accesses as f64 / jit.guest_instructions.max(1) as f64,
+            jit.memory_words as f64 / jit.memory_accesses.max(1) as f64,
+            100.0 * jit.memory_words as f64 / jit.main_words.max(1) as f64
+        );
+        println!(
+            "fastmem: {} faults sent to slow paths, {} accesses made branches to them; by address top nibble {:?}",
+            frey_cpu::fastmem::faults(),
+            jit.hot_accesses,
+            frey_cpu::fastmem::faults_by_region()
+        );
     } else {
         println!("jit: off (interpreter)");
     }
@@ -863,8 +876,8 @@ fn run(arguments: &[String]) -> Result<()> {
     {
         println!("  type-3 {opcode:#04x}: {count}");
     }
-    let mut missing: Vec<_> = processor.warnings.iter().collect();
-    missing.sort_by_key(|(_, count)| std::cmp::Reverse(**count));
+    let mut missing = processor.warning_list();
+    missing.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
     for (reason, count) in missing {
         println!("  missing {count:>9} x {reason}");
     }

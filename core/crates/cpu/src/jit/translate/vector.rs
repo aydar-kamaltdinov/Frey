@@ -738,13 +738,20 @@ impl Emitter<'_> {
         self.emit(arm64::lsl(false, ADDRESS, ADDRESS, 4));
         let entry = self.asm.label();
         let join = self.asm.label();
-        self.emit(arm64::lsr(false, A, ADDRESS, PAGE_SHIFT));
-        self.emit(arm64::load_store_register(4, true, B, PAGES, A, true));
-        self.asm.compare_zero_to(B, false, false, entry);
-        self.emit(arm64::ubfx(false, C, ADDRESS, 0, PAGE_SHIFT));
-        self.emit(arm64::sub_imm(false, B, B, 1));
-        self.emit(arm64::add_reg(true, B, C, B, PAGE_SHIFT));
-        self.emit(arm64::ldr_q_reg(TABLE, PHYSICAL, B));
+        let base = if self.fastmem {
+            self.emit(arm64::mov(B, ADDRESS));
+            self.fault_sites.push((self.asm.code.len(), entry));
+            SPARE
+        } else {
+            self.emit(arm64::lsr(false, A, ADDRESS, PAGE_SHIFT));
+            self.emit(arm64::load_store_register(4, true, B, PAGES, A, true));
+            self.asm.compare_zero_to(B, false, false, entry);
+            self.emit(arm64::ubfx(false, C, ADDRESS, 0, PAGE_SHIFT));
+            self.emit(arm64::sub_imm(false, B, B, 1));
+            self.emit(arm64::add_reg(true, B, C, B, PAGE_SHIFT));
+            PHYSICAL
+        };
+        self.emit(arm64::ldr_q_reg(TABLE, base, B));
         self.reverse_vector(TABLE);
         if left {
             // i - sh
@@ -797,16 +804,23 @@ impl Emitter<'_> {
         self.emit(arm64::lsl(false, ADDRESS, ADDRESS, 4));
         let entry = self.asm.label();
         let join = self.asm.label();
-        self.emit(arm64::lsr(false, A, ADDRESS, PAGE_SHIFT));
-        self.emit(arm64::load_store_register(4, true, B, PAGES, A, true));
-        self.asm.compare_zero_to(B, false, false, entry);
-        self.emit(arm64::ubfx(false, C, ADDRESS, 0, PAGE_SHIFT));
-        self.emit(arm64::sub_imm(false, B, B, 1));
-        self.emit(arm64::load_store_register(1, true, D, CODE_PAGES, B, false));
-        self.asm.compare_zero_to(D, false, true, entry);
-        self.emit(arm64::add_reg(true, B, C, B, PAGE_SHIFT));
+        let base = if self.fastmem {
+            self.emit(arm64::mov(B, ADDRESS));
+            self.fault_sites.push((self.asm.code.len(), entry));
+            SPARE
+        } else {
+            self.emit(arm64::lsr(false, A, ADDRESS, PAGE_SHIFT));
+            self.emit(arm64::load_store_register(4, true, B, PAGES, A, true));
+            self.asm.compare_zero_to(B, false, false, entry);
+            self.emit(arm64::ubfx(false, C, ADDRESS, 0, PAGE_SHIFT));
+            self.emit(arm64::sub_imm(false, B, B, 1));
+            self.emit(arm64::load_store_register(1, true, D, CODE_PAGES, B, false));
+            self.asm.compare_zero_to(D, false, true, entry);
+            self.emit(arm64::add_reg(true, B, C, B, PAGE_SHIFT));
+            PHYSICAL
+        };
         // The block in register order
-        self.emit(arm64::ldr_q_reg(WRAPPED, PHYSICAL, B));
+        self.emit(arm64::ldr_q_reg(WRAPPED, base, B));
         self.reverse_vector(WRAPPED);
         self.load_vr(TABLE, register);
         self.load_constant_vector(THIRD, &ASCENDING);
@@ -830,7 +844,11 @@ impl Emitter<'_> {
         }
         self.emit(arm64::simd3(simd::BSL, 0, TEMP, RESULT, WRAPPED));
         self.reverse_vector(TEMP);
-        self.emit(arm64::str_q_reg(TEMP, PHYSICAL, B));
+        if self.fastmem {
+            // The merged block's store faults on a read-only page (the load above did not)
+            self.fault_sites.push((self.asm.code.len(), entry));
+        }
+        self.emit(arm64::str_q_reg(TEMP, base, B));
         self.asm.bind(join);
         self.slow.push(Slow::Handler {
             entry,
@@ -876,31 +894,46 @@ impl Emitter<'_> {
             .into_iter()
             .filter(|known| !changed.contains(&(known.vector, known.register)))
             .collect();
-        self.emit(arm64::lsr(false, T0, ADDRESS, PAGE_SHIFT));
-        self.emit(arm64::load_store_register(4, true, T1, PAGES, T0, true));
-        self.asm.compare_zero_to(T1, false, false, entry);
-        self.emit(arm64::ubfx(false, T2, ADDRESS, 0, PAGE_SHIFT));
-        self.emit(arm64::sub_imm(false, T1, T1, 1));
-        if store {
-            self.emit(arm64::load_store_register(1, true, T3, CODE_PAGES, T1, false));
-            self.asm.compare_zero_to(T3, false, true, entry);
-        }
-        self.emit(arm64::add_reg(true, T1, T2, T1, PAGE_SHIFT));
+        let base = if self.fastmem {
+            self.emit(arm64::mov(T1, ADDRESS));
+            SPARE
+        } else {
+            self.emit(arm64::lsr(false, T0, ADDRESS, PAGE_SHIFT));
+            self.emit(arm64::load_store_register(4, true, T1, PAGES, T0, true));
+            self.asm.compare_zero_to(T1, false, false, entry);
+            self.emit(arm64::ubfx(false, T2, ADDRESS, 0, PAGE_SHIFT));
+            self.emit(arm64::sub_imm(false, T1, T1, 1));
+            if store {
+                self.emit(arm64::load_store_register(1, true, T3, CODE_PAGES, T1, false));
+                self.asm.compare_zero_to(T3, false, true, entry);
+            }
+            self.emit(arm64::add_reg(true, T1, T2, T1, PAGE_SHIFT));
+            PHYSICAL
+        };
         if store {
             self.load_vr(RESULT, register);
             self.reverse_vector(RESULT);
             if bytes == VECTOR_BYTES {
-                self.emit(arm64::str_q_reg(RESULT, PHYSICAL, T1));
+                if self.fastmem {
+                    self.fault_sites.push((self.asm.code.len(), entry));
+                }
+                self.emit(arm64::str_q_reg(RESULT, base, T1));
             } else {
                 // The element's word in guest order, through the context's scratch
                 self.emit(arm64::str_q(RESULT, CONTEXT, super::CONTEXT_SCRATCH));
                 self.emit(arm64::ubfx(false, T2, ADDRESS, 0, 4));
                 self.emit(arm64::add_imm(true, T3, CONTEXT, super::CONTEXT_SCRATCH));
                 self.emit(arm64::load_store_register(4, true, VALUE, T3, T2, false));
-                self.emit(arm64::load_store_register(4, false, VALUE, PHYSICAL, T1, false));
+                if self.fastmem {
+                    self.fault_sites.push((self.asm.code.len(), entry));
+                }
+                self.emit(arm64::load_store_register(4, false, VALUE, base, T1, false));
             }
         } else {
-            self.emit(arm64::ldr_q_reg(RESULT, PHYSICAL, T1));
+            if self.fastmem {
+                self.fault_sites.push((self.asm.code.len(), entry));
+            }
+            self.emit(arm64::ldr_q_reg(RESULT, base, T1));
             self.reverse_vector(RESULT);
         }
         self.asm.bind(join);

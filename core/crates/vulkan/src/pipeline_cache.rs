@@ -1,0 +1,173 @@
+//! The Vulkan pipeline cache kept on disk between runs: a pipeline the driver compiled once
+//! (seconds of stutter the first time a scene shows) is loaded from it next time.
+//!
+//! The host names the directory: `set_directory` (the Android app's cache directory) or env
+//! `FREY_PIPELINE_CACHE`. The file is `pipelines-<vendor>-<device>.bin`: our header (magic,
+//! format version, the driver's cache UUID and version) and the driver's data. A file from
+//! another device or driver, or a damaged one, is ignored and replaced.
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use ash::vk;
+
+use crate::device::Device;
+
+const MAGIC: [u8; 8] = *b"FREYPC01";
+/// Header: magic, format version (u32), cache UUID (16), driver version (u32), data length (u64)
+const HEADER_BYTES: usize = 8 + 4 + 16 + 4 + 8;
+/// Changed when the shader translator's output changes, so the old pipelines are dropped
+/// instead of accumulating
+const FORMAT_VERSION: u32 = 1;
+/// Larger files are not loaded (and start over)
+const MAX_BYTES: usize = 64 << 20;
+/// New pipelines are saved at most this often (and when the renderer goes)
+const SAVE_INTERVAL: Duration = Duration::from_secs(10);
+
+static DIRECTORY: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// The directory renderers made from now on keep their pipeline cache in (None: env
+/// FREY_PIPELINE_CACHE, else no cache on disk).
+pub fn set_directory(directory: Option<PathBuf>) {
+    *DIRECTORY.lock().unwrap_or_else(|p| p.into_inner()) = directory;
+}
+
+fn directory() -> Option<PathBuf> {
+    DIRECTORY
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+        .or_else(|| std::env::var_os("FREY_PIPELINE_CACHE").map(PathBuf::from))
+}
+
+pub struct PipelineCache {
+    pub cache: vk::PipelineCache,
+    path: Option<PathBuf>,
+    /// Pipelines created since the last save
+    unsaved: u32,
+    last_save: Instant,
+    /// Bytes of driver data loaded at start (report)
+    pub loaded_bytes: usize,
+}
+
+impl PipelineCache {
+    /// The cache for `device`, from its file when there is a matching one.
+    pub fn new(device: &Device) -> Self {
+        let path = directory().map(|directory| {
+            directory.join(format!("pipelines-{:04x}-{:08x}.bin", device.vendor_id, device.device_id))
+        });
+        let data = path
+            .as_ref()
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| {
+                payload(&bytes, &device.pipeline_cache_uuid, device.driver_version).map(<[u8]>::to_vec)
+            })
+            .unwrap_or_default();
+        let create = |data: &[u8]| {
+            // SAFETY: data the driver itself gave out for this device (the header checked);
+            // a driver that still rejects it fails and an empty cache is made instead
+            unsafe {
+                device.device.create_pipeline_cache(
+                    &vk::PipelineCacheCreateInfo::default().initial_data(data),
+                    None,
+                )
+            }
+        };
+        let (cache, loaded_bytes) = match create(&data) {
+            Ok(cache) => (cache, data.len()),
+            Err(_) => (create(&[]).unwrap_or(vk::PipelineCache::null()), 0),
+        };
+        Self {
+            cache,
+            path,
+            unsaved: 0,
+            last_save: Instant::now(),
+            loaded_bytes,
+        }
+    }
+
+    /// A pipeline was created through the cache.
+    pub fn note_created(&mut self) {
+        self.unsaved += 1;
+    }
+
+    /// Writes the cache when pipelines were added and the interval passed (`force`: now).
+    pub fn save(&mut self, device: &Device, force: bool) {
+        let Some(path) = &self.path else { return };
+        if self.unsaved == 0 || (!force && self.last_save.elapsed() < SAVE_INTERVAL) {
+            return;
+        }
+        // SAFETY: the cache belongs to this device
+        let Ok(data) = (unsafe { device.device.get_pipeline_cache_data(self.cache) }) else {
+            return;
+        };
+        if data.len() + HEADER_BYTES > MAX_BYTES {
+            return;
+        }
+        let file = with_header(&data, &device.pipeline_cache_uuid, device.driver_version);
+        // Written aside, then renamed: a run stopped midway leaves the old file whole
+        let temporary = path.with_extension("tmp");
+        let written = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&temporary, &file))
+            .and_then(|()| std::fs::rename(&temporary, path));
+        if written.is_ok() {
+            self.unsaved = 0;
+            self.last_save = Instant::now();
+        }
+    }
+
+    /// Saves what is new and destroys the cache.
+    pub fn destroy(&mut self, device: &Device) {
+        self.save(device, true);
+        // SAFETY: no pipeline creation uses it any more
+        unsafe { device.device.destroy_pipeline_cache(self.cache, None) };
+        self.cache = vk::PipelineCache::null();
+    }
+}
+
+/// `data` behind our header for this cache UUID and driver version
+fn with_header(data: &[u8], uuid: &[u8; 16], driver_version: u32) -> Vec<u8> {
+    let mut file = Vec::with_capacity(HEADER_BYTES + data.len());
+    file.extend_from_slice(&MAGIC);
+    file.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    file.extend_from_slice(uuid);
+    file.extend_from_slice(&driver_version.to_le_bytes());
+    file.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    file.extend_from_slice(data);
+    file
+}
+
+/// The driver data of a saved file when it was made for this cache UUID and driver version
+fn payload<'a>(bytes: &'a [u8], uuid: &[u8; 16], driver_version: u32) -> Option<&'a [u8]> {
+    if bytes.len() < HEADER_BYTES || bytes.len() > MAX_BYTES || bytes[..8] != MAGIC {
+        return None;
+    }
+    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let length = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
+    (word(8) == FORMAT_VERSION
+        && bytes[12..28] == *uuid
+        && word(28) == driver_version
+        && length == bytes.len() - HEADER_BYTES)
+        .then(|| &bytes[HEADER_BYTES..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_matching_whole_file_is_loaded() {
+        let (uuid, other) = ([7u8; 16], [8u8; 16]);
+        let file = with_header(b"driver data", &uuid, 42);
+        assert_eq!(payload(&file, &uuid, 42), Some(&b"driver data"[..]));
+        assert_eq!(payload(&file, &other, 42), None, "another device");
+        assert_eq!(payload(&file, &uuid, 43), None, "another driver version");
+        assert_eq!(payload(&file[..file.len() - 1], &uuid, 42), None, "cut short");
+        let mut damaged = file.clone();
+        damaged[0] ^= 1;
+        assert_eq!(payload(&damaged, &uuid, 42), None, "not ours");
+    }
+}

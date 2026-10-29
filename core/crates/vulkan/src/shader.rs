@@ -1073,11 +1073,10 @@ impl Builder {
         let zero = self.m.int_constant(0);
         let vertices = self.vertices;
         for k in 0..8u32 {
-            let word = if k < 4 {
-                self.component(ea_bits, k)
-            } else {
-                self.component(data_bits, k - 4)
-            };
+            // As uint: extracted as float the module was invalid (MoltenVK took it, a stricter
+            // driver need not)
+            let (vector, element) = if k < 4 { (ea_bits, k) } else { (data_bits, k - 4) };
+            let word = self.compute(op::COMPOSITE_EXTRACT, uint, &[vector, element]);
             let offset = self.m.uint_constant(k);
             let at = self.compute(op::I_ADD, uint, &[first, offset]);
             let element = self.compute(op::ACCESS_CHAIN, element_pointer, &[vertices, zero, at]);

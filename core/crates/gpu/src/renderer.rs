@@ -65,6 +65,12 @@ pub trait Renderer: Send {
     /// (`sample_count`) are completed and written.
     fn idle(&mut self, _bus: &mut dyn GpuBus) {}
 
+    /// Results the title may poll for are still on the GPU (`idle` delivers them once done):
+    /// the command processor's thread looks again soon instead of sleeping until new packets.
+    fn results_pending(&self) -> bool {
+        false
+    }
+
     /// Waits until the GPU finished everything submitted (before reading results now, as a
     /// last screenshot): frames are otherwise shown once their submission finished.
     fn finish(&mut self) {}

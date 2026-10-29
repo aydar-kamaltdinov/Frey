@@ -11,6 +11,8 @@ pub mod copy;
 pub mod device;
 #[cfg(target_os = "android")]
 pub mod driver;
+pub mod pipeline_cache;
+pub mod present;
 pub mod renderdoc;
 pub mod renderer;
 pub mod shader;

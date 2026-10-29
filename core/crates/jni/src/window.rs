@@ -82,6 +82,11 @@ impl Window {
         })
     }
 
+    /// The ANativeWindow, for a Vulkan surface (`frey_vulkan::present::set_window`)
+    pub fn raw(&self) -> *mut c_void {
+        self.window.cast()
+    }
+
     /// Copies `frame` into the window's next buffer and posts it.
     pub fn show(&mut self, frame: &Frame) {
         let (width, height) = (frame.width, frame.height);

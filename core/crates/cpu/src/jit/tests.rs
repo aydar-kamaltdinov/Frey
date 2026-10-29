@@ -16,13 +16,42 @@ const DATA: u32 = 0x2_0000;
 const PHYSICAL_PAGES: usize = 0x80;
 const SC: u32 = 0x4400_0002;
 
-/// Guest memory with a page table the JIT reads directly, like the system's.
+/// Physical bytes: owned, or the fastmem object's own mapping
+enum Bytes {
+    Owned(Vec<u8>),
+    Shared(*mut u8),
+}
+
+impl std::ops::Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            // SAFETY: the object's mapping of PHYSICAL_PAGES pages, alive with the memory
+            Self::Shared(bytes) => unsafe { std::slice::from_raw_parts(*bytes, PHYSICAL_PAGES << 12) },
+        }
+    }
+}
+
+impl std::ops::DerefMut for Bytes {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            // SAFETY: as in deref
+            Self::Shared(bytes) => unsafe { std::slice::from_raw_parts_mut(*bytes, PHYSICAL_PAGES << 12) },
+        }
+    }
+}
+
+/// Guest memory with a page table the JIT reads directly, like the system's. Fast memories
+/// go through fastmem where the host has it (code pages read-only in it, as the system does).
 struct PagedMemory {
     pages: Vec<u32>,
-    physical: Vec<u8>,
+    physical: Bytes,
     code_pages: Vec<u8>,
     epoch: u64,
     fast: bool,
+    fastmem: Option<crate::fastmem::Fastmem>,
 }
 
 impl PagedMemory {
@@ -36,12 +65,35 @@ impl PagedMemory {
         // cases must not take one case's cached code for another's
         static EPOCHS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let epoch = EPOCHS.fetch_add(1 << 32, std::sync::atomic::Ordering::Relaxed);
+        let fastmem = fast.then(|| crate::fastmem::Fastmem::new(PHYSICAL_PAGES << 12)).flatten();
+        let physical = match &fastmem {
+            Some(fastmem) => {
+                for page in 0..(MAPPED / PAGE) as usize {
+                    let frame = (pages[page] - 1) as usize;
+                    fastmem.map(page as u32 * PAGE, frame << 12, PAGE as usize, true);
+                }
+                Bytes::Shared(fastmem.physical())
+            }
+            None => Bytes::Owned(vec![0; PHYSICAL_PAGES << 12]),
+        };
         Self {
             pages,
-            physical: vec![0; PHYSICAL_PAGES << 12],
+            physical,
             code_pages: vec![0; PHYSICAL_PAGES],
             epoch,
             fast,
+            fastmem,
+        }
+    }
+
+    /// Fastmem: write protection of the guest pages showing physical page `frame`
+    fn protect_frame(&self, frame: usize, writable: bool) {
+        if let Some(fastmem) = &self.fastmem {
+            for page in 0..(MAPPED / PAGE) as usize {
+                if self.pages[page] as usize == frame + 1 {
+                    fastmem.protect(page as u32 * PAGE, PAGE as usize, writable);
+                }
+            }
         }
     }
 
@@ -84,7 +136,11 @@ impl Memory for PagedMemory {
             let at = self.translate(address.wrapping_add(index as u32), true)?;
             if self.code_pages[at >> 12] != 0 {
                 self.epoch += 1;
-                self.code_pages.fill(0);
+                for frame in 0..PHYSICAL_PAGES {
+                    if std::mem::take(&mut self.code_pages[frame]) != 0 {
+                        self.protect_frame(frame, true);
+                    }
+                }
             }
             self.physical[at] = *byte;
         }
@@ -93,7 +149,9 @@ impl Memory for PagedMemory {
 
     fn watch_code(&mut self, address: u32) {
         if let Ok(at) = self.translate(address, false) {
-            self.code_pages[at >> 12] = 1;
+            if std::mem::replace(&mut self.code_pages[at >> 12], 1) == 0 {
+                self.protect_frame(at >> 12, false);
+            }
         }
     }
 
@@ -106,6 +164,7 @@ impl Memory for PagedMemory {
             pages: self.pages.as_ptr(),
             physical: self.physical.as_mut_ptr(),
             code_pages: self.code_pages.as_ptr(),
+            fastmem: self.fastmem.as_ref().map_or(std::ptr::null_mut(), |fastmem| fastmem.base()),
         })
     }
 }
@@ -558,9 +617,21 @@ fn stores_into_code_change_the_epoch() {
         return;
     }
     let epoch = memory.code_epoch();
+    let faults = crate::fastmem::faults();
     jit.run(&mut state, &mut memory, 10);
     assert_ne!(memory.code_epoch(), epoch);
     assert_eq!(memory.read_u32(CODE + 0x10).unwrap(), 0x6000_0000);
+    // With fastmem the code page is read-only: the store faulted into its slow path
+    if memory.fastmem.is_some() {
+        assert!(crate::fastmem::faults() > faults);
+    }
+}
+
+/// Where the host has fastmem (4 KiB pages: Linux, Android) the tests run through it
+#[test]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn fastmem_is_available_on_four_kilobyte_hosts() {
+    assert!(PagedMemory::new(true).fastmem.is_some());
 }
 
 #[test]
@@ -878,7 +949,7 @@ fn audit_frey_cache_rollover_rebuilds_direct_links() {
     memory.fill(caller, &body);
     let mut jit = Jit::new();
     assert!(jit.enabled(), "this regression requires native AArch64 JIT");
-    assert!(jit.compile(CODE, &mut memory, false).is_some());
+    assert!(jit.compile(CODE, &mut memory, false, false).is_some());
     jit.epoch = memory.code_epoch();
     jit.code.as_mut().unwrap().audit_exhaust();
     let mut state = ThreadState {

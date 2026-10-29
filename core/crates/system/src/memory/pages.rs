@@ -3,7 +3,12 @@
 //! processor on its own thread (`GpuView`) and the CPU can both mark and read them.
 //!
 //! Generated code reads the flag bytes directly (`Memory::fast_tables`): a store to a flagged
-//! page takes the slow path, which lands in `PageState::written`.
+//! page takes the slow path, which lands in `PageState::written`. With fastmem
+//! (`frey_cpu::fastmem`) generated code does not read them: a flagged page is read-only in
+//! every view of it instead, and a store there faults into the same slow path.
+//!
+//! A write to a GPU resource page clears its PAGE_GPU after counting (the ranges made from it
+//! are dirty until each is copied again, which watches it again): later writes need no slow path.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -11,7 +16,9 @@ use std::sync::Arc;
 use frey_gpu::bus::GpuBus;
 use frey_gpu::registers::Registers;
 
-use super::map::{PAGE_SHIFT, PHYSICAL_PAGE_COUNT, PHYSICAL_SIZE};
+use frey_cpu::fastmem::Fastmem;
+
+use super::map::*;
 
 /// Page flags: decoded by the CPU / a GPU resource is made from it
 pub const PAGE_CODE: u8 = 1 << 0;
@@ -27,29 +34,132 @@ pub struct PageState {
     /// Per watched range (start, end): the pages' version the renderer's copy was made at.
     /// Each range keeps its own: one texture's check no longer took a shared dirty flag
     /// from another made from the same page
-    seen: std::sync::Mutex<std::collections::HashMap<(usize, usize), u32>>,
+    seen: std::sync::Mutex<frey_gpu::fast_hash::FastMap<(usize, usize), u32>>,
     /// Changes when a code page is written or remapped (`Memory::code_epoch`)
     code_epoch: AtomicU64,
     /// The pages marked PAGE_CODE: a code write clears these, not every page's flags
     code_pages: std::sync::Mutex<Vec<u32>>,
     /// The GPU thread, woken by writes to PAGE_WAKE pages
     gpu_thread: std::sync::OnceLock<std::thread::Thread>,
+    /// The fastmem reservation, when the host has one: views of flagged pages are read-only
+    fastmem: Option<Fastmem>,
+    /// Per physical page: the virtual page showing it + 1 (0: none; the physical windows
+    /// show every page). Changed and read under `views`
+    virtual_page: Box<[AtomicU32]>,
+    /// Flag changes that change protection and the mappings, one at a time (fastmem): a
+    /// page's protection always follows its flags
+    views: std::sync::Mutex<()>,
 }
 
 impl Default for PageState {
     fn default() -> Self {
-        Self {
+        Self::new(None)
+    }
+}
+
+impl PageState {
+    pub fn new(fastmem: Option<Fastmem>) -> Self {
+        let virtual_count = if fastmem.is_some() { PHYSICAL_PAGE_COUNT } else { 0 };
+        let state = Self {
+            fastmem,
+            virtual_page: (0..virtual_count).map(|_| AtomicU32::new(0)).collect(),
+            views: Default::default(),
             flags: (0..PHYSICAL_PAGE_COUNT).map(|_| AtomicU8::new(0)).collect(),
             gpu_versions: (0..PHYSICAL_PAGE_COUNT).map(|_| AtomicU32::new(0)).collect(),
             seen: Default::default(),
             code_epoch: AtomicU64::new(0),
             code_pages: Default::default(),
             gpu_thread: std::sync::OnceLock::new(),
+        };
+        if let Some(fastmem) = &state.fastmem {
+            // The physical windows: the 64 KiB and 16 MiB ones show physical memory as is, the
+            // 4 KiB one a page higher (its last page shows page 0)
+            fastmem.map(PHYSICAL_64K_BASE, 0, PHYSICAL_SIZE, true);
+            fastmem.map(PHYSICAL_16M_BASE, 0, PHYSICAL_SIZE, true);
+            let shifted = PHYSICAL_SIZE - PHYSICAL_4K_OFFSET as usize;
+            fastmem.map(PHYSICAL_4K_BASE, PHYSICAL_4K_OFFSET as usize, shifted, true);
+            fastmem.map(PHYSICAL_4K_BASE + shifted as u32, 0, PHYSICAL_4K_OFFSET as usize, true);
+        }
+        state
+    }
+
+    /// The fastmem reservation's base for generated code, or null
+    pub fn fastmem_base(&self) -> *mut u8 {
+        self.fastmem.as_ref().map_or(std::ptr::null_mut(), Fastmem::base)
+    }
+
+    /// The physical memory when fastmem holds it
+    pub fn fastmem_physical(&self) -> Option<*mut u8> {
+        self.fastmem.as_ref().map(Fastmem::physical)
+    }
+
+    fn lock_views(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        self.fastmem
+            .as_ref()
+            .map(|_| self.views.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// Sets flag bits of a page; a page flagged now becomes read-only (fastmem).
+    fn set_flags(&self, page: usize, bits: u8) -> u8 {
+        let _views = self.lock_views();
+        let old = self.flags[page].fetch_or(bits, Ordering::AcqRel);
+        if old == 0 {
+            self.protect(page, false);
+        }
+        old
+    }
+
+    /// Clears flag bits of a page; a page with no flags left becomes writable (fastmem).
+    fn clear_flags(&self, page: usize, bits: u8) -> u8 {
+        let _views = self.lock_views();
+        let old = self.flags[page].fetch_and(!bits, Ordering::AcqRel);
+        if old != 0 && old & !bits == 0 {
+            self.protect(page, true);
+        }
+        old
+    }
+
+    /// Protection of every view of physical page `page` (with `views` held)
+    fn protect(&self, page: usize, writable: bool) {
+        let Some(fastmem) = &self.fastmem else { return };
+        let physical = (page << PAGE_SHIFT) as u32;
+        let size = PAGE_SIZE as usize;
+        fastmem.protect(PHYSICAL_64K_BASE | physical, size, writable);
+        fastmem.protect(PHYSICAL_16M_BASE | physical, size, writable);
+        fastmem.protect(physical_to_window(physical, PHYSICAL_4K_BASE), size, writable);
+        if let Some(virtual_page) = self.virtual_page[page].load(Ordering::Relaxed).checked_sub(1) {
+            fastmem.protect(virtual_page << PAGE_SHIFT, size, writable);
         }
     }
-}
 
-impl PageState {
+    /// Fastmem: shows physical pages `frame..frame + count` at virtual page `page` on (as many
+    /// as the page table maps there), writable unless flagged.
+    pub fn map_virtual(&self, page: usize, frame: usize, count: usize) {
+        let Some(fastmem) = &self.fastmem else { return };
+        let _views = self.views.lock().unwrap_or_else(|p| p.into_inner());
+        fastmem.map(
+            (page << PAGE_SHIFT) as u32,
+            frame << PAGE_SHIFT,
+            count << PAGE_SHIFT,
+            true,
+        );
+        for index in 0..count {
+            self.virtual_page[frame + index].store((page + index) as u32 + 1, Ordering::Relaxed);
+            if self.flags(frame + index) != 0 {
+                let address = ((page + index) << PAGE_SHIFT) as u32;
+                fastmem.protect(address, PAGE_SIZE as usize, false);
+            }
+        }
+    }
+
+    /// Fastmem: virtual page `page`, showing physical page `frame`, shows nothing any more.
+    pub fn unmap_virtual(&self, page: usize, frame: usize) {
+        let Some(fastmem) = &self.fastmem else { return };
+        let _views = self.views.lock().unwrap_or_else(|p| p.into_inner());
+        fastmem.unmap((page << PAGE_SHIFT) as u32, PAGE_SIZE as usize);
+        self.virtual_page[frame].store(0, Ordering::Relaxed);
+    }
+
     /// The flag bytes as generated code reads them
     pub fn flags_pointer(&self) -> *const u8 {
         // AtomicU8 has the layout of u8
@@ -73,14 +183,17 @@ impl PageState {
     /// Marks (`on`) or unmarks the page a GPU wait packet watches
     pub fn set_wake(&self, page: usize, on: bool) {
         if on {
-            self.flags[page].fetch_or(PAGE_WAKE, Ordering::AcqRel);
+            self.set_flags(page, PAGE_WAKE);
         } else {
-            self.flags[page].fetch_and(!PAGE_WAKE, Ordering::AcqRel);
+            self.clear_flags(page, PAGE_WAKE);
         }
     }
 
     pub fn mark_code(&self, page: usize) {
-        if self.flags[page].fetch_or(PAGE_CODE, Ordering::Relaxed) & PAGE_CODE == 0 {
+        if self.flags(page) & PAGE_CODE != 0 {
+            return;
+        }
+        if self.set_flags(page, PAGE_CODE) & PAGE_CODE == 0 {
             self.code_pages.lock().unwrap_or_else(|p| p.into_inner()).push(page as u32);
         }
     }
@@ -115,7 +228,10 @@ impl PageState {
                     thread.unpark();
                 }
             }
-            if flags & PAGE_GPU != 0 {
+            // The flag cleared before the count: a watch in between sees the new count
+            // after its mark, or marks again after the clear (the range then looks dirty once
+            // more than needed, never clean when it is not)
+            if flags & PAGE_GPU != 0 && self.clear_flags(page, PAGE_GPU) & PAGE_GPU != 0 {
                 self.gpu_versions[page].fetch_add(1, Ordering::AcqRel);
             }
         }
@@ -130,13 +246,13 @@ impl PageState {
         // Only the marked pages (a write to code walked all 131072 flags, 130 µs a write)
         let pages = std::mem::take(&mut *self.code_pages.lock().unwrap_or_else(|p| p.into_inner()));
         for page in pages {
-            self.flags[page as usize].fetch_and(!PAGE_CODE, Ordering::Relaxed);
+            self.clear_flags(page as usize, PAGE_CODE);
         }
         self.code_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// The summed versions of the pages of `start..end`: changes with any write to them
-    fn range_version(&self, start: usize, end: usize) -> u32 {
+    pub fn range_version(&self, start: usize, end: usize) -> u32 {
         (start >> PAGE_SHIFT..=(end - 1) >> PAGE_SHIFT)
             .map(|page| self.gpu_versions[page].load(Ordering::Acquire))
             .fold(0u32, u32::wrapping_add)
@@ -147,7 +263,9 @@ impl PageState {
     /// during or after the read shows up at the next `take_dirty`
     pub fn watch(&self, start: usize, end: usize) {
         for page in start >> PAGE_SHIFT..=(end - 1) >> PAGE_SHIFT {
-            self.flags[page].fetch_or(PAGE_GPU, Ordering::AcqRel);
+            if self.flags(page) & PAGE_GPU == 0 {
+                self.set_flags(page, PAGE_GPU);
+            }
         }
         let version = self.range_version(start, end);
         self.seen.lock().unwrap_or_else(|p| p.into_inner()).insert((start, end), version);
@@ -276,6 +394,11 @@ impl GpuBus for GpuView {
     fn take_dirty(&mut self, physical: u32, length: u32) -> bool {
         let (start, end) = self.span(super::gpu_address(physical), length.max(1) as usize);
         end > start && self.pages.take_dirty(start, end)
+    }
+
+    fn range_version(&self, physical: u32, length: u32) -> Option<u32> {
+        let (start, end) = self.span(super::gpu_address(physical), length.max(1) as usize);
+        Some(if end > start { self.pages.range_version(start, end) } else { 0 })
     }
 }
 

@@ -119,6 +119,62 @@ pub extern "system" fn Java_dev_frey_emu_core_NativeCore_setVulkanDriver(
     let _ = path;
 }
 
+/// Whether frames go straight into the window through a Vulkan swapchain (else the app
+/// copies them into it). Any thread; renderers follow at their next frame.
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_setDirectPresent(
+    _env: JNIEnv,
+    _class: JClass,
+    enabled: jboolean,
+) {
+    frey_vulkan::present::set_wanted(enabled != JNI_FALSE);
+}
+
+/// The directory sessions opened from now on keep the Vulkan pipeline cache in (the app's
+/// cache directory): pipelines compiled once load from it on the next run.
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_setPipelineCacheDirectory(
+    mut env: JNIEnv,
+    _class: JClass,
+    path: JString,
+) {
+    let path: Option<String> = if path.is_null() {
+        None
+    } else {
+        env.get_string(&path).ok().map(Into::into)
+    };
+    frey_vulkan::pipeline_cache::set_directory(path.map(std::path::PathBuf::from));
+}
+
+/// Debugging on the phone without a rebuild: the system property `debug.frey.env` holds
+/// `NAME=value` pairs separated by `;` (`adb shell setprop debug.frey.env
+/// "FREY_JIT_MAP=/sdcard/Android/data/dev.frey.emu/files/jit.map"`), set as environment
+/// variables before a session opens. Most are read once per process: the app is restarted
+/// after a change.
+#[cfg(target_os = "android")]
+fn environment_from_property() {
+    extern "C" {
+        fn __system_property_get(name: *const std::ffi::c_char, value: *mut std::ffi::c_char) -> i32;
+    }
+    // PROP_VALUE_MAX
+    let mut value = [0 as std::ffi::c_char; 92];
+    // SAFETY: a NUL-terminated name and a buffer of PROP_VALUE_MAX bytes
+    let length = unsafe { __system_property_get(c"debug.frey.env".as_ptr(), value.as_mut_ptr()) };
+    if length <= 0 {
+        return;
+    }
+    // SAFETY: the call wrote a NUL-terminated string
+    let text = unsafe { std::ffi::CStr::from_ptr(value.as_ptr()) }.to_string_lossy();
+    for pair in text.split(';') {
+        if let Some((name, value)) = pair.split_once('=') {
+            std::env::set_var(name.trim(), value.trim());
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn environment_from_property() {}
+
 /// Opens the game at `path` (a dump folder, disc image or package). Throws
 /// IllegalArgumentException when it cannot be loaded.
 #[no_mangle]
@@ -131,6 +187,7 @@ pub extern "system" fn Java_dev_frey_emu_core_NativeCore_openSession(
         Ok(text) => text.into(),
         Err(_) => return 0,
     };
+    environment_from_property();
     match session::Session::open(std::path::Path::new(&path)) {
         Ok(session) => {
             let display = session.display();
@@ -182,13 +239,16 @@ pub extern "system" fn Java_dev_frey_emu_core_NativeCore_setSurface(
     // SAFETY: the handle lives until closeSession, which the app orders after this; only the
     // display slot is touched
     let slot = unsafe { &(*(session as *const Handle)).display };
-    let display = if surface.is_null() {
+    let window = if surface.is_null() {
         None
     } else {
         // SAFETY: a valid env and Surface reference from the JVM
         unsafe { window::Window::from_surface(env.get_raw().cast(), surface.as_raw().cast()) }
-            .map(window::Display::start)
     };
+    // The renderer presents into it through a swapchain when it can (the surface takes its
+    // own reference); the display copies frames into it otherwise
+    frey_vulkan::present::set_window(window.as_ref().map(window::Window::raw));
+    let display = window.map(window::Display::start);
     // The old display (and its window) goes away outside the lock
     let old = std::mem::replace(
         &mut *slot.lock().unwrap_or_else(|poison| poison.into_inner()),

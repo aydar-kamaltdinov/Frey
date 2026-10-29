@@ -55,6 +55,7 @@ mod host {
     pub const ADDRESS: Reg = 24;
     /// The block lookup cache (chaining), and its pair partner
     pub const LOOKUP: Reg = 25;
+    /// The fastmem base: guest address a is at SPARE + a (`crate::fastmem`)
     pub const SPARE: Reg = 26;
     /// Scratch
     pub const A: Reg = 9;
@@ -78,7 +79,7 @@ mod host {
 const FRAME_BYTES: i32 = 80;
 /// Instructions of the prologue: a block chained to is entered after it (the first block of
 /// a run made the frame and loaded the registers, and every block's frame is the same).
-const PROLOGUE_INSTRUCTIONS: usize = 12;
+const PROLOGUE_INSTRUCTIONS: usize = 13;
 pub const PROLOGUE_BYTES: u32 = 4 * PROLOGUE_INSTRUCTIONS as u32;
 /// Entries of the lookup cache, log2 (a slot is 16 bytes: guest pc, entry)
 pub const LOOKUP_BITS: u32 = 16;
@@ -133,6 +134,8 @@ pub const CONTEXT_LIMIT: u32 = 32;
 pub const CONTEXT_STOP_CHAINING: u32 = 40;
 /// 16 bytes of scratch (vector element stores)
 pub const CONTEXT_SCRATCH: u32 = 48;
+/// The fastmem base (`crate::fastmem`), in SPARE while a block runs
+pub const CONTEXT_FASTMEM: u32 = 64;
 
 /// What the translator needs to know about one guest instruction.
 pub struct Decoded {
@@ -144,6 +147,13 @@ pub struct Decoded {
 pub struct Translation {
     pub code: Vec<u32>,
     pub instructions: usize,
+    /// Host instructions of the block's main path (slow paths after it excluded) and of its
+    /// memory accesses' fast paths, and how many accesses (statistics)
+    pub main_words: usize,
+    pub memory_words: usize,
+    pub memory_accesses: usize,
+    /// Fastmem accesses that may fault and their slow paths (instruction indexes)
+    pub fault_sites: Vec<(usize, usize)>,
 }
 
 /// How a load or store forms its address.
@@ -335,6 +345,10 @@ struct Emitter<'a> {
     asm: Assembler,
     helpers: Helpers,
     fast: bool,
+    /// Accesses go through the fastmem reservation (`crate::fastmem`)
+    fastmem: bool,
+    /// Fastmem accesses (instruction index) and the slow path a fault there resumes at
+    fault_sites: Vec<(usize, Label)>,
     end: BlockEnd,
     /// Host entry of the translated block at a guest pc, if there is one
     linked: &'a dyn Fn(u32) -> Option<u64>,
@@ -348,6 +362,10 @@ struct Emitter<'a> {
     /// The last instruction translated was a bc with a side exit: the block goes on
     side_exit: bool,
     slow: Vec<Slow>,
+    /// Statistics: host words of memory access fast paths and their number; main path length
+    memory_words: usize,
+    memory_accesses: usize,
+    main_words: usize,
 }
 
 /// Translates the block at `pc`. `fetch` reads instruction words, `decode` describes them
@@ -359,6 +377,7 @@ pub fn translate(
     decode: impl Fn(u32) -> Option<Decoded>,
     helpers: Helpers,
     fast: bool,
+    fastmem: bool,
     linked: &dyn Fn(u32) -> Option<u64>,
 ) -> Option<Translation> {
     let mut asm = Assembler::default();
@@ -373,6 +392,8 @@ pub fn translate(
         asm,
         helpers,
         fast,
+        fastmem,
+        fault_sites: Vec::new(),
         end: BlockEnd::Unknown,
         linked,
         exit_code,
@@ -381,6 +402,9 @@ pub fn translate(
         return_zero,
         side_exit: false,
         slow: Vec::new(),
+        memory_words: 0,
+        memory_accesses: 0,
+        main_words: 0,
     };
     emitter.prologue();
     let mut count = 0usize;
@@ -418,9 +442,20 @@ pub fn translate(
         emitter.end = BlockEnd::Jump(start.wrapping_add(4 * count as u32));
     }
     emitter.finish_block(count);
+    let (main_words, memory_words, memory_accesses) =
+        (emitter.main_words, emitter.memory_words, emitter.memory_accesses);
+    let fault_sites = emitter
+        .fault_sites
+        .iter()
+        .map(|&(access, resume)| (access, emitter.asm.position(resume).expect("slow path bound")))
+        .collect();
     Some(Translation {
+        fault_sites,
         code: emitter.finish(),
         instructions: count,
+        main_words,
+        memory_words,
+        memory_accesses,
     })
 }
 
@@ -443,6 +478,7 @@ impl Emitter<'_> {
         self.emit(arm64::ldr_x(PHYSICAL, CONTEXT, CONTEXT_PHYSICAL));
         self.emit(arm64::ldr_x(CODE_PAGES, CONTEXT, CONTEXT_CODE_PAGES));
         self.emit(arm64::ldr_x(LOOKUP, CONTEXT, CONTEXT_LOOKUP));
+        self.emit(arm64::ldr_x(SPARE, CONTEXT, CONTEXT_FASTMEM));
         // Chained blocks enter past exactly this many instructions: checked in release too
         assert_eq!(self.asm.code.len(), PROLOGUE_INSTRUCTIONS);
     }
@@ -451,6 +487,7 @@ impl Emitter<'_> {
     /// epilogue and exits, then the slow paths.
     fn finish_block(&mut self, count: usize) {
         use host::*;
+        self.main_words = self.asm.code.len();
         self.emit(arm64::ldr_x(A, STATE, retired()));
         self.add_constant(true, A, A, count as i64);
         self.emit(arm64::str_x(A, STATE, retired()));
@@ -1316,6 +1353,7 @@ impl Emitter<'_> {
 
     fn memory_access(&mut self, access: Access, word: u32, pc: u32, index: usize) {
         use host::*;
+        let started = self.asm.code.len();
         self.effective_address(access.form, word);
         if access.store {
             if access.fpr_bits {
@@ -1337,7 +1375,26 @@ impl Emitter<'_> {
         // Registers the access changes either way; the rest of what is known survives it
         let changed = [T0, T1, T2, T3, VALUE].map(|register| (false, register));
         let known = self.asm.snapshot();
-        if self.fast {
+        if self.fastmem {
+            // One access at base + address: unmapped pages, hardware windows and write-protected
+            // pages (code, GPU resources) fault, and the fault goes to the slow path at `entry`
+            if access.store {
+                let source = if access.bytes > 1 {
+                    self.emit(arm64::rev(access.bytes, T3, VALUE));
+                    T3
+                } else {
+                    VALUE
+                };
+                self.fault_sites.push((self.asm.code.len(), entry));
+                self.emit(arm64::load_store_register(access.bytes, false, source, SPARE, ADDRESS, false));
+            } else {
+                self.fault_sites.push((self.asm.code.len(), entry));
+                self.emit(arm64::load_store_register(access.bytes, true, VALUE, SPARE, ADDRESS, false));
+                if access.bytes > 1 {
+                    self.emit(arm64::rev(access.bytes, VALUE, VALUE));
+                }
+            }
+        } else if self.fast {
             // Physical page from the page table; slow path when unmapped or crossing a page
             self.emit(arm64::lsr(false, T0, ADDRESS, PAGE_SHIFT));
             self.emit(arm64::load_store_register(4, true, T1, PAGES, T0, true));
@@ -1408,6 +1465,8 @@ impl Emitter<'_> {
         if access.update {
             self.store_gpr(ADDRESS, ra(word));
         }
+        self.memory_words += self.asm.code.len() - started;
+        self.memory_accesses += 1;
         self.slow.push(Slow::Access {
             entry,
             join,

@@ -147,6 +147,10 @@ fun RunScreen(path: String, onBack: () -> Unit) {
                 NativeCore.setVulkanDriver(
                     DriverStore(context).find(settings.vulkanDriver)?.library?.absolutePath,
                 )
+                NativeCore.setPipelineCacheDirectory(
+                    java.io.File(context.cacheDir, "pipelines").absolutePath,
+                )
+                NativeCore.setDirectPresent(true)
                 NativeCore.openSession(path)
             } catch (error: Exception) {
                 withContext(Dispatchers.Main) {

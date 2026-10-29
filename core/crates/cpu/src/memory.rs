@@ -21,6 +21,9 @@ pub struct FastTables {
     pub physical: *mut u8,
     /// Per physical page: nonzero when stores must take the slow path (decoded code there)
     pub code_pages: *const u8,
+    /// Where guest address 0 is in the host's fastmem reservation (`crate::fastmem`); null:
+    /// none, accesses walk `pages`
+    pub fastmem: *mut u8,
 }
 
 pub trait Memory {

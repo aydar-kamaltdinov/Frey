@@ -30,6 +30,18 @@ object NativeCore {
     external fun setVulkanDriver(path: String?)
 
     /**
+     * The directory sessions opened from now on keep the Vulkan pipeline cache in (compiled
+     * pipelines load from it on the next run); null: none.
+     */
+    external fun setPipelineCacheDirectory(path: String?)
+
+    /**
+     * Whether frames go straight into the window through a Vulkan swapchain (false: the
+     * app copies each frame into the window). Takes effect at the renderer's next frame.
+     */
+    external fun setDirectPresent(enabled: Boolean)
+
+    /**
      * Opens the game at [path] (dump folder, disc image or package); a handle for the calls
      * below. Throws IllegalArgumentException when it cannot be loaded.
      */

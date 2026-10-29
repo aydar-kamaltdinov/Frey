@@ -37,7 +37,9 @@ impl From<vk::Result> for DeviceError {
 /// Everything the renderer creates objects with.
 pub struct Device {
     /// Kept loaded while the device lives.
-    _entry: ash::Entry,
+    pub entry: ash::Entry,
+    /// Surfaces of the platform's windows and a swapchain on them can be made (`present`)
+    pub presentable: bool,
     pub instance: ash::Instance,
     pub physical: vk::PhysicalDevice,
     pub device: ash::Device,
@@ -46,6 +48,12 @@ pub struct Device {
     pub memory_properties: vk::PhysicalDeviceMemoryProperties,
     /// The device's name, for logs.
     pub name: String,
+    /// What a saved pipeline cache must match (`pipeline_cache`): the driver's cache UUID
+    /// and version, the vendor and device
+    pub pipeline_cache_uuid: [u8; 16],
+    pub driver_version: u32,
+    pub vendor_id: u32,
+    pub device_id: u32,
     /// Nanoseconds per timestamp tick, when the queue writes timestamps.
     pub timestamp_period: Option<f32>,
     /// Occlusion queries count samples exactly (else they may answer only 0 or not 0)
@@ -96,6 +104,14 @@ impl Device {
             if portability {
                 extension_names.push(PORTABILITY_ENUMERATION.as_ptr());
                 flags |= vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR;
+            }
+            // Android windows as surfaces: frames presented without a copy through the CPU
+            let surfaces = cfg!(target_os = "android")
+                && has_extension(&instance_extensions, ash::khr::surface::NAME)
+                && has_extension(&instance_extensions, ash::khr::android_surface::NAME);
+            if surfaces {
+                extension_names.push(ash::khr::surface::NAME.as_ptr());
+                extension_names.push(ash::khr::android_surface::NAME.as_ptr());
             }
             let application = vk::ApplicationInfo::default()
                 .application_name(APPLICATION_NAME)
@@ -149,6 +165,10 @@ impl Device {
             if has_extension(&device_extensions, PORTABILITY_SUBSET) {
                 device_extension_names.push(PORTABILITY_SUBSET.as_ptr());
             }
+            let presentable = surfaces && has_extension(&device_extensions, ash::khr::swapchain::NAME);
+            if presentable {
+                device_extension_names.push(ash::khr::swapchain::NAME.as_ptr());
+            }
             let priorities = [1.0];
             let queues = [vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(queue_family)
@@ -188,7 +208,8 @@ impl Device {
             let timestamp_period = timestamps.then_some(properties.limits.timestamp_period);
             let memory_properties = instance.get_physical_device_memory_properties(physical);
             Ok(Self {
-                _entry: entry,
+                entry,
+                presentable,
                 instance,
                 physical,
                 device,
@@ -196,6 +217,10 @@ impl Device {
                 queue_family,
                 memory_properties,
                 name,
+                pipeline_cache_uuid: properties.pipeline_cache_uuid,
+                driver_version: properties.driver_version,
+                vendor_id: properties.vendor_id,
+                device_id: properties.device_id,
                 timestamp_period,
                 precise_occlusion,
                 depth_clamp,

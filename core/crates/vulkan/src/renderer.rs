@@ -313,13 +313,17 @@ struct Target {
 struct Resolved {
     image: Image,
     layout: vk::ImageLayout,
+    /// Changes with every write of its contents (`VulkanRenderer::resolved_writes`): what was
+    /// copied from it is current while this is
+    version: u64,
 }
 
 /// A resolve output's top-left part at a texture's size (`cropped_texture`)
 struct Cropped {
     image: Image,
     layout: vk::ImageLayout,
-    /// The resolve count when it was last copied
+    /// The source's version (`Resolved::version`) when it was last copied (the resolve count
+    /// before: any resolve anywhere made every crop copy again at its next use)
     copied: u64,
 }
 
@@ -328,8 +332,8 @@ struct ResolvedCube {
     image: Image,
     /// One 2D view per face: the faces are drawn into (`copy`)
     faces: [vk::ImageView; crate::context::CUBE_FACES as usize],
-    /// The resolve count when the faces were last copied in
-    copied: u64,
+    /// The faces' versions (`Resolved::version`) when they were last copied in
+    copied: [u64; crate::context::CUBE_FACES as usize],
 }
 
 /// What a draw wrote into the constant block (`VulkanRenderer::last_constants`)
@@ -347,6 +351,9 @@ struct Texture {
     /// The fetch constant words it was made from (address, size, format)
     words: [u32; 3],
     bytes: u32,
+    /// Its memory's write count when copied (`GpuBus::range_version`); None: the bus has
+    /// none, `take_dirty` says
+    version: Option<u32>,
 }
 
 /// Per-submission resources freed after the GPU is done
@@ -376,6 +383,19 @@ struct DebugEnv {
     log_resolves: bool,
     /// FREY_LOG_SAMPLES: occlusion counts written (stderr)
     log_samples: bool,
+    /// The old way, for comparison (env FREY_SAMPLE_WAIT): an empty ring waits for the GPU
+    /// whenever sample counts are pending
+    sample_wait: bool,
+    /// FREY_LOG_PATCHES (Some("all"): every factor), FREY_PATCH bits, FREY_NO_MEMEXPORT,
+    /// FREY_LOG_MEMEXPORT_RANGES, FREY_LOG_MEMEXPORT, FREY_LOG_UNKNOWN_PRIMITIVES,
+    /// FREY_WRITEBACK_MAX: read once (each draw or resolve read the environment before)
+    log_patches: Option<String>,
+    patch: Option<u32>,
+    no_memexport: bool,
+    log_memexport_ranges: bool,
+    log_memexport: bool,
+    log_unknown_primitives: bool,
+    writeback_max: Option<u32>,
     /// FREY_LOG_FRAME_DRAWS: the frame whose draws are listed (stderr)
     frame_draws: Option<u64>,
     /// FREY_PIXEL_HISTORY=x,y[,frame]: every draw that changes that pixel of its colour target
@@ -400,6 +420,14 @@ fn debug() -> &'static DebugEnv {
             no_pass_batch: text("FREY_NO_PASS_BATCH").is_some(),
             log_resolves: text("FREY_LOG_RESOLVES").is_some(),
             log_samples: text("FREY_LOG_SAMPLES").is_some(),
+            sample_wait: text("FREY_SAMPLE_WAIT").is_some(),
+            log_patches: text("FREY_LOG_PATCHES"),
+            patch: text("FREY_PATCH").and_then(|t| t.parse().ok()),
+            no_memexport: text("FREY_NO_MEMEXPORT").is_some(),
+            log_memexport_ranges: text("FREY_LOG_MEMEXPORT_RANGES").is_some(),
+            log_memexport: text("FREY_LOG_MEMEXPORT").is_some(),
+            log_unknown_primitives: text("FREY_LOG_UNKNOWN_PRIMITIVES").is_some(),
+            writeback_max: text("FREY_WRITEBACK_MAX").and_then(|t| t.parse().ok()),
             frame_draws: text("FREY_LOG_FRAME_DRAWS").and_then(|t| t.parse().ok()),
             dump_after_draw: text("FREY_DUMP_AFTER_DRAW").and_then(|t| {
                 let (draws, dir) = t.split_once(',')?;
@@ -474,6 +502,8 @@ struct Flight {
     writebacks: Vec<Writeback>,
     /// The front buffer copied into `slot.present` (width, height)
     presenting: Option<(u32, u32)>,
+    /// The swapchain acquire semaphore its blit waited on (`present`), reusable once retired
+    acquired: Option<vk::Semaphore>,
 }
 
 /// What a translated shader was made for (`VulkanRenderer::shader`)
@@ -527,6 +557,20 @@ pub struct VulkanRenderer {
     /// The full state each `shaders` key was translated for: a key whose state differs is a
     /// collision of the folded hash and probes on (loop constants once folded to one key)
     shader_identity: HashMap<u64, ShaderIdentity>,
+    /// Frames into the window through a swapchain (`present`), the window change count seen,
+    /// and the swapchain image the next submission blits into
+    presenter: Option<crate::present::Presenter>,
+    window_changes: u64,
+    present_pending: Option<crate::present::Pending>,
+    /// The driver's pipeline cache, kept on disk between runs (`pipeline_cache`)
+    pipeline_cache: crate::pipeline_cache::PipelineCache,
+    /// What a GPU wait is for (report: wait time by reason; "slot reuse" outside `finish_for`)
+    wait_reason: &'static str,
+    wait_by_reason: HashMap<&'static str, u64>,
+    /// Host time creating pipelines: total and longest, nanoseconds (report)
+    pipeline_nanos: (u64, u64),
+    /// Host time translating shaders and making their modules: total and longest (report)
+    shader_nanos: (u64, u64),
     /// A draw's uploads are being made (`reserve` asks for a restart rather than flush
     /// under them), and whether it asked
     preparing_draw: bool,
@@ -581,6 +625,9 @@ pub struct VulkanRenderer {
     /// Uploaded textures by (address, fetch swizzle, fetch words 0-2): the swizzle is applied
     /// at upload; views of one address with other sizes or formats stay side by side
     textures: HashMap<(u32, u32, [u32; 3]), Texture>,
+    /// The write count of the texture memory being copied (`watch_texture`), for a texture
+    /// made from it now
+    watched_version: Option<u32>,
     /// Texture uploads by reason (new, constant changed, memory written) for the report
     upload_reasons: [u64; 3],
     /// Open command buffer of the current submission
@@ -605,7 +652,7 @@ pub struct VulkanRenderer {
     /// Frames ended
     frames: u64,
     /// Vertex shaders whose positions `check_positions` looked at
-    positions_checked: std::collections::HashSet<u64>,
+    positions_checked: frey_gpu::fast_hash::FastMap<u64, ()>,
     /// Samples a pixel of the surface when the open query ends (`Slot::query_scales`)
     query_scale: u32,
     /// Samples counted by finished submissions, and counts waiting to be written to memory
@@ -635,6 +682,11 @@ pub struct VulkanRenderer {
     /// every frame
     outputs_made: [u64; 2],
     pub resolves: u64,
+    /// Writes of resolve outputs, numbering their versions (`Resolved::version`)
+    resolved_writes: u64,
+    /// Rendering passes begun for draws and for copies by drawing, ZPASS_DONE events (report)
+    passes_begun: [u64; 2],
+    sample_events: u64,
     /// Submissions by the source line that asked for them
     flush_sites: HashMap<u32, u64>,
     /// `FREY_DUMP_TEXTURES`: uploaded textures as raw RGBA (path, texels)
@@ -738,7 +790,16 @@ impl VulkanRenderer {
                 )
                 .map_err(|e| e.to_string())?;
             let renderdoc = crate::renderdoc::RenderDoc::find(context.device.instance.handle());
+            let pipeline_cache = crate::pipeline_cache::PipelineCache::new(&context.device);
             let mut renderer = Self {
+                pipeline_cache,
+                presenter: None,
+                window_changes: u64::MAX,
+                present_pending: None,
+                pipeline_nanos: (0, 0),
+                wait_reason: "slot reuse",
+                wait_by_reason: HashMap::default(),
+                shader_nanos: (0, 0),
                 context,
                 renderdoc,
                 capture: Capture::Idle,
@@ -762,6 +823,7 @@ impl VulkanRenderer {
                 parked: HashMap::default(),
                 resolved_cubes: HashMap::default(),
                 textures: HashMap::default(),
+                watched_version: None,
                 depth_targets: HashMap::default(),
                 pass: None,
                 gpu_wait_micros: (0, 0),
@@ -804,6 +866,9 @@ impl VulkanRenderer {
                 index_words: Vec::new(),
                 outputs_made: [0; 2],
                 resolves: 0,
+                resolved_writes: 0,
+                passes_begun: [0; 2],
+                sample_events: 0,
                 flush_sites: HashMap::default(),
                 log_left: std::env::var("FREY_RENDER_LOG")
                     .ok()
@@ -870,13 +935,14 @@ impl VulkanRenderer {
         self.slot.queries_ended = 0;
         self.slot.sample_events.clear();
         self.slot.query_scales.clear();
-        if self.counting_samples {
-            self.open_query();
-        }
         Ok(())
     }
 
-    /// Opens the next occlusion query (outside a rendering pass)
+    /// Opens the next occlusion query, inside the open rendering pass: a query lives within
+    /// one pass (Vulkan: one begun in a pass ends in it), so each pass while samples are
+    /// counted has its own and `end_pass` closes it. Counts between two ZPASS_DONE events sum
+    /// their queries. (Queries spanned passes before, so every event ended the pass: a pass
+    /// begun again per event, 8 % of the GPU thread in vkCmdBeginRendering in an NFS race.)
     fn open_query(&mut self) {
         let flags = if self.context.device.precise_occlusion {
             vk::QueryControlFlags::PRECISE
@@ -895,7 +961,7 @@ impl VulkanRenderer {
         self.slot.query_open = true;
     }
 
-    /// Closes the open occlusion query, if any (outside a rendering pass)
+    /// Closes the open occlusion query, if any (in the pass it was opened in)
     fn close_query(&mut self) {
         if self.slot.query_open {
             // SAFETY: the query opened by `open_query`
@@ -914,6 +980,7 @@ impl VulkanRenderer {
 
     /// Ends the open rendering pass, if any: before transfers, barriers and submissions.
     fn end_pass(&mut self) {
+        self.close_query();
         if self.pass.take().is_some() {
             // SAFETY: a pass begun by draw_color on this command buffer
             unsafe { self.context.vk().cmd_end_rendering(self.command) };
@@ -1025,13 +1092,25 @@ impl VulkanRenderer {
                 .end_command_buffer(self.command)
                 .map_err(|e| e.to_string())?;
             let commands = [self.command];
+            let pending = self.present_pending.as_ref();
+            let waits: Vec<vk::Semaphore> = pending.map(|p| p.acquired).into_iter().collect();
+            let stages = [vk::PipelineStageFlags::TRANSFER];
+            let signals: Vec<vk::Semaphore> = pending.map(|p| p.rendered).into_iter().collect();
             device
                 .queue_submit(
                     self.context.device.queue,
-                    &[vk::SubmitInfo::default().command_buffers(&commands)],
+                    &[vk::SubmitInfo::default()
+                        .command_buffers(&commands)
+                        .wait_semaphores(&waits)
+                        .wait_dst_stage_mask(&stages[..waits.len()])
+                        .signal_semaphores(&signals)],
                     fence,
                 )
                 .map_err(|e| e.to_string())?;
+        }
+        let pending = self.present_pending.take();
+        if let (Some(pending), Some(presenter)) = (&pending, self.presenter.as_mut()) {
+            presenter.present(&self.context.device, pending);
         }
         let next = match self.spare_slots.pop() {
             Some(slot) => slot,
@@ -1048,6 +1127,7 @@ impl VulkanRenderer {
             garbage: std::mem::take(&mut self.garbage),
             writebacks: std::mem::take(&mut self.writebacks_recorded),
             presenting: self.presenting.take(),
+            acquired: pending.map(|pending| pending.acquired),
         };
         self.in_flight.push_back(flight);
         self.upload_used = 0;
@@ -1074,7 +1154,15 @@ impl VulkanRenderer {
                 .reset_descriptor_pool(flight.slot.descriptor_pool, vk::DescriptorPoolResetFlags::empty())
                 .map_err(|e| e.to_string())?;
         }
+        if let Some(acquired) = flight.acquired {
+            match self.presenter.as_mut() {
+                Some(presenter) => presenter.give_back(acquired),
+                // SAFETY: its submission finished; the presenter that made it is gone
+                None => unsafe { device.destroy_semaphore(acquired, None) },
+            }
+        }
         let waited = waited.elapsed().as_micros() as u64;
+        *self.wait_by_reason.entry(self.wait_reason).or_default() += waited;
         self.gpu_wait_micros.0 += waited;
         self.gpu_wait_micros.1 = self.gpu_wait_micros.1.max(waited);
         self.spare_fences.push(flight.fence);
@@ -1248,11 +1336,21 @@ impl VulkanRenderer {
 
     /// Submits and waits for everything: for reading GPU results on the CPU now.
     fn finish(&mut self) -> Result<(), String> {
-        self.flush()?;
-        while let Some(flight) = self.in_flight.pop_front() {
-            self.retire(flight)?;
-        }
-        Ok(())
+        self.finish_for("other")
+    }
+
+    /// `finish`, its wait counted under `reason` in the report
+    fn finish_for(&mut self, reason: &'static str) -> Result<(), String> {
+        let before = std::mem::replace(&mut self.wait_reason, reason);
+        let result = (|| {
+            self.flush()?;
+            while let Some(flight) = self.in_flight.pop_front() {
+                self.retire(flight)?;
+            }
+            Ok(())
+        })();
+        self.wait_reason = before;
+        result
     }
 
     /// Space in the upload buffer (aligned to 256); flushes when full.
@@ -1376,6 +1474,7 @@ impl VulkanRenderer {
             let show = std::env::var("FREY_PS_SHOW_HASH")
                 .is_ok_and(|prefix| format!("{words_hash:016x}").starts_with(&prefix));
             shader::SHOW_THIS.with(|this| this.set(show));
+            let began = std::time::Instant::now();
             let result = shader::translate(words, stage, interpolants, volumes, cubes, &control).and_then(|translated| {
                 // SAFETY: valid SPIR-V (the translator's output)
                 let module = unsafe {
@@ -1387,6 +1486,8 @@ impl VulkanRenderer {
                 .map_err(|e| e.to_string())?;
                 Ok(Shader { translated, module })
             });
+            let nanos = began.elapsed().as_nanos() as u64;
+            self.shader_nanos = (self.shader_nanos.0 + nanos, self.shader_nanos.1.max(nanos));
             self.shaders.insert(key, result);
         }
         match &self.shaders[&key] {
@@ -1737,13 +1838,17 @@ impl VulkanRenderer {
             .dynamic_state(&dynamic)
             .layout(self.pipeline_layout)
             .push_next(&mut rendering);
+        let began = std::time::Instant::now();
         // SAFETY: a pipeline from validated modules and our layout
         let pipeline = unsafe {
             self.context
                 .vk()
-                .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+                .create_graphics_pipelines(self.pipeline_cache.cache, &[info], None)
         }
         .map_err(|(_, e)| e.to_string())?[0];
+        let nanos = began.elapsed().as_nanos() as u64;
+        self.pipeline_nanos = (self.pipeline_nanos.0 + nanos, self.pipeline_nanos.1.max(nanos));
+        self.pipeline_cache.note_created();
         self.pipelines.insert(key, pipeline);
         Ok(pipeline)
     }
@@ -1889,12 +1994,12 @@ impl VulkanRenderer {
             // terrain passes 1.0, no subdivision)
             QUAD_PATCH => {
                 // Debugging (env FREY_LOG_PATCHES): each patch draw's factors (distinct values)
-                if std::env::var("FREY_LOG_PATCHES").is_ok() {
+                if let Some(mode) = &debug().log_patches {
                     let mut factors: Vec<u32> = source.clone();
                     factors.sort_unstable();
                     factors.dedup();
                     let shown: Vec<f32> = factors.iter().take(8).map(|&f| f32::from_bits(f)).collect();
-                    if std::env::var("FREY_LOG_PATCHES").as_deref() == Ok("all") {
+                    if mode == "all" {
                         let all: Vec<f32> = source.iter().map(|&f| f32::from_bits(f)).collect();
                         eprintln!(
                             "patch factors ib {:08X}: {all:?}",
@@ -1917,10 +2022,7 @@ impl VulkanRenderer {
                 } else {
                     source.len() as u32
                 };
-                let quad = std::env::var("FREY_PATCH")
-                    .ok()
-                    .and_then(|t| t.parse::<u32>().ok())
-                    .unwrap_or(shader::PATCH_QUAD)
+                let quad = debug().patch.unwrap_or(shader::PATCH_QUAD)
                     & shader::PATCH_QUAD
                     != 0;
                 source.clear();
@@ -1934,7 +2036,7 @@ impl VulkanRenderer {
             other => {
                 // Debugging aid: the first few draws of an unknown type, with their indices
                 static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if std::env::var("FREY_LOG_UNKNOWN_PRIMITIVES").is_ok()
+                if debug().log_unknown_primitives
                     && SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8
                 {
                     let r = bus.registers();
@@ -2093,6 +2195,40 @@ impl VulkanRenderer {
     /// Only the words the draw's vertices reach are uploaded (`needed`).
     /// `vertex_words` written into the upload buffer, swapped while copying from guest memory
     /// when the bus lends it (no intermediate vector, no read of the mapped memory); its offset
+    /// Copies words `skip..needed` of the vertex buffer of fetch constant `constant` (bounded
+    /// by its size) into the upload buffer; returns where word `skip` went.
+    /// Whether the cached texture `key` was written since its copy: by its memory's write
+    /// count when the bus keeps one (no lock), else `take_dirty`.
+    fn texture_dirty(
+        &self,
+        bus: &mut dyn GpuBus,
+        key: &(u32, u32, [u32; 3]),
+        address: u32,
+        bytes: u32,
+    ) -> bool {
+        match bus.range_version(address, bytes) {
+            Some(version) => self.textures[key].version != Some(version),
+            None => bus.take_dirty(address, bytes),
+        }
+    }
+
+    /// Before a texture's memory is copied: writes from now on count (`GpuBus::watch`), and its
+    /// write count now is the copy's (a write during the copy shows up at the next check).
+    fn watch_texture(
+        &mut self,
+        bus: &mut dyn GpuBus,
+        key: &(u32, u32, [u32; 3]),
+        address: u32,
+        bytes: u32,
+    ) {
+        bus.watch(address, bytes);
+        let version = bus.range_version(address, bytes);
+        self.watched_version = version;
+        if let Some(texture) = self.textures.get_mut(key) {
+            texture.version = version;
+        }
+    }
+
     fn upload_vertex_words(
         &mut self,
         bus: &mut dyn GpuBus,
@@ -2167,11 +2303,11 @@ impl VulkanRenderer {
             .textures
             .get(&key)
             .is_some_and(|texture| texture.words == key_words && texture.bytes == bytes);
-        if cached && !bus.take_dirty(address, bytes) {
+        if cached && !self.texture_dirty(bus, &key, address, bytes) {
             return Ok(self.textures[&key].image.view);
         }
         // Watched before the copy: a write during or after it shows up at the next check
-        bus.watch(address, bytes);
+        self.watch_texture(bus, &key, address, bytes);
         let mut source = vec![0u8; bytes as usize];
         bus.read_bytes(address, &mut source);
         frey_gpu::compressed::swap_endian(&mut source, fetch.endian);
@@ -2224,6 +2360,7 @@ impl VulkanRenderer {
                     image,
                     words: key_words,
                     bytes,
+                    version: self.watched_version,
                 },
             );
         }
@@ -2337,6 +2474,7 @@ impl VulkanRenderer {
                     image,
                     words: key_words,
                     bytes,
+                    version: self.watched_version,
                 },
             );
         }
@@ -2392,6 +2530,7 @@ impl VulkanRenderer {
             return Ok(());
         }
         self.end_pass();
+        self.passes_begun[1] += 1;
         let set = match self.slot.copy_sets.get(&source) {
             Some(&set) => set,
             None => {
@@ -2408,7 +2547,9 @@ impl VulkanRenderer {
             // Cube faces: 8:8:8:8
             Some(view) => (view, vk::Format::R8G8B8A8_UNORM),
             None => {
+                self.resolved_writes += 1;
                 let resolved = self.resolved.get_mut(&address).expect("made");
+                resolved.version = self.resolved_writes;
                 // Only colour outputs are drawn into (`resolve` makes them so)
                 if !crate::copy::FORMATS.contains(&resolved.image.format) {
                     return Err(format!(
@@ -2441,7 +2582,7 @@ impl VulkanRenderer {
     /// layout) as an image of its own, copied again after any resolve since the last copy
     fn cropped_texture(&mut self, address: u32, width: u32, height: u32) -> Result<vk::ImageView, String> {
         let key = (address, width, height);
-        let resolves = self.resolves;
+        let resolves = self.resolved[&address].version;
         let format = self.resolved[&address].image.format;
         if let Some(cropped) = self.cropped.get(&key) {
             if cropped.copied == resolves && cropped.image.format == format {
@@ -2531,8 +2672,10 @@ impl VulkanRenderer {
         if !fits {
             return false;
         }
-        let output = self.parked.remove(&(address, format)).expect("checked");
+        let mut output = self.parked.remove(&(address, format)).expect("checked");
         self.park(address);
+        self.resolved_writes += 1;
+        output.version = self.resolved_writes;
         self.resolved.insert(address, output);
         true
     }
@@ -2550,8 +2693,12 @@ impl VulkanRenderer {
         }) {
             return Ok(None);
         }
+        // Copied again only when a face was written since (any resolve anywhere did it: the
+        // six faces were drawn again for every draw sampling it after one)
+        let versions: [u64; crate::context::CUBE_FACES as usize] =
+            std::array::from_fn(|face| self.resolved[&faces[face]].version);
         if let Some(cube) = self.resolved_cubes.get(&address) {
-            if cube.copied == self.resolves {
+            if cube.copied == versions {
                 return Ok(Some(cube.image.view));
             }
         }
@@ -2591,7 +2738,7 @@ impl VulkanRenderer {
                 ResolvedCube {
                     image,
                     faces,
-                    copied: 0,
+                    copied: [0; crate::context::CUBE_FACES as usize],
                 },
             );
             vk::ImageLayout::UNDEFINED
@@ -2636,7 +2783,7 @@ impl VulkanRenderer {
             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         );
-        cube.copied = self.resolves;
+        cube.copied = versions;
         let view = cube.image.view;
         Ok(Some(view))
     }
@@ -2765,7 +2912,7 @@ impl VulkanRenderer {
             0
         } else if !cached {
             1
-        } else if bus.take_dirty(address, bytes) {
+        } else if self.texture_dirty(bus, &key, address, bytes) {
             2
         } else {
             return Ok(self.textures[&key].image.view);
@@ -2808,7 +2955,7 @@ impl VulkanRenderer {
                 .or_default() += 1;
         }
         // Watched before the copy: a write during or after it shows up at the next check
-        bus.watch(address, bytes);
+        self.watch_texture(bus, &key, address, bytes);
         let mut source = vec![0u8; bytes as usize];
         bus.read_bytes(address, &mut source);
         if element == 1 && !fetch.tiled && faces == 1 {
@@ -3029,6 +3176,7 @@ impl VulkanRenderer {
                     image,
                     words: key_words,
                     bytes,
+                    version: self.watched_version,
                 },
             );
         }
@@ -3170,10 +3318,15 @@ impl VulkanRenderer {
                 return Ok(());
             }
         }
-        // A draw's uploads must land in one submission (their offsets are recorded)
-        if self.upload_used > UPLOAD_BYTES / 2 {
+        // A draw's uploads must land in one submission (their offsets are recorded); so must
+        // the query its pass may open
+        if self.upload_used > UPLOAD_BYTES / 2
+            || (self.counting_samples && self.slot.queries_ended + 1 >= SAMPLE_QUERIES)
+        {
             self.flush()?;
         }
+        // The samples of this draw's pass are counted at its surface's MSAA (close_query)
+        self.query_scale = 1 << ((bus.registers().get(reg::RB_SURFACE_INFO) >> 16) & 3).min(2);
         let depth = bus.registers().get(reg::RB_DEPTHCONTROL);
         let target_key = Self::color_target(bus)?;
         // EDRAM is one memory: a 4x MSAA surface (2×2 samples a pixel) covers the same tiles as
@@ -3203,10 +3356,7 @@ impl VulkanRenderer {
                 // from each patch index, its two triangles from R1.x: 0 and 2 mirror (u, v);
                 // drawn as triangles the cells came out half missing)
                 shader::PATCH_ON
-                    | std::env::var("FREY_PATCH")
-                        .ok()
-                        .and_then(|t| t.parse::<u32>().ok())
-                        .unwrap_or(shader::PATCH_QUAD)
+                    | debug().patch.unwrap_or(shader::PATCH_QUAD)
             } else {
                 0
             },
@@ -3218,7 +3368,7 @@ impl VulkanRenderer {
                 // vertex shaders' first draws
                 static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 if reason.contains("export 32")
-                    && std::env::var("FREY_LOG_MEMEXPORT").is_ok()
+                    && debug().log_memexport
                     && SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6
                 {
                     let r = bus.registers();
@@ -3538,7 +3688,7 @@ impl VulkanRenderer {
         // Broken meshes show as positions that are not finite or far out: each vertex shader's
         // first draw is checked (its first vertices) and suspicious ones named in the report
         if let Some((slot, offset)) = position {
-            if slot < vertex_slots.len() && self.positions_checked.insert(draw.vertex_hash) {
+            if slot < vertex_slots.len() && self.positions_checked.insert(draw.vertex_hash, ()).is_none() {
                 self.check_positions(bus, draw, vertex_slots[slot], strides[slot], offset, position_format, vertices)?;
             }
         }
@@ -3632,6 +3782,9 @@ impl VulkanRenderer {
         let mut slots = [0u32; shader::VERTEX_SLOTS];
         // Word offsets in the whole upload buffer (the vertex binding covers all of it)
         if direct {
+            // From index 0, as far as the highest index needs: copying from the draw's lowest
+            // index only (38 % fewer words in a Fable II level) broke Fable's characters, whose
+            // shaders fetch below it (11334c3, reverted)
             for (slot, &constant) in vertex_slots.iter().enumerate() {
                 let offset = self.upload_vertex_words(bus, constant, needed(slot))?;
                 slots[slot] = (offset / 4) as u32;
@@ -3835,9 +3988,14 @@ impl VulkanRenderer {
             .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
             .load_op(vk::AttachmentLoadOp::LOAD)
             .store_op(vk::AttachmentStoreOp::STORE);
+        let area_width = bound.iter().flatten().map(|target| target.pitch).min().unwrap_or(target_key.pitch);
+        let pass_key = (bound, bus.registers().get(reg::RB_DEPTH_INFO) & 0xFFF);
+        if self.pass != Some(pass_key) {
+            // Closes the pass's query too
+            self.end_pass();
+        }
         let device = self.context.vk();
         let command = self.command;
-        let pass_key = (bound, bus.registers().get(reg::RB_DEPTH_INFO) & 0xFFF);
         // PA_SU_POINT_SIZE: half the point's height (bits 0-15) and width (16-31), 12.4 fixed
         // point (a2xx rnndb); points are drawn square, as wide as the register says
         let point_size = ((bus.registers().get(PA_SU_POINT_SIZE) >> 16) as f32 / 16.0 * 2.0).max(1.0);
@@ -3864,7 +4022,9 @@ impl VulkanRenderer {
                         .render_area(vk::Rect2D {
                             offset: vk::Offset2D::default(),
                             extent: vk::Extent2D {
-                                width: target_key.pitch,
+                                // Within every attachment: a second target of half the pitch
+                                // (Fable II, 640 beside 1280) made the area larger than it
+                                width: area_width,
                                 height: TARGET_HEIGHT,
                             },
                         })
@@ -3873,6 +4033,16 @@ impl VulkanRenderer {
                         .depth_attachment(&depth_attachment),
                 );
                 self.pass = Some(pass_key);
+                self.passes_begun[0] += 1;
+            }
+            if self.counting_samples && !self.slot.query_open {
+                let flags = if self.context.device.precise_occlusion {
+                    vk::QueryControlFlags::PRECISE
+                } else {
+                    vk::QueryControlFlags::empty()
+                };
+                device.cmd_begin_query(command, self.slot.query_pool, self.slot.queries_ended, flags);
+                self.slot.query_open = true;
             }
             device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline);
             // Set 0 (two buffers) when the constant block moved; set 1 (the textures) only
@@ -4126,7 +4296,7 @@ impl VulkanRenderer {
         let pending = std::mem::take(&mut self.exports_pending);
         self.export_waits += 1;
         self.end_pass();
-        self.finish()?;
+        self.finish_for("memory exports")?;
         for (pointer, bytes) in pending {
             // SAFETY: the finished submissions wrote these regions of upload buffers not
             // reused since (collected before any reuse: `reserve`, `settle_exports`)
@@ -4151,12 +4321,12 @@ impl VulkanRenderer {
     /// The data (eMn) is the element, in that format.
     fn apply_memory_exports(&mut self, bus: &mut dyn GpuBus, region: &[u8]) {
         // Debugging (env FREY_NO_MEMEXPORT): the records are dropped, memory left as it was
-        if std::env::var("FREY_NO_MEMEXPORT").is_ok() {
+        if debug().no_memexport {
             return;
         }
         const TWO_23: f32 = 8_388_608.0;
         // Debugging (env FREY_LOG_MEMEXPORT_RANGES): the memory each batch of records wrote
-        let debug_ranges = std::env::var("FREY_LOG_MEMEXPORT_RANGES").is_ok();
+        let debug_ranges = debug().log_memexport_ranges;
         let mut ranges: std::collections::BTreeMap<(u32, u32), (u32, u32, u32)> = Default::default();
         let word = |at: usize| u32::from_le_bytes(region[at..at + 4].try_into().unwrap());
         let record_bytes = shader::MEMEXPORT_RECORD_WORDS as usize * 4;
@@ -4349,11 +4519,13 @@ impl VulkanRenderer {
                     .map_err(|e| e.to_string())?;
                 self.outputs_made[0] += 1;
                 self.clear_new_image(image.image);
+                self.resolved_writes += 1;
                 self.resolved.insert(
                     address,
                     Resolved {
                         image,
                         layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        version: self.resolved_writes,
                     },
                 );
             }
@@ -4384,10 +4556,7 @@ impl VulkanRenderer {
             self.resolves += 1;
             // Debugging (env FREY_WRITEBACK_MAX=<texels>): a larger limit, to see whether the
             // CPU reads a resolve kept on the GPU
-            let limit = std::env::var("FREY_WRITEBACK_MAX")
-                .ok()
-                .and_then(|t| t.parse().ok())
-                .unwrap_or(WRITEBACK_MAX_TEXELS);
+            let limit = debug().writeback_max.unwrap_or(WRITEBACK_MAX_TEXELS);
             if band.is_none() && width * height <= limit {
                 self.record_writeback(address, width, height, info)?;
             } else {
@@ -4690,11 +4859,13 @@ impl VulkanRenderer {
                 .map_err(|e| e.to_string())?;
             self.outputs_made[1] += 1;
             self.clear_new_image(image.image);
+            self.resolved_writes += 1;
             self.resolved.insert(
                 address,
                 Resolved {
                     image,
                     layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    version: self.resolved_writes,
                 },
             );
         }
@@ -4702,7 +4873,9 @@ impl VulkanRenderer {
         let staging = self.pooled_buffer(size)?;
         let command = self.command;
         let device = self.context.vk();
+        self.resolved_writes += 1;
         let resolved = self.resolved.get_mut(&address).expect("inserted");
+        resolved.version = self.resolved_writes;
         let copy = vk::BufferImageCopy::default()
             .image_offset(vk::Offset3D {
                 x: source_x as i32,
@@ -4770,6 +4943,111 @@ impl VulkanRenderer {
 
     /// Records a copy of the front buffer (the resolve at `base`) into
     /// the host-visible present buffer, so the frame is readable after this submission.
+    /// Follows the host's window (`present::window`): a new or gone window makes or drops
+    /// the presenter; a stale swapchain (resize, rotation) is made again.
+    fn update_presenter(&mut self, front_buffer: u32) {
+        let (changes, window) = crate::present::window();
+        if changes != self.window_changes {
+            self.window_changes = changes;
+            self.end_pass();
+            if let Some(mut presenter) = self.presenter.take() {
+                presenter.destroy(&self.context.device);
+            }
+            self.presenter =
+                window.and_then(|window| crate::present::Presenter::new(&self.context.device, window));
+            crate::present::set_active(changes, self.presenter.is_some());
+            if let Some(presenter) = &self.presenter {
+                self.log.push(format!(
+                    "presenting through a swapchain of {} images, {}x{}",
+                    presenter.images.len(),
+                    presenter.extent.width,
+                    presenter.extent.height
+                ));
+            }
+        }
+        let size = self
+            .resolved
+            .get(&frey_gpu::bus::physical_address(front_buffer))
+            .map(|r| vk::Extent2D { width: r.image.width, height: r.image.height });
+        if let Some(presenter) = self.presenter.as_mut().filter(|p| p.stale) {
+            let fallback = size.unwrap_or(vk::Extent2D { width: 1280, height: 720 });
+            presenter.remake(&self.context.device, fallback);
+        }
+    }
+
+    /// Blits the front buffer into the next swapchain image; the next submission presents it.
+    /// False when there is no presenter or nothing to show (the frame is not presented).
+    fn present_front_buffer(&mut self, base: u32) -> bool {
+        if base == 0 || self.present_pending.is_some() {
+            return false;
+        }
+        let address = frey_gpu::bus::physical_address(base);
+        let Some(resolved) = self.resolved.get(&address) else {
+            return false;
+        };
+        if resolved.layout == vk::ImageLayout::UNDEFINED {
+            return false;
+        }
+        let Some(presenter) = self.presenter.as_mut().filter(|p| !p.stale) else {
+            return false;
+        };
+        let Some(pending) = presenter.acquire(&self.context.device) else {
+            return false;
+        };
+        let (target, extent) = (presenter.images[pending.index as usize], presenter.extent);
+        self.end_pass();
+        let (device, command) = (self.context.vk(), self.command);
+        let resolved = self.resolved.get_mut(&address).expect("found");
+        let (width, height) = (resolved.image.width, resolved.image.height);
+        image_barrier(
+            device,
+            command,
+            resolved.image.image,
+            resolved.image.aspect,
+            resolved.layout,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+        );
+        resolved.layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+        let source = resolved.image.image;
+        image_barrier(
+            device,
+            command,
+            target,
+            vk::ImageAspectFlags::COLOR,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        );
+        let corner = |x: u32, y: u32| vk::Offset3D { x: x as i32, y: y as i32, z: 1 };
+        let blit = vk::ImageBlit::default()
+            .src_subresource(layers(vk::ImageAspectFlags::COLOR))
+            .src_offsets([vk::Offset3D::default(), corner(width, height)])
+            .dst_subresource(layers(vk::ImageAspectFlags::COLOR))
+            .dst_offsets([vk::Offset3D::default(), corner(extent.width, extent.height)]);
+        // SAFETY: both images in the layouts just set; the swapchain image is ours until the
+        // present this submission signals
+        unsafe {
+            device.cmd_blit_image(
+                command,
+                source,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                target,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[blit],
+                vk::Filter::LINEAR,
+            )
+        };
+        image_barrier(
+            device,
+            command,
+            target,
+            vk::ImageAspectFlags::COLOR,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::ImageLayout::PRESENT_SRC_KHR,
+        );
+        self.present_pending = Some(pending);
+        true
+    }
+
     fn copy_front_buffer(&mut self, _bus: &mut dyn GpuBus, base: u32) {
         if base == 0 {
             return;
@@ -5009,24 +5287,36 @@ impl Renderer for VulkanRenderer {
                 self.log.push(format!("memory export at idle: {error}"));
             }
         }
-        let pending = !self.slot.sample_events.is_empty()
-            || self.in_flight.iter().any(|flight| !flight.slot.sample_events.is_empty());
-        if pending {
-            // The title polls memory for these counts and sends nothing until they arrive
-            if let Err(error) = self.finish() {
-                self.log.push(format!("sample count finish: {error}"));
+        if !self.slot.sample_events.is_empty() {
+            // The title may poll memory for these counts and send nothing until they arrive:
+            // their work goes to the GPU now
+            if debug().sample_wait {
+                if let Err(error) = self.finish_for("sample counts") {
+                    self.log.push(format!("sample count finish: {error}"));
+                }
+            } else if let Err(error) = self.flush() {
+                self.log.push(format!("sample count flush: {error}"));
             }
         }
+        // Not waited for: the thread looks again while they are pending (`results_pending`)
+        // and handles new packets meanwhile (waiting here held up every empty ring, 12 % of
+        // the NFS race's GPU thread)
+        self.poll();
         if !self.sample_writes.is_empty() {
             self.write_back(bus);
         }
     }
 
+    fn results_pending(&self) -> bool {
+        !self.slot.sample_events.is_empty()
+            || self.in_flight.iter().any(|flight| !flight.slot.sample_events.is_empty())
+    }
+
     fn sample_count(&mut self, bus: &mut dyn GpuBus, address: u32) -> bool {
         // RB_SURFACE_INFO MSAA_SAMPLES (bits 16-17): 1, 2 or 4 samples a pixel
         self.query_scale = 1 << ((bus.registers().get(reg::RB_SURFACE_INFO) >> 16) & 3).min(2);
-        self.end_pass();
         self.close_query();
+        self.sample_events += 1;
         self.slot.sample_events.push((address, self.slot.queries_ended));
         if debug().log_samples {
             eprintln!(
@@ -5044,7 +5334,7 @@ impl Renderer for VulkanRenderer {
             if let Err(error) = self.flush() {
                 self.log.push(format!("sample count flush: {error}"));
             }
-        } else {
+        } else if self.pass.is_some() {
             self.open_query();
         }
         true
@@ -5110,11 +5400,15 @@ impl Renderer for VulkanRenderer {
 
     fn frame_end(&mut self, bus: &mut dyn GpuBus, front_buffer: u32) {
         self.frames += 1;
+        self.pipeline_cache.save(&self.context.device, false);
+        self.update_presenter(front_buffer);
+        if !self.present_front_buffer(front_buffer) && !crate::present::active() {
+            self.copy_front_buffer(bus, front_buffer);
+        }
         // The title may read exported memory once the frame's commands are done
         if let Err(error) = self.settle_exports(bus) {
             self.log.push(format!("memory export at frame end: {error}"));
         }
-        self.copy_front_buffer(bus, front_buffer);
         let _ = self.flush();
         self.poll();
         self.write_back(bus);
@@ -5199,11 +5493,35 @@ impl Renderer for VulkanRenderer {
             self.flush_sites,
             self.shaders.len(),
             self.pipelines.len()
+        ) + &self.presenter.as_ref().map_or(String::new(), |presenter| {
+            format!(
+                "\n  swapchain: {} frames presented, {} dropped (no free image), made {} times",
+                presenter.presented, presenter.dropped, presenter.remakes
+            )
+        }) + &format!(
+            "\n  rendering passes begun: {} for draws, {} for copies by drawing; {} sample count events",
+            self.passes_begun[0], self.passes_begun[1], self.sample_events
         ) + &format!(
-            "\n  GPU wait at submissions: {:.1} ms total, {:.1} ms longest; waits for memory exports: {}",
+            "\n  pipelines created in {:.1} ms (longest {:.2} ms); pipeline cache loaded {} KiB; shaders translated in {:.1} ms (longest {:.2} ms)",
+            self.pipeline_nanos.0 as f64 / 1e6,
+            self.pipeline_nanos.1 as f64 / 1e6,
+            self.pipeline_cache.loaded_bytes / 1024,
+            self.shader_nanos.0 as f64 / 1e6,
+            self.shader_nanos.1 as f64 / 1e6
+        ) + &format!(
+            "\n  GPU wait at submissions: {:.1} ms total, {:.1} ms longest; waits for memory exports: {}; by reason: {}",
             self.gpu_wait_micros.0 as f64 / 1e3,
             self.gpu_wait_micros.1 as f64 / 1e3,
-            self.export_waits
+            self.export_waits,
+            {
+                let mut reasons: Vec<_> = self.wait_by_reason.iter().collect();
+                reasons.sort_by_key(|(_, micros)| std::cmp::Reverse(**micros));
+                reasons
+                    .iter()
+                    .map(|(reason, micros)| format!("{reason} {:.1} ms", **micros as f64 / 1e3))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
         ) + &format!(
             "\n  draws with the previous constants: {}, without a new descriptor binding: {}; resolve outputs made: {} colour, {} depth; draws prepared again: {}",
             self.constants_reused, self.binds_skipped, self.outputs_made[0], self.outputs_made[1], self.draws_restarted
@@ -5279,6 +5597,11 @@ impl Drop for VulkanRenderer {
         for fence in std::mem::take(&mut self.spare_fences) {
             // SAFETY: as above
             unsafe { self.context.vk().destroy_fence(fence, None) };
+        }
+        self.pipeline_cache.destroy(&self.context.device);
+        if let Some(mut presenter) = self.presenter.take() {
+            presenter.destroy(&self.context.device);
+            crate::present::set_active(self.window_changes, false);
         }
         let device = self.context.vk();
         // SAFETY: the GPU is idle (flush waited); everything here is ours

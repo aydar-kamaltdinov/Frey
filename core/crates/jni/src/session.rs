@@ -170,6 +170,15 @@ impl Session {
 
     fn show_new_frame(&mut self) {
         let swaps = self.system.kernel.graphics.swaps_requested;
+        // The renderer presents into the window itself (or has not tried it yet): no frame
+        // is read back and copied here
+        if !frey_vulkan::present::cpu_path_allowed() {
+            if swaps != self.shown_swaps {
+                self.shown_swaps = swaps;
+                self.frames_shown += 1;
+            }
+            return;
+        }
         if swaps == self.shown_swaps || self.lock_display().is_none() {
             return;
         }
@@ -402,7 +411,7 @@ impl Session {
             if let Some(renderer) = &processor.renderer {
                 lines.push(renderer.report());
             }
-            for (warning, count) in &processor.warnings {
+            for (warning, count) in processor.warning_list() {
                 lines.push(format!("missing {count} x {warning}"));
             }
         }

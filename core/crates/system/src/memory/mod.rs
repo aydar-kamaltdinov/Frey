@@ -22,8 +22,40 @@ use self::map::*;
 /// Page table entry: physical page number + 1 (0 = unmapped)
 type PageEntry = u32;
 
+/// The physical bytes: a host allocation, or with fastmem the shared memory object every
+/// guest view maps (`frey_cpu::fastmem`), which `PageState` keeps alive
+enum Physical {
+    Owned(Vec<u8>),
+    Shared(*mut u8),
+}
+
+impl std::ops::Deref for Physical {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            // SAFETY: the shared object's own mapping, PHYSICAL_SIZE bytes, lives as long as
+            // the PageState holding it, which the GuestMemory holding this keeps
+            Self::Shared(bytes) => unsafe { std::slice::from_raw_parts(*bytes, PHYSICAL_SIZE) },
+        }
+    }
+}
+
+impl std::ops::DerefMut for Physical {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            // SAFETY: as in deref
+            Self::Shared(bytes) => unsafe { std::slice::from_raw_parts_mut(*bytes, PHYSICAL_SIZE) },
+        }
+    }
+}
+
+// SAFETY: the shared mapping is process-wide memory, used as the Vec would be
+unsafe impl Send for Physical {}
+
 pub struct GuestMemory {
-    physical: Vec<u8>,
+    physical: Physical,
     /// Debugging: a physical word whose writes are recorded (env `FREY_WATCH`, hex)
     pub watch: Option<u32>,
     /// Recorded writes to the watched word: (by GPU, value)
@@ -56,8 +88,13 @@ impl Default for GuestMemory {
 
 impl GuestMemory {
     pub fn new() -> Self {
+        let pages_state = Arc::new(PageState::new(frey_cpu::fastmem::Fastmem::new(PHYSICAL_SIZE)));
+        let physical = match pages_state.fastmem_physical() {
+            Some(shared) => Physical::Shared(shared),
+            None => Physical::Owned(vec![0; PHYSICAL_SIZE]),
+        };
         let mut memory = Self {
-            physical: vec![0; PHYSICAL_SIZE],
+            physical,
             watch: std::env::var("FREY_WATCH")
                 .ok()
                 .and_then(|text| u32::from_str_radix(text.trim_start_matches("0x"), 16).ok()),
@@ -69,7 +106,7 @@ impl GuestMemory {
             pages: vec![0; PAGE_COUNT],
             physical_used: vec![false; PHYSICAL_PAGE_COUNT],
             next_physical: 0,
-            pages_state: Arc::default(),
+            pages_state,
             xma: Default::default(),
         };
         // The physical windows translate arithmetically; their page table entries serve only
@@ -105,7 +142,7 @@ impl GuestMemory {
     /// `<path>.pages` and the GPU register file to `<path>.regs` (big-endian words), for offline
     /// searches of guest data.
     pub fn dump(&self, path: &str) -> std::io::Result<()> {
-        std::fs::write(format!("{path}.mem"), &self.physical)?;
+        std::fs::write(format!("{path}.mem"), &*self.physical)?;
         let table: Vec<u8> = self.pages.iter().flat_map(|entry| entry.to_be_bytes()).collect();
         std::fs::write(format!("{path}.pages"), table)?;
         let registers = self.gpu_registers.range(0, frey_gpu::registers::REGISTER_COUNT as u32);
@@ -231,12 +268,27 @@ impl GuestMemory {
             return Ok(());
         }
         let physical = self.allocate_physical(unmapped.len()).ok_or(fault)?;
+        // Fastmem views by runs of consecutive pages on consecutive frames (one mapping each)
+        let mut run: Option<(usize, usize, usize)> = None;
         for (index, page) in unmapped.into_iter().enumerate() {
             let frame = physical + index;
             self.pages[page] = frame as PageEntry + 1;
             self.touch_pages(frame..frame + 1);
             let start = frame << PAGE_SHIFT;
             self.physical[start..start + PAGE_SIZE as usize].fill(0);
+            run = match run {
+                Some((first, first_frame, count)) if first + count == page && first_frame + count == frame => {
+                    Some((first, first_frame, count + 1))
+                }
+                Some((first, first_frame, count)) => {
+                    self.pages_state.map_virtual(first, first_frame, count);
+                    Some((page, frame, 1))
+                }
+                None => Some((page, frame, 1)),
+            };
+        }
+        if let Some((first, first_frame, count)) = run {
+            self.pages_state.map_virtual(first, first_frame, count);
         }
         Ok(())
     }
@@ -251,6 +303,7 @@ impl GuestMemory {
                 self.touch_pages(frame as usize..frame as usize + 1);
                 self.physical_used[frame as usize] = false;
                 self.next_physical = self.next_physical.min(frame as usize);
+                self.pages_state.unmap_virtual(page, frame as usize);
             }
             self.pages[page] = 0;
         }
@@ -377,6 +430,12 @@ impl GpuBus for GuestMemory {
         let start = gpu_address(physical);
         let end = (start + length.max(1) as usize).min(PHYSICAL_SIZE);
         self.pages_state.take_dirty(start, end)
+    }
+
+    fn range_version(&self, physical: u32, length: u32) -> Option<u32> {
+        let start = gpu_address(physical).min(PHYSICAL_SIZE);
+        let end = (start + length.max(1) as usize).min(PHYSICAL_SIZE);
+        Some(if end > start { self.pages_state.range_version(start, end) } else { 0 })
     }
 
     fn write_bytes(&mut self, physical: u32, data: &[u8]) {
@@ -516,6 +575,7 @@ impl Memory for GuestMemory {
             pages: self.pages.as_ptr(),
             physical: self.physical.as_mut_ptr(),
             code_pages: self.pages_state.flags_pointer(),
+            fastmem: self.pages_state.fastmem_base(),
         })
     }
 

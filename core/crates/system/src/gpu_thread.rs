@@ -29,6 +29,9 @@ use crate::memory::GpuView;
 
 /// A wait packet whose wake-up source is not known (none expected): looked at again after this
 const UNKNOWN_WAIT_POLL: Duration = Duration::from_millis(1);
+/// How soon the thread looks again for GPU results the title may poll for (sample counts)
+/// while it has nothing else to do: the renderer delivers them without blocking the thread
+const RESULT_POLL: Duration = Duration::from_micros(200);
 
 /// Whether runs should use the GPU thread: env `FREY_GPU_THREAD` 1 / 0, else on in the
 /// Android app (speed) and off on the desktop (repeatable runs for debugging)
@@ -97,9 +100,10 @@ impl GpuThread {
                 let mut consumed = 0u64;
                 while !published.stop.load(Ordering::Acquire) {
                     let began = std::time::Instant::now();
-                    let (progress, waiting_on) = {
+                    let (progress, waiting_on, results_pending) = {
                         let mut processor = processor.lock().unwrap_or_else(|e| e.into_inner());
                         let progress = processor.process(&mut view);
+                        let results_pending = processor.results_pending();
                         let waiting_on = processor.waiting_on.map(|wait| (wait.memory, wait.address));
                         let raised = processor.take_interrupts();
                         // Packets done: fences and read pointers moved, a polling CPU thread
@@ -152,7 +156,7 @@ impl GpuThread {
                                 }
                             }
                         }
-                        (progress, waiting_on)
+                        (progress, waiting_on, results_pending)
                     };
                     published
                         .busy_nanos
@@ -179,6 +183,7 @@ impl GpuThread {
                     }
                     let slept = std::time::Instant::now();
                     match (progress, waiting_on) {
+                        _ if results_pending => std::thread::park_timeout(RESULT_POLL),
                         (Progress::Idle, _) | (Progress::Waiting, Some(_)) => std::thread::park(),
                         // A wait without a known source (none expected): looked at again soon
                         (Progress::Waiting, None) => std::thread::park_timeout(UNKNOWN_WAIT_POLL),

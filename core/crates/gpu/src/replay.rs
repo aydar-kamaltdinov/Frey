@@ -205,6 +205,10 @@ impl GpuBus for RecordingBus<'_> {
         self.inner.take_dirty(physical, length)
     }
 
+    fn range_version(&self, physical: u32, length: u32) -> Option<u32> {
+        self.inner.range_version(physical, length)
+    }
+
     fn write_bytes(&mut self, physical: u32, data: &[u8]) {
         self.inner.write_bytes(physical, data);
     }
@@ -259,6 +263,10 @@ impl Renderer for RecordingRenderer {
 
     fn idle(&mut self, bus: &mut dyn GpuBus) {
         self.inner.idle(bus)
+    }
+
+    fn results_pending(&self) -> bool {
+        self.inner.results_pending()
     }
 
     fn sample_count(&mut self, bus: &mut dyn GpuBus, address: u32) -> bool {

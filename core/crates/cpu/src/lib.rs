@@ -7,6 +7,7 @@
 //! - [`interpreter`]: executes table rows; rows without an implementation stop with
 //!   `Exit::Unimplemented` naming the mnemonic.
 
+pub mod fastmem;
 pub mod interpreter;
 pub mod isa;
 pub mod jit;

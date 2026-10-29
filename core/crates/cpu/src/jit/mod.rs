@@ -39,6 +39,8 @@ pub struct Context<M: Memory> {
     stop_chaining: u64,
     /// 16 bytes generated code stores a vector through (an element store picks its word)
     scratch: [u64; 2],
+    /// The fastmem base (`FastTables::fastmem`), null without
+    fastmem: *mut u8,
     state: *mut ThreadState,
     memory: *mut M,
     exit: Option<Exit>,
@@ -74,6 +76,10 @@ const _: () = {
     assert!(
         std::mem::offset_of!(Context<crate::memory::FlatMemory>, scratch)
             == translate::CONTEXT_SCRATCH as usize
+    );
+    assert!(
+        std::mem::offset_of!(Context<crate::memory::FlatMemory>, fastmem)
+            == translate::CONTEXT_FASTMEM as usize
     );
 };
 
@@ -274,6 +280,12 @@ pub struct JitStatistics {
     pub code_bytes: u64,
     /// Blocks dropped because guest code changed (or the code memory filled)
     pub flushes: u64,
+    /// Host instructions on blocks' main paths, in memory access fast paths, and the accesses
+    pub main_words: u64,
+    pub memory_words: u64,
+    pub memory_accesses: u64,
+    /// Fastmem accesses patched to branch to their slow paths (`FaultSites`)
+    pub hot_accesses: u64,
 }
 
 pub struct Jit<M: Memory> {
@@ -288,6 +300,8 @@ pub struct Jit<M: Memory> {
     epoch: u64,
     statistics: JitStatistics,
     profile: bool,
+    /// Fastmem accesses of the generated code and their slow paths (the fault handler's)
+    fault_sites: Box<crate::fastmem::FaultSites>,
     /// Debugging (env `FREY_JIT_MAP=<file>`): a line per compiled block, "host address,
     /// bytes, guest pc, offset in <file>.code" in hex, and "flush" when the code memory was
     /// reused; the block's instructions go to <file>.code. Host profiler samples of generated
@@ -356,6 +370,7 @@ impl<M: Memory> Jit<M> {
             .into_boxed_slice(),
             epoch: 0,
             statistics: JitStatistics::default(),
+            fault_sites: Default::default(),
             profile: std::env::var("FREY_JIT_PROFILE").is_ok_and(|value| value == "1"),
             map: std::env::var("FREY_JIT_MAP")
                 .ok()
@@ -382,6 +397,16 @@ impl<M: Memory> Jit<M> {
         self.statistics
     }
 
+    /// Fastmem accesses that keep faulting branch to their slow paths from now on
+    fn patch_hot_accesses(&mut self) {
+        let Some(code) = &mut self.code else { return };
+        for (access, resume) in self.fault_sites.take_hot() {
+            let offset = (resume as isize - access as isize) / arm64::INSTRUCTION_BYTES as isize;
+            code.patch_instruction(access as *const u8, arm64::b(offset as i32));
+            self.statistics.hot_accesses += 1;
+        }
+    }
+
     fn flush(&mut self) {
         for page in self.filled.drain(..) {
             self.blocks[page as usize] = None;
@@ -389,6 +414,7 @@ impl<M: Memory> Jit<M> {
         if let Some(code) = &mut self.code {
             code.clear();
         }
+        self.fault_sites.clear();
         self.lookup.fill(Lookup {
             pc: EMPTY_PC,
             entry: None,
@@ -426,7 +452,13 @@ impl<M: Memory> Jit<M> {
         };
     }
 
-    fn compile(&mut self, pc: u32, memory: &mut M, fast: bool) -> Option<BlockFunction<M>> {
+    fn compile(
+        &mut self,
+        pc: u32,
+        memory: &mut M,
+        fast: bool,
+        fastmem: bool,
+    ) -> Option<BlockFunction<M>> {
         if let Some((low, high)) = jit_range() {
             if pc < low || pc >= high {
                 return None;
@@ -461,6 +493,7 @@ impl<M: Memory> Jit<M> {
                 },
                 helpers,
                 fast,
+                fastmem,
                 &linked,
             )?;
             let bytes = attempt.code.len() * arm64::INSTRUCTION_BYTES;
@@ -475,12 +508,19 @@ impl<M: Memory> Jit<M> {
         // The block stays inside its page: one mark covers it
         memory.watch_code(pc);
         let entry = self.code.as_mut()?.append(&translation.code)?;
+        for &(access, resume) in &translation.fault_sites {
+            let at = |index: usize| entry as usize + index * arm64::INSTRUCTION_BYTES;
+            self.fault_sites.add(at(access), at(resume));
+        }
         if let Some(map) = &mut self.map {
             map.block(entry as usize, pc, &translation.code);
         }
         self.statistics.blocks += 1;
         self.statistics.guest_instructions += translation.instructions as u64;
         self.statistics.code_bytes += bytes as u64;
+        self.statistics.main_words += translation.main_words as u64;
+        self.statistics.memory_words += translation.memory_words as u64;
+        self.statistics.memory_accesses += translation.memory_accesses as u64;
         // SAFETY: the translator emitted a function with the BlockFunction signature
         let entry: BlockFunction<M> = unsafe { std::mem::transmute(entry) };
         self.insert(pc, entry);
@@ -505,7 +545,12 @@ impl<M: Memory> Jit<M> {
             pages: std::ptr::null(),
             physical: std::ptr::null_mut(),
             code_pages: std::ptr::null(),
+            fastmem: std::ptr::null_mut(),
         });
+        let fastmem = !tables.fastmem.is_null();
+        if fastmem {
+            crate::fastmem::set_active_sites(&*self.fault_sites);
+        }
         let start = state.retired_instructions;
         loop {
             let steps = state.retired_instructions - start;
@@ -526,7 +571,7 @@ impl<M: Memory> Jit<M> {
             let pc = state.pc;
             let entry = match self.lookup(pc) {
                 Some(entry) => entry,
-                None => match self.compile(pc, memory, fast) {
+                None => match self.compile(pc, memory, fast, fastmem) {
                     Some(entry) => {
                         // Compiling marked a code page: maybe a new epoch, the block stays
                         self.epoch = memory.code_epoch();
@@ -553,6 +598,7 @@ impl<M: Memory> Jit<M> {
                 limit: start.saturating_add(budget),
                 stop_chaining: 0,
                 scratch: [0; 2],
+                fastmem: tables.fastmem,
                 state: state_pointer,
                 memory,
                 exit: None,
@@ -561,6 +607,9 @@ impl<M: Memory> Jit<M> {
             // SAFETY: the block was generated for this state layout and memory type; the
             // context outlives the call and nothing else touches the state or memory meanwhile
             let result = unsafe { entry(state_pointer, &mut context) };
+            if fastmem && self.fault_sites.has_hot() {
+                self.patch_hot_accesses();
+            }
             if result != 0 {
                 return (state.retired_instructions - start, context.exit.take());
             }

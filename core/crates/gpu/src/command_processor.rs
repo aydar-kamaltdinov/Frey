@@ -142,6 +142,14 @@ impl std::fmt::Display for WaitState {
     }
 }
 
+/// Adds one to `counts[index]`, growing the counts to it
+fn count_at(counts: &mut Vec<u64>, index: usize) {
+    if counts.len() <= index {
+        counts.resize(index + 1, 0);
+    }
+    counts[index] += 1;
+}
+
 #[derive(Default)]
 pub struct CommandProcessor {
     /// Executes draws (the Vulkan renderer); None counts and drops them
@@ -158,12 +166,20 @@ pub struct CommandProcessor {
     pub pixel_shader_hash: u64,
     /// Every distinct shader loaded so far, for listings: (pixel, words) by hash
     pub loaded_shaders: crate::fast_hash::FastMap<u64, (bool, Vec<u32>)>,
+    /// Shader words → their `shader_hash` name: titles switch shaders around almost every
+    /// draw, and the name (SipHash over a copy of the words, kept for the names dumps and notes
+    /// use) was computed each time
+    shader_names: crate::fast_hash::FastMap<Vec<u32>, u64>,
     /// CP interrupts raised since the last `take_interrupts`
     pub interrupts: Vec<u32>,
     pub statistics: Statistics,
     /// Each warning once (reason text)
     /// Missing features and dropped work, by reason, with how often each happened
+    /// (`warning_list` adds the ignored packets and events)
     pub warnings: BTreeMap<std::borrow::Cow<'static, str>, u64>,
+    /// Type-3 packets and EVENT_WRITE events without an effect, by number
+    ignored_packets: Vec<u64>,
+    ignored_events: Vec<u64>,
     /// Indirect buffers being executed when a wait stopped the processor: (base, size, next
     /// index), outermost first, the innermost last; execution resumes from the last
     indirect_stack: Vec<(u32, u32, u32)>,
@@ -252,6 +268,24 @@ impl CommandProcessor {
 
     /// Counts a gap or approximation; fixed reasons cost no allocation (some come thousands
     /// of times a second)
+    /// Every warning with its count: `warnings` and the ignored packets and events
+    pub fn warning_list(&self) -> Vec<(String, u64)> {
+        let mut list: Vec<(String, u64)> =
+            self.warnings.iter().map(|(reason, &count)| (reason.to_string(), count)).collect();
+        for (opcode, &count) in self.ignored_packets.iter().enumerate().filter(|(_, c)| **c > 0) {
+            let name = if opcode as u8 == VIZ_QUERY {
+                "pm4: VIZ_QUERY ignored (visibility query not emulated)".to_string()
+            } else {
+                format!("pm4: packet {opcode:#x} has no effect")
+            };
+            list.push((name, count));
+        }
+        for (event, &count) in self.ignored_events.iter().enumerate().filter(|(_, c)| **c > 0) {
+            list.push((format!("pm4: event write {event:#x} has no effect"), count));
+        }
+        list
+    }
+
     fn warn(&mut self, reason: impl Into<std::borrow::Cow<'static, str>>) {
         *self.warnings.entry(reason.into()).or_default() += 1;
     }
@@ -265,6 +299,11 @@ impl CommandProcessor {
         };
         !self.indirect_stack.is_empty()
             || bus.registers().get(CP_RB_WPTR) % ring.size_dwords.max(1) != self.read_pointer
+    }
+
+    /// The renderer still owes results the title may poll for (`Renderer::results_pending`)
+    pub fn results_pending(&self) -> bool {
+        self.renderer.as_ref().is_some_and(|renderer| renderer.results_pending())
     }
 
     pub fn process(&mut self, bus: &mut dyn GpuBus) -> Progress {
@@ -556,12 +595,10 @@ impl CommandProcessor {
             // processor satisfies by running in order
             ME_INIT | NOP | WAIT_FOR_IDLE | WAIT_UNTIL_READ => {}
             // Not emulated: named in the report (once a kind) so a missing effect shows up
-            VIZ_QUERY => self.warn(format!(
-                "pm4: VIZ_QUERY ignored (visibility query not emulated; first word {:08X})",
-                p(0, &payload) & !0xFF
-            )),
-            INVALIDATE_STATE | SET_SHADER_BASES | CONTEXT_UPDATE | SET_STATE => {
-                self.warn(format!("pm4: packet {opcode:#x} has no effect"))
+            // (counted by number: a string per packet cost a format and a map search on every
+            // one of millions of packets; `warning_list` names them)
+            VIZ_QUERY | INVALIDATE_STATE | SET_SHADER_BASES | CONTEXT_UPDATE | SET_STATE => {
+                count_at(&mut self.ignored_packets, opcode as usize & 0x7F);
             }
             INDIRECT_BUFFER | INDIRECT_BUFFER_PFD => {
                 let (base, size) = (p(0, &payload) & ADDRESS_MASK, p(1, &payload) & 0xF_FFFF);
@@ -613,10 +650,7 @@ impl CommandProcessor {
                 let value = bus.registers().get(p(0, &payload));
                 bus.write_physical(p(1, &payload) & ADDRESS_MASK, value);
             }
-            EVENT_WRITE => self.warn(format!(
-                "pm4: event write {:#x} has no effect",
-                p(0, &payload) & 0x3F
-            )),
+            EVENT_WRITE => count_at(&mut self.ignored_events, p(0, &payload) as usize & 0x3F),
             EVENT_WRITE_SHD => {
                 bus.write_physical(p(1, &payload) & ADDRESS_MASK, p(2, &payload));
             }
@@ -888,7 +922,14 @@ impl CommandProcessor {
         if !words.is_empty() && *current == words {
             return;
         }
-        let hash = crate::renderer::shader_hash(&words);
+        let hash = match self.shader_names.get(words.as_slice()) {
+            Some(&hash) => hash,
+            None => {
+                let hash = crate::renderer::shader_hash(&words);
+                self.shader_names.insert(words.clone(), hash);
+                hash
+            }
+        };
         if kind == SHADER_VERTEX || kind == SHADER_PIXEL {
             self.loaded_shaders
                 .entry(hash)

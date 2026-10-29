@@ -582,7 +582,8 @@ pub fn fmov_to_general(d: Reg, n: Reg) -> u32 {
     0x1E26_0000 | (n << 5) | d
 }
 
-fn b(offset: i32) -> u32 {
+/// B by `offset` instructions
+pub fn b(offset: i32) -> u32 {
     0x1400_0000 | ((offset as u32) & 0x03ff_ffff)
 }
 fn b_cond(condition: u32, offset: i32) -> u32 {
@@ -798,6 +799,11 @@ impl Assembler {
             Some(None) => {}
             None => self.code.push(word),
         }
+    }
+
+    /// Where `label` was bound (instruction index), once it is
+    pub fn position(&self, label: Label) -> Option<usize> {
+        self.labels[label.0]
     }
 
     pub fn label(&mut self) -> Label {

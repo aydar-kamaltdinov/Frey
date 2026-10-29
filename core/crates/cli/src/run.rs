@@ -979,17 +979,15 @@ fn run(arguments: &[String]) -> Result<()> {
     let log = &system.kernel.files.log;
     // FREY_FILE_LOG=<file>: every file request, not only the last ones
     if let Ok(path) = std::env::var("FREY_FILE_LOG") {
-        let _ = std::fs::write(&path, log.join("\n"));
+        let lines: Vec<&str> = log.iter().map(String::as_str).collect();
+        let _ = std::fs::write(&path, lines.join("\n"));
     }
-    println!("file requests: {}", log.len());
+    println!("file requests: {} (older ones dropped: {})", log.len(), log.dropped);
     for line in log.iter().rev().take(FILE_LOG_SHOWN).rev() {
         println!("  {line}");
     }
     // Saves: every content package call and write, wherever they are in the log
-    let saves: Vec<&String> = log
-        .iter()
-        .filter(|line| line.starts_with("content ") || line.starts_with("write "))
-        .collect();
+    let saves: Vec<&String> = log.saves.iter().collect();
     if !saves.is_empty() {
         println!("save requests: {}", saves.len());
         for line in saves.iter().take(FILE_LOG_SHOWN) {

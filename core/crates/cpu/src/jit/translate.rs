@@ -82,6 +82,8 @@ const PROLOGUE_INSTRUCTIONS: usize = 12;
 pub const PROLOGUE_BYTES: u32 = 4 * PROLOGUE_INSTRUCTIONS as u32;
 /// Entries of the lookup cache, log2 (a slot is 16 bytes: guest pc, entry)
 pub const LOOKUP_BITS: u32 = 16;
+/// The lookup slot's hash multiplier (2^32 / golden ratio)
+pub const LOOKUP_MULTIPLIER: u32 = 0x9E37_79B1;
 
 /// Offsets in `ThreadState` and the context.
 fn gpr(register: usize) -> u32 {
@@ -281,6 +283,8 @@ enum Slow {
         access: Access,
         pc: u32,
         index: usize,
+        /// The base register an update form writes back
+        update_register: usize,
         /// What the fast path knew before the access (`arm64::Assembler::snapshot`): the slow
         /// path reloads those registers after its call, so both ways into `join` keep it
         known: Vec<arm64::Known>,
@@ -503,7 +507,11 @@ impl Emitter<'_> {
     fn lookup_next(&mut self, miss: Label) {
         use host::*;
         self.emit(arm64::ldr_w(C, STATE, pc()));
-        self.emit(arm64::ubfx(false, VALUE, C, 2, LOOKUP_BITS));
+        // The slot as `Jit::lookup_slot` computes it: ((pc >> 2) * multiplier) >> (32 - bits)
+        self.asm.load_constant(false, D, u64::from(LOOKUP_MULTIPLIER));
+        self.emit(arm64::lsr(false, VALUE, C, 2));
+        self.emit(arm64::mul(false, VALUE, VALUE, D));
+        self.emit(arm64::lsr(false, VALUE, VALUE, 32 - LOOKUP_BITS));
         self.emit(arm64::add_reg(true, VALUE, LOOKUP, VALUE, 4));
         self.emit(arm64::ldr_x(D, VALUE, 0));
         self.emit(arm64::cmp_reg(true, D, C));
@@ -1406,6 +1414,7 @@ impl Emitter<'_> {
             access,
             pc,
             index,
+            update_register: ra(word),
             known,
         });
     }
@@ -1419,6 +1428,7 @@ impl Emitter<'_> {
                 access,
                 pc,
                 index,
+                update_register,
                 known,
             } => {
                 self.asm.bind(entry);
@@ -1430,7 +1440,23 @@ impl Emitter<'_> {
                     self.asm.load_constant(true, 4, pc as u64);
                     self.asm.load_constant(true, 5, index as u64);
                     self.call(self.helpers.write);
-                    self.asm.compare_zero_to(0, true, true, self.exit_one);
+                    // 1: the store failed
+                    self.emit(arm64::cmp_imm(true, 0, 1));
+                    self.asm.b_cond_to(cond::EQ, self.exit_one);
+                    // 2: it changed code: this instruction completes and the block ends here,
+                    // so nothing translated from the old code after it runs (an isync after
+                    // icbi ran the old tail)
+                    let resume = self.asm.label();
+                    self.asm.compare_zero_to(0, true, false, resume);
+                    if access.update {
+                        self.store_gpr(ADDRESS, update_register);
+                    }
+                    self.set_pc(pc.wrapping_add(4));
+                    self.emit(arm64::ldr_x(A, STATE, retired()));
+                    self.add_constant(true, A, A, index as i64 + 1);
+                    self.emit(arm64::str_x(A, STATE, retired()));
+                    self.asm.b_to(self.return_zero);
+                    self.asm.bind(resume);
                 } else {
                     // read(context, address, bytes, pc, index) -> (value, failed)
                     self.asm.load_constant(true, 3, pc as u64);

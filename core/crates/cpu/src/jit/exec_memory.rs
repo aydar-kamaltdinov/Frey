@@ -289,3 +289,10 @@ impl Drop for ExecMemory {
         }
     }
 }
+
+#[cfg(test)]
+impl ExecMemory {
+    pub(super) fn audit_exhaust(&mut self) {
+        self.used = self.capacity;
+    }
+}

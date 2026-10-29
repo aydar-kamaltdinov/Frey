@@ -327,6 +327,7 @@ fn load_reserved<M: Memory>(core: &mut Core<M>, word: u32, size: usize) -> ExecR
         address,
         size,
         value,
+        generation: crate::state::reservation_generation(),
     });
     core.set_gpr(rt(word), value);
     Ok(Flow::Next)
@@ -336,14 +337,23 @@ fn store_conditional<M: Memory>(core: &mut Core<M>, word: u32, size: usize) -> E
     let address = core.address(word, Address::Indexed);
     let value = core.gpr(rt(word));
     let stored = match core.state.reservation.take() {
-        Some(reservation) if reservation.address == address && reservation.size == size => {
+        Some(reservation)
+            if reservation.address == address
+                && reservation.size == size
+                && reservation.generation == crate::state::reservation_generation() =>
+        {
             let new = if size == 4 {
                 value & 0xFFFF_FFFF
             } else {
                 value
             };
-            core.memory
-                .compare_exchange(address, size, reservation.value, new)?
+            let stored = core
+                .memory
+                .compare_exchange(address, size, reservation.value, new)?;
+            if stored {
+                crate::state::lose_reservations();
+            }
+            stored
         }
         _ => false,
     };

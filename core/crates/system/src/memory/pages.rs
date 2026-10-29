@@ -5,7 +5,7 @@
 //! Generated code reads the flag bytes directly (`Memory::fast_tables`): a store to a flagged
 //! page takes the slow path, which lands in `PageState::written`.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use frey_gpu::bus::GpuBus;
@@ -22,10 +22,16 @@ pub const PAGE_WAKE: u8 = 1 << 2;
 pub struct PageState {
     /// Per physical page: PAGE_CODE, PAGE_GPU
     flags: Box<[AtomicU8]>,
-    /// GPU resource pages written since the renderer last looked (`GpuBus::take_dirty`)
-    gpu_dirty: Box<[AtomicBool]>,
+    /// Per GPU resource page: how many times it was written (wrapping)
+    gpu_versions: Box<[AtomicU32]>,
+    /// Per watched range (start, end): the pages' version the renderer's copy was made at.
+    /// Each range keeps its own: one texture's check no longer took a shared dirty flag
+    /// from another made from the same page
+    seen: std::sync::Mutex<std::collections::HashMap<(usize, usize), u32>>,
     /// Changes when a code page is written or remapped (`Memory::code_epoch`)
     code_epoch: AtomicU64,
+    /// The pages marked PAGE_CODE: a code write clears these, not every page's flags
+    code_pages: std::sync::Mutex<Vec<u32>>,
     /// The GPU thread, woken by writes to PAGE_WAKE pages
     gpu_thread: std::sync::OnceLock<std::thread::Thread>,
 }
@@ -34,10 +40,10 @@ impl Default for PageState {
     fn default() -> Self {
         Self {
             flags: (0..PHYSICAL_PAGE_COUNT).map(|_| AtomicU8::new(0)).collect(),
-            gpu_dirty: (0..PHYSICAL_PAGE_COUNT)
-                .map(|_| AtomicBool::new(false))
-                .collect(),
+            gpu_versions: (0..PHYSICAL_PAGE_COUNT).map(|_| AtomicU32::new(0)).collect(),
+            seen: Default::default(),
             code_epoch: AtomicU64::new(0),
+            code_pages: Default::default(),
             gpu_thread: std::sync::OnceLock::new(),
         }
     }
@@ -74,7 +80,9 @@ impl PageState {
     }
 
     pub fn mark_code(&self, page: usize) {
-        self.flags[page].fetch_or(PAGE_CODE, Ordering::Relaxed);
+        if self.flags[page].fetch_or(PAGE_CODE, Ordering::Relaxed) & PAGE_CODE == 0 {
+            self.code_pages.lock().unwrap_or_else(|p| p.into_inner()).push(page as u32);
+        }
     }
 
     /// Notes a write to physical bytes `start..start + length`: decoded code there is stale,
@@ -108,7 +116,7 @@ impl PageState {
                 }
             }
             if flags & PAGE_GPU != 0 {
-                self.gpu_dirty[page].store(true, Ordering::Relaxed);
+                self.gpu_versions[page].fetch_add(1, Ordering::AcqRel);
             }
         }
         if code {
@@ -119,31 +127,44 @@ impl PageState {
     /// Drops all code marks; the decode cache re-marks pages as it decodes them again.
     #[cold]
     fn code_changed(&self) {
-        for flags in self.flags.iter() {
-            flags.fetch_and(!PAGE_CODE, Ordering::Relaxed);
+        // Only the marked pages (a write to code walked all 131072 flags, 130 µs a write)
+        let pages = std::mem::take(&mut *self.code_pages.lock().unwrap_or_else(|p| p.into_inner()));
+        for page in pages {
+            self.flags[page as usize].fetch_and(!PAGE_CODE, Ordering::Relaxed);
         }
         self.code_epoch.fetch_add(1, Ordering::Release);
     }
 
-    /// `GpuBus::watch` on physical bytes `start..end`
-    pub fn watch(&self, start: usize, end: usize) {
-        for page in start >> PAGE_SHIFT..=(end - 1) >> PAGE_SHIFT {
-            self.flags[page].fetch_or(PAGE_GPU, Ordering::Relaxed);
-            self.gpu_dirty[page].store(false, Ordering::Relaxed);
-        }
+    /// The summed versions of the pages of `start..end`: changes with any write to them
+    fn range_version(&self, start: usize, end: usize) -> u32 {
+        (start >> PAGE_SHIFT..=(end - 1) >> PAGE_SHIFT)
+            .map(|page| self.gpu_versions[page].load(Ordering::Acquire))
+            .fold(0u32, u32::wrapping_add)
     }
 
-    /// `GpuBus::take_dirty` on physical bytes `start..end`
-    pub fn take_dirty(&self, start: usize, end: usize) -> bool {
-        let mut dirty = false;
-        // A plain load first: most pages are clean, and a swap on each (textures are checked at
-        // every bind) writes their cache lines for nothing
+    /// `GpuBus::watch` on physical bytes `start..end`: from now on writes there count, and
+    /// the range's copy is taken as current. Called before the copy is read, so a write
+    /// during or after the read shows up at the next `take_dirty`
+    pub fn watch(&self, start: usize, end: usize) {
         for page in start >> PAGE_SHIFT..=(end - 1) >> PAGE_SHIFT {
-            if self.gpu_dirty[page].load(Ordering::Relaxed) {
-                dirty |= self.gpu_dirty[page].swap(false, Ordering::Relaxed);
-            }
+            self.flags[page].fetch_or(PAGE_GPU, Ordering::AcqRel);
         }
-        dirty
+        let version = self.range_version(start, end);
+        self.seen.lock().unwrap_or_else(|p| p.into_inner()).insert((start, end), version);
+    }
+
+    /// `GpuBus::take_dirty` on physical bytes `start..end`: whether they were written since
+    /// this range's copy (another range of the same pages keeps its own answer)
+    pub fn take_dirty(&self, start: usize, end: usize) -> bool {
+        let version = self.range_version(start, end);
+        let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+        match seen.get_mut(&(start, end)) {
+            Some(seen) if *seen != version => {
+                *seen = version;
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -255,5 +276,32 @@ impl GpuBus for GpuView {
     fn take_dirty(&mut self, physical: u32, length: u32) -> bool {
         let (start, end) = self.span(super::gpu_address(physical), length.max(1) as usize);
         end > start && self.pages.take_dirty(start, end)
+    }
+}
+
+#[cfg(test)]
+mod audit_frey_benchmarks {
+    use super::*;
+    #[test]
+    #[ignore = "local microbenchmark, no guest game"]
+    fn audit_frey_bench_code_invalidation() {
+        const ROUNDS: usize = 200;
+        for code in [false, true] {
+            let pages = PageState::default();
+            let mut timings = Vec::new();
+            for _ in 0..5 {
+                let began = std::time::Instant::now();
+                for _ in 0..ROUNDS {
+                    if code {
+                        pages.mark_code(1);
+                    }
+                    pages.touch_pages(1..2);
+                    std::hint::black_box(pages.code_epoch());
+                }
+                timings.push(began.elapsed().as_secs_f64() * 1e6 / ROUNDS as f64);
+            }
+            timings.sort_by(f64::total_cmp);
+            eprintln!("AUDIT_CODE_WRITE marked={code} median_us_per_write={:.3} pages={PHYSICAL_PAGE_COUNT}", timings[2]);
+        }
     }
 }

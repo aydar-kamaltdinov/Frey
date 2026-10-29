@@ -35,6 +35,8 @@ const WAKE_CHECK_TURNS: u64 = 64;
 /// A turn that ends in a yield after at most this many instructions did no work (a
 /// `Sleep(0)` / spin-hint loop)
 const IDLE_TURN_INSTRUCTIONS: u64 = 256;
+/// The longest host sleep for a thread spinning on Sleep(0) alone
+const IDLE_WAIT_LIMIT: Duration = Duration::from_millis(1);
 /// How long a spinning thread is passed over while others can run (FILETIME ticks: 200 µs)
 const SPIN_BACKOFF_TICKS: u64 = 200 * TICKS_PER_MICROSECOND;
 /// FILETIME ticks per microsecond
@@ -435,9 +437,13 @@ impl System {
                             .map(|_| self.kernel.graphics.next_vblank),
                     ];
                     let nearest = events.into_iter().flatten().min().unwrap_or(u64::MAX);
+                    // At most IDLE_WAIT_LIMIT: Sleep(0) alone does not prove the thread only
+                    // waits (it may count or work between yields); with no event at all the
+                    // wait had no end but the GPU thread's next wake-up
                     let wait = Duration::from_micros(
                         nearest.saturating_sub(now) / TICKS_PER_MICROSECOND,
-                    );
+                    )
+                    .min(IDLE_WAIT_LIMIT);
                     // Until the nearest event, or the GPU thread's wake-up (finished packets,
                     // interrupts): what such a thread polls for
                     if !wait.is_zero() {
@@ -526,7 +532,10 @@ impl System {
                 0 => graphics::VBLANK_TICKS,
                 ticks => ticks,
             };
-            graphics.next_vblank = (graphics.next_vblank + period).max(now);
+            // The next vblank after now in the same phase: one interrupt for the vblanks a late
+            // turn missed (deadline = now fired a second one on the next turn)
+            let missed = (now - graphics.next_vblank) / period + 1;
+            graphics.next_vblank += missed * period;
         }
         if !graphics.pending.is_empty() && graphics.interrupt_event != 0 {
             objects::set_signal_state(&mut self.memory, graphics.interrupt_event, 1)?;
@@ -816,5 +825,38 @@ impl Drop for System {
     fn drop(&mut self) {
         self.memory.gpu_kick = None;
         self.kernel.graphics.gpu_thread = None;
+    }
+}
+
+
+#[cfg(test)]
+mod audit_deep {
+    use super::*;
+
+    fn empty_system() -> System {
+        System {
+            memory: GuestMemory::new(), data: Default::default(), image: Default::default(),
+            kernel: Default::default(), cpu: Jit::interpreter_only(), imports: Vec::new(),
+            import_by_site: Default::default(), retired_instructions: 0,
+            samples: Default::default(), wake_pending: false, turns: 0, yielded: false,
+            trace_import: None, thread_time: Default::default(), graphics_nanos: 0,
+            trace_after: None, trace_skip: Vec::new(), debug_prints: 0, traced: 0,
+            tracing_call: false,
+        }
+    }
+
+    #[test]
+    fn audit_deep_late_vblank_does_not_burst_next_turn() {
+        let mut system = empty_system();
+        let period = graphics::VBLANK_TICKS;
+        system.kernel.graphics.interrupt_callback = Some((0x1000, 0));
+        system.kernel.graphics.next_vblank = period;
+        let late = 5 * period + 100;
+        system.service_graphics(late).unwrap();
+        assert_eq!(system.kernel.graphics.pending.len(), 1);
+        eprintln!("late vblank: now={late}, next={}", system.kernel.graphics.next_vblank);
+        system.service_graphics(late + 1).unwrap();
+        eprintln!("100ns later: pending={}, next={}", system.kernel.graphics.pending.len(), system.kernel.graphics.next_vblank);
+        assert_eq!(system.kernel.graphics.pending.len(), 1, "Coalescing missed vblanks must advance to a future deadline");
     }
 }

@@ -82,6 +82,10 @@ impl FolderVolume {
     fn host_path(root: &std::path::Path, relative: &str) -> Result<PathBuf> {
         let mut current = root.to_path_buf();
         for component in path::components(relative) {
+            // A guest path stays beneath the volume: ".." opened host files next to it
+            if component == ".." {
+                return Err(Error::NotFound(relative.to_string()));
+            }
             let exact = current.join(component);
             if exact.exists() {
                 current = exact;
@@ -93,6 +97,11 @@ impl FolderVolume {
             current = found
                 .map(|entry| entry.path())
                 .ok_or_else(|| Error::NotFound(relative.to_string()))?;
+        }
+        // Symbolic links inside the volume pointing out of it are refused too
+        let (resolved, root) = (current.canonicalize()?, root.canonicalize()?);
+        if !resolved.starts_with(&root) {
+            return Err(Error::NotFound(relative.to_string()));
         }
         Ok(current)
     }
@@ -223,5 +232,24 @@ mod tests {
         assert_eq!(volume.open("movies/INTRO.WMV").unwrap().len(), 3);
         assert!(volume.entry("Movies").unwrap().unwrap().is_directory());
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod audit_frey_root {
+    use super::*;
+    #[test]
+    fn audit_frey_host_volume_cannot_open_parent_file() {
+        let base = std::env::temp_dir().join(format!("frey-audit-root-{}", std::process::id()));
+        let root = base.join("volume");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(base.join("outside.txt"), b"synthetic audit marker").unwrap();
+        let volume = FolderVolume::host(&root);
+        let escaped = volume.open("../outside.txt").is_ok();
+        std::fs::remove_dir_all(&base).unwrap();
+        assert!(
+            !escaped,
+            "guest volume paths must stay beneath their mounted root"
+        );
     }
 }

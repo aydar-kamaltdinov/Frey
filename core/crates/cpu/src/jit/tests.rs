@@ -735,3 +735,161 @@ fn scalar_instructions_match_the_interpreter() {
         }
     }
 }
+
+
+// Deep audit, second pass: synthetic programs only. These are intentionally red on 211d370.
+#[test]
+fn audit_deep_jit_self_modification_after_isync() {
+    let mut failures = Vec::new();
+    for fast in [false, true] {
+        let program = [
+            d_form(36, 4, 3, 0), // stw r4,0(r3)
+            x_form(0, 0, 3, 54, false), // dcbst 0,r3
+            0x7c00_04ac, // sync
+            x_form(0, 0, 3, 982, false), // icbi 0,r3
+            0x7c00_04ac, // sync
+            0x4c00_012c, // isync
+            d_form(14, 5, 0, 7), // overwritten with addi r5,0,9
+            SC,
+        ];
+        let mut results = Vec::new();
+        for native in [false, true] {
+            let mut memory = PagedMemory::new(fast);
+            memory.fill(CODE, &program.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<_>>());
+            let mut state = ThreadState { pc: CODE, ..Default::default() };
+            state.gpr[3] = (CODE + 24) as u64;
+            state.gpr[4] = d_form(14, 5, 0, 9) as u64;
+            let result = if native {
+                let mut jit = Jit::<PagedMemory>::new();
+                assert!(jit.enabled(), "Requires native AArch64 JIT");
+                jit.run(&mut state, &mut memory, 100)
+            } else { Interpreter::new().run(&mut state, &mut memory, 100) };
+            assert_eq!(memory.read_u32(CODE + 24).unwrap(), d_form(14, 5, 0, 9));
+            results.push(state.gpr[5]);
+            eprintln!("self modification fast={fast} native={native}: r5={} {result:?}", state.gpr[5]);
+        }
+        assert_eq!(results[0], 9);
+        if results[1] != results[0] { failures.push((fast, results)); }
+    }
+    assert!(failures.is_empty(), "JIT executed old instructions after isync: {failures:?}");
+}
+
+#[test]
+fn audit_deep_jit_msr_sf_change_within_run() {
+    let program = [
+        x_form(3, 0, 0, 178, false), // mtmsrd r3,0
+        0x4c00_012c, // isync
+        x_form(5, 4, 0, 266, true), // add. r5,r4,r0
+        SC,
+    ];
+    let mut results = Vec::new();
+    for native in [false, true] {
+        let mut memory = PagedMemory::new(true);
+        memory.fill(CODE, &program.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<_>>());
+        let mut state = ThreadState { pc: CODE, ..Default::default() };
+        state.gpr[3] = crate::state::msr::SF;
+        state.gpr[4] = 1 << 32;
+        let result = if native {
+            let mut jit = Jit::<PagedMemory>::new();
+            assert!(jit.enabled(), "Requires native AArch64 JIT");
+            jit.run(&mut state, &mut memory, 100)
+        } else { Interpreter::new().run(&mut state, &mut memory, 100) };
+        eprintln!("MSR change native={native}: msr={:x} r5={:x} cr0={} {result:?}", state.msr, state.gpr[5], state.cr >> 28);
+        assert!(state.sixty_four_bit());
+        assert_eq!(state.gpr[5], 1 << 32);
+        results.push(state.cr >> 28);
+    }
+    assert_eq!(results[0], crate::state::cr::GT);
+    assert_eq!(results[1], results[0], "JIT continued SF=0 translation after setting SF=1");
+}
+
+#[test]
+fn audit_deep_floating_add_honors_fpscr_rounding() {
+    // IBM Book I v2.02 4.6.5.1: 1 + 2^-53 is halfway between 1 and its next f64.
+    let program = [(63 << 26) | (3 << 21) | (1 << 16) | (2 << 11) | (21 << 1), SC];
+    let mut failures = Vec::new();
+    for native in [false, true] {
+        for mode in 0..4 {
+            let mut memory = PagedMemory::new(true);
+            memory.fill(CODE, &program.iter().flat_map(|w: &u32| w.to_be_bytes()).collect::<Vec<_>>());
+            let mut state = ThreadState { pc: CODE, fpscr: mode, ..Default::default() };
+            state.fpr[1] = 1.0;
+            state.fpr[2] = f64::from_bits(0x3ca0_0000_0000_0000);
+            let result = if native {
+                let mut jit = Jit::<PagedMemory>::new();
+                assert!(jit.enabled(), "Requires native AArch64 JIT");
+                jit.run(&mut state, &mut memory, 100)
+            } else { Interpreter::new().run(&mut state, &mut memory, 100) };
+            let expected = if mode == 2 { 0x3ff0_0000_0000_0001 } else { 0x3ff0_0000_0000_0000 };
+            eprintln!("fadd native={native} RN={mode} actual={:016x} expected={expected:016x} {result:?}", state.fpr[3].to_bits());
+            if state.fpr[3].to_bits() != expected { failures.push((native, mode)); }
+        }
+    }
+    assert!(failures.is_empty(), "FPSCR rounding failures: {failures:?}");
+}
+
+
+#[test]
+#[ignore = "Microbenchmark: run explicitly in release mode with one test thread"]
+fn audit_deep_bench_indirect_lookup_collision() {
+    use crate::memory::FlatMemory;
+    use std::time::Instant;
+    const BUDGET: u64 = 4_000_000;
+    for delta in [0x40000, 0x40004] {
+        let a = 0x1000;
+        let b = a + delta;
+        let mut memory = FlatMemory::new(0, 0x50000);
+        // Two equal two-instruction blocks, indirect tail calls through LR.
+        for (pc, reg) in [(a, 3), (b, 4)] {
+            memory.write_u32(pc, (31 << 26) | (reg << 21) | (8 << 16) | (467 << 1)).unwrap();
+            memory.write_u32(pc + 4, 0x4e80_0020).unwrap();
+        }
+        let mut jit = Jit::<FlatMemory>::new();
+        assert!(jit.enabled());
+        let mut state = ThreadState { pc: a, ..Default::default() };
+        state.gpr[3] = b as u64;
+        state.gpr[4] = a as u64;
+        jit.run(&mut state, &mut memory, 1000);
+        let before = jit.statistics();
+        let mut samples = Vec::new();
+        for _ in 0..7 {
+            let started = Instant::now();
+            let (ran, exit) = jit.run(&mut state, &mut memory, BUDGET);
+            samples.push(started.elapsed().as_nanos());
+            assert_eq!(ran, BUDGET);
+            assert_eq!(exit, None);
+        }
+        assert_eq!(jit.statistics().blocks, before.blocks);
+        samples.sort();
+        eprintln!("indirect lookup delta={delta:#x}, same_slot={}, median_ms={:.3}, ns_per_block={:.3}, blocks_compiled={}",
+            super::lookup_slot(a) == super::lookup_slot(b), samples[3] as f64 / 1e6,
+            samples[3] as f64 / (BUDGET / 2) as f64, before.blocks);
+    }
+}
+
+#[test]
+fn audit_frey_cache_rollover_rebuilds_direct_links() {
+    let mut memory = PagedMemory::new(false);
+    memory.fill(CODE, &[0x38, 0x60, 0x00, 0x07, 0x44, 0x00, 0x00, 0x02]);
+    let caller = CODE + PAGE;
+    let branch = 0x4800_0000 | ((CODE.wrapping_sub(caller + 4)) & 0x03FF_FFFC);
+    let mut body = 0x3860_0009u32.to_be_bytes().to_vec();
+    body.extend_from_slice(&branch.to_be_bytes());
+    memory.fill(caller, &body);
+    let mut jit = Jit::new();
+    assert!(jit.enabled(), "this regression requires native AArch64 JIT");
+    assert!(jit.compile(CODE, &mut memory, false).is_some());
+    jit.epoch = memory.code_epoch();
+    jit.code.as_mut().unwrap().audit_exhaust();
+    let mut state = ThreadState {
+        pc: caller,
+        ..ThreadState::default()
+    };
+    let (_, exit) = jit.run(&mut state, &mut memory, 32);
+    assert_eq!(jit.statistics.flushes, 1);
+    assert_eq!(
+        (state.gpr[3], exit),
+        (7, Some(crate::interpreter::Exit::SystemCall { level: 0 })),
+        "caller must reach the callee after code arena rollover"
+    );
+}

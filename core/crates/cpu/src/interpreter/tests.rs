@@ -245,3 +245,36 @@ fn unimplemented_rows_name_themselves() {
 fn exec_result_fits_two_registers() {
     assert!(std::mem::size_of::<super::ExecResult>() <= 16);
 }
+
+#[test]
+fn audit_frey_reservation_detects_another_threads_aba_write() {
+    let mut memory = FlatMemory::new(BASE, SIZE);
+    memory.write_u32(BASE, 0x7C60_2028).unwrap(); // lwarx r3,0,r4
+    memory.write_u32(BASE + 4, 0x7C60_212D).unwrap(); // stwcx. r3,0,r4
+    memory.write_u32(BASE + 0x100, 0x90C4_0000).unwrap(); // stw r6,0(r4)
+    memory.write_u32(DATA, 41).unwrap();
+    let mut interpreter = Interpreter::new();
+    let mut first = ThreadState {
+        pc: BASE,
+        ..ThreadState::default()
+    };
+    first.gpr[4] = DATA as u64;
+    assert_eq!(interpreter.step(&mut first, &mut memory), None);
+    let mut second = ThreadState {
+        pc: BASE + 0x100,
+        ..ThreadState::default()
+    };
+    second.gpr[4] = DATA as u64;
+    for value in [42, 41] {
+        second.pc = BASE + 0x100;
+        second.gpr[6] = value;
+        assert_eq!(interpreter.step(&mut second, &mut memory), None);
+    }
+    first.gpr[3] = 99;
+    assert_eq!(interpreter.step(&mut first, &mut memory), None);
+    assert_eq!(
+        first.cr_field(0) & cr::EQ,
+        0,
+        "a store from another emulated thread must invalidate the reservation even after ABA"
+    );
+}

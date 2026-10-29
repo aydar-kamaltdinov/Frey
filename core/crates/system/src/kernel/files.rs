@@ -48,10 +48,60 @@ pub struct FileSystem {
     links: HashMap<String, String>,
     /// Open files by their guest object address
     pub open: HashMap<u32, OpenFile>,
-    /// Every path the title asked for, with the outcome, for `frey-run` reports
-    pub log: Vec<String>,
+    /// The paths the title asked for, with the outcome, for `frey-run` reports
+    pub log: FileLog,
     /// Content packages (saves) and their mount roots
     pub content: Content,
+}
+
+/// Lines of the file request log kept unless every one is asked for (env FREY_FILE_LOG):
+/// a long streaming session grew the log without bound
+pub const FILE_LOG_KEPT: usize = 4096;
+
+/// The file request log: the latest lines, every save request, and all of them on request
+pub struct FileLog {
+    lines: std::collections::VecDeque<String>,
+    keep_all: bool,
+    /// Lines that start with "content " or "write ": saves, reported whole
+    pub saves: Vec<String>,
+    /// Lines dropped from the front
+    pub dropped: u64,
+}
+
+impl Default for FileLog {
+    fn default() -> Self {
+        Self {
+            lines: Default::default(),
+            keep_all: std::env::var("FREY_FILE_LOG").is_ok(),
+            saves: Vec::new(),
+            dropped: 0,
+        }
+    }
+}
+
+impl FileLog {
+    pub fn push(&mut self, line: String) {
+        if line.starts_with("content ") || line.starts_with("write ") {
+            self.saves.push(line.clone());
+        }
+        if !self.keep_all && self.lines.len() >= FILE_LOG_KEPT {
+            self.lines.pop_front();
+            self.dropped += 1;
+        }
+        self.lines.push_back(line);
+    }
+
+    pub fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &String> + ExactSizeIterator {
+        self.lines.iter()
+    }
 }
 
 /// Where a guest path points.

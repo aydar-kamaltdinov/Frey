@@ -65,13 +65,43 @@ impl Xer {
     }
 }
 
-/// A reservation made by lwarx/ldarx: the store-conditional succeeds only if memory still
-/// holds `value` at `address` (value-based reservation, see `Memory::compare_exchange`).
+/// A reservation made by lwarx/ldarx: the store-conditional succeeds only if no other
+/// guest thread ran and no store-conditional succeeded since (`reservation_generation`),
+/// and memory still holds `value` at `address` (`Memory::compare_exchange`). The value alone
+/// let another thread's write of a different value and back (ABA) through.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reservation {
     pub address: u32,
     pub size: usize,
     pub value: u64,
+    pub generation: u64,
+}
+
+/// Reservations made before the generation changed are lost: it advances when a
+/// store-conditional succeeds and when a different guest thread starts running
+/// (`note_running_thread`). The architecture lets a store-conditional fail for any
+/// intervening access; failing on every switch is within that.
+static RESERVATION_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The thread state that last ran (its address), to see switches
+static RUNNING_THREAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn reservation_generation() -> u64 {
+    RESERVATION_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Invalidates every reservation (a store-conditional succeeded, or the thread changed).
+pub fn lose_reservations() {
+    RESERVATION_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// The CPU engines call this as they start running `state`: a different thread than the
+/// last one loses every reservation made before.
+#[inline]
+pub fn note_running_thread(state: &ThreadState) {
+    let this = state as *const ThreadState as usize;
+    if RUNNING_THREAD.swap(this, std::sync::atomic::Ordering::AcqRel) != this {
+        lose_reservations();
+    }
 }
 
 #[derive(Clone, Debug)]

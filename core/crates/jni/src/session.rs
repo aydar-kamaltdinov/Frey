@@ -177,9 +177,12 @@ impl Session {
         if self.last_shown.is_some_and(|last| last.elapsed() < interval) {
             return;
         }
-        self.shown_swaps = swaps;
-        self.last_shown = Some(Instant::now());
+        // The swap counts as shown once its picture arrived: the GPU thread hands frames over
+        // asynchronously, and a request answered None was retried only at the next swap (a
+        // last frame without one after it was never shown)
         if let Some(frame) = self.front_buffer() {
+            self.shown_swaps = swaps;
+            self.last_shown = Some(Instant::now());
             self.frames_shown += 1;
             self.note_black(&frame, swaps);
             let frame = Arc::new(frame);

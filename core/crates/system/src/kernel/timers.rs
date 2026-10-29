@@ -47,10 +47,13 @@ impl Timers {
                 continue;
             }
             objects::set_signal_state(memory, armed.timer, 1)?;
+            // The next period after now, in its phase, computed (a due time long past, as an
+            // absolute FILETIME of 1, stepped one period at a time stalled the scheduler)
             if armed.period_ticks > 0 {
-                while armed.due <= now {
-                    armed.due += armed.period_ticks;
-                }
+                let missed = (now - armed.due) / armed.period_ticks + 1;
+                armed.due = armed
+                    .due
+                    .saturating_add(missed.saturating_mul(armed.period_ticks));
             }
         }
         self.armed
@@ -91,5 +94,47 @@ mod tests {
         timers.arm(TIMER, 10, 0);
         timers.fire(&mut memory, 10).unwrap();
         assert_eq!(timers.earliest(), None);
+    }
+}
+
+
+#[cfg(test)]
+mod audit_deep {
+    use super::*;
+    use crate::kernel::objects::ObjectType;
+    const TIMER: u32 = 0xA000_1000;
+    const NOW: u64 = 134_377_056_000_000_000; // Synthetic contemporary FILETIME
+
+    #[test]
+    #[ignore = "Run the built test binary with an external timeout; unfixed code loops for trillions of iterations"]
+    fn audit_deep_timer_past_absolute_deadline() {
+        let mut memory = GuestMemory::new();
+        objects::initialize(&mut memory, TIMER, ObjectType::SynchronizationTimer, 0).unwrap();
+        let mut timers = Timers::default();
+        timers.arm(TIMER, 1, 1);
+        eprintln!("Timer initialized and armed; entering Timers::fire at NOW={NOW}");
+        timers.fire(&mut memory, NOW).unwrap();
+        assert_eq!(objects::signal_state(&mut memory, TIMER).unwrap(), 1);
+        assert!(timers.earliest().unwrap() > NOW);
+    }
+
+    #[test]
+    #[ignore = "Microbenchmark: run explicitly in release mode with one test thread"]
+    fn audit_deep_bench_timer_catchup() {
+        let mut memory = GuestMemory::new();
+        objects::initialize(&mut memory, TIMER, ObjectType::SynchronizationTimer, 0).unwrap();
+        for periods in [1u64, 60_000, 3_600_000, 86_400_000] {
+            let mut times = Vec::new();
+            for _ in 0..5 {
+                let mut timers = Timers::default();
+                timers.arm(TIMER, NOW - periods * TICKS_PER_MILLISECOND, 1);
+                let started = std::time::Instant::now();
+                timers.fire(&mut memory, NOW).unwrap();
+                times.push(started.elapsed().as_nanos());
+                assert_eq!(timers.earliest(), Some(NOW + TICKS_PER_MILLISECOND));
+            }
+            times.sort();
+            eprintln!("timer skipped_periods={} median_ms={:.6}", periods + 1, times[2] as f64 / 1e6);
+        }
     }
 }

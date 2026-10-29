@@ -97,7 +97,10 @@ const LOOKUP_ENTRIES: usize = 1 << translate::LOOKUP_BITS;
 const EMPTY_PC: u64 = u64::MAX;
 
 fn lookup_slot(pc: u32) -> usize {
-    (pc >> 2) as usize & (LOOKUP_ENTRIES - 1)
+    // A multiplicative hash of the word address, its top bits the slot
+    // (`Translator::lookup_next` computes the same): the low bits alone put addresses
+    // 256 KiB apart in one slot, evicting each other on every indirect branch
+    ((pc >> 2).wrapping_mul(translate::LOOKUP_MULTIPLIER) >> (32 - translate::LOOKUP_BITS)) as usize
 }
 
 /// Helper codes returned to generated code
@@ -139,12 +142,20 @@ extern "C" fn fallback<M: Memory>(
         *profile.get_or_insert_with(Default::default).entry(word as u32).or_default() += 1;
     }
     let epoch = memory.code_epoch();
+    let mode = interpreted_mode(state);
     let mut core = Core { state, memory, pc };
-    let result = handler(&mut core, word as u32);
-    if unsafe { &*context.memory }.code_epoch() != epoch {
+    let mut result = handler(&mut core, word as u32);
+    let mode_changed = interpreted_mode(unsafe { &*context.state }) != mode;
+    if unsafe { &*context.memory }.code_epoch() != epoch || mode_changed {
         context.stop_chaining = 1;
         // Generated code checks only the limit at block ends: this one stops it
         context.limit = 0;
+        // The instruction changed code, or the mode blocks are translated for (MSR[SF] 0,
+        // FPSCR[RN] round to nearest: `interpreted_mode`): the block ends after it, as a
+        // branch to the next one would
+        if let Ok(Flow::Next) = result {
+            result = Ok(Flow::Branch(pc.wrapping_add(4)));
+        }
     }
     let state = unsafe { &mut *context.state };
     match result {
@@ -236,12 +247,15 @@ extern "C" fn write_memory<M: Memory>(
         4 => memory.write_u32(address, value as u32),
         _ => memory.write_u64(address, value),
     };
-    if memory.code_epoch() != epoch {
+    let code_changed = memory.code_epoch() != epoch;
+    if code_changed {
         context.stop_chaining = 1;
         // Generated code checks only the limit at block ends: this one stops it
         context.limit = 0;
     }
     match written {
+        // The generated code leaves the block after this store (`Slow::Access`)
+        Ok(()) if code_changed => 2,
         Ok(()) => 0,
         Err(fault) => {
             fail(context, fault, pc, index);
@@ -423,33 +437,43 @@ impl<M: Memory> Jit<M> {
             read: read_memory::<M> as *const () as usize as u64,
             write: write_memory::<M> as *const () as usize as u64,
         };
-        let interpreter = &self.interpreter;
-        let blocks = &self.blocks;
-        let linked = |target: u32| -> Option<u64> {
-            let page = blocks[(target >> PAGE_SHIFT) as usize].as_deref()?;
-            page[(target >> 2) as usize & (SLOTS - 1)].map(|entry| entry as usize as u64)
-        };
-        let translation = translate::translate(
-            pc,
-            |address| memory.read_u32(address).ok(),
-            |word| {
-                let (mnemonic, handler) = interpreter.lookup(word)?;
-                Some(translate::Decoded {
-                    mnemonic,
-                    handler: handler as *const () as usize as u64,
-                })
-            },
-            helpers,
-            fast,
-            &linked,
-        )?;
-        // The block stays inside its page: one mark covers it
-        memory.watch_code(pc);
-        let code = self.code.as_mut()?;
-        let bytes = translation.code.len() * arm64::INSTRUCTION_BYTES;
-        if code.remaining() < bytes {
+        // A translation links straight to blocks compiled before; when the arena is full it is
+        // cleared, those links point into code about to be overwritten, so the block is
+        // translated again with no blocks to link to (the old links ran whatever was appended
+        // there next)
+        let mut translation = None;
+        for _ in 0..2 {
+            let interpreter = &self.interpreter;
+            let blocks = &self.blocks;
+            let linked = |target: u32| -> Option<u64> {
+                let page = blocks[(target >> PAGE_SHIFT) as usize].as_deref()?;
+                page[(target >> 2) as usize & (SLOTS - 1)].map(|entry| entry as usize as u64)
+            };
+            let attempt = translate::translate(
+                pc,
+                |address| memory.read_u32(address).ok(),
+                |word| {
+                    let (mnemonic, handler) = interpreter.lookup(word)?;
+                    Some(translate::Decoded {
+                        mnemonic,
+                        handler: handler as *const () as usize as u64,
+                    })
+                },
+                helpers,
+                fast,
+                &linked,
+            )?;
+            let bytes = attempt.code.len() * arm64::INSTRUCTION_BYTES;
+            if self.code.as_ref()?.remaining() >= bytes {
+                translation = Some(attempt);
+                break;
+            }
             self.flush();
         }
+        let translation = translation?;
+        let bytes = translation.code.len() * arm64::INSTRUCTION_BYTES;
+        // The block stays inside its page: one mark covers it
+        memory.watch_code(pc);
         let entry = self.code.as_mut()?.append(&translation.code)?;
         if let Some(map) = &mut self.map {
             map.block(entry as usize, pc, &translation.code);
@@ -471,7 +495,8 @@ impl<M: Memory> Jit<M> {
         memory: &mut M,
         budget: u64,
     ) -> (u64, Option<Exit>) {
-        if self.code.is_none() || state.sixty_four_bit() {
+        crate::state::note_running_thread(state);
+        if self.code.is_none() || interpreted_mode(state) {
             return self.interpreter.run(state, memory, budget);
         }
         let tables = memory.fast_tables();
@@ -486,6 +511,12 @@ impl<M: Memory> Jit<M> {
             let steps = state.retired_instructions - start;
             if steps >= budget {
                 return (steps, None);
+            }
+            // Blocks are 32-bit, round-to-nearest code: an instruction that left that mode
+            // ended its block (`fallback`), the rest of the budget is the interpreter's
+            if interpreted_mode(state) {
+                let (_, exit) = self.interpreter.run(state, memory, budget - steps);
+                return (state.retired_instructions - start, exit);
             }
             let epoch = memory.code_epoch();
             if epoch != self.epoch {
@@ -535,6 +566,13 @@ impl<M: Memory> Jit<M> {
             }
         }
     }
+}
+
+/// Whether `state` is in a mode generated code does not handle: 64-bit (MSR[SF]) or a
+/// rounding mode other than to nearest (FPSCR[RN]; the interpreter rounds arithmetic so)
+fn interpreted_mode(state: &ThreadState) -> bool {
+    const RN_MASK: u32 = 3;
+    state.sixty_four_bit() || state.fpscr & RN_MASK != 0
 }
 
 /// Debugging (env `FREY_JIT_RANGE=<hex low>-<hex high>`): only blocks starting in that range

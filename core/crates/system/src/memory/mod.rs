@@ -729,3 +729,40 @@ fn trace_gpu_write() -> Option<u32> {
         std::env::var("FREY_TRACE_GPU_WRITE").ok().and_then(|text| u32::from_str_radix(&text, 16).ok())
     })
 }
+
+#[cfg(test)]
+mod audit_frey_memory {
+    use super::*;
+
+    #[test]
+    fn audit_frey_texture_consumers_do_not_steal_dirty_state() {
+        let mut memory = GuestMemory::new();
+        GpuBus::watch(&mut memory, 0x1000, 64);
+        GpuBus::watch(&mut memory, 0x1100, 64);
+        Memory::write_u32(&mut memory, 0xA000_1100, 99).unwrap();
+        assert!(GpuBus::take_dirty(&mut memory, 0x1000, 64));
+        assert!(
+            GpuBus::take_dirty(&mut memory, 0x1100, 64),
+            "checking texture A must not make stale texture B look current"
+        );
+    }
+
+    #[test]
+    fn audit_frey_read_then_watch_does_not_hide_intervening_write() {
+        // The renderer's protocol: watch, then copy. A CPU write right after the copy (or
+        // during it) must make the copy stale
+        let mut memory = GuestMemory::new();
+        Memory::write_u32(&mut memory, 0xA000_1000, 1).unwrap();
+        GpuBus::watch(&mut memory, 0x1000, 4);
+        let mut snapshot = [0; 4];
+        GpuBus::read_bytes(&mut memory, 0x1000, &mut snapshot);
+        // CPU turn between the GPU's copy and its next check
+        Memory::write_u32(&mut memory, 0xA000_1000, 99).unwrap();
+        assert_eq!(u32::from_be_bytes(snapshot), 1);
+        assert!(
+            GpuBus::take_dirty(&mut memory, 0x1000, 4),
+            "the cached snapshot predates the CPU write"
+        );
+        assert!(!GpuBus::take_dirty(&mut memory, 0x1000, 4), "reported once");
+    }
+}

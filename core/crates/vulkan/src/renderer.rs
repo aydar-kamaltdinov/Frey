@@ -476,6 +476,22 @@ struct Flight {
     presenting: Option<(u32, u32)>,
 }
 
+/// What a translated shader was made for (`VulkanRenderer::shader`)
+struct ShaderIdentity {
+    words_hash: u64,
+    /// Stage and interpolants
+    variant: u64,
+    /// Volume and cube texture masks
+    kinds: (u32, u32),
+    /// Patch mode, float10 and unorm targets
+    flags: [u32; 3],
+    /// The values of the bool and loop constants the control flow reads, in their order
+    control: Vec<u32>,
+}
+
+/// `reserve`'s error while a draw is prepared and the upload buffer was submitted
+const RESTART_DRAW: &str = "upload buffer submitted while the draw was prepared: prepared again";
+
 /// Resolves up to this many texels are written back to guest memory
 const WRITEBACK_MAX_TEXELS: u32 = 64 * 64;
 
@@ -508,6 +524,17 @@ pub struct VulkanRenderer {
     /// Copies between images by drawing (`copy`)
     copier: crate::copy::CopyPipeline,
     shaders: HashMap<u64, Result<Shader, String>>,
+    /// The full state each `shaders` key was translated for: a key whose state differs is a
+    /// collision of the folded hash and probes on (loop constants once folded to one key)
+    shader_identity: HashMap<u64, ShaderIdentity>,
+    /// A draw's uploads are being made (`reserve` asks for a restart rather than flush
+    /// under them), and whether it asked
+    preparing_draw: bool,
+    restart_draw: bool,
+    /// Draws prepared again after the upload buffer filled (report)
+    draws_restarted: u64,
+    /// Scratch: the control constant values of the shader being looked up
+    shader_control_values: Vec<u32>,
     /// Per shader (its words' hash): the bool constants and loop ids its control flow reads
     control_used: HashMap<u64, (Vec<u32>, Vec<u32>)>,
     /// This draw's bool and loop constants (`control_constants`)
@@ -721,6 +748,11 @@ impl VulkanRenderer {
                 sampler,
                 copier,
                 shaders: HashMap::default(),
+                shader_identity: HashMap::default(),
+                preparing_draw: false,
+                restart_draw: false,
+                draws_restarted: 0,
+                shader_control_values: Vec::new(),
                 control_used: HashMap::default(),
                 control: Default::default(),
                 pipelines: HashMap::default(),
@@ -1239,6 +1271,12 @@ impl VulkanRenderer {
             if size > UPLOAD_BYTES {
                 return Err("upload larger than the upload buffer".into());
             }
+            // A draw being prepared holds offsets into the buffer just submitted: it starts
+            // over in the new one (`draw_color`) instead of binding them to it
+            if self.preparing_draw {
+                self.restart_draw = true;
+                return Err(RESTART_DRAW.into());
+            }
         }
         let offset = self.upload_used;
         self.upload_used = (offset + size).next_multiple_of(256);
@@ -1292,11 +1330,48 @@ impl VulkanRenderer {
             control.float10_targets = 0;
             control.unorm_targets = 0;
         }
-        let key = words_hash
+        let mut key = words_hash
             ^ variant.wrapping_mul(0xD6E8_FEB8_6659_FD93)
             ^ (volumes as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
             ^ (cubes as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
             ^ control_key.wrapping_mul(0x1656_67B1_9E37_79F9);
+        // The folded key only finds the entry; the state decides it is this one
+        let mut values = std::mem::take(&mut self.shader_control_values);
+        values.clear();
+        values.extend(bools.iter().map(|index| control.bools[(*index / 32) as usize % 8] >> (index % 32) & 1));
+        values.extend(loops.iter().map(|id| control.loops[*id as usize % 32]));
+        let flags = [control.patch, control.float10_targets, control.unorm_targets];
+        loop {
+            match self.shader_identity.get(&key) {
+                Some(identity)
+                    if identity.words_hash == words_hash
+                        && identity.variant == variant
+                        && identity.kinds == (volumes, cubes)
+                        && identity.flags == flags
+                        && identity.control == values =>
+                {
+                    break
+                }
+                Some(_) => {
+                    self.ignored_note("shader cache key collision (resolved by probing)");
+                    key = key.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                }
+                None => {
+                    self.shader_identity.insert(
+                        key,
+                        ShaderIdentity {
+                            words_hash,
+                            variant,
+                            kinds: (volumes, cubes),
+                            flags,
+                            control: values.clone(),
+                        },
+                    );
+                    break;
+                }
+            }
+        }
+        self.shader_control_values = values;
         if !self.shaders.contains_key(&key) {
             let show = std::env::var("FREY_PS_SHOW_HASH")
                 .is_ok_and(|prefix| format!("{words_hash:016x}").starts_with(&prefix));
@@ -2077,13 +2152,17 @@ impl VulkanRenderer {
             ((words[2] >> 22) & 0x3FF) + 1,
         );
         let pitch = fetch.pitch.max(width);
-        let bytes = pitch * height * depth * 4;
-        if bytes as u64 > UPLOAD_BYTES / 2 {
+        // In u64 before the limit: 2048x2048x1024 wrapped to 0 in u32 and passed it
+        let bytes = u64::from(pitch) * u64::from(height) * u64::from(depth) * 4;
+        if bytes > UPLOAD_BYTES / 2 {
             return Err(format!("3D texture {width}x{height}x{depth} too large"));
         }
+        let bytes = bytes as u32;
         let swizzle_key = (words[3] >> 1) & 0xFFF;
         let key_words = [words[0], words[1], words[2]];
-        let key = (address, swizzle_key, key_words);
+        // The dimension (words[5] bits 9-10) keys it too: a 1x1 2D and 1x1x1 3D texture at one
+        // address otherwise shared an image view of the wrong type
+        let key = (address, swizzle_key | ((words[5] >> 9) & 3) << 12, key_words);
         let cached = self
             .textures
             .get(&key)
@@ -2091,9 +2170,10 @@ impl VulkanRenderer {
         if cached && !bus.take_dirty(address, bytes) {
             return Ok(self.textures[&key].image.view);
         }
+        // Watched before the copy: a write during or after it shows up at the next check
+        bus.watch(address, bytes);
         let mut source = vec![0u8; bytes as usize];
         bus.read_bytes(address, &mut source);
-        bus.watch(address, bytes);
         frey_gpu::compressed::swap_endian(&mut source, fetch.endian);
         let select: [u32; 4] = std::array::from_fn(|i| (swizzle_key >> (3 * i)) & 7);
         let mut texels = Vec::with_capacity((width * height * depth * 4) as usize);
@@ -2653,23 +2733,31 @@ impl VulkanRenderer {
         let pitch = fetch.pitch.max(width);
         let (blocks_x, blocks_y) = (width.div_ceil(block), height.div_ceil(block));
         let pitch_blocks = pitch.div_ceil(block);
+        // In u64 with the cube's faces before the limit: a wide pitch times six faces
+        // wrapped in u32
         let face_bytes = if fetch.tiled {
-            tiling::tiled_size(pitch_blocks, blocks_y, element)
+            u64::from(tiling::tiled_size(pitch_blocks, blocks_y, element))
         } else {
-            pitch_blocks * blocks_y * element
+            u64::from(pitch_blocks) * u64::from(blocks_y) * u64::from(element)
         };
         // Cube maps: six square faces one after another, each from a 4 KB boundary
         // (assumed; NFS MW's environment map)
         let cube = dimension == TEXTURE_DIMENSION_CUBE && width == height;
         let (faces, face_stride) = if cube {
-            (crate::context::CUBE_FACES, face_bytes.next_multiple_of(CUBE_FACE_ALIGNMENT))
+            (crate::context::CUBE_FACES, face_bytes.next_multiple_of(u64::from(CUBE_FACE_ALIGNMENT)))
         } else {
             (1, face_bytes)
         };
-        let bytes = face_stride * (faces - 1) + face_bytes;
+        let bytes = face_stride * u64::from(faces - 1) + face_bytes;
+        if bytes > UPLOAD_BYTES / 2 {
+            return Err(format!("texture {width}x{height} ({bytes} bytes) larger than the upload buffer"));
+        }
+        let (bytes, face_stride) = (bytes as u32, face_stride as u32);
         let key_words = [words[0], words[1], words[2]];
         let swizzle_key = (words[3] >> 1) & 0xFFF;
-        let key = (address, swizzle_key, key_words);
+        // The dimension (words[5] bits 9-10) keys it too: a 1x1 2D and 1x1x1 3D texture at one
+        // address otherwise shared an image view of the wrong type
+        let key = (address, swizzle_key | ((words[5] >> 9) & 3) << 12, key_words);
         let existing = self.textures.get(&key);
         let cached = existing
             .is_some_and(|texture| texture.words == key_words && texture.bytes == bytes);
@@ -2719,9 +2807,10 @@ impl VulkanRenderer {
                 ))
                 .or_default() += 1;
         }
+        // Watched before the copy: a write during or after it shows up at the next check
+        bus.watch(address, bytes);
         let mut source = vec![0u8; bytes as usize];
         bus.read_bytes(address, &mut source);
-        bus.watch(address, bytes);
         if element == 1 && !fetch.tiled && faces == 1 {
             let pitch = pitch as usize;
             let mut texels = Vec::with_capacity((width * height) as usize);
@@ -3037,7 +3126,18 @@ impl VulkanRenderer {
         // Index lists reused from draw to draw (no allocation per draw)
         let (mut indices, mut words) =
             (std::mem::take(&mut self.index_list), std::mem::take(&mut self.index_words));
-        let result = self.draw_color_with(bus, draw, &mut indices, &mut words);
+        // Prepared again from the start when the upload buffer filled midway (`reserve`):
+        // the second try begins in an empty buffer
+        let mut result = Ok(());
+        for _ in 0..2 {
+            self.preparing_draw = true;
+            result = self.draw_color_with(bus, draw, &mut indices, &mut words);
+            self.preparing_draw = false;
+            if !std::mem::take(&mut self.restart_draw) {
+                break;
+            }
+            self.draws_restarted += 1;
+        }
         (self.index_list, self.index_words) = (indices, words);
         result
     }
@@ -3137,13 +3237,20 @@ impl VulkanRenderer {
                 return Err(reason);
             }
         };
-        // Exported memory is written before a draw that is not exporting reads anything
-        if !self.exports_pending.is_empty()
-            && !self.shaders[&vertex]
-                .as_ref()
-                .is_ok_and(|shader| shader.translated.memexport)
-        {
+        // Exported memory is written before a draw that is not exporting reads anything:
+        // records still on the GPU and those collected already (a flush in `reserve` collects
+        // them without writing; they were skipped when nothing was pending). An exporting
+        // draw gets the collected ones, which costs no wait (consecutive exporting draws
+        // still wait for the GPU once)
+        let exporting = self.shaders[&vertex]
+            .as_ref()
+            .is_ok_and(|shader| shader.translated.memexport);
+        if !exporting && !(self.exports_pending.is_empty() && self.exports_ready.is_empty()) {
             self.settle_exports(bus)?;
+        } else if exporting {
+            for region in std::mem::take(&mut self.exports_ready) {
+                self.apply_memory_exports(bus, &region);
+            }
         }
         let interpolants = self.shaders[&vertex]
             .as_ref()
@@ -3540,8 +3647,13 @@ impl VulkanRenderer {
             .as_ref()
             .is_ok_and(|shader| shader.translated.memexport);
         let memexport_region = if memexport {
-            let vertices = indices.iter().copied().max().map_or(0, |m| m + 1);
-            let bytes = (vertices * shader::MEMEXPORT_DATA * shader::MEMEXPORT_RECORD_WORDS * 4) as usize;
+            let vertices = indices.iter().copied().max().map_or(0, |m| u64::from(m) + 1);
+            let bytes = vertices
+                * u64::from(shader::MEMEXPORT_DATA * shader::MEMEXPORT_RECORD_WORDS * 4);
+            if bytes > UPLOAD_BYTES / 4 {
+                return Err(format!("memory export of {vertices} vertices too large"));
+            }
+            let bytes = bytes as usize;
             let offset = self.upload(&vec![0u8; bytes])?;
             slots[shader::MEMEXPORT_SLOT] = (offset / 4) as u32;
             Some((offset, bytes))
@@ -4891,6 +5003,12 @@ fn blend_operation(bits: u32) -> Result<vk::BlendOp, String> {
 
 impl Renderer for VulkanRenderer {
     fn idle(&mut self, bus: &mut dyn GpuBus) {
+        // Exported memory is published before the title sees the command processor idle
+        if !(self.exports_pending.is_empty() && self.exports_ready.is_empty()) {
+            if let Err(error) = self.settle_exports(bus) {
+                self.log.push(format!("memory export at idle: {error}"));
+            }
+        }
         let pending = !self.slot.sample_events.is_empty()
             || self.in_flight.iter().any(|flight| !flight.slot.sample_events.is_empty());
         if pending {
@@ -4992,6 +5110,10 @@ impl Renderer for VulkanRenderer {
 
     fn frame_end(&mut self, bus: &mut dyn GpuBus, front_buffer: u32) {
         self.frames += 1;
+        // The title may read exported memory once the frame's commands are done
+        if let Err(error) = self.settle_exports(bus) {
+            self.log.push(format!("memory export at frame end: {error}"));
+        }
         self.copy_front_buffer(bus, front_buffer);
         let _ = self.flush();
         self.poll();
@@ -5083,8 +5205,8 @@ impl Renderer for VulkanRenderer {
             self.gpu_wait_micros.1 as f64 / 1e3,
             self.export_waits
         ) + &format!(
-            "\n  draws with the previous constants: {}, without a new descriptor binding: {}; resolve outputs made: {} colour, {} depth",
-            self.constants_reused, self.binds_skipped, self.outputs_made[0], self.outputs_made[1]
+            "\n  draws with the previous constants: {}, without a new descriptor binding: {}; resolve outputs made: {} colour, {} depth; draws prepared again: {}",
+            self.constants_reused, self.binds_skipped, self.outputs_made[0], self.outputs_made[1], self.draws_restarted
         ) + &format!(
             "\n  texture uploads: {} new, {} constant changed, {} memory written",
             self.upload_reasons[0], self.upload_reasons[1], self.upload_reasons[2]
@@ -5223,4 +5345,226 @@ fn float_to_half(bits: u32) -> u16 {
         return sign | round(mantissa | 0x80_0000, (14 - biased) as u32) as u16;
     }
     sign | round((biased as u32) << 23 | mantissa, 13) as u16
+}
+
+
+#[cfg(test)]
+mod audit_deep {
+    use super::*;
+
+    // Generated from VulkanRenderer::shader's exact key calculation on 211d370.
+    #[allow(unused_assignments)]
+    fn extracted_key(words_hash: u64, words: &[u32], control: shader::ControlConstants) -> u64 {
+        let stage = Stage::Vertex;
+        let variant = 0u64;
+        let (volumes, cubes) = (0u32, 0u32);
+        let (bools, loops) = shader::control_constants_used(words);
+        let mut control = control;
+        let mut control_key = 0u64;
+        for index in &bools {
+            control_key = control_key.rotate_left(5)
+                ^ (*index as u64) << 1
+                ^ (control.bools[(*index / 32) as usize % 8] >> (index % 32) & 1) as u64;
+        }
+        for id in &loops {
+            control_key = control_key.rotate_left(7) ^ (*id as u64) << 32 ^ control.loops[*id as usize % 32] as u64;
+        }
+        if stage == Stage::Pixel {
+            control_key ^= (control.float10_targets as u64) << 56;
+            control_key ^= (control.unorm_targets as u64) << 48;
+            control.patch = 0;
+        } else {
+            control_key ^= (control.patch as u64) << 40;
+            control.float10_targets = 0;
+            control.unorm_targets = 0;
+        }
+        let key = words_hash
+            ^ variant.wrapping_mul(0xD6E8_FEB8_6659_FD93)
+            ^ (volumes as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (cubes as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+            ^ control_key.wrapping_mul(0x1656_67B1_9E37_79F9);
+
+        key
+    }
+
+    fn pack_cf(clauses: &[u64]) -> Vec<u32> {
+        clauses.chunks(2).flat_map(|pair| {
+            let slot = pair[0] as u128 | ((pair.get(1).copied().unwrap_or(0) as u128) << 48);
+            [slot as u32, (slot >> 32) as u32, (slot >> 64) as u32]
+        }).collect()
+    }
+
+    fn synthetic_loops(depth: usize, sequential: bool) -> Vec<u32> {
+        let start = |id: usize| (7u64 << 44) | ((id as u64) << 16);
+        let end = 8u64 << 44;
+        let mut clauses = Vec::new();
+        if sequential {
+            for id in 0..depth { clauses.extend([start(id), 0, end]); }
+        } else {
+            for id in 0..depth { clauses.push(start(id)); }
+            clauses.push(0);
+            for _ in 0..depth { clauses.push(end); }
+        }
+        clauses.push(2u64 << 44); // Final EXEC_END exports the loop result
+        let alu_address = clauses.len().div_ceil(2) as u64;
+        for clause in &mut clauses {
+            if *clause == 0 { *clause = (1u64 << 44) | (1 << 12) | alu_address; }
+        }
+        *clauses.last_mut().unwrap() = (2u64 << 44) | (1 << 12) | (alu_address + 1);
+        let mut words = pack_cf(&clauses);
+        // ADDv r0 = r0 + c0, then export position = r0 + r0. With c0 != 0,
+        // changing the number of iterations changes the exported position.
+        let alu = (0xfu128 << 16) | (63u128 << 26) | (1u128 << 95);
+        let export = alu | 62 | (1u128 << 15) | (1u128 << 94);
+        for slot in [alu, export] {
+            words.extend([slot as u32, (slot >> 32) as u32, (slot >> 64) as u32]);
+        }
+        words
+    }
+
+    #[test]
+    #[ignore = "requires an available headless Vulkan device"]
+    fn audit_deep_shader_control_key_collision() {
+        let words = synthetic_loops(2, true);
+        assert_eq!(shader::control_constants_used(&words).1, [0, 1]);
+        let mut a = shader::ControlConstants::default();
+        a.loops[0] = 0x10001;
+        a.loops[1] = 0x10001;
+        let mut b = a;
+        b.loops[0] = 0x10003;
+        b.loops[1] = 0x10101;
+        // The old folded key of both states is the same
+        assert_eq!(extracted_key(0x12345678, &words, a), extracted_key(0x12345678, &words, b));
+        let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+        let mut key = |renderer: &mut VulkanRenderer, control| {
+            renderer.control = control;
+            renderer.shader(&words, 0x12345678, Stage::Vertex, 0, (0, 0)).unwrap()
+        };
+        let (ka, kb) = (key(&mut renderer, a), key(&mut renderer, b));
+        assert_ne!(ka, kb, "different loop constants must get their own cache entries");
+        assert_eq!(key(&mut renderer, a), ka, "the first state finds its own entry again");
+        let spirv = |key| renderer.shaders[&key].as_ref().unwrap().translated.spirv.clone();
+        assert_ne!(spirv(ka), spirv(kb));
+    }
+
+    #[test]
+    fn audit_deep_empty_shader_returns_error() {
+        let result = std::panic::catch_unwind(|| shader::translate(&[], Stage::Vertex, 0, 0, 0, &Default::default()));
+        assert!(matches!(result, Ok(Err(_))), "Empty shader must be a recoverable error, not a host panic");
+    }
+
+    #[test]
+    #[ignore = "Microbenchmark: run explicitly in release mode with one test thread"]
+    fn audit_deep_bench_shader_nested_loops() {
+        for count in [1u32, 4, 8, 16, 32] {
+            let words = synthetic_loops(3, false);
+            let mut control = shader::ControlConstants::default();
+            control.loops[..3].fill(count);
+            let mut samples = Vec::new();
+            let mut length = 0;
+            for _ in 0..5 {
+                let started = std::time::Instant::now();
+                let translated = shader::translate(&words, Stage::Vertex, 0, 0, 0, &control);
+                samples.push(started.elapsed().as_nanos());
+                // Past the unroll budget the translation is refused (a draw error), early
+                length = translated.as_ref().map_or(0, |t| t.spirv.len());
+                std::hint::black_box(&translated);
+            }
+            samples.sort();
+            eprintln!("shader depth=3 count={count} input_words={} body_copies={} spirv_words={length} median_ms={:.3}", words.len(), count.pow(3), samples[2] as f64/1e6);
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod audit_frey_vulkan {
+    use super::*;
+    struct Bus {
+        registers: frey_gpu::registers::Registers,
+    }
+    impl GpuBus for Bus {
+        fn read_physical(&mut self, _: u32) -> u32 {
+            0
+        }
+        fn write_physical(&mut self, _: u32, _: u32) {}
+        fn registers(&mut self) -> &mut frey_gpu::registers::Registers {
+            &mut self.registers
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an available headless Vulkan device"]
+    fn audit_frey_texture_dimension_is_part_of_cache_identity() {
+        let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+        let mut bus = Bus {
+            registers: Default::default(),
+        };
+        let words = [
+            0,
+            0x1000 | FORMAT_8_8_8_8,
+            0,
+            (1 << 3 | 2 << 6 | 3 << 9) << 1,
+            0,
+            1 << 9,
+        ];
+        for (index, word) in words.into_iter().enumerate() {
+            bus.registers.set(reg::FETCH_CONSTANTS + index as u32, word);
+        }
+        let flat = renderer.texture(&mut bus, 0).unwrap();
+        bus.registers
+            .set(reg::FETCH_CONSTANTS + 5, TEXTURE_DIMENSION_3D << 9);
+        let volume = renderer.texture(&mut bus, 0).unwrap();
+        assert_ne!(
+            flat, volume,
+            "a 3D binding must not reuse the cached 2D image view"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an available headless Vulkan device"]
+    fn audit_frey_one_draw_uploads_cannot_switch_slots() {
+        let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+        // The draw's guard flushes only above half capacity, so this starting point is valid.
+        renderer.upload_used = UPLOAD_BYTES / 2;
+        let submission = renderer.submissions;
+        let constants = renderer
+            .reserve(u64::from(shader::UNIFORM_VECTORS) * 16)
+            .unwrap();
+        renderer.write_upload(constants, &[1, 2, 3, 4]);
+        // A texture of half capacity is accepted by texture(); constants already have an offset.
+        renderer.preparing_draw = true;
+        let result = renderer.reserve(UPLOAD_BYTES / 2);
+        // The buffer may be submitted, but the draw holding the earlier offsets is told to
+        // start over instead of binding them to the new buffer
+        assert!(
+            renderer.submissions == submission || (result.is_err() && renderer.restart_draw),
+            "later upload switched buffers while earlier offsets still describe the same draw"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an available headless Vulkan device"]
+    fn audit_frey_large_volume_returns_error_without_integer_overflow() {
+        let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+        let mut bus = Bus {
+            registers: Default::default(),
+        };
+        let words = [
+            0,
+            0x1000 | FORMAT_8_8_8_8,
+            2047 | (2047 << 11) | (1023 << 22),
+            0,
+            0,
+            TEXTURE_DIMENSION_3D << 9,
+        ];
+        let fetch = FetchConstant::decode(&words);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            renderer.texture_volume(&mut bus, 0x1000, &words, &fetch)
+        }));
+        assert!(
+            matches!(result, Ok(Err(_))),
+            "oversized guest texture must be rejected, not panic"
+        );
+    }
 }

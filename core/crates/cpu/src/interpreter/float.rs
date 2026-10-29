@@ -189,35 +189,152 @@ pub fn stfiwx<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
 // Arithmetic
 
 macro_rules! binary {
-    ($($name:ident => |$a:ident, $b:ident| $body:expr;)*) => {
+    ($($name:ident => |$core:ident, $a:ident, $b:ident| $body:expr;)*) => {
         $(
-            pub fn $name<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
-                let $a = core.fpr(ra(word));
-                let $b = core.fpr(rb(word));
-                core.finish_float(word, $body)
+            pub fn $name<M: Memory>($core: &mut Core<M>, word: u32) -> ExecResult {
+                let $a = $core.fpr(ra(word));
+                let $b = $core.fpr(rb(word));
+                let value = $body;
+                $core.finish_float(word, value)
             }
         )*
     };
 }
 
+// The arithmetic rounds as FPSCR[RN] says (Book I 4.6.5.1): rounded to nearest by the host,
+// then moved one step by the sign of the exact error when the mode is directed. Fused
+// multiply-adds still round to nearest (their error is not exact in f64).
+
 binary! {
-    fadd => |a, b| propagate(&[a, b], || a + b);
-    fsub => |a, b| propagate(&[a, b], || a - b);
-    fdiv => |a, b| propagate(&[a, b], || a / b);
-    fadds => |a, b| single(propagate(&[a, b], || a + b));
-    fsubs => |a, b| single(propagate(&[a, b], || a - b));
-    fdivs => |a, b| single(propagate(&[a, b], || a / b));
+    fadd => |core, a, b| propagate(&[a, b], || rounded_add(a, b, core.rounding_mode()));
+    fsub => |core, a, b| propagate(&[a, b], || rounded_add(a, -b, core.rounding_mode()));
+    fdiv => |core, a, b| propagate(&[a, b], || rounded_divide(a, b, core.rounding_mode()));
+    fadds => |core, a, b| single_rounded(propagate(&[a, b], || rounded_add(a, b, core.rounding_mode())), core.rounding_mode());
+    fsubs => |core, a, b| single_rounded(propagate(&[a, b], || rounded_add(a, -b, core.rounding_mode())), core.rounding_mode());
+    fdivs => |core, a, b| single_rounded(propagate(&[a, b], || rounded_divide(a, b, core.rounding_mode())), core.rounding_mode());
 }
 
 /// Multiplies take FRA and FRC
 pub fn fmul<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let (a, c) = (core.fpr(ra(word)), core.fpr(rc(word)));
-    core.finish_float(word, propagate(&[a, c], || a * c))
+    let mode = core.rounding_mode();
+    core.finish_float(word, propagate(&[a, c], || rounded_multiply(a, c, mode)))
 }
 
 pub fn fmuls<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let (a, c) = (core.fpr(ra(word)), core.fpr(rc(word)));
-    core.finish_float(word, single(propagate(&[a, c], || a * c)))
+    let mode = core.rounding_mode();
+    core.finish_float(word, single_rounded(propagate(&[a, c], || rounded_multiply(a, c, mode)), mode))
+}
+
+/// FPSCR[RN]
+const ROUND_NEAREST: u32 = 0;
+const ROUND_TOWARD_ZERO: u32 = 1;
+const ROUND_UP: u32 = 2;
+const ROUND_DOWN: u32 = 3;
+
+/// `nearest` (an operation on finite operands rounded to nearest) in rounding mode `mode`,
+/// given `error`, a value with the sign of (exact result - nearest)
+fn directed(nearest: f64, error: f64, mode: u32) -> f64 {
+    if mode == ROUND_NEAREST || nearest.is_nan() {
+        return nearest;
+    }
+    if nearest.is_infinite() {
+        // Overflow: directed modes stop at the largest finite value on their side
+        let largest = f64::MAX.copysign(nearest);
+        return match mode {
+            ROUND_TOWARD_ZERO => largest,
+            ROUND_UP if nearest < 0.0 => largest,
+            ROUND_DOWN if nearest > 0.0 => largest,
+            _ => nearest,
+        };
+    }
+    match mode {
+        ROUND_UP if error > 0.0 => nearest.next_up(),
+        ROUND_DOWN if error < 0.0 => nearest.next_down(),
+        ROUND_TOWARD_ZERO if error != 0.0 && (error < 0.0) != (nearest < 0.0) => {
+            if nearest > 0.0 {
+                nearest.next_down()
+            } else {
+                nearest.next_up()
+            }
+        }
+        _ => nearest,
+    }
+}
+
+fn rounded_add(a: f64, b: f64, mode: u32) -> f64 {
+    let sum = a + b;
+    if mode == ROUND_NEAREST || !a.is_finite() || !b.is_finite() {
+        return sum;
+    }
+    // TwoSum: the exact error of the rounded sum
+    let error = if sum.is_finite() {
+        let b_part = sum - a;
+        (a - (sum - b_part)) + (b - b_part)
+    } else {
+        0.0
+    };
+    directed(sum, error, mode)
+}
+
+fn rounded_multiply(a: f64, b: f64, mode: u32) -> f64 {
+    let product = a * b;
+    if mode == ROUND_NEAREST || !a.is_finite() || !b.is_finite() {
+        return product;
+    }
+    let error = if product.is_finite() { a.mul_add(b, -product) } else { 0.0 };
+    directed(product, error, mode)
+}
+
+fn rounded_divide(a: f64, b: f64, mode: u32) -> f64 {
+    let quotient = a / b;
+    if mode == ROUND_NEAREST || !a.is_finite() || !b.is_finite() || b == 0.0 {
+        return quotient;
+    }
+    // a - q*b exactly: its sign over b's is the error's
+    let remainder = if quotient.is_finite() { (-quotient).mul_add(b, a) } else { 0.0 };
+    directed(quotient, remainder * b.signum(), mode)
+}
+
+fn rounded_sqrt(b: f64, mode: u32) -> f64 {
+    let root = b.sqrt();
+    if mode == ROUND_NEAREST || !root.is_finite() || root == 0.0 {
+        return root;
+    }
+    directed(root, (-root).mul_add(root, b), mode)
+}
+
+/// To single precision in rounding mode `mode`. A directed double result rounded again the
+/// same way is the directed single result (it lies between the exact value and it)
+fn single_rounded(value: f64, mode: u32) -> f64 {
+    let nearest = value as f32;
+    if mode == ROUND_NEAREST || value.is_nan() || nearest as f64 == value {
+        return nearest as f64;
+    }
+    if nearest.is_infinite() && value.is_finite() {
+        let largest = f32::MAX.copysign(nearest);
+        return match mode {
+            ROUND_TOWARD_ZERO => largest,
+            ROUND_UP if nearest < 0.0 => largest,
+            ROUND_DOWN if nearest > 0.0 => largest,
+            _ => nearest,
+        } as f64;
+    }
+    let error = value - nearest as f64;
+    let result = match mode {
+        ROUND_UP if error > 0.0 => nearest.next_up(),
+        ROUND_DOWN if error < 0.0 => nearest.next_down(),
+        ROUND_TOWARD_ZERO if (error < 0.0) != (nearest < 0.0) && nearest != 0.0 => {
+            if nearest > 0.0 {
+                nearest.next_down()
+            } else {
+                nearest.next_up()
+            }
+        }
+        _ => nearest,
+    };
+    result as f64
 }
 
 macro_rules! fused {
@@ -246,29 +363,30 @@ fused! {
 }
 
 macro_rules! unary {
-    ($($name:ident => |$b:ident| $body:expr;)*) => {
+    ($($name:ident => |$core:ident, $b:ident| $body:expr;)*) => {
         $(
-            pub fn $name<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
-                let $b = core.fpr(rb(word));
-                core.finish_float(word, $body)
+            pub fn $name<M: Memory>($core: &mut Core<M>, word: u32) -> ExecResult {
+                let $b = $core.fpr(rb(word));
+                let value = $body;
+                $core.finish_float(word, value)
             }
         )*
     };
 }
 
 unary! {
-    fsqrt => |b| b.sqrt();
-    fsqrts => |b| single(b.sqrt());
-    fre => |b| 1.0 / b;
-    fres => |b| single(1.0 / b);
-    frsqrte => |b| 1.0 / b.sqrt();
-    frsqrtes => |b| single(1.0 / b.sqrt());
-    frsp => |b| single(b);
-    fmr => |b| b;
-    fneg => |b| f64::from_bits(b.to_bits() ^ (1 << 63));
-    fabs => |b| f64::from_bits(b.to_bits() & !(1 << 63));
-    fnabs => |b| f64::from_bits(b.to_bits() | (1 << 63));
-    fcfid => |b| b.to_bits() as i64 as f64;
+    fsqrt => |core, b| rounded_sqrt(b, core.rounding_mode());
+    fsqrts => |core, b| single_rounded(rounded_sqrt(b, core.rounding_mode()), core.rounding_mode());
+    fre => |_core, b| 1.0 / b;
+    fres => |_core, b| single(1.0 / b);
+    frsqrte => |_core, b| 1.0 / b.sqrt();
+    frsqrtes => |_core, b| single(1.0 / b.sqrt());
+    frsp => |core, b| single_rounded(b, core.rounding_mode());
+    fmr => |_core, b| b;
+    fneg => |_core, b| f64::from_bits(b.to_bits() ^ (1 << 63));
+    fabs => |_core, b| f64::from_bits(b.to_bits() & !(1 << 63));
+    fnabs => |_core, b| f64::from_bits(b.to_bits() | (1 << 63));
+    fcfid => |_core, b| b.to_bits() as i64 as f64;
 }
 
 // Conversions to integer
@@ -416,5 +534,31 @@ mod tests {
         assert_eq!(to_word(-2.5, fpscr::RN_NEGATIVE) as u32, (-3i32) as u32);
         assert_eq!(to_word(3e10, fpscr::RN_ZERO), 0x7FFF_FFFF);
         assert_eq!(to_word(f64::NAN, fpscr::RN_ZERO), 0x8000_0000);
+    }
+
+    #[test]
+    fn arithmetic_follows_the_rounding_mode() {
+        let third = |mode| rounded_divide(1.0, 3.0, mode);
+        // 1/3 is between two doubles: up and down differ by one step, nearest is one of them
+        assert_eq!(third(ROUND_UP), third(ROUND_DOWN).next_up());
+        assert_eq!(third(ROUND_TOWARD_ZERO), third(ROUND_DOWN));
+        assert_eq!(rounded_divide(-1.0, 3.0, ROUND_TOWARD_ZERO), -third(ROUND_DOWN));
+        // Exact results do not move
+        assert_eq!(rounded_multiply(1.5, 2.0, ROUND_UP), 3.0);
+        assert_eq!(rounded_sqrt(4.0, ROUND_DOWN), 2.0);
+        let root = |mode| rounded_sqrt(2.0, mode);
+        assert_eq!(root(ROUND_UP), root(ROUND_DOWN).next_up());
+        // 0.1 * 3 in each direction brackets the exact product
+        let up = rounded_multiply(0.1, 3.0, ROUND_UP);
+        let down = rounded_multiply(0.1, 3.0, ROUND_DOWN);
+        assert_eq!(up, down.next_up());
+        // Overflow stops at the largest finite value toward zero
+        assert_eq!(rounded_add(f64::MAX, f64::MAX, ROUND_TOWARD_ZERO), f64::MAX);
+        assert_eq!(rounded_add(f64::MAX, f64::MAX, ROUND_UP), f64::INFINITY);
+        // Single precision: one third rounded up and down are neighbouring floats
+        let single_up = single_rounded(third(ROUND_UP), ROUND_UP) as f32;
+        let single_down = single_rounded(third(ROUND_DOWN), ROUND_DOWN) as f32;
+        assert_eq!(single_up, single_down.next_up());
+        assert_eq!(single_rounded(f64::MAX, ROUND_TOWARD_ZERO), f32::MAX as f64);
     }
 }

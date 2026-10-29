@@ -272,6 +272,10 @@ pub fn control_constants_used(words: &[u32]) -> (Vec<u32>, Vec<u32>) {
 /// names (the instructions follow them)
 fn control_flow(slots: &[Slot]) -> Vec<Cf> {
     let all: Vec<Cf> = slots.iter().flat_map(|slot| cf_pair(*slot)).collect();
+    // An empty shader (none loaded) has no clauses: the translation reports it, no panic
+    if all.is_empty() {
+        return all;
+    }
     let is_exec = |clause: &Cf| {
         matches!(
             clause.opcode(),
@@ -296,8 +300,53 @@ fn control_flow(slots: &[Slot]) -> Vec<Cf> {
     all.into_iter().take((2 * first_instruction).max(first_end + 1)).collect()
 }
 
+/// Instructions clauses `start..end` emit once unrolled (nested loops times their counts)
+fn unrolled_size(cfs: &[Cf], start: usize, end: usize, control: &ControlConstants) -> u64 {
+    let mut size = 0u64;
+    let mut index = start;
+    while index < end {
+        let clause = cfs[index];
+        match clause.opcode() {
+            CfOpcode::LoopStart => {
+                let mut depth = 0;
+                let close = (index + 1..end).find(|&i| match cfs[i].opcode() {
+                    CfOpcode::LoopStart => {
+                        depth += 1;
+                        false
+                    }
+                    CfOpcode::LoopEnd if depth == 0 => true,
+                    CfOpcode::LoopEnd => {
+                        depth -= 1;
+                        false
+                    }
+                    _ => false,
+                });
+                let Some(close) = close else { return size };
+                let count = u64::from(control.loop_count(clause.loop_id()).min(MAX_UNROLLED_ITERATIONS));
+                size = size.saturating_add(count.saturating_mul(unrolled_size(cfs, index + 1, close, control)));
+                index = close + 1;
+                continue;
+            }
+            CfOpcode::Exec
+            | CfOpcode::ExecEnd
+            | CfOpcode::CondExec
+            | CfOpcode::CondExecEnd
+            | CfOpcode::CondPredExec
+            | CfOpcode::CondPredExecEnd
+            | CfOpcode::CondExecPredClean
+            | CfOpcode::CondExecPredCleanEnd => size += u64::from(clause.exec_count()),
+            _ => {}
+        }
+        index += 1;
+    }
+    size
+}
+
 /// Loops are unrolled up to this many iterations
 const MAX_UNROLLED_ITERATIONS: u32 = 64;
+/// Instructions emitted for one shader at most, unrolled copies counted: the limit per loop
+/// alone let three nested loops of 32 make 32768 copies of the body (29 ms, 4 MB of SPIR-V)
+const MAX_EMITTED_INSTRUCTIONS: u32 = 16384;
 /// `skip` once an EXEC_END ran: every clause after is skipped
 const SKIP_ALL: i32 = i32::MAX;
 
@@ -356,6 +405,12 @@ fn emit_clauses(
             | CfOpcode::CondExecPredClean
             | CfOpcode::CondExecPredCleanEnd => {
                 let run = |builder: &mut Builder| -> Result<(), String> {
+                    builder.emitted_instructions += clause.exec_count();
+                    if builder.emitted_instructions > MAX_EMITTED_INSTRUCTIONS {
+                        return Err(format!(
+                            "unrolled loops past {MAX_EMITTED_INSTRUCTIONS} instructions"
+                        ));
+                    }
                     let mut sequence = clause.exec_sequence();
                     for i in 0..clause.exec_count() {
                         let address = (clause.exec_address() + i) as usize;
@@ -430,6 +485,13 @@ fn emit_clauses(
                 if count > MAX_UNROLLED_ITERATIONS {
                     return Err(format!("loop of {count} iterations"));
                 }
+                // The whole unrolled loop measured first: refused before any copy is made
+                let size = u64::from(count) * unrolled_size(cfs, index + 1, close, control);
+                if u64::from(builder.emitted_instructions) + size > u64::from(MAX_EMITTED_INSTRUCTIONS) {
+                    return Err(format!(
+                        "unrolled loops past {MAX_EMITTED_INSTRUCTIONS} instructions"
+                    ));
+                }
                 let (start, step) = control.loop_start_step(clause.loop_id());
                 let outer = builder.loop_index;
                 for iteration in 0..count as i32 {
@@ -464,6 +526,8 @@ struct Builder {
     predicate: Id,
     /// The loop index aL of the iteration being emitted (loops are unrolled)
     loop_index: i32,
+    /// Instructions emitted so far, unrolled copies included (`MAX_EMITTED_INSTRUCTIONS`)
+    emitted_instructions: u32,
     /// The address register a0 (MOVA*, relative constant addressing)
     address: Id,
     /// The control flow clause execution resumes at (`emit_clauses`); used when the shader
@@ -580,6 +644,7 @@ impl Builder {
             interface: Vec::new(),
             samplers: Vec::new(),
             loop_index: 0,
+            emitted_instructions: 0,
             memexport_address: 0,
             memexport: false,
             vertex_slots: Vec::new(),

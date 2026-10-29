@@ -70,10 +70,21 @@ impl VirtualMemory {
         page_size: PageSize,
         top_down: bool,
     ) -> Result<u32, VirtualError> {
-        let size = size.max(1).next_multiple_of(SIZE_64K);
+        // Checked: a size near 4 GiB rounded up overflowed (a panic in debug builds, a
+        // wrapped small size in release)
+        let size = size
+            .max(1)
+            .checked_next_multiple_of(SIZE_64K)
+            .ok_or(VirtualError::NoSpace)?;
         if address != 0 {
             let base = address & !(SIZE_64K - 1);
             let end = base.checked_add(size).ok_or(VirtualError::NoSpace)?;
+            // Fixed requests stay below the hardware windows, as automatic ones do: a
+            // reservation over the GPU registers made JIT stores land in RAM there while the
+            // interpreter wrote the registers
+            if end > crate::memory::map::HARDWARE_WINDOWS_BASE {
+                return Err(VirtualError::NoSpace);
+            }
             if self.overlaps(base, end) {
                 return Err(VirtualError::Conflict);
             }
@@ -171,7 +182,10 @@ impl VirtualMemory {
         let (start, region) = self.region_of(address).ok_or(VirtualError::NotReserved)?;
         let page = region.page_size.bytes();
         let base = address & !(page - 1);
-        let end = (address + size.max(1)).next_multiple_of(page);
+        let end = address
+            .checked_add(size.max(1))
+            .and_then(|end| end.checked_next_multiple_of(page))
+            .ok_or(VirtualError::NotReserved)?;
         if end > start + region.size {
             return Err(VirtualError::NotReserved);
         }
@@ -196,10 +210,15 @@ impl VirtualMemory {
         address: u32,
         size: u32,
     ) -> Result<(u32, u32), VirtualError> {
-        let (_, region) = self.region_of(address).ok_or(VirtualError::NotReserved)?;
+        let (start, region) = self.region_of(address).ok_or(VirtualError::NotReserved)?;
         let page = region.page_size.bytes();
         let base = address & !(page - 1);
-        let end = (address + size.max(1)).next_multiple_of(page);
+        // Within the reservation: a size past it unmapped what follows
+        let end = address
+            .checked_add(size.max(1))
+            .and_then(|end| end.checked_next_multiple_of(page))
+            .ok_or(VirtualError::NotReserved)?
+            .min(start + region.size);
         memory.unmap(base, end - base);
         Ok((base, end - base))
     }
@@ -243,6 +262,33 @@ mod tests {
         assert_eq!(
             vm.commit(&mut memory, 0x7000_0000, 1),
             Err(VirtualError::NotReserved)
+        );
+    }
+}
+
+#[cfg(test)]
+mod audit_frey_virtual_memory {
+    use super::*;
+    use crate::memory::map::GPU_REGISTERS_BASE;
+
+    #[test]
+    fn audit_frey_fixed_reservation_cannot_cover_gpu_mmio() {
+        let mut vm = VirtualMemory::default();
+        assert!(
+            vm.reserve(GPU_REGISTERS_BASE, SIZE_64K, PageSize::Large, false)
+                .is_err(),
+            "a fixed allocation must respect the same MMIO exclusion as top-down allocation"
+        );
+    }
+
+    #[test]
+    fn audit_frey_huge_reservation_returns_error_instead_of_overflowing() {
+        let result = std::panic::catch_unwind(|| {
+            VirtualMemory::default().reserve(0, u32::MAX, PageSize::Small, false)
+        });
+        assert!(
+            matches!(result, Ok(Err(_))),
+            "invalid guest size must produce an allocation error"
         );
     }
 }

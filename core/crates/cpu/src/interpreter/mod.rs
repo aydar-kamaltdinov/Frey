@@ -148,6 +148,7 @@ impl<M: Memory> Interpreter<M> {
         memory: &mut M,
         max_steps: u64,
     ) -> (u64, Option<Exit>) {
+        crate::state::note_running_thread(state);
         let mut steps = 0;
         let mut exit = None;
         'pages: while steps < max_steps {
@@ -213,6 +214,7 @@ impl<M: Memory> Interpreter<M> {
 
     /// Executes one instruction.
     pub fn step(&mut self, state: &mut ThreadState, memory: &mut M) -> Option<Exit> {
+        crate::state::note_running_thread(state);
         let exit = self.execute(state, memory);
         if exit.is_none() || exit.is_some_and(|exit| exit.after_instruction()) {
             state.retired_instructions += 1;

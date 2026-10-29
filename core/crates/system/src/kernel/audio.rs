@@ -119,8 +119,11 @@ impl AudioOutput {
         if !self.wanted() {
             return;
         }
+        // Mixed before the lock: the host callback waits on it, and the iterator computed
+        // the mix inside it
+        let mixed: Vec<i16> = samples.into_iter().collect();
         let mut queue = self.lock();
-        queue.extend(samples);
+        queue.extend(&mixed);
         let excess = queue.len().saturating_sub(KEPT_SAMPLES);
         let dropped = excess.next_multiple_of(2).min(queue.len());
         queue.drain(..dropped);
@@ -129,7 +132,16 @@ impl AudioOutput {
     /// Host side: fills `out` with the oldest samples, the rest with silence; returns how
     /// many there were.
     pub fn pull(&self, out: &mut [i16]) -> usize {
-        let mut queue = self.lock();
+        // The audio callback never waits: while the guest side holds the lock (a copy) this
+        // buffer is silence
+        let mut queue = match self.samples.try_lock() {
+            Ok(queue) => queue,
+            Err(std::sync::TryLockError::Poisoned(poison)) => poison.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                out.fill(0);
+                return 0;
+            }
+        };
         let count = out.len().min(queue.len());
         for (slot, sample) in out.iter_mut().zip(queue.drain(..count)) {
             *slot = sample;

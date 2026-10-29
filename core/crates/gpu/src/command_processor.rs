@@ -269,10 +269,13 @@ impl CommandProcessor {
 
     pub fn process(&mut self, bus: &mut dyn GpuBus) -> Progress {
         let progress = self.process_ring(bus);
-        // The ring is empty: the renderer delivers results the title may be polling for
-        // (sample counts), which need its submitted work done; the title sends nothing more
-        // until they arrive
-        if progress == Progress::Idle && self.indirect_stack.is_empty() {
+        // The ring is empty, or a wait packet blocks it: the renderer delivers results the
+        // title may be polling for (sample counts, exported memory), which need its submitted
+        // work done. A wait for such a value (ZPASS_DONE, then WAIT_REG_MEM on its address)
+        // never ended when only an empty ring let the renderer finish
+        if progress == Progress::Waiting
+            || (progress == Progress::Idle && self.indirect_stack.is_empty())
+        {
             if let Some(renderer) = self.renderer.as_mut() {
                 renderer.idle(bus);
             }
@@ -1063,5 +1066,76 @@ mod tests {
         let (mut bus, mut cp) = bus_with(&type3(SET_CONSTANT, &[(4 << 16) | 0x5, 0xABCD]));
         cp.process(&mut bus);
         assert_eq!(bus.registers.get(0x2005), 0xABCD);
+    }
+}
+
+#[cfg(test)]
+mod audit_frey_progress {
+    use super::*;
+    use crate::renderer::{Draw, Renderer};
+
+    struct Bus {
+        words: Vec<u32>,
+        registers: crate::registers::Registers,
+    }
+    impl GpuBus for Bus {
+        fn read_physical(&mut self, address: u32) -> u32 {
+            self.words[address as usize / 4]
+        }
+        fn write_physical(&mut self, address: u32, value: u32) {
+            self.words[address as usize / 4] = value;
+        }
+        fn registers(&mut self) -> &mut crate::registers::Registers {
+            &mut self.registers
+        }
+    }
+    struct DeferredSamples {
+        address: Option<u32>,
+    }
+    impl Renderer for DeferredSamples {
+        fn draw(&mut self, _: &mut dyn GpuBus, _: &Draw) -> Result<(), String> {
+            Ok(())
+        }
+        fn sample_count(&mut self, _: &mut dyn GpuBus, address: u32) -> bool {
+            self.address = Some(address);
+            true
+        }
+        fn idle(&mut self, bus: &mut dyn GpuBus) {
+            if let Some(address) = self.address.take() {
+                bus.write_physical(address, 1);
+            }
+        }
+    }
+    fn packet(op: u8, payload: &[u32]) -> Vec<u32> {
+        let mut words = vec![0xC000_0000 | ((payload.len() as u32 - 1) << 16) | ((op as u32) << 8)];
+        words.extend_from_slice(payload);
+        words
+    }
+    #[test]
+    fn audit_frey_wait_on_renderer_result_can_make_progress() {
+        let mut words = packet(EVENT_WRITE_ZPD, &[0]);
+        words.extend(packet(
+            WAIT_REG_MEM,
+            &[WAIT_MEMORY_SPACE | 3, 0x300, 1, u32::MAX, 0],
+        ));
+        words.extend(packet(MEM_WRITE, &[0x304, 7]));
+        let mut bus = Bus {
+            words: vec![0; 0x2000],
+            registers: Default::default(),
+        };
+        bus.words[0x1000 / 4..0x1000 / 4 + words.len()].copy_from_slice(&words);
+        bus.registers.set(CP_RB_WPTR, words.len() as u32);
+        bus.registers.set(RB_SAMPLE_COUNT_ADDR, 0x300);
+        let mut cp = CommandProcessor::default();
+        cp.set_ring(0x1000, 64);
+        cp.renderer = Some(Box::new(DeferredSamples { address: None }));
+        for _ in 0..3 {
+            cp.process(&mut bus);
+        }
+        assert_eq!(
+            bus.words[0x304 / 4],
+            7,
+            "a GPU wait must allow the renderer producing its value to complete"
+        );
     }
 }

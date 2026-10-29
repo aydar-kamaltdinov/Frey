@@ -180,3 +180,40 @@ pub fn xam_user_write_profile_settings(call: &mut Call) -> Result<Outcome, Failu
     }
     Ok(Outcome::Return(ERROR_SUCCESS))
 }
+
+/// XamUserGetOnlineCountryFromXUID(XUID) → country byte: the console's XConfig country (no
+/// online account; Fable II stores the low byte, 82CFAF34)
+pub fn xam_user_get_online_country_from_xuid(_call: &mut Call) -> Result<Outcome, Failure> {
+    Ok(Outcome::Return(crate::kernel::xconfig::COUNTRY_UNITED_STATES as u64))
+}
+
+/// XamUserGetOnlineLanguageFromXUID(XUID) → language: the console's XConfig language
+pub fn xam_user_get_online_language_from_xuid(_call: &mut Call) -> Result<Outcome, Failure> {
+    Ok(Outcome::Return(crate::kernel::xconfig::LANGUAGE_ENGLISH as u64))
+}
+
+/// XamUserGetMembershipTierFromXUID(XUID) → tier byte: 0, an offline profile with no Live
+/// membership (tier numbering assumed; Fable II stores the low byte, 82CFAF64)
+pub fn xam_user_get_membership_tier_from_xuid(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel
+        .note_once("XamUserGetMembershipTierFromXUID: answered 0 (no membership, assumed)");
+    Ok(Outcome::Return(0))
+}
+
+/// XamGetExecutionId(XEX_EXECUTION_ID** out) → HRESULT: a pointer to the running title's
+/// execution info (the XEX header's 0x18 bytes, copied once into system data). Fable II asks
+/// for it after the character choice (called from 82CBD91C)
+pub fn xam_get_execution_id(call: &mut Call) -> Result<Outcome, Failure> {
+    const E_FAIL: u64 = 0x8000_4005;
+    let out = call.argument_u32(0);
+    let Some(bytes) = call.image.execution_id else {
+        return Ok(Outcome::Return(E_FAIL));
+    };
+    if call.kernel.execution_id == 0 {
+        let block = call.data.allocate(call.memory, bytes.len() as u32)?;
+        call.memory.write_bytes(block, &bytes)?;
+        call.kernel.execution_id = block;
+    }
+    call.memory.write_u32(out, call.kernel.execution_id)?;
+    Ok(Outcome::Return(0))
+}

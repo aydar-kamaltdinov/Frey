@@ -239,6 +239,9 @@ impl<M: Memory> Interpreter<M> {
         };
         let next = pc.wrapping_add(INSTRUCTION_BYTES);
         memory.note_instruction(pc, state.lr as u32);
+        if !break_points().is_empty() {
+            report_break(pc, state, memory);
+        }
         let mut core = Core { state, memory, pc };
         match handler(&mut core, word) {
             Ok(Flow::Next) => {
@@ -308,5 +311,80 @@ impl<M: Memory> Core<'_, M> {
     /// The instruction after this one: the link value of branches
     pub fn next_pc(&self) -> u32 {
         self.pc.wrapping_add(INSTRUCTION_BYTES)
+    }
+}
+
+/// Debugging (env `FREY_BREAK=<hex pc>[,...]`, interpreter only): the first hits of each
+/// address are printed with lr and r3-r6, r31 (stderr), without stopping
+fn break_points() -> &'static [u32] {
+    static POINTS: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    POINTS.get_or_init(|| {
+        std::env::var("FREY_BREAK")
+            .map(|text| {
+                text.split(',')
+                    .filter_map(|pc| u32::from_str_radix(pc.trim(), 16).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
+/// Text at `address`, or at the address stored there, when it reads as a C string
+fn break_text<M: Memory>(memory: &mut M, address: u32) -> Option<String> {
+    let text = |memory: &mut M, at: u32| -> Option<String> {
+        let mut bytes = [0u8; 64];
+        memory.read(at, &mut bytes).ok()?;
+        let end = bytes.iter().position(|&b| b == 0)?;
+        let text = &bytes[..end];
+        (text.len() >= 2 && text.iter().all(|b| (0x20..0x7F).contains(b)))
+            .then(|| String::from_utf8_lossy(text).into_owned())
+    };
+    // Up to two pointers deep (refcounted strings: object → block → characters)
+    text(memory, address)
+        .or_else(|| {
+            let pointer = memory.read_u32(address).ok()?;
+            text(memory, pointer).map(|t| format!("*{t}"))
+        })
+        .or_else(|| {
+            let pointer = memory.read_u32(address).ok()?;
+            let inner = memory.read_u32(pointer).ok()?;
+            text(memory, inner).map(|t| format!("**{t}"))
+        })
+}
+
+#[cold]
+fn report_break<M: Memory>(pc: u32, state: &ThreadState, memory: &mut M) {
+    const HITS_SHOWN: u32 = 20;
+    static HITS: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+    if !break_points().contains(&pc) {
+        return;
+    }
+    let mut hits = HITS.lock().unwrap();
+    let count = match hits.iter_mut().find(|(at, _)| *at == pc) {
+        Some((_, count)) => {
+            *count += 1;
+            *count
+        }
+        None => {
+            hits.push((pc, 1));
+            1
+        }
+    };
+    if count <= HITS_SHOWN {
+        let r = |n: usize| state.gpr[n] as u32;
+        eprintln!(
+            "break {pc:08X} #{count}: lr {:08X} r3 {:08X} r4 {:08X} r5 {:08X} r6 {:08X} r31 {:08X}",
+            state.lr as u32,
+            r(3),
+            r(4),
+            r(5),
+            r(6),
+            r(31)
+        );
+        for n in 3..=6 {
+            if let Some(text) = break_text(memory, r(n)) {
+                eprintln!("  r{n} -> \"{text}\"");
+            }
+        }
     }
 }

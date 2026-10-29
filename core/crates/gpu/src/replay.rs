@@ -33,6 +33,8 @@ const TAG_MEMORY: u8 = 1;
 const TAG_REGISTERS: u8 = 2;
 const TAG_DRAW: u8 = 3;
 const TAG_FRAME_END: u8 = 4;
+/// ZPASS_DONE (occlusion counts): replayed so the renderer counts the same queries
+const TAG_SAMPLE_COUNT: u8 = 5;
 
 type Encoder = lz4_flex::frame::FrameEncoder<std::io::BufWriter<std::fs::File>>;
 
@@ -260,8 +262,14 @@ impl Renderer for RecordingRenderer {
     }
 
     fn sample_count(&mut self, bus: &mut dyn GpuBus, address: u32) -> bool {
-        // Not recorded: a replay counts no samples
-        self.inner.sample_count(bus, address)
+        self.recorded(
+            bus,
+            |renderer, bus| renderer.sample_count(bus, address),
+            |out| {
+                out.write_all(&[TAG_SAMPLE_COUNT])?;
+                out.write_all(&address.to_le_bytes())
+            },
+        )
     }
 
     fn frame_end(&mut self, bus: &mut dyn GpuBus, front_buffer: u32) {
@@ -420,6 +428,10 @@ pub enum Call {
     FrameEnd {
         front_buffer: u32,
     },
+    /// ZPASS_DONE: the samples counted so far to `address`
+    SampleCount {
+        address: u32,
+    },
 }
 
 pub struct Replay {
@@ -490,6 +502,7 @@ impl Replay {
                         front_buffer: self.u32()?,
                     }))
                 }
+                TAG_SAMPLE_COUNT => return Ok(Some(Call::SampleCount { address: self.u32()? })),
                 other => return Err(std::io::Error::other(format!("unknown event {other}"))),
             }
         }

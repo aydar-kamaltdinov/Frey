@@ -76,8 +76,9 @@ const BLEND_REGISTERS: [u32; MAX_TARGETS] = [0x2201, 0x2209, 0x220A, 0x220B];
 fn color_format(format: u32) -> Option<vk::Format> {
     match format {
         0 | 1 => Some(vk::Format::R8G8B8A8_UNORM),
-        2 | 10 => Some(vk::Format::A2B10G10R10_UNORM_PACK32),
-        3 | 5 | 7 | 12 => Some(vk::Format::R16G16B16A16_SFLOAT),
+        // 2:10:10:10 in all its views (one image, `format_class`); the integer views clamp
+        // their outputs to 0..1 (`ControlConstants::unorm_targets`)
+        2 | 3 | 5 | 7 | 10 | 12 => Some(vk::Format::R16G16B16A16_SFLOAT),
         4 | 6 => Some(vk::Format::R16G16_SFLOAT),
         14 => Some(vk::Format::R32_SFLOAT),
         15 => Some(vk::Format::R32G32_SFLOAT),
@@ -85,12 +86,13 @@ fn color_format(format: u32) -> Option<vk::Format> {
     }
 }
 
-/// One image for the formats that are views of the same EDRAM data: 2:10:10:10 float (3), its
-/// integer view (10) and its 16-bit storage (12). Gears of War draws its scene as 3 and
-/// resolves the same place as 10 and 12; apart, the resolves read never-drawn images.
+/// One image for the formats that are views of the same EDRAM data: 2:10:10:10 (2), its float
+/// form (3), and the views 10 and 12. Gears of War draws its scene as 3 and resolves the same
+/// place as 10 and 12; Fable II draws its title background as 2, the letters over it as 10 and
+/// resolves 2. Apart, the resolves read never-drawn images.
 fn format_class(format: u32) -> u32 {
     match format {
-        10 | 12 => 3,
+        2 | 10 | 12 => 3,
         other => other,
     }
 }
@@ -104,7 +106,25 @@ fn resolve_format(format: u32) -> Option<vk::Format> {
         // 2:10:10:10 (Gears of War); 16:16 kept as floats, sampled as they are
         FORMAT_2_10_10_10 => Some(vk::Format::A2B10G10R10_UNORM_PACK32),
         FORMAT_16_16 => Some(vk::Format::R16G16_SFLOAT),
+        // 32-bit float (Fable II's luminance chain), sampled as that texture format
+        FORMAT_32_FLOAT => Some(vk::Format::R32_SFLOAT),
+        // 8-bit (Fable II's loading screen): sampled as (r, 0, 0, 1), not yet with the value
+        // in every component as memory textures of the format are
+        FORMAT_8 => Some(vk::Format::R8_UNORM),
+        // 1:5:5:5 (Fable II's 256×256 mip chain), kept as 8:8:8:8: sampled from the image
+        FORMAT_1_5_5_5 => Some(vk::Format::R8G8B8A8_UNORM),
         _ => None,
+    }
+}
+
+/// Bytes of a texel of resolve destination format `format` in memory (the output image may
+/// hold it wider: 1:5:5:5 is kept as 8:8:8:8)
+fn resolve_texel_bytes(format: u32) -> u32 {
+    match format {
+        FORMAT_16_16_16_16_FLOAT => 8,
+        FORMAT_8 => 1,
+        FORMAT_1_5_5_5 => 2,
+        _ => 4,
     }
 }
 
@@ -121,6 +141,20 @@ const FORMAT_16_16_16_16_FLOAT: u32 = 32;
 /// Texture formats 2:10:10:10 and 16:16
 const FORMAT_2_10_10_10: u32 = 7;
 const FORMAT_16_16: u32 = 25;
+/// Texture format 32 float
+const FORMAT_32_FLOAT: u32 = 36;
+/// 32:32 and 32:32:32:32 float (memory export elements)
+const FORMAT_32_32_FLOAT_EXPORT: u32 = 37;
+const FORMAT_32_32_32_32_FLOAT_EXPORT: u32 = 38;
+/// Texture format 16 (one 16-bit channel: Fable II's terrain heights)
+const FORMAT_16: u32 = 24;
+/// Texture format 8:8 (two channels)
+const FORMAT_8_8: u32 = 10;
+/// Texture format 1:5:5:5 (Fable II's in-level textures)
+const FORMAT_1_5_5_5: u32 = 3;
+/// Texture format 16:16:16:16 "expand": taken as four half floats (assumption; Fable II's
+/// 64×1 tables)
+const FORMAT_16_16_16_16_EXPAND: u32 = 29;
 
 /// PA_CL_CLIP_CNTL and its CLIP_DISABLE bit (a2xx rnndb)
 const PA_CL_CLIP_CNTL: u32 = 0x2204;
@@ -149,7 +183,21 @@ mod primitive {
     pub const TRIANGLE_STRIP: u32 = 6;
     pub const RECTANGLE_LIST: u32 = 8;
     pub const QUAD_LIST: u32 = 13;
+    /// Quad patches (tessellation, `shader::PATCH_QUAD`; Fable II's terrain shader turns
+    /// R0.x into a grid cell and mirrors R0.yz by the corner in R1.x)
+    pub const QUAD_PATCH: u32 = 18;
 }
+/// Tessellator registers, laid out as R600's VGT_OUTPUT_PATH_CNTL, VGT_HOS_CNTL,
+/// VGT_HOS_MAX_TESS_LEVEL and VGT_HOS_MIN_TESS_LEVEL (AMD R6xx register reference; Fable II
+/// sets 1, 2, 15.0, 1.0 for its terrain)
+const VGT_HOS_CNTL: u32 = 0x2285;
+const TESS_MODE_MASK: u32 = 3;
+/// Adaptive tessellation: the index data are per-edge factors (four a quad patch)
+const TESS_MODE_ADAPTIVE: u32 = 2;
+const QUAD_PATCH_EDGES: u32 = 4;
+/// PA_SU_SC_MODE_CNTL MULTI_PRIM_IB_ENA and VGT_MULTI_PRIM_IB_RESET_INDX (a2xx rnndb)
+const MULTI_PRIM_IB_ENABLE: u32 = 1 << 21;
+const VGT_MULTI_PRIM_IB_RESET_INDEX: u32 = 0x2103;
 /// Index source selects
 const SOURCE_DMA: u32 = 0;
 const SOURCE_IMMEDIATE: u32 = 1;
@@ -330,6 +378,12 @@ struct DebugEnv {
     log_samples: bool,
     /// FREY_LOG_FRAME_DRAWS: the frame whose draws are listed (stderr)
     frame_draws: Option<u64>,
+    /// FREY_PIXEL_HISTORY=x,y[,frame]: every draw that changes that pixel of its colour target
+    /// 0 (target coordinates, frame of the replay or run; all frames without it)
+    pixel_history: Option<(u32, u32, Option<u64>)>,
+    /// FREY_DUMP_AFTER_DRAW=<draw>[+<draw>...],<dir>: the colour and depth targets right after
+    /// those draws (numbers as the pixel history prints them) as PPM images
+    dump_after_draw: Option<(Vec<u64>, String)>,
 }
 
 fn debug() -> &'static DebugEnv {
@@ -347,6 +401,15 @@ fn debug() -> &'static DebugEnv {
             log_resolves: text("FREY_LOG_RESOLVES").is_some(),
             log_samples: text("FREY_LOG_SAMPLES").is_some(),
             frame_draws: text("FREY_LOG_FRAME_DRAWS").and_then(|t| t.parse().ok()),
+            dump_after_draw: text("FREY_DUMP_AFTER_DRAW").and_then(|t| {
+                let (draws, dir) = t.split_once(',')?;
+                Some((draws.split('+').filter_map(|d| d.trim().parse().ok()).collect(), dir.to_string()))
+            }),
+            pixel_history: text("FREY_PIXEL_HISTORY").and_then(|t| {
+                let mut parts = t.split(',').map(|p| p.trim().parse::<u64>().ok());
+                let (x, y) = (parts.next()??, parts.next()??);
+                Some((x as u32, y as u32, parts.next().flatten()))
+            }),
         }
     })
 }
@@ -502,6 +565,14 @@ pub struct VulkanRenderer {
     /// Write-backs recorded in the current command buffer, and ones whose copy has finished
     writebacks_recorded: Vec<Writeback>,
     writebacks_ready: Vec<Writeback>,
+    /// Memory-export record regions drawn but not yet read (`collect_exports`)
+    exports_pending: Vec<(usize, usize)>,
+    /// Records read, to be written into memory (`settle_exports`)
+    exports_ready: Vec<Vec<u8>>,
+    /// GPU waits for memory exports (report)
+    export_waits: u64,
+    /// The last value `pixel_history_sample` printed per target
+    pixel_history_last: HashMap<TargetKey, String>,
     /// ZPASS_DONE events seen: queries run from then on (`sample_count`)
     counting_samples: bool,
     /// Frames ended
@@ -546,7 +617,8 @@ pub struct VulkanRenderer {
     log_left: usize,
     pub log: Vec<String>,
     pub submissions: u64,
-    /// Texture fetch constant fields not applied yet, by description: count of uploads
+    /// Things not applied or only approximated (texture fields, skipped draws, ...), by
+    /// description: how many times
     ignored_fetch: std::collections::BTreeMap<String, u64>,
     /// Draws by render target format (`ignored_fetch` in the report: 1 is treated as 0)
     target_formats: [u64; 16],
@@ -585,7 +657,10 @@ impl VulkanRenderer {
                         .binding(shader::BINDING_FIRST_TEXTURE + slot)
                         .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                         .descriptor_count(1)
-                        .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                        // Vertex shaders fetch textures too (`shader::VERTEX_TEXTURE_FIRST`)
+                        .stage_flags(
+                            vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::VERTEX,
+                        ),
                 );
             }
             let set_layout = device
@@ -676,6 +751,10 @@ impl VulkanRenderer {
                 garbage: Garbage::default(),
                 writebacks_recorded: Vec::new(),
                 writebacks_ready: Vec::new(),
+                exports_pending: Vec::new(),
+                exports_ready: Vec::new(),
+                export_waits: 0,
+                pixel_history_last: HashMap::default(),
                 counting_samples: false,
                 frames: 0,
                 positions_checked: Default::default(),
@@ -1154,6 +1233,8 @@ impl VulkanRenderer {
     /// Space in the upload buffer (aligned to 256) without writing it; flushes when full.
     fn reserve(&mut self, size: u64) -> Result<u64, String> {
         if self.upload_used + size > UPLOAD_BYTES {
+            // Export records are read out before their buffer can be reused
+            self.collect_exports()?;
             self.flush()?;
             if size > UPLOAD_BYTES {
                 return Err("upload larger than the upload buffer".into());
@@ -1204,8 +1285,12 @@ impl VulkanRenderer {
         }
         if stage == Stage::Pixel {
             control_key ^= (control.float10_targets as u64) << 56;
+            control_key ^= (control.unorm_targets as u64) << 48;
+            control.patch = 0;
         } else {
+            control_key ^= (control.patch as u64) << 40;
             control.float10_targets = 0;
+            control.unorm_targets = 0;
         }
         let key = words_hash
             ^ variant.wrapping_mul(0xD6E8_FEB8_6659_FD93)
@@ -1235,6 +1320,33 @@ impl VulkanRenderer {
         }
     }
 
+    /// Clears a new colour image to zero and leaves it in TRANSFER_DST layout. New images hold
+    /// whatever the memory held: zeros under MoltenVK, old frames' bytes on Adreno, which a read
+    /// before the first write shows as noise (Fable II's title, a band right of centre, only on
+    /// the phone)
+    fn clear_new_image(&mut self, image: vk::Image) {
+        self.end_pass();
+        let (device, command) = (self.context.vk(), self.command);
+        image_barrier(
+            device,
+            command,
+            image,
+            vk::ImageAspectFlags::COLOR,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        );
+        // SAFETY: the image is in TRANSFER_DST layout
+        unsafe {
+            device.cmd_clear_color_image(
+                command,
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &vk::ClearColorValue { float32: [0.0; 4] },
+                &[crate::context::range(vk::ImageAspectFlags::COLOR)],
+            )
+        };
+    }
+
     fn target(&mut self, key: TargetKey) -> Result<&mut Target, String> {
         if !self.targets.contains_key(&key) {
             let image = self
@@ -1250,11 +1362,12 @@ impl VulkanRenderer {
                     vk::ImageAspectFlags::COLOR,
                 )
                 .map_err(|e| e.to_string())?;
+            self.clear_new_image(image.image);
             self.targets.insert(
                 key,
                 Target {
                     image,
-                    layout: vk::ImageLayout::UNDEFINED,
+                    layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 },
             );
         }
@@ -1627,13 +1740,56 @@ impl VulkanRenderer {
                 r.get(reg::VGT_INDX_OFFSET)
             );
         }
+        use primitive::*;
+        // Primitive restart (PA_SU_SC_MODE_CNTL MULTI_PRIM_IB_ENA, reset index
+        // VGT_MULTI_PRIM_IB_RESET_INDX): strips and fans broken at the reset index become lists.
+        // Kept as indices, the reset vertex stretched Fable II's buildings across its screen
+        let restart = bus.registers().get(reg::PA_SU_SC_MODE_CNTL) & MULTI_PRIM_IB_ENABLE != 0;
+        let reset = bus.registers().get(VGT_MULTI_PRIM_IB_RESET_INDEX);
+        let restarted = restart
+            && matches!(draw.primitive(), TRIANGLE_STRIP | TRIANGLE_FAN | LINE_STRIP)
+            && source.contains(&reset);
+        if restarted {
+            words.clear();
+            for run in source.split(|&index| index == reset) {
+                match draw.primitive() {
+                    TRIANGLE_STRIP => {
+                        for i in 0..run.len().saturating_sub(2) {
+                            // Every other triangle swaps two corners to keep the winding
+                            if i % 2 == 0 {
+                                words.extend([run[i], run[i + 1], run[i + 2]]);
+                            } else {
+                                words.extend([run[i + 1], run[i], run[i + 2]]);
+                            }
+                        }
+                    }
+                    TRIANGLE_FAN => {
+                        for i in 1..run.len().saturating_sub(1) {
+                            words.extend([run[0], run[i], run[i + 1]]);
+                        }
+                    }
+                    _ => {
+                        for pair in run.windows(2) {
+                            words.extend([pair[0], pair[1]]);
+                        }
+                    }
+                }
+            }
+            std::mem::swap(words, source);
+        }
         let offset = bus.registers().get(reg::VGT_INDX_OFFSET);
         if offset != 0 {
             for index in source.iter_mut() {
                 *index = index.wrapping_add(offset);
             }
         }
-        use primitive::*;
+        if restarted {
+            return Ok(if draw.primitive() == LINE_STRIP {
+                vk::PrimitiveTopology::LINE_LIST
+            } else {
+                vk::PrimitiveTopology::TRIANGLE_LIST
+            });
+        }
         Ok(match draw.primitive() {
             POINT_LIST => vk::PrimitiveTopology::POINT_LIST,
             LINE_LIST => vk::PrimitiveTopology::LINE_LIST,
@@ -1653,7 +1809,81 @@ impl VulkanRenderer {
             }
             // Expanded to quads with the vertex data (`expand_rectangles`)
             RECTANGLE_LIST => vk::PrimitiveTopology::PATCH_LIST,
-            other => return Err(format!("primitive type {other}")),
+            // Each patch as its triangle: vertices 3p + k (the vertex shader makes the corners,
+            // `shader::ControlConstants::patch`); the factors are not applied (Fable II's
+            // terrain passes 1.0, no subdivision)
+            QUAD_PATCH => {
+                // Debugging (env FREY_LOG_PATCHES): each patch draw's factors (distinct values)
+                if std::env::var("FREY_LOG_PATCHES").is_ok() {
+                    let mut factors: Vec<u32> = source.clone();
+                    factors.sort_unstable();
+                    factors.dedup();
+                    let shown: Vec<f32> = factors.iter().take(8).map(|&f| f32::from_bits(f)).collect();
+                    if std::env::var("FREY_LOG_PATCHES").as_deref() == Ok("all") {
+                        let all: Vec<f32> = source.iter().map(|&f| f32::from_bits(f)).collect();
+                        eprintln!(
+                            "patch factors ib {:08X}: {all:?}",
+                            draw.payload.first().copied().unwrap_or(0)
+                        );
+                    }
+                    eprintln!(
+                        "patch draw: {} values, mode {:08X}, factors {:?} vs {:016x} ps {:016x}",
+                        source.len(),
+                        bus.registers().get(VGT_HOS_CNTL),
+                        shown,
+                        draw.vertex_hash,
+                        draw.pixel_hash
+                    );
+                }
+                // Adaptive mode reads a factor per edge, the other modes take the level from
+                // VGT_HOS_MAX_TESS_LEVEL. The factors are not applied: each patch is one quad
+                let patches = if bus.registers().get(VGT_HOS_CNTL) & TESS_MODE_MASK == TESS_MODE_ADAPTIVE {
+                    source.len() as u32 / QUAD_PATCH_EDGES
+                } else {
+                    source.len() as u32
+                };
+                let quad = std::env::var("FREY_PATCH")
+                    .ok()
+                    .and_then(|t| t.parse::<u32>().ok())
+                    .unwrap_or(shader::PATCH_QUAD)
+                    & shader::PATCH_QUAD
+                    != 0;
+                source.clear();
+                if quad {
+                    source.extend((0..patches).flat_map(|p| [0, 1, 2, 0, 2, 3].map(|k| 4 * p + k)));
+                } else {
+                    source.extend(0..patches * 3);
+                }
+                vk::PrimitiveTopology::TRIANGLE_LIST
+            }
+            other => {
+                // Debugging aid: the first few draws of an unknown type, with their indices
+                static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if std::env::var("FREY_LOG_UNKNOWN_PRIMITIVES").is_ok()
+                    && SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8
+                {
+                    let r = bus.registers();
+                    eprintln!(
+                        "primitive {other}: vs {:016x} count {count} indices {:?} mode {:08X} vgt {:08X?}",
+                        {
+                            use std::hash::{Hash, Hasher};
+                            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                            draw.vertex_shader.to_vec().hash(&mut hasher);
+                            hasher.finish()
+                        },
+                        &source[..source.len().min(6)],
+                        r.get(reg::PA_SU_SC_MODE_CNTL),
+                        (0x2100..0x2108).map(|i| r.get(i)).collect::<Vec<_>>()
+                    );
+                    for constant in [8u32, 11, 46, 47, 72, 113, 114, 115, 254, 255] {
+                        let base = reg::FLOAT_CONSTANTS + 4 * constant;
+                        let value: Vec<f32> =
+                            (0..4).map(|i| f32::from_bits(r.get(base + i))).collect();
+                        eprintln!("  C{constant} = {value:?}");
+                    }
+                }
+                return Err(format!("primitive type {other}"));
+            }
         })
     }
 
@@ -1957,9 +2187,14 @@ impl VulkanRenderer {
     /// A linear one-channel (FMT_8) texture uploaded as R8: rows copied, the fetch swizzle
     /// applied by the view (X is the channel; Y and Z read 0 and W 1, as R8 samples).
     #[allow(clippy::too_many_arguments)]
+    /// A texture uploaded as its own texels (`texels`, row-major, `format`), not decoded to
+    /// 8:8:8:8: 8-bit linear textures and 32-bit float tables. The fetch swizzle goes into the
+    /// view.
     fn texture_single_channel(
         &mut self,
-        source: &[u8],
+        texels: &[u8],
+        format: vk::Format,
+        replicate: bool,
         key: (u32, u32, [u32; 3]),
         key_words: [u32; 3],
         bytes: u32,
@@ -1968,18 +2203,24 @@ impl VulkanRenderer {
         swizzle: u32,
     ) -> Result<vk::ImageView, String> {
         let (width, height) = (fetch.width, fetch.height);
-        let pitch = fetch.pitch.max(width) as usize;
-        let mut texels = Vec::with_capacity((width * height) as usize);
-        for row in source.chunks(pitch).take(height as usize) {
-            texels.extend_from_slice(&row[..width as usize]);
+        if let Some(directory) = &self.texture_dump {
+            self.dumped_textures.push((
+                format!(
+                    "{directory}/texture-{:08x}-{width}x{height}-fmt{}.raw",
+                    key.0, fetch.format
+                ),
+                texels.to_vec(),
+            ));
         }
         self.end_pass();
-        let offset = self.upload(&texels)?;
+        let offset = self.upload(texels)?;
         if !cached {
             if let Some(old) = self.textures.remove(&key) {
                 self.garbage.images.push(old.image);
             }
+            // One channel: every component reads it (as the 8-bit path above)
             let component = |select: u32| match select {
+                0..=3 if replicate => vk::ComponentSwizzle::R,
                 0 => vk::ComponentSwizzle::R,
                 1 => vk::ComponentSwizzle::G,
                 2 => vk::ComponentSwizzle::B,
@@ -1998,7 +2239,7 @@ impl VulkanRenderer {
                 .image_mapped(
                     width,
                     height,
-                    vk::Format::R8_UNORM,
+                    format,
                     vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
                     components,
                 )
@@ -2330,6 +2571,7 @@ impl VulkanRenderer {
                 return Ok(view);
             }
             if self.resolved.contains_key(&address) {
+                self.ignored_note("cube texture over a resolve output not square-faced: blank cube");
                 return Ok(self.blank_cube.view);
             }
         }
@@ -2378,9 +2620,19 @@ impl VulkanRenderer {
             FORMAT_8_8_8_8 => (1, 4),
             FORMAT_8 => (1, 1),
             FORMAT_24_8 => (1, 4),
+            FORMAT_32_FLOAT => (1, 4),
+            FORMAT_1_5_5_5 => (1, 2),
+            FORMAT_16 => (1, 2),
+            FORMAT_8_8 => (1, 2),
+            FORMAT_16_16_16_16_EXPAND => (1, 8),
             format => match frey_gpu::compressed::block_bytes(format) {
                 Some(bytes) => (4, bytes),
-                None => return Err(format!("texture format {format}")),
+                None => {
+                    return Err(format!(
+                        "texture format {format} ({}x{} at {address:08X})",
+                        fetch.width, fetch.height
+                    ))
+                }
             },
         };
         // 1D and 3D textures lay out their size differently and need other image types:
@@ -2389,8 +2641,10 @@ impl VulkanRenderer {
         if dimension == TEXTURE_DIMENSION_3D {
             return self.texture_volume(bus, address, &words, &fetch);
         }
-        if dimension == TEXTURE_DIMENSION_1D {
-            return Err("texture dimension 1D".into());
+        // 1D: a row, sampled as a 2D texture one texel high (Fable II's 512×1 float tables;
+        // the second coordinate cannot leave the row). Longer than the 2D size field: not yet
+        if dimension == TEXTURE_DIMENSION_1D && fetch.height != 1 {
+            return Err(format!("texture dimension 1D, {}x{}", fetch.width, fetch.height));
         }
         let (width, height) = (fetch.width, fetch.height);
         if width as u64 * height as u64 * 4 > UPLOAD_BYTES as u64 / 2 {
@@ -2469,7 +2723,85 @@ impl VulkanRenderer {
         bus.read_bytes(address, &mut source);
         bus.watch(address, bytes);
         if element == 1 && !fetch.tiled && faces == 1 {
-            return self.texture_single_channel(&source, key, key_words, bytes, cached, &fetch, swizzle);
+            let pitch = pitch as usize;
+            let mut texels = Vec::with_capacity((width * height) as usize);
+            for row in source.chunks(pitch).take(height as usize) {
+                texels.extend_from_slice(&row[..width as usize]);
+            }
+            return self.texture_single_channel(
+                &texels, vk::Format::R8_UNORM, true, key, key_words, bytes, cached, &fetch, swizzle,
+            );
+        }
+        // 32-bit float: the words themselves, little-endian after the endian swap (Fable II's
+        // 512×1 tables the CPU writes)
+        if fetch.format == FORMAT_32_FLOAT && faces == 1 {
+            frey_gpu::compressed::swap_endian(&mut source, fetch.endian);
+            let mut texels = Vec::with_capacity((width * height * 4) as usize);
+            for y in 0..height {
+                for x in 0..width {
+                    let index = if fetch.tiled {
+                        tiling::tiled_offset(x, y, pitch, 4)
+                    } else {
+                        y * pitch + x
+                    } as usize;
+                    texels.extend_from_slice(&source[index * 4..index * 4 + 4]);
+                }
+            }
+            return self.texture_single_channel(
+                &texels, vk::Format::R32_SFLOAT, true, key, key_words, bytes, cached, &fetch, swizzle,
+            );
+        }
+        // One 16-bit channel, in every component (as the 8-bit format)
+        if fetch.format == FORMAT_16 && faces == 1 {
+            frey_gpu::compressed::swap_endian(&mut source, fetch.endian);
+            let mut texels = Vec::with_capacity((width * height * 2) as usize);
+            for y in 0..height {
+                for x in 0..width {
+                    let index = if fetch.tiled {
+                        tiling::tiled_offset(x, y, pitch, 2)
+                    } else {
+                        y * pitch + x
+                    } as usize;
+                    texels.extend_from_slice(&source[index * 2..index * 2 + 2]);
+                }
+            }
+            return self.texture_single_channel(
+                &texels,
+                vk::Format::R16_UNORM,
+                true,
+                key,
+                key_words,
+                bytes,
+                cached,
+                &fetch,
+                swizzle,
+            );
+        }
+        // Four half floats: the texels themselves, in 16-bit order after the endian swap
+        if fetch.format == FORMAT_16_16_16_16_EXPAND && faces == 1 {
+            frey_gpu::compressed::swap_endian(&mut source, fetch.endian);
+            let mut texels = Vec::with_capacity((width * height * 8) as usize);
+            for y in 0..height {
+                for x in 0..width {
+                    let index = if fetch.tiled {
+                        tiling::tiled_offset(x, y, pitch, 8)
+                    } else {
+                        y * pitch + x
+                    } as usize;
+                    texels.extend_from_slice(&source[index * 8..index * 8 + 8]);
+                }
+            }
+            return self.texture_single_channel(
+                &texels,
+                vk::Format::R16G16B16A16_SFLOAT,
+                false,
+                key,
+                key_words,
+                bytes,
+                cached,
+                &fetch,
+                swizzle,
+            );
         }
         let face_texels = (width * height * 4) as usize;
         let mut texels = vec![0u8; face_texels * faces as usize];
@@ -2488,10 +2820,31 @@ impl VulkanRenderer {
                 } as usize;
                 let data = &source[index * element as usize..(index + 1) * element as usize];
                 if element == 1 {
-                    // 8: one channel in X (the fetch swizzle spreads it: NFS MW's movie planes
-                    // use XXX1)
+                    // 8: its one channel in every component, before the fetch swizzle. Fable
+                    // II's font (identity swizzle) is white with the glyphs in alpha this way,
+                    // red on black boxes with the value in X alone; NFS MW's movie planes
+                    // (XXX1) read the same either way
                     let at = ((by * width + bx) * 4) as usize;
-                    texels[at..at + 4].copy_from_slice(&[data[0], 0, 0, 0xFF]);
+                    texels[at..at + 4].copy_from_slice(&[data[0]; 4]);
+                    continue;
+                }
+                if fetch.format == FORMAT_8_8 {
+                    // X in the low byte after the endian swap (component 0 lowest)
+                    let at = ((by * width + bx) * 4) as usize;
+                    texels[at..at + 4].copy_from_slice(&[data[0], data[1], 0, 0xFF]);
+                    continue;
+                }
+                if fetch.format == FORMAT_1_5_5_5 {
+                    // X in the low five bits, as packed vertex formats; W the top bit
+                    let value = u16::from_le_bytes([data[0], data[1]]) as u32;
+                    let five = |shift: u32| (((value >> shift) & 31) * 255 / 31) as u8;
+                    let at = ((by * width + bx) * 4) as usize;
+                    texels[at..at + 4].copy_from_slice(&[
+                        five(0),
+                        five(5),
+                        five(10),
+                        if value & 0x8000 != 0 { 255 } else { 0 },
+                    ]);
                     continue;
                 }
                 if fetch.format == FORMAT_24_8 {
@@ -2733,15 +3086,65 @@ impl VulkanRenderer {
         self.target_formats[(target_key.format & 0xF) as usize] += 1;
         // Bool constants 0x4900.. (8 words), loop constants 0x4908.. (32 words)
         let r = bus.registers();
-        let float10_targets = (0..MAX_TARGETS)
-            .filter(|&i| matches!((r.get(COLOR_INFO_REGISTERS[i]) >> 16) & 0xF, 3 | 12))
-            .fold(0, |mask, i| mask | 1 << i);
+        let targets_of = |formats: &[u32]| {
+            (0..MAX_TARGETS)
+                .filter(|&i| formats.contains(&((r.get(COLOR_INFO_REGISTERS[i]) >> 16) & 0xF)))
+                .fold(0, |mask, i| mask | 1 << i)
+        };
+        let (float10_targets, unorm_targets) = (targets_of(&[3, 12]), targets_of(&[2, 10]));
         self.control = shader::ControlConstants {
             bools: std::array::from_fn(|i| r.get(BOOL_CONSTANTS + i as u32)),
             loops: std::array::from_fn(|i| r.get(LOOP_CONSTANTS + i as u32)),
             float10_targets,
+            unorm_targets,
+            // Debugging (env FREY_PATCH=<bits>, `shader::PATCH_*`) while the convention is settled
+            patch: if draw.primitive() == primitive::QUAD_PATCH {
+                // Quad patches by default (Fable II's terrain shader takes a whole grid cell
+                // from each patch index, its two triangles from R1.x: 0 and 2 mirror (u, v);
+                // drawn as triangles the cells came out half missing)
+                shader::PATCH_ON
+                    | std::env::var("FREY_PATCH")
+                        .ok()
+                        .and_then(|t| t.parse::<u32>().ok())
+                        .unwrap_or(shader::PATCH_QUAD)
+            } else {
+                0
+            },
         };
-        let vertex = self.shader(draw.vertex_shader, draw.vertex_hash, Stage::Vertex, 0, (0, 0))?;
+        let vertex = match self.shader(draw.vertex_shader, draw.vertex_hash, Stage::Vertex, 0, (0, 0)) {
+            Ok(vertex) => vertex,
+            Err(reason) => {
+                // Debugging (env FREY_LOG_MEMEXPORT): the raw float constants of memory-export
+                // vertex shaders' first draws
+                static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if reason.contains("export 32")
+                    && std::env::var("FREY_LOG_MEMEXPORT").is_ok()
+                    && SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6
+                {
+                    let r = bus.registers();
+                    let raw = |c: u32| -> Vec<u32> {
+                        (0..4).map(|i| r.get(reg::FLOAT_CONSTANTS + 4 * c + i)).collect()
+                    };
+                    eprintln!(
+                        "memexport vs {:016x} count {} C8 {:08X?} C9 {:08X?} C47 {:08X?}",
+                        draw.vertex_hash,
+                        draw.count(),
+                        raw(8),
+                        raw(9),
+                        raw(47)
+                    );
+                }
+                return Err(reason);
+            }
+        };
+        // Exported memory is written before a draw that is not exporting reads anything
+        if !self.exports_pending.is_empty()
+            && !self.shaders[&vertex]
+                .as_ref()
+                .is_ok_and(|shader| shader.translated.memexport)
+        {
+            self.settle_exports(bus)?;
+        }
         let interpolants = self.shaders[&vertex]
             .as_ref()
             .expect("ok")
@@ -2852,6 +3255,7 @@ impl VulkanRenderer {
         let topology = Self::indices(bus, draw, index_words, index_list)?;
         let indices: &Vec<u32> = index_list;
         if indices.is_empty() {
+            self.ignored_note(&format!("draw without indices skipped (primitive {})", draw.primitive()));
             return Ok(());
         }
         let rectangles = topology == vk::PrimitiveTopology::PATCH_LIST;
@@ -2925,7 +3329,15 @@ impl VulkanRenderer {
             if debug.contains("nocull") {
                 key.cull &= !3;
             }
-            if debug.contains("always") {
+            // "always" for every draw, "always4" / "always5" for colour / depth-only ones
+            let always = if debug.contains("always4") {
+                !self.depth_only
+            } else if debug.contains("always5") {
+                self.depth_only
+            } else {
+                debug.contains("always")
+            };
+            if always {
                 key.depth = (key.depth & !0x70) | (7 << 4);
             }
         }
@@ -3029,10 +3441,16 @@ impl VulkanRenderer {
                 data.push(Self::vertex_words(bus, constant, needed(slot))?);
             }
         }
-        // Debugging (env FREY_DUMP_DRAW=<pixel shader hash prefix>,<path>): the first such
-        // draw's indices, vertex words per slot and vertex constants C0-C31 as text
+        // Debugging (env FREY_DUMP_DRAW=<pixel shader hash prefix>,<path>[,<first>-<last>]):
+        // such draws' indices, vertex words per slot and vertex constants C0-C31 as text (only
+        // draws numbered first..=last when given, as the frame draw log numbers them)
         if let Some(spec) = &debug().dump_draw {
-            if let Some((prefix, path)) = spec.split_once(',') {
+            let mut parts = spec.splitn(3, ',');
+            let (prefix, path) = (parts.next().unwrap_or(""), parts.next());
+            let in_range = parts.next().and_then(|r| r.split_once('-')).is_none_or(|(a, b)| {
+                (a.parse().unwrap_or(0)..=b.parse().unwrap_or(u64::MAX)).contains(&self.draws)
+            });
+            if let Some(path) = path.filter(|_| in_range) {
                 // Every such draw numbered in a ring of 400 files (`path` is a directory): the
                 // last ones made are left
                 static DUMPED: std::sync::atomic::AtomicUsize =
@@ -3058,7 +3476,35 @@ impl VulkanRenderer {
                         bus.registers().get(PA_SC_WINDOW_SCISSOR_BR),
                     );
                     for (slot, words) in data.iter().enumerate() {
-                        text += &format!("slot {slot} stride {} words {:?}\n", strides[slot], words);
+                        let constant = vertex_slots[slot];
+                        let base = reg::FETCH_CONSTANTS + (constant / 3) * 6 + (constant % 3) * 2;
+                        text += &format!(
+                            "slot {slot} fetch {constant} [{:08X} {:08X}] stride {} words {:?}\n",
+                            bus.registers().get(base),
+                            bus.registers().get(base + 1),
+                            strides[slot],
+                            words
+                        );
+                    }
+                    text += &format!("index offset {:08X}\n", bus.registers().get(reg::VGT_INDX_OFFSET));
+                    // Every texture fetch constant the two shaders read
+                    for (stage, key) in [("vs", vertex), ("ps", pixel)] {
+                        if let Some(Ok(shader)) = self.shaders.get(&key) {
+                            for &constant in &shader.translated.textures {
+                                let base = reg::FETCH_CONSTANTS + 6 * constant;
+                                let words: [u32; 6] =
+                                    std::array::from_fn(|i| bus.registers().get(base + i as u32));
+                                let f = FetchConstant::decode(&words);
+                                text += &format!(
+                                    "{stage} t{constant} fmt {} {}x{} at {:08X} words {:08X?}\n",
+                                    f.format,
+                                    f.width,
+                                    f.height,
+                                    frey_gpu::bus::physical_address(f.base),
+                                    words
+                                );
+                            }
+                        }
                     }
                     for constant in 0..512u32 {
                         let base = reg::FLOAT_CONSTANTS + 4 * constant;
@@ -3089,6 +3535,19 @@ impl VulkanRenderer {
             slots[slot] = (offset / 4) as u32;
         }
         let index_offset = self.upload(word_bytes(&indices))?;
+        // Memory export: room for every vertex's records, zeroed (eA 0: not written)
+        let memexport = self.shaders[&vertex]
+            .as_ref()
+            .is_ok_and(|shader| shader.translated.memexport);
+        let memexport_region = if memexport {
+            let vertices = indices.iter().copied().max().map_or(0, |m| m + 1);
+            let bytes = (vertices * shader::MEMEXPORT_DATA * shader::MEMEXPORT_RECORD_WORDS * 4) as usize;
+            let offset = self.upload(&vec![0u8; bytes])?;
+            slots[shader::MEMEXPORT_SLOT] = (offset / 4) as u32;
+            Some((offset, bytes))
+        } else {
+            None
+        };
         // The pixel shader's texture constants, in an array (the shader map is used below)
         let (texture_list, texture_count) = {
             let translated = &self.shaders[&pixel].as_ref().expect("ok").translated.textures;
@@ -3164,7 +3623,18 @@ impl VulkanRenderer {
             let view = self.texture(bus, constant)?;
             views[slot] = (view, self.sampler(&words)?);
         }
-        let views = &views[..textures.len()];
+        // The vertex shader's textures from their own slots
+        let vertex_textures = self.shaders[&vertex]
+            .as_ref()
+            .map(|shader| shader.translated.textures.clone())
+            .unwrap_or_default();
+        for (index, &constant) in vertex_textures.iter().enumerate() {
+            let slot = (shader::VERTEX_TEXTURE_FIRST as usize + index).min(TEXTURE_SLOTS as usize - 1);
+            let base = reg::FETCH_CONSTANTS + 6 * constant;
+            let words: [u32; 6] = std::array::from_fn(|i| bus.registers().get(base + i as u32));
+            let view = self.texture(bus, constant)?;
+            views[slot] = (view, self.sampler(&words)?);
+        }
         let (width, height) = (target_key.pitch as f32, TARGET_HEIGHT as f32);
         let transform = Self::transform(bus, width / scale as f32, height / scale as f32);
         let scissor = {
@@ -3195,15 +3665,24 @@ impl VulkanRenderer {
             }
         };
         if scissor.extent.width == 0 || scissor.extent.height == 0 {
+            let r = bus.registers();
+            let note = format!(
+                "draw with an empty scissor skipped: vs {:08x} ps {:08x} tl {:08X} br {:08X} window {:08X} surface {:08X}",
+                draw.vertex_hash >> 32,
+                draw.pixel_hash >> 32,
+                r.get(reg::PA_SC_WINDOW_SCISSOR_TL),
+                r.get(reg::PA_SC_WINDOW_SCISSOR_BR),
+                r.get(PA_SC_WINDOW_OFFSET),
+                r.get(reg::RB_SURFACE_INFO),
+            );
+            self.ignored_note(&note);
             return Ok(());
         }
         // Descriptor set: one per set of texture views in this submission
         let texture_views: [(vk::ImageView, vk::Sampler); TEXTURE_SLOTS as usize] =
-            std::array::from_fn(|slot| {
-                views
-                    .get(slot)
-                    .copied()
-                    .unwrap_or((self.blank.view, self.sampler))
+            std::array::from_fn(|slot| match views[slot] {
+                (view, sampler) if view != vk::ImageView::null() => (view, sampler),
+                _ => (self.blank.view, self.sampler),
             });
         let set = match self.slot.sets.get(&texture_views) {
             Some(&set) => set,
@@ -3339,11 +3818,295 @@ impl VulkanRenderer {
             }
         }
         self.draws += 1;
+        if let Some((draws, dir)) = &debug().dump_after_draw {
+            if draws.contains(&(self.draws - 1)) {
+                let depth_base = bus.registers().get(reg::RB_DEPTH_INFO) & 0xFFF;
+                self.dump_targets(target_key, (depth_base, target_key.pitch), &format!("{dir}/draw-{}", self.draws - 1))?;
+            }
+        }
+        if let Some((x, y, frame)) = debug().pixel_history {
+            if frame.is_none_or(|frame| frame == self.frames) {
+                let what = format!(
+                    "draw {} vs {:08x} ps {:08x} mode {:X} target {:03X}/{} fmt {} depth {:08X} blend {:08X} mask {:X} surface {:08X} depthinfo {:08X} colorinfo {:08X?}",
+                    self.draws - 1,
+                    draw.vertex_hash >> 32,
+                    draw.pixel_hash >> 32,
+                    bus.registers().get(reg::RB_MODECONTROL) & 7,
+                    target_key.base,
+                    target_key.pitch,
+                    target_key.format,
+                    bus.registers().get(reg::RB_DEPTHCONTROL),
+                    bus.registers().get(0x2201),
+                    bus.registers().get(reg::RB_COLOR_MASK),
+                    bus.registers().get(reg::RB_SURFACE_INFO),
+                    bus.registers().get(reg::RB_DEPTH_INFO),
+                    COLOR_INFO_REGISTERS.map(|r| bus.registers().get(r)),
+                );
+                let depth_base = bus.registers().get(reg::RB_DEPTH_INFO) & 0xFFF;
+                let depth = self.pixel_history_depth(bus, (depth_base, target_key.pitch), x, y)?;
+                self.pixel_history_sample(target_key, x, y, &what, &depth)?;
+            }
+        }
+        // Memory export: the records go into memory before a later draw or resolve reads it
+        // (`settle_exports`; consecutive exporting draws wait for the GPU once: Fable II
+        // simulates its fire particles in runs of them)
+        if let Some((offset, bytes)) = memexport_region {
+            if let Some(mapped) = self.slot.upload.mapped {
+                // SAFETY: the region stays in this upload buffer until it is collected
+                self.exports_pending
+                    .push((unsafe { mapped.add(offset as usize) } as usize, bytes));
+            }
+        }
         Ok(())
+    }
+
+    /// Debugging (`FREY_PIXEL_HISTORY`): reads pixel (x, y) of target `key` now (the GPU
+    /// waited for) and prints `what` with the value when it changed since the last sample of
+    /// that target (with the depth `depth`)
+    fn pixel_history_sample(
+        &mut self,
+        key: TargetKey,
+        x: u32,
+        y: u32,
+        what: &str,
+        depth: &str,
+    ) -> Result<(), String> {
+        let Some(target) = self.targets.get(&key) else { return Ok(()) };
+        if x >= target.image.width || y >= target.image.height {
+            return Ok(());
+        }
+        let format = target.image.format;
+        self.end_pass();
+        self.transition(key, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
+        let buffer = self
+            .context
+            .readback_buffer(16, vk::BufferUsageFlags::TRANSFER_DST)
+            .map_err(|e| e.to_string())?;
+        let image = self.targets[&key].image.image;
+        let copy = vk::BufferImageCopy::default()
+            .image_offset(vk::Offset3D { x: x as i32, y: y as i32, z: 0 })
+            .image_extent(vk::Extent3D { width: 1, height: 1, depth: 1 })
+            .image_subresource(layers(vk::ImageAspectFlags::COLOR));
+        // SAFETY: the image is in TRANSFER_SRC layout; the buffer is read after the wait
+        unsafe {
+            self.context.vk().cmd_copy_image_to_buffer(
+                self.command,
+                image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                buffer.buffer,
+                &[copy],
+            )
+        };
+        self.finish()?;
+        let Some(mapped) = buffer.mapped else { return Ok(()) };
+        // SAFETY: the finished copy wrote 16 bytes at most
+        let bytes = unsafe { std::slice::from_raw_parts(mapped, 16) }.to_vec();
+        self.garbage.buffers.push(buffer);
+        let half = |b: &[u8]| {
+            let bits = u16::from_le_bytes([b[0], b[1]]);
+            let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+            let e = ((bits >> 10) & 0x1F) as i32;
+            let m = (bits & 0x3FF) as f32;
+            sign * match e {
+                0 => m * 2f32.powi(-24),
+                31 => f32::INFINITY,
+                _ => (1.0 + m / 1024.0) * 2f32.powi(e - 15),
+            }
+        };
+        let value: Vec<f32> = match format {
+            vk::Format::R16G16B16A16_SFLOAT => bytes[..8].chunks(2).map(half).collect(),
+            vk::Format::R16G16_SFLOAT => bytes[..4].chunks(2).map(half).collect(),
+            vk::Format::R32_SFLOAT => vec![f32::from_le_bytes(bytes[..4].try_into().unwrap())],
+            vk::Format::R32G32_SFLOAT => bytes[..8].chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
+            vk::Format::A2B10G10R10_UNORM_PACK32 => {
+                let w = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                vec![(w & 1023) as f32 / 1023.0, ((w >> 10) & 1023) as f32 / 1023.0, ((w >> 20) & 1023) as f32 / 1023.0, (w >> 30) as f32 / 3.0]
+            }
+            _ => bytes[..4].iter().map(|&b| b as f32 / 255.0).collect(),
+        };
+        let text: Vec<String> = value.iter().map(|v| format!("{v:.4}")).collect();
+        let text = format!("{} z {depth}", text.join(" "));
+        let changed = self.pixel_history_last.get(&key) != Some(&text);
+        if changed {
+            eprintln!("pixel {what}: {text}");
+            self.pixel_history_last.insert(key, text);
+        }
+        Ok(())
+    }
+
+    /// Debugging (`FREY_DUMP_AFTER_DRAW`): colour target `key` and depth target `depth` now,
+    /// as `<path>-color.ppm` and `<path>-depth.ppm` (the GPU waited for)
+    fn dump_targets(&mut self, key: TargetKey, depth: (u32, u32), path: &str) -> Result<(), String> {
+        self.end_pass();
+        self.finish()?;
+        let mut images = Vec::new();
+        if let Some(target) = self.targets.get(&key) {
+            images.push(("color", &target.image, target.layout));
+        }
+        if let Some(target) = self.depth_targets.get(&depth) {
+            images.push(("depth", &target.image, target.layout));
+        }
+        for (name, image, layout) in images {
+            let pixels = self.context.read_image(image, layout).map_err(|e| e.to_string())?;
+            let format = if image.aspect.contains(vk::ImageAspectFlags::DEPTH) {
+                vk::Format::R32_SFLOAT
+            } else {
+                image.format
+            };
+            let rgba = dump_rgba8(format, pixels);
+            let mut ppm = format!("P6\n{} {}\n255\n", image.width, image.height).into_bytes();
+            ppm.extend(rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]));
+            std::fs::write(format!("{path}-{name}.ppm"), ppm).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Debugging (`FREY_PIXEL_HISTORY`): the depth at (x, y) of depth target `key` now
+    fn pixel_history_depth(
+        &mut self,
+        bus: &mut dyn GpuBus,
+        key: (u32, u32),
+        x: u32,
+        y: u32,
+    ) -> Result<String, String> {
+        if !self.depth_targets.contains_key(&key) {
+            return Ok("-".into());
+        }
+        self.end_pass();
+        self.depth_target(bus, key.1, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
+        let target = &self.depth_targets[&key];
+        if x >= target.image.width || y >= target.image.height {
+            return Ok("-".into());
+        }
+        let image = target.image.image;
+        let buffer = self
+            .context
+            .readback_buffer(16, vk::BufferUsageFlags::TRANSFER_DST)
+            .map_err(|e| e.to_string())?;
+        let copy = vk::BufferImageCopy::default()
+            .image_offset(vk::Offset3D { x: x as i32, y: y as i32, z: 0 })
+            .image_extent(vk::Extent3D { width: 1, height: 1, depth: 1 })
+            .image_subresource(layers(vk::ImageAspectFlags::DEPTH));
+        // SAFETY: the depth image is in TRANSFER_SRC layout; read after the wait
+        unsafe {
+            self.context.vk().cmd_copy_image_to_buffer(
+                self.command,
+                image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                buffer.buffer,
+                &[copy],
+            )
+        };
+        self.finish()?;
+        let value = buffer.mapped.map(|mapped| {
+            // SAFETY: the finished copy wrote 4 bytes
+            f32::from_le_bytes(unsafe { std::slice::from_raw_parts(mapped, 4) }.try_into().unwrap())
+        });
+        self.garbage.buffers.push(buffer);
+        Ok(value.map_or("-".into(), |v| format!("{v:.5}")))
+    }
+
+    /// Waits for the GPU and copies the pending export records out (no memory written yet)
+    fn collect_exports(&mut self) -> Result<(), String> {
+        if self.exports_pending.is_empty() {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut self.exports_pending);
+        self.export_waits += 1;
+        self.end_pass();
+        self.finish()?;
+        for (pointer, bytes) in pending {
+            // SAFETY: the finished submissions wrote these regions of upload buffers not
+            // reused since (collected before any reuse: `reserve`, `settle_exports`)
+            self.exports_ready
+                .push(unsafe { std::slice::from_raw_parts(pointer as *const u8, bytes) }.to_vec());
+        }
+        Ok(())
+    }
+
+    /// Writes every exported record into memory (before a draw or resolve that may read it)
+    fn settle_exports(&mut self, bus: &mut dyn GpuBus) -> Result<(), String> {
+        self.collect_exports()?;
+        for region in std::mem::take(&mut self.exports_ready) {
+            self.apply_memory_exports(bus, &region);
+        }
+        Ok(())
+    }
+
+    /// Writes memory-export records (`shader::MEMEXPORT_SLOT`) into memory. eA as a stream
+    /// constant (Fable II's C8): x the dword address (bits 0-29), y 2^23 + the element index (a float, the
+    /// index added to it), z 2^23 + bits: endian swap 0-1, format 8-13; w 2^23 + the count.
+    /// The data (eMn) is the element, in that format.
+    fn apply_memory_exports(&mut self, bus: &mut dyn GpuBus, region: &[u8]) {
+        // Debugging (env FREY_NO_MEMEXPORT): the records are dropped, memory left as it was
+        if std::env::var("FREY_NO_MEMEXPORT").is_ok() {
+            return;
+        }
+        const TWO_23: f32 = 8_388_608.0;
+        // Debugging (env FREY_LOG_MEMEXPORT_RANGES): the memory each batch of records wrote
+        let debug_ranges = std::env::var("FREY_LOG_MEMEXPORT_RANGES").is_ok();
+        let mut ranges: std::collections::BTreeMap<(u32, u32), (u32, u32, u32)> = Default::default();
+        let word = |at: usize| u32::from_le_bytes(region[at..at + 4].try_into().unwrap());
+        let record_bytes = shader::MEMEXPORT_RECORD_WORDS as usize * 4;
+        for record in (0..region.len() / record_bytes).map(|r| r * record_bytes) {
+            let (ea_x, ea_y, ea_z) = (word(record), word(record + 4), word(record + 8));
+            if ea_x == 0 {
+                continue;
+            }
+            let data: [u32; 4] = std::array::from_fn(|k| word(record + 16 + 4 * k));
+            let index = (f32::from_bits(ea_y) - TWO_23).round() as i64;
+            let info = (f32::from_bits(ea_z) - TWO_23) as u32;
+            let (endian, format) = (info & 3, (info >> 8) & 0x3F);
+            let half = |bits: u32| -> u32 { float_to_half(bits) as u32 };
+            let unorm8 = |bits: u32| -> u32 {
+                (f32::from_bits(bits).clamp(0.0, 1.0) * 255.0).round() as u32
+            };
+            let words: Vec<u32> = match format {
+                FORMAT_32_32_32_32_FLOAT_EXPORT => data.to_vec(),
+                FORMAT_32_32_FLOAT_EXPORT => data[..2].to_vec(),
+                FORMAT_32_FLOAT => data[..1].to_vec(),
+                FORMAT_16_16_16_16_FLOAT => vec![
+                    half(data[0]) << 16 | half(data[1]),
+                    half(data[2]) << 16 | half(data[3]),
+                ],
+                FORMAT_8_8_8_8 => vec![
+                    unorm8(data[3]) << 24 | unorm8(data[2]) << 16 | unorm8(data[1]) << 8 | unorm8(data[0]),
+                ],
+                other => {
+                    self.ignored_note(&format!("memory export format {other}"));
+                    continue;
+                }
+            };
+            let element = words.len() as i64 * 4;
+            // x: the base in dwords (bits 0-29) under 01 in the top bits (Fable II's
+            // 0x41450810; taken as a byte address it overwrote CPU data)
+            let base = (ea_x & 0x3FFF_FFFF) << 2;
+            let address = frey_gpu::bus::physical_address(base) as i64 + index * element;
+            if index < 0 || address < 0 {
+                self.ignored_note("memory export record with a negative address skipped");
+                continue;
+            }
+            let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            frey_gpu::compressed::swap_endian(&mut bytes, endian);
+            bus.write_bytes(address as u32, &bytes);
+            if debug_ranges {
+                let range = ranges.entry((base, format)).or_insert((u32::MAX, 0, 0));
+                range.0 = range.0.min(address as u32);
+                range.1 = range.1.max(address as u32 + bytes.len() as u32);
+                range.2 += 1;
+            }
+        }
+        for ((base, format), (low, high, count)) in ranges {
+            eprintln!(
+                "memexport frame {} base {base:08X} format {format}: {count} records {low:08X}..{high:08X}",
+                self.frames
+            );
+        }
     }
 
     /// EDRAM → memory copy and clears (RB_MODECONTROL = 6).
     fn resolve(&mut self, bus: &mut dyn GpuBus) -> Result<(), String> {
+        self.settle_exports(bus)?;
         if debug().frame_draws == Some(self.frames) {
             let r = bus.registers();
             eprintln!(
@@ -3417,16 +4180,22 @@ impl VulkanRenderer {
             // A tile of a larger image resolved earlier (same width): its base is 4 KiB aligned,
             // so it starts at a whole 32×32 tile of the destination's tiled layout
             // (`tiling::tiled_offset_32`: tile rows of width / 32 tiles, 1024 words each)
+            // Texels of 8 bytes (16:16:16:16 float) make 8 KiB tiles: Fable II's loading
+            // screen resolves its lower band 1280 × 512 × 8 bytes after the upper one.
+            // The size in memory, not the image's: Fable II's second 256×256 1:5:5:5 terrain
+            // map follows the first 128 KiB on and was taken for a band of it (black ground)
+            let texel_bytes = resolve_texel_bytes(dest_format);
             let band = self.resolved.iter().find_map(|(&base, r)| {
-                let size = frey_gpu::tiling::tiled_size_32(r.image.width, r.image.height);
-                let words = (address.wrapping_sub(base)) / 4;
+                let size = frey_gpu::tiling::tiled_size_32(r.image.width, r.image.height) / 4
+                    * texel_bytes;
+                let units = (address.wrapping_sub(base)) / texel_bytes;
                 (address > base
                     && address < base + size
                     && r.image.width == dest_width
                     && r.image.format == output_format
-                    && words % TILE_WORDS == 0)
+                    && units % TILE_WORDS == 0)
                     .then(|| {
-                        let tile = words / TILE_WORDS;
+                        let tile = units / TILE_WORDS;
                         let tiles_per_row = dest_width.div_ceil(frey_gpu::tiling::TILE);
                         let tile_size = frey_gpu::tiling::TILE;
                         (base, (tile % tiles_per_row) * tile_size, (tile / tiles_per_row) * tile_size)
@@ -3467,11 +4236,12 @@ impl VulkanRenderer {
                     )
                     .map_err(|e| e.to_string())?;
                 self.outputs_made[0] += 1;
+                self.clear_new_image(image.image);
                 self.resolved.insert(
                     address,
                     Resolved {
                         image,
-                        layout: vk::ImageLayout::UNDEFINED,
+                        layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     },
                 );
             }
@@ -3500,8 +4270,18 @@ impl VulkanRenderer {
             ];
             self.copy_by_drawing(source, address, None, area, delta)?;
             self.resolves += 1;
-            if band.is_none() && width * height <= WRITEBACK_MAX_TEXELS {
+            // Debugging (env FREY_WRITEBACK_MAX=<texels>): a larger limit, to see whether the
+            // CPU reads a resolve kept on the GPU
+            let limit = std::env::var("FREY_WRITEBACK_MAX")
+                .ok()
+                .and_then(|t| t.parse().ok())
+                .unwrap_or(WRITEBACK_MAX_TEXELS);
+            if band.is_none() && width * height <= limit {
                 self.record_writeback(address, width, height, info)?;
+            } else {
+                self.ignored_note(&format!(
+                    "colour resolve {width}x{height} kept on the GPU (guest memory not written)"
+                ));
             }
         }
         // Clears cover the resolved rectangle only (the band in EDRAM: the window scissor
@@ -3537,6 +4317,13 @@ impl VulkanRenderer {
             // D24S8 clear value: depth in the top 24 bits
             let value = bus.registers().get(RB_DEPTH_CLEAR);
             let depth = (value >> 8) as f32 / 0xFF_FFFF as f32;
+            if debug().log_resolves && self.log.len() < 4000 {
+                let base = bus.registers().get(reg::RB_DEPTH_INFO) & 0xFFF;
+                self.log.push(format!(
+                    "  depth clear {depth} ({value:08X}) of ({base:03X}, {}) rect {:?}",
+                    target_key.pitch, rect
+                ));
+            }
             let view = self.depth_target(
                 bus,
                 target_key.pitch,
@@ -3718,6 +4505,7 @@ impl VulkanRenderer {
             return Ok(());
         }
         if !self.depth_targets.contains_key(&(base, pitch)) {
+            self.ignored_note("depth resolve of a depth target never drawn skipped");
             return Ok(());
         }
         let (width, height) = (dest_width.min(pitch), dest_height.min(TARGET_HEIGHT));
@@ -3736,6 +4524,7 @@ impl VulkanRenderer {
             height.min(band_height).min(TARGET_HEIGHT.saturating_sub(source_y)),
         );
         if width == 0 || height == 0 {
+            self.ignored_note("depth resolve of an empty area skipped");
             return Ok(());
         }
         let address = frey_gpu::bus::physical_address(dest_base);
@@ -3788,11 +4577,12 @@ impl VulkanRenderer {
                 )
                 .map_err(|e| e.to_string())?;
             self.outputs_made[1] += 1;
+            self.clear_new_image(image.image);
             self.resolved.insert(
                 address,
                 Resolved {
                     image,
-                    layout: vk::ImageLayout::UNDEFINED,
+                    layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 },
             );
         }
@@ -3939,39 +4729,52 @@ impl VulkanRenderer {
         let image = &resolved.image;
         let (width, height, format) = (image.width, image.height, image.format);
         let pixels = self.context.read_image(image, layout).ok()?;
-        // As RGBA8 for dumps: float texels clamped to [0, 1], depth (R32F) as grey
-        let half = |bits: u16| {
-            let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
-            let exponent = ((bits >> 10) & 0x1F) as i32;
-            let mantissa = (bits & 0x3FF) as f32;
-            sign * match exponent {
-                0 => mantissa * 2f32.powi(-24),
-                31 => f32::INFINITY,
-                _ => (1.0 + mantissa / 1024.0) * 2f32.powi(exponent - 15),
-            }
-        };
-        // FREY_DUMP_FLOAT_SCALE: float texels multiplied first (depths and distances above 1)
-        let scale: f32 = std::env::var("FREY_DUMP_FLOAT_SCALE")
-            .ok()
-            .and_then(|text| text.parse().ok())
-            .unwrap_or(1.0);
-        let byte = |value: f32| ((value * scale).clamp(0.0, 1.0) * 255.0).round() as u8;
-        let pixels = match format {
-            vk::Format::R16G16B16A16_SFLOAT => pixels
-                .chunks_exact(2)
-                .map(|c| byte(half(u16::from_le_bytes([c[0], c[1]]))))
-                .collect(),
-            vk::Format::R32_SFLOAT => pixels
-                .chunks_exact(4)
-                .flat_map(|c| {
-                    let v = byte(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
-                    [v, v, v, 0xFF]
-                })
-                .collect(),
-            _ => pixels,
-        };
-        Some((width, height, pixels))
+        Some((width, height, dump_rgba8(format, pixels)))
     }
+}
+
+/// An image's texels as RGBA8 for dumps: float texels clamped to [0, 1], depth (R32F) as grey
+fn dump_rgba8(format: vk::Format, pixels: Vec<u8>) -> Vec<u8> {
+    let half = |bits: u16| {
+        let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+        let exponent = ((bits >> 10) & 0x1F) as i32;
+        let mantissa = (bits & 0x3FF) as f32;
+        sign * match exponent {
+            0 => mantissa * 2f32.powi(-24),
+            31 => f32::INFINITY,
+            _ => (1.0 + mantissa / 1024.0) * 2f32.powi(exponent - 15),
+        }
+    };
+    // FREY_DUMP_FLOAT_SCALE: float texels multiplied first (depths and distances above 1)
+    let scale: f32 = std::env::var("FREY_DUMP_FLOAT_SCALE")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(1.0);
+    let byte = |value: f32| ((value * scale).clamp(0.0, 1.0) * 255.0).round() as u8;
+    let pixels = match format {
+        vk::Format::R16G16B16A16_SFLOAT => pixels
+            .chunks_exact(2)
+            .map(|c| byte(half(u16::from_le_bytes([c[0], c[1]]))))
+            .collect(),
+        vk::Format::R32_SFLOAT => pixels
+            .chunks_exact(4)
+            .flat_map(|c| {
+                let v = byte(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                [v, v, v, 0xFF]
+            })
+            .collect(),
+        vk::Format::R8_UNORM => pixels.iter().flat_map(|&v| [v, v, v, 0xFF]).collect(),
+        vk::Format::R16G16_SFLOAT => pixels
+            .chunks_exact(4)
+            .flat_map(|c| {
+                let x = byte(half(u16::from_le_bytes([c[0], c[1]])));
+                let y = byte(half(u16::from_le_bytes([c[2], c[3]])));
+                [x, y, 0, 0xFF]
+            })
+            .collect(),
+        _ => pixels,
+    };
+    pixels
 }
 
 /// `count` words of guest memory from `address` (word aligned), read straight into the
@@ -4134,9 +4937,14 @@ impl Renderer for VulkanRenderer {
         if debug().frame_draws == Some(self.frames) {
             let r = bus.registers();
             eprintln!(
-                "frame draw vs {:08x} ps {:08x} surface {:08X} color {:08X} depth {:08X} blend {:08X} mode {:08X} depthcontrol {:08X} mask {:08X} window {:08X} t0 {:08X}",
+                "frame draw {} vs {:08x} ps {:08x} prim {} count {} source {} ib {:08X} surface {:08X} color {:08X} depth {:08X} blend {:08X} mode {:08X} depthcontrol {:08X} mask {:08X} window {:08X} t0 {:08X} vport {:?} vte {:08X} clip {:08X}",
+                self.draws,
                 draw.vertex_hash >> 32,
                 draw.pixel_hash >> 32,
+                draw.primitive(),
+                draw.count(),
+                draw.source_select(),
+                if draw.source_select() == SOURCE_DMA { draw.payload.first().copied().unwrap_or(0) } else { 0 },
                 r.get(reg::RB_SURFACE_INFO),
                 r.get(0x2001),
                 r.get(reg::RB_DEPTH_INFO),
@@ -4146,6 +4954,9 @@ impl Renderer for VulkanRenderer {
                 r.get(0x2104),
                 r.get(PA_SC_WINDOW_OFFSET),
                 r.get(reg::FETCH_CONSTANTS + 1),
+                (0x210F..0x2115).map(|i| f32::from_bits(r.get(i))).collect::<Vec<_>>(),
+                r.get(reg::PA_CL_VTE_CNTL),
+                r.get(PA_CL_CLIP_CNTL),
             );
         }
         match bus.registers().get(reg::RB_MODECONTROL) & 7 {
@@ -4171,7 +4982,10 @@ impl Renderer for VulkanRenderer {
                 result
             }
             MODE_COPY => self.resolve(bus),
-            0 => Ok(()),
+            0 => {
+                self.ignored_note("draw with EDRAM mode 0 (nothing written) skipped");
+                Ok(())
+            }
             other => Err(format!("EDRAM mode {other}")),
         }
     }
@@ -4264,9 +5078,10 @@ impl Renderer for VulkanRenderer {
             self.shaders.len(),
             self.pipelines.len()
         ) + &format!(
-            "\n  GPU wait at submissions: {:.1} ms total, {:.1} ms longest",
+            "\n  GPU wait at submissions: {:.1} ms total, {:.1} ms longest; waits for memory exports: {}",
             self.gpu_wait_micros.0 as f64 / 1e3,
-            self.gpu_wait_micros.1 as f64 / 1e3
+            self.gpu_wait_micros.1 as f64 / 1e3,
+            self.export_waits
         ) + &format!(
             "\n  draws with the previous constants: {}, without a new descriptor binding: {}; resolve outputs made: {} colour, {} depth",
             self.constants_reused, self.binds_skipped, self.outputs_made[0], self.outputs_made[1]
@@ -4276,7 +5091,7 @@ impl Renderer for VulkanRenderer {
         ) + &self
             .ignored_fetch
             .iter()
-            .map(|(what, count)| format!("\n  texture fields not applied, {count} uploads: {what}"))
+            .map(|(what, count)| format!("\n  not applied or approximated, {count} times: {what}"))
             .collect::<String>()
             + &self
                 .target_formats
@@ -4285,7 +5100,7 @@ impl Renderer for VulkanRenderer {
                 .filter(|(_, &count)| count > 0)
                 .map(|(format, count)| {
                     format!(
-                        "\n  texture fields not applied, {count} uploads: render target format {format} (draws; 1 is treated as 0)"
+                        "\n  render target format {format}: {count} draws (1 is treated as 0)"
                     )
                 })
                 .collect::<String>()
@@ -4383,4 +5198,29 @@ impl Drop for VulkanRenderer {
         self.context.destroy_image(&self.blank);
         self.context.destroy_image(&self.blank_cube);
     }
+}
+
+/// IEEE single to IEEE half, rounding to nearest even (memory exports of half floats).
+fn float_to_half(bits: u32) -> u16 {
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exponent = ((bits >> 23) & 0xFF) as i32;
+    let mantissa = bits & 0x7F_FFFF;
+    if exponent == 0xFF {
+        return sign | 0x7C00 | if mantissa != 0 { 0x200 } else { 0 };
+    }
+    let round = |value: u32, shift: u32| {
+        let (kept, rest, halfway) = (value >> shift, value & ((1 << shift) - 1), 1 << (shift - 1));
+        kept + (rest > halfway || (rest == halfway && kept & 1 == 1)) as u32
+    };
+    let biased = exponent - 127 + 15;
+    if biased >= 0x1F {
+        return sign | 0x7C00;
+    }
+    if biased <= 0 {
+        if biased < -10 {
+            return sign;
+        }
+        return sign | round(mantissa | 0x80_0000, (14 - biased) as u32) as u16;
+    }
+    sign | round((biased as u32) << 23 | mantissa, 13) as u16
 }

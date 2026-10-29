@@ -256,10 +256,12 @@ pub fn nt_read_file(call: &mut Call) -> Result<Outcome, Failure> {
     let buffer = call.argument_u32(5);
     let length = call.argument_u32(6);
     let offset_pointer = call.argument_u32(7);
+    // A completion routine runs as a user APC at the thread's next alertable wait (the read
+    // itself completes at once)
     if routine != 0 {
-        return Err(Failure::Unsupported(format!(
-            "read completion APC {routine:08X}"
-        )));
+        let thread = call.current_thread();
+        let context = call.argument_u32(3);
+        call.kernel.user_apcs.entry(thread).or_default().push_back([routine, context, io_status]);
     }
     let offset = if offset_pointer != 0 {
         Some(call.memory.read_u64(offset_pointer)?)
@@ -312,9 +314,9 @@ pub fn nt_write_file(call: &mut Call) -> Result<Outcome, Failure> {
     let length = call.argument_u32(6);
     let offset_pointer = call.argument_u32(7);
     if routine != 0 {
-        return Err(Failure::Unsupported(format!(
-            "write completion APC {routine:08X}"
-        )));
+        let thread = call.current_thread();
+        let context = call.argument_u32(3);
+        call.kernel.user_apcs.entry(thread).or_default().push_back([routine, context, io_status]);
     }
     let offset = if offset_pointer != 0 {
         Some(call.memory.read_u64(offset_pointer)?)
@@ -410,10 +412,12 @@ pub fn nt_query_information_file(call: &mut Call) -> Result<Outcome, Failure> {
             write_network_open(call, out, size, attributes)?;
             NETWORK_OPEN_SIZE
         }
+        // Unknown classes fail as the kernel's own would (Fable II's CRT asks class 26 for
+        // 4 bytes and takes -1 on failure); noted once each
         other => {
-            return Err(Failure::Unsupported(format!(
-                "file information class {other}"
-            )))
+            call.kernel
+                .note_once(&format!("NtQueryInformationFile: class {other} unknown, failed"));
+            return Ok(Outcome::Return(status::INVALID_INFO_CLASS as u64));
         }
     };
     call.write_io_status(io_status, status::SUCCESS, written)?;
@@ -475,5 +479,155 @@ pub fn nt_query_full_attributes_file(call: &mut Call) -> Result<Outcome, Failure
 /// from the host without a guest-side cache, so the request is accepted (STATUS_SUCCESS).
 pub fn fsc_set_cache_element_count(call: &mut Call) -> Result<Outcome, Failure> {
     call.kernel.note_once("FscSetCacheElementCount: accepted, no file system cache");
+    Ok(Outcome::Return(status::SUCCESS as u64))
+}
+
+/// Volume information classes (FS_INFORMATION_CLASS)
+const FILE_FS_VOLUME_INFORMATION: u32 = 1;
+const FILE_FS_SIZE_INFORMATION: u32 = 3;
+const FILE_FS_DEVICE_INFORMATION: u32 = 4;
+const FILE_FS_ATTRIBUTE_INFORMATION: u32 = 5;
+const FILE_FS_FULL_SIZE_INFORMATION: u32 = 7;
+/// The volume every handle reports: 16 KB clusters of 512-byte sectors, 8 GB, half free
+const BYTES_PER_SECTOR: u32 = 512;
+const SECTORS_PER_UNIT: u32 = 32;
+const TOTAL_UNITS: u64 = 8 << 30 >> 14;
+const FREE_UNITS: u64 = TOTAL_UNITS / 2;
+const VOLUME_SERIAL: u32 = 0x1234_5678;
+/// FILE_DEVICE_DISK
+const DEVICE_DISK: u32 = 7;
+/// File system names (UTF-16) and longest name parts: FATX on writable storage (content
+/// packages), the disc's GDFX elsewhere. Fable II reads dir.manifest (its file list, which finds
+/// the levels inside levels.bnk) only on a volume allowing names longer than 42 characters
+/// (822F2750), so a disc reported as FATX left every level unloadable. The disc's name and
+/// length (255, its name-length byte) are assumptions; only "longer than FATX" is known
+const FATX_NAME: &str = "FATX";
+const FATX_MAX_COMPONENT_LENGTH: u32 = 42;
+const DISC_FILE_SYSTEM_NAME: &str = "GDFX";
+const DISC_MAX_COMPONENT_LENGTH: u32 = 255;
+
+/// NtQueryVolumeInformationFile(handle, io status, buffer, length, class): the same volume
+/// for every handle (see the constants above)
+pub fn nt_query_volume_information_file(call: &mut Call) -> Result<Outcome, Failure> {
+    let (handle, io_status, out, length, class) = (
+        call.argument_u32(0),
+        call.argument_u32(1),
+        call.argument_u32(2),
+        call.argument_u32(3),
+        call.argument_u32(4),
+    );
+    let Some(file) = open_file(call, handle) else {
+        return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
+    };
+    let (file_system, max_component) = if file.content.is_some() {
+        (FATX_NAME, FATX_MAX_COMPONENT_LENGTH)
+    } else {
+        (DISC_FILE_SYSTEM_NAME, DISC_MAX_COMPONENT_LENGTH)
+    };
+    let mut bytes: Vec<u8> = Vec::new();
+    match class {
+        FILE_FS_VOLUME_INFORMATION => {
+            bytes.extend_from_slice(&0u64.to_be_bytes());
+            bytes.extend_from_slice(&VOLUME_SERIAL.to_be_bytes());
+            bytes.extend_from_slice(&0u32.to_be_bytes());
+            bytes.extend_from_slice(&[0; 8]);
+        }
+        FILE_FS_SIZE_INFORMATION => {
+            bytes.extend_from_slice(&TOTAL_UNITS.to_be_bytes());
+            bytes.extend_from_slice(&FREE_UNITS.to_be_bytes());
+            bytes.extend_from_slice(&SECTORS_PER_UNIT.to_be_bytes());
+            bytes.extend_from_slice(&BYTES_PER_SECTOR.to_be_bytes());
+        }
+        FILE_FS_DEVICE_INFORMATION => {
+            bytes.extend_from_slice(&DEVICE_DISK.to_be_bytes());
+            bytes.extend_from_slice(&0u32.to_be_bytes());
+        }
+        FILE_FS_ATTRIBUTE_INFORMATION => {
+            let name: Vec<u8> = file_system.encode_utf16().flat_map(u16::to_be_bytes).collect();
+            bytes.extend_from_slice(&0u32.to_be_bytes());
+            bytes.extend_from_slice(&max_component.to_be_bytes());
+            bytes.extend_from_slice(&(name.len() as u32).to_be_bytes());
+            bytes.extend_from_slice(&name);
+        }
+        FILE_FS_FULL_SIZE_INFORMATION => {
+            bytes.extend_from_slice(&TOTAL_UNITS.to_be_bytes());
+            bytes.extend_from_slice(&FREE_UNITS.to_be_bytes());
+            bytes.extend_from_slice(&FREE_UNITS.to_be_bytes());
+            bytes.extend_from_slice(&SECTORS_PER_UNIT.to_be_bytes());
+            bytes.extend_from_slice(&BYTES_PER_SECTOR.to_be_bytes());
+        }
+        other => return Err(Failure::Unsupported(format!("volume information class {other}"))),
+    }
+    let written = bytes.len().min(length as usize);
+    call.memory.write_bytes(out, &bytes[..written])?;
+    call.write_io_status(io_status, status::SUCCESS, written as u32)?;
+    Ok(Outcome::Return(status::SUCCESS as u64))
+}
+
+/// FILE_DIRECTORY_INFORMATION: times, sizes and attributes, then the name's length (+0x3C)
+/// and its characters (ANSI, +0x40)
+const DIRECTORY_INFORMATION_NAME: u32 = 0x40;
+
+/// Whether `name` matches `mask` (`*` any run, `?` any one character; case ignored)
+fn matches_mask(name: &[u8], mask: &[u8]) -> bool {
+    match (mask.first(), name.first()) {
+        (None, None) => true,
+        (Some(b'*'), _) => {
+            matches_mask(name, &mask[1..]) || (!name.is_empty() && matches_mask(&name[1..], mask))
+        }
+        (Some(b'?'), Some(_)) => matches_mask(&name[1..], &mask[1..]),
+        (Some(m), Some(n)) if m.eq_ignore_ascii_case(n) => matches_mask(&name[1..], &mask[1..]),
+        _ => false,
+    }
+}
+
+/// NtQueryDirectoryFile(handle, event, apc, apc context, io status, buffer, length, ANSI_STRING*
+/// mask, restart [stack]): the next entry of the directory matching the mask, one a call;
+/// STATUS_NO_MORE_FILES after the last (STATUS_NO_SUCH_FILE when none ever matched)
+pub fn nt_query_directory_file(call: &mut Call) -> Result<Outcome, Failure> {
+    let (handle, io_status, out, length, mask_at) = (
+        call.argument_u32(0),
+        call.argument_u32(4),
+        call.argument_u32(5),
+        call.argument_u32(6),
+        call.argument_u32(7),
+    );
+    let restart = call.stack_argument(8)? != 0;
+    let mask = if mask_at != 0 { strings::read_ansi(call, mask_at)? } else { b"*".to_vec() };
+    let mask = if mask.is_empty() { b"*".to_vec() } else { mask };
+    let Some(file) = open_file(call, handle) else {
+        return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
+    };
+    if restart {
+        file.enumeration = 0;
+    }
+    let entries = file.volume.read_dir(&file.path).unwrap_or_default();
+    let first = file.enumeration == 0;
+    let found = entries
+        .iter()
+        .enumerate()
+        .skip(file.enumeration)
+        .find(|(_, entry)| matches_mask(entry.name.as_bytes(), &mask));
+    let Some((index, entry)) = found else {
+        file.enumeration = entries.len();
+        let result = if first { status::NO_SUCH_FILE } else { status::NO_MORE_FILES };
+        call.write_io_status(io_status, result, 0)?;
+        return Ok(Outcome::Return(result as u64));
+    };
+    file.enumeration = index + 1;
+    let (name, size, directory) = (entry.name.clone(), entry.size, entry.is_directory());
+    let needed = DIRECTORY_INFORMATION_NAME + name.len() as u32;
+    if length < needed {
+        call.write_io_status(io_status, status::BUFFER_OVERFLOW, 0)?;
+        return Ok(Outcome::Return(status::BUFFER_OVERFLOW as u64));
+    }
+    call.memory.write_bytes(out, &[0; DIRECTORY_INFORMATION_NAME as usize])?;
+    call.memory.write_u64(out + 0x28, size)?;
+    call.memory.write_u64(out + 0x30, size.next_multiple_of(ALLOCATION_UNIT))?;
+    let attributes = if directory { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL };
+    call.memory.write_u32(out + 0x38, attributes)?;
+    call.memory.write_u32(out + 0x3C, name.len() as u32)?;
+    call.memory.write_bytes(out + DIRECTORY_INFORMATION_NAME, name.as_bytes())?;
+    call.write_io_status(io_status, status::SUCCESS, needed)?;
     Ok(Outcome::Return(status::SUCCESS as u64))
 }

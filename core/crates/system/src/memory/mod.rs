@@ -432,8 +432,10 @@ impl GuestMemory {
         let Some(watch) = self.watch else { return };
         for (offset, word) in data.chunks_exact(4).enumerate() {
             let target = address.wrapping_add(4 * offset as u32);
+            // The watched word as a physical address, or as the virtual address itself
             if Self::is_physical_window(target) && window_to_physical(target) & !3 == watch
                 || self.translate(target, false).ok() == Some(watch as usize)
+                || target & !3 == watch
             {
                 let value = u32::from_be_bytes(word.try_into().unwrap());
                 self.watch_log.push((false, value));
@@ -544,6 +546,10 @@ impl Memory for GuestMemory {
             // The ring's packets were written before: published with the register
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
             self.gpu_registers.set(register, value);
+            // Debugging (env FREY_TRACE_GPU_WRITE=<hex register>): CPU writes of that register
+            if trace_gpu_write() == Some(register) {
+                eprintln!("gpu register {register:04X} written {value:08X} by the CPU");
+            }
             if let Some(address) = self.gpu_registers.scratch_mirror(register) {
                 GpuBus::write_physical(self, address, value);
             }
@@ -714,4 +720,12 @@ mod tests {
         memory.unmap(0x1000_0000, PAGE_SIZE);
         assert!(!memory.is_mapped(0x1000_0000));
     }
+}
+
+/// FREY_TRACE_GPU_WRITE (hex register), read once
+fn trace_gpu_write() -> Option<u32> {
+    static REGISTER: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *REGISTER.get_or_init(|| {
+        std::env::var("FREY_TRACE_GPU_WRITE").ok().and_then(|text| u32::from_str_radix(&text, 16).ok())
+    })
 }

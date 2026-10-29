@@ -1,5 +1,7 @@
 //! Process and processor queries of xboxkrnl.exe.
 
+use frey_cpu::memory::Memory;
+
 use super::super::{Call, Failure, Outcome};
 
 /// Process types (assumption: titles run as type 1, the system as 2; to confirm by behaviour)
@@ -16,5 +18,32 @@ pub fn ex_register_title_terminate_notification(call: &mut Call) -> Result<Outco
     call.kernel.note_once(
         "ExRegisterTitleTerminateNotification: accepted, never called (no title termination)",
     );
+    Ok(Outcome::Return(0))
+}
+
+/// The exception code MSVC raises to name a thread (a debugger catches it; ignored when none)
+const NAME_THREAD_EXCEPTION: u32 = 0x406D_1388;
+/// EXCEPTION_RECORD: code (+0), number of parameters (+16), parameters (+20, 4 bytes each);
+/// a thread name's parameters: 0x1000, the name (char*), the thread id
+const RECORD_PARAMETERS: u32 = 20;
+
+/// RtlRaiseException(EXCEPTION_RECORD*): thread names (Fable II) are noted and execution
+/// goes on, as without a debugger; any other exception stops the run with its code
+pub fn rtl_raise_exception(call: &mut Call) -> Result<Outcome, Failure> {
+    let record = call.argument_u32(0);
+    let code = call.memory.read_u32(record)?;
+    if code != NAME_THREAD_EXCEPTION {
+        return Err(Failure::Unsupported(format!("exception {code:08X} raised")));
+    }
+    let name_at = call.memory.read_u32(record + RECORD_PARAMETERS + 4)?;
+    let thread = call.memory.read_u32(record + RECORD_PARAMETERS + 8)?;
+    let mut name = String::new();
+    for offset in 0..64 {
+        match call.memory.read_u8(name_at + offset)? {
+            0 => break,
+            byte => name.push(byte as char),
+        }
+    }
+    call.kernel.log.push(format!("thread {thread:08X} named {name:?}"));
     Ok(Outcome::Return(0))
 }

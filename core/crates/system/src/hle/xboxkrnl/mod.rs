@@ -8,6 +8,7 @@ mod files;
 mod irql;
 mod memory;
 mod physical;
+mod pool;
 mod process;
 mod rtl_memory;
 mod statistics;
@@ -85,6 +86,9 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
         process::ex_register_title_terminate_notification,
     ),
     ("FscSetCacheElementCount", files::fsc_set_cache_element_count),
+    ("NtQueryVolumeInformationFile", files::nt_query_volume_information_file),
+    ("NtQueryDirectoryFile", files::nt_query_directory_file),
+    ("RtlRaiseException", process::rtl_raise_exception),
     ("RtlTimeToTimeFields", time::rtl_time_to_time_fields),
     ("RtlTimeFieldsToTime", time::rtl_time_fields_to_time),
     ("InterlockedPushEntrySList", slist::interlocked_push_entry_s_list),
@@ -93,6 +97,7 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ("RtlMultiByteToUnicodeN", strings::rtl_multi_byte_to_unicode_n),
     ("RtlUnicodeToMultiByteN", strings::rtl_unicode_to_multi_byte_n),
     ("MmSetAddressProtect", memory::mm_set_address_protect),
+    ("MmQueryAllocationSize", physical::mm_query_allocation_size),
     ("KeEnableFpuExceptions", threads::ke_enable_fpu_exceptions),
     ("ExTerminateThread", threads::ex_terminate_thread),
     ("KeResumeThread", threads::ke_resume_thread),
@@ -233,6 +238,11 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
         xaudio::x_audio_query_driver_performance,
     ),
     ("ExGetXConfigSetting", xconfig::ex_get_x_config_setting),
+    ("ExAllocatePool", pool::ex_allocate_pool),
+    ("ExAllocatePoolWithTag", pool::ex_allocate_pool_with_tag),
+    ("ExAllocatePoolTypeWithTag", pool::ex_allocate_pool_type_with_tag),
+    ("ExFreePool", pool::ex_free_pool),
+    ("ExQueryPoolBlockSize", pool::ex_query_pool_block_size),
     ("VdInitializeEngines", video::vd_initialize_engines),
     ("VdShutdownEngines", video::vd_shutdown_engines),
     (

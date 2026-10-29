@@ -84,3 +84,47 @@ pub fn xnet_get_ethernet_link_status(call: &mut Call) -> Result<Outcome, Failure
     call.kernel.note_once("XNetGetEthernetLinkStatus: no link");
     Ok(Outcome::Return(0))
 }
+
+/// The machine id this console reports (any fixed value; a title only compares them)
+const MACHINE_ID: u64 = 0xFA00_0000_1234_5678;
+
+/// NetDll_XNetXnAddrToMachineId(caller, XNADDR*, ULONGLONG* machine id) → 0 with this
+/// console's machine id
+pub fn xnet_xn_addr_to_machine_id(call: &mut Call) -> Result<Outcome, Failure> {
+    let out = call.argument_u32(2);
+    if out != 0 {
+        call.memory.write_u64(out, MACHINE_ID)?;
+    }
+    Ok(Outcome::Return(0))
+}
+
+/// Winsock: no socket is ever made (no network here)
+const INVALID_SOCKET: u64 = 0xFFFF_FFFF;
+const SOCKET_ERROR: u64 = 0xFFFF_FFFF;
+/// WSAENETDOWN: the network is down
+const WSAENETDOWN: u32 = 10050;
+
+/// NetDll_socket(caller, af, type, protocol) → INVALID_SOCKET, WSAENETDOWN
+pub fn socket(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel.note_once("socket: none made (network down)");
+    call.kernel.network_error = WSAENETDOWN;
+    Ok(Outcome::Return(INVALID_SOCKET))
+}
+
+/// Socket calls on a socket that cannot exist (closesocket, bind, setsockopt, connect,
+/// listen, send, recv...) → SOCKET_ERROR, WSAENETDOWN
+pub fn socket_call(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel.network_error = WSAENETDOWN;
+    Ok(Outcome::Return(SOCKET_ERROR))
+}
+
+/// XNetLogonGetTitleID(index) → a title id: the running title's (Fable II passes 9 and stores
+/// the result with its session data, 82CFAF70; what the argument selects is unknown)
+pub fn xnet_logon_get_title_id(call: &mut Call) -> Result<Outcome, Failure> {
+    let index = call.argument_u32(0);
+    call.kernel.note_once_keyed(
+        crate::kernel::NOTE_LOGON_TITLE_ID | index as u64,
+        || format!("XNetLogonGetTitleID({index}): answered the running title's id"),
+    );
+    Ok(Outcome::Return(call.image.title_id as u64))
+}

@@ -10,7 +10,9 @@ use std::collections::BTreeMap;
 
 use frey_cpu::memory::MemoryFault;
 
-use crate::memory::map::{IMAGE_64K_BASE, PAGE_SIZE, SIZE_64K, VIRTUAL_4K_BASE, VIRTUAL_64K_BASE};
+use crate::memory::map::{
+    HARDWARE_WINDOWS_BASE, PAGE_SIZE, SIZE_64K, VIRTUAL_4K_BASE, VIRTUAL_64K_BASE,
+};
 use crate::memory::GuestMemory;
 
 /// The lowest 64 KiB stay unmapped so null pointers fault
@@ -33,7 +35,7 @@ impl PageSize {
     fn range(self) -> (u32, u32) {
         match self {
             Self::Small => (VIRTUAL_4K_BASE.max(LOWEST_ALLOCATION), VIRTUAL_64K_BASE),
-            Self::Large => (VIRTUAL_64K_BASE, IMAGE_64K_BASE),
+            Self::Large => (VIRTUAL_64K_BASE, HARDWARE_WINDOWS_BASE),
         }
     }
 }
@@ -225,7 +227,7 @@ mod tests {
         let mut vm = VirtualMemory::default();
         let a = vm.reserve(0, 0x1_0000, PageSize::Large, true).unwrap();
         let b = vm.reserve(0, 0x1_0000, PageSize::Large, true).unwrap();
-        assert_eq!(a, IMAGE_64K_BASE - 0x1_0000);
+        assert_eq!(a, HARDWARE_WINDOWS_BASE - 0x1_0000);
         assert_eq!(b, a - 0x1_0000);
     }
 

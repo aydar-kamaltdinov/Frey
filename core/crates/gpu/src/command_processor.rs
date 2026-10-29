@@ -549,8 +549,17 @@ impl CommandProcessor {
                     renderer.frame_end(bus, p(2, &payload));
                 }
             }
-            ME_INIT | NOP | INVALIDATE_STATE | SET_SHADER_BASES | CONTEXT_UPDATE | VIZ_QUERY
-            | WAIT_FOR_IDLE | SET_STATE | WAIT_UNTIL_READ => {}
+            // Nothing to do here: initialisation, state the registers already hold, waits the
+            // processor satisfies by running in order
+            ME_INIT | NOP | WAIT_FOR_IDLE | WAIT_UNTIL_READ => {}
+            // Not emulated: named in the report (once a kind) so a missing effect shows up
+            VIZ_QUERY => self.warn(format!(
+                "pm4: VIZ_QUERY ignored (visibility query not emulated; first word {:08X})",
+                p(0, &payload) & !0xFF
+            )),
+            INVALIDATE_STATE | SET_SHADER_BASES | CONTEXT_UPDATE | SET_STATE => {
+                self.warn(format!("pm4: packet {opcode:#x} has no effect"))
+            }
             INDIRECT_BUFFER | INDIRECT_BUFFER_PFD => {
                 let (base, size) = (p(0, &payload) & ADDRESS_MASK, p(1, &payload) & 0xF_FFFF);
                 *self.statistics.indirect_runs.entry(base).or_default() += 1;
@@ -601,7 +610,10 @@ impl CommandProcessor {
                 let value = bus.registers().get(p(0, &payload));
                 bus.write_physical(p(1, &payload) & ADDRESS_MASK, value);
             }
-            EVENT_WRITE => {}
+            EVENT_WRITE => self.warn(format!(
+                "pm4: event write {:#x} has no effect",
+                p(0, &payload) & 0x3F
+            )),
             EVENT_WRITE_SHD => {
                 bus.write_physical(p(1, &payload) & ADDRESS_MASK, p(2, &payload));
             }
@@ -631,7 +643,10 @@ impl CommandProcessor {
                 // counter grows by SAMPLES_PER_DRAW a draw (an approximation), so a query is
                 // visible when anything was drawn between its begin and end.
                 let address = bus.registers().get(RB_SAMPLE_COUNT_ADDR) & ADDRESS_MASK;
-                if let Some(renderer) = self.renderer.as_mut() {
+                // Debugging (env FREY_SAMPLES_BY_DRAWS): the draw-count approximation even with a
+                // renderer, so every query that drew something reads as visible
+                let by_draws = std::env::var("FREY_SAMPLES_BY_DRAWS").is_ok();
+                if let Some(renderer) = self.renderer.as_mut().filter(|_| !by_draws) {
                     if renderer.sample_count(bus, address) {
                         self.payload = payload;
                         return proceed;

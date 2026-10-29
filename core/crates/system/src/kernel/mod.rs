@@ -1,6 +1,8 @@
 //! State the HLE kernel keeps between calls: virtual memory regions, objects and handles.
 //! One module per subsystem.
 
+use std::collections::HashMap;
+
 pub mod audio;
 pub mod xma_decoder;
 pub mod content;
@@ -11,6 +13,7 @@ pub mod input;
 pub mod layout;
 pub mod notifications;
 pub mod objects;
+pub mod pool;
 pub mod profiles;
 pub mod scheduler;
 pub mod thread_block;
@@ -34,6 +37,19 @@ pub struct Kernel {
     pub network_error: u32,
     pub handles: handles::Handles,
     pub audio: audio::Audio,
+    /// User APCs waiting for their thread's next alertable wait, by KTHREAD: (routine,
+    /// context, io status) — I/O completion routines (`hle::xboxkrnl::sync::deliver_apc`)
+    pub user_apcs: HashMap<u32, std::collections::VecDeque<[u32; 3]>>,
+    /// The guest trampoline APCs run through (0 until first needed)
+    pub apc_stub: u32,
+    /// Kernel pool blocks (ExAllocatePool*)
+    pub pool: pool::Pool,
+    /// The title's execution info block (XamGetExecutionId; 0 until first asked)
+    pub execution_id: u32,
+    /// The contended critical section trampoline (`hle::xboxkrnl::critical_section`)
+    pub critical_section_stub: u32,
+    /// Threads (KTHREAD) waiting for each critical section
+    pub section_waiters: HashMap<u32, std::collections::HashSet<u32>>,
     /// The XMA decoder hardware, for titles that drive it directly (`memory::xma`)
     pub xma_decoder: xma_decoder::XmaDecoder,
     pub input: input::Input,
@@ -66,6 +82,7 @@ pub const NOTE_XMA_SILENT: u64 = 1 << 32;
 pub const NOTE_CRITICAL_SECTION: u64 = 2 << 32;
 pub const NOTE_PROFILE_SETTING: u64 = 3 << 32;
 pub const NOTE_CONTENT: u64 = 4 << 32;
+pub const NOTE_LOGON_TITLE_ID: u64 = 5 << 32;
 
 impl Kernel {
     /// Logs the note `make` builds the first time `key` comes: for hot paths (no text is

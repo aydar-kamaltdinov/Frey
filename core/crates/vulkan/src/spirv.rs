@@ -74,6 +74,8 @@ pub mod op {
     pub const LOGICAL_OR: u16 = 166;
     pub const LOGICAL_AND: u16 = 167;
     pub const LOGICAL_NOT: u16 = 168;
+    pub const S_DIV: u16 = 135;
+    pub const S_MOD: u16 = 139;
     pub const SELECT: u16 = 169;
     pub const I_EQUAL: u16 = 170;
     pub const I_NOT_EQUAL: u16 = 171;
@@ -133,6 +135,7 @@ pub mod value {
     pub const STORAGE_INPUT: u32 = 1;
     pub const STORAGE_UNIFORM: u32 = 2;
     pub const STORAGE_OUTPUT: u32 = 3;
+    pub const STORAGE_PRIVATE: u32 = 6;
     pub const STORAGE_FUNCTION: u32 = 7;
     pub const STORAGE_PUSH_CONSTANT: u32 = 9;
     pub const DECORATION_SPEC_ID: u32 = 1;

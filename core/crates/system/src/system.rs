@@ -19,6 +19,13 @@ use crate::system_data::SystemData;
 
 /// Instructions a thread runs before the scheduler moves on
 const QUANTUM: u64 = 10_000;
+/// `twi 31,r0,20`: the debug-print service trap
+const DEBUG_PRINT_TRAP: u32 = 0x0FE0_0014;
+/// Debug prints noted, then dropped
+const DEBUG_PRINTS_NOTED: usize = 64;
+
+/// Instructions of the quantum a thread-priority hint (`or r31,r31,r31`) uses up
+const YIELD_HINT_COST: u64 = 512;
 /// Bytes kept free above the initial stack pointer (back chain and LR save area of the ABI)
 pub const STACK_RESERVE: u32 = 0x100;
 /// VSCR non-Java mode: Xenon vector code runs with denormals flushed
@@ -109,6 +116,11 @@ pub struct System {
     /// With `FREY_TRACE_IMPORT=*`: tracing of every import starts once a file whose name
     /// contains this text is opened (env `FREY_TRACE_AFTER`; empty: from the start)
     trace_after: Option<String>,
+    /// Imports left out of `*` tracing (env `FREY_TRACE_SKIP`, comma-separated names): the
+    /// frequent ones that would use up the trace limit
+    trace_skip: Vec<String>,
+    /// Debug-print traps seen (`debug_print`)
+    debug_prints: usize,
     /// Calls traced so far in `*` mode
     traced: u64,
     /// The call being made is traced: its result is logged too
@@ -120,6 +132,17 @@ const PRESENT_LOG_LIMIT: usize = 1 << 20;
 
 /// Calls logged per traced import
 const TRACE_LIMIT: u64 = 100_000;
+
+/// The trace limit: `FREY_TRACE_LIMIT` or [`TRACE_LIMIT`]
+fn trace_limit() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("FREY_TRACE_LIMIT")
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(TRACE_LIMIT)
+    })
+}
 
 /// Creates a guest thread object (KTHREAD with its header, stack, PCR) ready to run `pc`.
 pub fn create_thread(
@@ -239,6 +262,10 @@ impl System {
             thread_time: Default::default(),
             graphics_nanos: 0,
             trace_after: std::env::var("FREY_TRACE_AFTER").ok().filter(|text| !text.is_empty()),
+            debug_prints: 0,
+            trace_skip: std::env::var("FREY_TRACE_SKIP")
+                .map(|text| text.split(',').map(str::to_string).collect())
+                .unwrap_or_default(),
             traced: 0,
             tracing_call: false,
             samples: Default::default(),
@@ -508,6 +535,24 @@ impl System {
         Ok(())
     }
 
+    /// Notes the ANSI_STRING (length, maximum, buffer) a debug print passes in r3
+    fn debug_print(&mut self, state: &ThreadState) {
+        if self.debug_prints >= DEBUG_PRINTS_NOTED {
+            return;
+        }
+        self.debug_prints += 1;
+        let string = state.gpr[3] as u32;
+        let text = (|| {
+            let length = self.memory.read_u16(string).ok()?;
+            let buffer = self.memory.read_u32(string + 4).ok()?;
+            let mut bytes = vec![0u8; length.min(512) as usize];
+            self.memory.read(buffer, &mut bytes).ok()?;
+            Some(String::from_utf8_lossy(&bytes).trim().to_string())
+        })()
+        .unwrap_or_else(|| format!("(unreadable string at {string:08X})"));
+        self.kernel.log.push(format!("debug print: {text}"));
+    }
+
     /// Runs thread `index` for up to `budget` instructions.
     fn run_thread(&mut self, index: usize, budget: u64) -> (u64, Option<Stop>) {
         let mut state = std::mem::take(&mut self.kernel.scheduler.threads[index].state);
@@ -526,9 +571,24 @@ impl System {
             if !exit.after_instruction() {
                 steps += 1;
             }
+            // The priority hint costs part of the quantum rather than all of it: spin delays
+            // issue dozens in a row (Fable II: 4 x 8 per pause), and ending the quantum on each
+            // spent the host on scheduling (153 million 3-instruction turns a minute)
             if exit == Exit::Yield {
-                self.yielded = true;
-                break;
+                steps += YIELD_HINT_COST;
+                if steps >= budget {
+                    self.yielded = true;
+                    break;
+                }
+                continue;
+            }
+            // twi 31,r0,20: the debug-print service (DbgPrint, an ANSI_STRING* in r3). Without
+            // a debugger the console goes on; the text is noted (Fable II's Bink warning,
+            // 82CCA3F0)
+            if exit == (Exit::Trap { word: DEBUG_PRINT_TRAP }) {
+                self.debug_print(&state);
+                state.pc = state.pc.wrapping_add(4);
+                continue;
             }
             let Exit::SystemCall { .. } = exit else {
                 stop = Some(Stop::Cpu {
@@ -621,14 +681,20 @@ impl System {
                 }
             }
         }
-        let traced_all = all && self.trace_after.is_none() && self.traced < TRACE_LIMIT;
+        let skipped = all
+            && self.imports[slot]
+                .import
+                .name
+                .is_some_and(|name| self.trace_skip.iter().any(|skip| skip == name));
+        let traced_all =
+            all && !skipped && self.trace_after.is_none() && self.traced < trace_limit();
         if traced_all {
             self.traced += 1;
         }
         if traced_all
             || (self.trace_import.is_some()
                 && self.trace_import.as_deref() == self.imports[slot].import.name
-                && calls <= TRACE_LIMIT)
+                && calls <= trace_limit())
         {
             self.tracing_call = true;
             let name = self.imports[slot].import.display_name();

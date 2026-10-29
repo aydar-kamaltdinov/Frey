@@ -413,6 +413,11 @@ impl<M: Memory> Jit<M> {
     }
 
     fn compile(&mut self, pc: u32, memory: &mut M, fast: bool) -> Option<BlockFunction<M>> {
+        if let Some((low, high)) = jit_range() {
+            if pc < low || pc >= high {
+                return None;
+            }
+        }
         let helpers = translate::Helpers {
             fallback: fallback::<M> as *const () as usize as u64,
             read: read_memory::<M> as *const () as usize as u64,
@@ -530,4 +535,15 @@ impl<M: Memory> Jit<M> {
             }
         }
     }
+}
+
+/// Debugging (env `FREY_JIT_RANGE=<hex low>-<hex high>`): only blocks starting in that range
+/// are translated, the rest is interpreted — bisects a JIT/interpreter divergence by address
+fn jit_range() -> Option<(u32, u32)> {
+    static RANGE: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    *RANGE.get_or_init(|| {
+        let text = std::env::var("FREY_JIT_RANGE").ok()?;
+        let (low, high) = text.split_once('-')?;
+        Some((u32::from_str_radix(low, 16).ok()?, u32::from_str_radix(high, 16).ok()?))
+    })
 }

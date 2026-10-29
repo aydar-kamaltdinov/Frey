@@ -34,6 +34,29 @@ pub fn xam_content_create_enumerator(call: &mut Call) -> Result<Outcome, Failure
     Ok(Outcome::Return(ERROR_SUCCESS))
 }
 
+/// XACHIEVEMENT_DETAILS (XDK, assumed): id, label, description, unachieved text, image id,
+/// gamerscore, unlock time (8 bytes), flags
+const ACHIEVEMENT_DETAILS_SIZE: u32 = 0x24;
+
+/// XamUserCreateAchievementEnumerator(title id, user index, XUID, detail flags, first index,
+/// items, DWORD* buffer size, HANDLE*): an empty enumeration, as content's (no achievement
+/// data here). Fable II creates one after the character choice (82CBC430)
+pub fn xam_user_create_achievement_enumerator(call: &mut Call) -> Result<Outcome, Failure> {
+    let items = call.argument_u32(5);
+    let size_out = call.argument_u32(6);
+    let handle_out = call.argument_u32(7);
+    if size_out != 0 {
+        call.memory
+            .write_u32(size_out, items * ACHIEVEMENT_DETAILS_SIZE)?;
+    }
+    let object = call.data.allocate(call.memory, ENUMERATOR_OBJECT_SIZE)?;
+    let handle = call.kernel.handles.insert(object);
+    call.memory.write_u32(handle_out, handle)?;
+    call.kernel
+        .note_once("achievements: none stored (enumerations are empty)");
+    Ok(Outcome::Return(ERROR_SUCCESS))
+}
+
 /// XamEnumerate(HANDLE, flags, buffer, size, PDWORD items returned, XOVERLAPPED*)
 pub fn xam_enumerate(call: &mut Call) -> Result<Outcome, Failure> {
     let returned = call.argument_u32(4);

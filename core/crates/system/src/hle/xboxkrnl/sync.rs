@@ -70,6 +70,9 @@ fn object(call: &mut Call, handle: u32) -> Option<u32> {
 
 /// KeWaitForSingleObject(object, reason, mode, alertable, PLARGE_INTEGER timeout)
 pub fn ke_wait_for_single_object(call: &mut Call) -> Result<Outcome, Failure> {
+    if let Some(outcome) = deliver_apc(call, call.argument_u32(3))? {
+        return Ok(outcome);
+    }
     let object = call.argument_u32(0);
     let timeout = call.argument_u32(4);
     wait(call, vec![object], WaitKind::Any, timeout)
@@ -77,6 +80,9 @@ pub fn ke_wait_for_single_object(call: &mut Call) -> Result<Outcome, Failure> {
 
 /// KeWaitForMultipleObjects(count, objects[], type, reason, mode, alertable, timeout, blocks)
 pub fn ke_wait_for_multiple_objects(call: &mut Call) -> Result<Outcome, Failure> {
+    if let Some(outcome) = deliver_apc(call, call.argument_u32(5))? {
+        return Ok(outcome);
+    }
     let count = call.argument_u32(0);
     let list = call.argument_u32(1);
     let kind = wait_kind(call.argument_u32(2));
@@ -87,6 +93,9 @@ pub fn ke_wait_for_multiple_objects(call: &mut Call) -> Result<Outcome, Failure>
 
 /// NtWaitForSingleObjectEx(handle, mode, alertable, timeout)
 pub fn nt_wait_for_single_object_ex(call: &mut Call) -> Result<Outcome, Failure> {
+    if let Some(outcome) = deliver_apc(call, call.argument_u32(2))? {
+        return Ok(outcome);
+    }
     let handle = call.argument_u32(0);
     let timeout = call.argument_u32(3);
     let Some(object) = object(call, handle) else {
@@ -97,6 +106,9 @@ pub fn nt_wait_for_single_object_ex(call: &mut Call) -> Result<Outcome, Failure>
 
 /// NtWaitForMultipleObjectsEx(count, handles[], type, mode, alertable, timeout)
 pub fn nt_wait_for_multiple_objects_ex(call: &mut Call) -> Result<Outcome, Failure> {
+    if let Some(outcome) = deliver_apc(call, call.argument_u32(4))? {
+        return Ok(outcome);
+    }
     let count = call.argument_u32(0);
     let list = call.argument_u32(1);
     let kind = wait_kind(call.argument_u32(2));
@@ -113,6 +125,9 @@ pub fn nt_wait_for_multiple_objects_ex(call: &mut Call) -> Result<Outcome, Failu
 
 /// KeDelayExecutionThread(mode, alertable, PLARGE_INTEGER interval)
 pub fn ke_delay_execution_thread(call: &mut Call) -> Result<Outcome, Failure> {
+    if let Some(outcome) = deliver_apc(call, call.argument_u32(1))? {
+        return Ok(outcome);
+    }
     let interval = call.argument_u32(2);
     if interval == 0 {
         return Ok(Outcome::Yield(status::SUCCESS as u64));
@@ -382,4 +397,45 @@ pub fn nt_duplicate_object(call: &mut Call) -> Result<Outcome, Failure> {
     let duplicate = call.kernel.handles.insert(object);
     call.memory.write_u32(out, duplicate)?;
     Ok(Outcome::Return(status::SUCCESS as u64))
+}
+
+/// The APC trampoline: saves LR, calls the routine in r6 with r3-r5, returns STATUS_USER_APC
+/// (0xC0: an alertable wait ended to run user APCs) to the wait's caller
+const APC_STUB: [u32; 10] = [
+    0x7C08_02A6, // mflr r0
+    0x9001_FFF8, // stw r0,-8(r1)
+    0x9421_FFE0, // stwu r1,-32(r1)
+    0x7CC9_03A6, // mtctr r6
+    0x4E80_0421, // bctrl
+    0x3821_0020, // addi r1,r1,32
+    0x8001_FFF8, // lwz r0,-8(r1)
+    0x7C08_03A6, // mtlr r0
+    0x3860_00C0, // li r3,0xC0
+    0x4E80_0020, // blr
+];
+
+/// An alertable wait with a user APC queued for its thread runs that APC instead of waiting
+/// and returns STATUS_USER_APC (NT); one APC a wait (the caller waits again)
+pub fn deliver_apc(call: &mut Call, alertable: u32) -> Result<Option<Outcome>, Failure> {
+    if alertable == 0 {
+        return Ok(None);
+    }
+    let thread = call.current_thread();
+    let Some([routine, context, io_status]) =
+        call.kernel.user_apcs.get_mut(&thread).and_then(|queue| queue.pop_front())
+    else {
+        return Ok(None);
+    };
+    if call.kernel.apc_stub == 0 {
+        let stub = call.data.allocate_code(call.memory, 4 * APC_STUB.len() as u32)?;
+        for (index, word) in APC_STUB.iter().enumerate() {
+            call.memory.write_u32(stub + 4 * index as u32, *word)?;
+        }
+        call.kernel.apc_stub = stub;
+        call.kernel.log.push(format!("APC trampoline at {stub:08X}"));
+    }
+    Ok(Some(Outcome::TailCall {
+        target: call.kernel.apc_stub,
+        arguments: vec![context as u64, io_status as u64, 0, routine as u64],
+    }))
 }

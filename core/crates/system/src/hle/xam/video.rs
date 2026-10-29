@@ -29,6 +29,11 @@ pub fn x_get_av_pack(call: &mut Call) -> Result<Outcome, Failure> {
 /// countries, as region masks have them; an approximation, any region-free title accepts it)
 const GAME_REGION: u32 = 0x00FF;
 
+/// XGetLanguage() -> the console's XConfig language
+pub fn x_get_language(_call: &mut Call) -> Result<Outcome, Failure> {
+    Ok(Outcome::Return(crate::kernel::xconfig::LANGUAGE_ENGLISH as u64))
+}
+
 /// XGetGameRegion() -> the console's game region
 pub fn x_get_game_region(call: &mut Call) -> Result<Outcome, Failure> {
     call.kernel.note_once("XGetGameRegion: reported 0x00FF (North America, assumed)");

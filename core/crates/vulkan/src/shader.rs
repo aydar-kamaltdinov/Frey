@@ -35,6 +35,9 @@ pub const BINDING_FIRST_TEXTURE: u32 = 2;
 /// Descriptor sets: 0 holds the constants and vertices, 1 the textures (bound separately:
 /// textures change less often than the constant block's offset)
 pub const TEXTURE_SET: u32 = 1;
+/// Texture slots of the set: the pixel shader's from 0, the vertex shader's from here
+pub const VERTEX_TEXTURE_FIRST: u32 = 12;
+pub const VERTEX_TEXTURES: u32 = 4;
 /// Float constants of one stage; pixel shader constants follow the vertex shader's
 pub const STAGE_CONSTANTS: u32 = 256;
 pub const CONSTANT_VECTORS: u32 = 2 * STAGE_CONSTANTS;
@@ -45,6 +48,16 @@ pub const ALPHA_TEST_VECTOR: u32 = CONSTANT_VECTORS;
 pub const UNIFORM_VECTORS: u32 = CONSTANT_VECTORS + 1;
 /// Vertex buffers (fetch constants) one shader may use
 pub const VERTEX_SLOTS: usize = 8;
+/// Memory export (eA = export 32, eM0-eM4 = exports 33-37, after ALLOC Memory): a vertex
+/// shader that exports to memory writes records of `MEMEXPORT_RECORD_WORDS` words (eA's four
+/// words, then the four data words, as bits) into the upload buffer from the word offset in
+/// push-constant slot `MEMEXPORT_SLOT`, record (vertex × `MEMEXPORT_DATA` + n) for eMn; the
+/// renderer writes them into memory after the draw (`Translated::memexport`)
+pub const MEMEXPORT_SLOT: usize = VERTEX_SLOTS - 1;
+pub const MEMEXPORT_RECORD_WORDS: u32 = 8;
+pub const MEMEXPORT_DATA: u32 = 5;
+const EXPORT_ADDRESS: u32 = 32;
+const EXPORT_DATA_FIRST: u32 = 33;
 pub const PUSH_BYTES: u32 = 80;
 /// Registers a shader addresses (6-bit fields)
 const REGISTERS: u32 = 64;
@@ -63,6 +76,8 @@ const VERTEX_FETCH_MINI_BIT: u32 = 32 + 30;
 pub mod format {
     pub const K_8_8_8_8: u32 = 6;
     pub const K_2_10_10_10: u32 = 7;
+    pub const K_10_11_11: u32 = 16;
+    pub const K_11_11_10: u32 = 17;
     pub const K_16_16: u32 = 25;
     pub const K_16_16_16_16: u32 = 26;
     pub const K_16_16_FLOAT: u32 = 31;
@@ -95,6 +110,11 @@ fn packed_layout(format: u32) -> Option<(Vec<(u32, u32, u32)>, bool)> {
     Some(match format {
         K_8_8_8_8 => (fields(&[&[8, 8, 8, 8]]), false),
         K_2_10_10_10 => (fields(&[&[10, 10, 10, 2]]), false),
+        // Named from the most significant field, as 2:10:10:10 (W in the top two bits):
+        // 10:11:11 holds X and Y in 11 bits from the bottom, Z in the top 10; 11:11:10 the
+        // reverse (Fable II's normals; the order is assumed from 2:10:10:10's)
+        K_10_11_11 => (fields(&[&[11, 11, 10]]), false),
+        K_11_11_10 => (fields(&[&[10, 11, 11]]), false),
         K_16_16 => (fields(&[&[16, 16]]), false),
         K_16_16_16_16 => (fields(&[&[16, 16], &[16, 16]]), false),
         K_16_16_FLOAT => (fields(&[&[16, 16]]), true),
@@ -110,6 +130,8 @@ fn packed_layout(format: u32) -> Option<(Vec<(u32, u32, u32)>, bool)> {
 const SCALAR_NONE: u32 = 63;
 /// TEX_SET_TEX_LOD (instr_fetch_opc_t)
 const FETCH_SET_TEXTURE_LOD: u32 = 24;
+/// TEX_GET_WEIGHTS (instr_fetch_opc_t)
+const FETCH_GET_WEIGHTS: u32 = 19;
 /// PRED_SETEs .. PRED_SETGTEs: compare the operand with 0
 const PREDICATE_SET_FIRST: u32 = 27;
 const PREDICATE_SET_LAST: u32 = 30;
@@ -172,6 +194,8 @@ pub struct Translated {
     pub colors: u32,
     /// Constants the shader reads: its stage's highest index + 1 (indices are static)
     pub constants: u32,
+    /// VS: exports to memory (`MEMEXPORT_SLOT`)
+    pub memexport: bool,
 }
 
 /// Translates `words` for `stage`. A pixel shader is built against the interpolants the
@@ -188,7 +212,27 @@ pub struct ControlConstants {
     /// whose stored range the output is clamped to (RGB 0..31.875 as 7e3 floats, alpha 0..1
     /// as its two bits)
     pub float10_targets: u32,
+    /// Pixel shaders: colour outputs drawn into 2:10:10:10 integer targets (stored as floats
+    /// with their float views), clamped to 0..1 as the integer format holds them
+    pub unorm_targets: u32,
+    /// Vertex shaders of triangle patches (`PATCH_*`; 0: not a patch draw): each patch is drawn
+    /// as its triangle (tessellation factor 1), vertex 3p + k standing for corner k of patch p
+    pub patch: u32,
 }
+
+/// `ControlConstants::patch` bits. The inputs a patch's vertex shader gets are not documented
+/// here: R0.x = the patch index, R0.yzw = the corner's barycentric coordinates and R1.x = the
+/// corner number is the working assumption (Fable II's terrain compares R1.x with 0, 1, 3, 2
+/// and reads R0.y, R0.z); the other bits select alternatives while the convention is settled
+pub const PATCH_ON: u32 = 1;
+/// R1.x = 0 instead of the corner number
+pub const PATCH_R1_ZERO: u32 = 2;
+/// Quad patches: vertex 4p + k is corner k of the unit square, (u, v) in R0.y, R0.z
+/// ((0,0), (1,0), (1,1), (0,1)); the renderer draws two triangles a patch
+pub const PATCH_QUAD: u32 = 8;
+/// Bits 4-6: which permutation of the barycentric axes the corners take (0: corner k = axis k)
+pub const PATCH_ORDER_SHIFT: u32 = 4;
+const PATCH_ORDERS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
 
 impl ControlConstants {
     fn bool(&self, index: u32) -> bool {
@@ -196,6 +240,13 @@ impl ControlConstants {
     }
     fn loop_count(&self, id: u32) -> u32 {
         self.loops[id as usize % 32] & 0xFF
+    }
+
+    /// The loop index aL's first value and step: bits 8-15 and 16-23, signed (as Direct3D's
+    /// integer constants (count, start, step); assumed)
+    fn loop_start_step(&self, id: u32) -> (i32, i32) {
+        let word = self.loops[id as usize % 32];
+        (((word >> 8) & 0xFF) as u8 as i8 as i32, ((word >> 16) & 0xFF) as u8 as i8 as i32)
     }
 }
 
@@ -268,6 +319,8 @@ pub fn translate(
     builder.cubes = cubes;
     builder.jumps = cfs.iter().any(|clause| clause.opcode() == CfOpcode::CondJmp);
     builder.float10_targets = control.float10_targets;
+    builder.unorm_targets = control.unorm_targets;
+    builder.patch = control.patch;
     if !cfs.iter().any(|clause| clause.opcode().is_end()) {
         return Err("no EXEC_END".into());
     }
@@ -377,9 +430,13 @@ fn emit_clauses(
                 if count > MAX_UNROLLED_ITERATIONS {
                     return Err(format!("loop of {count} iterations"));
                 }
-                for _ in 0..count {
+                let (start, step) = control.loop_start_step(clause.loop_id());
+                let outer = builder.loop_index;
+                for iteration in 0..count as i32 {
+                    builder.loop_index = start + iteration * step;
                     emit_clauses(builder, cfs, slots, index + 1, close, control)?;
                 }
+                builder.loop_index = outer;
                 index = close + 1;
                 continue;
             }
@@ -405,6 +462,8 @@ struct Builder {
     previous: Id,
     /// The predicate register (PRED_SET*, predicated instructions and clauses)
     predicate: Id,
+    /// The loop index aL of the iteration being emitted (loops are unrolled)
+    loop_index: i32,
     /// The address register a0 (MOVA*, relative constant addressing)
     address: Id,
     /// The control flow clause execution resumes at (`emit_clauses`); used when the shader
@@ -413,6 +472,10 @@ struct Builder {
     jumps: bool,
     /// `ControlConstants::float10_targets`
     float10_targets: u32,
+    /// `ControlConstants::unorm_targets`
+    unorm_targets: u32,
+    /// `ControlConstants::patch`
+    patch: u32,
     /// Texture fetch constants that are 3D / cube textures (bit per constant)
     volumes: u32,
     cubes: u32,
@@ -422,6 +485,10 @@ struct Builder {
     frag_depth: Option<Id>,
     constants: Id,
     vertices: Id,
+    /// eA (a Private vec4; 0 until a memory export is seen)
+    memexport_address: Id,
+    /// A memory export was written
+    memexport: bool,
     push: Id,
     /// The PointSize output (vertex shaders)
     point_size: Id,
@@ -493,6 +560,8 @@ impl Builder {
             skip,
             jumps: false,
             float10_targets: 0,
+            unorm_targets: 0,
+            patch: 0,
             predicate,
             volumes: 0,
             cubes: 0,
@@ -510,6 +579,9 @@ impl Builder {
             // SPIR-V 1.0: the entry point lists inputs and outputs only
             interface: Vec::new(),
             samplers: Vec::new(),
+            loop_index: 0,
+            memexport_address: 0,
+            memexport: false,
             vertex_slots: Vec::new(),
             vertex_words: Vec::new(),
             vertex_strides: Vec::new(),
@@ -702,14 +774,17 @@ impl Builder {
     fn clamp_float10_outputs(&mut self) {
         const FLOAT10_MAX: f32 = 31.875;
         for target in 0..COLOR_TARGETS {
-            if self.float10_targets & self.colors_written & (1 << target) == 0 {
+            let float10 = self.float10_targets & (1 << target) != 0;
+            let unorm = self.unorm_targets & (1 << target) != 0;
+            if self.colors_written & (1 << target) == 0 || !(float10 || unorm) {
                 continue;
             }
             let output = self.outputs[target as usize];
             let vec4 = self.vec4;
             let color = self.compute(op::LOAD, vec4, &[output]);
             let low = self.vconst([0.0; 4]);
-            let high = self.vconst([FLOAT10_MAX, FLOAT10_MAX, FLOAT10_MAX, 1.0]);
+            let top = if float10 { FLOAT10_MAX } else { 1.0 };
+            let high = self.vconst([top, top, top, 1.0]);
             let clamped = self.glsl(vec4, glsl::F_CLAMP, &[color, low, high]);
             self.code(op::STORE, &[output, clamped]);
         }
@@ -856,6 +931,9 @@ impl Builder {
         if mask == 0 {
             return Ok(());
         }
+        if export && (EXPORT_ADDRESS..EXPORT_DATA_FIRST + MEMEXPORT_DATA).contains(&index) {
+            return self.memory_export(index, mask, value);
+        }
         let target = if export {
             self.export_target(index)?
         } else {
@@ -872,6 +950,74 @@ impl Builder {
             self.compute(op::VECTOR_SHUFFLE, vec4, &operands)
         };
         self.code(op::STORE, &[target, merged]);
+        Ok(())
+    }
+
+    /// eA (kept) or eMn (a record written, see `MEMEXPORT_SLOT`)
+    fn memory_export(&mut self, index: u32, mask: u32, value: Id) -> Result<(), String> {
+        if self.stage != Stage::Vertex {
+            return Err(format!("{:?} memory export", self.stage));
+        }
+        if self.vertex_slots.len() > MEMEXPORT_SLOT {
+            return Err("memory export with every vertex slot used".into());
+        }
+        let vec4 = self.vec4;
+        if self.memexport_address == 0 {
+            let pointer = self.m.pointer(value::STORAGE_PRIVATE, vec4);
+            self.memexport_address = self.m.global(pointer, value::STORAGE_PRIVATE);
+        }
+        let address = self.memexport_address;
+        if index == EXPORT_ADDRESS {
+            let merged = if mask == 0xF {
+                value
+            } else {
+                let old = self.compute(op::LOAD, vec4, &[address]);
+                let mut operands = vec![old, value];
+                operands.extend((0..4).map(|i| if mask & (1 << i) != 0 { 4 + i } else { i }));
+                self.compute(op::VECTOR_SHUFFLE, vec4, &operands)
+            };
+            self.code(op::STORE, &[address, merged]);
+            return Ok(());
+        }
+        self.memexport = true;
+        let (int, uint) = (self.int, self.uint);
+        // Record (vertex × MEMEXPORT_DATA + n) from the slot's word offset
+        let pointer = self.m.pointer(value::STORAGE_PUSH_CONSTANT, uint);
+        let (member, row, column) = (
+            self.m.int_constant(2),
+            self.m.int_constant(MEMEXPORT_SLOT as i32 / 4),
+            self.m.int_constant(MEMEXPORT_SLOT as i32 % 4),
+        );
+        let push = self.push;
+        let base_pointer = self.compute(op::ACCESS_CHAIN, pointer, &[push, member, row, column]);
+        let base = self.compute(op::LOAD, uint, &[base_pointer]);
+        let vertex = self.compute(op::LOAD, int, &[self.vertex_index]);
+        let vertex = self.compute(op::BITCAST, uint, &[vertex]);
+        let per_vertex = self.m.uint_constant(MEMEXPORT_DATA);
+        let record = self.compute(op::I_MUL, uint, &[vertex, per_vertex]);
+        let n = self.m.uint_constant(index - EXPORT_DATA_FIRST);
+        let record = self.compute(op::I_ADD, uint, &[record, n]);
+        let words = self.m.uint_constant(MEMEXPORT_RECORD_WORDS);
+        let record = self.compute(op::I_MUL, uint, &[record, words]);
+        let first = self.compute(op::I_ADD, uint, &[base, record]);
+        let ea = self.compute(op::LOAD, vec4, &[address]);
+        let uvec4 = self.m.vector(uint, 4);
+        let ea_bits = self.compute(op::BITCAST, uvec4, &[ea]);
+        let data_bits = self.compute(op::BITCAST, uvec4, &[value]);
+        let element_pointer = self.m.pointer(value::STORAGE_UNIFORM, uint);
+        let zero = self.m.int_constant(0);
+        let vertices = self.vertices;
+        for k in 0..8u32 {
+            let word = if k < 4 {
+                self.component(ea_bits, k)
+            } else {
+                self.component(data_bits, k - 4)
+            };
+            let offset = self.m.uint_constant(k);
+            let at = self.compute(op::I_ADD, uint, &[first, offset]);
+            let element = self.compute(op::ACCESS_CHAIN, element_pointer, &[vertices, zero, at]);
+            self.code(op::STORE, &[element, word]);
+        }
         Ok(())
     }
 
@@ -967,9 +1113,20 @@ impl Builder {
     fn alu_body(&mut self, alu: Alu) -> Result<(), String> {
         // Relative addressing applies to registers; NFS sets the scalar bit on an export
         // (RETAIN_PREV export0.w), where no register is addressed — ignored there
-        if !alu.export() && (alu.vector_dest_relative() || alu.scalar_dest_relative()) {
-            return Err("relative destination".into());
-        }
+        // Relative register destinations are r[n + aL] (Direct3D addresses registers by the
+        // loop index only), aL known here since loops are unrolled. Fable II's skinning
+        let relative = !alu.export() && (alu.vector_dest_relative() || alu.scalar_dest_relative());
+        let shift = |dest: u32| -> Result<u32, String> {
+            let index = dest as i32 + self.loop_index;
+            if relative && !(0..REGISTERS as i32).contains(&index) {
+                return Err(format!("relative destination r{dest} + aL {}", self.loop_index));
+            }
+            Ok(if relative { index as u32 } else { dest })
+        };
+        let (vector_dest, scalar_dest) = (
+            if alu.vector_dest_relative() { shift(alu.vector_dest())? } else { alu.vector_dest() },
+            if alu.scalar_dest_relative() { shift(alu.scalar_dest())? } else { alu.scalar_dest() },
+        );
         let vector_opcode = alu.vector_opcode();
         let scalar_opcode = alu.scalar_opcode();
         let (_, source_count) = VECTOR_OPCODES[vector_opcode as usize];
@@ -1012,12 +1169,7 @@ impl Builder {
                 let vec4 = self.vec4;
                 result = self.glsl(vec4, glsl::F_CLAMP, &[result, zero, one]);
             }
-            self.write(
-                alu.vector_dest(),
-                alu.vector_write_mask(),
-                alu.export(),
-                result,
-            )?;
+            self.write(vector_dest, alu.vector_write_mask(), alu.export(), result)?;
         }
         if let Some(mut result) = scalar {
             if alu.scalar_clamp() {
@@ -1032,7 +1184,7 @@ impl Builder {
             // An export's scalar result goes to the vector's export: D3D splits a colour as
             // vector .xyz + scalar .w of one export with scalar_dest 0 (Beyond Good & Evil HD's
             // white title text came out green from export1's unset channels)
-            let dest = if alu.export() { alu.vector_dest() } else { alu.scalar_dest() };
+            let dest = if alu.export() { vector_dest } else { scalar_dest };
             self.write(
                 dest,
                 alu.scalar_write_mask(),
@@ -1126,7 +1278,9 @@ impl Builder {
                 let condition = self.compare(compare, a, b, true);
                 let boolean = self.boolean;
                 let any = self.compute(op::ANY, boolean, &[condition]);
-                self.kill_if(any);
+                if std::env::var("FREY_NO_KILL").is_err() {
+                    self.kill_if(any);
+                }
                 self.select_one(condition, true)
             }
             PREDICATE_PUSH_FIRST..=PREDICATE_PUSH_LAST => {
@@ -1387,7 +1541,8 @@ impl Builder {
             // Mips are not uploaded: every sample reads level 0, so a set LOD changes nothing
             FETCH_SET_TEXTURE_LOD => Ok(()),
             FETCH_VERTEX => self.vertex_fetch(fetch),
-            FETCH_TEXTURE => self.texture_fetch(fetch),
+            FETCH_TEXTURE => self.texture_fetch(fetch, false),
+            FETCH_GET_WEIGHTS => self.texture_fetch(fetch, true),
             other => Err(format!("fetch opcode {other}")),
         }
     }
@@ -1566,18 +1721,27 @@ impl Builder {
         self.write_fetched(fetch, &components)
     }
 
-    fn texture_fetch(&mut self, fetch: Fetch) -> Result<(), String> {
-        if self.stage != Stage::Pixel {
-            return Err("texture fetch in a vertex shader".into());
-        }
-        if fetch.texture_unnormalized() {
-            return Err("unnormalized texture coordinates".into());
-        }
+    /// A texture sample, or with `weights` the bilinear weights of the sample (TEX_GET_WEIGHTS:
+    /// fract(coordinate * size - 0.5) in x and y, 0 in z and w)
+    fn texture_fetch(&mut self, fetch: Fetch, weights: bool) -> Result<(), String> {
+        let vertex = self.stage == Stage::Vertex;
         let constant = fetch.texture_constant();
+        if vertex && (self.cubes | self.volumes) & (1 << constant) != 0 {
+            return Err("cube or 3D texture fetch in a vertex shader".into());
+        }
+        let unnormalized = fetch.texture_unnormalized();
+        if unnormalized && self.cubes & (1 << constant) != 0 {
+            return Err("unnormalized cube texture coordinates".into());
+        }
         let (variable, sampled_type) = match self.samplers.iter().find(|s| s.0 == constant) {
             Some(&(_, variable, sampled)) => (variable, sampled),
             None => {
-                let binding = BINDING_FIRST_TEXTURE + self.samplers.len() as u32;
+                // Vertex shaders' textures after the pixel shader's (one set for both)
+                let first = if vertex { VERTEX_TEXTURE_FIRST } else { 0 };
+                if vertex && self.samplers.len() as u32 >= VERTEX_TEXTURES {
+                    return Err("too many vertex shader textures".into());
+                }
+                let binding = BINDING_FIRST_TEXTURE + first + self.samplers.len() as u32;
                 let dimension = if self.volumes & (1 << constant) != 0 {
                     value::DIM_3D
                 } else if self.cubes & (1 << constant) != 0 {
@@ -1615,10 +1779,12 @@ impl Builder {
         };
         let image = self.compute(op::LOAD, sampled_type, &[variable]);
         // Texel offsets (half texels) move the coordinates by offset / size: downsampling
-        // and blur filters take their neighbours so (Gears of War's 16-sample downsample)
+        // and blur filters take their neighbours so (Gears of War's 16-sample downsample).
+        // Unnormalized coordinates (in texels; Fable II's 32-bit float luminance reads) are
+        // divided by the size, after the offset in texels
         let offsets = fetch.texture_offsets();
         let is_cube = self.cubes & (1 << constant) != 0;
-        let coordinates = if offsets != [0; 3] && !is_cube {
+        let coordinates = if (offsets != [0; 3] || unnormalized) && !is_cube {
             let count = if self.volumes & (1 << constant) != 0 { 3 } else { 2 };
             self.m.enable_image_query();
             let image_type = self.m.image_of(sampled_type);
@@ -1634,13 +1800,53 @@ impl Builder {
                 .map(|&o| self.fconst(o as f32 / 2.0))
                 .collect();
             let offset = self.compute(op::COMPOSITE_CONSTRUCT, fvec, &parts);
-            let delta = self.compute(op::F_DIV, fvec, &[offset, size]);
-            self.compute(op::F_ADD, fvec, &[coordinates, delta])
+            if unnormalized {
+                let moved = self.compute(op::F_ADD, fvec, &[coordinates, offset]);
+                self.compute(op::F_DIV, fvec, &[moved, size])
+            } else {
+                let delta = self.compute(op::F_DIV, fvec, &[offset, size]);
+                self.compute(op::F_ADD, fvec, &[coordinates, delta])
+            }
         } else {
             coordinates
         };
         let vec4 = self.vec4;
-        let texel = self.compute(op::IMAGE_SAMPLE_IMPLICIT_LOD, vec4, &[image, coordinates]);
+        if weights {
+            if self.cubes & (1 << constant) != 0 {
+                return Err("bilinear weights of a cube texture".into());
+            }
+            let count = if self.volumes & (1 << constant) != 0 { 3 } else { 2 };
+            self.m.enable_image_query();
+            let image_type = self.m.image_of(sampled_type);
+            let plain = self.compute(op::IMAGE, image_type, &[image]);
+            let (int, float) = (self.int, self.float);
+            let ivec = self.m.vector(int, count);
+            let fvec = self.m.vector(float, count);
+            let lod = self.m.int_constant(0);
+            let size = self.compute(op::IMAGE_QUERY_SIZE_LOD, ivec, &[plain, lod]);
+            let size = self.compute(op::CONVERT_S_TO_F, fvec, &[size]);
+            let texels = self.compute(op::F_MUL, fvec, &[coordinates, size]);
+            let halves: Vec<Id> = (0..count).map(|_| self.fconst(0.5)).collect();
+            let half = self.compute(op::COMPOSITE_CONSTRUCT, fvec, &halves);
+            let centred = self.compute(op::F_SUB, fvec, &[texels, half]);
+            let fraction = self.glsl(fvec, glsl::FRACT, &[centred]);
+            let zero = self.fconst(0.0);
+            let components: Vec<Id> = (0..4)
+                .map(|i| if i < count { self.component(fraction, i) } else { zero })
+                .collect();
+            return self.write_fetched(fetch, &components);
+        }
+        // Vertex shaders have no derivatives: the top level (Fable II's vertex textures)
+        let texel = if vertex {
+            let lod = self.fconst(0.0);
+            self.compute(
+                op::IMAGE_SAMPLE_EXPLICIT_LOD,
+                vec4,
+                &[image, coordinates, value::IMAGE_OPERANDS_LOD, lod],
+            )
+        } else {
+            self.compute(op::IMAGE_SAMPLE_IMPLICIT_LOD, vec4, &[image, coordinates])
+        };
         let components: Vec<Id> = (0..4).map(|i| self.component(texel, i)).collect();
         self.write_fetched(fetch, &components)
     }
@@ -1769,6 +1975,7 @@ impl Builder {
             position_fetch: self.position_fetch,
             position_format: self.position_format,
             textures: self.samplers.iter().map(|s| s.0).collect(),
+            memexport: self.memexport,
             interpolants: self.interpolants_written,
             colors: self.colors_written,
             constants: self.constants_read,
@@ -1796,10 +2003,64 @@ impl Builder {
                 let int = self.int;
                 let float = self.float;
                 let index = self.compute(op::LOAD, int, &[self.vertex_index]);
-                let index = self.compute(op::CONVERT_S_TO_F, float, &[index]);
-                let r0 = self.compute(op::COMPOSITE_CONSTRUCT, vec4, &[index, zero, zero, zero]);
-                let pointer = self.register_pointer(0);
-                self.code(op::STORE, &[pointer, r0]);
+                if self.patch & PATCH_QUAD != 0 {
+                    let four = self.m.int_constant(4);
+                    let patch = self.compute(op::S_DIV, int, &[index, four]);
+                    let corner = self.compute(op::S_MOD, int, &[index, four]);
+                    let patch = self.compute(op::CONVERT_S_TO_F, float, &[patch]);
+                    let boolean = self.boolean;
+                    let is = |builder: &mut Self, k: i32| {
+                        let k = builder.m.int_constant(k);
+                        builder.compute(op::I_EQUAL, boolean, &[corner, k])
+                    };
+                    // u = 1 at corners 1 and 2, v = 1 at corners 2 and 3
+                    let (c1, c2, c3) = (is(self, 1), is(self, 2), is(self, 3));
+                    let u1 = self.compute(op::LOGICAL_OR, boolean, &[c1, c2]);
+                    let v1 = self.compute(op::LOGICAL_OR, boolean, &[c2, c3]);
+                    let u = self.compute(op::SELECT, float, &[u1, one, zero]);
+                    let v = self.compute(op::SELECT, float, &[v1, one, zero]);
+                    let r0 = self.compute(op::COMPOSITE_CONSTRUCT, vec4, &[patch, u, v, zero]);
+                    let pointer = self.register_pointer(0);
+                    self.code(op::STORE, &[pointer, r0]);
+                    let r1 = self.compute(op::COMPOSITE_CONSTRUCT, vec4, &[zero, zero, zero, zero]);
+                    let pointer = self.register_pointer(1);
+                    self.code(op::STORE, &[pointer, r1]);
+                } else if self.patch & PATCH_ON != 0 {
+                    // Corner k of patch p (vertex 3p + k): see `ControlConstants::patch`
+                    let three = self.m.int_constant(3);
+                    let patch = self.compute(op::S_DIV, int, &[index, three]);
+                    let corner = self.compute(op::S_MOD, int, &[index, three]);
+                    let patch = self.compute(op::CONVERT_S_TO_F, float, &[patch]);
+                    let corner_f = self.compute(op::CONVERT_S_TO_F, float, &[corner]);
+                    let order = PATCH_ORDERS[((self.patch >> PATCH_ORDER_SHIFT) & 7) as usize % 6];
+                    let boolean = self.boolean;
+                    // Axis a is 1 for the corner k with order[k] == a
+                    let axes: Vec<Id> = (0..3)
+                        .map(|axis| {
+                            let k = order.iter().position(|&a| a == axis).unwrap_or(0) as i32;
+                            let k = self.m.int_constant(k);
+                            let is = self.compute(op::I_EQUAL, boolean, &[corner, k]);
+                            self.compute(op::SELECT, float, &[is, one, zero])
+                        })
+                        .collect();
+                    let r0 = self.compute(
+                        op::COMPOSITE_CONSTRUCT,
+                        vec4,
+                        &[patch, axes[0], axes[1], axes[2]],
+                    );
+                    let pointer = self.register_pointer(0);
+                    self.code(op::STORE, &[pointer, r0]);
+                    let r1x = if self.patch & PATCH_R1_ZERO != 0 { zero } else { corner_f };
+                    let r1 = self.compute(op::COMPOSITE_CONSTRUCT, vec4, &[r1x, zero, zero, zero]);
+                    let pointer = self.register_pointer(1);
+                    self.code(op::STORE, &[pointer, r1]);
+                } else {
+                    let index = self.compute(op::CONVERT_S_TO_F, float, &[index]);
+                    let r0 =
+                        self.compute(op::COMPOSITE_CONSTRUCT, vec4, &[index, zero, zero, zero]);
+                    let pointer = self.register_pointer(0);
+                    self.code(op::STORE, &[pointer, r0]);
+                }
             }
             Stage::Pixel => {
                 // Debugging (env FREY_PS_SWAP=a,b with FREY_PS_SHOW_HASH): swap two inputs
@@ -1849,8 +2110,14 @@ impl Builder {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(1.0 / 16.0);
+        // i<n>: the interpolant as it came in (registers are overwritten by then)
+        let input = self.inputs.iter().find(|(location, _)| *location == index).map(|i| i.1);
         let value = if what.starts_with('c') {
             self.load_constant(index)
+        } else if what.starts_with('i') {
+            let Some(variable) = input else { return };
+            let vec4 = self.vec4;
+            self.compute(op::LOAD, vec4, &[variable])
         } else {
             self.load_register(index)
         };
@@ -1883,7 +2150,11 @@ impl Builder {
             self.clamp_float10_outputs();
             if let Some(depth) = self.frag_depth {
                 let raw = self.compute(op::LOAD, self.vec4, &[self.raw_point_size]);
-                let x = self.component(raw, 0);
+                let mut x = self.component(raw, 0);
+                // Debugging (env FREY_DEPTH_EXPORT_ONE): every exported depth 1.0
+                if std::env::var("FREY_DEPTH_EXPORT_ONE").is_ok() {
+                    x = self.fconst(1.0);
+                }
                 self.code(op::STORE, &[depth, x]);
             }
             return;

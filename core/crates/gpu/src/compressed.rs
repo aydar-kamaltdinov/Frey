@@ -44,6 +44,9 @@ pub fn block_bytes(format: u32) -> Option<u32> {
     match format {
         FORMAT_DXT1 => Some(8),
         FORMAT_DXT2_3 | FORMAT_DXT4_5 => Some(16),
+        FORMAT_DXT5A => Some(8),
+        FORMAT_DXN => Some(16),
+        FORMAT_DXT3A => Some(8),
         _ => None,
     }
 }
@@ -51,6 +54,40 @@ pub fn block_bytes(format: u32) -> Option<u32> {
 pub const FORMAT_DXT1: u32 = 18;
 pub const FORMAT_DXT2_3: u32 = 19;
 pub const FORMAT_DXT4_5: u32 = 20;
+/// One channel: a DXT5 alpha block alone (8 bytes), its value in every component like the
+/// 8-bit format. Fable II's title logo and particles.
+pub const FORMAT_DXT5A: u32 = 59;
+
+/// One channel: a DXT3 alpha block alone (8 bytes of 4-bit values), in every component as the
+/// 8-bit format (Fable II's level textures)
+pub const FORMAT_DXT3A: u32 = 58;
+
+/// Two channels: two DXT5 alpha blocks, X then Y (16 bytes; Fable II's normal maps)
+pub const FORMAT_DXN: u32 = 49;
+
+/// The 16 values of a DXT5 alpha block (8 bytes: two endpoints, 3-bit indices).
+fn alpha_block(block: &[u8]) -> [u8; 16] {
+    let (a0, a1) = (block[0] as u32, block[1] as u32);
+    let palette: [u8; 8] = if a0 > a1 {
+        std::array::from_fn(|i| match i {
+            0 => a0 as u8,
+            1 => a1 as u8,
+            _ => (((8 - i as u32) * a0 + (i as u32 - 1) * a1) / 7) as u8,
+        })
+    } else {
+        std::array::from_fn(|i| match i {
+            0 => a0 as u8,
+            1 => a1 as u8,
+            6 => 0,
+            7 => 255,
+            _ => (((6 - i as u32) * a0 + (i as u32 - 1) * a1) / 5) as u8,
+        })
+    };
+    let mut bits = [0u8; 8];
+    bits[..6].copy_from_slice(&block[2..8]);
+    let indices = u64::from_le_bytes(bits);
+    std::array::from_fn(|i| palette[((indices >> (3 * i)) & 7) as usize])
+}
 
 /// The 16 RGBA texels (row-major in the block) of one block of `format`.
 pub fn decode_block(format: u32, block: &[u8]) -> [[u8; 4]; 16] {
@@ -65,29 +102,27 @@ pub fn decode_block(format: u32, block: &[u8]) -> [[u8; 4]; 16] {
                 texel[3] = value * 17;
             }
         }
+        FORMAT_DXT3A => {
+            let alpha = u64::from_le_bytes(block[0..8].try_into().unwrap());
+            for (i, texel) in texels.iter_mut().enumerate() {
+                *texel = [((alpha >> (4 * i)) & 15) as u8 * 17; 4];
+            }
+        }
+        FORMAT_DXN => {
+            let (x, y) = (alpha_block(&block[..8]), alpha_block(&block[8..16]));
+            for (i, texel) in texels.iter_mut().enumerate() {
+                *texel = [x[i], y[i], 0, 255];
+            }
+        }
+        FORMAT_DXT5A => {
+            for (texel, value) in texels.iter_mut().zip(alpha_block(&block[..8])) {
+                *texel = [value; 4];
+            }
+        }
         _ => {
             color_block(&block[8..16], true, &mut texels);
-            let (a0, a1) = (block[0] as u32, block[1] as u32);
-            let palette: [u8; 8] = if a0 > a1 {
-                std::array::from_fn(|i| match i {
-                    0 => a0 as u8,
-                    1 => a1 as u8,
-                    _ => (((8 - i as u32) * a0 + (i as u32 - 1) * a1) / 7) as u8,
-                })
-            } else {
-                std::array::from_fn(|i| match i {
-                    0 => a0 as u8,
-                    1 => a1 as u8,
-                    6 => 0,
-                    7 => 255,
-                    _ => (((6 - i as u32) * a0 + (i as u32 - 1) * a1) / 5) as u8,
-                })
-            };
-            let mut bits = [0u8; 8];
-            bits[..6].copy_from_slice(&block[2..8]);
-            let indices = u64::from_le_bytes(bits);
-            for (i, texel) in texels.iter_mut().enumerate() {
-                texel[3] = palette[((indices >> (3 * i)) & 7) as usize];
+            for (texel, value) in texels.iter_mut().zip(alpha_block(&block[..8])) {
+                texel[3] = value;
             }
         }
     }

@@ -35,6 +35,15 @@ pub fn x_msg_start_io_request_ex(call: &mut Call) -> Result<Outcome, Failure> {
     unavailable(call, "XMsgStartIORequestEx")
 }
 
+/// XMsgCancelIORequest(OVERLAPPED*, wait): every request completes (or fails) when started, so
+/// none is pending to cancel. Fable II's CancelIo wrapper calls it (82CBCF90) and ignores the
+/// result; ERROR_SUCCESS is an assumption
+pub fn x_msg_cancel_io_request(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel
+        .note_once("XMsgCancelIORequest: nothing pending to cancel, answered success");
+    Ok(Outcome::Return(0))
+}
+
 /// XamSessionCreateHandle(HANDLE*): sessions (XSession*) are a service not available here;
 /// Beyond Good & Evil HD's XSessionCreate returns the error (82785670)
 pub fn xam_session_create_handle(call: &mut Call) -> Result<Outcome, Failure> {

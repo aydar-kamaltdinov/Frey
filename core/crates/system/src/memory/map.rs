@@ -39,6 +39,13 @@ pub const SIZE_64K: u32 = 0x1_0000;
 pub const SYSTEM_DATA_BASE: u32 = 0x9F00_0000;
 pub const SYSTEM_DATA_END: u32 = 0xA000_0000;
 
+/// The top of the 64 KiB virtual range holds hardware windows (GPU and XMA registers below):
+/// allocations end here. A page mapped over a window turns its stores into RAM writes in
+/// generated code, which takes only the page table (Fable II's top-down allocations reached
+/// 0x7FC80000 and its ring pointer writes stopped reaching the GPU). The 16 MiB extent is an
+/// assumption: the windows known so far lie in it.
+pub const HARDWARE_WINDOWS_BASE: u32 = 0x7F00_0000;
+
 /// GPU registers as titles see them (byte offset = register number x 4); MMIO, not RAM
 pub const GPU_REGISTERS_BASE: u32 = 0x7FC8_0000;
 pub const GPU_REGISTERS_SIZE: u32 = 0x2_0000;

@@ -79,3 +79,20 @@ pub fn mm_map_io_space(call: &mut Call) -> Result<Outcome, Failure> {
         (crate::memory::map::PHYSICAL_64K_BASE | physical) as u64,
     ))
 }
+
+/// MmQueryAllocationSize(address) → the size of the allocation holding `address`: a physical
+/// one (MmAllocatePhysicalMemoryEx) or a virtual region; 0 when there is none
+pub fn mm_query_allocation_size(call: &mut Call) -> Result<Outcome, Failure> {
+    let address = call.argument_u32(0);
+    let physical = call
+        .kernel
+        .physical_allocations
+        .range(..=address)
+        .next_back()
+        .filter(|(&start, &(size, _))| address < start + size)
+        .map(|(_, &(size, _))| size);
+    let size = physical
+        .or_else(|| call.kernel.virtual_memory.region_of(address).map(|(_, region)| region.size))
+        .unwrap_or(0);
+    Ok(Outcome::Return(size as u64))
+}

@@ -634,6 +634,18 @@ fn run(arguments: &[String]) -> Result<()> {
                 .unwrap_or("?");
             *by_mnemonic.entry(name).or_default() += count;
         }
+        // FREY_JIT_PROFILE_FILE=<path>: every interpreted word with its count and mnemonic
+        // (rare instructions with unverified semantics show up by address in a listing)
+        if let Ok(path) = std::env::var("FREY_JIT_PROFILE_FILE") {
+            let lines: String = profile
+                .iter()
+                .map(|(word, count)| {
+                    let name = decoder.decode(*word).map(|i| i.opcode.mnemonic).unwrap_or("?");
+                    format!("{word:08X} {count} {name}\n")
+                })
+                .collect();
+            let _ = std::fs::write(&path, lines);
+        }
         let total: u64 = by_mnemonic.values().sum();
         let mut sorted: Vec<_> = by_mnemonic.into_iter().collect();
         sorted.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
@@ -965,6 +977,10 @@ fn run(arguments: &[String]) -> Result<()> {
         println!("ring dumped to {path}");
     }
     let log = &system.kernel.files.log;
+    // FREY_FILE_LOG=<file>: every file request, not only the last ones
+    if let Ok(path) = std::env::var("FREY_FILE_LOG") {
+        let _ = std::fs::write(&path, log.join("\n"));
+    }
     println!("file requests: {}", log.len());
     for line in log.iter().rev().take(FILE_LOG_SHOWN).rev() {
         println!("  {line}");

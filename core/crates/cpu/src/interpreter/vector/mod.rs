@@ -721,28 +721,59 @@ pub fn vcfpuxws128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
 
 // D3D format packing (VMX128)
 
-/// vupkd3d128 type 4: D3DCOLOR. Representation from XNA Math's unpack constants
+/// vupkd3d128 immediate 0: D3DCOLOR. Representation from XNA Math's unpack constants
 /// (XM_UNPACK_FACTOR_UNSIGNED = 2^23, scale 2^23/(2^bits-1), offset -scale): an unsigned field n
 /// unpacks to the float with the bits of 1.0 plus n in the low mantissa, 0x3F800000 | n, so that
-/// `v * scale + offset = n / (2^bits - 1)`. Confirmed use: NFS 82635760 unpacks a zero vector to
-/// get 1.0 in every element. Unconfirmed: the source is VB's last word (0xAARRGGBB), the result
-/// order (R, G, B, A).
-///
-/// Immediate 0 unpacks the same way: NFS 8245D7A0 (a clear color) turns the result into
-/// n / 255 with `v0 - v * v0`, v0 = -2^23/255 (0xC7008081) in every element, which fixes the
-/// representation and 8-bit fields. What tells immediates 0 and 4 apart is not known yet.
-const VUPKD3D_D3DCOLOR: u32 = 4;
-const VUPKD3D_D3DCOLOR_0: u32 = 0;
+/// `v * scale + offset = n / (2^bits - 1)`: NFS 8245D7A0 (a clear color) turns the result into
+/// n / 255 with `v0 - v * v0`, v0 = -2^23/255 (0xC7008081) in every element. Unconfirmed: the
+/// source is VB's last word (0xAARRGGBB), the result order (R, G, B, A).
+const VUPKD3D_D3DCOLOR: u32 = 0;
+/// vupkd3d128 immediate 4: NORMSHORT2 (4 = 1 << 2, as 12 and 20 are types 3 and 5), the inverse
+/// of vpkd3d128 type 1: the two signed 16-bit halves of word 3 (high first) biased into 3.0's
+/// low mantissa, `3.0 + n * 2^-22`, z = 0, w = 1. XNA Math's IdentityR3 comes from a zero this
+/// way: Fable II 821A20D8 unpacks zero to (3, 3, 0, 1) and permutes it with vpermwi128 171 to
+/// (z, z, z, w) = (0, 0, 0, 1), its projection matrices' last row (taken as D3DCOLOR it was
+/// (1, 1, 1, 1): the occlusion pass collapsed to a point and culled the ground). Most uses
+/// (Fable II 8217F168, NFS 82635760) splat w for 1.0.
+const VUPKD3D_NORMSHORT2: u32 = 4;
 const ONE_BITS: u32 = 0x3F80_0000;
+/// vupkd3d128 immediate 20: FLOAT16_4, the four halves of words 2 and 3 (high half first) to
+/// (x, y, z, w) as floats — the inverse of vpkd3d128 type 5 pack 2 (20 = 5 << 2). Fable II
+/// 82AAE89C unpacks a splatted half and reads word 1 back with lfs as a float; 82AAE894 loads
+/// the four halves into words 2-3 (vsldoi by 8) before unpacking. Unconfirmed: infinities and
+/// NaNs (taken as IEEE halves have them).
+const VUPKD3D_FLOAT16_4: u32 = 20;
+/// vupkd3d128 immediate 12: FLOAT16_2, the two halves of word 3 (high half first) to x and y
+/// (12 = 3 << 2, the inverse of vpkd3d128 type 3). Fable II 82A1BD08 rotates one half into
+/// word 3 and reads x back as a float. z = 0 and w = 1 are assumed (Direct3D's fill of
+/// two-component formats)
+const VUPKD3D_FLOAT16_2: u32 = 12;
+const ZERO_BITS: u32 = 0;
 
 pub fn vupkd3d128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let (d, b) = db128(word);
     let kind = uimm5(word);
     let value = match kind {
-        VUPKD3D_D3DCOLOR | VUPKD3D_D3DCOLOR_0 => {
+        VUPKD3D_D3DCOLOR => {
             let color = lanes::words(core.state.vr[b])[3];
             let [a, r, g, bl] = color.to_be_bytes();
             lanes::from_words([r, g, bl, a].map(|byte| ONE_BITS | byte as u32))
+        }
+        VUPKD3D_NORMSHORT2 => lanes::from_words(normshort2(lanes::words(core.state.vr[b])[3])),
+        VUPKD3D_FLOAT16_2 => {
+            let word = lanes::words(core.state.vr[b])[3];
+            lanes::from_words([
+                half_to_float((word >> 16) as u16),
+                half_to_float(word as u16),
+                ZERO_BITS,
+                ONE_BITS,
+            ])
+        }
+        VUPKD3D_FLOAT16_4 => {
+            let [_, _, first, second] = lanes::words(core.state.vr[b]);
+            lanes::from_words(
+                [first >> 16, first, second >> 16, second].map(|half| half_to_float(half as u16)),
+            )
         }
         _ => {
             return Err(crate::interpreter::Exit::Unimplemented {
@@ -752,6 +783,12 @@ pub fn vupkd3d128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
         }
     };
     core.finish_vector(d, value, Context::default())
+}
+
+/// vupkd3d128 NORMSHORT2: `word`'s halves (high first) as `3.0 + n * 2^-22`, then 0 and 1
+fn normshort2(word: u32) -> [u32; 4] {
+    let field = |half: u32| THREE_BITS.wrapping_add(half as u16 as i16 as i32) as u32;
+    [field(word >> 16), field(word), ZERO_BITS, ONE_BITS]
 }
 
 /// vpkd3d128 data types. Derived from NFS MW's code around each use:
@@ -784,6 +821,23 @@ fn short_pair(first: u32, second: u32) -> u32 {
 
 fn half_pair(first: u32, second: u32) -> u32 {
     (float_to_half(first) as u32) << 16 | float_to_half(second) as u32
+}
+
+/// IEEE half to IEEE single (exact).
+fn half_to_float(half: u16) -> u32 {
+    let sign = ((half & 0x8000) as u32) << 16;
+    let exponent = ((half >> 10) & 0x1F) as u32;
+    let mantissa = (half & 0x3FF) as u32;
+    match exponent {
+        0 if mantissa == 0 => sign,
+        // Subnormal: normalize (value = mantissa * 2^-24)
+        0 => {
+            let shift = mantissa.leading_zeros() - 21;
+            sign | (113 - shift) << 23 | ((mantissa << shift) & 0x3FF) << 13
+        }
+        0x1F => sign | 0x7F80_0000 | mantissa << 13,
+        _ => sign | (exponent + 112) << 23 | mantissa << 13,
+    }
 }
 
 /// IEEE single to IEEE half, rounding to nearest even.
@@ -915,6 +969,20 @@ mod tests {
     }
 
     #[test]
+    fn halves_unpack_exactly() {
+        assert_eq!(f32::from_bits(half_to_float(0x3C00)), 1.0);
+        assert_eq!(f32::from_bits(half_to_float(0xC100)), -2.5);
+        assert_eq!(f32::from_bits(half_to_float(0x0001)), 2f32.powi(-24));
+        assert_eq!(half_to_float(0x7C00), f32::INFINITY.to_bits());
+        // Every finite half survives the round trip
+        for half in 0..=u16::MAX {
+            if half & 0x7C00 != 0x7C00 {
+                assert_eq!(float_to_half(half_to_float(half)), half, "{half:#06x}");
+            }
+        }
+    }
+
+    #[test]
     fn normshort4_takes_the_fields_from_three_plus_n_steps() {
         // NFS 8245CD8C: 3.0 + n * 2^-22 for n = 32767, -32767, 0, 1 (and one out of range)
         let biased = |n: i32| (0x4040_0000 + n) as u32;
@@ -922,6 +990,15 @@ mod tests {
         assert_eq!(short_pair(biased(0), biased(1)), 0x0000_0001);
         assert_eq!(short_pair(biased(40000), biased(-40000)), 0x7FFF_8001);
         assert_eq!(biased_field(biased(300), 0, 255), 255);
+    }
+    #[test]
+    fn normshort2_of_zero_is_identity_row_material() {
+        // Fable II 821A20D8: zero unpacks to (3, 3, 0, 1); (z, z, z, w) is (0, 0, 0, 1)
+        let values = normshort2(0).map(f32::from_bits);
+        assert_eq!(values, [3.0, 3.0, 0.0, 1.0]);
+        // The inverse of vpkd3d128's NORMSHORT2 fields
+        let unpacked = normshort2(0x7FFF_8001);
+        assert_eq!(short_pair(unpacked[0], unpacked[1]), 0x7FFF_8001);
     }
     use crate::isa::fields::vb128;
 

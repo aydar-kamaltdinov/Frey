@@ -10,7 +10,9 @@
 use std::collections::BTreeMap;
 
 use frey_cpu::memory::{Memory, MemoryFault};
-use frey_formats::xex::constants::{KEY_SYSTEM_FLAGS, KEY_TLS_INFO};
+use frey_formats::xex::constants::{
+    EXECUTION_INFO_SIZE, KEY_EXECUTION_INFO, KEY_SYSTEM_FLAGS, KEY_TLS_INFO,
+};
 use frey_formats::xex::imports::{self, ImportKind};
 use frey_formats::xex::Xex;
 
@@ -59,6 +61,10 @@ pub struct LoadedImage {
     pub variables: Vec<(Import, u32)>,
     /// Named resources of the image (XexGetModuleSection): name, address, size
     pub resources: Vec<(String, u32, u32)>,
+    /// Title id from the execution info header (0 without one)
+    pub title_id: u32,
+    /// The execution info header as stored (XEX_EXECUTION_ID, XamGetExecutionId), if any
+    pub execution_id: Option<[u8; EXECUTION_INFO_SIZE]>,
 }
 
 #[derive(Debug)]
@@ -106,6 +112,17 @@ pub fn load(
             .into_iter()
             .map(|r| (r.name, r.address, r.size))
             .collect(),
+        title_id: xex
+            .execution_info()
+            .ok()
+            .flatten()
+            .map_or(0, |info| info.title_id),
+        execution_id: xex
+            .header
+            .data(xex.raw(), KEY_EXECUTION_INFO)
+            .ok()
+            .flatten()
+            .and_then(|data| data.get(..EXECUTION_INFO_SIZE)?.try_into().ok()),
         ..LoadedImage::default()
     };
     for library in xex.import_libraries()? {

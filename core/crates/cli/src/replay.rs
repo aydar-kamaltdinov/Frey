@@ -108,6 +108,9 @@ fn main() -> ExitCode {
                 }
                 rendering += began.elapsed();
             }
+            Call::SampleCount { address } => {
+                renderer.sample_count(&mut replay.bus, address);
+            }
             Call::FrameEnd { front_buffer } => {
                 let began = Instant::now();
                 renderer.frame_end(&mut replay.bus, front_buffer);

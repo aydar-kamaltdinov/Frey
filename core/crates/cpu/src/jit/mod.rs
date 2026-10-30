@@ -114,6 +114,80 @@ const HELPER_NEXT: u64 = 0;
 const HELPER_BRANCHED: u64 = 1;
 const HELPER_EXIT: u64 = 2;
 
+/// Debugging (env `FREY_TRACE_PC=<hex>[,<hex>...]`): instructions at these addresses run
+/// through the interpreter's handler and note their registers first (`take_traces`)
+pub mod trace {
+    /// Registers a trace record keeps: r3, r4, r5, r11, r28, r29, r30, r31
+    pub const REGISTERS: [usize; 8] = [3, 4, 5, 11, 28, 29, 30, 31];
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct Record {
+        /// When it ran (`now_nanos`)
+        pub nanos: u64,
+        pub pc: u32,
+        pub registers: [u32; REGISTERS.len()],
+    }
+
+    /// Nanoseconds since the process's first call: one clock for every host thread's records
+    /// (traces, watched writes, the workers' journal)
+    pub fn now_nanos() -> u64 {
+        static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        EPOCH.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+    }
+
+    thread_local! {
+        static RECORDS: std::cell::RefCell<Vec<Record>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn addresses() -> &'static [u32] {
+        static ADDRESSES: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+        ADDRESSES.get_or_init(|| {
+            std::env::var("FREY_TRACE_PC")
+                .map(|text| {
+                    text.split(',')
+                        .filter_map(|part| u32::from_str_radix(part.trim().trim_start_matches("0x"), 16).ok())
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+    }
+
+    /// Whether `pc` is traced
+    pub fn traced(pc: u32) -> bool {
+        addresses().contains(&pc)
+    }
+
+    pub(super) fn note(pc: u32, state: &crate::state::ThreadState) {
+        let registers = REGISTERS.map(|register| state.gpr[register] as u32);
+        let nanos = now_nanos();
+        RECORDS.with(|records| records.borrow_mut().push(Record { nanos, pc, registers }));
+    }
+
+    /// The records this host thread noted since the last call
+    pub fn take_traces() -> Vec<Record> {
+        RECORDS.with(|records| std::mem::take(&mut *records.borrow_mut()))
+    }
+}
+
+thread_local! {
+    /// Guest stores ordered as other host threads see them (`set_ordered_stores`)
+    static ORDERED_STORES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Orders guest stores on this host thread (code translated here from now on, and the
+/// interpreter's stores): a barrier after each. For guest threads on several host threads:
+/// titles release locks with plain stores that the console's in-order cores never reorder,
+/// ARM does (Fable II's loader corrupted its lists 3 runs in 5 without it).
+pub fn set_ordered_stores(on: bool) {
+    ORDERED_STORES.with(|ordered| ordered.set(on));
+}
+
+/// Whether guest stores on this host thread are ordered (`set_ordered_stores`)
+#[inline(always)]
+pub fn ordered_stores() -> bool {
+    ORDERED_STORES.with(|ordered| ordered.get())
+}
+
 /// Runs one instruction through its interpreter handler. Codes: next instruction, branched
 /// (pc and retired set), exit (in the context; pc and retired set as the interpreter would).
 /// Debugging (env `FREY_JIT_PROFILE=1`): how often each instruction word went through the
@@ -146,6 +220,9 @@ extern "C" fn fallback<M: Memory>(
     if context.profile {
         let mut profile = FALLBACK_PROFILE.lock().unwrap_or_else(|poison| poison.into_inner());
         *profile.get_or_insert_with(Default::default).entry(word as u32).or_default() += 1;
+    }
+    if trace::traced(pc) {
+        trace::note(pc, state);
     }
     let epoch = memory.code_epoch();
     let mode = interpreted_mode(state);

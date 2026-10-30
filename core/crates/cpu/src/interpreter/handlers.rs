@@ -453,9 +453,9 @@ pub(super) fn handlers<M: Memory>() -> Vec<(&'static str, Handler<M>)> {
         ("vupkd3d128", vector::vupkd3d128),
         ("vpkd3d128", vector::vpkd3d128),
         // cache hints, barriers and data stream touches
-        ("sync", system::no_operation),
-        ("eieio", system::no_operation),
-        ("isync", system::no_operation),
+        ("sync", system::storage_barrier),
+        ("eieio", system::storage_barrier),
+        ("isync", system::storage_barrier),
         ("dcbf", system::no_operation),
         ("dcbst", system::no_operation),
         ("dcbt", system::no_operation),

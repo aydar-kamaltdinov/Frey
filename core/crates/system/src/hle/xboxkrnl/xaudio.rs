@@ -219,8 +219,8 @@ fn dump_xma_contexts(call: &mut Call) -> Result<(), Failure> {
     if frame % every != 0 {
         return Ok(());
     }
-    let kicked = std::mem::take(&mut call.memory.xma.kicked);
-    let array = call.memory.xma.array;
+    let kicked = std::mem::take(&mut call.memory.xma().kicked);
+    let array = call.memory.xma().array;
     for number in kicked {
         let base = crate::memory::map::PHYSICAL_64K_BASE
             | (array + number * crate::memory::xma::CONTEXT_BYTES);

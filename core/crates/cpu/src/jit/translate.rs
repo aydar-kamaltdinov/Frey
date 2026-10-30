@@ -688,9 +688,19 @@ impl Emitter<'_> {
     /// Emits one instruction; true when it ended the block (a native branch).
     fn instruction(&mut self, decoded: &Decoded, word: u32, pc: u32, index: usize) -> bool {
         use host::*;
+        // Traced instructions note their registers in the handler call (`super::trace`)
+        if super::trace::traced(pc) {
+            self.fallback(decoded, word, pc, index);
+            return false;
+        }
         let rc = bit31(word);
         let oe = bit21(word);
         match decoded.mnemonic {
+            // Storage barriers (sync, lwsync, eieio) order this thread's accesses as other
+            // host threads see them (guest threads run on several, `System::run_parallel`).
+            // isync too: after a branch on a loaded value it is PowerPC's acquire idiom (later
+            // loads wait for the flag), which ARM gives only with a barrier
+            "sync" | "eieio" | "isync" => self.emit(arm64::DMB_ISH),
             "addi" | "addis" => {
                 let imm = if decoded.mnemonic == "addi" {
                     simm16(word)
@@ -1315,6 +1325,14 @@ impl Emitter<'_> {
         }
     }
 
+    /// After a guest store (either path, at its join): a store barrier when this host thread
+    /// orders stores (`super::set_ordered_stores`)
+    pub(super) fn order_store(&mut self) {
+        if super::ordered_stores() {
+            self.emit(arm64::DMB_ISHST);
+        }
+    }
+
     /// dcbz / dcbz128: the aligned 32 / 128 bytes holding the address are zeroed (never across
     /// a page); pages with code and unmapped ones go to the interpreter's handler.
     fn zero_block(&mut self, handler: u64, bytes: u32, word: u32, pc: u32, index: usize) {
@@ -1341,6 +1359,7 @@ impl Emitter<'_> {
             self.emit(arm64::str_q(0, B, offset));
         }
         self.asm.bind(join);
+        self.order_store();
         self.slow.push(Slow::Handler {
             entry,
             join,
@@ -1443,6 +1462,9 @@ impl Emitter<'_> {
             self.asm.b_to(entry);
         }
         self.asm.bind(join);
+        if access.store {
+            self.order_store();
+        }
         let known: Vec<arm64::Known> = known
             .into_iter()
             .filter(|known| !changed.contains(&(known.vector, known.register)))
@@ -1582,3 +1604,4 @@ impl Emitter<'_> {
         }
     }
 }
+

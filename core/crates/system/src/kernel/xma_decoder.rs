@@ -56,14 +56,15 @@ impl XmaDecoder {
     /// One audio frame: takes the title's kicks and resets, then decodes into every active
     /// context's ring. Nothing happens while the title holds the lock (it reads contexts).
     pub fn run(&mut self, memory: &mut GuestMemory) -> Result<(), MemoryFault> {
-        for number in std::mem::take(&mut memory.xma.reset) {
+        for number in std::mem::take(&mut memory.xma().reset) {
             self.active.remove(&number);
             self.streams.remove(&number);
         }
-        self.active.extend(std::mem::take(&mut memory.xma.kicked));
-        self.active.retain(|number| memory.xma.used.contains(number));
-        self.streams.retain(|number, _| memory.xma.used.contains(number));
-        if memory.xma.lock == 2 || memory.xma.array == 0 {
+        self.active.extend(std::mem::take(&mut memory.xma().kicked));
+        self.active.retain(|number| memory.xma().used.contains(number));
+        self.streams.retain(|number, _| memory.xma().used.contains(number));
+        let (lock, array) = { let xma = memory.xma(); (xma.lock, xma.array) };
+        if lock == 2 || array == 0 {
             return Ok(());
         }
         let numbers: Vec<u32> = self.active.iter().copied().collect();
@@ -74,7 +75,7 @@ impl XmaDecoder {
     }
 
     fn run_context(&mut self, memory: &mut GuestMemory, number: u32) -> Result<(), MemoryFault> {
-        let base = PHYSICAL_64K_BASE | (memory.xma.array + number * CONTEXT_BYTES);
+        let base = PHYSICAL_64K_BASE | (memory.xma().array + number * CONTEXT_BYTES);
         let mut words = [0u32; 10];
         for (index, word) in words.iter_mut().enumerate() {
             *word = memory.read_u32(base + 4 * index as u32)?;

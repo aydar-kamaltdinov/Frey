@@ -17,8 +17,21 @@ use crate::loader::{self, Import, LoadError, LoadedImage, BLR, SC};
 use crate::memory::GuestMemory;
 use crate::system_data::SystemData;
 
+pub(crate) mod fast_calls;
+mod journal;
+pub mod parallel;
+
 /// Instructions a thread runs before the scheduler moves on
 const QUANTUM: u64 = 10_000;
+
+/// The single-threaded quantum: `QUANTUM`, or for debugging env `FREY_QUANTUM=<n>` (small
+/// quanta interleave threads almost anywhere, as hardware threads running at once do)
+fn quantum() -> u64 {
+    static VALUE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("FREY_QUANTUM").ok().and_then(|text| text.parse().ok()).unwrap_or(QUANTUM)
+    })
+}
 /// `twi 31,r0,20`: the debug-print service trap
 const DEBUG_PRINT_TRAP: u32 = 0x0FE0_0014;
 /// Debug prints noted, then dropped
@@ -127,6 +140,12 @@ pub struct System {
     traced: u64,
     /// The call being made is traced: its result is logged too
     tracing_call: bool,
+    /// Where host threads running guest code spent their time (`parallel`)
+    pub worker_time: parallel::WorkerTime,
+    /// When workers last serviced graphics and checked waits (`parallel`)
+    last_housekeeping: u64,
+    /// The workers' event rings, kept across runs (`journal`)
+    journal: Vec<journal::Ring>,
 }
 
 /// Presented frame times kept for reports
@@ -190,6 +209,7 @@ pub fn create_thread(
         backoff_until: 0,
         quantum_ends: [0; crate::kernel::scheduler::SPIN_WINDOW],
         quantum_end_count: 0,
+        running: false,
     }))
 }
 
@@ -270,6 +290,9 @@ impl System {
                 .unwrap_or_default(),
             traced: 0,
             tracing_call: false,
+            worker_time: Default::default(),
+            last_housekeeping: 0,
+            journal: Vec::new(),
             samples: Default::default(),
             wake_pending: true,
             turns: 0,
@@ -332,6 +355,10 @@ impl System {
     }
 
     pub fn run(&mut self, max_steps: u64) -> Stop {
+        // Guest threads on several host threads (`parallel`): needs the GPU on its own thread
+        if parallel::enabled() && self.kernel.graphics.gpu_thread.is_some() {
+            return self.run_parallel(max_steps);
+        }
         let mut steps = 0u64;
         // The thread of the previous turn and when that turn began (host ns)
         let mut previous: Option<(u32, u64, u64)> = None;
@@ -451,7 +478,7 @@ impl System {
                     }
                 }
             }
-            let budget = QUANTUM.min(max_steps - steps);
+            let budget = quantum().min(max_steps - steps);
             let began = self.kernel.clock.elapsed_nanos();
             let thread_id = self.kernel.scheduler.threads[index].block.id;
             let (ran, stop) = self.run_thread(index, budget);
@@ -842,6 +869,9 @@ mod audit_deep {
             trace_import: None, thread_time: Default::default(), graphics_nanos: 0,
             trace_after: None, trace_skip: Vec::new(), debug_prints: 0, traced: 0,
             tracing_call: false,
+            worker_time: Default::default(),
+            last_housekeeping: 0,
+            journal: Vec::new(),
         }
     }
 

@@ -82,8 +82,11 @@ pub struct Reservation {
 /// (`note_running_thread`). The architecture lets a store-conditional fail for any
 /// intervening access; failing on every switch is within that.
 static RESERVATION_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// The thread state that last ran (its address), to see switches
-static RUNNING_THREAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    /// The thread state that last ran on this host thread (its address), to see switches:
+    /// each host thread running guest code (`System::run_parallel`) sees its own
+    static RUNNING_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 pub fn reservation_generation() -> u64 {
     RESERVATION_GENERATION.load(std::sync::atomic::Ordering::Acquire)
@@ -99,7 +102,7 @@ pub fn lose_reservations() {
 #[inline]
 pub fn note_running_thread(state: &ThreadState) {
     let this = state as *const ThreadState as usize;
-    if RUNNING_THREAD.swap(this, std::sync::atomic::Ordering::AcqRel) != this {
+    if RUNNING_THREAD.with(|running| running.replace(this)) != this {
         lose_reservations();
     }
 }

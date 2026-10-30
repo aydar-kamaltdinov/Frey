@@ -49,8 +49,15 @@ pub fn ex_create_thread(call: &mut Call) -> Result<Outcome, Failure> {
     )?;
     // Flags bits 24-31: the processor mask (Fable II starts its audio mixer on processor 5 so,
     // and its mixing barrier waits for that processor's byte: with every thread on processor
-    // 0 it never completed and the game stayed silent)
-    let affinity = flags >> CREATE_AFFINITY_SHIFT;
+    // 0 it never completed and the game stayed silent). Without one the thread stays on its
+    // creator's processor (assumption: on several host threads, Fable II's loader thread 19
+    // walked a list another thread changed at once, which on one processor never happens)
+    let creator = call.current_thread();
+    let inherited = call.kernel.scheduler.by_kthread(creator).map_or(0, |thread| thread.affinity);
+    let affinity = match flags >> CREATE_AFFINITY_SHIFT {
+        0 => inherited,
+        mask => mask,
+    };
     let thread = &mut call.kernel.scheduler.threads[index];
     if affinity != 0 {
         thread.affinity = affinity;
@@ -60,6 +67,11 @@ pub fn ex_create_thread(call: &mut Call) -> Result<Outcome, Failure> {
         )?;
     }
     let (handle, id) = (thread.handle, thread.block.id);
+    let creator_id = call.kernel.scheduler.by_kthread(creator).map_or(0, |thread| thread.block.id);
+    call.kernel.log.push(format!(
+        "thread {id} created by thread {creator_id}: start {start:08X} flags {flags:08X} processor {}",
+        if affinity == 0 { 0 } else { affinity.trailing_zeros() }
+    ));
     if handle_out != 0 {
         call.memory.write_u32(handle_out, handle)?;
     }

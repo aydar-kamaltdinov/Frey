@@ -13,7 +13,7 @@ pub fn xma_create_context(call: &mut Call) -> Result<Outcome, Failure> {
     // Contexts come from the hardware's array: titles with their own XMA code number them
     // by their place in it (`memory::xma`)
     let array = call.memory.xma_context_array();
-    let Some(number) = call.memory.xma.take_free() else {
+    let Some(number) = call.memory.xma().take_free() else {
         return Ok(Outcome::Return(status::NO_MEMORY as u64));
     };
     let physical = array + number * CONTEXT_SIZE;
@@ -36,7 +36,7 @@ pub fn xma_release_context(call: &mut Call) -> Result<Outcome, Failure> {
     let array = call.memory.xma_context_array();
     let physical = context & crate::memory::map::PHYSICAL_MASK;
     if physical >= array {
-        call.memory.xma.release((physical - array) / CONTEXT_SIZE);
+        call.memory.xma().release((physical - array) / CONTEXT_SIZE);
     }
     Ok(Outcome::Return(0))
 }

@@ -11,7 +11,8 @@ pub mod xma;
 
 pub use pages::GpuView;
 use pages::PageState;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use frey_cpu::memory::{FastTables, Memory, MemoryFault};
 use frey_gpu::bus::GpuBus;
@@ -23,17 +24,27 @@ use self::map::*;
 type PageEntry = u32;
 
 /// The physical bytes: a host allocation, or with fastmem the shared memory object every
-/// guest view maps (`frey_cpu::fastmem`), which `PageState` keeps alive
+/// guest view maps (`frey_cpu::fastmem`), which `PageState` keeps alive. Shared by every view
+/// of the memory (`GuestMemory::view`): guest threads on several host threads access it as
+/// the console's cores access RAM.
+#[derive(Clone)]
 enum Physical {
-    Owned(Vec<u8>),
+    Owned(Arc<OwnedPhysical>),
     Shared(*mut u8),
 }
+
+/// Physical bytes of hosts without fastmem
+struct OwnedPhysical(std::cell::UnsafeCell<Box<[u8]>>);
+
+// SAFETY: plain bytes; concurrent access is the guest's (as on the console)
+unsafe impl Sync for OwnedPhysical {}
 
 impl std::ops::Deref for Physical {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         match self {
-            Self::Owned(bytes) => bytes,
+            // SAFETY: see OwnedPhysical
+            Self::Owned(bytes) => unsafe { &*bytes.0.get() },
             // SAFETY: the shared object's own mapping, PHYSICAL_SIZE bytes, lives as long as
             // the PageState holding it, which the GuestMemory holding this keeps
             Self::Shared(bytes) => unsafe { std::slice::from_raw_parts(*bytes, PHYSICAL_SIZE) },
@@ -44,7 +55,8 @@ impl std::ops::Deref for Physical {
 impl std::ops::DerefMut for Physical {
     fn deref_mut(&mut self) -> &mut [u8] {
         match self {
-            Self::Owned(bytes) => bytes,
+            // SAFETY: see OwnedPhysical
+            Self::Owned(bytes) => unsafe { &mut *bytes.0.get() },
             // SAFETY: as in deref
             Self::Shared(bytes) => unsafe { std::slice::from_raw_parts_mut(*bytes, PHYSICAL_SIZE) },
         }
@@ -53,6 +65,13 @@ impl std::ops::DerefMut for Physical {
 
 // SAFETY: the shared mapping is process-wide memory, used as the Vec would be
 unsafe impl Send for Physical {}
+
+/// Physical pages handed out (the bump allocator of `allocate_physical`), shared by views
+#[derive(Default)]
+struct PhysicalPool {
+    used: Vec<bool>,
+    next: usize,
+}
 
 pub struct GuestMemory {
     physical: Physical,
@@ -69,15 +88,16 @@ pub struct GuestMemory {
     pub gpu_registers: Registers,
     /// The GPU thread, woken when the CPU writes CP_RB_WPTR (`gpu_thread`)
     pub gpu_kick: Option<std::thread::Thread>,
-    pages: Vec<PageEntry>,
-    /// Physical pages handed out, for the bump allocator below
-    physical_used: Vec<bool>,
-    next_physical: usize,
+    /// The page table, shared by views (entries change under the kernel's lock; generated
+    /// code reads them directly)
+    pages: Arc<[AtomicU32]>,
+    /// Physical pages handed out, shared by views
+    pool: Arc<Mutex<PhysicalPool>>,
     /// Code and GPU resource marks of physical pages, shared with the GPU thread (`pages`).
     /// Stores to flagged pages take the slow path (`Memory::fast_tables`).
     pages_state: Arc<PageState>,
-    /// The XMA register window and context array (`map::XMA_REGISTERS_BASE`)
-    pub xma: xma::XmaHardware,
+    /// The XMA register window and context array (`map::XMA_REGISTERS_BASE`), shared by views
+    xma: Arc<Mutex<xma::XmaHardware>>,
 }
 
 impl Default for GuestMemory {
@@ -91,9 +111,11 @@ impl GuestMemory {
         let pages_state = Arc::new(PageState::new(frey_cpu::fastmem::Fastmem::new(PHYSICAL_SIZE)));
         let physical = match pages_state.fastmem_physical() {
             Some(shared) => Physical::Shared(shared),
-            None => Physical::Owned(vec![0; PHYSICAL_SIZE]),
+            None => Physical::Owned(Arc::new(OwnedPhysical(std::cell::UnsafeCell::new(
+                vec![0; PHYSICAL_SIZE].into_boxed_slice(),
+            )))),
         };
-        let mut memory = Self {
+        let memory = Self {
             physical,
             watch: std::env::var("FREY_WATCH")
                 .ok()
@@ -103,9 +125,11 @@ impl GuestMemory {
             watch_instruction: (0, 0),
             gpu_registers: Registers::default(),
             gpu_kick: None,
-            pages: vec![0; PAGE_COUNT],
-            physical_used: vec![false; PHYSICAL_PAGE_COUNT],
-            next_physical: 0,
+            pages: (0..PAGE_COUNT).map(|_| AtomicU32::new(0)).collect(),
+            pool: Arc::new(Mutex::new(PhysicalPool {
+                used: vec![false; PHYSICAL_PAGE_COUNT],
+                next: 0,
+            })),
             pages_state,
             xma: Default::default(),
         };
@@ -113,9 +137,54 @@ impl GuestMemory {
         // generated code, which looks up every address the same way (`fast_tables`)
         for page in (PHYSICAL_64K_BASE >> PAGE_SHIFT) as usize..PAGE_COUNT {
             let physical = window_to_physical((page << PAGE_SHIFT) as u32);
-            memory.pages[page] = (physical >> PAGE_SHIFT) + 1;
+            memory.pages[page].store((physical >> PAGE_SHIFT) + 1, Ordering::Relaxed);
         }
         memory
+    }
+
+    /// Another view of the same memory, for a host thread running guest code
+    /// (`System::run_parallel`): RAM, page table, page flags, GPU registers and XMA hardware
+    /// are shared; the debugging watch is the view's own.
+    pub fn view(&self) -> Self {
+        Self {
+            physical: self.physical.clone(),
+            watch: self.watch,
+            watch_log: Vec::new(),
+            watch_sites: Vec::new(),
+            watch_instruction: (0, 0),
+            gpu_registers: self.gpu_registers.clone(),
+            gpu_kick: self.gpu_kick.clone(),
+            pages: self.pages.clone(),
+            pool: self.pool.clone(),
+            pages_state: self.pages_state.clone(),
+            xma: self.xma.clone(),
+        }
+    }
+
+    /// Flags the mapped pages of the watched range (`watched`) so stores to them reach
+    /// `Memory`; again after new mappings
+    pub fn mark_watched_range(&mut self) {
+        let Some((start, end)) = watched::range() else { return };
+        let mut address = start & !(PAGE_SIZE - 1);
+        while address < end {
+            if let Ok(physical) = self.translate(address, false) {
+                self.pages_state.mark_debug(physical >> PAGE_SHIFT);
+            }
+            address = address.wrapping_add(PAGE_SIZE);
+            if address == 0 {
+                break;
+            }
+        }
+    }
+
+    /// The XMA hardware state (shared by views)
+    pub fn xma(&self) -> MutexGuard<'_, xma::XmaHardware> {
+        self.xma.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    #[inline(always)]
+    fn page_entry(&self, page: usize) -> PageEntry {
+        self.pages[page].load(Ordering::Relaxed)
     }
 
     #[inline(always)]
@@ -129,7 +198,7 @@ impl GuestMemory {
         if Self::is_physical_window(address) {
             return Ok(window_to_physical(address) as usize);
         }
-        match self.pages[(address >> PAGE_SHIFT) as usize] {
+        match self.page_entry((address >> PAGE_SHIFT) as usize) {
             0 => Err(MemoryFault { address, write }),
             entry => {
                 Ok((((entry - 1) as usize) << PAGE_SHIFT) | (address & (PAGE_SIZE - 1)) as usize)
@@ -143,7 +212,8 @@ impl GuestMemory {
     /// searches of guest data.
     pub fn dump(&self, path: &str) -> std::io::Result<()> {
         std::fs::write(format!("{path}.mem"), &*self.physical)?;
-        let table: Vec<u8> = self.pages.iter().flat_map(|entry| entry.to_be_bytes()).collect();
+        let table: Vec<u8> =
+            self.pages.iter().flat_map(|entry| entry.load(Ordering::Relaxed).to_be_bytes()).collect();
         std::fs::write(format!("{path}.pages"), table)?;
         let registers = self.gpu_registers.range(0, frey_gpu::registers::REGISTER_COUNT as u32);
         let registers: Vec<u8> = registers.iter().flat_map(|value| value.to_be_bytes()).collect();
@@ -182,7 +252,7 @@ impl GuestMemory {
 
     /// Physical pages handed out so far
     pub fn physical_pages_used(&self) -> usize {
-        self.physical_used.iter().filter(|used| **used).count()
+        self.pool.lock().unwrap_or_else(|poison| poison.into_inner()).used.iter().filter(|used| **used).count()
     }
 
     pub fn is_mapped(&self, address: u32) -> bool {
@@ -191,13 +261,14 @@ impl GuestMemory {
 
     /// Takes `count` free physical pages, contiguous; returns the first page number.
     fn allocate_physical(&mut self, count: usize) -> Option<usize> {
-        let mut start = self.next_physical;
+        let mut pool = self.pool.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut start = pool.next;
         while start + count <= PHYSICAL_PAGE_COUNT {
-            match (start..start + count).find(|&page| self.physical_used[page]) {
+            match (start..start + count).find(|&page| pool.used[page]) {
                 Some(used) => start = used + 1,
                 None => {
-                    self.physical_used[start..start + count].fill(true);
-                    self.next_physical = start + count;
+                    pool.used[start..start + count].fill(true);
+                    pool.next = start + count;
                     return Some(start);
                 }
             }
@@ -218,15 +289,17 @@ impl GuestMemory {
         let step = (alignment.max(PAGE_SIZE) / PAGE_SIZE) as usize;
         let first = (low.div_ceil(PAGE_SIZE) as usize).next_multiple_of(step);
         let last = ((high as u64).min(PHYSICAL_SIZE as u64) / PAGE_SIZE as u64) as usize;
+        let pool = self.pool.clone();
+        let mut pool = pool.lock().unwrap_or_else(|poison| poison.into_inner());
         let mut start = first;
         while start + pages <= last {
             match (start..start + pages)
                 .rev()
-                .find(|&page| self.physical_used[page])
+                .find(|&page| pool.used[page])
             {
                 Some(used) => start = (used + 1).next_multiple_of(step),
                 None => {
-                    self.physical_used[start..start + pages].fill(true);
+                    pool.used[start..start + pages].fill(true);
                     self.touch_pages(start..start + pages);
                     let bytes = start << PAGE_SHIFT..(start + pages) << PAGE_SHIFT;
                     self.physical[bytes].fill(0);
@@ -242,8 +315,9 @@ impl GuestMemory {
         let first = (physical >> PAGE_SHIFT) as usize;
         let pages = size.div_ceil(PAGE_SIZE) as usize;
         let end = (first + pages).min(PHYSICAL_PAGE_COUNT);
-        self.physical_used[first..end].fill(false);
-        self.next_physical = self.next_physical.min(first);
+        let mut pool = self.pool.lock().unwrap_or_else(|poison| poison.into_inner());
+        pool.used[first..end].fill(false);
+        pool.next = pool.next.min(first);
     }
 
     /// Maps `size` bytes at `address` (page aligned) to fresh zeroed physical pages.
@@ -262,7 +336,7 @@ impl GuestMemory {
             return Err(fault);
         }
         let unmapped: Vec<usize> = (first..first + pages)
-            .filter(|&p| self.pages[p] == 0)
+            .filter(|&p| self.page_entry(p) == 0)
             .collect();
         if unmapped.is_empty() {
             return Ok(());
@@ -272,7 +346,7 @@ impl GuestMemory {
         let mut run: Option<(usize, usize, usize)> = None;
         for (index, page) in unmapped.into_iter().enumerate() {
             let frame = physical + index;
-            self.pages[page] = frame as PageEntry + 1;
+            self.pages[page].store(frame as PageEntry + 1, Ordering::Relaxed);
             self.touch_pages(frame..frame + 1);
             let start = frame << PAGE_SHIFT;
             self.physical[start..start + PAGE_SIZE as usize].fill(0);
@@ -299,13 +373,16 @@ impl GuestMemory {
         let pages = size.div_ceil(PAGE_SIZE) as usize;
         let windows = (PHYSICAL_64K_BASE >> PAGE_SHIFT) as usize;
         for page in first..(first + pages).min(windows) {
-            if let Some(frame) = self.pages[page].checked_sub(1) {
+            if let Some(frame) = self.page_entry(page).checked_sub(1) {
                 self.touch_pages(frame as usize..frame as usize + 1);
-                self.physical_used[frame as usize] = false;
-                self.next_physical = self.next_physical.min(frame as usize);
+                {
+                    let mut pool = self.pool.lock().unwrap_or_else(|poison| poison.into_inner());
+                    pool.used[frame as usize] = false;
+                    pool.next = pool.next.min(frame as usize);
+                }
                 self.pages_state.unmap_virtual(page, frame as usize);
             }
-            self.pages[page] = 0;
+            self.pages[page].store(0, Ordering::Relaxed);
         }
     }
 
@@ -324,6 +401,63 @@ impl GuestMemory {
             }
         }
         Ok(out)
+    }
+}
+
+/// Debugging (env `FREY_WATCH_RANGE=<hex address>,<hex length>`): stores into this range of
+/// guest addresses are recorded with their time, value and size (`take_watched_writes`); its
+/// pages are flagged so generated code's stores reach `Memory` (`mark_watched_range`)
+pub mod watched {
+    #[derive(Clone, Copy, Debug)]
+    pub struct Write {
+        pub nanos: u64,
+        pub address: u32,
+        pub value: u64,
+        pub bytes: u8,
+    }
+
+    thread_local! {
+        static WRITES: std::cell::RefCell<Vec<Write>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// The watched range (start, end), read once
+    pub fn range() -> Option<(u32, u32)> {
+        static RANGE: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+        *RANGE.get_or_init(|| {
+            let text = std::env::var("FREY_WATCH_RANGE").ok()?;
+            let (start, length) = text.split_once(',')?;
+            let parse = |part: &str| u32::from_str_radix(part.trim().trim_start_matches("0x"), 16).ok();
+            let start = parse(start)?;
+            Some((start, start.wrapping_add(parse(length)?)))
+        })
+    }
+
+    #[inline(always)]
+    pub(super) fn note(address: u32, data: &[u8]) {
+        let Some((start, end)) = range() else { return };
+        if address < start || address >= end {
+            return;
+        }
+        let mut value = 0u64;
+        for byte in data.iter().take(8) {
+            value = value << 8 | *byte as u64;
+        }
+        let write = Write { nanos: frey_cpu::jit::trace::now_nanos(), address, value, bytes: data.len() as u8 };
+        WRITES.with(|writes| writes.borrow_mut().push(write));
+    }
+
+    /// The writes this host thread recorded since the last call
+    pub fn take_watched_writes() -> Vec<Write> {
+        WRITES.with(|writes| std::mem::take(&mut *writes.borrow_mut()))
+    }
+}
+
+/// Before a guest store through Memory (interpreter, slow paths, kernel): earlier stores seen
+/// first when this host thread orders stores (`frey_cpu::jit::set_ordered_stores`)
+#[inline(always)]
+fn order_store() {
+    if frey_cpu::jit::ordered_stores() {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -346,13 +480,13 @@ impl GuestMemory {
             return Err(MemoryFault { address, write });
         }
         let offset = address - XMA_REGISTERS_BASE;
+        let shared = self.xma.clone();
+        let mut xma = shared.lock().unwrap_or_else(|poison| poison.into_inner());
         if write {
             let value = u32::from_le_bytes((&*buffer).try_into().unwrap());
-            self.xma.write(offset, value);
+            xma.write(offset, value);
         } else {
-            let mut xma = std::mem::take(&mut self.xma);
-            let value = xma.read(offset, || self.xma_context_array());
-            self.xma = xma;
+            let value = xma.read(offset, || self.allocate_xma_array());
             buffer.copy_from_slice(&value.to_le_bytes());
         }
         Ok(())
@@ -360,13 +494,20 @@ impl GuestMemory {
 
     /// The XMA context array's physical address, allocated when first needed
     pub fn xma_context_array(&mut self) -> u32 {
-        if self.xma.array == 0 {
-            let size = xma::CONTEXT_COUNT * xma::CONTEXT_BYTES;
-            self.xma.array = self
-                .allocate_physical_range(size, PAGE_SIZE, 0, u32::MAX)
-                .expect("physical memory for the XMA context array");
+        let array = self.xma().array;
+        if array != 0 {
+            return array;
         }
-        self.xma.array
+        let array = self.allocate_xma_array();
+        self.xma().array = array;
+        array
+    }
+
+    /// Physical memory for the XMA context array
+    fn allocate_xma_array(&mut self) -> u32 {
+        let size = xma::CONTEXT_COUNT * xma::CONTEXT_BYTES;
+        self.allocate_physical_range(size, PAGE_SIZE, 0, u32::MAX)
+            .expect("physical memory for the XMA context array")
     }
 
     /// MMIO access: whole aligned registers only
@@ -534,6 +675,8 @@ impl GuestMemory {
         if is_gpu_register(address) || self.watch.is_some() {
             return Memory::write(self, address, &bytes);
         }
+        order_store();
+        watched::note(address, &bytes);
         if (address & (PAGE_SIZE - 1)) as usize + N <= PAGE_SIZE as usize {
             let Ok(start) = self.translate(address, true) else {
                 return Memory::write(self, address, &bytes);
@@ -572,7 +715,7 @@ impl Memory for GuestMemory {
             return None;
         }
         Some(FastTables {
-            pages: self.pages.as_ptr(),
+            pages: self.pages.as_ptr().cast::<u32>(),
             physical: self.physical.as_mut_ptr(),
             code_pages: self.pages_state.flags_pointer(),
             fastmem: self.pages_state.fastmem_base(),
@@ -599,6 +742,64 @@ impl Memory for GuestMemory {
         self.read_slow(address, buffer)
     }
 
+    /// Atomic on the host (guest threads run on several host threads, `System::run_parallel`):
+    /// aligned words and doublewords of RAM; anything else as read, compare and write
+    fn compare_exchange(
+        &mut self,
+        address: u32,
+        size: usize,
+        expected: u64,
+        new: u64,
+    ) -> Result<bool, MemoryFault> {
+        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+        let aligned = matches!(size, 4 | 8) && address as usize % size == 0;
+        let start = match self.translate(address, true) {
+            Ok(start) if aligned && !is_gpu_register(address) => start,
+            _ => {
+                let current = match size {
+                    4 => self.read_u32(address)? as u64,
+                    _ => self.read_u64(address)?,
+                };
+                if current != expected {
+                    return Ok(false);
+                }
+                match size {
+                    4 => self.write_u32(address, new as u32)?,
+                    _ => self.write_u64(address, new)?,
+                }
+                return Ok(true);
+            }
+        };
+        // SAFETY: an aligned word inside physical memory (translate); other host threads
+        // access it only atomically or as plain guest stores, as the console's cores would
+        let swapped = unsafe {
+            let pointer = self.physical.as_mut_ptr().add(start);
+            match size {
+                4 => AtomicU32::from_ptr(pointer.cast())
+                    .compare_exchange(
+                        (expected as u32).to_be(),
+                        (new as u32).to_be(),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok(),
+                _ => AtomicU64::from_ptr(pointer.cast())
+                    .compare_exchange(expected.to_be(), new.to_be(), Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok(),
+            }
+        };
+        if swapped {
+            let bytes = new.to_be_bytes();
+            watched::note(address, &bytes[8 - size..]);
+            if self.watch.is_some() {
+                let bytes = new.to_be_bytes();
+                self.record_watch(address, &bytes[8 - size..]);
+            }
+            self.touch_page(start);
+        }
+        Ok(swapped)
+    }
+
     fn write(&mut self, address: u32, data: &[u8]) -> Result<(), MemoryFault> {
         if is_gpu_register(address) {
             let register = self.gpu_register_access(address, data.len(), true)?;
@@ -622,6 +823,8 @@ impl Memory for GuestMemory {
         if self.watch.is_some() {
             self.record_watch(address, data);
         }
+        order_store();
+        watched::note(address, data);
         if (address & (PAGE_SIZE - 1)) as usize + data.len() <= PAGE_SIZE as usize {
             let start = match self.translate(address, true) {
                 Ok(start) => start,
@@ -793,6 +996,41 @@ fn trace_gpu_write() -> Option<u32> {
 #[cfg(test)]
 mod audit_frey_memory {
     use super::*;
+
+    /// Views share RAM, and a store-conditional's compare-exchange is atomic across host
+    /// threads: two threads incrementing one word through their own views lose no update.
+    #[test]
+    fn views_share_memory_and_compare_exchange_is_atomic() {
+        const ADDRESS: u32 = 0x4000_0000;
+        const ROUNDS: u64 = 100_000;
+        let mut memory = GuestMemory::new();
+        memory.map(ADDRESS, PAGE_SIZE).unwrap();
+        let views = [memory.view(), memory.view()];
+        std::thread::scope(|scope| {
+            for view in views {
+                scope.spawn(move || increment_many(view, ADDRESS, ROUNDS));
+            }
+        });
+        assert_eq!(memory.read_u32(ADDRESS).unwrap() as u64, 2 * ROUNDS);
+    }
+
+    /// `rounds` atomic increments of the word at `address` through `view`
+    fn increment_many(mut view: GuestMemory, address: u32, rounds: u64) {
+        for _ in 0..rounds {
+            atomic_increment(&mut view, address);
+        }
+    }
+
+    /// One increment as guest code does it with lwarx/stwcx.: read, then compare-exchange,
+    /// again while another thread changed the word in between
+    fn atomic_increment(view: &mut GuestMemory, address: u32) {
+        loop {
+            let current = view.read_u32(address).unwrap() as u64;
+            if view.compare_exchange(address, 4, current, current + 1).unwrap() {
+                return;
+            }
+        }
+    }
 
     #[test]
     fn audit_frey_texture_consumers_do_not_steal_dirty_state() {

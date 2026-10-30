@@ -58,6 +58,9 @@ pub struct GuestThread {
     /// whose full quanta keep ending at the same few places is polling in a loop
     pub quantum_ends: [u32; SPIN_WINDOW],
     pub quantum_end_count: usize,
+    /// Its registers are out on a host thread running guest code (`System::run_parallel`):
+    /// not picked by another until they come back
+    pub running: bool,
 }
 
 /// Full quanta looked at, and at most this many distinct end addresses among them, for a
@@ -89,6 +92,19 @@ impl GuestThread {
 
     pub fn runnable(&self) -> bool {
         self.suspend_count == 0 && matches!(self.status, ThreadStatus::Ready)
+    }
+
+    /// The processor it runs on: the lowest bit of its affinity, processor 0 without one (the
+    /// number its PCR holds: code that keeps per-processor data and guards it only by raising
+    /// the IRQL must not see two threads of one processor run at once)
+    pub fn processor(&self) -> u32 {
+        if self.affinity == 0 { 0 } else { self.affinity.trailing_zeros() }
+    }
+
+    /// Whether host worker `worker` of `workers` runs it: its processor's worker (processors
+    /// share workers when there are fewer)
+    pub fn runs_on(&self, worker: usize, workers: usize) -> bool {
+        self.processor() as usize % workers == worker
     }
 }
 
@@ -180,6 +196,12 @@ impl Scheduler {
             let ThreadStatus::Waiting(wait) = &thread.status else {
                 continue;
             };
+            // Its registers are out on a worker that has not given them back since the wait
+            // began (`System::run_parallel`): a result written now would be lost under them;
+            // the next check after they are back satisfies the wait
+            if thread.running {
+                continue;
+            }
             if let Some(result) = evaluate(memory, wait, thread.block.kthread, now)? {
                 thread.state.gpr[3] = result as u64;
                 thread.status = ThreadStatus::Ready;
@@ -213,6 +235,30 @@ impl Scheduler {
             })
             .or_else(|| order(self.cursor).find(|&index| self.threads[index].runnable()))?;
         self.cursor = (found + 1) % count;
+        Some(found)
+    }
+
+    /// The next thread host worker `worker` of `workers` may run (`GuestThread::runs_on`) that
+    /// no worker runs now, round-robin from `cursor` (the worker's own); spinning threads in
+    /// backoff only when nothing else is ready.
+    pub fn next_runnable_for(
+        &self,
+        now: u64,
+        worker: usize,
+        workers: usize,
+        cursor: &mut usize,
+    ) -> Option<usize> {
+        let count = self.threads.len();
+        let order = |start: usize| (0..count).map(move |offset| (start + offset) % count);
+        let eligible = |index: &usize| {
+            let thread = &self.threads[*index];
+            thread.runnable() && !thread.running && thread.runs_on(worker, workers)
+        };
+        let found = order(*cursor)
+            .filter(eligible)
+            .find(|&index| self.threads[index].backoff_until <= now)
+            .or_else(|| order(*cursor).find(eligible))?;
+        *cursor = (found + 1) % count;
         Some(found)
     }
 

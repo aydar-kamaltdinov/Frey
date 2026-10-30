@@ -62,6 +62,19 @@ struct Shared {
     waits: Mutex<std::collections::HashMap<(bool, u32), (u64, u64)>>,
     /// Time spent on rounds (commands, renderer, the driver), not sleeping: the thread's load
     busy_nanos: AtomicU64,
+    /// Called with the system thread's wake-up (packets done, interrupts): host threads running
+    /// guest code that sleep elsewhere (`System::run_parallel`)
+    waker: Mutex<Option<Waker>>,
+}
+
+/// A wake-up callback for threads waiting on GPU progress
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
+fn wake_cpu(shared: &Shared, cpu: &std::thread::Thread) {
+    cpu.unpark();
+    if let Some(waker) = shared.waker.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        waker();
+    }
 }
 
 /// Width, height, RGBA8 (`Renderer::latest_frame`)
@@ -83,6 +96,11 @@ pub struct GpuThread {
 }
 
 impl GpuThread {
+    /// Sets (or clears) the callback the thread calls along with waking the system thread
+    pub fn set_waker(&self, waker: Option<Waker>) {
+        *self.shared.waker.lock().unwrap_or_else(|e| e.into_inner()) = waker;
+    }
+
     /// Starts the thread; the calling thread (the system loop's) is woken when an interrupt
     /// is raised (it idles in `park_timeout`).
     pub fn start(processor: Arc<Mutex<CommandProcessor>>, mut view: GpuView) -> Self {
@@ -110,7 +128,7 @@ impl GpuThread {
                         // has something new to see
                         if processor.statistics.ring_consumed != consumed {
                             consumed = processor.statistics.ring_consumed;
-                            cpu.unpark();
+                            wake_cpu(&published, &cpu);
                         }
                         published.frames.store(processor.frames, Ordering::Release);
                         // FREY_GPU_TIME_FROM=<frame>: the time report covers frames from there on
@@ -125,7 +143,7 @@ impl GpuThread {
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .extend(raised);
-                            cpu.unpark();
+                            wake_cpu(&published, &cpu);
                         }
                         if published.want_frame.swap(false, Ordering::AcqRel) {
                             let mut rgba = published

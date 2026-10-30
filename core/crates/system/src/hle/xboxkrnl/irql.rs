@@ -27,14 +27,14 @@ impl Call<'_> {
     }
 
     /// Takes a spin lock for the current thread; false when another thread holds it.
+    /// Compare-exchange, as workers take spin locks without the kernel's lock
+    /// (`system::fast_calls`).
     fn take_spin_lock(&mut self, lock: u32) -> Result<bool, Failure> {
-        let thread = self.current_thread();
-        let owner = self.memory.read_u32(lock)?;
-        if owner != 0 && owner != thread {
-            return Ok(false);
-        }
-        self.memory.write_u32(lock, thread)?;
-        Ok(true)
+        Ok(crate::system::fast_calls::take_spin_lock(self.state, self.memory, lock)?)
+    }
+
+    fn release_spin_lock(&mut self, lock: u32) -> Result<(), Failure> {
+        Ok(crate::system::fast_calls::release_spin_lock(self.memory, lock)?)
     }
 }
 
@@ -68,7 +68,7 @@ pub fn kf_acquire_spin_lock(call: &mut Call) -> Result<Outcome, Failure> {
 pub fn kf_release_spin_lock(call: &mut Call) -> Result<Outcome, Failure> {
     let lock = call.argument_u32(0);
     let irql = call.argument(1) as u8;
-    call.memory.write_u32(lock, 0)?;
+    call.release_spin_lock(lock)?;
     call.swap_irql(irql)?;
     Ok(Outcome::Return(0))
 }
@@ -91,6 +91,6 @@ pub fn ke_try_to_acquire_spin_lock_at_raised_irql(call: &mut Call) -> Result<Out
 /// KeReleaseSpinLockFromRaisedIrql(PKSPIN_LOCK)
 pub fn ke_release_spin_lock_from_raised_irql(call: &mut Call) -> Result<Outcome, Failure> {
     let lock = call.argument_u32(0);
-    call.memory.write_u32(lock, 0)?;
+    call.release_spin_lock(lock)?;
     Ok(Outcome::Return(0))
 }

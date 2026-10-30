@@ -137,6 +137,8 @@ pub fn vd_set_graphics_interrupt_callback(call: &mut Call) -> Result<Outcome, Fa
     let thread = &call.kernel.scheduler.threads[index];
     let interrupt_pcr = thread.block.pcr;
     call.kernel.scheduler.threads[index].state.gpr[CALLBACK_REGISTER] = block as u64;
+    // Scheduled on that processor too (the worker of `System::run_parallel`)
+    call.kernel.scheduler.threads[index].affinity = 1 << processor;
     call.memory.write_u8(
         interrupt_pcr + crate::kernel::layout::pcr::PROCESSOR_NUMBER,
         processor,

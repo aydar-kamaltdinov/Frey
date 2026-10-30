@@ -75,6 +75,10 @@ pub fn nt_allocate_virtual_memory(call: &mut Call) -> Result<Outcome, Failure> {
     };
     call.memory.write_u32(base_pointer, base)?;
     call.memory.write_u32(size_pointer, size)?;
+    let thread = call.current_thread();
+    call.kernel.log.push(format!(
+        "virtual memory: allocate {base:08X}+{size:#x} type {kind:08X} by KTHREAD {thread:08X}"
+    ));
     call.kernel
         .virtual_memory
         .set_protect(base, call.argument_u32(3));
@@ -123,7 +127,12 @@ pub fn nt_free_virtual_memory(call: &mut Call) -> Result<Outcome, Failure> {
         return Ok(Outcome::Return(status::INVALID_PARAMETER as u64));
     };
     match result {
-        Ok((base, size)) => {
+        Ok((freed_base, freed_size)) => {
+            let thread = call.current_thread();
+            call.kernel.log.push(format!(
+                "virtual memory: free {freed_base:08X}+{freed_size:#x} type {kind:08X} (asked {base:08X}+{size:#x}) by KTHREAD {thread:08X}"
+            ));
+            let (base, size) = (freed_base, freed_size);
             call.memory.write_u32(base_pointer, base)?;
             call.memory.write_u32(size_pointer, size)?;
             Ok(Outcome::Return(status::SUCCESS as u64))

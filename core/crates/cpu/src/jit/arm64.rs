@@ -3,6 +3,11 @@
 //! before or after the branches to them. Only what the translator emits is here.
 
 /// Host registers by number; 31 is XZR or SP depending on the instruction.
+/// DMB ISH: a full data memory barrier, inner shareable (all cores)
+pub const DMB_ISH: u32 = 0xD503_3BBF;
+/// DMB ISHST: stores before ordered before stores after
+pub const DMB_ISHST: u32 = 0xD503_3ABF;
+
 pub type Reg = u32;
 pub const ZR: Reg = 31;
 pub const SP: Reg = 31;

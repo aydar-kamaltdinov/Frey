@@ -127,6 +127,14 @@ pub fn no_operation<M: Memory>(_core: &mut Core<M>, _word: u32) -> ExecResult {
     Ok(Flow::Next)
 }
 
+/// sync, lwsync, eieio, isync: this thread's accesses ordered as other host threads see them
+/// (guest threads run on several, `System::run_parallel`; isync after a branch on a loaded
+/// value is PowerPC's acquire idiom)
+pub fn storage_barrier<M: Memory>(_core: &mut Core<M>, _word: u32) -> ExecResult {
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    Ok(Flow::Next)
+}
+
 fn zero_block<M: Memory>(core: &mut Core<M>, word: u32, size: u32) -> ExecResult {
     let address =
         core.effective_address(core.gpr_or_zero(ra(word)).wrapping_add(core.gpr(rb(word))));

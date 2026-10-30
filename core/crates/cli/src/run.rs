@@ -769,10 +769,11 @@ fn run(arguments: &[String]) -> Result<()> {
         let thread = &system.kernel.scheduler.threads[index];
         let calls: Vec<String> = calls.iter().map(|a| format!("{a:08X}")).collect();
         println!(
-            "thread {:>2}  {:>6.2}G instr  kthread {:08X}  pc {:08X}  lr {:08X}  suspend {}  {:?}  calls {}",
+            "thread {:>2}  {:>6.2}G instr  kthread {:08X}  processor {}  pc {:08X}  lr {:08X}  suspend {}  {:?}  calls {}",
             thread.block.id,
             thread.state.retired_instructions as f64 / 1e9,
             thread.block.kthread,
+            thread.processor(),
             thread.state.pc,
             thread.state.lr,
             thread.suspend_count,
@@ -925,6 +926,20 @@ fn run(arguments: &[String]) -> Result<()> {
         println!(
             "draw log: {} draws in {path}",
             system.kernel.graphics.processor().draw_log.len()
+        );
+    }
+    let workers = &system.worker_time;
+    let seconds = |counter: &std::sync::atomic::AtomicU64| {
+        counter.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9
+    };
+    if workers.calls.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+        println!(
+            "workers: guest code {:.1} s, kernel lock held {:.1} s, waited for {:.1} s, idle {:.1} s; {} kernel calls",
+            seconds(&workers.guest),
+            seconds(&workers.locked),
+            seconds(&workers.lock_wait),
+            seconds(&workers.idle),
+            workers.calls.load(std::sync::atomic::Ordering::Relaxed)
         );
     }
     if !system.kernel.audio.render_clients.is_empty() {

@@ -25,6 +25,9 @@ pub const PAGE_CODE: u8 = 1 << 0;
 pub const PAGE_GPU: u8 = 1 << 1;
 /// A wait packet of the GPU thread waits for this page to be written: a write wakes it
 pub const PAGE_WAKE: u8 = 1 << 2;
+/// Debugging (`GuestMemory::mark_watched_range`): stores take the slow path, which records
+/// those in the watched range
+pub const PAGE_DEBUG: u8 = 1 << 3;
 
 pub struct PageState {
     /// Per physical page: PAGE_CODE, PAGE_GPU
@@ -186,6 +189,13 @@ impl PageState {
             self.set_flags(page, PAGE_WAKE);
         } else {
             self.clear_flags(page, PAGE_WAKE);
+        }
+    }
+
+    /// Flags a page for the write watch (`PAGE_DEBUG`)
+    pub fn mark_debug(&self, page: usize) {
+        if self.flags(page) & PAGE_DEBUG == 0 {
+            self.set_flags(page, PAGE_DEBUG);
         }
     }
 

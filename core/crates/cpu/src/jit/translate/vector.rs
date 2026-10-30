@@ -850,6 +850,7 @@ impl Emitter<'_> {
         }
         self.emit(arm64::str_q_reg(TEMP, base, B));
         self.asm.bind(join);
+        self.order_store();
         self.slow.push(Slow::Handler {
             entry,
             join,
@@ -937,6 +938,9 @@ impl Emitter<'_> {
             self.reverse_vector(RESULT);
         }
         self.asm.bind(join);
+        if store {
+            self.order_store();
+        }
         self.asm.restore(known.clone(), &[]);
         if !store {
             // Both ways: RESULT holds the loaded vector (the slow path read it from the state)

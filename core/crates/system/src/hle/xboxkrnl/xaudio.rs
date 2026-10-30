@@ -59,6 +59,7 @@ pub fn wait_for_frame(call: &mut Call) -> Result<Outcome, Failure> {
         deadline = now;
     }
     call.kernel.audio.frame_deadlines.insert(client, deadline);
+    call.kernel.audio.frames_called += 1;
     Ok(Outcome::Wait(Wait {
         objects: Vec::new(),
         kind: WaitKind::Delay,
@@ -99,6 +100,9 @@ pub fn x_audio_register_render_driver_client(call: &mut Call) -> Result<Outcome,
     thread.state.gpr[CLIENT_REGISTER] = client as u64;
     let driver = DRIVER_HANDLE_BASE + thread.block.id;
     call.kernel.audio.render_clients.insert(driver, index);
+    call.kernel
+        .log
+        .push(format!("audio client {driver:08X}: callback {function:08X} context {context:08X}"));
     call.memory.write_u32(driver_out, driver)?;
     Ok(Outcome::Return(status::SUCCESS as u64))
 }
@@ -133,6 +137,7 @@ const SIDE_MIX: f32 = std::f32::consts::FRAC_1_SQRT_2;
 pub fn x_audio_submit_render_driver_frame(call: &mut Call) -> Result<Outcome, Failure> {
     static DUMP: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let dump = DUMP.get_or_init(|| std::env::var("FREY_AUDIO_DUMP").ok());
+    call.kernel.audio.frames_submitted += 1;
     let output = call.kernel.audio.output.clone();
     if !output.wanted() && dump.is_none() {
         return Ok(Outcome::Return(status::SUCCESS as u64));

@@ -10,6 +10,8 @@ use crate::system::create_thread;
 
 /// ExCreateThread creation flags
 const CREATE_SUSPENDED: u32 = 0x1;
+/// ExCreateThread flags: the thread's processor mask from this bit on
+const CREATE_AFFINITY_SHIFT: u32 = 24;
 
 impl Call<'_> {
     /// The KTHREAD a thread handle (or the current-thread pseudo-handle) names.
@@ -45,7 +47,18 @@ pub fn ex_create_thread(call: &mut Call) -> Result<Outcome, Failure> {
         &arguments,
         flags & CREATE_SUSPENDED != 0,
     )?;
-    let thread = &call.kernel.scheduler.threads[index];
+    // Flags bits 24-31: the processor mask (Fable II starts its audio mixer on processor 5 so,
+    // and its mixing barrier waits for that processor's byte: with every thread on processor
+    // 0 it never completed and the game stayed silent)
+    let affinity = flags >> CREATE_AFFINITY_SHIFT;
+    let thread = &mut call.kernel.scheduler.threads[index];
+    if affinity != 0 {
+        thread.affinity = affinity;
+        call.memory.write_u8(
+            thread.block.pcr + crate::kernel::layout::pcr::PROCESSOR_NUMBER,
+            affinity.trailing_zeros() as u8,
+        )?;
+    }
     let (handle, id) = (thread.handle, thread.block.id);
     if handle_out != 0 {
         call.memory.write_u32(handle_out, handle)?;

@@ -927,6 +927,12 @@ fn run(arguments: &[String]) -> Result<()> {
             system.kernel.graphics.processor().draw_log.len()
         );
     }
+    if !system.kernel.audio.render_clients.is_empty() {
+        println!(
+            "audio: {} frames called back, {} submitted",
+            system.kernel.audio.frames_called, system.kernel.audio.frames_submitted
+        );
+    }
     if !system.kernel.audio.contexts.is_empty() {
         println!("xma contexts:");
         let mut contexts: Vec<_> = system.kernel.audio.contexts.iter().collect();

@@ -109,7 +109,9 @@ fn alu(text: &mut String, alu: Alu, stage: Stage, serialize: bool) {
         export_comment(text, stage, alu.vector_dest());
     }
     text.push('\n');
-    if alu.scalar_write_mask() != 0 || alu.vector_write_mask() == 0 {
+    // Predicate and kill ops write no register but act: listed with an empty mask too
+    let acts = (27..=39).contains(&alu.scalar_opcode());
+    if alu.scalar_write_mask() != 0 || alu.vector_write_mask() == 0 || acts {
         let _ = write!(
             text,
             "\t\t    \t{}\t",
@@ -124,7 +126,20 @@ fn alu(text: &mut String, alu: Alu, stage: Stage, serialize: bool) {
             alu.export(),
         );
         text.push_str(" = ");
-        source(text, alu.source(3));
+        if (CONSTANT_SCALAR_FIRST..=CONSTANT_SCALAR_LAST).contains(&alu.scalar_opcode()) {
+            let operands = alu.constant_scalar_operands();
+            let _ = write!(
+                text,
+                "{}C{}.{}, R{}.{}",
+                if operands.negate { "-" } else { "" },
+                operands.constant,
+                CHANNELS[operands.constant_channel as usize],
+                operands.register,
+                CHANNELS[operands.register_channel as usize]
+            );
+        } else {
+            source(text, alu.source(3));
+        }
         if alu.scalar_clamp() {
             text.push_str(" CLAMP");
         }
@@ -192,6 +207,18 @@ fn fetch(text: &mut String, fetch: Fetch, serialize: bool) {
                 swizzle >>= 2;
             }
             let _ = write!(text, " CONST({})", fetch.texture_constant());
+            const FILTERS: [&str; 4] = ["POINT", "LINEAR", "BASEMAP", ""];
+            for (name, filter) in ["MAG", "MIN", "MIP"].iter().zip(fetch.texture_filters()) {
+                if filter != 3 {
+                    let _ = write!(text, " {name}({})", FILTERS[filter as usize]);
+                }
+            }
+            if !fetch.texture_sample_center() {
+                text.push_str(" CENTROID");
+            }
+            if fetch.texture_offsets() != [0; 3] {
+                let _ = write!(text, " OFFSETS({:?})", fetch.texture_offsets());
+            }
         }
         other => {
             let _ = write!(text, "OP{other}");

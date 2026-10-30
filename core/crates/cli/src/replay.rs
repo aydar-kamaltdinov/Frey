@@ -5,7 +5,8 @@
 //! renderer's debugging switches (FREY_SKIP_SHADER, FREY_LOG_DRAW_STATE, FREY_DUMP_DRAW, …)
 //! work as in frey-run; FREY_REPLAY_FRAMES=<dir> also saves every frame;
 //! FREY_RENDER_LOG_FILE=<file> writes the renderer's log lines; FREY_DUMP_RESOLVES=<dir> saves
-//! every resolve output at the end; FREY_REPLAY_REPEAT=<n> replays it n more times.
+//! every resolve output at the end; FREY_REPLAY_REPEAT=<n> replays it n more times;
+//! FREY_REPLAY_DISASM=<dir> writes a listing of every shader drawn with.
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
@@ -59,6 +60,9 @@ fn main() -> ExitCode {
     // FREY_REPLAY_SHADERS: the draws by (vertex, pixel) shader hash prefix, for FREY_SKIP_SHADER
     let list_shaders = std::env::var("FREY_REPLAY_SHADERS").is_ok();
     let mut shader_pairs: BTreeMap<(u64, u64), u64> = BTreeMap::new();
+    // FREY_REPLAY_DISASM=<dir>: a listing of every shader the recording draws with
+    let disasm_dir = std::env::var("FREY_REPLAY_DISASM").ok();
+    let mut listed: std::collections::HashSet<u64> = std::collections::HashSet::new();
     loop {
         let call = match replay.next() {
             Ok(Some(call)) => call,
@@ -97,6 +101,19 @@ fn main() -> ExitCode {
                     vertex_hash: frey_gpu::renderer::shader_hash(&vertex_shader),
                     pixel_hash: frey_gpu::renderer::shader_hash(&pixel_shader),
                 };
+                if let Some(directory) = &disasm_dir {
+                    use frey_gpu::shader::disasm::{disassemble, Stage};
+                    for (words, hash, stage, prefix) in [
+                        (&vertex_shader, draw.vertex_hash, Stage::Vertex, "vs"),
+                        (&pixel_shader, draw.pixel_hash, Stage::Pixel, "ps"),
+                    ] {
+                        if listed.insert(hash) {
+                            let _ = std::fs::create_dir_all(directory);
+                            let path = format!("{directory}/{prefix}-{hash:016x}.txt");
+                            let _ = std::fs::write(&path, disassemble(words, stage));
+                        }
+                    }
+                }
                 if list_shaders {
                     *shader_pairs
                         .entry((draw.vertex_hash >> 32, draw.pixel_hash >> 32))

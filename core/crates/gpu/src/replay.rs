@@ -422,6 +422,17 @@ impl GpuBus for ReplayBus {
     fn write_bytes(&mut self, physical: u32, data: &[u8]) {
         self.store(physical, data);
     }
+
+    /// The pages' change numbers summed: changes when any of them was written
+    fn range_version(&self, physical: u32, length: u32) -> Option<u32> {
+        let first = physical / PAGE as u32;
+        let last = (physical + length.max(1) - 1) / PAGE as u32;
+        Some(
+            (first..=last)
+                .map(|page| self.page_epochs.get(&page).copied().unwrap_or(0) as u32)
+                .fold(0u32, u32::wrapping_add),
+        )
+    }
 }
 
 /// A renderer call read back from a recording

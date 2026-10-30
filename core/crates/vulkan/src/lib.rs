@@ -17,6 +17,7 @@ pub mod renderdoc;
 pub mod renderer;
 pub mod shader;
 pub mod spirv;
+pub mod vertex_cache;
 
 #[cfg(test)]
 mod tests;

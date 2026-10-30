@@ -152,6 +152,8 @@ fn count_at(counts: &mut Vec<u64>, index: usize) {
 
 #[derive(Default)]
 pub struct CommandProcessor {
+    /// Physical address of the type-3 packet being executed (FREY_TRACE_REGISTER output)
+    trace_packet: u32,
     /// Executes draws (the Vulkan renderer); None counts and drops them
     pub renderer: Option<Box<dyn crate::renderer::Renderer>>,
     pub ring: Option<Ring>,
@@ -195,6 +197,9 @@ pub struct CommandProcessor {
     pub draw_log: Vec<String>,
     /// VdSwap markers seen: the frame number in draw logs
     pub frames: u64,
+    /// Debugging (env FREY_LOG_OBJECTS): this frame's and the last frame's draws by signature
+    /// (shaders and the draw packet), with how often each ran and was skipped by its bin mask
+    objects: ObjectLog,
     /// The WAIT_REG_MEM the processor is stopped on, for reports
     pub waiting_on: Option<WaitState>,
     /// Where that packet is: stream base, its size in dwords, packet index, ring (wraps)
@@ -515,10 +520,26 @@ impl CommandProcessor {
                         .entry((self.bin_select.0, !skipped))
                         .or_default() += 1;
                 }
+                if matches!(opcode, DRAW_INDX | DRAW_INDX_2) && self.objects.enabled() {
+                    let payload = &self.payload;
+                    let key = ObjectKey {
+                        vertex: self.vertex_shader_hash,
+                        pixel: self.pixel_shader_hash,
+                        packet: payload.get(1..).unwrap_or(&[]).iter().take(3).copied().collect(),
+                    };
+                    let entry = self.objects.now.entry(key).or_default();
+                    if skipped {
+                        entry.skipped += 1;
+                    } else {
+                        entry.ran += 1;
+                    }
+                    entry.bin_mask = self.bin_mask.0;
+                }
                 if skipped {
                     self.statistics.predicated_skipped += 1;
                     return Some(index + 1 + words);
                 }
+                self.trace_packet = stream.address(index);
                 if !self.execute_type3(bus, opcode, depth) {
                     self.waiting_at = Some((stream.base, stream.size, index, stream.wrap));
                     return None;
@@ -585,6 +606,7 @@ impl CommandProcessor {
         let mut proceed = true;
         match opcode {
             NOP if payload.starts_with(&crate::pm4::SWAP_MARKER) => {
+                self.objects.frame_end(self.frames);
                 self.frames += 1;
                 if let Some(renderer) = self.renderer.as_mut() {
                     // VdSwap's payload: marker (2 words), the front buffer image, more arguments
@@ -707,8 +729,9 @@ impl CommandProcessor {
                             let count = payload.len().saturating_sub(1) as u32;
                             if register >= first && register < first + count {
                                 eprintln!(
-                                    "trace register {register:04X} = {:08X} (SET_CONSTANT {target:08X} x{count}) draws {}",
+                                    "trace register {register:04X} = {:08X} (SET_CONSTANT {target:08X} x{count} at {:08X}) draws {}",
                                     payload[1 + (register - first) as usize],
+                                    self.trace_packet,
                                     self.statistics.draws
                                 );
                             }
@@ -1178,5 +1201,93 @@ mod audit_frey_progress {
             7,
             "a GPU wait must allow the renderer producing its value to complete"
         );
+    }
+}
+
+/// A draw's signature for `ObjectLog`: its shaders and the draw packet after the visibility
+/// word (initiator, index base, size)
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ObjectKey {
+    vertex: u64,
+    pixel: u64,
+    packet: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ObjectSeen {
+    ran: u32,
+    skipped: u32,
+    bin_mask: u64,
+}
+
+/// Debugging (env FREY_LOG_OBJECTS[=<lines>]): per frame, the draws that appeared, disappeared
+/// or ran in no band (every pass skipped them by their bin mask) against the frame before
+#[derive(Default)]
+struct ObjectLog {
+    lines: Option<Option<usize>>,
+    now: std::collections::HashMap<ObjectKey, ObjectSeen>,
+    before: std::collections::HashMap<ObjectKey, ObjectSeen>,
+}
+
+impl ObjectLog {
+    fn enabled(&mut self) -> bool {
+        let lines = *self.lines.get_or_insert_with(|| {
+            std::env::var("FREY_LOG_OBJECTS").ok().map(|text| text.parse().unwrap_or(8))
+        });
+        lines.is_some()
+    }
+
+    fn frame_end(&mut self, frame: u64) {
+        let Some(Some(lines)) = self.lines else {
+            return;
+        };
+        let describe = |key: &ObjectKey, seen: &ObjectSeen| {
+            format!(
+                "vs {:08x} ps {:08x} packet {:08X?} ran {} skipped {} bin mask {:016X}",
+                key.vertex >> 32, key.pixel >> 32, key.packet, seen.ran, seen.skipped, seen.bin_mask
+            )
+        };
+        let gone: Vec<_> = self.before.iter().filter(|(key, _)| !self.now.contains_key(key)).collect();
+        let new: Vec<_> = self.now.iter().filter(|(key, _)| !self.before.contains_key(key)).collect();
+        let unran: Vec<_> = self.now.iter().filter(|(_, seen)| seen.ran == 0).collect();
+        // Ran last frame, skipped in every band now
+        let dropped: Vec<_> = unran
+            .iter()
+            .filter(|(key, _)| self.before.get(key).is_some_and(|seen| seen.ran > 0))
+            .collect();
+        eprintln!(
+            "objects frame {frame}: {} draws, {} new, {} gone, {} ran in no band ({} ran last frame)",
+            self.now.len(), new.len(), gone.len(), unran.len(), dropped.len()
+        );
+        // Draws per shader pair whose count changed: a group of objects coming and going
+        let pairs = |map: &std::collections::HashMap<ObjectKey, ObjectSeen>| {
+            let mut counts: std::collections::BTreeMap<(u64, u64), u32> = Default::default();
+            for (key, seen) in map.iter().filter(|(_, seen)| seen.ran > 0) {
+                let _ = seen;
+                *counts.entry((key.vertex >> 32, key.pixel >> 32)).or_default() += 1;
+            }
+            counts
+        };
+        let (now_pairs, before_pairs) = (pairs(&self.now), pairs(&self.before));
+        let mut changed = Vec::new();
+        for pair in now_pairs.keys().chain(before_pairs.keys()).collect::<std::collections::BTreeSet<_>>() {
+            let (a, b) = (before_pairs.get(pair).copied().unwrap_or(0), now_pairs.get(pair).copied().unwrap_or(0));
+            if a != b {
+                changed.push(format!("{:08x}/{:08x} {a}->{b}", pair.0, pair.1));
+            }
+        }
+        if !changed.is_empty() {
+            eprintln!("  pairs changed: {}", changed.join(", "));
+        }
+        for (key, seen) in dropped.iter().take(lines) {
+            eprintln!("  no band now: {}", describe(key, seen));
+        }
+        for (key, seen) in gone.iter().take(lines) {
+            eprintln!("  gone: {}", describe(key, seen));
+        }
+        for (key, seen) in new.iter().take(lines) {
+            eprintln!("  new: {}", describe(key, seen));
+        }
+        self.before = std::mem::take(&mut self.now);
     }
 }

@@ -160,4 +160,8 @@ pub struct Audio {
     pub render_clients: HashMap<u32, usize>,
     /// Per render client (its client block): when its next frame is due (FILETIME)
     pub frame_deadlines: crate::address_map::AddressMap<u64>,
+    /// Audio frames the render clients were called back for
+    pub frames_called: u64,
+    /// Frames the title submitted (XAudioSubmitRenderDriverFrame)
+    pub frames_submitted: u64,
 }

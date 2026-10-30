@@ -210,6 +210,20 @@ impl AluSource {
     }
 }
 
+/// The operands of MUL/ADD/SUB_CONST_0/1 (`Alu::constant_scalar_operands`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConstantScalarOperands {
+    pub constant: u32,
+    pub constant_channel: u32,
+    pub negate: bool,
+    pub register: u32,
+    pub register_channel: u32,
+}
+
+/// MUL_CONST_0, the first of MUL/ADD/SUB_CONST_0/1
+pub const CONSTANT_SCALAR_FIRST: u32 = 42;
+pub const CONSTANT_SCALAR_LAST: u32 = 47;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Alu(pub Slot);
 
@@ -254,6 +268,28 @@ impl Alu {
     }
     pub fn vector_opcode(self) -> u32 {
         self.0.bits(64 + 24, 5)
+    }
+
+    /// MUL/ADD/SUB_CONST_0/1's operands, decoded from source 3. Mesa names these ops but not
+    /// their operands; the encoding is derived from NFS MW's shaders:
+    /// - the constant is c[src3 byte] (also when src3's select bit is set), its channel the
+    ///   swizzle's W slot, negated by src3's negate bit;
+    /// - the register is (opcode bit 0) | (swizzle Y bits << 1) | (src3 select << 2) |
+    ///   (swizzle Z bits << 3), its channel the swizzle's X bits.
+    pub fn constant_scalar_operands(self) -> ConstantScalarOperands {
+        let source = self.source(3);
+        let swizzle = source.swizzle;
+        let select = self.0.bit(64 + 29) as u32;
+        ConstantScalarOperands {
+            constant: self.0.bits(64, 8),
+            constant_channel: ((swizzle >> 6) + 3) & 3,
+            negate: source.negate,
+            register: (self.scalar_opcode() & 1)
+                | ((swizzle >> 2) & 3) << 1
+                | select << 2
+                | ((swizzle >> 4) & 3) << 3,
+            register_channel: swizzle & 3,
+        }
     }
 
     /// Source 1, 2 or 3. Constants use the full 8-bit index.
@@ -451,6 +487,15 @@ impl Fetch {
     }
     pub fn texture_unnormalized(self) -> bool {
         self.0.bit(25)
+    }
+    /// Filters set by the instruction: mag, min, mip (each 0 point, 1 linear, 2 base map,
+    /// 3 the fetch constant's)
+    pub fn texture_filters(self) -> [u32; 3] {
+        [self.0.bits(32 + 12, 2), self.0.bits(32 + 14, 2), self.0.bits(32 + 16, 2)]
+    }
+    /// Sample location: true at the pixel center, false at the centroid
+    pub fn texture_sample_center(self) -> bool {
+        self.0.bit(64 + 1)
     }
     /// Texel offsets x, y, z added to the coordinates: 5-bit signed, in half texels
     pub fn texture_offsets(self) -> [i32; 3] {

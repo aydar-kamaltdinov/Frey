@@ -216,9 +216,10 @@ fn out_of_time(started: Instant) -> bool {
 /// seconds of real time since the run started, hold 0.25 s by default; e.g. `START@25,A@30:0.5`.
 /// `BUTTON@f<frame>[:<frames>]` times a press by frames the game presented instead (hold 15
 /// frames by default): independent of the host's speed, as scenarios need
-/// (frey-private/scenarios, tools/refshots.py).
+/// (frey-private/scenarios, tools/refshots.py). `LT` / `RT` pull a trigger fully.
 struct PressScript {
-    presses: Vec<(u16, When)>,
+    /// Button bits, or `LEFT_TRIGGER` / `RIGHT_TRIGGER` above them
+    presses: Vec<(u32, When)>,
     started: Instant,
 }
 
@@ -228,6 +229,10 @@ enum When {
     Seconds(f64, f64),
     Frames(u64, u64),
 }
+
+/// Scripted triggers, above the 16 button bits (`PressScript::presses`)
+const LEFT_TRIGGER: u32 = 1 << 16;
+const RIGHT_TRIGGER: u32 = 1 << 17;
 
 /// Frames a frame-timed press is held unless given
 const DEFAULT_HOLD_FRAMES: u64 = 15;
@@ -324,7 +329,11 @@ impl PressScript {
                         hold.map_or(Some(Self::DEFAULT_HOLD), |h| h.parse().ok())?,
                     ),
                 };
-                let button = frey_system::kernel::input::button_named(name);
+                let button = match name.to_ascii_uppercase().as_str() {
+                    "LT" => Some(LEFT_TRIGGER),
+                    "RT" => Some(RIGHT_TRIGGER),
+                    _ => frey_system::kernel::input::button_named(name).map(u32::from),
+                };
                 if button.is_none() {
                     println!("FREY_PRESS: unknown button {name}");
                 }
@@ -341,7 +350,7 @@ impl PressScript {
     fn apply(&self, system: &mut System) {
         let now = self.started.elapsed().as_secs_f64();
         let frame = system.kernel.graphics.frames();
-        let buttons = self
+        let held = self
             .presses
             .iter()
             .filter(|(_, when)| match *when {
@@ -349,8 +358,11 @@ impl PressScript {
                 When::Frames(at, hold) => (at..at + hold).contains(&frame),
             })
             .fold(0, |buttons, (button, _)| buttons | button);
+        let trigger = |bit: u32| if held & bit != 0 { u8::MAX } else { 0 };
         system.kernel.input.pads[0].apply(frey_system::kernel::input::Controls {
-            buttons,
+            buttons: held as u16,
+            left_trigger: trigger(LEFT_TRIGGER),
+            right_trigger: trigger(RIGHT_TRIGGER),
             ..Default::default()
         });
     }

@@ -90,12 +90,46 @@ fn color_format(format: u32) -> Option<vk::Format> {
 /// One image for the formats that are views of the same EDRAM data: 2:10:10:10 (2), its float
 /// form (3), and the views 10 and 12. Gears of War draws its scene as 3 and resolves the same
 /// place as 10 and 12; Fable II draws its title background as 2, the letters over it as 10 and
-/// resolves 2. Apart, the resolves read never-drawn images.
+/// resolves 2. Apart, the resolves read never-drawn images. Likewise 8:8:8:8 (0) and its gamma
+/// variant (1, kept as the same image format): Forza Horizon 2 draws its intro movie as 1 and
+/// resolves the place as 0.
 fn format_class(format: u32) -> u32 {
     match format {
+        1 => 0,
         2 | 10 | 12 => 3,
         other => other,
     }
+}
+
+/// RB_SURFACE_INFO MSAA field of 2x surfaces, and where the console's resolved depth sample
+/// lies from the pixel centre there (`folded_transform`)
+const MSAA_2X_SAMPLES: u32 = 1;
+const MSAA_2X_SAMPLE: (f32, f32) = (-0.25, 0.25);
+const MSAA_4X_SAMPLES: u32 = 2;
+
+/// The stencil state of front and back faces from RB_DEPTHCONTROL (`STENCIL_FIELDS`):
+/// without BACKFACE_ENABLE the back faces take the front's; reference and masks are dynamic
+fn stencil_states(control: u32) -> (vk::StencilOpState, vk::StencilOpState) {
+    let state = |shift: u32| {
+        let field = |offset: u32| ((control >> (shift + offset)) & 7) as i32;
+        vk::StencilOpState::default()
+            .compare_op(vk::CompareOp::from_raw(field(0)))
+            .fail_op(vk::StencilOp::from_raw(field(3)))
+            .pass_op(vk::StencilOp::from_raw(field(6)))
+            .depth_fail_op(vk::StencilOp::from_raw(field(9)))
+    };
+    let front = state(8);
+    let back = if control & STENCIL_BACKFACE != 0 { state(20) } else { front };
+    (front, back)
+}
+
+/// A resolve's colour scale: RB_COPY_DEST_INFO bits 16-21 are a signed exponent bias, the
+/// colour times 2^bias. Gears of War resolves its HDR scene with -3 and multiplies by 8 when
+/// drawing it back (unscaled, its scene came out 8 times as bright as on the reference
+/// emulator); it leaves alpha as it is, so the bias is taken to scale RGB only
+fn resolve_scale(info: u32) -> f32 {
+    let bias = (((info >> 16) & 0x3F) as i32) << 26 >> 26;
+    2f32.powi(bias)
 }
 
 /// The output image format of a resolve's RB_COPY_DEST_INFO format: 8:8:8:8 (6) and
@@ -234,8 +268,22 @@ const RB_COPY_DEST_OFFSET: u32 = 0x231C;
 const PA_SC_WINDOW_OFFSET: u32 = 0x2080;
 const PA_SC_WINDOW_SCISSOR_TL: u32 = 0x2081;
 const PA_SC_WINDOW_SCISSOR_BR: u32 = 0x2082;
-/// Depth buffers (24-bit depth on the console; D32 holds it exactly)
-const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
+/// Depth buffers: 24-bit depth and 8-bit stencil on the console (D32 holds the depth exactly)
+const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT_S8_UINT;
+/// The depth buffers' aspects (views, barriers, clears); copies take the depth alone
+const DEPTH_STENCIL: vk::ImageAspectFlags =
+    vk::ImageAspectFlags::from_raw(vk::ImageAspectFlags::DEPTH.as_raw() | vk::ImageAspectFlags::STENCIL.as_raw());
+/// Depth buffers as attachments (and for clears)
+const DEPTH_LAYOUT: vk::ImageLayout = vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+/// RB_DEPTHCONTROL stencil fields (a2xx rnndb): STENCIL_ENABLE bit 0, BACKFACE_ENABLE bit 7,
+/// then 3-bit fields STENCILFUNC 8, STENCILFAIL 11, STENCILZPASS 14, STENCILZFAIL 17 and their
+/// back-face forms 20, 23, 26, 29. Functions and operations are in Vulkan's order
+const STENCIL_ENABLE: u32 = 1 << 0;
+const STENCIL_BACKFACE: u32 = 1 << 7;
+const STENCIL_FIELDS: u32 = STENCIL_ENABLE | 0xFFFF_FF80;
+/// RB_STENCILREFMASK and its back-face form: reference 0-7, compare mask 8-15, write mask 16-23
+const RB_STENCILREFMASK: u32 = 0x210D;
+const RB_STENCILREFMASK_BF: u32 = 0x210C;
 /// RB_DEPTHCONTROL: Z_ENABLE, Z_WRITE_ENABLE (ZFUNC in bits 4-6, Vulkan's CompareOp order)
 const DEPTH_ENABLE: u32 = 1 << 1;
 const DEPTH_WRITE: u32 = 1 << 2;
@@ -492,6 +540,32 @@ fn mip_levels(words: &[u32; 6], width: u32, height: u32) -> u32 {
     }
 }
 
+/// SQ_TEX_5 PACKED_MIPS: levels of 16 texels and less share one tile (the mip tail)
+const PACKED_MIPS: u32 = 1 << 11;
+
+/// Where a tiled texture's base level lies in its tile when it is part of the packed mip tail
+/// (texels): square bases of 16 and less with more levels stored (SQ_TEX_4 MIP_MAX_LEVEL)
+/// start the tail, at (16, 0); the smaller levels follow at (8, 0), (4, 0)... Seen on real
+/// data: Gears of War's 8×8 DXT1 mask that shows its Lancer's parts (read at the tile's
+/// corner, half the rifle was killed: see-through when aiming) and Beyond Good & Evil HD's
+/// 8×8 and 16×16 8:8:8:8 textures. Non-square bases are not known yet (`packed_tail_unknown`)
+fn packed_base_offset(words: &[u32; 6], width: u32, height: u32) -> Option<(u32, u32)> {
+    const TAIL_BASE: (u32, u32) = (16, 0);
+    (in_packed_tail(words, width, height) && width == height && width > 1).then_some(TAIL_BASE)
+}
+
+/// Whether a tiled texture's base level is part of its packed mip tail
+fn in_packed_tail(words: &[u32; 6], width: u32, height: u32) -> bool {
+    let tiled = words[0] >> 31 != 0;
+    let stored_levels = (words[4] >> 6) & 0xF;
+    tiled && words[5] & PACKED_MIPS != 0 && stored_levels > 0 && width.max(height) <= 16
+}
+
+/// A base level in the packed mip tail whose place `packed_base_offset` does not know
+fn packed_tail_unknown(words: &[u32; 6], width: u32, height: u32) -> bool {
+    in_packed_tail(words, width, height) && packed_base_offset(words, width, height).is_none()
+}
+
 /// Transfer buffers kept for reuse at most
 const BUFFER_POOL_LIMIT: usize = 32;
 
@@ -537,8 +611,8 @@ struct Flight {
     slot: Slot,
     garbage: Garbage,
     writebacks: Vec<Writeback>,
-    /// The front buffer copied into `slot.present` (width, height)
-    presenting: Option<(u32, u32)>,
+    /// The front buffer copied into `slot.present` (width, height, image format)
+    presenting: Option<(u32, u32, vk::Format)>,
     /// The swapchain acquire semaphore its blit waited on (`present`), reusable once retired
     acquired: Option<vk::Semaphore>,
 }
@@ -590,6 +664,10 @@ pub struct VulkanRenderer {
     sampler: vk::Sampler,
     /// Copies between images by drawing (`copy`)
     copier: crate::copy::CopyPipeline,
+    /// Depth and stencil written over an 8:8:8:8 colour target, read as its colour
+    depth_color: crate::depth_color::DepthColorPipeline,
+    /// Per depth target: views of its depth and of its stencil alone (sampled by `depth_color`)
+    depth_views: HashMap<(u32, u32), [vk::ImageView; 2]>,
     shaders: HashMap<u64, Result<Shader, String>>,
     /// The full state each `shaders` key was translated for: a key whose state differs is a
     /// collision of the folded hash and probes on (loop constants once folded to one key)
@@ -645,10 +723,11 @@ pub struct VulkanRenderer {
     pass_heights: HashMap<([Option<TargetKey>; MAX_TARGETS], u32), u32>,
     /// Passes begun by render area height (report)
     area_heights: std::collections::BTreeMap<u32, u64>,
-    /// The size of the front buffer copied in the current submission (into `slot.present`)
-    presenting: Option<(u32, u32)>,
-    /// The newest front buffer whose submission finished: buffer, width, height
-    shown: Option<(Buffer, u32, u32)>,
+    /// The size and format of the front buffer copied in the current submission (into
+    /// `slot.present`)
+    presenting: Option<(u32, u32, vk::Format)>,
+    /// The newest front buffer whose submission finished: buffer, width, height, format
+    shown: Option<(Buffer, u32, u32, vk::Format)>,
     /// Submissions the GPU may still be executing, oldest first
     in_flight: std::collections::VecDeque<Flight>,
     /// Resources of finished submissions, and fences, ready for reuse
@@ -731,6 +810,9 @@ pub struct VulkanRenderer {
     /// buffers: every draw copied one from index 0 again, ~140 MB a frame), and their buffer
     vertex_cache: vertex_cache::VertexCache,
     vertex_cache_buffer: Buffer,
+    /// Debugging (`FREY_PS_TRACE`): the pixel shader trace (`shader::BINDING_TRACE`), printed
+    /// when the renderer is dropped
+    trace_buffer: Buffer,
     /// Submissions retired (in order): those numbered below are done
     retired: u64,
     /// Index lists reused by `draw_color` (the indices; raw words read for them)
@@ -766,6 +848,8 @@ impl VulkanRenderer {
         let device = context.vk();
         let copier = crate::copy::CopyPipeline::new(device)
             .map_err(|e| format!("copy pipeline: {e:?}"))?;
+        let depth_color = crate::depth_color::DepthColorPipeline::new(device)
+            .map_err(|e| format!("depth colour pipeline: {e:?}"))?;
         // SAFETY: object creation with valid infos; destroyed in Drop
         unsafe {
             let mut bindings = vec![
@@ -784,6 +868,11 @@ impl VulkanRenderer {
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                     .descriptor_count(1)
                     .stage_flags(vk::ShaderStageFlags::VERTEX),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(shader::BINDING_TRACE)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::VERTEX),
             ];
             let buffer_layout = device
                 .create_descriptor_set_layout(
@@ -856,6 +945,15 @@ impl VulkanRenderer {
             let vertex_cache_buffer = context
                 .buffer(u64::from(vertex_cache::WORDS) * 4, vk::BufferUsageFlags::STORAGE_BUFFER, true)
                 .map_err(|e| e.to_string())?;
+            // Host-visible, zeroed: word 0 counts the records' words
+            let trace_bytes = if std::env::var("FREY_PS_TRACE").is_ok() || std::env::var("FREY_VS_TRACE").is_ok() { shader::TRACE_WORDS * 4 } else { 64 };
+            let trace_buffer = context
+                .readback_buffer(u64::from(trace_bytes), vk::BufferUsageFlags::STORAGE_BUFFER)
+                .map_err(|e| e.to_string())?;
+            if let Some(mapped) = trace_buffer.mapped {
+                // The mapping covers the buffer
+                std::ptr::write_bytes(mapped, 0, trace_bytes as usize);
+            }
             let mut renderer = Self {
                 pipeline_cache,
                 presenter: None,
@@ -873,6 +971,8 @@ impl VulkanRenderer {
                 pipeline_layout,
                 sampler,
                 copier,
+                depth_color,
+                depth_views: HashMap::default(),
                 shaders: HashMap::default(),
                 shader_identity: HashMap::default(),
                 preparing_draw: false,
@@ -935,6 +1035,7 @@ impl VulkanRenderer {
                 vertex_copies_reused: 0,
                 vertex_cache: vertex_cache::VertexCache::new(),
                 vertex_cache_buffer,
+                trace_buffer,
                 retired: 0,
                 index_list: Vec::new(),
                 index_words: Vec::new(),
@@ -1069,7 +1170,7 @@ impl VulkanRenderer {
                 .descriptor_count(4096),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(2 * 4096),
+                .descriptor_count(3 * 4096),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(4096 * TEXTURE_SLOTS),
@@ -1288,11 +1389,11 @@ impl VulkanRenderer {
         slot.sets.clear();
         slot.copy_sets.clear();
         slot.buffer_set = None;
-        if let Some((width, height)) = flight.presenting {
+        if let Some((width, height, format)) = flight.presenting {
             // The slot gets the previously shown buffer back for its next copy
             let buffer = slot.present.take().expect("copied");
-            slot.present = self.shown.take().map(|(old, _, _)| old);
-            self.shown = Some((buffer, width, height));
+            slot.present = self.shown.take().map(|(old, ..)| old);
+            self.shown = Some((buffer, width, height, format));
         }
         self.spare_slots.push(slot);
         Ok(())
@@ -1327,7 +1428,16 @@ impl VulkanRenderer {
                 .buffer(self.vertex_cache_buffer.buffer)
                 .offset(0)
                 .range(vk::WHOLE_SIZE)];
+            let trace_info = [vk::DescriptorBufferInfo::default()
+                .buffer(self.trace_buffer.buffer)
+                .offset(0)
+                .range(vk::WHOLE_SIZE)];
             let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(shader::BINDING_TRACE)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&trace_info),
                 vk::WriteDescriptorSet::default()
                     .dst_set(set)
                     .dst_binding(shader::BINDING_VERTEX_CACHE)
@@ -1576,6 +1686,11 @@ impl VulkanRenderer {
                 .map_err(|e| e.to_string())?;
                 Ok(Shader { translated, module })
             });
+            // What the translation left out, per shader translated
+            let notes = result.as_ref().map(|shader| shader.translated.notes.clone()).unwrap_or_default();
+            for what in notes {
+                self.ignored_note(&format!("shader: {what}"));
+            }
             let nanos = began.elapsed().as_nanos() as u64;
             self.shader_nanos = (self.shader_nanos.0 + nanos, self.shader_nanos.1.max(nanos));
             self.shaders.insert(key, result);
@@ -1658,8 +1773,9 @@ impl VulkanRenderer {
                     DEPTH_FORMAT,
                     vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
                         | vk::ImageUsageFlags::TRANSFER_DST
-                        | vk::ImageUsageFlags::TRANSFER_SRC,
-                    vk::ImageAspectFlags::DEPTH,
+                        | vk::ImageUsageFlags::TRANSFER_SRC
+                        | vk::ImageUsageFlags::SAMPLED,
+                    DEPTH_STENCIL,
                 )
                 .map_err(|e| e.to_string())?;
             self.depth_targets.insert(
@@ -1682,7 +1798,7 @@ impl VulkanRenderer {
                 self.context.vk(),
                 command,
                 target.image.image,
-                vk::ImageAspectFlags::DEPTH,
+                DEPTH_STENCIL,
                 from,
                 layout,
             );
@@ -1764,6 +1880,113 @@ impl VulkanRenderer {
         Ok(())
     }
 
+    /// After a depth-only draw at the place of the colour target: the depth and stencil it
+    /// left there as the colour target's pixels (`depth_color`), when that target is 8:8:8:8;
+    /// false otherwise (nothing done). A float depth buffer's bits are not those of its values
+    /// in [0, 1]: packed as if they were (noted)
+    fn depth_as_color(&mut self, bus: &mut dyn GpuBus) -> Result<bool, String> {
+        let target = Self::color_target(bus)?;
+        let (key, scale) = self.edram_alias(bus, target);
+        let depth_info = bus.registers().get(reg::RB_DEPTH_INFO);
+        let depth_key = (depth_info & 0xFFF, key.pitch);
+        let writable = self
+            .targets
+            .get(&key)
+            .is_some_and(|target| crate::depth_color::DepthColorPipeline::writes(target.image.format));
+        // Debugging (env FREY_NO_DEPTH_COLOR): the colour cleared instead, as before
+        if !writable || !self.depth_targets.contains_key(&depth_key) || std::env::var("FREY_NO_DEPTH_COLOR").is_ok() {
+            return Ok(false);
+        }
+        self.ignored_note(if depth_info & (1 << 16) != 0 {
+            "depth-only draw over its colour target: float depth packed as 24-bit values into colour"
+        } else {
+            "depth-only draw over its colour target: depth and stencil packed into colour"
+        });
+        self.end_pass();
+        self.depth_target(bus, key.pitch, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
+        let [depth, stencil] = self.depth_views(depth_key)?;
+        self.transition(key, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)?;
+        let set = match self.slot.copy_sets.get(&depth) {
+            Some(&set) => set,
+            None => {
+                let set = self
+                    .depth_color
+                    .set(self.context.vk(), self.slot.descriptor_pool, depth, stencil)
+                    .map_err(|e| e.to_string())?;
+                self.slot.copy_sets.insert(depth, set);
+                set
+            }
+        };
+        // The rectangle the draw covered: the window scissor moved by the window offset, at the
+        // target's scale (rows below it keep their colour: Beyond Good & Evil HD's glow buffer)
+        let (top_left, bottom_right) = (
+            scissor_point(bus.registers().get(PA_SC_WINDOW_SCISSOR_TL)),
+            scissor_point(bus.registers().get(PA_SC_WINDOW_SCISSOR_BR)),
+        );
+        let (wx, wy) = window_offset(bus.registers().get(PA_SC_WINDOW_OFFSET));
+        let image = &self.targets[&key].image;
+        let edge = |value: u32, offset: i32, limit: u32| ((value as i32 + offset).max(0) as u32 * scale).min(limit);
+        let (left, top) = (edge(top_left.0, wx, image.width), edge(top_left.1, wy, image.height));
+        let (right, bottom) = (edge(bottom_right.0, wx, image.width), edge(bottom_right.1, wy, image.height));
+        if right <= left || bottom <= top {
+            return Ok(true);
+        }
+        let area = vk::Rect2D {
+            offset: vk::Offset2D { x: left as i32, y: top as i32 },
+            extent: vk::Extent2D { width: right - left, height: bottom - top },
+        };
+        let stencil = Self::written_stencil(bus);
+        self.depth_color.record(self.context.vk(), self.command, set, image.view, area, stencil);
+        // Its own pipeline layout and set were bound: draws bind theirs again
+        self.last_binding = None;
+        self.last_textures = None;
+        Ok(true)
+    }
+
+    /// What the draw left in the stencil byte (the colour's low byte at that place): nothing
+    /// when it writes no stencil (the colour's byte stays; the stencil image holds another
+    /// use's values), its reference when it replaces every pixel's, else the stencil image
+    fn written_stencil(bus: &mut dyn GpuBus) -> crate::depth_color::Stencil {
+        use crate::depth_color::Stencil;
+        const FUNC_ALWAYS: u32 = 7;
+        const OP_REPLACE: u32 = 2;
+        let control = bus.registers().get(reg::RB_DEPTHCONTROL);
+        let refmask = bus.registers().get(RB_STENCILREFMASK);
+        if control & STENCIL_ENABLE == 0 || (refmask >> 16) & 0xFF == 0 {
+            return Stencil::Kept;
+        }
+        let (func, zpass) = ((control >> 8) & 7, (control >> 14) & 7);
+        if func == FUNC_ALWAYS && zpass == OP_REPLACE && (refmask >> 16) & 0xFF == 0xFF {
+            return Stencil::Constant(refmask & 0xFF);
+        }
+        Stencil::Image
+    }
+
+    /// Views of the depth target `key`'s depth and of its stencil, made once
+    fn depth_views(&mut self, key: (u32, u32)) -> Result<[vk::ImageView; 2], String> {
+        if let Some(&views) = self.depth_views.get(&key) {
+            return Ok(views);
+        }
+        let image = self.depth_targets[&key].image.image;
+        let view = |aspect: vk::ImageAspectFlags| {
+            // SAFETY: a view of a live image; destroyed in Drop
+            unsafe {
+                self.context.vk().create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(DEPTH_FORMAT)
+                        .subresource_range(crate::context::range(aspect)),
+                    None,
+                )
+            }
+            .map_err(|e| e.to_string())
+        };
+        let views = [view(vk::ImageAspectFlags::DEPTH)?, view(vk::ImageAspectFlags::STENCIL)?];
+        self.depth_views.insert(key, views);
+        Ok(views)
+    }
+
     fn clear_whole(&mut self, key: TargetKey) -> Result<(), String> {
         self.end_pass();
         self.transition(key, vk::ImageLayout::TRANSFER_DST_OPTIMAL)?;
@@ -1779,6 +2002,38 @@ impl VulkanRenderer {
             )
         };
         Ok(())
+    }
+
+    /// Debugging (`FREY_PS_TRACE`, `FREY_VS_TRACE`): the traced register writes, in the order the
+    /// GPU made them (stderr; the GPU is idle), by invocation: a vertex, or for the pixel a new
+    /// one where the address goes back (another draw or triangle). `eN` is export N (62:
+    /// position)
+    fn print_trace(&self) {
+        let traced = std::env::var("FREY_PS_TRACE").or_else(|_| std::env::var("FREY_VS_TRACE"));
+        let (Ok(what), Some(mapped)) = (traced, self.trace_buffer.mapped) else {
+            return;
+        };
+        // SAFETY: the mapping covers the buffer, the GPU wrote it and is idle
+        let words = unsafe { std::slice::from_raw_parts(mapped as *const u32, (self.trace_buffer.size / 4) as usize) };
+        let used = (words[0] as usize).min(words.len() - 1);
+        eprintln!("shader trace {what}: {} words", words[0]);
+        let (mut last, mut invocation, mut count) = (u32::MAX, u32::MAX, 0);
+        for record in words[1..=used].chunks_exact(shader::TRACE_RECORD_WORDS as usize) {
+            let (address, register, vertex) = (record[0] >> 8, record[0] & 0xFF, record[1]);
+            if vertex != invocation || (last != u32::MAX && address < last) {
+                count += 1;
+                eprintln!("shader trace invocation {count} (vertex {vertex}):");
+                invocation = vertex;
+            }
+            last = address;
+            let name = if register >= shader::TRACE_EXPORT {
+                format!("e{}", register - shader::TRACE_EXPORT)
+            } else {
+                format!("r{register}")
+            };
+            let values: Vec<String> = record[2..].iter().map(|&bits| format!("{:.6}", f32::from_bits(bits))).collect();
+            eprintln!("  {address:02x} {name} = {}", values.join(" "));
+        }
     }
 
     fn ignored_note(&mut self, what: &str) {
@@ -1929,12 +2184,17 @@ impl VulkanRenderer {
             .collect();
         let mut rendering = vk::PipelineRenderingCreateInfo::default()
             .color_attachment_formats(&formats)
-            .depth_attachment_format(DEPTH_FORMAT);
+            .depth_attachment_format(DEPTH_FORMAT)
+            .stencil_attachment_format(DEPTH_FORMAT);
         let depth_enabled = key.depth & DEPTH_ENABLE != 0;
+        let (front_stencil, back_stencil) = stencil_states(key.depth);
         let depth_state = vk::PipelineDepthStencilStateCreateInfo::default()
             .depth_test_enable(depth_enabled)
             .depth_write_enable(depth_enabled && key.depth & DEPTH_WRITE != 0)
-            .depth_compare_op(vk::CompareOp::from_raw(((key.depth >> 4) & 7) as i32));
+            .depth_compare_op(vk::CompareOp::from_raw(((key.depth >> 4) & 7) as i32))
+            .stencil_test_enable(key.depth & STENCIL_ENABLE != 0)
+            .front(front_stencil)
+            .back(back_stencil);
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
         let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology);
         let viewport = vk::PipelineViewportStateCreateInfo::default()
@@ -1982,7 +2242,13 @@ impl VulkanRenderer {
             attachments.push(attachment);
         }
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
-        let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic_states = [
+            vk::DynamicState::VIEWPORT,
+            vk::DynamicState::SCISSOR,
+            vk::DynamicState::STENCIL_REFERENCE,
+            vk::DynamicState::STENCIL_COMPARE_MASK,
+            vk::DynamicState::STENCIL_WRITE_MASK,
+        ];
         let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
         let info = vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
@@ -2449,7 +2715,26 @@ impl VulkanRenderer {
         // it a full-screen copy of the last frame shifted the picture half a pixel up-left
         // each frame: Beyond Good & Evil HD's loading spinner left a trail)
         let center = if r.get(PA_SU_VTX_CNTL) & PIX_CENTER_OPENGL == 0 { 0.5 } else { 0.0 };
-        let (x_offset, y_offset) = (ox + wx as f32 + center, oy + wy as f32 + center);
+        // A 2x MSAA surface is drawn with one sample a pixel, at its centre. The console
+        // resolves depth from a sample a quarter pixel left of and below the centre: Gears of
+        // War moves its 2x scene by (-1/4, +1/4) (viewport offsets 639.75, 360.25) so that
+        // depth lands on the 1x pixel centres its light passes test against (GEQUAL, 1e-6 to
+        // spare). Drawn at the centre, the scene's depth was a quarter pixel off and steep
+        // triangles failed the light pass whole (blocks of light on Marcus)
+        let msaa = (r.get(reg::RB_SURFACE_INFO) >> 16) & 3;
+        let (sample_x, sample_y) = match msaa {
+            MSAA_2X_SAMPLES => MSAA_2X_SAMPLE,
+            _ => (0.0, 0.0),
+        };
+        // 4x stays at the centre until a title shows where its sample lies: a viewport offset
+        // off whole pixels there (as Gears of War's 2x one) is that sign, said once
+        if msaa == MSAA_4X_SAMPLES && (ox.fract() != 0.0 || oy.fract() != 0.0) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                eprintln!("warning: 4x MSAA viewport offset ({ox}, {oy}) off whole pixels: its depth sample may not lie at the centre (MSAA_2X_SAMPLE)")
+            });
+        }
+        let (x_offset, y_offset) = (ox + wx as f32 + center - sample_x, oy + wy as f32 + center - sample_y);
         (
             [
                 2.0 * sx / width,
@@ -2858,6 +3143,7 @@ impl VulkanRenderer {
         layer: Option<vk::ImageView>,
         area: vk::Rect2D,
         delta: [i32; 2],
+        scale: f32,
     ) -> Result<(), String> {
         if area.extent.width == 0 || area.extent.height == 0 {
             return Ok(());
@@ -2904,7 +3190,7 @@ impl VulkanRenderer {
                 (resolved.image.view, resolved.image.format)
             }
         };
-        self.copier.record(device, command, set, target, format, area, delta);
+        self.copier.record(device, command, set, target, format, area, delta, scale);
         // Its own pipeline layout and set were bound: draws bind theirs again
         self.last_binding = None;
         self.last_textures = None;
@@ -2969,7 +3255,7 @@ impl VulkanRenderer {
             offset: vk::Offset2D { x: 0, y: 0 },
             extent: vk::Extent2D { width, height },
         };
-        self.copier.record(device, command, set, cropped.image.view, format, area, [0, 0]);
+        self.copier.record(device, command, set, cropped.image.view, format, area, [0, 0], 1.0);
         image_barrier(
             device,
             command,
@@ -3106,7 +3392,7 @@ impl VulkanRenderer {
                     height: size,
                 },
             };
-            self.copy_by_drawing(source, address, Some(target), area, [0, 0])?;
+            self.copy_by_drawing(source, address, Some(target), area, [0, 0], 1.0)?;
         }
         let cube = self.resolved_cubes.get_mut(&address).expect("made");
         barrier(
@@ -3390,13 +3676,26 @@ impl VulkanRenderer {
         if fetch.format != FORMAT_24_8 {
             frey_gpu::compressed::swap_endian(&mut source, fetch.endian);
         }
+        let (tail_x, tail_y) = match packed_base_offset(&words, width, height) {
+            Some((x, y)) => {
+                let block = if frey_gpu::compressed::block_bytes(fetch.format).is_some() { 4 } else { 1 };
+                (x / block, y / block)
+            }
+            None => (0, 0),
+        };
+        if fetch.tiled && packed_tail_unknown(&words, width, height) {
+            *self
+                .ignored_fetch
+                .entry(format!("base level {width}x{height} in a packed mip tail read at the tile's corner"))
+                .or_default() += 1;
+        }
         for face in 0..faces as usize {
         let source = &source[face * face_stride as usize..];
         let texels = &mut texels[face * face_texels..(face + 1) * face_texels];
         for by in 0..blocks_y {
             for bx in 0..blocks_x {
                 let index = if fetch.tiled {
-                    tiling::tiled_offset(bx, by, pitch_blocks, element)
+                    tiling::tiled_offset(bx + tail_x, by + tail_y, pitch_blocks, element)
                 } else {
                     by * pitch_blocks + bx
                 } as usize;
@@ -3928,7 +4227,7 @@ impl VulkanRenderer {
                 bus.registers().get(reg::PA_SU_SC_MODE_CNTL) & 0x7
             },
             topology: topology.as_raw(),
-            depth: bus.registers().get(reg::RB_DEPTHCONTROL) & (DEPTH_ENABLE | DEPTH_WRITE | 0x70),
+            depth: bus.registers().get(reg::RB_DEPTHCONTROL) & (DEPTH_ENABLE | DEPTH_WRITE | 0x70 | STENCIL_FIELDS),
         };
         // Debugging (env FREY_DEBUG_RASTER): "nocull" draws both faces, "always" passes
         // every depth test
@@ -3953,6 +4252,10 @@ impl VulkanRenderer {
             if always {
                 key.depth = (key.depth & !0x70) | (7 << 4);
             }
+        }
+        // Debugging: a shown register (FREY_PS_SHOW) is written as it is, not blended
+        if std::env::var("FREY_PS_SHOW_HASH").is_ok_and(|prefix| format!("{:016x}", draw.pixel_hash).starts_with(&prefix)) {
+            key.blend = [0; MAX_TARGETS];
         }
         let pipeline = self.pipeline(key, topology)?;
         // Uploads: constants, vertex buffers, indices, textures
@@ -4314,11 +4617,8 @@ impl VulkanRenderer {
             }
         };
         let buffer_set = self.buffer_set()?;
-        let depth_view = self.depth_target(
-            bus,
-            target_key.pitch,
-            vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-        )?;
+        let depth_view = self.depth_target(bus, target_key.pitch, DEPTH_LAYOUT)?;
+        let stencil = [RB_STENCILREFMASK, RB_STENCILREFMASK_BF].map(|register| bus.registers().get(register));
         let mut bound: [Option<TargetKey>; MAX_TARGETS] = [None; MAX_TARGETS];
         bound[0] = Some(target_key);
         for (index, slot) in bound.iter_mut().enumerate().skip(1).take(key.targets as usize - 1) {
@@ -4341,7 +4641,7 @@ impl VulkanRenderer {
         let attachments = &attachments[..attachment_count];
         let depth_attachment = vk::RenderingAttachmentInfo::default()
             .image_view(depth_view)
-            .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+            .image_layout(DEPTH_LAYOUT)
             .load_op(vk::AttachmentLoadOp::LOAD)
             .store_op(vk::AttachmentStoreOp::STORE);
         let area_width = bound.iter().flatten().map(|target| target.pitch).min().unwrap_or(target_key.pitch);
@@ -4398,7 +4698,8 @@ impl VulkanRenderer {
                         })
                         .layer_count(1)
                         .color_attachments(attachments)
-                        .depth_attachment(&depth_attachment),
+                        .depth_attachment(&depth_attachment)
+                        .stencil_attachment(&depth_attachment),
                 );
                 self.pass = Some(pass_key);
                 self.pass_height = area_height;
@@ -4451,6 +4752,13 @@ impl VulkanRenderer {
             );
             device.cmd_set_viewport(command, 0, &[viewport]);
             device.cmd_set_scissor(command, 0, &[scissor]);
+            // Without BACKFACE_ENABLE back faces take the front face's state (`stencil_states`)
+            let back = if key.depth & STENCIL_BACKFACE != 0 { stencil[1] } else { stencil[0] };
+            for (faces, value) in [(vk::StencilFaceFlags::FRONT, stencil[0]), (vk::StencilFaceFlags::BACK, back)] {
+                device.cmd_set_stencil_reference(command, faces, value & 0xFF);
+                device.cmd_set_stencil_compare_mask(command, faces, (value >> 8) & 0xFF);
+                device.cmd_set_stencil_write_mask(command, faces, (value >> 16) & 0xFF);
+            }
             device.cmd_bind_index_buffer(
                 command,
                 self.slot.upload.buffer,
@@ -4782,9 +5090,10 @@ impl VulkanRenderer {
         if debug().frame_draws == Some(self.frames) {
             let r = bus.registers();
             eprintln!(
-                "frame resolve control {:08X} dest {:08X} surface {:08X} color {:08X} window {:08X}",
+                "frame resolve control {:08X} dest {:08X} info {:08X} surface {:08X} color {:08X} window {:08X}",
                 r.get(reg::RB_COPY_CONTROL),
                 r.get(reg::RB_COPY_DEST_BASE),
+                r.get(reg::RB_COPY_DEST_INFO),
                 r.get(reg::RB_SURFACE_INFO),
                 r.get(0x2001),
                 r.get(PA_SC_WINDOW_OFFSET),
@@ -4942,7 +5251,7 @@ impl VulkanRenderer {
                 source_x as i32 - dest_x as i32,
                 source_y as i32 - dest_y as i32,
             ];
-            self.copy_by_drawing(source, address, None, area, delta)?;
+            self.copy_by_drawing(source, address, None, area, delta, resolve_scale(info))?;
             self.resolves += 1;
             // Debugging (env FREY_WRITEBACK_MAX=<texels>): a larger limit, to see whether the
             // CPU reads a resolve kept on the GPU
@@ -4968,10 +5277,17 @@ impl VulkanRenderer {
                 scissor_point(bus.registers().get(PA_SC_WINDOW_SCISSOR_BR)),
             );
             let (wx, wy) = window_offset(bus.registers().get(PA_SC_WINDOW_OFFSET));
+            // A 2x MSAA surface holds two samples a pixel one above the other: its rows cover
+            // twice as many rows of the same EDRAM seen without MSAA. The images keep its pixels
+            // at their own rows, so the clear reaches the rows below too (Gears of War clears
+            // the depth of its 2x 1280×512 bands while resolving them and then lights the 1x
+            // 1280×720 view of that depth: rows 512-719 kept the old depth, light stopped at 512)
+            const MSAA_2X: u32 = 1;
+            let rows = if (bus.registers().get(reg::RB_SURFACE_INFO) >> 16) & 3 == MSAA_2X { 2 } else { 1 };
             let x = (top_left.0 as i32 + wx).clamp(0, target_key.pitch as i32) as u32;
-            let y = (top_left.1 as i32 + wy).clamp(0, TARGET_HEIGHT as i32) as u32;
+            let y = ((top_left.1 as i32 + wy) * rows).clamp(0, TARGET_HEIGHT as i32) as u32;
             let right = (bottom_right.0 as i32 + wx).clamp(0, target_key.pitch as i32) as u32;
-            let bottom = (bottom_right.1 as i32 + wy).clamp(0, TARGET_HEIGHT as i32) as u32;
+            let bottom = ((bottom_right.1 as i32 + wy) * rows).clamp(0, TARGET_HEIGHT as i32) as u32;
             vk::Rect2D {
                 offset: vk::Offset2D { x: x as i32, y: y as i32 },
                 extent: vk::Extent2D {
@@ -4983,6 +5299,41 @@ impl VulkanRenderer {
         if rect.extent.width == 0 || rect.extent.height == 0 {
             return Ok(());
         }
+        self.clear_rect(bus, target_key, rect, clear_color, clear_depth)?;
+        // A 4x MSAA surface holds 2×2 samples a pixel: its EDRAM seen without MSAA is twice as
+        // wide and tall. Draws go to that wide image when it exists (`edram_alias`), so the
+        // clear reaches it too, its rectangle twice as large
+        const MSAA_4X: u32 = 2;
+        if (bus.registers().get(reg::RB_SURFACE_INFO) >> 16) & 3 == MSAA_4X {
+            let wide = TargetKey { pitch: target_key.pitch * 2, ..target_key };
+            let depth_base = bus.registers().get(reg::RB_DEPTH_INFO) & 0xFFF;
+            let doubled = vk::Rect2D {
+                offset: vk::Offset2D { x: rect.offset.x * 2, y: rect.offset.y * 2 },
+                extent: vk::Extent2D {
+                    width: (rect.extent.width * 2).min(wide.pitch.saturating_sub(rect.offset.x as u32 * 2)),
+                    height: (rect.extent.height * 2).min(TARGET_HEIGHT.saturating_sub(rect.offset.y as u32 * 2)),
+                },
+            };
+            let color = clear_color && self.targets.contains_key(&wide);
+            let depth = clear_depth && self.depth_targets.contains_key(&(depth_base, wide.pitch));
+            if color || depth {
+                self.clear_rect(bus, wide, doubled, color, depth)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A resolve's clears over `rect` of colour target `target_key` and of the depth target
+    /// at RB_DEPTH_INFO's base as wide (`clear_color`, `clear_depth`; RB_COLOR_CLEAR,
+    /// RB_DEPTH_CLEAR)
+    fn clear_rect(
+        &mut self,
+        bus: &mut dyn GpuBus,
+        target_key: TargetKey,
+        rect: vk::Rect2D,
+        clear_color: bool,
+        clear_depth: bool,
+    ) -> Result<(), String> {
         let clear_rect = [vk::ClearRect { rect, base_array_layer: 0, layer_count: 1 }];
         if clear_depth {
             // D24S8 clear value: depth in the top 24 bits
@@ -4995,21 +5346,18 @@ impl VulkanRenderer {
                     target_key.pitch, rect
                 ));
             }
-            let view = self.depth_target(
-                bus,
-                target_key.pitch,
-                vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-            )?;
+            let view = self.depth_target(bus, target_key.pitch, DEPTH_LAYOUT)?;
             let attachment = vk::RenderingAttachmentInfo::default()
                 .image_view(view)
-                .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                .image_layout(DEPTH_LAYOUT)
                 .load_op(vk::AttachmentLoadOp::LOAD)
                 .store_op(vk::AttachmentStoreOp::STORE);
+            // Stencil in the low 8 bits
             let clear = [vk::ClearAttachment {
-                aspect_mask: vk::ImageAspectFlags::DEPTH,
+                aspect_mask: DEPTH_STENCIL,
                 color_attachment: 0,
                 clear_value: vk::ClearValue {
-                    depth_stencil: vk::ClearDepthStencilValue { depth, stencil: 0 },
+                    depth_stencil: vk::ClearDepthStencilValue { depth, stencil: value & 0xFF },
                 },
             }];
             let device = self.context.vk();
@@ -5020,7 +5368,8 @@ impl VulkanRenderer {
                     &vk::RenderingInfo::default()
                         .render_area(rect)
                         .layer_count(1)
-                        .depth_attachment(&attachment),
+                        .depth_attachment(&attachment)
+                        .stencil_attachment(&attachment),
                 );
                 device.cmd_clear_attachments(self.command, &clear, &clear_rect);
                 device.cmd_end_rendering(self.command);
@@ -5457,8 +5806,8 @@ impl VulkanRenderer {
         if resolved.layout == vk::ImageLayout::UNDEFINED {
             return;
         }
-        let (width, height) = (resolved.image.width, resolved.image.height);
-        let size = (width * height * 4) as u64;
+        let (width, height, format) = (resolved.image.width, resolved.image.height, resolved.image.format);
+        let size = (width * height * texel_bytes(format)) as u64;
         if self.slot.present.as_ref().is_none_or(|b| b.size < size) {
             if let Some(old) = self.slot.present.take() {
                 self.garbage.buffers.push(old);
@@ -5506,7 +5855,7 @@ impl VulkanRenderer {
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
             layout,
         );
-        self.presenting = Some((width, height));
+        self.presenting = Some((width, height, format));
     }
 
     /// A resolve's output as RGBA8 (debug captures only: waits for the GPU).
@@ -5521,8 +5870,28 @@ impl VulkanRenderer {
     }
 }
 
-/// An image's texels as RGBA8 for dumps: float texels clamped to [0, 1], depth (R32F) as grey
+/// An image's texels as RGBA8 for dumps (`rgba8`; FREY_DUMP_FLOAT_SCALE: float texels
+/// multiplied first, depths and distances above 1)
 fn dump_rgba8(format: vk::Format, pixels: Vec<u8>) -> Vec<u8> {
+    let scale: f32 = std::env::var("FREY_DUMP_FLOAT_SCALE")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(1.0);
+    rgba8(format, pixels, scale)
+}
+
+/// Bytes of a texel of an output or front buffer image format
+fn texel_bytes(format: vk::Format) -> u32 {
+    match format {
+        vk::Format::R16G16B16A16_SFLOAT => 8,
+        vk::Format::R8_UNORM => 1,
+        _ => 4,
+    }
+}
+
+/// An image's texels as RGBA8: float texels times `scale`, clamped to [0, 1], depth (R32F) as
+/// grey; 2:10:10:10 (a front buffer: Forza Horizon 2) to 8 bits a channel
+fn rgba8(format: vk::Format, pixels: Vec<u8>, scale: f32) -> Vec<u8> {
     let half = |bits: u16| {
         let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
         let exponent = ((bits >> 10) & 0x1F) as i32;
@@ -5533,11 +5902,6 @@ fn dump_rgba8(format: vk::Format, pixels: Vec<u8>) -> Vec<u8> {
             _ => (1.0 + mantissa / 1024.0) * 2f32.powi(exponent - 15),
         }
     };
-    // FREY_DUMP_FLOAT_SCALE: float texels multiplied first (depths and distances above 1)
-    let scale: f32 = std::env::var("FREY_DUMP_FLOAT_SCALE")
-        .ok()
-        .and_then(|text| text.parse().ok())
-        .unwrap_or(1.0);
     let byte = |value: f32| ((value * scale).clamp(0.0, 1.0) * 255.0).round() as u8;
     let pixels = match format {
         vk::Format::R16G16B16A16_SFLOAT => pixels
@@ -5552,6 +5916,14 @@ fn dump_rgba8(format: vk::Format, pixels: Vec<u8>) -> Vec<u8> {
             })
             .collect(),
         vk::Format::R8_UNORM => pixels.iter().flat_map(|&v| [v, v, v, 0xFF]).collect(),
+        vk::Format::A2B10G10R10_UNORM_PACK32 => pixels
+            .chunks_exact(4)
+            .flat_map(|c| {
+                let word = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                let channel = |shift: u32| (((word >> shift) & 0x3FF) * 255 / 0x3FF) as u8;
+                [channel(0), channel(10), channel(20), ((word >> 30) * 255 / 3) as u8]
+            })
+            .collect(),
         vk::Format::R16G16_SFLOAT => pixels
             .chunks_exact(4)
             .flat_map(|c| {
@@ -5744,7 +6116,7 @@ impl Renderer for VulkanRenderer {
         if debug().frame_draws == Some(self.frames) {
             let r = bus.registers();
             eprintln!(
-                "frame draw {} vs {:08x} ps {:08x} prim {} count {} source {} major {} vgt {:08X?} ib {:08X} surface {:08X} color {:08X} depth {:08X} blend {:08X} mode {:08X} depthcontrol {:08X} mask {:08X} window {:08X} t0 {:08X} vport {:?} vte {:08X} clip {:08X} sc_mode {:08X} poly_offset {:?}",
+                "frame draw {} vs {:08x} ps {:08x} prim {} count {} source {} major {} vgt {:08X?} ib {:08X} surface {:08X} color {:08X} depth {:08X} blend {:08X} mode {:08X} depthcontrol {:08X} mask {:08X} window {:08X} t0 {:08X} vport {:?} vte {:08X} clip {:08X} sc_mode {:08X} poly_offset {:?} stencil {:08X} {:08X} depth_clear {:08X} fetch {:08X?} const windows {:08X} {:08X} ps c0-5 {:?} window scissor {:08X}-{:08X} screen scissor {:08X}-{:08X}",
                 self.draws,
                 draw.vertex_hash >> 32,
                 draw.pixel_hash >> 32,
@@ -5771,6 +6143,17 @@ impl Renderer for VulkanRenderer {
                 // PA_SU_SC_MODE_CNTL and PA_SU_POLY_OFFSET_FRONT/BACK_SCALE/OFFSET (a2xx rnndb)
                 r.get(reg::PA_SU_SC_MODE_CNTL),
                 (0x2380..0x2384).map(|i| f32::from_bits(r.get(i))).collect::<Vec<_>>(),
+                r.get(RB_STENCILREFMASK),
+                r.get(RB_STENCILREFMASK_BF),
+                r.get(RB_DEPTH_CLEAR),
+                (0..42).map(|i| r.get(reg::FETCH_CONSTANTS + i)).collect::<Vec<_>>(),
+                r.get(SQ_VS_CONST),
+                r.get(SQ_PS_CONST),
+                (0..24).map(|i| f32::from_bits(r.get(reg::FLOAT_CONSTANTS + shader::STAGE_CONSTANTS * 4 + i))).collect::<Vec<_>>(),
+                r.get(reg::PA_SC_WINDOW_SCISSOR_TL),
+                r.get(reg::PA_SC_WINDOW_SCISSOR_BR),
+                r.get(0x200E),
+                r.get(0x200F),
             );
         }
         match bus.registers().get(reg::RB_MODECONTROL) & 7 {
@@ -5790,6 +6173,9 @@ impl Renderer for VulkanRenderer {
                 let clear_like = draw.primitive() == primitive::RECTANGLE_LIST
                     && bus.registers().get(PA_CL_CLIP_CNTL) & CLIP_DISABLE != 0;
                 if shared && clear_like && result.is_ok() {
+                    if self.depth_as_color(bus)? {
+                        return Ok(());
+                    }
                     self.ignored_note("depth-only draw over its colour target: colour cleared");
                     return self.clear_color_target(bus);
                 }
@@ -5849,24 +6235,25 @@ impl Renderer for VulkanRenderer {
 
     fn latest_frame_into(&mut self, rgba: &mut Vec<u8>) -> Option<(u32, u32)> {
         self.poll();
-        let (buffer, width, height) = self.shown.as_ref()?;
-        let (width, height) = (*width, *height);
+        let (buffer, width, height, format) = self.shown.as_ref()?;
+        let (width, height, format) = (*width, *height, *format);
         let mapped = buffer.mapped?;
-        let size = (width * height * 4) as usize;
-        rgba.clear();
+        let size = (width * height * texel_bytes(format)) as usize;
         // SAFETY: the buffer holds the frame a finished submission copied there
-        rgba.extend_from_slice(unsafe { std::slice::from_raw_parts(mapped, size) });
+        let texels = unsafe { std::slice::from_raw_parts(mapped, size) };
+        rgba.clear();
+        match format {
+            vk::Format::R8G8B8A8_UNORM => rgba.extend_from_slice(texels),
+            other => rgba.extend(rgba8(other, texels.to_vec(), 1.0)),
+        }
         Some((width, height))
     }
 
     fn latest_frame(&mut self) -> Option<(u32, u32, Vec<u8>)> {
         self.poll();
-        let (buffer, width, height) = self.shown.as_ref()?;
-        let (width, height) = (*width, *height);
-        let mapped = buffer.mapped?;
-        let size = (width * height * 4) as usize;
-        // SAFETY: the buffer holds the frame a finished submission copied there
-        Some((width, height, unsafe { std::slice::from_raw_parts(mapped, size) }.to_vec()))
+        let mut rgba = Vec::new();
+        let (width, height) = self.latest_frame_into(&mut rgba)?;
+        Some((width, height, rgba))
     }
 
     fn capture(&mut self, address: u32) -> Option<(u32, u32, Vec<u8>)> {
@@ -5989,8 +6376,10 @@ impl Drop for VulkanRenderer {
                 self.context.vk().destroy_query_pool(slot.query_pool, None);
             }
         }
+        self.print_trace();
         self.context.destroy_buffer(&self.vertex_cache_buffer);
-        if let Some((buffer, _, _)) = self.shown.take() {
+        self.context.destroy_buffer(&self.trace_buffer);
+        if let Some((buffer, ..)) = self.shown.take() {
             self.context.destroy_buffer(&buffer);
         }
         for buffer in std::mem::take(&mut self.buffer_pool) {
@@ -6039,6 +6428,13 @@ impl Drop for VulkanRenderer {
             self.context.destroy_image(&cube.image);
         }
         self.copier.destroy(self.context.vk());
+        self.depth_color.destroy(self.context.vk());
+        for views in self.depth_views.values() {
+            for &view in views {
+                // SAFETY: the GPU is idle
+                unsafe { self.context.vk().destroy_image_view(view, None) };
+            }
+        }
         for texture in self.textures.values() {
             self.context.destroy_image(&texture.image);
         }

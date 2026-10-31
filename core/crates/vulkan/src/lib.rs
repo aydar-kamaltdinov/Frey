@@ -8,6 +8,7 @@
 
 pub mod context;
 pub mod copy;
+pub mod depth_color;
 pub mod device;
 #[cfg(target_os = "android")]
 pub mod driver;

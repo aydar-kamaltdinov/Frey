@@ -76,5 +76,11 @@ object NativeCore {
     /** A RenderDoc capture of the next whole frame; false unless started from RenderDoc. */
     external fun captureFrame(session: Long): Boolean
 
+    /** The sign-in prompt the game waits on (it opened the sign-in UI): its id, 0 when none. */
+    external fun signinPrompt(session: Long): Long
+
+    /** The answer to sign-in prompt [id]: the new profile's [name], null when cancelled. */
+    external fun answerSignin(session: Long, id: Long, name: String?)
+
     external fun closeSession(session: Long)
 }

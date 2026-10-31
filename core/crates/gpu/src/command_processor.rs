@@ -751,6 +751,15 @@ impl CommandProcessor {
                         let first = base + (target & CONSTANT_OFFSET_MASK);
                         let values: Vec<u32> =
                             (0..count).map(|word| bus.read_physical(address + 4 * word)).collect();
+                        // Debugging (env FREY_TRACE_REGISTER): where in memory that register came from
+                        if let Some(register) = trace_register().filter(|&r| r >= first && r < first + count) {
+                            eprintln!(
+                                "trace register {register:04X} = {:08X} (SET_SHADER_CONSTANTS from {:08X} x{count}) draws {}",
+                                values[(register - first) as usize],
+                                address + 4 * (register - first),
+                                self.statistics.draws
+                            );
+                        }
                         self.write_registers(bus, first, &values, false);
                     }
                     None => self.warn(format!("pm4: SET_SHADER_CONSTANTS type {kind}")),

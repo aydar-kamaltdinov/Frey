@@ -92,6 +92,8 @@ impl Session {
     pub fn open(path: &Path) -> Result<Self, String> {
         let (xex, disc) = load(path)?;
         let mut system = System::load(&xex, disc).map_err(|e| format!("load: {e:?}"))?;
+        // The app shows sign-in prompts (a name field with the system keyboard)
+        system.kernel.profiles.signin.lock().unwrap_or_else(|poison| poison.into_inner()).host = true;
         let renderer = frey_vulkan::renderer::VulkanRenderer::new()?;
         let name = renderer.device_name().to_string();
         system.kernel.graphics.processor().renderer = Some(Box::new(renderer));
@@ -132,6 +134,11 @@ impl Session {
     /// Where the app puts the controller state, from any thread.
     pub fn controls(&self) -> Arc<Mutex<Controls>> {
         self.controls.clone()
+    }
+
+    /// The sign-in prompt the app answers, from any thread.
+    pub fn signin(&self) -> Arc<Mutex<frey_system::kernel::profiles::SigninExchange>> {
+        self.system.kernel.profiles.signin.clone()
     }
 
     /// The presented-frame counter, for the FPS counter on the UI thread.

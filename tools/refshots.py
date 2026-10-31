@@ -374,6 +374,8 @@ def main():
     footage.add_argument("--seconds", type=int, default=90)
     footage.add_argument("--device", default=DEFAULT_DEVICE)
     footage.add_argument("--game-title", default=DEFAULT_GAME_TITLE)
+    footage.add_argument("--tile", type=lambda text: tuple(map(int, text.split(","))),
+                         help="X,Y of the game's tile, tapped after a few seconds instead of finding it")
     both = commands.add_parser("compare")
     both.add_argument("reference")
     both.add_argument("frey")

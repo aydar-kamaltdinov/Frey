@@ -10,8 +10,9 @@ use ash::vk;
 
 const VERTEX_SPIRV: &[u8] = include_bytes!("copy/copy.vert.spv");
 const FRAGMENT_SPIRV: &[u8] = include_bytes!("copy/copy.frag.spv");
-/// The fragment shader's push constant: the source origin minus the destination origin
-const PUSH_BYTES: u32 = 8;
+/// The fragment shader's push constant: the source origin minus the destination origin, and
+/// the colour scale (a resolve's exponent bias; 1 otherwise)
+const PUSH_BYTES: u32 = 12;
 /// Destination formats (resolve outputs): 8:8:8:8 and 16:16:16:16 float, one pipeline each
 pub const FORMATS: [vk::Format; 6] = [
     vk::Format::R8G8B8A8_UNORM,
@@ -163,7 +164,7 @@ impl CopyPipeline {
 
     /// Records the copy of the source behind `set` into `target` (a COLOR_ATTACHMENT_OPTIMAL
     /// view of `format`, one of `FORMATS`): the destination rectangle `area` gets the texels from `area`'s origin moved by
-    /// `delta` (source origin minus destination origin). Outside any rendering pass; binds its
+    /// `delta` (source origin minus destination origin), RGB times `scale`. Outside any rendering pass; binds its
     /// own pipeline and set (the caller rebinds its own afterwards).
     pub fn record(
         &self,
@@ -174,6 +175,7 @@ impl CopyPipeline {
         format: vk::Format,
         area: vk::Rect2D,
         delta: [i32; 2],
+        scale: f32,
     ) {
         let pipeline = FORMATS
             .iter()
@@ -184,7 +186,8 @@ impl CopyPipeline {
             .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
             .load_op(vk::AttachmentLoadOp::LOAD)
             .store_op(vk::AttachmentStoreOp::STORE)];
-        let push: Vec<u8> = delta.iter().flat_map(|value| value.to_le_bytes()).collect();
+        let mut push: Vec<u8> = delta.iter().flat_map(|value| value.to_le_bytes()).collect();
+        push.extend_from_slice(&scale.to_le_bytes());
         // SAFETY: recording into a command buffer being recorded, outside rendering
         unsafe {
             device.cmd_begin_rendering(

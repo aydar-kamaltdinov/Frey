@@ -800,9 +800,14 @@ fn normshort2(word: u32) -> [u32; 4] {
 /// - 3 (FLOAT16_2) and 5 (FLOAT16_4): 82592358 / 8263480C feed plain floats (a float read
 ///   from memory, no bias) and read 16-bit halves back, so a field is the float as IEEE half
 ///   (unconfirmed: whether Xenos halves keep infinities and NaNs);
-/// - 1 (NORMSHORT2): by analogy with 4, not seen yet.
+/// - 1 (NORMSHORT2): by analogy with 4, not seen yet;
+/// - 2 (NORMPACKED32): Forza Horizon 2 82F05058 feeds `3.0 + n * 2^-22` with scales
+///   (-511, -511, -511, -3) (constant 82249410), so x, y and z are signed 10-bit fields and w
+///   a 2-bit one; the word goes into a vertex buffer, so the fields sit as the GPU's 2:10:10:10
+///   vertex format reads them, x in the low bits (unconfirmed: the order).
 const VPKD3D_D3DCOLOR: u32 = 0;
 const VPKD3D_NORMSHORT2: u32 = 1;
+const VPKD3D_NORMPACKED32: u32 = 2;
 const VPKD3D_FLOAT16_2: u32 = 3;
 const VPKD3D_NORMSHORT4: u32 = 4;
 const VPKD3D_FLOAT16_4: u32 = 5;
@@ -881,6 +886,10 @@ pub fn vpkd3d128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
             vec![byte(w) << 24 | byte(x) << 16 | byte(y) << 8 | byte(z)]
         }
         VPKD3D_NORMSHORT2 => vec![short_pair(x, y)],
+        VPKD3D_NORMPACKED32 => {
+            let ten = |word| biased_field(word, -511, 511) & 0x3FF;
+            vec![biased_field(w, 0, 3) << 30 | ten(z) << 20 | ten(y) << 10 | ten(x)]
+        }
         VPKD3D_FLOAT16_2 => vec![half_pair(x, y)],
         VPKD3D_NORMSHORT4 => vec![short_pair(x, y), short_pair(z, w)],
         VPKD3D_FLOAT16_4 => vec![half_pair(x, y), half_pair(z, w)],

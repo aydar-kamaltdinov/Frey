@@ -41,6 +41,7 @@ pub mod op {
     pub const LOAD: u16 = 61;
     pub const STORE: u16 = 62;
     pub const ACCESS_CHAIN: u16 = 65;
+    pub const ATOMIC_I_ADD: u16 = 234;
     pub const DECORATE: u16 = 71;
     pub const MEMBER_DECORATE: u16 = 72;
     pub const VECTOR_SHUFFLE: u16 = 79;

@@ -73,6 +73,10 @@ fn export_comment(text: &mut String, stage: Stage, index: u32) {
 
 fn alu(text: &mut String, alu: Alu, stage: Stage, serialize: bool) {
     let (name, sources) = VECTOR_OPCODES[alu.vector_opcode() as usize];
+    // Debugging (env FREY_DISASM_RAW): the instruction's three words
+    if std::env::var("FREY_DISASM_RAW").is_ok() {
+        let _ = write!(text, "\t\t[{:08X} {:08X} {:08X}]\n", alu.0.bits(0, 32), alu.0.bits(32, 32), alu.0.bits(64, 32));
+    }
     let _ = write!(
         text,
         "\t   {}ALU:\t{name}",
@@ -109,9 +113,10 @@ fn alu(text: &mut String, alu: Alu, stage: Stage, serialize: bool) {
         export_comment(text, stage, alu.vector_dest());
     }
     text.push('\n');
-    // Predicate and kill ops write no register but act: listed with an empty mask too
-    let acts = (27..=39).contains(&alu.scalar_opcode());
-    if alu.scalar_write_mask() != 0 || alu.vector_write_mask() == 0 || acts {
+    // Every scalar operation but none (opcode 63) is listed, with an empty mask too: it still
+    // sets PS for a following *_PREV (predicate and kill ops act besides)
+    const SCALAR_NONE: u32 = 63;
+    if alu.scalar_opcode() != SCALAR_NONE {
         let _ = write!(
             text,
             "\t\t    \t{}\t",
@@ -137,6 +142,18 @@ fn alu(text: &mut String, alu: Alu, stage: Stage, serialize: bool) {
                 operands.register,
                 CHANNELS[operands.register_channel as usize]
             );
+            // Debugging (env FREY_DISASM_RAW): the raw source-3 fields the operands come from
+            if std::env::var("FREY_DISASM_RAW").is_ok() {
+                let src3 = alu.source(3);
+                let _ = write!(
+                    text,
+                    "  [op {} sel {} swz {:08b} idx {}]",
+                    alu.scalar_opcode(),
+                    alu.0.bit(64 + 29) as u32,
+                    src3.swizzle,
+                    src3.index
+                );
+            }
         } else {
             source(text, alu.source(3));
         }

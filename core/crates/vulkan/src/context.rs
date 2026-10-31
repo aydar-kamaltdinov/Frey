@@ -426,8 +426,14 @@ impl Context {
                 layout,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
             );
+            // A depth/stencil image: its depth
+            let aspect = if image.aspect.contains(vk::ImageAspectFlags::DEPTH) {
+                vk::ImageAspectFlags::DEPTH
+            } else {
+                image.aspect
+            };
             let region = vk::BufferImageCopy::default()
-                .image_subresource(layers(image.aspect))
+                .image_subresource(layers(aspect))
                 .image_extent(vk::Extent3D {
                     width: image.width,
                     height: image.height,

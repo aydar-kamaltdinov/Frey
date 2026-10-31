@@ -274,8 +274,11 @@ impl Alu {
     /// their operands; the encoding is derived from NFS MW's shaders:
     /// - the constant is c[src3 byte] (also when src3's select bit is set), its channel the
     ///   swizzle's W slot, negated by src3's negate bit;
-    /// - the register is (opcode bit 0) | (swizzle Y bits << 1) | (src3 select << 2) |
-    ///   (swizzle Z bits << 3), its channel the swizzle's X bits.
+    /// - the register is (opcode bit 0) | (src3 select << 1) | (swizzle Y bits << 2) |
+    ///   (swizzle Z bits << 4), its channel the swizzle's X bits. Bits 1 and 2 were the other
+    ///   way round (NFS MW's shaders did not tell them apart): Gears of War's lightmap shader
+    ///   scales its three lightmaps R0, R5 and R2 by C5, C4 and C3, and read R0, R3 and R4
+    ///   (view vectors lit its walls teal)
     pub fn constant_scalar_operands(self) -> ConstantScalarOperands {
         let source = self.source(3);
         let swizzle = source.swizzle;
@@ -285,9 +288,9 @@ impl Alu {
             constant_channel: ((swizzle >> 6) + 3) & 3,
             negate: source.negate,
             register: (self.scalar_opcode() & 1)
-                | ((swizzle >> 2) & 3) << 1
-                | select << 2
-                | ((swizzle >> 4) & 3) << 3,
+                | select << 1
+                | ((swizzle >> 2) & 3) << 2
+                | ((swizzle >> 4) & 3) << 4,
             register_channel: swizzle & 3,
         }
     }
@@ -496,6 +499,18 @@ impl Fetch {
     /// Sample location: true at the pixel center, false at the centroid
     pub fn texture_sample_center(self) -> bool {
         self.0.bit(64 + 1)
+    }
+    /// USE_REG_LOD: the LOD a TEX_SET_TEX_LOD put in a register instead of the computed one
+    pub fn texture_register_lod(self) -> bool {
+        self.0.bit(32 + 29)
+    }
+    /// USE_REG_GRADIENTS: gradients set by TEX_SET_GRADIENTS_H/V instead of the computed ones
+    pub fn texture_register_gradients(self) -> bool {
+        self.0.bit(64)
+    }
+    /// LOD_BIAS: 7 bits added to the LOD (0: none)
+    pub fn texture_lod_bias(self) -> u32 {
+        self.0.bits(64 + 2, 7)
     }
     /// Texel offsets x, y, z added to the coordinates: 5-bit signed, in half texels
     pub fn texture_offsets(self) -> [i32; 3] {

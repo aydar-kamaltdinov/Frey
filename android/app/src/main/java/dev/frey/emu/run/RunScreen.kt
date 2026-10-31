@@ -133,6 +133,8 @@ fun RunScreen(path: String, onBack: () -> Unit) {
     var showTouchControls by remember { mutableStateOf(!GamepadInput.hasGamepad()) }
     val focus = remember { FocusRequester() }
     val view = LocalView.current
+    // The sign-in prompt the game waits on (0: none)
+    var signinPrompt by remember { mutableStateOf(0L) }
 
     // Joystick axes arrive as generic motion events on the view
     DisposableEffect(view) {
@@ -200,6 +202,7 @@ fun RunScreen(path: String, onBack: () -> Unit) {
             withFrameNanos { }
             if (session != handle) break
             controller.applyTo(handle)
+            signinPrompt = NativeCore.signinPrompt(handle)
             val count = NativeCore.framesPresented(handle)
             if (count > 0) presented = true
             val now = System.nanoTime()
@@ -241,6 +244,17 @@ fun RunScreen(path: String, onBack: () -> Unit) {
                 }
             },
         )
+    }
+
+    if (signinPrompt != 0L && session != 0L) {
+        val handle = session
+        val id = signinPrompt
+        ProfileDialog(id) { name ->
+            NativeCore.answerSignin(handle, id, name)
+            signinPrompt = 0L
+            // The game takes the controller again
+            focus.requestFocus()
+        }
     }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {

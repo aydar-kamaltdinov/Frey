@@ -4,7 +4,8 @@
 //! - Layout: Mesa freedreno `instr-a2xx.h` (`frey_gpu::shader::ucode`).
 //! - ALU: a vector and a scalar operation per instruction, both reading their sources before
 //!   either writes. 3-source vector ops: `src1 * src2 + src3` (MULADD; Mesa's listings of NFS
-//!   blur shaders accumulate this way), conditionals compare src1 with 0 (assumption). Scalar
+//!   blur shaders accumulate this way), conditionals compare src1 with 0: CNDE/CNDGTE/CNDGT =
+//!   (src1 cmp 0) ? src2 : src3 (Mesa `ir2_nir.c` lays fcsel and fsign out so). Scalar
 //!   operations read the swizzled src3: one operand from W, two from Z and W (Mesa
 //!   `ir2_assemble.c`: "hardware seems to take from W" / "from ZW"); `PREV` is the previous
 //!   scalar result.
@@ -34,6 +35,16 @@ pub const BINDING_CONSTANTS: u32 = 0;
 pub const BINDING_VERTICES: u32 = 1;
 /// Set 0: the renderer's vertex buffer cache, words kept across submissions
 pub const BINDING_VERTEX_CACHE: u32 = 2;
+/// Debugging (`FREY_PS_TRACE`, `FREY_VS_TRACE`): the trace buffer, { uint count; uint words[] },
+/// set 0
+pub const BINDING_TRACE: u32 = 3;
+/// Trace records: header (instruction address << 8 | register, `TRACE_EXPORT` + n for export
+/// n), the invocation (vertex index; 0 for the pixel), then the value's 4 floats
+pub const TRACE_RECORD_WORDS: u32 = 6;
+/// Trace header register of an export (`TRACE_RECORD_WORDS`)
+pub const TRACE_EXPORT: u32 = 0x80;
+/// Words of the trace buffer (records stop before its end)
+pub const TRACE_WORDS: u32 = 1 << 20;
 /// A push-constant slot base with this bit reads the vertex cache (the rest is its word
 /// offset there), without it the upload buffer
 pub const SLOT_IN_CACHE: u32 = 1 << 31;
@@ -209,10 +220,22 @@ pub struct Translated {
     pub constants: u32,
     /// VS: exports to memory (`MEMEXPORT_SLOT`)
     pub memexport: bool,
+    /// What the translation leaves out or approximates (instructions, instruction fields), for
+    /// the renderer's report
+    pub notes: Vec<&'static str>,
 }
 
 /// `Translated::vertex_words` of a slot read at indices the shader computed
 pub const WHOLE_BUFFER: u32 = u32::MAX;
+
+/// Debugging: a traced shader's buffer, gl_FragCoord (pixel shaders) and the traced pixel or
+/// vertex range (`Builder::declare_trace`)
+#[derive(Clone, Copy)]
+struct Trace {
+    buffer: Id,
+    coord: Option<Id>,
+    wanted: [u32; 2],
+}
 
 /// Texture fetch instruction filter: point sampling (`Fetch::texture_filters`)
 const FILTER_POINT: u32 = 0;
@@ -451,6 +474,8 @@ fn emit_clauses(
                         } else {
                             builder.alu(Alu(slot))?;
                         }
+                        builder.show_snapshot_after(address as u32);
+                        builder.trace_after(address as u32, slot, sequence & 1 != 0);
                         sequence >>= 2;
                     }
                     Ok(())
@@ -557,6 +582,8 @@ struct Builder {
     loop_index: i32,
     /// Instructions emitted so far, unrolled copies included (`MAX_EMITTED_INSTRUCTIONS`)
     emitted_instructions: u32,
+    /// `Translated::notes`
+    notes: Vec<&'static str>,
     /// The address register a0 (MOVA*, relative constant addressing)
     address: Id,
     /// The control flow clause execution resumes at (`emit_clauses`); used when the shader
@@ -574,12 +601,17 @@ struct Builder {
     cubes: u32,
     raw_position: Id,
     raw_point_size: Id,
+    /// Debugging (`FREY_PS_SHOW_AT`): the shown register as it was after that instruction
+    show_snapshot: Id,
+    show_snapshot_taken: bool,
     /// The fragment depth output (FragDepth), made when the pixel shader exports depth
     frag_depth: Option<Id>,
     constants: Id,
     vertices: Id,
     /// The vertex cache buffer (`BINDING_VERTEX_CACHE`)
     vertex_cache: Id,
+    /// Debugging (`FREY_PS_TRACE`, `FREY_VS_TRACE`): what is traced (`declare_trace`)
+    trace: Option<Trace>,
     /// eA (a Private vec4; 0 until a memory export is seen)
     memexport_address: Id,
     /// A memory export was written
@@ -632,6 +664,7 @@ impl Builder {
         let skip = m.id();
         let raw_position = m.id();
         let raw_point_size = m.id();
+        let show_snapshot = m.id();
         // Constants: uniform block { vec4 c[512] }
         let array = m.array(vec4, UNIFORM_VECTORS);
         m.decorate(array, value::DECORATION_ARRAY_STRIDE, &[16]);
@@ -665,6 +698,8 @@ impl Builder {
             cubes: 0,
             raw_position,
             raw_point_size,
+            show_snapshot,
+            show_snapshot_taken: false,
             frag_depth: None,
             constants,
             vertices: 0,
@@ -677,9 +712,11 @@ impl Builder {
             inputs: Vec::new(),
             // SPIR-V 1.0: the entry point lists inputs and outputs only
             interface: Vec::new(),
+            trace: None,
             samplers: Vec::new(),
             loop_index: 0,
             emitted_instructions: 0,
+            notes: Vec::new(),
             memexport_address: 0,
             memexport: false,
             vertex_slots: Vec::new(),
@@ -740,6 +777,8 @@ impl Builder {
                     &[value::BUILT_IN_VERTEX_INDEX],
                 );
                 self.interface.push(self.vertex_index);
+                let input = self.m.pointer(value::STORAGE_INPUT, vec4);
+                self.declare_trace(input);
                 // Vertex words: buffer block { uint words[] } (SPIR-V 1.0 storage buffer)
                 let runtime = self.m.runtime_array(self.uint);
                 self.m
@@ -788,6 +827,7 @@ impl Builder {
                     self.interface.push(variable);
                 }
                 let input = self.m.pointer(value::STORAGE_INPUT, vec4);
+                self.declare_trace(input);
                 for location in 0..INTERPOLANTS {
                     if interpolants & (1 << location) == 0 {
                         continue;
@@ -1274,13 +1314,26 @@ impl Builder {
         } else {
             self.scalar_operation(scalar_opcode, src3.expect("scalar source"))?
         };
+        // An export's channels both units write get 1.0: D3D's full-screen passes write position
+        // w this way (vector .x_w, scalar .y_w). Gears of War restores its scene depth with such
+        // a rectangle; as either result, w was ±1 and the rectangle clipped away, so its lights
+        // shone through characters onto the floor behind
+        let both_write = if alu.export() && vector_active && scalar_active {
+            alu.vector_write_mask() & alu.scalar_write_mask()
+        } else {
+            0
+        };
+        if both_write != 0 {
+            let one = self.vconst([1.0; 4]);
+            self.write(vector_dest, both_write, true, one)?;
+        }
         if let Some(mut result) = vector {
             if alu.vector_clamp() {
                 let (zero, one) = (self.vconst([0.0; 4]), self.vconst([1.0; 4]));
                 let vec4 = self.vec4;
                 result = self.glsl(vec4, glsl::F_CLAMP, &[result, zero, one]);
             }
-            self.write(vector_dest, alu.vector_write_mask(), alu.export(), result)?;
+            self.write(vector_dest, alu.vector_write_mask() & !both_write, alu.export(), result)?;
         }
         if let Some(mut result) = scalar {
             if alu.scalar_clamp() {
@@ -1298,7 +1351,7 @@ impl Builder {
             let dest = if alu.export() { vector_dest } else { scalar_dest };
             self.write(
                 dest,
-                alu.scalar_write_mask(),
+                alu.scalar_write_mask() & !both_write,
                 alu.export(),
                 splat,
             )?;
@@ -1651,7 +1704,7 @@ impl Builder {
 
     fn fetch_body(&mut self, fetch: Fetch) -> Result<(), String> {
         match fetch.opcode() {
-            // Mips are not uploaded: every sample reads level 0, so a set LOD changes nothing
+            // Its LOD is only read by fetches with USE_REG_LOD (`texture_fetch` notes those)
             FETCH_SET_TEXTURE_LOD => Ok(()),
             FETCH_VERTEX => self.vertex_fetch(fetch),
             FETCH_TEXTURE => self.texture_fetch(fetch, false),
@@ -1859,6 +1912,15 @@ impl Builder {
     fn texture_fetch(&mut self, fetch: Fetch, weights: bool) -> Result<(), String> {
         let vertex = self.stage == Stage::Vertex;
         let constant = fetch.texture_constant();
+        if fetch.texture_register_lod() {
+            self.note("texture fetch with USE_REG_LOD: the LOD set by TEX_SET_TEX_LOD ignored");
+        }
+        if fetch.texture_register_gradients() {
+            self.note("texture fetch with USE_REG_GRADIENTS: the set gradients ignored");
+        }
+        if fetch.texture_lod_bias() != 0 {
+            self.note("texture fetch LOD_BIAS ignored");
+        }
         if vertex && (self.cubes | self.volumes) & (1 << constant) != 0 {
             return Err("cube or 3D texture fetch in a vertex shader".into());
         }
@@ -2091,6 +2153,7 @@ impl Builder {
             self.raw_position,
             self.raw_point_size,
         );
+        let show_snapshot = self.show_snapshot;
         let mut m = self.m;
         m.code(
             op::FUNCTION,
@@ -2120,6 +2183,7 @@ impl Builder {
             op::VARIABLE,
             &[vec4_pointer, raw_point_size, value::STORAGE_FUNCTION],
         );
+        m.code(op::VARIABLE, &[vec4_pointer, show_snapshot, value::STORAGE_FUNCTION]);
         for (opcode, operands) in prologue.iter().chain(&body).chain(&epilogue) {
             m.code(*opcode, operands);
         }
@@ -2137,6 +2201,14 @@ impl Builder {
             interpolants: self.interpolants_written,
             colors: self.colors_written,
             constants: self.constants_read,
+            notes: self.notes,
+        }
+    }
+
+    /// Notes something the translation leaves out (`Translated::notes`), once a shader
+    fn note(&mut self, what: &'static str) {
+        if !self.notes.contains(&what) {
+            self.notes.push(what);
         }
     }
 
@@ -2250,6 +2322,171 @@ impl Builder {
     /// Debugging (env FREY_PS_SHOW=r<n> or c<n>, FREY_PS_SHOW_SCALE, default 1/16,
     /// FREY_PS_SHOW_HASH=<hash prefix>): that pixel shader writes that register or constant, scaled, as color 0 (alpha 1), to see
     /// which term of a shader's result is off.
+    /// Debugging (`FREY_PS_SHOW_AT=<instruction address>`): keeps the shown register or
+    /// constant as it is after that instruction (where it runs), for `show_register`
+    fn show_snapshot_after(&mut self, address: u32) {
+        let at = std::env::var("FREY_PS_SHOW_AT").ok().and_then(|text| {
+            let text = text.trim_start_matches("0x");
+            u32::from_str_radix(text, 16).ok()
+        });
+        if self.stage != Stage::Pixel || at != Some(address) || !SHOW_THIS.with(|show| show.get()) {
+            return;
+        }
+        let Some(value) = self.shown_value() else { return };
+        self.code(op::STORE, &[self.show_snapshot, value]);
+        self.show_snapshot_taken = true;
+    }
+
+    /// Debugging (`FREY_PS_TRACE`): the trace buffer and gl_FragCoord, in the shader FREY_PS_SHOW_HASH
+    /// names
+    /// Pixel shaders (`input_vec4` the input vec4 pointer type): FREY_PS_TRACE=<x>,<y> traces
+    /// that pixel; vertex shaders: FREY_VS_TRACE=<first vertex>,<count> those vertices. Only the
+    /// shader FREY_PS_SHOW_HASH names
+    fn declare_trace(&mut self, input_vec4: Id) {
+        let pair = |name: &str| {
+            let text = std::env::var(name).ok()?;
+            let (a, b) = text.split_once(',')?;
+            Some([a.trim().parse::<u32>().ok()?, b.trim().parse::<u32>().ok()?])
+        };
+        let wanted = match self.stage {
+            Stage::Pixel => pair("FREY_PS_TRACE"),
+            Stage::Vertex => pair("FREY_VS_TRACE"),
+        };
+        let Some(wanted) = wanted.filter(|_| SHOW_THIS.with(|show| show.get())) else { return };
+        let runtime = self.m.runtime_array(self.uint);
+        self.m.decorate(runtime, value::DECORATION_ARRAY_STRIDE, &[4]);
+        let block = self.m.structure(&[runtime]);
+        self.m.decorate(block, value::DECORATION_BUFFER_BLOCK, &[]);
+        self.m.member_decorate(block, 0, value::DECORATION_OFFSET, &[0]);
+        let pointer = self.m.pointer(value::STORAGE_UNIFORM, block);
+        let buffer = self.m.global(pointer, value::STORAGE_UNIFORM);
+        self.m.decorate(buffer, value::DECORATION_DESCRIPTOR_SET, &[0]);
+        self.m.decorate(buffer, value::DECORATION_BINDING, &[BINDING_TRACE]);
+        let coord = (self.stage == Stage::Pixel).then(|| {
+            let coord = self.m.global(input_vec4, value::STORAGE_INPUT);
+            self.m.decorate(coord, value::DECORATION_BUILT_IN, &[value::BUILT_IN_FRAG_COORD]);
+            self.interface.push(coord);
+            coord
+        });
+        self.trace = Some(Trace { buffer, coord, wanted });
+    }
+
+    /// Whether this invocation is traced (`declare_trace`), and its invocation word
+    fn traced_here(&mut self, trace: Trace) -> (Id, Id) {
+        let (uint, int, boolean, vec4) = (self.uint, self.int, self.boolean, self.vec4);
+        let [a, b] = trace.wanted;
+        match trace.coord {
+            Some(coord) => {
+                let position = self.compute(op::LOAD, vec4, &[coord]);
+                let (px, py) = (self.component(position, 0), self.component(position, 1));
+                let (wx, wy) = (self.fconst(a as f32 + 0.5), self.fconst(b as f32 + 0.5));
+                let at_x = self.compute(op::F_ORD_EQUAL, boolean, &[px, wx]);
+                let at_y = self.compute(op::F_ORD_EQUAL, boolean, &[py, wy]);
+                (self.compute(op::LOGICAL_AND, boolean, &[at_x, at_y]), self.m.uint_constant(0))
+            }
+            None => {
+                let vertex = self.compute(op::LOAD, int, &[self.vertex_index]);
+                let (first, end) = (self.m.int_constant(a as i32), self.m.int_constant(a.saturating_add(b) as i32));
+                let above = self.compute(op::S_GREATER_THAN_EQUAL, boolean, &[vertex, first]);
+                let below = self.compute(op::S_LESS_THAN, boolean, &[vertex, end]);
+                let inside = self.compute(op::LOGICAL_AND, boolean, &[above, below]);
+                (inside, self.compute(op::BITCAST, uint, &[vertex]))
+            }
+        }
+    }
+
+    /// Debugging (`FREY_PS_TRACE`): at the traced pixel, records the registers the instruction in
+    /// `slot` (a fetch or an ALU instruction at `address`) wrote
+    fn trace_after(&mut self, address: u32, slot: Slot, fetch: bool) {
+        let Some(trace) = self.trace else { return };
+        // (header register, value variable or register)
+        let mut written: Vec<(u32, Option<Id>, u32)> = Vec::new();
+        // FREY_VS_TRACE_EXPORTS: only the exports (position, interpolants) of each vertex
+        let exports_only = self.stage == Stage::Vertex && std::env::var("FREY_VS_TRACE_EXPORTS").is_ok();
+        if exports_only && (fetch || !Alu(slot).export()) {
+            return;
+        }
+        if fetch {
+            written.push((Fetch(slot).dest_register(), None, Fetch(slot).dest_register()));
+        } else {
+            let alu = Alu(slot);
+            if alu.export() {
+                // Vertex exports: the position (62) and interpolants as written
+                let dest = alu.vector_dest();
+                let variable = match dest {
+                    62 => Some(self.raw_position),
+                    n if (n as usize) < self.outputs.len() && self.stage == Stage::Vertex => Some(self.outputs[n as usize]),
+                    _ => None,
+                };
+                if let Some(variable) = variable {
+                    written.push((TRACE_EXPORT + dest, Some(variable), 0));
+                }
+            } else {
+                if alu.vector_write_mask() != 0 {
+                    written.push((alu.vector_dest(), None, alu.vector_dest()));
+                }
+                if alu.scalar_write_mask() != 0 && alu.scalar_dest() != alu.vector_dest() || (alu.scalar_write_mask() != 0 && alu.vector_write_mask() == 0) {
+                    written.push((alu.scalar_dest(), None, alu.scalar_dest()));
+                }
+            }
+        }
+        if written.is_empty() {
+            return;
+        }
+        let (uint, vec4) = (self.uint, self.vec4);
+        let (here, invocation) = self.traced_here(trace);
+        let (then, merge) = (self.m.id(), self.m.id());
+        self.code(op::SELECTION_MERGE, &[merge, value::SELECTION_CONTROL_NONE]);
+        self.code(op::BRANCH_CONDITIONAL, &[here, then, merge]);
+        self.label(then);
+        let element = self.m.pointer(value::STORAGE_UNIFORM, uint);
+        let zero = self.m.int_constant(0);
+        let words = self.m.uint_constant(TRACE_RECORD_WORDS * written.len() as u32);
+        let count = self.compute(op::ACCESS_CHAIN, element, &[trace.buffer, zero, zero]);
+        let (device_scope, relaxed) = (self.m.uint_constant(1), self.m.uint_constant(0));
+        let first = self.compute(op::ATOMIC_I_ADD, uint, &[count, device_scope, relaxed, words]);
+        let uvec4 = self.m.vector(uint, 4);
+        for (index, &(header, variable, register)) in written.iter().enumerate() {
+            let value = match variable {
+                Some(variable) => self.compute(op::LOAD, vec4, &[variable]),
+                None => self.load_register(register),
+            };
+            let bits = self.compute(op::BITCAST, uvec4, &[value]);
+            let header = self.m.uint_constant(address << 8 | header);
+            let record: Vec<Id> = [header, invocation]
+                .into_iter()
+                .chain((0..4).map(|k| self.compute(op::COMPOSITE_EXTRACT, uint, &[bits, k])))
+                .collect();
+            for (k, word) in record.into_iter().enumerate() {
+                // Word 0 is the count: records from 1, within the buffer
+                let offset = self.m.uint_constant(1 + index as u32 * TRACE_RECORD_WORDS + k as u32);
+                let at = self.compute(op::I_ADD, uint, &[first, offset]);
+                let limit = self.m.uint_constant(TRACE_WORDS - 1);
+                let at = self.glsl(uint, glsl::U_MIN, &[at, limit]);
+                let pointer = self.compute(op::ACCESS_CHAIN, element, &[trace.buffer, zero, at]);
+                self.code(op::STORE, &[pointer, word]);
+            }
+        }
+        self.code(op::BRANCH, &[merge]);
+        self.label(merge);
+    }
+
+    /// The register (r<n>), constant (c<n>) or interpolant (i<n>) FREY_PS_SHOW names, now
+    fn shown_value(&mut self) -> Option<Id> {
+        let what = std::env::var("FREY_PS_SHOW").ok()?;
+        let name = what.split_once('.').map_or(what.as_str(), |(name, _)| name);
+        let index = name.get(1..)?.parse::<u32>().ok()?;
+        Some(if what.starts_with('c') {
+            self.load_constant(index)
+        } else if what.starts_with('i') {
+            let variable = self.inputs.iter().find(|(location, _)| *location == index).map(|i| i.1)?;
+            let vec4 = self.vec4;
+            self.compute(op::LOAD, vec4, &[variable])
+        } else {
+            self.load_register(index)
+        })
+    }
+
     fn show_register(&mut self) {
         let Ok(what) = std::env::var("FREY_PS_SHOW") else {
             return;
@@ -2265,27 +2502,43 @@ impl Builder {
             Some((name, c)) => (name, "xyzw".find(c).map(|i| i as u32)),
             None => (what.as_str(), None),
         };
-        let Ok(index) = name[1..].parse::<u32>() else {
-            return;
-        };
+        let _ = name;
         let scale: f32 = std::env::var("FREY_PS_SHOW_SCALE")
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(1.0 / 16.0);
-        // i<n>: the interpolant as it came in (registers are overwritten by then)
-        let input = self.inputs.iter().find(|(location, _)| *location == index).map(|i| i.1);
-        let value = if what.starts_with('c') {
-            self.load_constant(index)
-        } else if what.starts_with('i') {
-            let Some(variable) = input else { return };
+        // As it was after FREY_PS_SHOW_AT's instruction, or at the end
+        let value = if self.show_snapshot_taken {
             let vec4 = self.vec4;
-            self.compute(op::LOAD, vec4, &[variable])
+            self.compute(op::LOAD, vec4, &[self.show_snapshot])
         } else {
-            self.load_register(index)
+            let Some(value) = self.shown_value() else { return };
+            value
         };
-        let (vec4, float) = (self.vec4, self.float);
-        let factor = self.fconst(scale);
+        let (vec4, float, uint) = (self.vec4, self.float, self.uint);
         let one = self.fconst(1.0);
+        // FREY_PS_SHOW_BITS=1: one component's 32 bits, a byte a channel from the top (exact
+        // where the 8-bit target rounds values): bits = round(r·255) << 24 | g … | a
+        if std::env::var("FREY_PS_SHOW_BITS").is_ok_and(|v| v == "1") {
+            let single = self.component(value, component.unwrap_or(0));
+            let bits = self.compute(op::BITCAST, uint, &[single]);
+            let mask = self.m.uint_constant(0xFF);
+            let to_255 = self.fconst(1.0 / 255.0);
+            let bytes: Vec<Id> = [24u32, 16, 8, 0]
+                .iter()
+                .map(|&shift| {
+                    let shift = self.m.uint_constant(shift);
+                    let shifted = self.compute(op::SHIFT_RIGHT_LOGICAL, uint, &[bits, shift]);
+                    let byte = self.compute(op::BITWISE_AND, uint, &[shifted, mask]);
+                    let byte = self.compute(op::CONVERT_U_TO_F, float, &[byte]);
+                    self.compute(op::F_MUL, float, &[byte, to_255])
+                })
+                .collect();
+            let color = self.compute(op::COMPOSITE_CONSTRUCT, vec4, &bytes);
+            self.code(op::STORE, &[self.outputs[0], color]);
+            return;
+        }
+        let factor = self.fconst(scale);
         let value = match component {
             Some(c) => {
                 let one = self.component(value, c);
@@ -2299,7 +2552,6 @@ impl Builder {
             self.component(scaled, 1),
             self.component(scaled, 2),
         );
-        let _ = float;
         let color = self.compute(op::COMPOSITE_CONSTRUCT, vec4, &[x, y, z, one]);
         self.code(op::STORE, &[self.outputs[0], color]);
     }

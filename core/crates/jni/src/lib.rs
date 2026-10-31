@@ -92,6 +92,7 @@ struct Handle {
     presented: Arc<std::sync::atomic::AtomicU64>,
     capture: Arc<std::sync::atomic::AtomicBool>,
     controls: Arc<Mutex<frey_system::kernel::input::Controls>>,
+    signin: Arc<Mutex<frey_system::kernel::profiles::SigninExchange>>,
 }
 
 /// # Safety
@@ -194,12 +195,14 @@ pub extern "system" fn Java_dev_frey_emu_core_NativeCore_openSession(
             let presented = session.presented();
             let capture = session.capture_flag();
             let controls = session.controls();
+            let signin = session.signin();
             Box::into_raw(Box::new(Handle {
                 session,
                 display,
                 presented,
                 capture,
                 controls,
+                signin,
             })) as jlong
         }
         Err(message) => {
@@ -323,6 +326,40 @@ pub extern "system" fn Java_dev_frey_emu_core_NativeCore_captureFrame(
     let capture = unsafe { &(*(session as *const Handle)).capture };
     capture.store(true, std::sync::atomic::Ordering::Relaxed);
     JNI_TRUE
+}
+
+/// The sign-in prompt waiting for the player (the game opened the sign-in UI): its id, 0
+/// when none. Any thread.
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_signinPrompt(
+    _env: JNIEnv,
+    _class: JClass,
+    session: jlong,
+) -> jlong {
+    // SAFETY: as in setSurface; only the sign-in slot is touched
+    let slot = unsafe { &(*(session as *const Handle)).signin };
+    let pending = slot.lock().unwrap_or_else(|poison| poison.into_inner()).pending();
+    pending.unwrap_or(0) as jlong
+}
+
+/// The player's answer to sign-in prompt `id`: the new profile's name, null when cancelled.
+/// Any thread; the game learns it at its next notification check.
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_answerSignin(
+    mut env: JNIEnv,
+    _class: JClass,
+    session: jlong,
+    id: jlong,
+    name: JString,
+) {
+    let name: Option<String> = if name.is_null() {
+        None
+    } else {
+        env.get_string(&name).ok().map(Into::into)
+    };
+    // SAFETY: as in setSurface; only the sign-in slot is touched
+    let slot = unsafe { &(*(session as *const Handle)).signin };
+    slot.lock().unwrap_or_else(|poison| poison.into_inner()).answer(id as u64, name);
 }
 
 #[no_mangle]

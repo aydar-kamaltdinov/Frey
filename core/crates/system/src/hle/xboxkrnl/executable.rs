@@ -19,17 +19,159 @@ pub fn xex_check_executable_privilege(call: &mut Call) -> Result<Outcome, Failur
     ))
 }
 
-/// XexGetModuleHandle(name, HANDLE*): looking up loaded modules at run time is not supported
-/// yet, so every name is not found (titles fall back: Beyond Good & Evil HD asks for xam.xex
-/// to find NetDll_XNetStartupEx and uses its own path without it, 82809884)
+/// XexGetModuleHandle(name, HANDLE*): a module the title loaded (XexLoadImage); other names,
+/// system modules among them, are not found (titles fall back: Beyond Good & Evil HD asks for
+/// xam.xex to find NetDll_XNetStartupEx and uses its own path without it, 82809884)
 pub fn xex_get_module_handle(call: &mut Call) -> Result<Outcome, Failure> {
-    let out = call.argument_u32(1);
+    let (name_at, out) = (call.argument_u32(0), call.argument_u32(1));
+    let name = read_name(call, name_at)?;
+    let handle = call.kernel.modules.by_name(&name).map(|module| module.handle);
     if out != 0 {
-        call.memory.write_u32(out, 0)?;
+        call.memory.write_u32(out, handle.unwrap_or(0))?;
     }
-    call.kernel
-        .note_once("XexGetModuleHandle: module lookups unsupported, reported not found");
+    if handle.is_some() {
+        return Ok(Outcome::Return(status::SUCCESS as u64));
+    }
+    call.kernel.note_once(&format!("XexGetModuleHandle: {name:?} reported not found"));
     Ok(Outcome::Return(status::DLL_NOT_FOUND as u64))
+}
+
+/// System modules a title may ask for by name; they are not loaded as guest code
+const SYSTEM_MODULES: [&str; 2] = ["xam.xex", "xboxkrnl.exe"];
+/// Longest module name read
+const MODULE_NAME_LENGTH: u32 = 260;
+/// Block behind a module handle
+const MODULE_HANDLE_SIZE: u32 = 0x100;
+/// DllMain's reason when a module is loaded
+const DLL_PROCESS_ATTACH: u64 = 1;
+
+/// XexLoadImage(name, flags, minimum version, HANDLE*): loads one of the title's modules (DLL)
+/// from its path, binds its imports and runs its entry point DllMain(handle,
+/// DLL_PROCESS_ATTACH, 0), which returns to the caller: its TRUE stands for the status (titles
+/// test the status for < 0). A module loaded before gets another reference. System modules
+/// are reported not found, as XexGetModuleHandle does (Forza Horizon 2 loads xam.xex for the
+/// XamParty* functions, 82C4FC34, and goes on without party support).
+pub fn xex_load_image(call: &mut Call) -> Result<Outcome, Failure> {
+    let (name_at, out) = (call.argument_u32(0), call.argument_u32(3));
+    let name = read_name(call, name_at)?;
+    let file_name = crate::kernel::modules::file_name(&name);
+    if SYSTEM_MODULES.contains(&file_name.as_str()) {
+        if out != 0 {
+            call.memory.write_u32(out, 0)?;
+        }
+        call.kernel.note_once(&format!("XexLoadImage: system module {name} reported not found"));
+        return Ok(Outcome::Return(status::DLL_NOT_FOUND as u64));
+    }
+    if let Some(handle) = call.kernel.modules.by_name(&name).map(|module| module.handle) {
+        if let Some(module) = call.kernel.modules.by_handle(handle) {
+            module.references += 1;
+        }
+        if out != 0 {
+            call.memory.write_u32(out, handle)?;
+        }
+        return Ok(Outcome::Return(status::SUCCESS as u64));
+    }
+    let Some(xex) = read_module(call, &name) else {
+        call.kernel.log.push(format!("XexLoadImage: {name} not found"));
+        return Ok(Outcome::Return(status::DLL_NOT_FOUND as u64));
+    };
+    let shared: Vec<_> = call.image.variables.iter().chain(&call.kernel.modules.variables).cloned().collect();
+    let (image, exports) = crate::loader::load_module(&xex, call.memory, call.data, &shared)
+        .map_err(|error| Failure::Unsupported(format!("loading module {name}: {error:?}")))?;
+    if image.tls.slot_count != 0 {
+        return Err(Failure::Unsupported(format!("module {name} with TLS slots")));
+    }
+    let module_variables = crate::kernel::variables::initialize(&image, call.memory)?;
+    if call.kernel.variables.time_stamp_bundle.is_none() {
+        call.kernel.variables.time_stamp_bundle = module_variables.time_stamp_bundle;
+    }
+    let handle = call.data.allocate(call.memory, MODULE_HANDLE_SIZE)?;
+    call.kernel.log.push(format!(
+        "XexLoadImage: {name} at {:08X}+{:#x}, entry {:08X}, {} exports, {} imports, handle {handle:08X}",
+        image.base,
+        image.size,
+        image.entry_point,
+        exports.addresses.len(),
+        image.thunks.len()
+    ));
+    let modules = &mut call.kernel.modules;
+    modules.variables.extend(image.variables);
+    modules.new_thunks.extend(image.thunks);
+    modules.loaded.push(crate::kernel::modules::Module {
+        name: file_name,
+        handle,
+        base: image.base,
+        exports,
+        references: 1,
+    });
+    if out != 0 {
+        call.memory.write_u32(out, handle)?;
+    }
+    if image.entry_point == 0 {
+        return Ok(Outcome::Return(status::SUCCESS as u64));
+    }
+    Ok(Outcome::TailCall {
+        target: image.entry_point,
+        arguments: vec![handle as u64, DLL_PROCESS_ATTACH, 0],
+    })
+}
+
+/// The module file at the guest path `name`, read and parsed
+fn read_module(call: &mut Call, name: &str) -> Option<frey_formats::xex::Xex> {
+    let resolved = call.kernel.files.resolve(name)?;
+    let Some((crate::kernel::files::Node::File(storage), _)) =
+        crate::kernel::files::FileSystem::open_node(&resolved)
+    else {
+        return None;
+    };
+    frey_formats::xex::Xex::read(storage.as_ref()).ok()
+}
+
+/// XexGetProcedureAddress(module, ordinal, address*): an export of a loaded module by ordinal
+pub fn xex_get_procedure_address(call: &mut Call) -> Result<Outcome, Failure> {
+    const ORDINAL_LIMIT: u32 = 0x1_0000;
+    let (handle, ordinal, out) = (call.argument_u32(0), call.argument_u32(1), call.argument_u32(2));
+    if ordinal >= ORDINAL_LIMIT {
+        return Err(Failure::Unsupported("procedures by name".into()));
+    }
+    let Some(module) = call.kernel.modules.by_handle(handle) else {
+        return Err(Failure::Unsupported(format!("procedures of module handle {handle:08X}")));
+    };
+    let address = module.exports.address(ordinal);
+    if out != 0 {
+        call.memory.write_u32(out, address.unwrap_or(0))?;
+    }
+    match address {
+        Some(_) => Ok(Outcome::Return(status::SUCCESS as u64)),
+        None => Ok(Outcome::Return(status::ORDINAL_NOT_FOUND as u64)),
+    }
+}
+
+/// XexUnloadImage(module): drops a reference; the image stays mapped (no DLL_PROCESS_DETACH)
+pub fn xex_unload_image(call: &mut Call) -> Result<Outcome, Failure> {
+    let handle = call.argument_u32(0);
+    let Some(module) = call.kernel.modules.by_handle(handle) else {
+        return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
+    };
+    module.references = module.references.saturating_sub(1);
+    let note = format!("XexUnloadImage: {} stays mapped", module.name);
+    call.kernel.note_once(&note);
+    Ok(Outcome::Return(status::SUCCESS as u64))
+}
+
+/// A C string of up to MODULE_NAME_LENGTH characters (empty for a null pointer)
+fn read_name(call: &mut Call, at: u32) -> Result<String, Failure> {
+    let mut name = String::new();
+    if at == 0 {
+        return Ok(name);
+    }
+    for offset in 0..MODULE_NAME_LENGTH {
+        match call.memory.read_u8(at + offset)? {
+            0 => break,
+            byte => name.push(byte as char),
+        }
+    }
+    Ok(name)
 }
 
 /// XexGetModuleSection(module, name, data*, size*): a named resource of the title's own image

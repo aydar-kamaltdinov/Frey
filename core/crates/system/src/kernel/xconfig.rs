@@ -41,6 +41,9 @@ const RETAIL_FLAGS: u32 = 0x40;
 /// Country: the United States (one byte; XONLINE country numbering assumed, 103 = US;
 /// Beyond Good & Evil HD reads it at start)
 pub const COUNTRY_UNITED_STATES: u8 = 103;
+/// Locale: the United States (XC_LOCALE numbering; Forza Horizon 2's locale × language string
+/// table, 833EEE18, gives 36 "en-us", 35 "en-uk", 1 "en-au", 18 "en-ie")
+pub const LOCALE_UNITED_STATES: u32 = 36;
 /// Time zone: GMT, no daylight saving (names and changes of a zone without them)
 const TIME_ZONE_NAME: [u8; 4] = *b"GMT\0";
 /// Game region: all regions

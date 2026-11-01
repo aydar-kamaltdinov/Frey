@@ -126,6 +126,8 @@ pub mod trace {
         pub nanos: u64,
         pub pc: u32,
         pub registers: [u32; REGISTERS.len()],
+        /// The link register (who called the function the traced instruction is in)
+        pub lr: u32,
     }
 
     /// Nanoseconds since the process's first call: one clock for every host thread's records
@@ -157,10 +159,37 @@ pub mod trace {
         addresses().contains(&pc)
     }
 
+    /// FREY_TRACE_PC_EACH=<n>: each address noted at most n times (a timeline of first entries
+    /// without flooding the log)
+    fn over_limit(pc: u32) -> bool {
+        // FREY_TRACE_PC_FROM=<seconds>: nothing noted before then (host time)
+        static FROM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let from = *FROM.get_or_init(|| {
+            std::env::var("FREY_TRACE_PC_FROM").ok().and_then(|text| text.parse::<f64>().ok()).map_or(0, |s| (s * 1e9) as u64)
+        });
+        if now_nanos() < from {
+            return true;
+        }
+        static EACH: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        static SEEN: std::sync::Mutex<Option<std::collections::HashMap<u32, u32>>> = std::sync::Mutex::new(None);
+        let Some(each) = *EACH.get_or_init(|| std::env::var("FREY_TRACE_PC_EACH").ok().and_then(|text| text.parse().ok()))
+        else {
+            return false;
+        };
+        let mut seen = SEEN.lock().unwrap_or_else(|poison| poison.into_inner());
+        let count = seen.get_or_insert_with(Default::default).entry(pc).or_default();
+        *count += 1;
+        *count > each
+    }
+
     pub(super) fn note(pc: u32, state: &crate::state::ThreadState) {
+        if over_limit(pc) {
+            return;
+        }
         let registers = REGISTERS.map(|register| state.gpr[register] as u32);
         let nanos = now_nanos();
-        RECORDS.with(|records| records.borrow_mut().push(Record { nanos, pc, registers }));
+        let lr = state.lr as u32;
+        RECORDS.with(|records| records.borrow_mut().push(Record { nanos, pc, registers, lr }));
     }
 
     /// The records this host thread noted since the last call
@@ -224,6 +253,7 @@ extern "C" fn fallback<M: Memory>(
     if trace::traced(pc) {
         trace::note(pc, state);
     }
+    memory.note_instruction(pc, state.lr as u32);
     let epoch = memory.code_epoch();
     let mode = interpreted_mode(state);
     let mut core = Core { state, memory, pc };
@@ -324,6 +354,8 @@ extern "C" fn write_memory<M: Memory>(
     let memory = unsafe { &mut *context.memory };
     let address = address as u32;
     let epoch = memory.code_epoch();
+    // The store's own address for the write watch (no link register here)
+    memory.note_instruction(pc as u32, 0);
     let written = match bytes {
         1 => memory.write_u8(address, value as u8),
         2 => memory.write_u16(address, value as u16),

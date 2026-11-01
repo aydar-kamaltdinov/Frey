@@ -1,6 +1,7 @@
 //! The Xenos GPU (Obsidian "Frey/10 GPU Xenos").
 //!
 //! - [`registers`]: the register file games reach through the MMIO window, named registers;
+//! - [`display`]: the display controller's gamma ramp;
 //! - [`pm4`]: command packets (type 0/1/2/3) and type-3 opcodes;
 //! - [`command_processor`]: executes the ring buffer and indirect buffers against a [`bus::GpuBus`]
 //!   (physical memory + registers), records state and counts what it cannot do yet;
@@ -13,6 +14,7 @@
 pub mod bus;
 pub mod command_processor;
 pub mod compressed;
+pub mod display;
 pub mod fast_hash;
 pub mod pm4;
 pub mod registers;

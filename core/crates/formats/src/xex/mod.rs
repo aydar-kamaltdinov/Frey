@@ -4,6 +4,7 @@
 //! and decompression, see [`image`]); imports and resources are read from that image.
 
 pub mod constants;
+pub mod exports;
 pub mod header;
 pub mod image;
 pub mod imports;
@@ -11,6 +12,7 @@ pub mod keys;
 pub mod resources;
 
 use self::constants::*;
+use self::exports::Exports;
 use self::header::{ExecutionInfo, FileFormat, SecurityInfo, XexHeader};
 use self::imports::ImportLibrary;
 use self::resources::Resource;
@@ -85,6 +87,16 @@ impl Xex {
         match self.header.data(&self.raw, KEY_RESOURCE_INFO)? {
             Some(data) => resources::parse(data),
             None => Ok(Vec::new()),
+        }
+    }
+
+    /// The module's exports read from its decoded `image` (none for an executable)
+    pub fn exports(&self, image: &[u8]) -> Result<Exports> {
+        let table = crate::bytes::Bytes::new(&self.raw)
+            .u32_be(self.header.security_offset as usize + SECURITY_EXPORT_TABLE)?;
+        match table {
+            0 => Ok(Exports::default()),
+            table => exports::parse(image, self.image_base()?, table),
         }
     }
 

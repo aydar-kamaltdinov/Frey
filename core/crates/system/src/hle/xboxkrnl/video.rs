@@ -206,18 +206,32 @@ pub fn vd_enable_ring_buffer_rptr_write_back(call: &mut Call) -> Result<Outcome,
     Ok(Outcome::Return(0))
 }
 
-/// VdGetSystemCommandBuffer(PVOID* buffer, DWORD* value): semantics unknown, zeros reported
+/// System display descriptor size: Forza Horizon 2's D3D runtime allocates and clears 0x94
+/// bytes at 82B72430; Gears of War also explicitly clears 0x94 bytes at 8223EA88.
+/// This is an inline structure, not a pointer-sized output. In particular, +8 selects a
+/// system-owned scanout surface (82B72548), bypassing the title's gamma ramp.
+const SYSTEM_COMMAND_BUFFER_BYTES: usize = 0x94;
+
+/// VdGetSystemCommandBuffer(descriptor, DWORD* value): no system display layer is active.
 pub fn vd_get_system_command_buffer(call: &mut Call) -> Result<Outcome, Failure> {
-    for index in 0..2 {
-        let out = call.argument_u32(index);
-        if out != 0 {
-            call.memory.write_u32(out, 0)?;
-        }
-    }
-    call.kernel
-        .log
-        .push("VdGetSystemCommandBuffer answered zeros (semantics unknown)".into());
+    let descriptor = call.argument_u32(0);
+    let value = call.argument_u32(1);
+    write_inactive_system_buffer(call.memory, descriptor, value)?;
     Ok(Outcome::Return(0))
+}
+
+fn write_inactive_system_buffer(
+    memory: &mut impl Memory,
+    descriptor: u32,
+    value: u32,
+) -> Result<(), frey_cpu::memory::MemoryFault> {
+    if descriptor != 0 {
+        memory.write(descriptor, &[0; SYSTEM_COMMAND_BUFFER_BYTES])?;
+    }
+    if value != 0 {
+        memory.write_u32(value, 0)?;
+    }
+    Ok(())
 }
 
 /// VdSwap(command buffer, ...): writes the frame marker NOP into the reserved space; the other
@@ -352,4 +366,30 @@ pub fn vd_get_current_display_information(call: &mut Call) -> Result<Outcome, Fa
 /// stream). The console's output scaler does not exist here; no commands are produced.
 pub fn vd_initialize_scaler_command_buffer(_call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use frey_cpu::memory::FlatMemory;
+
+    #[test]
+    fn inactive_system_buffer_clears_stale_scanout_state_without_touching_neighbors() {
+        let mut memory = FlatMemory::new(0x1000, 0x120);
+        memory.bytes.fill(0xA5);
+        write_inactive_system_buffer(&mut memory, 0x1010, 0x1004).unwrap();
+
+        // The runtime branches on +8 after this call, even when the first word is zero.
+        assert_eq!(memory.read_u32(0x1018).unwrap(), 0);
+        assert!(memory.bytes[0x10..0xA4].iter().all(|&byte| byte == 0));
+        assert_eq!(memory.read_u32(0x1004).unwrap(), 0);
+        assert!(memory.bytes[..4]
+            .iter()
+            .chain(&memory.bytes[8..0x10])
+            .chain(&memory.bytes[0xA4..])
+            .all(|&byte| byte == 0xA5));
+
+        // Optional outputs need not be mapped.
+        write_inactive_system_buffer(&mut memory, 0, 0).unwrap();
+    }
 }

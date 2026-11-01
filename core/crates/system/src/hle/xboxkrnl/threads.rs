@@ -10,6 +10,12 @@ use crate::system::create_thread;
 
 /// ExCreateThread creation flags
 const CREATE_SUSPENDED: u32 = 0x1;
+/// ExCreateThread flag 0x80: the first out parameter receives the thread object (KTHREAD), not
+/// a handle. Inferred from Forza Horizon 2's Kinect start-up, which creates its NUI thread with
+/// flags 0x81 and hands that value straight to KeSetBasePriorityThread, KeSetAffinityThread and
+/// KeResumeThread (82C5F10C..82C5F62C); with a handle there the thread was never resumed and the
+/// title waited forever for NUI (CWaitForNuiInitialize)
+const CREATE_RETURNS_OBJECT: u32 = 0x80;
 /// ExCreateThread flags: the thread's processor mask from this bit on
 const CREATE_AFFINITY_SHIFT: u32 = 24;
 
@@ -67,6 +73,7 @@ pub fn ex_create_thread(call: &mut Call) -> Result<Outcome, Failure> {
         )?;
     }
     let (handle, id) = (thread.handle, thread.block.id);
+    let handle = if flags & CREATE_RETURNS_OBJECT != 0 { thread.block.kthread } else { handle };
     let creator_id = call.kernel.scheduler.by_kthread(creator).map_or(0, |thread| thread.block.id);
     call.kernel.log.push(format!(
         "thread {id} created by thread {creator_id}: start {start:08X} flags {flags:08X} processor {}",
@@ -210,5 +217,41 @@ pub fn ke_leave_critical_region(call: &mut Call) -> Result<Outcome, Failure> {
 /// setting is accepted (no result).
 pub fn ke_enable_fpu_exceptions(call: &mut Call) -> Result<Outcome, Failure> {
     call.kernel.note_once("KeEnableFpuExceptions: accepted, FPU exceptions never raised");
+    Ok(Outcome::Return(0))
+}
+
+/// MmCreateKernelStack(size, flags) → the stack's top (its highest address; the stack runs
+/// down to top - size), from system data like thread stacks; 0 for size 0. Forza Horizon 2's
+/// CreateFiber asks for one (831D5E88)
+pub fn mm_create_kernel_stack(call: &mut Call) -> Result<Outcome, Failure> {
+    const PAGE: u32 = 0x1000;
+    let size = call.argument_u32(0).next_multiple_of(PAGE);
+    if size == 0 {
+        return Ok(Outcome::Return(0));
+    }
+    let limit = call.data.allocate(call.memory, size)?;
+    Ok(Outcome::Return((limit + size) as u64))
+}
+
+/// MmDeleteKernelStack(top, limit): system data is never given back, so the stack stays
+pub fn mm_delete_kernel_stack(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel.note_once("MmDeleteKernelStack: stack kept (system data is not freed)");
+    Ok(Outcome::Return(0))
+}
+
+/// KeSetCurrentStackPointers(stack pointer, KTHREAD, allocated base, base, limit): the calling
+/// thread goes on on another stack (fibers: Forza Horizon 2's SwitchToFiber enters a new fiber
+/// through it, returning to the fiber's start, 831D7590): r1 and the stack bounds of the
+/// KTHREAD and PCR change; the allocated base is not kept
+pub fn ke_set_current_stack_pointers(call: &mut Call) -> Result<Outcome, Failure> {
+    use crate::kernel::layout::{pcr, thread};
+    let (stack_pointer, kthread) = (call.argument_u32(0), call.argument_u32(1));
+    let (base, limit) = (call.argument_u32(3), call.argument_u32(4));
+    let pcr_address = call.state.gpr[13] as u32;
+    call.memory.write_u32(kthread + thread::STACK_BASE, base)?;
+    call.memory.write_u32(kthread + thread::STACK_LIMIT, limit)?;
+    call.memory.write_u32(pcr_address + pcr::STACK_BASE, base)?;
+    call.memory.write_u32(pcr_address + pcr::STACK_LIMIT, limit)?;
+    call.state.gpr[1] = u64::from(stack_pointer);
     Ok(Outcome::Return(0))
 }

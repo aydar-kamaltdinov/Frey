@@ -6,6 +6,7 @@
 //! frey-inspect <dump> --imports           import libraries with every ordinal
 //! frey-inspect <dump> --image <out.bin>   write the decoded PE image of default.xex
 //! frey-inspect <dump> --icon <out.png>    write the embedded icon
+//! frey-inspect <dump> --extract <file> <out>  write one file of the game volume
 //! frey-inspect --scan <directory>         every dump under a games directory
 //! frey-inspect --xex <file.xex> [...]     a bare executable outside any dump
 //! ```
@@ -26,6 +27,7 @@ struct Options {
     imports: bool,
     image: Option<PathBuf>,
     icon: Option<PathBuf>,
+    extract: Option<(String, PathBuf)>,
 }
 
 fn main() -> ExitCode {
@@ -41,7 +43,7 @@ fn main() -> ExitCode {
 
 fn usage() -> frey_formats::Error {
     frey_formats::Error::malformed(
-        "usage: frey-inspect <dump> [--files] [--imports] [--image out] [--icon out] | --scan <dir> | --xex <file>",
+        "usage: frey-inspect <dump> [--files] [--imports] [--image out] [--icon out] [--extract file out] | --scan <dir> | --xex <file>",
     )
 }
 
@@ -52,6 +54,7 @@ fn run(arguments: &[String]) -> Result<()> {
         imports: false,
         image: None,
         icon: None,
+        extract: None,
     };
     let mut rest = arguments[1..].iter();
     let mut target = None;
@@ -61,6 +64,10 @@ fn run(arguments: &[String]) -> Result<()> {
             "--imports" => options.imports = true,
             "--image" => options.image = rest.next().map(PathBuf::from),
             "--icon" => options.icon = rest.next().map(PathBuf::from),
+            "--extract" => {
+                let file = rest.next().ok_or_else(usage)?.clone();
+                options.extract = Some((file, PathBuf::from(rest.next().ok_or_else(usage)?)));
+            }
             other if target.is_none() => target = Some(other.to_string()),
             _ => return Err(usage()),
         }
@@ -136,6 +143,11 @@ fn dump(path: &Path, options: &Options) -> Result<()> {
         for (file, size) in volume::walk_files(volume.as_ref())? {
             println!("  {size:>12}  {file}");
         }
+    }
+    if let Some((file, out)) = &options.extract {
+        let storage = volume.open(file)?;
+        std::fs::write(out, storage.read_vec(0, storage.len() as usize)?)?;
+        println!("wrote      {file} to {}", out.display());
     }
     let executable_file = volume.open(game::EXECUTABLE)?;
     executable(executable_file.as_ref(), options)

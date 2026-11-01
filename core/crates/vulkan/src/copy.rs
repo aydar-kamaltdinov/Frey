@@ -39,6 +39,78 @@ fn words(bytes: &[u8]) -> Vec<u32> {
         .collect()
 }
 
+/// A shader module from SPIR-V bytes
+pub(crate) fn shader_module(device: &ash::Device, bytes: &[u8]) -> Result<vk::ShaderModule, vk::Result> {
+    let code = words(bytes);
+    // SAFETY: valid SPIR-V compiled from this crate's sources; the caller destroys the module
+    unsafe { device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }
+}
+
+/// The vertex shader every full-viewport pass draws its one triangle with
+pub(crate) fn fullscreen_vertex(device: &ash::Device) -> Result<vk::ShaderModule, vk::Result> {
+    shader_module(device, VERTEX_SPIRV)
+}
+
+/// A pipeline drawing one triangle over the viewport into one colour attachment of
+/// `format` with `fragment` (dynamic rendering; viewport and scissor dynamic, no blending)
+pub(crate) fn fullscreen_pipeline(
+    device: &ash::Device,
+    layout: vk::PipelineLayout,
+    vertex: vk::ShaderModule,
+    fragment: vk::ShaderModule,
+    format: vk::Format,
+) -> Result<vk::Pipeline, vk::Result> {
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vertex)
+            .name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(fragment)
+            .name(c"main"),
+    ];
+    let formats = [format];
+    let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
+    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+    let assembly =
+        vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let viewport = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let raster = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .line_width(1.0);
+    let multisample =
+        vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let attachments =
+        [vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA)];
+    let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
+    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+    let depth = vk::PipelineDepthStencilStateCreateInfo::default();
+    let info = vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&vertex_input)
+        .input_assembly_state(&assembly)
+        .viewport_state(&viewport)
+        .rasterization_state(&raster)
+        .multisample_state(&multisample)
+        .color_blend_state(&blend)
+        .depth_stencil_state(&depth)
+        .dynamic_state(&dynamic)
+        .layout(layout)
+        .push_next(&mut rendering);
+    // SAFETY: valid infos; the caller destroys the pipeline
+    unsafe {
+        device
+            .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+            .map_err(|(_, error)| error)
+            .map(|pipelines| pipelines[0])
+    }
+}
+
 impl CopyPipeline {
     pub fn new(device: &ash::Device) -> Result<Self, vk::Result> {
         // SAFETY: object creation with valid infos; destroyed in `destroy`
@@ -62,65 +134,11 @@ impl CopyPipeline {
                     .push_constant_ranges(&ranges),
                 None,
             )?;
-            let (vertex_words, fragment_words) = (words(VERTEX_SPIRV), words(FRAGMENT_SPIRV));
-            let vertex = device.create_shader_module(
-                &vk::ShaderModuleCreateInfo::default().code(&vertex_words),
-                None,
-            )?;
-            let fragment = device.create_shader_module(
-                &vk::ShaderModuleCreateInfo::default().code(&fragment_words),
-                None,
-            )?;
-            let stages = [
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::VERTEX)
-                    .module(vertex)
-                    .name(c"main"),
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::FRAGMENT)
-                    .module(fragment)
-                    .name(c"main"),
-            ];
+            let vertex = shader_module(device, VERTEX_SPIRV)?;
+            let fragment = shader_module(device, FRAGMENT_SPIRV)?;
             let mut pipelines = [vk::Pipeline::null(); FORMATS.len()];
             for (pipeline, &format) in pipelines.iter_mut().zip(FORMATS.iter()) {
-                let formats = [format];
-                let mut rendering =
-                    vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
-                let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
-                let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-                    .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-                let viewport = vk::PipelineViewportStateCreateInfo::default()
-                    .viewport_count(1)
-                    .scissor_count(1);
-                let raster = vk::PipelineRasterizationStateCreateInfo::default()
-                    .polygon_mode(vk::PolygonMode::FILL)
-                    .cull_mode(vk::CullModeFlags::NONE)
-                    .line_width(1.0);
-                let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-                    .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-                let attachments = [vk::PipelineColorBlendAttachmentState::default()
-                    .color_write_mask(vk::ColorComponentFlags::RGBA)];
-                let blend =
-                    vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
-                let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-                let dynamic =
-                    vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-                let depth = vk::PipelineDepthStencilStateCreateInfo::default();
-                let info = vk::GraphicsPipelineCreateInfo::default()
-                    .stages(&stages)
-                    .vertex_input_state(&vertex_input)
-                    .input_assembly_state(&assembly)
-                    .viewport_state(&viewport)
-                    .rasterization_state(&raster)
-                    .multisample_state(&multisample)
-                    .color_blend_state(&blend)
-                    .depth_stencil_state(&depth)
-                    .dynamic_state(&dynamic)
-                    .layout(layout)
-                    .push_next(&mut rendering);
-                *pipeline = device
-                    .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
-                    .map_err(|(_, e)| e)?[0];
+                *pipeline = fullscreen_pipeline(device, layout, vertex, fragment, format)?;
             }
             device.destroy_shader_module(vertex, None);
             device.destroy_shader_module(fragment, None);

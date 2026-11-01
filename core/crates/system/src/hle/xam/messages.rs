@@ -1,21 +1,48 @@
 //! XAM application messages (XMsgStartIORequest, XMsgInProcessCall, XMsgSendMessage): requests
-//! to system "applications" by id. None of those applications exist yet, so every request
-//! answers E_NOTIMPL — titles handle that as "service unavailable" (NFS asks app 0xFA, the music
-//! player, for message 0x7001B and continues on its error path). Each request is logged.
+//! to system "applications" by id. Of those applications only one music player query is
+//! answered; every other request answers E_NOTIMPL — titles handle that as "service
+//! unavailable". Each app and message is logged once.
 //!
-//! Signature from NFS 826D6688: (app id, message, OVERLAPPED*, buffer, buffer size).
+//! Signatures: (app id, message, OVERLAPPED*, buffer, buffer size) from NFS 826D6688;
+//! XMsgInProcessCall (app id, message, parameter block, ?).
+
+use frey_cpu::memory::Memory;
 
 use super::super::{Call, Failure, Outcome};
+use crate::kernel::NOTE_APP_MESSAGE;
 
 /// HRESULT for a request no application implements
 const E_NOTIMPL: u32 = 0x8000_4001;
+const S_OK: u64 = 0;
+/// The music player application and its query of who plays music: parameter block { 2, word*,
+/// word* }, both words 0 when the title plays its own (Forza Horizon 2 8248A5B0 takes that as
+/// "title has control"; on an error it asks again ~2000 times a second; NFS asks it too)
+const APP_MUSIC_PLAYER: u32 = 0xFA;
+const MUSIC_PLAYER_CONTROL: u32 = 0x7_001B;
+/// The online services application (its errors are FACILITY_XONLINE, 0x8015xxxx) and its
+/// marshalled-call message. UNCONFIRMED what the called function does: the one caller seen
+/// (Forza Horizon 2's gamer profile manager, function 16 with the value 400, 82BE4130) reads
+/// no result, only the status (82BE415C), and a console without a network passes it (its
+/// profiles work offline), so the call is answered success with no data. A failure kept the
+/// manager from ever watching sign-ins
+const APP_ONLINE: u32 = 0xFC;
+const ONLINE_CALL: u32 = 0x5_8046;
+
+/// The system application's Kinect (NUI) messages: 0x2B002 and 0x2B003 take a parameter
+/// block of inputs only (Forza Horizon 2 82C72F08: { 5, 0x5308, value } as qwords and a
+/// word), 0x2B004 none, and the callers read only the status. The XAM side of NUI exists
+/// whether or not a sensor is plugged in (device status reports none), so they answer success.
+/// UNCONFIRMED what they do; an E_NOTIMPL from 0x2B003 failed Forza Horizon 2's NUI start-up
+/// (82C5F5C4), and its state machine then waited forever in CWaitForNuiInitialize: no driving,
+/// no world
+const APP_SYSTEM: u32 = 0xFE;
+const NUI_MESSAGES: std::ops::RangeInclusive<u32> = 0x2_B002..=0x2_B004;
 
 fn unavailable(call: &mut Call, function: &str) -> Result<Outcome, Failure> {
     let app = call.argument_u32(0);
     let message = call.argument_u32(1);
-    call.kernel.log.push(format!(
-        "{function}: app {app:#x} message {message:#x} -> E_NOTIMPL"
-    ));
+    let key = NOTE_APP_MESSAGE | u64::from(app & 0xFF) << 24 | u64::from(message & 0xFF_FFFF);
+    call.kernel.note_once_keyed(key, || format!("{function}: app {app:#x} message {message:#x} -> E_NOTIMPL"));
     Ok(Outcome::Return(E_NOTIMPL as u64))
 }
 
@@ -24,7 +51,29 @@ pub fn x_msg_start_io_request(call: &mut Call) -> Result<Outcome, Failure> {
 }
 
 pub fn x_msg_in_process_call(call: &mut Call) -> Result<Outcome, Failure> {
-    unavailable(call, "XMsgInProcessCall")
+    let (app, message, block) = (call.argument_u32(0), call.argument_u32(1), call.argument_u32(2));
+    if app == APP_SYSTEM && NUI_MESSAGES.contains(&message) {
+        let key = NOTE_APP_MESSAGE | u64::from(app & 0xFF) << 24 | u64::from(message & 0xFF_FFFF);
+        call.kernel.note_once_keyed(key, || {
+            format!("XMsgInProcessCall: Kinect message {message:#x} answered success (unconfirmed, inputs only)")
+        });
+        return Ok(Outcome::Return(S_OK));
+    }
+    if app == APP_ONLINE && message == ONLINE_CALL {
+        call.kernel.note_once("XMsgInProcessCall: online call 0x58046 answered success (unconfirmed, no result data)");
+        return Ok(Outcome::Return(S_OK));
+    }
+    if app != APP_MUSIC_PLAYER || message != MUSIC_PLAYER_CONTROL || block == 0 {
+        return unavailable(call, "XMsgInProcessCall");
+    }
+    for word in 1..3 {
+        let out = call.memory.read_u32(block + 4 * word)?;
+        if out != 0 {
+            call.memory.write_u32(out, 0)?;
+        }
+    }
+    call.kernel.note_once("XMsgInProcessCall: music player: the title plays its own music");
+    Ok(Outcome::Return(S_OK))
 }
 
 pub fn x_msg_send_message(call: &mut Call) -> Result<Outcome, Failure> {
@@ -49,5 +98,12 @@ pub fn x_msg_cancel_io_request(call: &mut Call) -> Result<Outcome, Failure> {
 pub fn xam_session_create_handle(call: &mut Call) -> Result<Outcome, Failure> {
     call.kernel
         .note_once("XamSessionCreateHandle: sessions unavailable, answered E_NOTIMPL");
+    Ok(Outcome::Return(E_NOTIMPL as u64))
+}
+
+/// XamXStudioRequest(kind, out*) → HRESULT: the studio service is not available; Forza
+/// Horizon 2 hooks it only on success (82C5A580)
+pub fn xam_xstudio_request(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel.note_once("XamXStudioRequest: service unavailable, answered E_NOTIMPL");
     Ok(Outcome::Return(E_NOTIMPL as u64))
 }

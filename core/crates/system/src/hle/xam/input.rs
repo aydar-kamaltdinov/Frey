@@ -99,3 +99,42 @@ pub fn xam_input_get_capabilities(call: &mut Call) -> Result<Outcome, Failure> {
 pub fn xam_input_get_keystroke(_call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(ERROR_EMPTY))
 }
+
+/// XamVoiceIsActiveProcess() -> BOOL: no voice chat runs (no headset is attached)
+pub fn xam_voice_is_active_process(_call: &mut Call) -> Result<Outcome, Failure> {
+    Ok(Outcome::Return(0))
+}
+
+/// HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED): no headset, no Kinect
+const VOICE_NO_DEVICE: u64 = 0x8007_048F;
+
+/// XamVoiceCreate(user, flags, HANDLE*) → HRESULT: no headset, so no voice object; Forza
+/// Horizon 2 goes on without voice on a failure (82C49D7C)
+pub fn xam_voice_create(call: &mut Call) -> Result<Outcome, Failure> {
+    let out = call.argument_u32(2);
+    if out != 0 {
+        call.memory.write_u32(out, 0)?;
+    }
+    call.kernel.note_once("XamVoiceCreate: no headset, failed");
+    Ok(Outcome::Return(VOICE_NO_DEVICE))
+}
+
+/// XamNuiCamera* / XamNuiIdentity* / XamUserNui*: no Kinect is attached, every call fails
+/// with "device not connected" (Forza Horizon 2 sets a tilt callback at start and ignores the
+/// result, 82C71C98)
+pub fn xam_nui_unavailable(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel.note_once("XamNui*: no Kinect, calls fail (device not connected)");
+    Ok(Outcome::Return(VOICE_NO_DEVICE))
+}
+
+/// Bytes of the Kinect status written: through the word at +0xC, the one Forza Horizon 2
+/// reads back (82BF2604); the rest of the structure's layout is unknown
+const NUI_STATUS_BYTES: u32 = 0x10;
+
+/// XamNuiGetDeviceStatus(status*): no Kinect is attached (a zeroed status)
+pub fn xam_nui_get_device_status(call: &mut Call) -> Result<Outcome, Failure> {
+    let status = call.argument_u32(0);
+    call.memory.write_bytes(status, &[0; NUI_STATUS_BYTES as usize])?;
+    call.kernel.note_once("XamNuiGetDeviceStatus: no Kinect (zeroed status)");
+    Ok(Outcome::Return(0))
+}

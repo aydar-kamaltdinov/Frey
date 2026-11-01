@@ -4,6 +4,8 @@
 //! (depth 1, stencil 0xFF) before multiplying the shadows into it. The fragment shader
 //! (`copy/depth_color.frag`, compiled like `copy`'s) packs each pixel's depth and stencil as the
 //! colour target reads them; the vertex shader is `copy`'s triangle over the viewport.
+//! Float depth uses E4M20 with bias 15 (AMD R6xx registers, NUMBER_FLOAT; confirmed by the
+//! title's packed-depth decoder). Its exponent bits must survive this reinterpretation.
 
 use ash::vk;
 
@@ -13,8 +15,27 @@ const FRAGMENT_SPIRV: &[u8] = include_bytes!("copy/depth_color.frag.spv");
 const TARGET_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 /// One triangle covers the viewport
 const VERTICES: u32 = 3;
-/// The fragment shader's push constant: where the stencil byte comes from (`Stencil`)
-const PUSH_BYTES: u32 = 8;
+/// The fragment shader's push constants: source displacement, stencil source/value and
+/// depth number format. The ivec2 comes first so the following scalars need no padding.
+const PUSH_BYTES: u32 = 20;
+const FLOAT24_MANTISSA_BITS: u32 = 20;
+const FLOAT24_EXPONENT_BIAS: u32 = 15;
+
+/// RB_DEPTH_CLEAR's depth field, interpreted in the depth target's number format.
+pub(crate) fn clear_depth(bits: u32, floating: bool) -> f32 {
+    let bits = bits >> 8;
+    if !floating {
+        return bits as f32 / 0xFF_FFFF as f32;
+    }
+    let exponent = bits >> FLOAT24_MANTISSA_BITS;
+    let mantissa = bits & ((1 << FLOAT24_MANTISSA_BITS) - 1);
+    let value = if exponent == 0 {
+        mantissa as f32 * 2f32.powi(1 - FLOAT24_EXPONENT_BIAS as i32 - FLOAT24_MANTISSA_BITS as i32)
+    } else {
+        f32::from_bits(((exponent + 127 - FLOAT24_EXPONENT_BIAS) << 23) | (mantissa << 3))
+    };
+    value.min(1.0)
+}
 
 /// The stencil byte of the packed colour
 #[derive(Clone, Copy)]
@@ -178,7 +199,8 @@ impl DepthColorPipeline {
 
     /// Records the conversion into `target` (a COLOR_ATTACHMENT_OPTIMAL 8:8:8:8 view) over
     /// `area`, the stencil byte from `stencil`, outside any rendering pass; binds its own
-    /// pipeline and set.
+    /// pipeline and set. Source coordinates are destination coordinates plus `delta`, so
+    /// an EDRAM band can be copied to a different position in the resolve image.
     pub fn record(
         &self,
         device: &ash::Device,
@@ -187,12 +209,15 @@ impl DepthColorPipeline {
         target: vk::ImageView,
         area: vk::Rect2D,
         stencil: Stencil,
+        floating_depth: bool,
+        delta: [i32; 2],
     ) {
-        let (pipeline, push) = match stencil {
-            Stencil::Kept => (self.pipelines[1], [0u32, 0]),
-            Stencil::Constant(value) => (self.pipelines[0], [1, value]),
-            Stencil::Image => (self.pipelines[0], [0, 0]),
+        let (pipeline, use_constant, constant) = match stencil {
+            Stencil::Kept => (self.pipelines[1], 0, 0),
+            Stencil::Constant(value) => (self.pipelines[0], 1, value),
+            Stencil::Image => (self.pipelines[0], 0, 0),
         };
+        let push = [delta[0] as u32, delta[1] as u32, use_constant, constant, floating_depth as u32];
         let push: Vec<u8> = push.iter().flat_map(|value| value.to_le_bytes()).collect();
         let attachments = [vk::RenderingAttachmentInfo::default()
             .image_view(target)
@@ -233,6 +258,216 @@ impl DepthColorPipeline {
             }
             device.destroy_pipeline_layout(self.layout, None);
             device.destroy_descriptor_set_layout(self.set_layout, None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{barrier, layers, Context};
+
+    #[test]
+    fn floating_depth_clear_decodes_normal_and_subnormal_fields() {
+        for (bits, expected) in [
+            (0, 0.0),
+            (1, 2f32.powi(-34)),
+            (0x0F_FFFF, 2f32.powi(-14) - 2f32.powi(-34)),
+            (0x10_0000, 2f32.powi(-14)),
+            (0x10_0001, 2f32.powi(-14) + 2f32.powi(-34)),
+            (0xD0_0000, 0.25),
+            (0xD8_0000, 0.375),
+            (0xE0_0000, 0.5),
+            (0xF0_0000, 1.0),
+            (0xFF_FFFF, 1.0),
+        ] {
+            assert_eq!(
+                clear_depth(bits << 8 | 0xA5, true),
+                expected,
+                "depth {bits:06X}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalized_depth_clear_ignores_stencil_and_preserves_unorm_range() {
+        assert_eq!(clear_depth(0x0000_00A5, false), 0.0);
+        assert_eq!(clear_depth(0xFFFF_FF5A, false), 1.0);
+        assert_eq!(
+            clear_depth(0x8000_00FF, false),
+            0x80_0000 as f32 / 0xFF_FFFF as f32
+        );
+    }
+
+    /// Exercise the checked-in SPIR-V on actual D32 samples, including the smallest E4M20
+    /// subnormal. A UNORM24 packer cannot pass the float-mode assertions for nonzero depths.
+    #[test]
+    #[ignore = "requires an available headless Vulkan device"]
+    fn compiled_depth_packer_distinguishes_float24_from_unorm24() {
+        const WIDTH: u32 = 6;
+        let context = Context::new().expect("headless Vulkan required");
+        let pipeline = DepthColorPipeline::new(context.vk()).unwrap();
+        let source_usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+        let depth = context
+            .image(
+                WIDTH,
+                1,
+                vk::Format::D32_SFLOAT,
+                source_usage,
+                vk::ImageAspectFlags::DEPTH,
+            )
+            .unwrap();
+        // A sampled integer image supplies distinct stencil bytes without relying on a
+        // host's combined depth/stencil transfer layout.
+        let stencil = context
+            .image(
+                WIDTH,
+                1,
+                vk::Format::R8_UINT,
+                source_usage,
+                vk::ImageAspectFlags::COLOR,
+            )
+            .unwrap();
+        let targets = [false, true].map(|_| {
+            context
+                .image(
+                    WIDTH,
+                    1,
+                    TARGET_FORMAT,
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+                    vk::ImageAspectFlags::COLOR,
+                )
+                .unwrap()
+        });
+        let staging = context
+            .buffer(32, vk::BufferUsageFlags::TRANSFER_SRC, true)
+            .unwrap();
+        let depths = [0.0f32, 2f32.powi(-34), 2f32.powi(-14), 0.25, 0.5, 1.0];
+        let stencils = [0x00u8, 0x01, 0x5A, 0x80, 0xA5, 0xFF];
+        // SAFETY: the coherent host mapping has 32 bytes and no submission reads it yet.
+        unsafe {
+            let bytes = std::slice::from_raw_parts_mut(staging.mapped.unwrap(), 32);
+            for (out, value) in bytes[..24].chunks_exact_mut(4).zip(depths) {
+                out.copy_from_slice(&value.to_le_bytes());
+            }
+            bytes[24..30].copy_from_slice(&stencils);
+        }
+        let sizes = [vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(2)];
+        // SAFETY: a pool reserved for the two descriptors in the test's one set.
+        let pool = unsafe {
+            context
+                .vk()
+                .create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .max_sets(1)
+                        .pool_sizes(&sizes),
+                    None,
+                )
+                .unwrap()
+        };
+        let set = pipeline
+            .set(context.vk(), pool, depth.view, stencil.view)
+            .unwrap();
+        let area = vk::Rect2D {
+            offset: vk::Offset2D::default(),
+            extent: vk::Extent2D {
+                width: WIDTH,
+                height: 1,
+            },
+        };
+        context
+            .submit_and_wait(|device, command| {
+                for (image, offset) in [(&depth, 0), (&stencil, 24)] {
+                    barrier(
+                        device,
+                        command,
+                        image,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    );
+                    let regions = [vk::BufferImageCopy::default()
+                        .buffer_offset(offset)
+                        .image_subresource(layers(image.aspect))
+                        .image_extent(vk::Extent3D {
+                            width: WIDTH,
+                            height: 1,
+                            depth: 1,
+                        })];
+                    // SAFETY: tightly packed source bytes fit the staging buffer and image.
+                    unsafe {
+                        device.cmd_copy_buffer_to_image(
+                            command,
+                            staging.buffer,
+                            image.image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &regions,
+                        );
+                    }
+                    barrier(
+                        device,
+                        command,
+                        image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    );
+                }
+                for (target, floating) in targets.iter().zip([false, true]) {
+                    barrier(
+                        device,
+                        command,
+                        target,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    );
+                    pipeline.record(
+                        device,
+                        command,
+                        set,
+                        target.view,
+                        area,
+                        Stencil::Image,
+                        floating,
+                        [0, 0],
+                    );
+                }
+            })
+            .unwrap();
+        // Independent literal encodings: [0, min subnormal, min normal, 1/4, 1/2, 1].
+        let encodings = [
+            [0, 0, 0x000400, 0x400000, 0x800000, 0xFFFFFF],
+            [0, 1, 0x100000, 0xD00000, 0xE00000, 0xF00000],
+        ];
+        for (target, expected_depths) in targets.iter().zip(encodings) {
+            let pixels = context
+                .read_image(target, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .unwrap();
+            for (index, ((pixel, encoded), stencil)) in pixels
+                .chunks_exact(4)
+                .zip(expected_depths)
+                .zip(stencils)
+                .enumerate()
+            {
+                let expected = [
+                    (encoded >> 8) as u8,
+                    encoded as u8,
+                    stencil,
+                    (encoded >> 16) as u8,
+                ];
+                assert_eq!(pixel, expected, "pixel {index}, depth {}", depths[index]);
+            }
+        }
+        // submit_and_wait and read_image have waited for every use of these resources.
+        pipeline.destroy(context.vk());
+        unsafe {
+            context.vk().destroy_descriptor_pool(pool, None);
+        }
+        context.destroy_buffer(&staging);
+        context.destroy_image(&depth);
+        context.destroy_image(&stencil);
+        for target in &targets {
+            context.destroy_image(target);
         }
     }
 }

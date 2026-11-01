@@ -26,7 +26,7 @@ use crate::system_data::SystemData;
 pub const SC: u32 = 0x4400_0002;
 pub const BLR: u32 = 0x4E80_0020;
 /// Space reserved for each variable import
-const VARIABLE_BLOCK: u32 = 0x100;
+pub const VARIABLE_BLOCK: u32 = 0x100;
 
 /// One imported function or variable.
 #[derive(Clone, Debug)]
@@ -93,12 +93,7 @@ pub fn load(
     memory: &mut GuestMemory,
     data: &mut SystemData,
 ) -> Result<LoadedImage, LoadError> {
-    let image = xex.decode_image()?.data;
-    let base = xex.image_base()?;
-    let size = (image.len() as u32).next_multiple_of(PAGE_SIZE);
-    memory.map(base, size)?;
-    memory.write_bytes(base, &image)?;
-
+    let (image, base, size) = map_image(xex, memory)?;
     let mut loaded = LoadedImage {
         base,
         size,
@@ -125,8 +120,56 @@ pub fn load(
             .and_then(|data| data.get(..EXECUTION_INFO_SIZE)?.try_into().ok()),
         ..LoadedImage::default()
     };
+    bind_imports(xex, &image, memory, data, &[], &mut loaded)?;
+    Ok(loaded)
+}
+
+/// A module (DLL) the title loads at run time (XexLoadImage): mapped at its own base like the
+/// title; variable imports the title (or an earlier module) already has share their block
+/// (`shared`), so values the kernel keeps there reach every module. `variables` lists only
+/// the new blocks.
+pub fn load_module(
+    xex: &Xex,
+    memory: &mut GuestMemory,
+    data: &mut SystemData,
+    shared: &[(Import, u32)],
+) -> Result<(LoadedImage, frey_formats::xex::exports::Exports), LoadError> {
+    let (image, base, size) = map_image(xex, memory)?;
+    let mut loaded = LoadedImage {
+        base,
+        size,
+        entry_point: xex.entry_point().unwrap_or(0),
+        tls: tls_layout(xex)?,
+        ..LoadedImage::default()
+    };
+    let exports = xex.exports(&image)?;
+    bind_imports(xex, &image, memory, data, shared, &mut loaded)?;
+    Ok((loaded, exports))
+}
+
+/// Decodes the image of `xex` and copies it to its base: (image, base, mapped size)
+fn map_image(xex: &Xex, memory: &mut GuestMemory) -> Result<(Vec<u8>, u32, u32), LoadError> {
+    let image = xex.decode_image()?.data;
+    let base = xex.image_base()?;
+    let size = (image.len() as u32).next_multiple_of(PAGE_SIZE);
+    memory.map(base, size)?;
+    memory.write_bytes(base, &image)?;
+    Ok((image, base, size))
+}
+
+/// Patches the function thunks of `image` and gives its variable imports a block (the one in
+/// `shared` for the same import, else a new one)
+fn bind_imports(
+    xex: &Xex,
+    image: &[u8],
+    memory: &mut GuestMemory,
+    data: &mut SystemData,
+    shared: &[(Import, u32)],
+    loaded: &mut LoadedImage,
+) -> Result<(), LoadError> {
+    let base = loaded.base;
     for library in xex.import_libraries()? {
-        let records = imports::records(&library, &image, base)?;
+        let records = imports::records(&library, image, base)?;
         let functions: Vec<u16> = records
             .iter()
             .filter(|record| record.kind == ImportKind::Thunk)
@@ -147,6 +190,13 @@ pub fn load(
                 // The data record that pairs with a function's thunk needs nothing
                 ImportKind::Variable if functions.contains(&record.ordinal) => {}
                 ImportKind::Variable => {
+                    let same = |(other, _): &&(Import, u32)| {
+                        other.library == import.library && other.ordinal == import.ordinal
+                    };
+                    if let Some(&(_, block)) = shared.iter().find(same) {
+                        memory.write_u32(record.address, block)?;
+                        continue;
+                    }
                     let block = data.allocate(memory, VARIABLE_BLOCK)?;
                     memory.write_u32(record.address, block)?;
                     loaded.variables.push((import, block));
@@ -154,7 +204,7 @@ pub fn load(
             }
         }
     }
-    Ok(loaded)
+    Ok(())
 }
 
 /// XEX_TLS_DATA (key 0x20104): slot count, raw data address, raw size, data size

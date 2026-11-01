@@ -66,6 +66,28 @@ impl std::ops::DerefMut for Physical {
 // SAFETY: the shared mapping is process-wide memory, used as the Vec would be
 unsafe impl Send for Physical {}
 
+/// `GuestMemory::watch` when only values are watched: no word has this address
+const WATCH_NO_WORD: u32 = u32::MAX;
+/// Code sites `FREY_WATCH_VALUE` lists
+const WATCH_VALUE_SITES: usize = 400;
+
+/// A code site that wrote a value of `FREY_WATCH_VALUE`, with its first write
+#[derive(Clone, Copy, Debug)]
+pub struct WatchedValueSite {
+    pub pc: u32,
+    pub lr: u32,
+    pub address: u32,
+    pub value: u32,
+    pub count: u64,
+}
+
+/// `FREY_WATCH_VALUE=<lo>-<hi>` (hex words)
+fn watch_value_range() -> Option<(u32, u32)> {
+    let text = std::env::var("FREY_WATCH_VALUE").ok()?;
+    let (low, high) = text.split_once('-')?;
+    Some((u32::from_str_radix(low, 16).ok()?, u32::from_str_radix(high, 16).ok()?))
+}
+
 /// Physical pages handed out (the bump allocator of `allocate_physical`), shared by views
 #[derive(Default)]
 struct PhysicalPool {
@@ -77,6 +99,11 @@ pub struct GuestMemory {
     physical: Physical,
     /// Debugging: a physical word whose writes are recorded (env `FREY_WATCH`, hex)
     pub watch: Option<u32>,
+    /// Debugging: CPU words with a value in this range are recorded wherever they are written,
+    /// by code site, in the order the sites first appear (env `FREY_WATCH_VALUE=<lo>-<hi>`, hex;
+    /// sites are known in interpreter runs only)
+    pub watch_value: Option<(u32, u32)>,
+    pub watch_value_sites: Vec<WatchedValueSite>,
     /// Recorded writes to the watched word: (by GPU, value)
     pub watch_log: Vec<(bool, u32)>,
     /// The code behind recorded CPU writes, under the interpreter (`FREY_INTERPRETER=1`):
@@ -119,7 +146,10 @@ impl GuestMemory {
             physical,
             watch: std::env::var("FREY_WATCH")
                 .ok()
-                .and_then(|text| u32::from_str_radix(text.trim_start_matches("0x"), 16).ok()),
+                .and_then(|text| u32::from_str_radix(text.trim_start_matches("0x"), 16).ok())
+                .or(watch_value_range().map(|_| WATCH_NO_WORD)),
+            watch_value: watch_value_range(),
+            watch_value_sites: Vec::new(),
             watch_log: Vec::new(),
             watch_sites: Vec::new(),
             watch_instruction: (0, 0),
@@ -149,6 +179,8 @@ impl GuestMemory {
         Self {
             physical: self.physical.clone(),
             watch: self.watch,
+            watch_value: self.watch_value,
+            watch_value_sites: Vec::new(),
             watch_log: Vec::new(),
             watch_sites: Vec::new(),
             watch_instruction: (0, 0),
@@ -204,6 +236,31 @@ impl GuestMemory {
                 Ok((((entry - 1) as usize) << PAGE_SHIFT) | (address & (PAGE_SIZE - 1)) as usize)
             }
         }
+    }
+
+    /// The big-endian word at guest `address` without touching page state or watches (the live
+    /// view reads with it from its own thread), or None when unmapped
+    pub fn peek_u32(&self, address: u32) -> Option<u32> {
+        let start = self.translate(address, false).ok()?;
+        let bytes = self.physical.get(start..start + 4)?;
+        Some(u32::from_be_bytes(bytes.try_into().ok()?))
+    }
+
+    /// The physical bytes, read-only (the live view's value search)
+    pub fn physical_bytes(&self) -> &[u8] {
+        &self.physical
+    }
+
+    /// Per physical page, the lowest guest virtual address below the physical windows that maps
+    /// it (0: none) — names search results as the title sees them
+    pub fn reverse_pages(&self) -> Vec<u32> {
+        let mut reverse = vec![0u32; PHYSICAL_SIZE >> PAGE_SHIFT];
+        for page in (0..(PHYSICAL_64K_BASE >> PAGE_SHIFT) as usize).rev() {
+            if let Some(slot) = self.page_entry(page).checked_sub(1).and_then(|physical| reverse.get_mut(physical as usize)) {
+                *slot = (page as u32) << PAGE_SHIFT;
+            }
+        }
+        reverse
     }
 
     /// Debugging aid (`FREY_SHOTS_MEMORY`): physical memory to `<path>.mem` and the page
@@ -420,8 +477,43 @@ pub mod watched {
         static WRITES: std::cell::RefCell<Vec<Write>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    /// The watched range (start, end), read once
+    /// A range set while running (`FREY_WATCH_OBJECT`): start, end (0: none)
+    static DYNAMIC: [std::sync::atomic::AtomicU32; 2] =
+        [std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)];
+
+    /// The last write of a code site in the range
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct Site {
+        pub count: u64,
+        pub lr: u32,
+        pub address: u32,
+        pub value: u64,
+        pub bytes: u8,
+    }
+
+    static SITES: std::sync::Mutex<Option<std::collections::HashMap<u32, Site>>> = std::sync::Mutex::new(None);
+
+    /// The code sites that wrote into the range since it was set, by pc
+    pub fn sites() -> Vec<(u32, Site)> {
+        let sites = SITES.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut list: Vec<_> = sites.iter().flatten().map(|(pc, site)| (*pc, *site)).collect();
+        list.sort_by_key(|(pc, _)| *pc);
+        list
+    }
+
+    /// Replaces the watched range (the caller flags its pages: `mark_watched_range`)
+    pub fn set_range(start: u32, end: u32) {
+        *SITES.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
+        DYNAMIC[0].store(start, std::sync::atomic::Ordering::Relaxed);
+        DYNAMIC[1].store(end, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The watched range (start, end): set while running, else the env's, read once
     pub fn range() -> Option<(u32, u32)> {
+        let end = DYNAMIC[1].load(std::sync::atomic::Ordering::Relaxed);
+        if end != 0 {
+            return Some((DYNAMIC[0].load(std::sync::atomic::Ordering::Relaxed), end));
+        }
         static RANGE: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
         *RANGE.get_or_init(|| {
             let text = std::env::var("FREY_WATCH_RANGE").ok()?;
@@ -433,7 +525,7 @@ pub mod watched {
     }
 
     #[inline(always)]
-    pub(super) fn note(address: u32, data: &[u8]) {
+    pub(super) fn note(address: u32, data: &[u8], (pc, lr): (u32, u32)) {
         let Some((start, end)) = range() else { return };
         if address < start || address >= end {
             return;
@@ -442,6 +534,15 @@ pub mod watched {
         for byte in data.iter().take(8) {
             value = value << 8 | *byte as u64;
         }
+        // Per code site, for the live view (`/writes`) and the log
+        let mut sites = SITES.lock().unwrap_or_else(|poison| poison.into_inner());
+        let site = sites.get_or_insert_with(Default::default).entry(pc).or_default();
+        site.count += 1;
+        site.lr = lr;
+        site.address = address;
+        site.value = value;
+        site.bytes = data.len() as u8;
+        drop(sites);
         let write = Write { nanos: frey_cpu::jit::trace::now_nanos(), address, value, bytes: data.len() as u8 };
         WRITES.with(|writes| writes.borrow_mut().push(write));
     }
@@ -626,12 +727,30 @@ impl GuestMemory {
         Ok(())
     }
 
+    /// Debugging aid (`FREY_WATCH_VALUE`): one more write of a watched value at its code site.
+    #[cold]
+    fn note_watched_value(&mut self, address: u32, value: u32) {
+        let (pc, lr) = self.watch_instruction;
+        if let Some(site) = self.watch_value_sites.iter_mut().find(|site| site.pc == pc && site.lr == lr) {
+            site.count += 1;
+        } else if self.watch_value_sites.len() < WATCH_VALUE_SITES {
+            eprintln!("watched value {value:08X} at {address:08X}: new site pc {pc:08X} lr {lr:08X}");
+            self.watch_value_sites.push(WatchedValueSite { pc, lr, address, value, count: 1 });
+        }
+    }
+
     /// Debugging aid (`FREY_WATCH`): records CPU writes covering the watched word.
     #[cold]
     fn record_watch(&mut self, address: u32, data: &[u8]) {
         let Some(watch) = self.watch else { return };
         for (offset, word) in data.chunks_exact(4).enumerate() {
             let target = address.wrapping_add(4 * offset as u32);
+            if let Some((low, high)) = self.watch_value {
+                let value = u32::from_be_bytes(word.try_into().unwrap());
+                if (low..=high).contains(&value) {
+                    self.note_watched_value(target, value);
+                }
+            }
             // The watched word as a physical address, or as the virtual address itself
             if Self::is_physical_window(target) && window_to_physical(target) & !3 == watch
                 || self.translate(target, false).ok() == Some(watch as usize)
@@ -676,7 +795,7 @@ impl GuestMemory {
             return Memory::write(self, address, &bytes);
         }
         order_store();
-        watched::note(address, &bytes);
+        watched::note(address, &bytes, self.watch_instruction);
         if (address & (PAGE_SIZE - 1)) as usize + N <= PAGE_SIZE as usize {
             let Ok(start) = self.translate(address, true) else {
                 return Memory::write(self, address, &bytes);
@@ -693,7 +812,7 @@ impl GuestMemory {
 impl Memory for GuestMemory {
     #[inline(always)]
     fn note_instruction(&mut self, pc: u32, lr: u32) {
-        if self.watch.is_some() {
+        if self.watch.is_some() || watched::range().is_some() {
             self.watch_instruction = (pc, lr);
         }
     }
@@ -790,7 +909,7 @@ impl Memory for GuestMemory {
         };
         if swapped {
             let bytes = new.to_be_bytes();
-            watched::note(address, &bytes[8 - size..]);
+            watched::note(address, &bytes[8 - size..], self.watch_instruction);
             if self.watch.is_some() {
                 let bytes = new.to_be_bytes();
                 self.record_watch(address, &bytes[8 - size..]);
@@ -824,7 +943,7 @@ impl Memory for GuestMemory {
             self.record_watch(address, data);
         }
         order_store();
-        watched::note(address, data);
+        watched::note(address, data, self.watch_instruction);
         if (address & (PAGE_SIZE - 1)) as usize + data.len() <= PAGE_SIZE as usize {
             let start = match self.translate(address, true) {
                 Ok(start) => start,

@@ -88,10 +88,20 @@ pub const SECURITY_IMAGE_SIZE: usize = 0x004;
 pub const SECURITY_IMAGE_FLAGS: usize = 0x10C;
 pub const SECURITY_LOAD_ADDRESS: usize = 0x110;
 pub const SECURITY_FILE_KEY: usize = 0x150;
+pub const SECURITY_EXPORT_TABLE: usize = 0x160;
 pub const SECURITY_REGION: usize = 0x178;
 pub const SECURITY_ALLOWED_MEDIA: usize = 0x17C;
 pub const AES_KEY_SIZE: usize = 16;
 pub const AES_BLOCK_SIZE: usize = 16;
+
+/// Export table (word indices, see `exports`)
+pub const EXPORT_MAGIC: [u32; 3] = [0x4800_0000, 0x0048_5645, 0x4800_0000];
+pub const EXPORT_IMAGE_BASE: usize = 8;
+pub const EXPORT_COUNT: usize = 9;
+pub const EXPORT_FIRST_ORDINAL: usize = 10;
+pub const EXPORT_OFFSETS: usize = 11;
+/// Upper bound for a module's export count
+pub const EXPORT_MAX_COUNT: u32 = 0x1_0000;
 
 /// Resource info: u32 size, then entries of name[8], address, size
 pub const RESOURCE_ENTRY_SIZE: usize = 16;

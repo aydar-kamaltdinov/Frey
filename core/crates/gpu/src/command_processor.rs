@@ -83,8 +83,9 @@ pub enum Progress {
 #[derive(Debug)]
 pub struct Statistics {
     pub packets: u64,
-    /// Predicated packets skipped by the bin mask
+    /// Predicated packets skipped by the bin mask, in all and by type-3 opcode
     pub predicated_skipped: u64,
+    pub predicated_skipped_by_opcode: [u64; 128],
     /// Predicated draws by (bin select, ran): which bands the tiled passes drew in
     pub predicated_draws: std::collections::BTreeMap<(u64, bool), u64>,
     /// Executions of each indirect buffer (base address) from its start
@@ -103,6 +104,7 @@ impl Default for Statistics {
         Self {
             packets: 0,
             predicated_skipped: 0,
+            predicated_skipped_by_opcode: [0; 128],
             predicated_draws: Default::default(),
             indirect_runs: Default::default(),
             ring_written: 0,
@@ -244,6 +246,9 @@ fn compare(function: u32, value: u32, reference: u32) -> bool {
         _ => false,
     }
 }
+
+/// SET_CONSTANT2's register index field
+const REGISTER_INDEX_MASK: u32 = 0xFFFF;
 
 /// "type-3 opcode … not implemented", made once per opcode (NFS MW sends 0x5A ~10 000 times a
 /// second)
@@ -537,6 +542,20 @@ impl CommandProcessor {
                 }
                 if skipped {
                     self.statistics.predicated_skipped += 1;
+                    self.statistics.predicated_skipped_by_opcode[opcode as usize & 0x7F] += 1;
+                    // Debugging (env FREY_LOG_SKIPPED): the first skipped packets
+                    const LOGGED_SKIPPED: u64 = 40;
+                    static LOG_SKIPPED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    if *LOG_SKIPPED.get_or_init(|| std::env::var("FREY_LOG_SKIPPED").is_ok())
+                        && self.statistics.predicated_skipped <= LOGGED_SKIPPED
+                    {
+                        eprintln!(
+                            "skipped type-3 {opcode:#04x} bin mask {:016X} select {:016X} payload {:08X?}",
+                            self.bin_mask.0,
+                            self.bin_select.0,
+                            &self.payload[..self.payload.len().min(6)]
+                        );
+                    }
                     return Some(index + 1 + words);
                 }
                 self.trace_packet = stream.address(index);
@@ -741,6 +760,20 @@ impl CommandProcessor {
                     None => self.warn(format!("pm4: SET_CONSTANT type {kind}")),
                 }
             }
+            SET_CONSTANT2 => {
+                let first = p(0, &payload) & REGISTER_INDEX_MASK;
+                if let Some(register) = trace_register() {
+                    let count = payload.len().saturating_sub(1) as u32;
+                    if register >= first && register < first + count {
+                        eprintln!(
+                            "trace register {register:04X} = {:08X} (SET_CONSTANT2 x{count}) draws {}",
+                            payload[1 + (register - first) as usize],
+                            self.statistics.draws
+                        );
+                    }
+                }
+                self.write_registers(bus, first, payload.get(1..).unwrap_or(&[]), false);
+            }
             LOAD_CONSTANT_CONTEXT => self.warn("pm4: LOAD_CONSTANT_CONTEXT not implemented"),
             SET_SHADER_CONSTANTS => {
                 let (address, target, count) =
@@ -832,9 +865,12 @@ impl CommandProcessor {
             }
             COND_EXEC => self.warn("pm4: COND_EXEC not implemented"),
             other => {
+                // Debugging (env FREY_LOG_UNKNOWN_PM4): the first packets' payloads
+                const LOGGED_UNKNOWN: u32 = 40;
                 static LOG_UNKNOWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 let log = *LOG_UNKNOWN.get_or_init(|| std::env::var("FREY_LOG_UNKNOWN_PM4").is_ok());
-                if log && self.statistics.draws % 5000 == 0 {
+                if log && LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < LOGGED_UNKNOWN {
                     eprintln!("pm4 {other:#04x} payload {:08X?}", payload);
                 }
                 self.warn(unknown_opcode_warning(other))

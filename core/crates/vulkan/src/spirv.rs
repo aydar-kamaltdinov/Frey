@@ -115,6 +115,9 @@ pub mod op {
     pub const BRANCH: u16 = 249;
     pub const BRANCH_CONDITIONAL: u16 = 250;
     pub const KILL: u16 = 252;
+    /// Screen-space derivatives (fragment shaders)
+    pub const DPDX: u16 = 207;
+    pub const DPDY: u16 = 208;
     pub const RETURN: u16 = 253;
 }
 

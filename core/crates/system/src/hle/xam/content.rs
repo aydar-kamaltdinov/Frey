@@ -250,6 +250,85 @@ pub fn xam_content_close(call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(result))
 }
 
+/// XamContentOpenFile(user, root, path, flags, ...): mounts the package (STFS) in the file at
+/// `path` at `root`, read-only. Forza Horizon 2's SpeechFacade opens its Kinect speech data so,
+/// first from a title update (none installed: not found), then from the disc
+/// (`GAME:\\nuisp1033`, 890A5EF4)
+pub fn xam_content_open_file(call: &mut Call) -> Result<Outcome, Failure> {
+    let (root, path) = (read_text(call, call.argument_u32(1))?, read_text(call, call.argument_u32(2))?);
+    let Some(volume) = open_package_file(call, &path) else {
+        call.kernel.log.push(format!("XamContentOpenFile: {path:?} not found"));
+        return Ok(Outcome::Return(ERROR_FILE_NOT_FOUND));
+    };
+    call.kernel.log.push(format!("XamContentOpenFile: {path:?} mounted at {root}:"));
+    call.kernel.files.content.read_only.insert(crate::kernel::content::mount_key(&root), volume);
+    Ok(Outcome::Return(ERROR_SUCCESS))
+}
+
+/// The STFS package in the guest file at `path`, opened
+fn open_package_file(call: &mut Call, path: &str) -> Option<std::sync::Arc<dyn frey_formats::volume::Volume>> {
+    use frey_formats::xcontent::{VolumeDescriptor, XContentHeader};
+    let resolved = call.kernel.files.resolve(path)?;
+    let Some((crate::kernel::files::Node::File(storage), _)) = crate::kernel::files::FileSystem::open_node(&resolved)
+    else {
+        return None;
+    };
+    let header = XContentHeader::read(storage.as_ref()).ok()?;
+    let VolumeDescriptor::Stfs(descriptor) = header.descriptor else {
+        return None;
+    };
+    let volume = frey_formats::volume::stfs::StfsVolume::open(storage, header.header_size, descriptor).ok()?;
+    Some(std::sync::Arc::new(volume))
+}
+
+/// A C string of up to 260 characters
+fn read_text(call: &mut Call, at: u32) -> Result<String, Failure> {
+    let mut text = String::new();
+    for offset in 0..0x104 {
+        match call.memory.read_u8(at + offset)? {
+            0 => break,
+            byte => text.push(byte as char),
+        }
+    }
+    Ok(text)
+}
+
+/// XamContentFlush(root, XOVERLAPPED*): packages live in memory, written as titles go, so
+/// nothing waits
+pub fn xam_content_flush(call: &mut Call) -> Result<Outcome, Failure> {
+    let overlapped = call.argument_u32(1);
+    if overlapped != 0 {
+        complete_overlapped(call, overlapped, ERROR_SUCCESS as u32, 0)?;
+        return Ok(Outcome::Return(ERROR_IO_PENDING));
+    }
+    Ok(Outcome::Return(ERROR_SUCCESS))
+}
+
+/// Win32 ERROR_NOT_LOGGED_ON
+const ERROR_NOT_LOGGED_ON: u64 = 0x4DF;
+
+/// XamContentGetCreator(user, XCONTENT_DATA*, BOOL* is creator, XUID* creator, XOVERLAPPED*):
+/// every package is made in this run by a signed-in profile, so the asking user is its creator
+/// (Forza Horizon 2 checks its save this way, 82DEB8B8)
+pub fn xam_content_get_creator(call: &mut Call) -> Result<Outcome, Failure> {
+    let (user, is_creator, creator) = (call.argument_u32(0), call.argument_u32(2), call.argument_u32(3));
+    let overlapped = call.argument_u32(4);
+    let Some(profile) = call.kernel.profiles.user(user).cloned() else {
+        return Ok(Outcome::Return(ERROR_NOT_LOGGED_ON));
+    };
+    if is_creator != 0 {
+        call.memory.write_u32(is_creator, 1)?;
+    }
+    if creator != 0 {
+        call.memory.write_u64(creator, profile.xuid)?;
+    }
+    if overlapped != 0 {
+        complete_overlapped(call, overlapped, ERROR_SUCCESS as u32, 0)?;
+        return Ok(Outcome::Return(ERROR_IO_PENDING));
+    }
+    Ok(Outcome::Return(ERROR_SUCCESS))
+}
+
 /// XamContentGetDeviceState(device id, XOVERLAPPED*) → ERROR_SUCCESS when it is present
 pub fn xam_content_get_device_state(call: &mut Call) -> Result<Outcome, Failure> {
     let device = call.argument_u32(0);
@@ -274,7 +353,12 @@ const LICENSE_MASK: u32 = 0;
 pub fn xam_content_get_license_mask(call: &mut Call) -> Result<Outcome, Failure> {
     let mask = call.argument_u32(0);
     let overlapped = call.argument_u32(1);
-    call.memory.write_u32(mask, LICENSE_MASK)?;
+    // Debugging (env FREY_LICENSE_MASK=<hex>): another mask, to see what a title does with it
+    let value = std::env::var("FREY_LICENSE_MASK")
+        .ok()
+        .and_then(|text| u32::from_str_radix(text.trim_start_matches("0x"), 16).ok())
+        .unwrap_or(LICENSE_MASK);
+    call.memory.write_u32(mask, value)?;
     call.kernel
         .note_once("XamContentGetLicenseMask: reported no license (a trial)");
     if overlapped != 0 {

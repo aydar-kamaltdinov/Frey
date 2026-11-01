@@ -318,7 +318,7 @@ pub const TABLE: &[Opcode] = &[
     row(
         "vcfpsxws128",
         vx128_3(6, 560),
-        &[Vd128, Vb128, Simm5],
+        &[Vd128, Vb128, Uimm5],
         Vector128,
         BinutilsVmx128,
     ),
@@ -332,7 +332,7 @@ pub const TABLE: &[Opcode] = &[
     row(
         "vcsxwfp128",
         vx128_3(6, 688),
-        &[Vd128, Vb128, Simm5],
+        &[Vd128, Vb128, Uimm5],
         Vector128,
         BinutilsVmx128,
     ),

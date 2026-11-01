@@ -146,6 +146,8 @@ pub struct System {
     last_housekeeping: u64,
     /// The workers' event rings, kept across runs (`journal`)
     journal: Vec<journal::Ring>,
+    /// The live view's server, when started (`start_live`)
+    pub live: Option<crate::live::Live>,
 }
 
 /// Presented frame times kept for reports
@@ -154,7 +156,24 @@ const PRESENT_LOG_LIMIT: usize = 1 << 20;
 /// Calls logged per traced import
 const TRACE_LIMIT: u64 = 100_000;
 
+/// `FREY_WATCH_OBJECT=<hex pc>,<hex offset>,<hex length>[,<hex register>]`
+fn watch_object() -> Option<(u32, u32, u32, u32)> {
+    static SPEC: std::sync::OnceLock<Option<(u32, u32, u32, u32)>> = std::sync::OnceLock::new();
+    *SPEC.get_or_init(|| {
+        let text = std::env::var("FREY_WATCH_OBJECT").ok()?;
+        let mut parts = text.split(',').map(|part| u32::from_str_radix(part.trim(), 16).ok());
+        // A fourth field: the register (hex), r3 without it
+        Some((parts.next()??, parts.next()??, parts.next()??, parts.next().flatten().unwrap_or(3)))
+    })
+}
+
 /// The trace limit: `FREY_TRACE_LIMIT` or [`TRACE_LIMIT`]
+/// Words printed at each register of a traced instruction (`FREY_TRACE_WORDS`, default 1)
+fn traced_words() -> u32 {
+    static WORDS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *WORDS.get_or_init(|| std::env::var("FREY_TRACE_WORDS").ok().and_then(|text| text.parse().ok()).unwrap_or(1))
+}
+
 fn trace_limit() -> u64 {
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
@@ -185,6 +204,12 @@ pub fn create_thread(
     let layout = kernel.tls.layout;
     let block = ThreadBlock::create(memory, data, stack_size, id, pc, &layout)?;
     objects::initialize(memory, block.kthread, ObjectType::Thread, 0)?;
+    if kernel.title_process == 0 {
+        use crate::kernel::layout::process;
+        kernel.title_process = data.allocate(memory, process::SIZE)?;
+        memory.write_u32(kernel.title_process + process::THREAD_QUANTUM, process::DEFAULT_THREAD_QUANTUM)?;
+    }
+    memory.write_u32(block.kthread + crate::kernel::layout::thread::PROCESS, kernel.title_process)?;
     let mut state = ThreadState {
         pc,
         lr: kernel.thread_exit_stub as u64,
@@ -214,6 +239,14 @@ pub fn create_thread(
 }
 
 impl System {
+    /// Starts the live view on 127.0.0.1:`port` (`live`) with the first watches (`;`-separated)
+    pub fn start_live(&mut self, port: u16, watches: &str) -> std::io::Result<()> {
+        let view = self.memory.view();
+        let registers = self.memory.gpu_registers.clone();
+        self.live = Some(crate::live::Live::start(port, view, registers, watches)?);
+        Ok(())
+    }
+
     /// Host time spent on GPU commands and the renderer: the GPU thread's busy time when it
     /// runs, else the system loop's time servicing graphics
     pub fn graphics_busy_nanos(&self) -> u64 {
@@ -293,6 +326,7 @@ impl System {
             worker_time: Default::default(),
             last_housekeeping: 0,
             journal: Vec::new(),
+            live: None,
             samples: Default::default(),
             wake_pending: true,
             turns: 0,
@@ -355,6 +389,7 @@ impl System {
     }
 
     pub fn run(&mut self, max_steps: u64) -> Stop {
+        self.memory.mark_watched_range();
         // Guest threads on several host threads (`parallel`): needs the GPU on its own thread
         if parallel::enabled() && self.kernel.graphics.gpu_thread.is_some() {
             return self.run_parallel(max_steps);
@@ -408,6 +443,7 @@ impl System {
                 self.kernel
                     .timers
                     .fire(&mut self.memory, now)
+                    .and_then(|()| self.kernel.service_signin(&mut self.memory))
                     .and_then(|()| self.kernel.scheduler.wake(&mut self.memory, now))
             } else {
                 Ok(())
@@ -482,6 +518,7 @@ impl System {
             let began = self.kernel.clock.elapsed_nanos();
             let thread_id = self.kernel.scheduler.threads[index].block.id;
             let (ran, stop) = self.run_thread(index, budget);
+            self.log_traced_pcs(thread_id);
             // A yield after (almost) no work: a spin loop (Sleep(0), spin hints); or full
             // quanta that keep ending in the same loop: polling memory another thread or the
             // GPU will change (on the console the others run meanwhile on other hardware
@@ -531,6 +568,17 @@ impl System {
         graphics.last_frames = frames;
         if graphics.last_frames != frames_before && graphics.present_times.len() < PRESENT_LOG_LIMIT {
             graphics.present_times.push(self.kernel.clock.elapsed_nanos());
+        }
+        if let Some(live) = self.live.as_mut() {
+            let imports = &self.imports;
+            let guest_seconds = self.kernel.clock.elapsed_nanos() as f64 / 1e9;
+            live.publish(frames, guest_seconds, || {
+                imports
+                    .iter()
+                    .filter(|slot| slot.calls > 0)
+                    .map(|slot| (slot.import.display_name(), slot.calls))
+                    .collect()
+            });
         }
         // An INTERRUPT packet's payload is a mask of the processors to interrupt: the
         // handler runs once on each (Beyond Good & Evil HD's handler clears its processor's
@@ -688,6 +736,77 @@ impl System {
         (index == 0).then_some(Stop::Exited(code))
     }
 
+    /// Debugging (`FREY_TRACE_PC`): the traced instructions thread `thread_id` ran in its
+    /// turn, with their registers and the word each points at (when mapped), into the kernel log (the first TRACED_PC_LINES; the parallel
+    /// run keeps them in the journal instead)
+    fn log_traced_pcs(&mut self, thread_id: u32) {
+        // At most FREY_TRACE_LIMIT lines (shared with import tracing)
+        for record in frey_cpu::jit::trace::take_traces() {
+            if self.traced >= trace_limit() {
+                continue;
+            }
+            // Debugging (env FREY_WATCH_OBJECT=<hex pc>,<hex offset>,<hex length>): writes to
+            // that part of the object r3 holds at the traced pc are watched from then on
+            if let Some((pc, offset, length, register)) = watch_object() {
+                if record.pc == pc {
+                    let index = frey_cpu::jit::trace::REGISTERS.iter().position(|&r| r as u32 == register);
+                    let start = record.registers[index.expect("a traced register")].wrapping_add(offset);
+                    if crate::memory::watched::range().map(|range| range.0) != Some(start) {
+                        crate::memory::watched::set_range(start, start + length);
+                        self.memory.mark_watched_range();
+                    }
+                }
+            }
+            self.traced += 1;
+            // Debugging (env FREY_TRACE_PEEK=<reg>:<hex offset>[:<hex offset>...],...): at each
+            // traced instruction the four floats at register + offsets (a pointer at each
+            // offset but the last)
+            if let Ok(spec) = std::env::var("FREY_TRACE_PEEK") {
+                for chain in spec.split(',') {
+                    let mut parts = chain.split(':');
+                    let register: u32 = parts.next().and_then(|r| r.parse().ok()).unwrap_or(0);
+                    let index = frey_cpu::jit::trace::REGISTERS.iter().position(|&r| r as u32 == register);
+                    let Some(index) = index else { continue };
+                    let mut at = record.registers[index];
+                    let offsets: Vec<u32> = parts.filter_map(|o| u32::from_str_radix(o, 16).ok()).collect();
+                    for (place, offset) in offsets.iter().enumerate() {
+                        at = at.wrapping_add(*offset);
+                        if place + 1 < offsets.len() {
+                            at = self.memory.read_u32(at).unwrap_or(0);
+                        }
+                    }
+                    let floats: Vec<f32> = (0..4)
+                        .map(|i| f32::from_bits(self.memory.read_u32(at + 4 * i).unwrap_or(0)))
+                        .collect();
+                    eprintln!("peek pc {:08X} {chain} at {at:08X}: {floats:?} t {:.2}", record.pc, record.nanos as f64 / 1e9);
+                }
+            }
+            let registers: Vec<String> = frey_cpu::jit::trace::REGISTERS
+                .iter()
+                .zip(record.registers)
+                .map(|(register, value)| {
+                    let words: Vec<String> = (0..traced_words())
+                        .map_while(|index| self.memory.read_u32(value.wrapping_add(4 * index)).ok())
+                        .map(|word| format!("{word:08X}"))
+                        .collect();
+                    match words.is_empty() {
+                        true => format!("r{register} {value:08X}"),
+                        false => format!("r{register} {value:08X} [{}]", words.join(" ")),
+                    }
+                })
+                .collect();
+            self.kernel
+                .log
+                .push(format!(
+                    "pc {:08X} thread {thread_id}: {} lr {:08X} at {:.2} s",
+                    record.pc,
+                    registers.join(" "),
+                    record.lr,
+                    record.nanos as f64 / 1e9
+                ));
+        }
+    }
+
     /// Runs the HLE function behind the thunk at `call_site` for thread `index`.
     fn call_import(&mut self, index: usize, state: &mut ThreadState, call_site: u32) -> AfterCall {
         // A kernel call may signal objects other threads wait on
@@ -727,21 +846,23 @@ impl System {
         if traced_all {
             self.traced += 1;
         }
-        if traced_all
-            || (self.trace_import.is_some()
-                && self.trace_import.as_deref() == self.imports[slot].import.name
-                && calls <= trace_limit())
-        {
+        // FREY_TRACE_IMPORT=<name>[,<name>...]: those imports (or * for all)
+        let named = self.trace_import.as_deref().is_some_and(|list| {
+            self.imports[slot].import.name.is_some_and(|name| list.split(',').any(|item| item == name))
+        });
+        if traced_all || (named && calls <= trace_limit()) {
             self.tracing_call = true;
             let name = self.imports[slot].import.display_name();
+            let callers: Vec<String> =
+                self.guest_callers(state).iter().map(|address| format!("{address:08X}")).collect();
             self.kernel.log.push(format!(
-                "trace {:.3} s {name}: thread {thread_id} r3-r6 {:08X} {:08X} {:08X} {:08X} lr {:08X}",
+                "trace {:.3} s {name}: thread {thread_id} r3-r6 {:08X} {:08X} {:08X} {:08X} calls {}",
                 self.kernel.clock.elapsed_nanos() as f64 / 1e9,
                 state.gpr[3] as u32,
                 state.gpr[4] as u32,
                 state.gpr[5] as u32,
                 state.gpr[6] as u32,
-                state.lr as u32
+                callers.join(" ")
             ));
         }
         let Some(function) = function else {
@@ -752,7 +873,42 @@ impl System {
                 thread: thread_id,
             });
         };
-        self.finish_call(index, state, call_site, Some(slot), function)
+        let after = self.finish_call(index, state, call_site, Some(slot), function);
+        if !self.kernel.modules.new_thunks.is_empty() {
+            self.bind_module_thunks();
+        }
+        after
+    }
+
+    /// Return addresses of the code calling an import: LR, then the back chain from r1 (each
+    /// frame's word 0 is the caller's r1, the caller's LR saved at -8 of that frame)
+    fn guest_callers(&mut self, state: &ThreadState) -> Vec<u32> {
+        use frey_cpu::memory::Memory;
+        const FRAMES: usize = 8;
+        const SAVED_LINK: u32 = 8;
+        let mut callers = vec![state.lr as u32];
+        let mut frame = state.gpr[1] as u32;
+        while callers.len() < FRAMES {
+            let Ok(caller) = self.memory.read_u32(frame) else { break };
+            if caller <= frame {
+                break;
+            }
+            match self.memory.read_u32(caller.wrapping_sub(SAVED_LINK)) {
+                Ok(link) if link != 0 => callers.push(link),
+                _ => break,
+            }
+            frame = caller;
+        }
+        callers
+    }
+
+    /// Binds the thunks of modules the last call loaded (XexLoadImage) like the title's
+    fn bind_module_thunks(&mut self) {
+        for (site, import) in std::mem::take(&mut self.kernel.modules.new_thunks) {
+            let function = import.name.and_then(|name| hle::find(&import.library, name));
+            self.import_by_site.insert(site, self.imports.len());
+            self.imports.push(ImportSlot { import, function, calls: 0 });
+        }
     }
 
     /// Calls `function` for thread `index` and applies its outcome; `import` names it in stops.
@@ -872,6 +1028,7 @@ mod audit_deep {
             worker_time: Default::default(),
             last_housekeeping: 0,
             journal: Vec::new(),
+            live: None,
         }
     }
 

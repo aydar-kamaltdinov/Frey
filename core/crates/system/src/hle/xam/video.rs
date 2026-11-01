@@ -34,8 +34,25 @@ pub fn x_get_language(_call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(crate::kernel::xconfig::LANGUAGE_ENGLISH as u64))
 }
 
+/// XamGetLocale() / XamGetLocaleEx() -> the console's locale (agrees with its XConfig country)
+pub fn xam_get_locale(_call: &mut Call) -> Result<Outcome, Failure> {
+    Ok(Outcome::Return(crate::kernel::xconfig::LOCALE_UNITED_STATES as u64))
+}
+
 /// XGetGameRegion() -> the console's game region
 pub fn x_get_game_region(call: &mut Call) -> Result<Outcome, Failure> {
     call.kernel.note_once("XGetGameRegion: reported 0x00FF (North America, assumed)");
     Ok(Outcome::Return(GAME_REGION as u64))
+}
+
+/// Bytes of the dashboard app info written (Forza Horizon 2 zeroes and reads 16, 82C5F5D8)
+const DASH_APP_INFO_BYTES: u32 = 16;
+
+/// XamGetActiveDashAppInfo(info*): no dashboard app runs beside the title (zeroed info)
+pub fn xam_get_active_dash_app_info(call: &mut Call) -> Result<Outcome, Failure> {
+    let out = call.argument_u32(0);
+    if out != 0 {
+        call.memory.write_bytes(out, &[0; DASH_APP_INFO_BYTES as usize])?;
+    }
+    Ok(Outcome::Return(0))
 }

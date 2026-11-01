@@ -12,10 +12,12 @@ pub mod depth_color;
 pub mod device;
 #[cfg(target_os = "android")]
 pub mod driver;
+pub mod gamma;
 pub mod pipeline_cache;
 pub mod present;
 pub mod renderdoc;
 pub mod renderer;
+mod resolve_rect;
 pub mod shader;
 pub mod spirv;
 pub mod vertex_cache;

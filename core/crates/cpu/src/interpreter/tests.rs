@@ -247,6 +247,52 @@ fn exec_result_fits_two_registers() {
 }
 
 #[test]
+fn vmx128_signed_fixed_point_to_float_uses_unsigned_scale() {
+    // The signedness belongs to the integer lanes; the five-bit scale is 0..31.
+    // In particular, 16, 17 and 31 must not become -16, -15 and -1.
+    let pack = |words: [u32; 4]| {
+        words
+            .into_iter()
+            .fold(0u128, |value, word| (value << 32) | word as u128)
+    };
+    for scale in 0..32 {
+        // vcsxwfp128 v100,v101,scale: exercise both high register fields as well.
+        let word = (6 << 26) | (4 << 21) | (3 << 2) | (5 << 11) | 3 | 688 | (scale << 16);
+        let (state, _) = run(&[word], |state, _| {
+            state.vr[101] = pack([0x4000_0000, 0xC000_0000, 0x8000_0000, 0]);
+        });
+        let magnitude = 2f32.powi(30 - scale as i32);
+        let expected = [magnitude, -magnitude, -2f32.powi(31 - scale as i32), 0.0];
+        assert_eq!(
+            state.vr[100],
+            pack(expected.map(f32::to_bits)),
+            "scale {scale}"
+        );
+        assert_eq!(state.vscr, 0, "scale {scale} must not saturate");
+    }
+}
+
+#[test]
+fn vmx128_float_to_signed_fixed_point_uses_unsigned_scale() {
+    let pack = |words: [u32; 4]| {
+        words
+            .into_iter()
+            .fold(0u128, |value, word| (value << 32) | word as u128)
+    };
+    for scale in 0..32 {
+        // vcfpsxws128 v100,v101,scale, with exact powers of two and no saturation.
+        let word = (6 << 26) | (4 << 21) | (3 << 2) | (5 << 11) | 3 | 560 | (scale << 16);
+        let (state, _) = run(&[word], |state, _| {
+            state.vr[101] = pack([0.5, -0.5, 0.0, 2f32.powi(-(scale as i32))].map(f32::to_bits));
+        });
+        let magnitude = if scale == 0 { 0 } else { 1i32 << (scale - 1) };
+        let expected = [magnitude as u32, (-magnitude) as u32, 0, 1];
+        assert_eq!(state.vr[100], pack(expected), "scale {scale}");
+        assert_eq!(state.vscr, 0, "scale {scale} must not saturate");
+    }
+}
+
+#[test]
 fn audit_frey_reservation_detects_another_threads_aba_write() {
     let mut memory = FlatMemory::new(BASE, SIZE);
     memory.write_u32(BASE, 0x7C60_2028).unwrap(); // lwarx r3,0,r4

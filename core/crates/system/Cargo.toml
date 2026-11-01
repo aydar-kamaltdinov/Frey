@@ -5,7 +5,11 @@ edition.workspace = true
 description = "The Xbox 360 system for the Frey core: guest memory, XEX loader, HLE kernel"
 
 [dependencies]
+aes = "0.8"
 frey-cpu = { path = "../cpu" }
 frey-formats = { path = "../formats" }
 frey-gpu = { path = "../gpu" }
 frey-xma = { path = "../xma" }
+lzxd = "0.2"
+sha1 = { version = "0.10", default-features = false, features = ["compress"] }
+sha2 = { version = "0.10", default-features = false, features = ["compress"] }

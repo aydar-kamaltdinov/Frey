@@ -357,7 +357,8 @@ impl PressScript {
                 When::Seconds(at, hold) => (at..at + hold).contains(&now),
                 When::Frames(at, hold) => (at..at + hold).contains(&frame),
             })
-            .fold(0, |buttons, (button, _)| buttons | button);
+            .fold(0, |buttons, (button, _)| buttons | button)
+            | system.live.as_ref().map_or(0, |live| live.held_buttons() as u32);
         let trigger = |bit: u32| if held & bit != 0 { u8::MAX } else { 0 };
         system.kernel.input.pads[0].apply(frey_system::kernel::input::Controls {
             buttons: held as u16,
@@ -400,8 +401,8 @@ fn run_limited(system: &mut System, steps: u64) -> Stop {
     }
     let mut shots = Shots::from_env();
     let script = PressScript::from_env().or_else(|| {
-        // A real-time limit or screenshots alone run in slices too
-        (std::env::var("FREY_SECONDS").is_ok() || shots.is_some()).then(|| PressScript {
+        // A real-time limit, screenshots or the live view (its presses) alone run in slices too
+        (std::env::var("FREY_SECONDS").is_ok() || shots.is_some() || system.live.is_some()).then(|| PressScript {
             presses: Vec::new(),
             started: Instant::now(),
         })
@@ -568,6 +569,16 @@ fn run(arguments: &[String]) -> Result<()> {
     );
     for (import, block) in &system.image.variables {
         println!("variable {:<32} {block:08X}", import.display_name());
+    }
+    // FREY_LIVE=<port> (empty: the default): the live view at http://127.0.0.1:<port>/, with
+    // the watches of FREY_LIVE_WATCH (`;`-separated)
+    if let Ok(port) = std::env::var("FREY_LIVE") {
+        let port = port.parse().unwrap_or(frey_system::live::DEFAULT_PORT);
+        let watches = std::env::var("FREY_LIVE_WATCH").unwrap_or_default();
+        match system.start_live(port, &watches) {
+            Ok(()) => eprintln!("live view: http://127.0.0.1:{port}/"),
+            Err(error) => eprintln!("live view: port {port}: {error}"),
+        }
     }
     if let Some(hz) = std::env::var("FREY_VBLANK_HZ")
         .ok()
@@ -845,6 +856,9 @@ fn run(arguments: &[String]) -> Result<()> {
         "  predicated packets skipped: {}",
         statistics.predicated_skipped
     );
+    for (opcode, count) in statistics.predicated_skipped_by_opcode.iter().enumerate().filter(|(_, c)| **c > 0) {
+        println!("    skipped type-3 {opcode:#04x}: {count}");
+    }
     println!(
         "  frames the GPU presented (swap markers executed): {}",
         processor.frames
@@ -920,6 +934,12 @@ fn run(arguments: &[String]) -> Result<()> {
         for ((pc, lr), (count, value, values)) in sites {
             println!("  written at pc {pc:08X} (lr {lr:08X}): {count} times, last {value:#x}, values {values:08X?}");
         }
+    }
+    for site in &system.memory.watch_value_sites {
+        println!(
+            "watched value at pc {:08X} (lr {:08X}): {} writes, first {:08X} at {:08X}",
+            site.pc, site.lr, site.count, site.value, site.address
+        );
     }
     for line in &system.kernel.log {
         println!("kernel: {line}");
@@ -1040,34 +1060,23 @@ fn run(arguments: &[String]) -> Result<()> {
             println!("  {line}");
         }
     }
-    let display = &system.memory.gpu_registers.display_writes();
-    if !display.is_empty() {
-        let mut counts: std::collections::BTreeMap<u32, (u64, u32)> = Default::default();
-        for &(register, value) in display {
-            let entry = counts.entry(register * 4).or_default();
-            entry.0 += 1;
-            entry.1 = value;
-        }
-        // The last 256 gamma LUT colors (DC_LUT_30_COLOR: 10 bits each of R, G, B)
-        let lut: Vec<u32> = display
-            .iter()
-            .filter(|(register, _)| register * 4 == 0x6494)
-            .map(|&(_, value)| value)
-            .collect();
-        if lut.len() >= 256 {
-            let last = &lut[lut.len() - 256..];
-            let samples: Vec<String> = [0usize, 16, 32, 64, 96, 128, 160, 192, 224, 255]
+    let display = system.memory.gpu_registers.display();
+    if !display.counts.is_empty() {
+        let gamma = &display.gamma;
+        println!("gamma ramp: {:?} shown, {} data writes", gamma.shown(), gamma.generation);
+        for kind in [frey_gpu::display::LutKind::Table, frey_gpu::display::LutKind::Pwl] {
+            let samples: Vec<String> = [0u32, 64, 128, 256, 384, 512, 640, 768, 896, 1023]
                 .iter()
-                .map(|&i| {
-                    let v = last[i];
-                    format!("{i}:{}/{}/{}", v >> 20 & 0x3FF, v >> 10 & 0x3FF, v & 0x3FF)
+                .map(|&input| {
+                    let out = |channel| gamma.output_of(kind, channel, input);
+                    format!("{input}:{}/{}/{}", out(0), out(1), out(2))
                 })
                 .collect();
-            println!("gamma LUT (last upload, index:r/g/b of 1023): {}", samples.join(" "));
+            println!("  {kind:?} (input:r/g/b of 1023): {}", samples.join(" "));
         }
         println!("display register writes (byte offset: count, last value):");
-        for (offset, (count, value)) in counts {
-            println!("  {offset:04X}: {count:>5}  {value:08X}");
+        for (register, (count, value)) in &display.counts {
+            println!("  {:04X}: {count:>5}  {value:08X}", register * 4);
         }
     }
     for ((select, ran), count) in &system.kernel.graphics.processor().statistics.predicated_draws {

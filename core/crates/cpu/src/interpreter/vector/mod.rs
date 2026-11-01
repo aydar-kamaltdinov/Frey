@@ -696,9 +696,12 @@ pub fn vspltisw128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     })
 }
 
-/// The scaled VMX128 conversions take a signed scale (SIMM) or an unsigned one (UIMM)
+/// The scale of all four VMX128 conversions is an unsigned 5-bit power of two, whatever the
+/// binutils table calls it (SIMM for the signed two): as AltiVec's UIM, and 31 is everywhere in
+/// the games' signed conversions, a sensible 2^-31 and a senseless "-1". As signed, Forza
+/// Horizon 2's camera (fixed point, 829BD6FC, field 17) was 2^32 times too far from its car.
 pub fn vcsxwfp128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
-    immediate_unary(core, db128(word), |b, _| float::from_signed(b, simm5(word)))
+    immediate_unary(core, db128(word), |b, _| float::from_signed(b, uimm5(word) as i32))
 }
 
 pub fn vcuxwfp128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
@@ -709,7 +712,7 @@ pub fn vcuxwfp128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
 
 pub fn vcfpsxws128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     immediate_unary(core, db128(word), |b, context| {
-        float::to_signed(b, simm5(word), context)
+        float::to_signed(b, uimm5(word) as i32, context)
     })
 }
 

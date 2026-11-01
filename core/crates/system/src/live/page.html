@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Frey Live</title>
+<style>
+:root {
+  --bg: #f6f6f4; --panel: #ffffff; --text: #1d1d1b; --muted: #6b6b66; --line: #e2e2dc;
+  --accent: #c2410c; --flash: #fde68a; --red: #dc2626; --green: #16a34a; --blue: #2563eb;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #141413; --panel: #1f1f1d; --text: #ecebe6; --muted: #9a9890; --line: #33332f;
+    --accent: #fb923c; --flash: #713f12; --red: #f87171; --green: #4ade80; --blue: #60a5fa; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
+header { display: flex; gap: 18px; align-items: baseline; padding: 10px 16px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+header h1 { font-size: 15px; margin: 0; color: var(--accent); }
+header .stat b { font-weight: 600; }
+#status.off { color: var(--red); }
+main { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 12px; padding: 12px 16px; }
+@media (max-width: 900px) { main { grid-template-columns: minmax(0, 1fr); } }
+section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; min-width: 0; }
+section h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 8px; display: flex; gap: 8px; align-items: center; }
+section h2 .grow { flex: 1; }
+input, button, select { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 5px; padding: 4px 8px; }
+button { cursor: pointer; }
+button:hover { border-color: var(--accent); }
+table { width: 100%; border-collapse: collapse; }
+td, th { padding: 3px 6px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+th { color: var(--muted); font-weight: 500; }
+td.num { text-align: right; }
+tr.flash td { background: var(--flash); transition: background 0s; }
+tr td { transition: background 1.2s; }
+tr.sel td { outline: 1px solid var(--accent); }
+.scroll { max-height: 420px; overflow: auto; }
+.muted { color: var(--muted); }
+canvas { display: block; width: 100%; }
+.spark { width: 140px; height: 22px; }
+.row { display: flex; gap: 6px; margin-bottom: 8px; flex-wrap: wrap; }
+.row input { flex: 1; min-width: 180px; }
+.help { color: var(--muted); font-size: 12px; margin: 4px 0 0; }
+.x { color: var(--muted); border: none; background: none; padding: 0 4px; }
+.x:hover { color: var(--red); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Frey Live</h1>
+  <span class="stat">frame <b id="frames">–</b></span>
+  <span class="stat">fps <b id="fps">–</b></span>
+  <span class="stat">guest <b id="guest">–</b> s</span>
+  <span id="status" class="stat">connecting…</span>
+  <span class="stat" id="pad">
+    <button data-press="LEFT">◀</button><button data-press="UP">▲</button><button data-press="DOWN">▼</button><button data-press="RIGHT">▶</button>
+    <button data-press="A">A</button><button data-press="B">B</button><button data-press="X">X</button><button data-press="Y">Y</button>
+    <button data-press="LB">LB</button><button data-press="RB">RB</button><button data-press="START">Start</button><button data-press="BACK">Back</button>
+  </span>
+</header>
+<main>
+  <div style="display:grid; gap:12px; min-width:0">
+    <section>
+      <h2>Watches</h2>
+      <div class="row">
+        <input id="item" placeholder="label=f:82B71360   w: h: b: f: d: p:ADDR+OFF r:REG" autocomplete="off">
+        <button id="add">Add</button>
+      </div>
+      <table>
+        <thead><tr><th>item</th><th>value</th><th class="num">changes</th><th class="num">ago</th><th>history</th><th></th></tr></thead>
+        <tbody id="watches"></tbody>
+      </table>
+      <p class="help">Hex numbers. w word, h half, b byte, f float, d double, p pointer path (p:ADDR+OFF+OFF), r GPU register (dword index; display block from r:1900). Click a row for a large plot.</p>
+    </section>
+    <section>
+      <h2><span class="grow">Value search</span><span id="scanCount" class="muted"></span></h2>
+      <div class="row">
+        <select id="scanKind"><option value="w">word</option><option value="h">half</option><option value="b">byte</option><option value="f">float</option></select>
+        <input id="scanValue" placeholder="value (60, 0x3C, 0.6)" autocomplete="off">
+        <button id="scanNew">New search</button>
+      </div>
+      <div class="row">
+        <button data-filter="eq">= value</button><button data-filter="changed">changed</button>
+        <button data-filter="unchanged">unchanged</button><button data-filter="increased">increased</button>
+        <button data-filter="decreased">decreased</button>
+      </div>
+      <div class="scroll" style="max-height:220px"><table><tbody id="scanFound"></tbody></table></div>
+      <p id="scanError" class="help"></p>
+    </section>
+    <section>
+      <h2><span id="plotTitle" class="grow">Plot</span></h2>
+      <canvas id="plot" height="200"></canvas>
+    </section>
+    <section>
+      <h2><span class="grow">Changes</span><button id="pause">Pause</button><button id="clear">Clear</button></h2>
+      <div class="scroll"><table>
+        <thead><tr><th>time</th><th>frame</th><th>item</th><th>old</th><th>new</th></tr></thead>
+        <tbody id="changes"></tbody>
+      </table></div>
+    </section>
+  </div>
+  <div style="display:grid; gap:12px; align-content:start; min-width:0">
+    <section>
+      <h2><span class="grow">Display gamma</span><span id="gammaInfo" class="muted"></span></h2>
+      <canvas id="gamma" height="220"></canvas>
+    </section>
+    <section>
+      <h2><span class="grow">Kernel calls</span><input id="filter" placeholder="filter" style="width:140px"></h2>
+      <div class="scroll"><table>
+        <thead><tr><th>import</th><th class="num">per s</th><th class="num">total</th></tr></thead>
+        <tbody id="imports"></tbody>
+      </table></div>
+    </section>
+  </div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const esc = text => String(text).replace(/[&<>"]/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[ch]));
+const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+let state = null, prevState = null, nextChange = 0, paused = false, selected = null;
+const histories = {}, rows = {}, rates = {};
+let lastChanges = [];
+
+async function get(path) {
+  const response = await fetch(path, { cache: 'no-store' });
+  return response.json();
+}
+
+function sizeCanvas(canvas) {
+  const ratio = window.devicePixelRatio || 1;
+  const width = canvas.clientWidth, height = canvas.clientHeight || canvas.height;
+  if (canvas.width !== Math.round(width * ratio)) { canvas.width = Math.round(width * ratio); canvas.height = Math.round(height * ratio); }
+  const context = canvas.getContext('2d');
+  context.setTransform(ratio, 0, 0, ratio, 0, 0);
+  return [context, width, height];
+}
+
+function drawSeries(canvas, points, now, span, axes) {
+  const [c, w, h] = sizeCanvas(canvas);
+  c.clearRect(0, 0, w, h);
+  if (!points || points.length === 0) return;
+  const from = now - span;
+  const visible = points.filter(p => p[0] >= from);
+  const before = points.filter(p => p[0] < from).pop();
+  const series = before ? [[from, before[1]], ...visible] : visible;
+  if (series.length === 0) return;
+  let lo = Math.min(...series.map(p => p[1])), hi = Math.max(...series.map(p => p[1]));
+  if (lo === hi) { lo -= 1; hi += 1; }
+  const pad = axes ? 16 : 2;
+  const x = t => (t - from) / span * (w - 2) + 1;
+  const y = v => h - pad - (v - lo) / (hi - lo) * (h - 2 * pad);
+  c.strokeStyle = css('--accent'); c.lineWidth = 1.5; c.beginPath();
+  series.forEach((p, i) => { const px = x(p[0]), py = y(p[1]);
+    if (i === 0) c.moveTo(px, py); else { c.lineTo(px, y(series[i - 1][1])); c.lineTo(px, py); } });
+  c.lineTo(x(now), y(series[series.length - 1][1])); c.stroke();
+  if (axes) {
+    c.fillStyle = css('--muted'); c.font = '11px ui-monospace, monospace';
+    c.fillText(String(+hi.toPrecision(6)), 4, 11); c.fillText(String(+lo.toPrecision(6)), 4, h - 3);
+    c.fillText(`last ${span}s`, w - 60, h - 3);
+  }
+}
+
+function drawGamma(gamma) {
+  const canvas = $('gamma'); const [c, w, h] = sizeCanvas(canvas);
+  c.clearRect(0, 0, w, h);
+  const size = Math.min(w, h) - 8, left = (w - size) / 2, top = 4;
+  c.strokeStyle = css('--line'); c.strokeRect(left, top, size, size);
+  c.setLineDash([3, 3]); c.beginPath(); c.moveTo(left, top + size); c.lineTo(left + size, top); c.stroke(); c.setLineDash([]);
+  [['r', '--red'], ['g', '--green'], ['b', '--blue']].forEach(([key, color]) => {
+    c.strokeStyle = css(color); c.lineWidth = 1.5; c.beginPath();
+    gamma[key].forEach((value, i) => { const px = left + i / (gamma[key].length - 1) * size, py = top + size - value / 1023 * size;
+      if (i === 0) c.moveTo(px, py); else c.lineTo(px, py); });
+    c.stroke();
+  });
+  $('gammaInfo').textContent = `${gamma.kind}, ${gamma.writes} writes`;
+}
+
+function renderWatches() {
+  const body = $('watches');
+  const seen = new Set();
+  state.watches.forEach(watch => {
+    seen.add(watch.item);
+    let row = rows[watch.item];
+    if (!row) {
+      row = document.createElement('tr');
+      row.innerHTML = `<td></td><td></td><td class="num"></td><td class="num"></td><td><canvas class="spark" height="22"></canvas></td><td><button class="x" title="remove">✕</button></td>`;
+      row.children[0].textContent = watch.label ? `${watch.label} (${watch.item.split('=').pop()})` : watch.item;
+      row.querySelector('button').onclick = async event => { event.stopPropagation();
+        await get('/watch?remove=' + encodeURIComponent(watch.item)); if (selected === watch.item) selected = null; };
+      row.onclick = () => { selected = watch.item; document.querySelectorAll('#watches tr').forEach(r => r.classList.remove('sel')); row.classList.add('sel'); };
+      body.appendChild(row); rows[watch.item] = row; row.dataset.changes = watch.changes;
+    }
+    if (row.children[1].textContent !== watch.value) row.children[1].textContent = watch.value;
+    row.children[2].textContent = watch.changes;
+    row.children[3].textContent = watch.changes ? (state.time - watch.last_change).toFixed(1) + 's' : '–';
+    if (String(watch.changes) !== row.dataset.changes) {
+      row.dataset.changes = watch.changes; row.classList.add('flash'); setTimeout(() => row.classList.remove('flash'), 60);
+    }
+    drawSeries(row.querySelector('canvas'), histories[watch.item], state.time, 30, false);
+  });
+  Object.keys(rows).forEach(item => { if (!seen.has(item)) { rows[item].remove(); delete rows[item]; } });
+  if (selected && histories[selected]) {
+    $('plotTitle').textContent = 'Plot: ' + selected;
+    drawSeries($('plot'), histories[selected], state.time, 60, true);
+  }
+}
+
+function renderImports() {
+  if (prevState && state.time > prevState.time) {
+    const before = Object.fromEntries(prevState.imports);
+    const dt = state.time - prevState.time;
+    state.imports.forEach(([name, calls]) => {
+      const rate = (calls - (before[name] || 0)) / dt;
+      rates[name] = rates[name] === undefined ? rate : rates[name] * 0.7 + rate * 0.3;
+    });
+  }
+  const filter = $('filter').value.toLowerCase();
+  const list = state.imports.filter(([name]) => name.toLowerCase().includes(filter))
+    .sort((a, b) => (rates[b[0]] || 0) - (rates[a[0]] || 0) || b[1] - a[1]).slice(0, 80);
+  $('imports').innerHTML = list.map(([name, calls]) =>
+    `<tr><td>${esc(name)}</td><td class="num">${(rates[name] || 0).toFixed(0)}</td><td class="num">${calls}</td></tr>`).join('');
+}
+
+function renderChanges() {
+  $('changes').innerHTML = lastChanges.slice(-300).reverse().map(change =>
+    `<tr><td>${change.time.toFixed(2)}</td><td>${change.frame}</td><td>${esc(change.item)}</td><td class="muted">${esc(change.old)}</td><td>${esc(change.new)}</td></tr>`).join('');
+}
+
+let fpsFrames = null, fpsTime = null;
+async function tick() {
+  try {
+    prevState = state;
+    state = await get('/state');
+    $('status').textContent = 'live'; $('status').className = 'stat';
+    $('frames').textContent = state.frames; $('guest').textContent = state.guest_seconds.toFixed(1);
+    if (fpsTime !== null && state.time - fpsTime >= 1) {
+      $('fps').textContent = ((state.frames - fpsFrames) / (state.time - fpsTime)).toFixed(1);
+      fpsFrames = state.frames; fpsTime = state.time;
+    } else if (fpsTime === null) { fpsFrames = state.frames; fpsTime = state.time; }
+    if (!paused && state.next_change > nextChange) {
+      const fresh = await get('/changes?since=' + nextChange);
+      lastChanges = lastChanges.concat(fresh).slice(-2000);
+      nextChange = state.next_change;
+      renderChanges();
+    }
+    renderWatches(); renderImports(); drawGamma(state.gamma);
+  } catch (error) {
+    $('status').textContent = 'disconnected'; $('status').className = 'stat off';
+  }
+  setTimeout(tick, 250);
+}
+
+async function refreshHistories() {
+  if (state) {
+    for (const watch of state.watches) {
+      try { histories[watch.item] = await get('/history?item=' + encodeURIComponent(watch.item)); } catch (error) {}
+    }
+  }
+  setTimeout(refreshHistories, 500);
+}
+
+async function addItem() {
+  const text = $('item').value.trim(); if (!text) return;
+  const result = await get('/watch?add=' + encodeURIComponent(text));
+  if (result.error) { $('item').style.borderColor = css('--red'); return; }
+  $('item').style.borderColor = ''; $('item').value = '';
+}
+function showScan(result) {
+  $('scanError').textContent = result.error || '';
+  $('scanCount').textContent = `${result.count} candidates`;
+  $('scanFound').innerHTML = result.found.map(found =>
+    `<tr><td>${found.address}</td><td>${esc(found.value)}</td><td><button data-watch="${found.watch}">watch</button></td></tr>`).join('');
+  $('scanFound').querySelectorAll('button').forEach(button =>
+    button.onclick = () => get('/watch?add=' + encodeURIComponent(button.dataset.watch)));
+}
+$('scanNew').onclick = async () => showScan(await get(`/scan?kind=${$('scanKind').value}&value=${encodeURIComponent($('scanValue').value)}`));
+document.querySelectorAll('[data-filter]').forEach(button => button.onclick = async () =>
+  showScan(await get(`/scan?filter=${button.dataset.filter}&value=${encodeURIComponent($('scanValue').value)}`)));
+document.querySelectorAll('[data-press]').forEach(button => button.onclick = () => get('/press?button=' + button.dataset.press));
+$('add').onclick = addItem;
+$('item').onkeydown = event => { if (event.key === 'Enter') addItem(); };
+$('pause').onclick = () => { paused = !paused; $('pause').textContent = paused ? 'Resume' : 'Pause'; };
+$('clear').onclick = async () => { await get('/clear'); lastChanges = []; renderChanges(); };
+tick(); refreshHistories();
+</script>
+</body>
+</html>

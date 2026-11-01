@@ -29,6 +29,7 @@ const FILE_OVERWRITE_IF: u32 = 5;
 /// Create options
 const FILE_DIRECTORY_FILE: u32 = 0x1;
 const FILE_NON_DIRECTORY_FILE: u32 = 0x40;
+const FILE_SYNCHRONOUS_IO: u32 = 0x10 | 0x20;
 /// File attributes
 const FILE_ATTRIBUTE_READONLY: u32 = 0x01;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
@@ -39,6 +40,10 @@ const FILE_BASIC_INFORMATION: u32 = 4;
 const FILE_STANDARD_INFORMATION: u32 = 5;
 const FILE_POSITION_INFORMATION: u32 = 14;
 const FILE_END_OF_FILE_INFORMATION: u32 = 20;
+/// Delete on close (BOOLEAN first)
+const FILE_DISPOSITION_INFORMATION: u32 = 13;
+/// The space set aside for a file (its end stays where it is)
+const FILE_ALLOCATION_INFORMATION: u32 = 19;
 const FILE_NETWORK_OPEN_INFORMATION: u32 = 34;
 const BASIC_SIZE: u32 = 0x28;
 const STANDARD_SIZE: u32 = 0x18;
@@ -190,6 +195,7 @@ fn open(
                     path: resolved.path.clone(),
                     node,
                     position: 0,
+                    asynchronous: options & FILE_SYNCHRONOUS_IO == 0,
                     enumeration: 0,
                 },
             );
@@ -268,7 +274,12 @@ pub fn nt_read_file(call: &mut Call) -> Result<Outcome, Failure> {
     } else {
         None
     };
-    let caller = call.state.lr as u32;
+    // The calling code (file log: who reads, Forza Horizon 2's streaming)
+    const LOGGED_FRAMES: usize = 8;
+    let callers: Vec<String> = call.backtrace(LOGGED_FRAMES).iter().map(|a| format!("{a:08X}")).collect();
+    let kthread = call.current_thread();
+    let thread = call.kernel.scheduler.by_kthread(kthread).map_or(0, |thread| thread.block.id);
+    let seconds = call.kernel.clock.elapsed_nanos() as f64 / 1e9;
     let Some(file) = open_file(call, handle) else {
         return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
     };
@@ -276,13 +287,16 @@ pub fn nt_read_file(call: &mut Call) -> Result<Outcome, Failure> {
         return Ok(Outcome::Return(status::INVALID_DEVICE_REQUEST as u64));
     };
     let storage = storage.clone();
+    let pending = file.asynchronous && (event != 0 || routine != 0);
     let position = offset.unwrap_or(file.position);
     let available = storage.len().saturating_sub(position);
     let count = (length as u64).min(available) as usize;
     file.position = position + count as u64;
     let note = format!(
-        "read {:?} at {position:#x} length {length:#x} -> {count:#x} (lr {caller:08X}, event {event:08X})",
-        file.path
+        "read {:?} at {position:#x} length {length:#x} -> {count:#x} (thread {thread}, event {event:08X}, calls {}) at {:.2} s",
+        file.path,
+        callers.join(" "),
+        seconds
     );
     call.kernel.files.log.push(note);
     if count == 0 && length > 0 {
@@ -300,6 +314,22 @@ pub fn nt_read_file(call: &mut Call) -> Result<Outcome, Failure> {
             crate::kernel::objects::set_signal_state(call.memory, object, 1)?;
         }
     }
+    // An asynchronous read reports pending although done (event set, io status written):
+    // titles count on it, Forza Horizon 2 reissues a read whose ReadFile returns TRUE without
+    // moving on (82DFCFF0) and spun on one textures.zip block
+    if pending {
+        return Ok(Outcome::Return(status::PENDING as u64));
+    }
+    Ok(Outcome::Return(status::SUCCESS as u64))
+}
+
+/// NtFlushBuffersFile(handle, io status): writes reach their package at once, nothing waits
+pub fn nt_flush_buffers_file(call: &mut Call) -> Result<Outcome, Failure> {
+    let (handle, io_status) = (call.argument_u32(0), call.argument_u32(1));
+    if open_file(call, handle).is_none() {
+        return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
+    }
+    call.write_io_status(io_status, status::SUCCESS, 0)?;
     Ok(Outcome::Return(status::SUCCESS as u64))
 }
 
@@ -438,6 +468,17 @@ pub fn nt_set_information_file(call: &mut Call) -> Result<Outcome, Failure> {
         FILE_POSITION_INFORMATION => file.position = value,
         FILE_END_OF_FILE_INFORMATION => match &file.writable {
             Some(writable) => writable.set_len(value),
+            None => return Ok(Outcome::Return(status::MEDIA_WRITE_PROTECTED as u64)),
+        },
+        // Packages grow as they are written: nothing to set aside (Forza Horizon 2 saves)
+        FILE_ALLOCATION_INFORMATION if file.writable.is_some() => {}
+        FILE_ALLOCATION_INFORMATION => return Ok(Outcome::Return(status::MEDIA_WRITE_PROTECTED as u64)),
+        // Deleted at once rather than at the close (open handles keep the data)
+        FILE_DISPOSITION_INFORMATION => match &file.content {
+            Some(package) if value >> 56 != 0 => {
+                package.remove(&file.path);
+            }
+            Some(_) => {}
             None => return Ok(Outcome::Return(status::MEDIA_WRITE_PROTECTED as u64)),
         },
         other => {

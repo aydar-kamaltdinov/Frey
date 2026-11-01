@@ -37,6 +37,8 @@ pub struct OpenFile {
     pub path: String,
     pub node: Node,
     pub position: u64,
+    /// Opened without FILE_SYNCHRONOUS_IO_*: reads with an event or APC report STATUS_PENDING
+    pub asynchronous: bool,
     /// Next entry index of a directory enumeration
     pub enumeration: usize,
 }
@@ -142,6 +144,18 @@ impl FileSystem {
             if path == *link || path.starts_with(&format!("{link}\\")) {
                 path = format!("{target}{}", &path[link.len()..]);
                 break;
+            }
+        }
+        for (root, volume) in &self.content.read_only {
+            let rest = (path == *root)
+                .then_some("")
+                .or_else(|| path.strip_prefix(&format!("{root}\\")));
+            if let Some(rest) = rest {
+                return Some(Resolved {
+                    volume: volume.clone(),
+                    path: rest.trim_matches('\\').replace('\\', "/"),
+                    content: None,
+                });
             }
         }
         for (root, package) in &self.content.mounts {

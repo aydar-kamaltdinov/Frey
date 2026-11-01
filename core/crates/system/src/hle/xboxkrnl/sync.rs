@@ -123,6 +123,36 @@ pub fn nt_wait_for_multiple_objects_ex(call: &mut Call) -> Result<Outcome, Failu
     wait(call, objects, kind, timeout)
 }
 
+/// NtSignalAndWaitForSingleObjectEx(signal handle, wait handle, mode, alertable, timeout):
+/// signals an event (set), semaphore (release 1) or mutant (release), then waits
+pub fn nt_signal_and_wait_for_single_object_ex(call: &mut Call) -> Result<Outcome, Failure> {
+    let (signal_handle, wait_handle) = (call.argument_u32(0), call.argument_u32(1));
+    let timeout = call.argument_u32(4);
+    let (Some(signal), Some(waited)) = (object(call, signal_handle), object(call, wait_handle)) else {
+        return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
+    };
+    match objects::object_type(call.memory, signal)? {
+        ObjectType::NotificationEvent | ObjectType::SynchronizationEvent => {
+            set_event_state(call, signal, 1)?;
+        }
+        ObjectType::Semaphore => {
+            if release_semaphore(call, signal, 1)?.is_none() {
+                return Ok(Outcome::Return(status::SEMAPHORE_LIMIT_EXCEEDED as u64));
+            }
+        }
+        ObjectType::Mutant => {
+            if release_mutant(call, signal)?.is_none() {
+                return Ok(Outcome::Return(status::MUTANT_NOT_OWNED as u64));
+            }
+        }
+        other => return Err(Failure::Unsupported(format!("signalling a {other:?}"))),
+    }
+    if let Some(outcome) = deliver_apc(call, call.argument_u32(3))? {
+        return Ok(outcome);
+    }
+    wait(call, vec![waited], WaitKind::Any, timeout)
+}
+
 /// KeDelayExecutionThread(mode, alertable, PLARGE_INTEGER interval)
 pub fn ke_delay_execution_thread(call: &mut Call) -> Result<Outcome, Failure> {
     if let Some(outcome) = deliver_apc(call, call.argument_u32(1))? {

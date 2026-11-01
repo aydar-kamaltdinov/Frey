@@ -65,21 +65,28 @@ pub const RBBM_STATUS_IDLE: u32 = 0;
 #[derive(Clone)]
 pub struct Registers {
     values: Arc<[AtomicU32]>,
-    /// Writes to the display controller block (bytes 0x6000-0x67FF: scanout, gamma LUT), in
-    /// order, the first `DISPLAY_LOG_LIMIT` — what the display hardware is told
-    display_writes: Arc<Mutex<Vec<(u32, u32)>>>,
+    /// The display controller block (bytes 0x6000-0x67FF: scanout, gamma LUT): what the display
+    /// hardware is told
+    display: Arc<Mutex<Display>>,
+}
+
+/// Writes to the display controller block
+#[derive(Clone, Default)]
+pub struct Display {
+    /// Per register (dword index): writes and the last value
+    pub counts: std::collections::BTreeMap<u32, (u64, u32)>,
+    pub gamma: crate::display::GammaLut,
 }
 
 /// Display controller registers (dword index): bytes 0x6000-0x67FF
 const DISPLAY_FIRST: u32 = 0x6000 / 4;
 const DISPLAY_END: u32 = 0x6800 / 4;
-const DISPLAY_LOG_LIMIT: usize = 4096;
 
 impl Default for Registers {
     fn default() -> Self {
         Self {
             values: (0..REGISTER_COUNT).map(|_| AtomicU32::new(0)).collect(),
-            display_writes: Arc::default(),
+            display: Arc::default(),
         }
     }
 }
@@ -115,10 +122,20 @@ impl Registers {
 
     pub fn set(&mut self, register: u32, value: u32) {
         if (DISPLAY_FIRST..DISPLAY_END).contains(&register) {
-            let mut writes = self.display_writes.lock().unwrap_or_else(|e| e.into_inner());
-            if writes.len() < DISPLAY_LOG_LIMIT {
-                writes.push((register, value));
+            let mut display = self.display.lock().unwrap_or_else(|e| e.into_inner());
+            let count = display.counts.entry(register).or_default();
+            // Debugging (env FREY_LOG_DISPLAY): display register values as they change (not
+            // the LUT data, see FREY_LOG_GAMMA)
+            static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let changed = count.0 == 0 || count.1 != value;
+            if changed
+                && *LOG.get_or_init(|| std::env::var("FREY_LOG_DISPLAY").is_ok())
+                && !matches!(register * 4, crate::display::DC_LUT_PWL_DATA | crate::display::DC_LUT_30_COLOR)
+            {
+                eprintln!("display {:04X} = {value:08X} (write {})", register * 4, count.0 + 1);
             }
+            *count = (count.0 + 1, value);
+            display.gamma.write(register * 4, value);
         }
         if let Some(slot) = self.values.get(register as usize) {
             slot.store(value, Ordering::Relaxed);
@@ -150,11 +167,28 @@ impl Registers {
         end <= DISPLAY_FIRST || first >= DISPLAY_END
     }
 
-    /// The display controller writes logged so far
-    pub fn display_writes(&self) -> Vec<(u32, u32)> {
-        self.display_writes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+    /// The display controller state so far
+    pub fn display(&self) -> Display {
+        self.display.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The gamma ramp
+    pub fn gamma(&self) -> crate::display::GammaLut {
+        self.display.lock().unwrap_or_else(|e| e.into_inner()).gamma.clone()
+    }
+
+    /// The gamma ramp's change count (`GammaLut::generation`)
+    pub fn gamma_generation(&self) -> u64 {
+        self.display.lock().unwrap_or_else(|e| e.into_inner()).gamma.generation
+    }
+
+    /// Every gamma-port write, including cursor changes that do not change the ramp.
+    pub(crate) fn gamma_revision(&self) -> u64 {
+        self.display.lock().unwrap_or_else(|e| e.into_inner()).gamma.revision()
+    }
+
+    /// Restores the full indexed LUT state after a replay's ordinary register delta.
+    pub(crate) fn restore_gamma(&mut self, gamma: crate::display::GammaLut) {
+        self.display.lock().unwrap_or_else(|e| e.into_inner()).gamma = gamma;
     }
 }

@@ -32,6 +32,19 @@ pub mod thread {
     pub const LAST_ERROR: u32 = 0x160;
     /// Kernel APC disable count (KeEnterCriticalRegion decrements it)
     pub const KERNEL_APC_DISABLE: u32 = 0xB0;
+    /// The thread's process (KPROCESS*): Forza Horizon 2 reads and sets its thread quantum
+    /// through it (82BF2190 `lwz r11,0x84(r11)`)
+    pub const PROCESS: u32 = 0x84;
+}
+
+/// Kernel process object (KPROCESS); one for the title, every thread points at it
+pub mod process {
+    pub const SIZE: u32 = 0x60;
+    /// Thread quantum: Forza Horizon 2 keeps 3 per unit there (82BF2178 stores value * 3,
+    /// 82BF2190 reads it / 3)
+    pub const THREAD_QUANTUM: u32 = 0x0C;
+    /// The quantum a process starts with: 20 units (an assumption; titles that ask read it back)
+    pub const DEFAULT_THREAD_QUANTUM: u32 = 60;
 }
 
 /// KPROC_TYPE values

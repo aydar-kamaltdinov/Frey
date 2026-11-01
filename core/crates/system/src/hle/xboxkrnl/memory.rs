@@ -111,6 +111,49 @@ pub fn mm_query_address_protect(call: &mut Call) -> Result<Outcome, Failure> {
 
 /// PAGE_READWRITE (winnt.h)
 const PAGE_READWRITE: u32 = 0x04;
+/// MEMORY_BASIC_INFORMATION (winnt.h, 32-bit, 28 bytes): base, allocation base, allocation
+/// protect, region size, state, protect, type
+const MEM_COMMIT: u32 = 0x1000;
+const MEM_RESERVE: u32 = 0x2000;
+const MEM_FREE: u32 = 0x1_0000;
+const MEM_PRIVATE: u32 = 0x2_0000;
+const QUERY_PAGE: u32 = 0x1000;
+
+/// NtQueryVirtualMemory(address, MEMORY_BASIC_INFORMATION*, ?): the allocation (virtual or
+/// physical) around `address`, and the run of pages from its page on that are alike committed
+/// (mapped) or only reserved; outside any allocation a free page (Forza Horizon 2's
+/// VirtualQuery, 831D6D38)
+pub fn nt_query_virtual_memory(call: &mut Call) -> Result<Outcome, Failure> {
+    let (address, out) = (call.argument_u32(0), call.argument_u32(1));
+    let page = address & !(QUERY_PAGE - 1);
+    let physical = call
+        .kernel
+        .physical_allocations
+        .range(..=address)
+        .next_back()
+        .filter(|(&start, (size, _))| address < start + size)
+        .map(|(&start, &(size, protect))| (start, size, protect));
+    let allocation = physical.or_else(|| {
+        call.kernel.virtual_memory.region_of(address).map(|(start, region)| (start, region.size, region.protect))
+    });
+    let fields = match allocation {
+        Some((start, size, protect)) => {
+            let committed = call.memory.is_mapped(page);
+            let end = start + size;
+            let mut run_end = page + QUERY_PAGE;
+            while run_end < end && call.memory.is_mapped(run_end) == committed {
+                run_end += QUERY_PAGE;
+            }
+            let state = if committed { MEM_COMMIT } else { MEM_RESERVE };
+            [page, start, protect, run_end - page, state, if committed { protect } else { 0 }, MEM_PRIVATE]
+        }
+        None => [page, 0, 0, QUERY_PAGE, MEM_FREE, 0, 0],
+    };
+    for (index, value) in fields.iter().enumerate() {
+        call.memory.write_u32(out + 4 * index as u32, *value)?;
+    }
+    Ok(Outcome::Return(status::SUCCESS as u64))
+}
 
 pub fn nt_free_virtual_memory(call: &mut Call) -> Result<Outcome, Failure> {
     let base_pointer = call.argument_u32(0);

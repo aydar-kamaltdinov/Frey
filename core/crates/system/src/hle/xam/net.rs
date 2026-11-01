@@ -98,21 +98,55 @@ pub fn xnet_xn_addr_to_machine_id(call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(0))
 }
 
-/// Winsock: no socket is ever made (no network here)
-const INVALID_SOCKET: u64 = 0xFFFF_FFFF;
+/// Winsock as on a console whose cable is out: the network stack works (sockets are made,
+/// bound and set up), but nothing goes out or comes in. Forza Horizon 2 makes a UDP socket
+/// while setting up its online objects (8322D3B4); refused, it took an error path that closes
+/// one object twice and faults
 const SOCKET_ERROR: u64 = 0xFFFF_FFFF;
 /// WSAENETDOWN: the network is down
 const WSAENETDOWN: u32 = 10050;
+/// WSAENOTSOCK: not a socket
+const WSAENOTSOCK: u32 = 10038;
+/// Socket handles start here (as small values like the console's)
+const FIRST_SOCKET: u32 = 0x100;
 
-/// NetDll_socket(caller, af, type, protocol) → INVALID_SOCKET, WSAENETDOWN
+/// NetDll_socket(caller, af, type, protocol) → a socket handle
 pub fn socket(call: &mut Call) -> Result<Outcome, Failure> {
-    call.kernel.note_once("socket: none made (network down)");
-    call.kernel.network_error = WSAENETDOWN;
-    Ok(Outcome::Return(INVALID_SOCKET))
+    let kernel = &mut call.kernel;
+    let handle = kernel.next_socket.max(FIRST_SOCKET);
+    kernel.next_socket = handle + 1;
+    kernel.sockets.insert(handle);
+    kernel.note_once("socket: made, but the network is down (nothing goes out or comes in)");
+    Ok(Outcome::Return(handle as u64))
 }
 
-/// Socket calls on a socket that cannot exist (closesocket, bind, setsockopt, connect,
-/// listen, send, recv...) → SOCKET_ERROR, WSAENETDOWN
+/// Socket setup that needs no network (bind, setsockopt, getsockopt, ioctlsocket,
+/// getsockname, shutdown) → 0 on a socket
+pub fn socket_setup(call: &mut Call) -> Result<Outcome, Failure> {
+    let socket = call.argument_u32(1);
+    if !call.kernel.sockets.contains(&socket) {
+        call.kernel.network_error = WSAENOTSOCK;
+        return Ok(Outcome::Return(SOCKET_ERROR));
+    }
+    Ok(Outcome::Return(0))
+}
+
+/// NetDll_closesocket(caller, socket)
+pub fn closesocket(call: &mut Call) -> Result<Outcome, Failure> {
+    let socket = call.argument_u32(1);
+    if !call.kernel.sockets.remove(&socket) {
+        call.kernel.network_error = WSAENOTSOCK;
+        return Ok(Outcome::Return(SOCKET_ERROR));
+    }
+    Ok(Outcome::Return(0))
+}
+
+/// NetDll_select(caller, count, read, write, except, timeout) → 0: nothing is ready
+pub fn select(_call: &mut Call) -> Result<Outcome, Failure> {
+    Ok(Outcome::Return(0))
+}
+
+/// Socket traffic (connect, listen, accept, send, recv...) → SOCKET_ERROR, WSAENETDOWN
 pub fn socket_call(call: &mut Call) -> Result<Outcome, Failure> {
     call.kernel.network_error = WSAENETDOWN;
     Ok(Outcome::Return(SOCKET_ERROR))
@@ -127,4 +161,26 @@ pub fn xnet_logon_get_title_id(call: &mut Call) -> Result<Outcome, Failure> {
         || format!("XNetLogonGetTitleID({index}): answered the running title's id"),
     );
     Ok(Outcome::Return(call.image.title_id as u64))
+}
+
+/// XamLrcLogError(level, ?, HRESULT, text, ...): an error report of the title's online code
+/// (Forza Horizon 2 logs its "XTS Transport" failing offline, 82B37CA0); noted per HRESULT
+pub fn xam_lrc_log_error(call: &mut Call) -> Result<Outcome, Failure> {
+    let result = call.argument_u32(2);
+    call.kernel.note_once(&format!("XamLrcLogError: HRESULT {result:08X}"));
+    Ok(Outcome::Return(0))
+}
+
+/// NetDll_XNetRandom(caller, buffer, length) → 0: random bytes (xorshift64 seeded from the
+/// clock; titles use them for nonces and ids, nothing secret here)
+pub fn xnet_random(call: &mut Call) -> Result<Outcome, Failure> {
+    let (buffer, length) = (call.argument_u32(1), call.argument_u32(2));
+    let mut state = call.kernel.clock.system_time() | 1;
+    for offset in 0..length {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        call.memory.write_u8(buffer + offset, state as u8)?;
+    }
+    Ok(Outcome::Return(0))
 }

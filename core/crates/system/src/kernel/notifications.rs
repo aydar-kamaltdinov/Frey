@@ -2,10 +2,22 @@
 //!
 //! A listener is a waitable object (a notification event in guest memory) with a queue of
 //! (id, parameter) pairs filtered by the areas it was created for; it is signaled while its
-//! queue is not empty. The system posts nothing yet (sign-in, storage and UI notifications come
-//! with the services that produce them).
+//! queue is not empty. The system posts the sign-in UI's notifications (`post`); storage and
+//! other ones come with the services that produce them.
+//!
+//! Ids (XDK): bits 25 and up give the area, whose XNOTIFY_* bit is 1 << area.
 
 use std::collections::{HashMap, VecDeque};
+
+use frey_cpu::memory::MemoryFault;
+
+use crate::memory::GuestMemory;
+
+/// System UI shown (parameter 1) or closed (0)
+pub const XN_SYS_UI: u32 = 0x9;
+/// Signed-in users changed (parameter: the mask of signed-in users)
+pub const XN_SYS_SIGNINCHANGED: u32 = 0xA;
+const AREA_SHIFT: u32 = 25;
 
 #[derive(Default)]
 pub struct Listener {
@@ -17,4 +29,19 @@ pub struct Listener {
 pub struct Notifications {
     /// Listeners by their guest event object
     pub listeners: HashMap<u32, Listener>,
+}
+
+impl Notifications {
+    /// Queues (`id`, `parameter`) for every listener of its area and signals them
+    pub fn post(&mut self, memory: &mut GuestMemory, id: u32, parameter: u32) -> Result<(), MemoryFault> {
+        let area = 1u64 << (id >> AREA_SHIFT);
+        for (&event, listener) in &mut self.listeners {
+            if listener.areas & area == 0 {
+                continue;
+            }
+            listener.queue.push_back((id, parameter));
+            super::objects::set_signal_state(memory, event, 1)?;
+        }
+        Ok(())
+    }
 }

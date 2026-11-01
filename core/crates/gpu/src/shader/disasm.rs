@@ -177,6 +177,10 @@ fn fetch_destination(text: &mut String, fetch: Fetch) {
 }
 
 fn fetch(text: &mut String, fetch: Fetch, serialize: bool) {
+    // Debugging (env FREY_DISASM_RAW): the instruction's three words
+    if std::env::var("FREY_DISASM_RAW").is_ok() {
+        let _ = write!(text, "\t\t[{:08X} {:08X} {:08X}]\n", fetch.0.bits(0, 32), fetch.0.bits(32, 32), fetch.0.bits(64, 32));
+    }
     let _ = write!(
         text,
         "\t   {}FETCH:\t",
@@ -237,8 +241,30 @@ fn fetch(text: &mut String, fetch: Fetch, serialize: bool) {
                 let _ = write!(text, " OFFSETS({:?})", fetch.texture_offsets());
             }
         }
+        // The other texture-unit operations (instr_fetch_opc_t) share SAMPLE's register fields
         other => {
-            let _ = write!(text, "OP{other}");
+            const NAMES: [(u32, &str); 7] = [
+                (16, "GET_BORDER_COLOR_FRAC"),
+                (17, "GET_COMP_TEX_LOD"),
+                (18, "GET_GRADIENTS"),
+                (19, "GET_WEIGHTS"),
+                (24, "SET_TEX_LOD"),
+                (25, "SET_GRADIENTS_H"),
+                (26, "SET_GRADIENTS_V"),
+            ];
+            match NAMES.iter().find(|(opcode, _)| *opcode == other) {
+                Some((_, name)) => text.push_str(name),
+                None => {
+                    let _ = write!(text, "OP{other}");
+                }
+            }
+            fetch_destination(text, fetch);
+            let _ = write!(text, " = R{}.", fetch.source_register());
+            let mut swizzle = fetch.texture_source_swizzle();
+            for _ in 0..3 {
+                text.push(CHANNELS[(swizzle & 3) as usize]);
+                swizzle >>= 2;
+            }
         }
     }
     text.push('\n');

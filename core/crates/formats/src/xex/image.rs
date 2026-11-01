@@ -124,7 +124,8 @@ fn basic(data: &[u8], blocks: &[(u32, u32)], image_size: usize) -> Result<Vec<u8
     Ok(image)
 }
 
-fn window(size: u32) -> Result<lzxd::WindowSize> {
+/// The LZX window of `size` bytes (32 KiB to 16 MiB)
+pub fn window(size: u32) -> Result<lzxd::WindowSize> {
     use lzxd::WindowSize::*;
     Ok(match size {
         0x8000 => KB32,

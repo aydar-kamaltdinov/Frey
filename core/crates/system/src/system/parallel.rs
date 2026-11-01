@@ -277,6 +277,7 @@ impl System {
             self.kernel
                 .timers
                 .fire(&mut self.memory, now)
+                .and_then(|()| self.kernel.service_signin(&mut self.memory))
                 .and_then(|()| self.kernel.scheduler.wake(&mut self.memory, now))
                 .map_err(fault_stop)?;
         }

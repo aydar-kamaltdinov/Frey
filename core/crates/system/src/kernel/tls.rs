@@ -2,11 +2,12 @@
 //!
 //! The XEX TLS header (XEX_TLS_DATA in xkelib `kernel/keXexInfo.h`: slot count, raw data address,
 //! raw size, data size) describes two things every thread gets in its own TLS block:
-//! - the TLS slots of KeTlsAlloc/KeTlsGetValue/KeTlsSetValue, one word each, at
-//!   `KPCR.TlsData + 4 * slot` — titles read and write them inline (NFS 82441D24
-//!   `stwx r3,r10,r11` with r11 = TlsData, r10 = 4);
-//! - the static `__declspec(thread)` data, copied from the image. We place it just below
-//!   `TlsData` (unconfirmed: no access seen yet in NFS).
+//! - the static `__declspec(thread)` data, copied from the image, at `KPCR.TlsData` and up:
+//!   titles read it inline at positive offsets up to the data size (Forza Horizon 2, size
+//!   0x3068: `lwz r8,0(r13)` then +0x305C/+0x3060/+0x3064, 82E4BFB0; Fable II, size 0x18:
+//!   +4; NFS 82441D24 `stwx r3,r10,r11` at +4);
+//! - the TLS slots of KeTlsAlloc/KeTlsGetValue/KeTlsSetValue, one word each, just below:
+//!   slot n at `TlsData - 4 * (n + 1)` (our choice: no title seen reading them inline).
 //!
 //! Slot allocation is process-wide (a bitmap, like KPROCESS.TlsSlotBitmap).
 
@@ -43,12 +44,12 @@ impl TlsLayout {
         data: &mut SystemData,
     ) -> Result<u32, MemoryFault> {
         let slots = self.slot_count.max(1) * SLOT_BYTES;
-        let block = data.allocate(memory, self.static_area() + slots)?;
-        let tls_data = block + self.static_area();
+        let block = data.allocate(memory, slots + self.static_area())?;
+        let tls_data = block + slots;
         if self.raw_data_size > 0 {
             let mut raw = vec![0u8; self.raw_data_size as usize];
             memory.read(self.raw_data_address, &mut raw)?;
-            memory.write_bytes(tls_data - self.static_area(), &raw)?;
+            memory.write_bytes(tls_data, &raw)?;
         }
         Ok(tls_data)
     }
@@ -99,7 +100,7 @@ impl Tls {
 
     /// Guest address of `slot` in the TLS block at `tls_data`
     pub fn slot_address(tls_data: u32, slot: u32) -> u32 {
-        tls_data + SLOT_BYTES * slot
+        tls_data - SLOT_BYTES * (slot + 1)
     }
 }
 
@@ -108,7 +109,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slots_follow_the_static_data() {
+    fn slots_precede_the_static_data() {
         let mut memory = GuestMemory::new();
         let mut data = SystemData::default();
         let layout = TlsLayout {
@@ -119,8 +120,8 @@ mod tests {
         };
         let tls_data = layout.create_block(&mut memory, &mut data).unwrap();
         memory.write_u32(Tls::slot_address(tls_data, 3), 7).unwrap();
-        assert_eq!(memory.read_u32(tls_data + 12).unwrap(), 7);
-        assert!(memory.is_mapped(tls_data - 16));
+        assert_eq!(memory.read_u32(tls_data - 16).unwrap(), 7);
+        assert!(memory.is_mapped(tls_data + 4));
     }
 
     #[test]

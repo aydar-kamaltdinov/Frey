@@ -5,7 +5,8 @@
 //! [`RecordingRenderer`] wraps the real renderer. After `start` (real time) it waits for a frame
 //! end, then writes: physical memory (non-zero pages) and the whole register file, and for
 //! every renderer call the registers changed since the previous call, the memory the call read
-//! whose bytes changed since recorded, and the call itself. After `frames` frame ends the file
+//! whose bytes changed since recorded, the complete gamma LUT when it changes, and the call
+//! itself. After `frames` frame ends the file
 //! is finished and calls only pass through.
 //!
 //! [`Replay`] reads a recording back: [`Replay::next`] applies registers and memory to its own
@@ -14,13 +15,15 @@
 //! File: "FREYREC1", then an lz4 frame of events (little-endian): tag u8 —
 //! 1 memory (address u32, length u32, bytes), 2 registers (count u32, then index u32 + value u32
 //! each), 3 draw (opcode u8, initiator u32, then payload, vertex shader, pixel shader as count
-//! u32 + words), 4 frame end (front buffer u32).
+//! u32 + words), 4 frame end (front buffer u32), 5 sample-count event (address u32),
+//! 6 gamma snapshot (GAMMA_SNAPSHOT_WORDS u32 words, including its version).
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
 use crate::bus::GpuBus;
+use crate::display::{GammaLut, GAMMA_SNAPSHOT_WORDS};
 use crate::registers::{Registers, REGISTER_COUNT};
 use crate::renderer::{Draw, Renderer};
 
@@ -35,6 +38,8 @@ const TAG_DRAW: u8 = 3;
 const TAG_FRAME_END: u8 = 4;
 /// ZPASS_DONE (occlusion counts): replayed so the renderer counts the same queries
 const TAG_SAMPLE_COUNT: u8 = 5;
+/// Complete indexed LUT state: port values alone lose every write except the last one.
+const TAG_GAMMA: u8 = 6;
 
 type Encoder = lz4_flex::frame::FrameEncoder<std::io::BufWriter<std::fs::File>>;
 
@@ -44,6 +49,7 @@ struct Recording {
     /// Memory as last written to the file (to write only changes)
     memory: Vec<u8>,
     registers: Vec<u32>,
+    gamma_revision: Option<u64>,
     frames_left: u32,
 }
 
@@ -90,6 +96,7 @@ impl RecordingRenderer {
             out: lz4_flex::frame::FrameEncoder::new(writer),
             memory: vec![0; PHYSICAL_SIZE],
             registers: vec![0; REGISTER_COUNT],
+            gamma_revision: None,
             frames_left: self.frames,
         };
         for page in (0..PHYSICAL_SIZE).step_by(PAGE) {
@@ -128,14 +135,24 @@ impl Recording {
                 changed.push((index as u32, value));
             }
         }
-        if changed.is_empty() {
-            return Ok(());
+        if !changed.is_empty() {
+            self.out.write_all(&[TAG_REGISTERS])?;
+            self.out.write_all(&(changed.len() as u32).to_le_bytes())?;
+            for (index, value) in changed {
+                self.out.write_all(&index.to_le_bytes())?;
+                self.out.write_all(&value.to_le_bytes())?;
+            }
         }
-        self.out.write_all(&[TAG_REGISTERS])?;
-        self.out.write_all(&(changed.len() as u32).to_le_bytes())?;
-        for (index, value) in changed {
-            self.out.write_all(&index.to_le_bytes())?;
-            self.out.write_all(&value.to_le_bytes())?;
+        // Snapshot every port-state revision, even when the ramp generation and last port
+        // values stay the same (RW_INDEX resets the PWL channel). Sorted raw deltas can also
+        // reorder an ignored data write after a mode switch, so the full state corrects it.
+        if self.gamma_revision != Some(registers.gamma_revision()) {
+            let gamma = registers.gamma();
+            self.out.write_all(&[TAG_GAMMA])?;
+            for word in gamma.snapshot() {
+                self.out.write_all(&word.to_le_bytes())?;
+            }
+            self.gamma_revision = Some(gamma.revision());
         }
         Ok(())
     }
@@ -456,6 +473,8 @@ pub enum Call {
 pub struct Replay {
     input: lz4_flex::frame::FrameDecoder<std::io::BufReader<std::fs::File>>,
     pub bus: ReplayBus,
+    gamma_snapshot_seen: bool,
+    gamma_warning_shown: bool,
 }
 
 impl Replay {
@@ -469,6 +488,8 @@ impl Replay {
         Ok(Self {
             input: lz4_flex::frame::FrameDecoder::new(reader),
             bus: ReplayBus::default(),
+            gamma_snapshot_seen: false,
+            gamma_warning_shown: false,
         })
     }
 
@@ -481,6 +502,13 @@ impl Replay {
     fn words(&mut self) -> std::io::Result<Vec<u32>> {
         let count = self.u32()?;
         (0..count).map(|_| self.u32()).collect()
+    }
+
+    fn warn_legacy_gamma(&mut self) {
+        if !self.gamma_snapshot_seen && !self.gamma_warning_shown {
+            eprintln!("warning: recording has no complete gamma-LUT snapshot; replay scanout colours may differ from the live run");
+            self.gamma_warning_shown = true;
+        }
     }
 
     /// Applies memory and register events up to the next call and returns it; None at the end.
@@ -504,7 +532,17 @@ impl Replay {
                         self.bus.registers.set(index, value);
                     }
                 }
+                TAG_GAMMA => {
+                    let mut bytes = [0; GAMMA_SNAPSHOT_WORDS * 4];
+                    self.input.read_exact(&mut bytes)?;
+                    let words = std::array::from_fn(|i| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()));
+                    let gamma = GammaLut::from_snapshot(&words)
+                        .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidData, message))?;
+                    self.bus.registers.restore_gamma(gamma);
+                    self.gamma_snapshot_seen = true;
+                }
                 TAG_DRAW => {
+                    self.warn_legacy_gamma();
                     let mut opcode = [0u8; 1];
                     self.input.read_exact(&mut opcode)?;
                     let initiator = self.u32()?;
@@ -517,13 +555,193 @@ impl Replay {
                     }));
                 }
                 TAG_FRAME_END => {
+                    self.warn_legacy_gamma();
                     return Ok(Some(Call::FrameEnd {
                         front_buffer: self.u32()?,
                     }))
                 }
-                TAG_SAMPLE_COUNT => return Ok(Some(Call::SampleCount { address: self.u32()? })),
+                TAG_SAMPLE_COUNT => {
+                    self.warn_legacy_gamma();
+                    return Ok(Some(Call::SampleCount { address: self.u32()? }));
+                }
                 other => return Err(std::io::Error::other(format!("unknown event {other}"))),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::display::{LutKind, DC_LUT_30_COLOR, DC_LUT_PWL_DATA, DC_LUT_RW_INDEX,
+        DC_LUT_RW_MODE, DC_LUT_WRITE_EN_MASK, PWL_SEGMENTS, TABLE_ENTRIES};
+
+    struct TestFile(std::path::PathBuf);
+    impl TestFile {
+        fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Self(std::env::temp_dir().join(format!("frey-gamma-replay-{}-{id}.rec", std::process::id())))
+        }
+        fn recording(&self) -> Recording {
+            let mut writer = std::io::BufWriter::new(std::fs::File::create(&self.0).unwrap());
+            writer.write_all(MAGIC).unwrap();
+            Recording {
+                out: lz4_flex::frame::FrameEncoder::new(writer),
+                memory: Vec::new(), registers: vec![0; REGISTER_COUNT],
+                gamma_revision: None, frames_left: 1,
+            }
+        }
+        fn replay(&self) -> Replay { Replay::open(self.0.to_str().unwrap()).unwrap() }
+    }
+    impl Drop for TestFile {
+        fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+    }
+    fn frame(recording: &mut Recording) {
+        recording.out.write_all(&[TAG_FRAME_END]).unwrap();
+        recording.out.write_all(&0u32.to_le_bytes()).unwrap();
+    }
+    fn finish(recording: Recording) { recording.out.finish().unwrap().flush().unwrap(); }
+    fn port(registers: &mut Registers, byte_offset: u32, value: u32) { registers.set(byte_offset / 4, value); }
+
+    #[test]
+    fn gamma_snapshot_round_trips_both_nonidentity_ramps_and_write_cursor() {
+        let file = TestFile::new();
+        let mut registers = Registers::default();
+        port(&mut registers, DC_LUT_RW_MODE, 0);
+        port(&mut registers, DC_LUT_RW_INDEX, 0);
+        for entry in 0..TABLE_ENTRIES as u32 {
+            port(&mut registers, DC_LUT_30_COLOR, (entry * 2) << 20 | entry << 10 | (1023 - entry * 3));
+        }
+        port(&mut registers, DC_LUT_RW_MODE, 1);
+        port(&mut registers, DC_LUT_RW_INDEX, 0);
+        for segment in 0..PWL_SEGMENTS as u32 {
+            for rise in [0x100, 0x80, 0x180] {
+                port(&mut registers, DC_LUT_PWL_DATA, rise << 16 | segment * rise);
+            }
+        }
+        port(&mut registers, DC_LUT_WRITE_EN_MASK, 5);
+        port(&mut registers, DC_LUT_RW_INDEX, 7);
+        port(&mut registers, DC_LUT_PWL_DATA, 0x10001234); // Mid-segment: next write is green.
+        let expected = registers.gamma();
+        assert!(!expected.is_identity(LutKind::Table) && !expected.is_identity(LutKind::Pwl));
+        let mut recording = file.recording();
+        recording.write_registers(&registers).unwrap();
+        frame(&mut recording);
+        finish(recording);
+        let mut replay = file.replay();
+        assert!(matches!(replay.next().unwrap(), Some(Call::FrameEnd { .. })));
+        assert_eq!(replay.bus.registers.gamma().snapshot(), expected.snapshot());
+        assert!(replay.gamma_snapshot_seen && !replay.gamma_warning_shown);
+        // Restoring just the colours would miss the active mode, cursor, channel or mask.
+        port(&mut registers, DC_LUT_PWL_DATA, 0x18005678);
+        port(&mut replay.bus.registers, DC_LUT_PWL_DATA, 0x18005678);
+        port(&mut registers, DC_LUT_RW_MODE, 0);
+        port(&mut replay.bus.registers, DC_LUT_RW_MODE, 0);
+        port(&mut registers, DC_LUT_30_COLOR, 0x003abcde);
+        port(&mut replay.bus.registers, DC_LUT_30_COLOR, 0x003abcde);
+        assert_eq!(replay.bus.registers.gamma().snapshot(), registers.gamma().snapshot());
+    }
+
+    #[test]
+    fn repeated_equal_lut_register_writes_still_record_each_new_ramp() {
+        let file = TestFile::new();
+        let mut registers = Registers::default();
+        port(&mut registers, DC_LUT_30_COLOR, 0x12345678);
+        let first = registers.gamma();
+        let mut recording = file.recording();
+        recording.write_registers(&registers).unwrap();
+        frame(&mut recording);
+        let raw_registers = recording.registers.clone();
+        port(&mut registers, DC_LUT_30_COLOR, 0x12345678); // Same data, next table entry.
+        let second = registers.gamma();
+        recording.write_registers(&registers).unwrap();
+        assert_eq!(recording.registers, raw_registers, "the ordinary register delta is empty");
+        assert_ne!(first.output_of(LutKind::Table, 0, 4), second.output_of(LutKind::Table, 0, 4));
+        frame(&mut recording);
+        finish(recording);
+        let mut replay = file.replay();
+        replay.next().unwrap().unwrap();
+        assert_eq!(replay.bus.registers.gamma().snapshot(), first.snapshot());
+        replay.next().unwrap().unwrap();
+        assert_eq!(replay.bus.registers.gamma().snapshot(), second.snapshot());
+    }
+
+    #[test]
+    fn repeated_index_write_records_pwl_channel_reset_without_upload() {
+        let file = TestFile::new();
+        let mut registers = Registers::default();
+        port(&mut registers, DC_LUT_RW_MODE, 1);
+        port(&mut registers, DC_LUT_RW_INDEX, 0);
+        port(&mut registers, DC_LUT_PWL_DATA, 0x10001234); // Next port write would be green.
+        let mut recording = file.recording();
+        recording.write_registers(&registers).unwrap();
+        frame(&mut recording);
+        let raw_registers = recording.registers.clone();
+        let generation = registers.gamma_generation();
+        port(&mut registers, DC_LUT_RW_INDEX, 0); // Same raw register value; next write is red.
+        let expected = registers.gamma();
+        assert_eq!(registers.gamma_generation(), generation, "no ramp upload occurred");
+        recording.write_registers(&registers).unwrap();
+        assert_eq!(recording.registers, raw_registers, "the ordinary register delta is empty");
+        frame(&mut recording);
+        finish(recording);
+        let mut replay = file.replay();
+        replay.next().unwrap().unwrap();
+        replay.next().unwrap().unwrap();
+        assert_eq!(replay.bus.registers.gamma().snapshot(), expected.snapshot());
+        port(&mut registers, DC_LUT_PWL_DATA, 0x18005678);
+        port(&mut replay.bus.registers, DC_LUT_PWL_DATA, 0x18005678);
+        assert_eq!(replay.bus.registers.gamma().snapshot(), registers.gamma().snapshot(), "both resume at the red channel");
+    }
+
+    #[test]
+    fn ignored_data_then_mode_switch_does_not_become_a_replayed_upload() {
+        let file = TestFile::new();
+        let mut registers = Registers::default();
+        let mut recording = file.recording();
+        recording.write_registers(&registers).unwrap();
+        frame(&mut recording);
+        // The PWL write is ignored in TABLE mode. The raw delta is sorted MODE then DATA,
+        // which would apply it in PWL mode without a correcting full-state snapshot.
+        port(&mut registers, DC_LUT_PWL_DATA, 0x18005678);
+        port(&mut registers, DC_LUT_RW_MODE, 1);
+        let expected = registers.gamma();
+        assert_eq!(expected.generation, 0);
+        assert!(expected.is_identity(LutKind::Pwl));
+        recording.write_registers(&registers).unwrap();
+        frame(&mut recording);
+        finish(recording);
+        let mut replay = file.replay();
+        replay.next().unwrap().unwrap();
+        replay.next().unwrap().unwrap();
+        assert_eq!(replay.bus.registers.gamma().snapshot(), expected.snapshot());
+        assert_eq!(replay.bus.registers.gamma().generation, 0, "an ignored write stays ignored");
+    }
+
+    #[test]
+    fn older_recordings_remain_readable_and_warn_about_missing_gamma() {
+        let file = TestFile::new();
+        let mut recording = file.recording();
+        recording.out.write_all(&[TAG_REGISTERS]).unwrap();
+        for word in [1, DC_LUT_30_COLOR / 4, 0x3FFFFFFF] {
+            recording.out.write_all(&word.to_le_bytes()).unwrap();
+        }
+        frame(&mut recording);
+        finish(recording);
+        let mut replay = file.replay();
+        assert!(matches!(replay.next().unwrap(), Some(Call::FrameEnd { .. })));
+        assert!(!replay.gamma_snapshot_seen && replay.gamma_warning_shown);
+        // Preserve the old file's available data; the missing ramp cannot be recovered.
+        assert_eq!(replay.bus.registers.gamma().output_of(LutKind::Table, 0, 0), 1023);
+    }
+
+    #[test]
+    fn incomplete_gamma_snapshot_is_an_input_error() {
+        let file = TestFile::new();
+        let mut recording = file.recording();
+        recording.out.write_all(&[TAG_GAMMA, 1, 0, 0, 0]).unwrap();
+        finish(recording);
+        assert_eq!(file.replay().next().err().unwrap().kind(), std::io::ErrorKind::UnexpectedEof);
     }
 }

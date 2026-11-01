@@ -50,6 +50,27 @@ impl Call<'_> {
             .read_u32(pcr_address + pcr::CURRENT_THREAD)
             .unwrap_or(pcr_address)
     }
+
+    /// Return addresses of the calling guest code, innermost first: LR, then the back chain from
+    /// r1 (each frame's word 0 is the caller's r1, the caller's LR saved at -8 of that frame)
+    pub fn backtrace(&mut self, frames: usize) -> Vec<u32> {
+        use frey_cpu::memory::Memory;
+        const SAVED_LINK: u32 = 8;
+        let mut addresses = vec![self.state.lr as u32];
+        let mut frame = self.state.gpr[1] as u32;
+        while addresses.len() < frames {
+            let Ok(caller) = self.memory.read_u32(frame) else { break };
+            if caller <= frame {
+                break;
+            }
+            match self.memory.read_u32(caller.wrapping_sub(SAVED_LINK)) {
+                Ok(link) if link != 0 => addresses.push(link),
+                _ => break,
+            }
+            frame = caller;
+        }
+        addresses
+    }
 }
 
 #[derive(Debug)]

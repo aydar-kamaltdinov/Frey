@@ -89,6 +89,13 @@ impl ContentVolume {
             .map(|(_, file)| file.clone())
     }
 
+    /// Removes the file or directory at `path` (FileDispositionInformation); false when absent.
+    /// Open handles keep the file's data
+    pub fn remove(&self, path: &str) -> bool {
+        let path = path.to_ascii_lowercase();
+        self.files.lock().unwrap().remove(&path).is_some() || self.directories.lock().unwrap().remove(&path)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.files.lock().unwrap().is_empty() && self.directories.lock().unwrap().is_empty()
     }
@@ -166,6 +173,8 @@ pub struct Content {
     packages: BTreeMap<(u32, String), Arc<ContentVolume>>,
     /// Lowercase root (`save:`) → mounted package
     pub mounts: BTreeMap<String, Arc<ContentVolume>>,
+    /// Lowercase root → a read-only package from the disc (XamContentOpenFile)
+    pub read_only: BTreeMap<String, Arc<dyn Volume>>,
 }
 
 impl Content {
@@ -189,7 +198,8 @@ impl Content {
 
     /// Unmounts `root`; false when nothing was mounted there.
     pub fn unmount(&mut self, root: &str) -> bool {
-        self.mounts.remove(&mount_key(root)).is_some()
+        let key = mount_key(root);
+        self.mounts.remove(&key).is_some() | self.read_only.remove(&key).is_some()
     }
 
     /// (content type, file name) of every package, for enumerations.

@@ -32,12 +32,19 @@ pub fn xam_user_get_signin_state(call: &mut Call) -> Result<Outcome, Failure> {
     ))
 }
 
-/// XamUserGetXUID(user index, unknown, XUID*)
+/// HRESULT_FROM_WIN32 (winerror.h): the facility 7 failure of a Win32 error
+fn hresult_from_win32(error: u64) -> u64 {
+    0x8007_0000 | (error & 0xFFFF)
+}
+
+/// XamUserGetXUID(user index, unknown, XUID*) → HRESULT: Forza Horizon 2's XUserGetXUID
+/// (82BF1D38) takes any non-negative result for success and turns facility 7 failures back
+/// into Win32 errors; a plain ERROR_NOT_LOGGED_ON read as signed in for users 1-3
 pub fn xam_user_get_xuid(call: &mut Call) -> Result<Outcome, Failure> {
     let index = call.argument_u32(0);
     let out = call.argument_u32(2);
     let Some(profile) = call.kernel.profiles.user(index).cloned() else {
-        return Ok(Outcome::Return(ERROR_NOT_LOGGED_ON));
+        return Ok(Outcome::Return(hresult_from_win32(ERROR_NOT_LOGGED_ON)));
     };
     call.memory.write_u64(out, profile.xuid)?;
     Ok(Outcome::Return(ERROR_SUCCESS))
@@ -77,6 +84,18 @@ pub fn xam_user_get_signin_info(call: &mut Call) -> Result<Outcome, Failure> {
         )?;
     }
     call.memory.write_u32(out + SIGNIN_INFO_STATE, state)?;
+    Ok(Outcome::Return(ERROR_SUCCESS))
+}
+
+/// XamUserGetDeviceContext(user, kind, context*): no device is bound to the user (context 0).
+/// Forza Horizon 2 asks with kind 1 from its voice code and keeps the context's top nibble
+/// (8246F268); the layout of a real context is unknown
+pub fn xam_user_get_device_context(call: &mut Call) -> Result<Outcome, Failure> {
+    let out = call.argument_u32(2);
+    if out != 0 {
+        call.memory.write_u32(out, 0)?;
+    }
+    call.kernel.note_once("XamUserGetDeviceContext: no device reported (context 0)");
     Ok(Outcome::Return(ERROR_SUCCESS))
 }
 

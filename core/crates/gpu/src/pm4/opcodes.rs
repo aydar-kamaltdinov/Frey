@@ -56,6 +56,10 @@ pub const SET_BIN_MASK_LO: u8 = 0x60;
 pub const SET_BIN_MASK_HI: u8 = 0x61;
 pub const SET_BIN_SELECT_LO: u8 = 0x62;
 pub const SET_BIN_SELECT_HI: u8 = 0x63;
+/// Registers from an absolute index: first word the register (dword index), then the values
+/// (freedreno's a2xx list names 0x55 CP_SET_CONSTANT2; Forza Horizon 2 sets its tile windows
+/// (0x2080: window offset and scissor) and resolve destinations (0x2319) with it)
+pub const SET_CONSTANT2: u8 = 0x55;
 pub const WAIT_REG_EQ: u8 = 0x52;
 pub const WAIT_REG_GTE: u8 = 0x53;
 pub const EVENT_WRITE_SHD: u8 = 0x58;

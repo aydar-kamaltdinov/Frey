@@ -1,14 +1,17 @@
 //! xboxkrnl.exe: the kernel's exports, one module per subsystem.
 
 pub(crate) mod critical_section;
+mod crypt;
 mod dpc;
 mod errors;
 mod executable;
 mod files;
 mod irql;
+mod lzx;
 mod memory;
 mod physical;
 mod pool;
+mod printf;
 mod process;
 mod rtl_memory;
 mod statistics;
@@ -32,6 +35,7 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
         memory::nt_allocate_virtual_memory,
     ),
     ("NtFreeVirtualMemory", memory::nt_free_virtual_memory),
+    ("NtQueryVirtualMemory", memory::nt_query_virtual_memory),
     (
         "KeGetCurrentProcessType",
         process::ke_get_current_process_type,
@@ -74,6 +78,17 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ),
     ("XexGetModuleHandle", executable::xex_get_module_handle),
     ("XexGetModuleSection", executable::xex_get_module_section),
+    ("XexLoadImage", executable::xex_load_image),
+    ("XexGetProcedureAddress", executable::xex_get_procedure_address),
+    ("XexUnloadImage", executable::xex_unload_image),
+    ("XeKeysObscureKey", crypt::xe_keys_obscure_key),
+    ("XeKeysAesCbcUsingKey", crypt::xe_keys_aes_cbc_using_key),
+    ("XeCryptShaInit", crypt::xe_crypt_sha_init),
+    ("XeCryptShaUpdate", crypt::xe_crypt_sha_update),
+    ("XeCryptShaFinal", crypt::xe_crypt_sha_final),
+    ("XeCryptSha256Init", crypt::xe_crypt_sha256_init),
+    ("XeCryptSha256Update", crypt::xe_crypt_sha256_update),
+    ("XeCryptSha256Final", crypt::xe_crypt_sha256_final),
     (
         "XexCheckExecutablePrivilege",
         executable::xex_check_executable_privilege,
@@ -88,7 +103,21 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ("FscSetCacheElementCount", files::fsc_set_cache_element_count),
     ("NtQueryVolumeInformationFile", files::nt_query_volume_information_file),
     ("NtQueryDirectoryFile", files::nt_query_directory_file),
+    ("NtFlushBuffersFile", files::nt_flush_buffers_file),
     ("RtlRaiseException", process::rtl_raise_exception),
+    ("LDICreateDecompression", lzx::ldi_create_decompression),
+    ("LDIDecompress", lzx::ldi_decompress),
+    ("LDIResetDecompression", lzx::ldi_reset_decompression),
+    ("LDIDestroyDecompression", lzx::ldi_destroy_decompression),
+    ("sprintf", printf::sprintf),
+    ("_snprintf", printf::snprintf),
+    ("vsprintf", printf::vsprintf),
+    ("_vsnprintf", printf::vsnprintf),
+    ("PsCamDeviceRequest", process::ps_cam_device_request),
+    ("EtxProducerRegister", process::etx_producer),
+    ("EtxProducerUnregister", process::etx_producer),
+    ("EtxProducerLog", process::etx_producer),
+    ("EtxProducerLogV", process::etx_producer),
     ("RtlTimeToTimeFields", time::rtl_time_to_time_fields),
     ("RtlTimeFieldsToTime", time::rtl_time_fields_to_time),
     ("InterlockedPushEntrySList", slist::interlocked_push_entry_s_list),
@@ -100,6 +129,9 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ("MmQueryAllocationSize", physical::mm_query_allocation_size),
     ("KeEnableFpuExceptions", threads::ke_enable_fpu_exceptions),
     ("ExTerminateThread", threads::ex_terminate_thread),
+    ("MmCreateKernelStack", threads::mm_create_kernel_stack),
+    ("MmDeleteKernelStack", threads::mm_delete_kernel_stack),
+    ("KeSetCurrentStackPointers", threads::ke_set_current_stack_pointers),
     ("KeResumeThread", threads::ke_resume_thread),
     ("KeSuspendThread", threads::ke_suspend_thread),
     ("NtResumeThread", threads::nt_resume_thread),
@@ -128,6 +160,10 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
         sync::nt_wait_for_multiple_objects_ex,
     ),
     ("KeDelayExecutionThread", sync::ke_delay_execution_thread),
+    (
+        "NtSignalAndWaitForSingleObjectEx",
+        sync::nt_signal_and_wait_for_single_object_ex,
+    ),
     ("NtCreateEvent", sync::nt_create_event),
     ("NtSetEvent", sync::nt_set_event),
     ("NtClearEvent", sync::nt_clear_event),

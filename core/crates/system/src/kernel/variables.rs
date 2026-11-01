@@ -4,7 +4,10 @@
 //!   enters it around EDRAM retraining (825A97DC);
 //! - VdGpuClockInMHz: Xenos runs at 500 MHz (public specification);
 //! - KeTimeStampBundle: KTIME_STAMP_BUNDLE (xkelib): InterruptTime +0, SystemTime +8,
-//!   TickCount +0x10 — refreshed by the system loop.
+//!   TickCount +0x10 — refreshed by the system loop;
+//! - ExLoadedCommandLine: the launch command line, empty here. Debugging (env
+//!   FREY_COMMAND_LINE): that text, for titles' own debug switches (Forza Horizon 2's
+//!   CForzaCommandLineParameters: `streamingmetrics`, `name=true`).
 
 use frey_cpu::memory::{Memory, MemoryFault};
 
@@ -34,6 +37,12 @@ pub fn initialize(image: &LoadedImage, memory: &mut GuestMemory) -> Result<Varia
             }
             Some("VdGpuClockInMHz") => memory.write_u32(*block, GPU_CLOCK_MHZ)?,
             Some("KeTimeStampBundle") => variables.time_stamp_bundle = Some(*block),
+            Some("ExLoadedCommandLine") => {
+                if let Ok(text) = std::env::var("FREY_COMMAND_LINE") {
+                    let limit = crate::loader::VARIABLE_BLOCK as usize - 1;
+                    memory.write_bytes(*block, &text.as_bytes()[..text.len().min(limit)])?;
+                }
+            }
             _ => {}
         }
     }

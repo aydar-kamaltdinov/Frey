@@ -94,6 +94,9 @@ impl Session {
         let mut system = System::load(&xex, disc).map_err(|e| format!("load: {e:?}"))?;
         // The app shows sign-in prompts (a name field with the system keyboard)
         system.kernel.profiles.signin.lock().unwrap_or_else(|poison| poison.into_inner()).host = true;
+        // The live view on the device's loopback (reach it with adb forward); a busy port only
+        // leaves it off
+        let _ = system.start_live(frey_system::live::DEFAULT_PORT, "");
         let renderer = frey_vulkan::renderer::VulkanRenderer::new()?;
         let name = renderer.device_name().to_string();
         system.kernel.graphics.processor().renderer = Some(Box::new(renderer));

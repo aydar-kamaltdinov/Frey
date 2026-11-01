@@ -111,7 +111,7 @@ pub mod format {
 /// How a packed vertex format lays out its components: (word, bit offset, bits) each, from
 /// the least significant bits (component 0 lowest, as FMT_8_8_8_8 reads), and whether the
 /// fields are half floats.
-fn packed_layout(format: u32) -> Option<(Vec<(u32, u32, u32)>, bool)> {
+pub(crate) fn packed_layout(format: u32) -> Option<(Vec<(u32, u32, u32)>, bool)> {
     use format::*;
     let fields = |words: &[&[u32]]| -> Vec<(u32, u32, u32)> {
         let mut out = Vec::new();
@@ -149,6 +149,8 @@ const SCALAR_NONE: u32 = 63;
 const FETCH_SET_TEXTURE_LOD: u32 = 24;
 /// TEX_GET_WEIGHTS (instr_fetch_opc_t)
 const FETCH_GET_WEIGHTS: u32 = 19;
+/// TEX_GET_GRADIENTS (instr_fetch_opc_t)
+const FETCH_GET_GRADIENTS: u32 = 18;
 /// PRED_SETEs .. PRED_SETGTEs: compare the operand with 0
 const PREDICATE_SET_FIRST: u32 = 27;
 const PREDICATE_SET_LAST: u32 = 30;
@@ -206,10 +208,12 @@ pub struct Translated {
     pub vertex_words: Vec<u32>,
     /// Per slot: the stride in words the shader indexes with
     pub vertex_strides: Vec<u32>,
-    /// The first vertex fetch (usually the position): slot and word offset, when it is floats
+    /// The first non-colour vertex fetch (usually the position): slot and word offset
     pub position_fetch: Option<(usize, u32)>,
     /// That fetch's vertex format (`format`)
     pub position_format: u32,
+    /// Whether that fetch's integer components are signed (rectangle completion)
+    pub position_signed: bool,
     /// Texture fetch constant numbers, in binding order
     pub textures: Vec<u32>,
     /// VS: interpolants written (bit n = export n)
@@ -636,6 +640,7 @@ struct Builder {
     vertex_strides: Vec<u32>,
     position_fetch: Option<(usize, u32)>,
     position_format: u32,
+    position_signed: bool,
     last_fetch: Option<(u32, u32)>,
     interpolants_written: u32,
     colors_written: u32,
@@ -725,6 +730,7 @@ impl Builder {
             vertex_strides: Vec::new(),
             position_fetch: None,
             position_format: 0,
+            position_signed: false,
             last_fetch: None,
             interpolants_written: 0,
             colors_written: 0,
@@ -896,6 +902,36 @@ impl Builder {
     fn binary(&mut self, opcode: u16, a: Id, b: Id) -> Id {
         let vec4 = self.vec4;
         self.compute(opcode, vec4, &[a, b])
+    }
+
+    /// The shader multiply: 0 times anything (infinity, NaN) is 0. AMD's R600 ISA (the next
+    /// family) documents MUL, MULADD and DOT4 so ("0*anything = 0") and adds *_IEEE variants
+    /// for the IEEE rule; Xenos has no IEEE variants of its multiplies, so its MUL, MULADD and
+    /// dot products are taken as the 0-rule ones. The IEEE product turned a black loading
+    /// frame's log(0) = -inf into NaN in Forza Horizon 2's exposure, which the next frames
+    /// carried on: the level stayed black. `vector`: vec4 operands, else floats.
+    fn legacy_mul(&mut self, a: Id, b: Id, vector: bool) -> Id {
+        let (kind, zero) = if vector { (self.vec4, self.vconst([0.0; 4])) } else { (self.float, self.fconst(0.0)) };
+        let condition_kind = if vector { self.bvec4 } else { self.boolean };
+        let product = self.compute(op::F_MUL, kind, &[a, b]);
+        let a_zero = self.compute(op::F_ORD_EQUAL, condition_kind, &[a, zero]);
+        let b_zero = self.compute(op::F_ORD_EQUAL, condition_kind, &[b, zero]);
+        let either = self.compute(op::LOGICAL_OR, condition_kind, &[a_zero, b_zero]);
+        self.compute(op::SELECT, kind, &[either, zero, product])
+    }
+
+    /// The sum of the first `count` components of `a` * `b` with the 0-rule products
+    /// (`legacy_mul`): DOT4 (4), DOT3 (3), DOT2ADD's dot (2). A component left out is not
+    /// multiplied at all (DOT3 by a 0 mask made an infinite .w NaN under the IEEE rule).
+    fn legacy_dot(&mut self, a: Id, b: Id, count: u32) -> Id {
+        let products = self.legacy_mul(a, b, true);
+        let float = self.float;
+        let mut sum = self.component(products, 0);
+        for index in 1..count {
+            let part = self.component(products, index);
+            sum = self.compute(op::F_ADD, float, &[sum, part]);
+        }
+        sum
     }
 
     /// Per component: 1.0 where `condition` holds, else 0.0.
@@ -1371,7 +1407,7 @@ impl Builder {
         let (a, b, c) = (a.unwrap_or(0), b.unwrap_or(0), c.unwrap_or(0));
         let result = match opcode {
             0 => self.binary(op::F_ADD, a, b),
-            1 => self.binary(op::F_MUL, a, b),
+            1 => self.legacy_mul(a, b, true),
             2 => self.glsl(vec4, glsl::F_MAX, &[a, b]),
             3 => self.glsl(vec4, glsl::F_MIN, &[a, b]),
             4..=7 => {
@@ -1388,7 +1424,7 @@ impl Builder {
             9 => self.glsl(vec4, glsl::TRUNC, &[a]),
             10 => self.glsl(vec4, glsl::FLOOR, &[a]),
             11 => {
-                let product = self.binary(op::F_MUL, a, b);
+                let product = self.legacy_mul(a, b, true);
                 self.binary(op::F_ADD, product, c)
             }
             12..=14 => {
@@ -1403,20 +1439,15 @@ impl Builder {
                 self.compute(op::SELECT, vec4, &[condition, b, c])
             }
             15 => {
-                let dot = self.compute(op::DOT, float, &[a, b]);
+                let dot = self.legacy_dot(a, b, 4);
                 self.splat(dot)
             }
             16 => {
-                let mask = [1.0, 1.0, 1.0, 0.0];
-                let mask = self.vconst(mask);
-                let masked = self.binary(op::F_MUL, a, mask);
-                let dot = self.compute(op::DOT, float, &[masked, b]);
+                let dot = self.legacy_dot(a, b, 3);
                 self.splat(dot)
             }
             17 => {
-                let mask = self.vconst([1.0, 1.0, 0.0, 0.0]);
-                let masked = self.binary(op::F_MUL, a, mask);
-                let dot = self.compute(op::DOT, float, &[masked, b]);
+                let dot = self.legacy_dot(a, b, 2);
                 let addend = self.component(c, 0);
                 let sum = self.compute(op::F_ADD, float, &[dot, addend]);
                 self.splat(sum)
@@ -1510,7 +1541,7 @@ impl Builder {
             a = self.compute(op::F_NEGATE, float, &[a]);
         }
         match opcode - CONSTANT_SCALAR_FIRST {
-            0 | 1 => self.compute(op::F_MUL, float, &[a, b]),
+            0 | 1 => self.legacy_mul(a, b, false),
             _ => self.compute(op::F_ADD, float, &[a, b]),
         }
     }
@@ -1577,8 +1608,8 @@ impl Builder {
         let result = match opcode {
             0 => self.compute(op::F_ADD, float, &[z, w]),
             1 => self.compute(op::F_ADD, float, &[a, previous]),
-            2 => self.compute(op::F_MUL, float, &[z, w]),
-            3 => self.compute(op::F_MUL, float, &[a, previous]),
+            2 => self.legacy_mul(z, w, false),
+            3 => self.legacy_mul(a, previous, false),
             5 => self.glsl(float, glsl::F_MAX, &[z, w]),
             6 => self.glsl(float, glsl::F_MIN, &[z, w]),
             7..=10 => {
@@ -1709,6 +1740,7 @@ impl Builder {
             FETCH_VERTEX => self.vertex_fetch(fetch),
             FETCH_TEXTURE => self.texture_fetch(fetch, false),
             FETCH_GET_WEIGHTS => self.texture_fetch(fetch, true),
+            FETCH_GET_GRADIENTS => self.gradients(fetch),
             other => Err(format!("fetch opcode {other}")),
         }
     }
@@ -1825,6 +1857,7 @@ impl Builder {
         if self.position_fetch.is_none() && fetch.vertex_format() != format::K_8_8_8_8 {
             self.position_fetch = Some((slot, fetch.vertex_offset()));
             self.position_format = fetch.vertex_format();
+            self.position_signed = fetch.vertex_signed();
         }
         // An index the shader computed (Fable II's roofs add C20.x to the vertex index to read
         // their vertex colours) reaches past the draw's highest index: the whole buffer
@@ -1909,6 +1942,27 @@ impl Builder {
 
     /// A texture sample, or with `weights` the bilinear weights of the sample (TEX_GET_WEIGHTS:
     /// fract(coordinate * size - 0.5) in x and y, 0 in z and w)
+    /// TEX_GET_GRADIENTS: the screen-space derivatives of the source's first two components,
+    /// (d/dx s, d/dy s, d/dx t, d/dy t). Forza Horizon 2's curve shader (ps 7d6239dc) takes
+    /// the gradient of its implicit function f from x and y (`R0._xy_ = R0.www`) and divides
+    /// f by its length, which fixes x and y; z and w by analogy (unconfirmed)
+    fn gradients(&mut self, fetch: Fetch) -> Result<(), String> {
+        if self.stage != Stage::Pixel {
+            return Err("TEX_GET_GRADIENTS outside a pixel shader".into());
+        }
+        let source = self.load_register(fetch.source_register());
+        let swizzle = fetch.texture_source_swizzle();
+        let (s, t) = (self.component(source, swizzle & 3), self.component(source, (swizzle >> 2) & 3));
+        let float = self.float;
+        let components = [
+            self.compute(op::DPDX, float, &[s]),
+            self.compute(op::DPDY, float, &[s]),
+            self.compute(op::DPDX, float, &[t]),
+            self.compute(op::DPDY, float, &[t]),
+        ];
+        self.write_fetched(fetch, &components)
+    }
+
     fn texture_fetch(&mut self, fetch: Fetch, weights: bool) -> Result<(), String> {
         let vertex = self.stage == Stage::Vertex;
         let constant = fetch.texture_constant();
@@ -2196,6 +2250,7 @@ impl Builder {
             vertex_strides: self.vertex_strides,
             position_fetch: self.position_fetch,
             position_format: self.position_format,
+            position_signed: self.position_signed,
             textures: self.samplers.iter().map(|s| s.0).collect(),
             memexport: self.memexport,
             interpolants: self.interpolants_written,
@@ -2686,6 +2741,18 @@ mod tests {
         assert_eq!(translated.vertex_slots, vec![0]);
         assert_eq!(translated.interpolants, 1);
         validate(&translated.spirv);
+    }
+
+    #[test]
+    fn position_metadata_preserves_the_fetch_number_sign() {
+        let signed = translate(&VERTEX, Stage::Vertex, 0, 0, 0, &ControlConstants::default()).unwrap();
+        assert!(signed.position_signed);
+        let mut unsigned_words = VERTEX;
+        unsigned_words[10] &= !(1 << 12);
+        let unsigned = translate(&unsigned_words, Stage::Vertex, 0, 0, 0, &ControlConstants::default()).unwrap();
+        assert!(!unsigned.position_signed);
+        assert_eq!(signed.position_format, unsigned.position_format);
+        assert_eq!(signed.position_fetch, unsigned.position_fetch);
     }
 
     /// Every shader listing in `FREY_SHADER_DIR` (frey-run FREY_DUMP_SHADERS; private data,

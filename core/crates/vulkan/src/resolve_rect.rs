@@ -1,0 +1,298 @@
+//! The pixel rectangle submitted for an EDRAM copy draw.
+//!
+//! Source: gpu-005 `Xe_ResolveInto`: RECTLIST has three float2 vertices, fetched by a
+//! pass-through vertex shader; PA_SU_VTX_CNTL.PIX_CENTER follows the a2xx register XML.
+//! Copy and clear affect this rectangle, intersected with the scissor by the caller.
+//! Only the observed pass-through shader is decoded here; arbitrary shader execution must
+//! not silently turn into a copy of the entire scissor.
+
+use frey_gpu::bus::{physical_address, GpuBus};
+use frey_gpu::renderer::Draw;
+use frey_gpu::shader::disasm::slots;
+use frey_gpu::shader::ucode::{cf_pair, Alu, CfOpcode, Fetch, Slot};
+
+const RECTANGLE_LIST: u32 = 8;
+const SOURCE_AUTO: u32 = 2;
+const FLOAT2: u32 = 37;
+const EXPORT_POSITION: u32 = 62;
+const VECTOR_MAX: u32 = 2;
+const RETAIN_PREVIOUS: u32 = 50;
+const SCALAR_NONE: u32 = 63;
+const FETCH_CONSTANTS: u32 = 0x4800;
+const VGT_INDX_OFFSET: u32 = 0x2102;
+const PA_SU_VTX_CNTL: u32 = 0x2302;
+const PIX_CENTER_OPENGL: u32 = 1;
+const XY_SCREEN_SPACE: u32 = 1 << 8;
+const PA_CL_VTE_CNTL: u32 = 0x2206;
+/// Bounds stay well within signed integer arithmetic, including the window offset.
+const MAX_COPY_COORDINATE: f32 = 1_048_576.0;
+
+/// Exclusive pixel bounds [left, top, right, bottom], before the window offset.
+pub(crate) fn rectangle(bus: &mut dyn GpuBus, draw: &Draw<'_>) -> Result<[i32; 4], String> {
+    if draw.primitive() != RECTANGLE_LIST
+        || draw.count() != 3
+        || draw.source_select() != SOURCE_AUTO
+    {
+        return Err("resolve rectangle: expected three auto-indexed RECTLIST vertices".into());
+    }
+    let fetch = pass_through_fetch(draw.vertex_shader)?;
+    let r = bus.registers();
+    if r.get(PA_CL_VTE_CNTL) & XY_SCREEN_SPACE == 0 {
+        return Err("resolve rectangle: viewport-transformed positions are unsupported".into());
+    }
+    let base = FETCH_CONSTANTS + 2 * fetch.vertex_constant();
+    let (first, second) = (r.get(base), r.get(base + 1));
+    if first & 3 != 3 {
+        return Err("resolve rectangle: invalid vertex fetch constant".into());
+    }
+    let start = r.get(VGT_INDX_OFFSET);
+    let center = if r.get(PA_SU_VTX_CNTL) & PIX_CENTER_OPENGL == 0 {
+        0.5
+    } else {
+        0.0
+    };
+    let address = physical_address(first & !3);
+    let words = (second >> 2) & 0xFF_FFFF;
+    let mut vertices = [[0.0; 2]; 3];
+    for (vertex, xy) in vertices.iter_mut().enumerate() {
+        let word = start
+            .checked_add(vertex as u32)
+            .and_then(|index| index.checked_mul(fetch.vertex_stride()))
+            .and_then(|word| word.checked_add(fetch.vertex_offset()))
+            .filter(|&word| word.checked_add(2).is_some_and(|end| end <= words))
+            .ok_or("resolve rectangle: vertex fetch outside its buffer")?;
+        let at = word
+            .checked_mul(4)
+            .and_then(|offset| address.checked_add(offset))
+            .filter(|&at| at <= frey_gpu::bus::PHYSICAL_MASK - 7)
+            .ok_or("resolve rectangle: vertex address overflow")?;
+        let mut bytes = [0; 8];
+        bus.read_bytes(at, &mut bytes);
+        frey_gpu::compressed::swap_endian(&mut bytes, second & 3);
+        for (axis, value) in xy.iter_mut().enumerate() {
+            *value = f32::from_le_bytes(bytes[axis * 4..axis * 4 + 4].try_into().unwrap());
+        }
+    }
+    bounds(vertices, center)
+}
+
+fn pass_through_fetch(words: &[u32]) -> Result<Fetch, String> {
+    let slots = slots(words);
+    let mut first_instruction = slots.len();
+    let mut instructions: Vec<(bool, Slot)> = Vec::new();
+    let mut ended = false;
+    'clauses: for (index, slot) in slots.iter().enumerate() {
+        if index >= first_instruction {
+            break;
+        }
+        for clause in cf_pair(*slot) {
+            match clause.opcode() {
+                CfOpcode::Exec | CfOpcode::ExecEnd => {
+                    let address = clause.exec_address() as usize;
+                    let count = clause.exec_count() as usize;
+                    first_instruction = first_instruction.min(address);
+                    let body = slots
+                        .get(address..address + count)
+                        .ok_or("resolve rectangle: truncated vertex shader")?;
+                    for (i, &instruction) in body.iter().enumerate() {
+                        instructions
+                            .push((clause.exec_sequence() & (1 << (2 * i)) != 0, instruction));
+                    }
+                    if clause.opcode().is_end() {
+                        ended = true;
+                        break 'clauses;
+                    }
+                }
+                CfOpcode::Alloc | CfOpcode::Nop | CfOpcode::MarkVsFetchDone => {}
+                _ => {
+                    return Err(
+                        "resolve rectangle: vertex shader control flow is unsupported".into(),
+                    )
+                }
+            }
+        }
+    }
+    if !ended || instructions.len() != 2 || !instructions[0].0 || instructions[1].0 {
+        return Err("resolve rectangle: expected a vertex fetch and position export".into());
+    }
+    let fetch = Fetch(instructions[0].1);
+    let alu = Alu(instructions[1].1);
+    let swizzle = fetch.dest_swizzle();
+    if fetch.opcode() != 0
+        || fetch.vertex_format() != FLOAT2
+        || fetch.source_register() != 0
+        || fetch.vertex_source_swizzle() != 0
+        || fetch.vertex_exponent_adjust() != 0
+        || fetch.vertex_stride() < 2
+        || fetch.predicate_select()
+        || fetch.0.bit(62)
+        || swizzle & 7 != 0
+        || (swizzle >> 3) & 7 != 1
+        || (swizzle >> 9) & 7 != 5
+        || !alu.export()
+        || alu.vector_dest() != EXPORT_POSITION
+        || alu.vector_write_mask() != 15
+        || alu.scalar_write_mask() != 0
+        || alu.vector_opcode() != VECTOR_MAX
+        || alu.vector_clamp()
+        || alu.vector_dest_relative()
+        || alu.predicate_select() > 1
+        || !matches!(alu.scalar_opcode(), RETAIN_PREVIOUS | SCALAR_NONE)
+    {
+        return Err("resolve rectangle: vertex shader is not a float2 pass-through".into());
+    }
+    for operand in [alu.source(1), alu.source(2)] {
+        if !operand.temporary
+            || operand.index != fetch.dest_register()
+            || operand.channels() != [0, 1, 2, 3]
+            || operand.negate
+            || operand.absolute
+        {
+            return Err("resolve rectangle: position export transforms its vertex".into());
+        }
+    }
+    Ok(fetch)
+}
+
+fn bounds(vertices: [[f32; 2]; 3], center: f32) -> Result<[i32; 4], String> {
+    if vertices
+        .iter()
+        .flatten()
+        .any(|v| !v.is_finite() || v.abs() > MAX_COPY_COORDINATE)
+    {
+        return Err("resolve rectangle: invalid vertex coordinates".into());
+    }
+    let mut out = [0; 4];
+    for axis in 0..2 {
+        let low = vertices
+            .iter()
+            .map(|v| v[axis])
+            .fold(f32::INFINITY, f32::min)
+            + center;
+        let high = vertices
+            .iter()
+            .map(|v| v[axis])
+            .fold(f32::NEG_INFINITY, f32::max)
+            + center;
+        // Vulkan pixel centres lie at n + 0.5: the first covered pixel is ceil(edge - 0.5).
+        // Both D3D conventions observed in titles (0..width and -.5..width-.5) then
+        // describe the same pixels. The third RECTLIST vertex supplies the opposite edge.
+        out[axis] = (low - 0.5).ceil() as i32;
+        out[axis + 2] = (high - 0.5).ceil() as i32;
+    }
+    if out[2] <= out[0] || out[3] <= out[1] {
+        return Err("resolve rectangle: empty vertex bounds".into());
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use frey_gpu::registers::Registers;
+
+    struct Bus {
+        memory: [u8; 256],
+        registers: Registers,
+    }
+
+    impl GpuBus for Bus {
+        fn read_physical(&mut self, at: u32) -> u32 {
+            u32::from_be_bytes(
+                self.memory[at as usize..at as usize + 4]
+                    .try_into()
+                    .unwrap(),
+            )
+        }
+        fn write_physical(&mut self, _: u32, _: u32) {
+            unreachable!()
+        }
+        fn registers(&mut self) -> &mut Registers {
+            &mut self.registers
+        }
+        fn read_bytes(&mut self, at: u32, out: &mut [u8]) {
+            out.copy_from_slice(&self.memory[at as usize..at as usize + out.len()]);
+        }
+    }
+
+    // The homebrew pass-through shader from gpu-005 Xe_ResolveInto, not game data.
+    const SHADER: [u32; 15] = [
+        0x10011002, 0x00001200, 0xc4000000, 0x00000000, 0x1003c200, 0x22000000, 0x00080000,
+        0x00253b48, 0x00000002, 0xc80f803e, 0x00000000, 0xc2000000, 0, 0, 0,
+    ];
+
+    #[test]
+    fn primary_pass_through_uses_its_fetch_constant() {
+        assert_eq!(pass_through_fetch(&SHADER).unwrap().vertex_constant(), 0);
+        let mut shader = SHADER;
+        shader[6] |= (31 << 20) | (2 << 25);
+        assert_eq!(pass_through_fetch(&shader).unwrap().vertex_constant(), 95);
+    }
+
+    #[test]
+    fn separate_strips_keep_their_pixel_bounds() {
+        assert_eq!(
+            bounds([[-0.5, -0.5], [1279.5, 0.0], [1279.5, 255.5]], 0.5).unwrap(),
+            [0, 0, 1280, 256]
+        );
+        assert_eq!(
+            bounds([[-0.5, 255.5], [1279.5, 256.0], [1279.5, 511.5]], 0.5).unwrap(),
+            [0, 256, 1280, 512]
+        );
+        assert_eq!(
+            bounds([[0.0, 0.0], [1280.0, 0.0], [1280.0, 720.0]], 0.0).unwrap(),
+            [0, 0, 1280, 720]
+        );
+        assert_eq!(
+            bounds([[0.0, 0.0], [1280.0, 0.0], [1280.0, 720.0]], 0.5).unwrap(),
+            [0, 0, 1280, 720]
+        );
+    }
+
+    #[test]
+    fn invalid_positions_and_transformed_shaders_are_rejected() {
+        assert!(bounds([[f32::NAN, 0.0], [1280.0, 0.0], [1280.0, 720.0]], 0.0).is_err());
+        assert!(bounds([[0.0; 2]; 3], 0.0).is_err());
+        let mut shader = SHADER;
+        shader[11] ^= 1 << 24; // MAX becomes MIN.
+        assert!(pass_through_fetch(&shader).is_err());
+    }
+
+    #[test]
+    fn rectangle_reads_endian_stride_offset_and_start_vertex() {
+        let mut shader = SHADER;
+        shader[6] |= (31 << 20) | (2 << 25); // Fetch constant 95.
+        shader[8] = 4 | (1 << 8); // Four words per vertex, XY starts at word 1.
+        let draw = Draw {
+            opcode: 0x22,
+            initiator: (3 << 16) | (SOURCE_AUTO << 6) | RECTANGLE_LIST,
+            payload: &[],
+            vertex_shader: &shader,
+            pixel_shader: &[],
+            vertex_hash: 0,
+            pixel_hash: 0,
+        };
+        for endian in 0..4 {
+            let mut bus = Bus {
+                memory: [0; 256],
+                registers: Registers::default(),
+            };
+            bus.registers.set(FETCH_CONSTANTS + 190, 64 | 3);
+            bus.registers.set(FETCH_CONSTANTS + 191, (15 << 2) | endian);
+            bus.registers.set(PA_CL_VTE_CNTL, XY_SCREEN_SPACE);
+            bus.registers.set(VGT_INDX_OFFSET, 1);
+            for (index, xy) in [[-0.5f32, 255.5], [1279.5, 256.0], [1279.5, 511.5]]
+                .iter()
+                .enumerate()
+            {
+                let mut bytes: Vec<_> = xy.iter().flat_map(|value| value.to_le_bytes()).collect();
+                frey_gpu::compressed::swap_endian(&mut bytes, endian);
+                let at = 64 + ((index + 1) * 4 + 1) * 4;
+                bus.memory[at..at + 8].copy_from_slice(&bytes);
+            }
+            assert_eq!(rectangle(&mut bus, &draw).unwrap(), [0, 256, 1280, 512]);
+            bus.registers.set(FETCH_CONSTANTS + 191, (14 << 2) | endian);
+            assert!(rectangle(&mut bus, &draw).is_err());
+        }
+    }
+}

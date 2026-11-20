@@ -28,7 +28,9 @@ const TABLE_ENTRIES: usize = 22;
 type GetApi = unsafe extern "C" fn(version: u32, api: *mut *mut c_void) -> i32;
 type FrameCapture = unsafe extern "C" fn(device: *mut c_void, window: *mut c_void) -> u32;
 
-/// RenderDoc's API when its layer is in the process.
+/// RenderDoc's API when its layer is in the process (copied into the recording thread's
+/// work, `recorder`, so the capture brackets the commands it records)
+#[derive(Clone, Copy)]
 pub struct RenderDoc {
     table: *const Option<unsafe extern "C" fn()>,
     /// The renderer's instance as RenderDoc names devices (its dispatch table pointer).

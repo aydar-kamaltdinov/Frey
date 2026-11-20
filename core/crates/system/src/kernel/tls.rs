@@ -11,6 +11,9 @@
 //!
 //! Slot allocation is process-wide (a bitmap, like KPROCESS.TlsSlotBitmap).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use frey_cpu::memory::{Memory, MemoryFault};
 
 use crate::memory::GuestMemory;
@@ -58,7 +61,21 @@ impl TlsLayout {
 #[derive(Default)]
 pub struct Tls {
     pub layout: TlsLayout,
-    used: Vec<bool>,
+    used: TlsSlots,
+}
+
+/// Live allocation view for workers reading their own TLS without the kernel lock. Slot
+/// allocation/free remain under that lock; an atomic flag makes those changes visible to
+/// readers already running (a snapshot would keep freed slots allocated until the next run).
+#[derive(Clone, Default)]
+pub(crate) struct TlsSlots(Arc<[AtomicBool]>);
+
+impl TlsSlots {
+    pub(crate) fn is_allocated(&self, slot: u32) -> bool {
+        self.0
+            .get(slot as usize)
+            .is_some_and(|used| used.load(Ordering::Acquire))
+    }
 }
 
 impl Tls {
@@ -72,15 +89,24 @@ impl Tls {
             ..layout
         };
         Self {
-            used: vec![false; layout.slot_count as usize],
+            used: TlsSlots(
+                (0..layout.slot_count)
+                    .map(|_| AtomicBool::new(false))
+                    .collect(),
+            ),
             layout,
         }
     }
 
     pub fn allocate(&mut self) -> u32 {
-        match self.used.iter().position(|used| !used) {
+        match self
+            .used
+            .0
+            .iter()
+            .position(|used| !used.load(Ordering::Relaxed))
+        {
             Some(slot) => {
-                self.used[slot] = true;
+                self.used.0[slot].store(true, Ordering::Release);
                 slot as u32
             }
             None => OUT_OF_INDEXES,
@@ -89,13 +115,18 @@ impl Tls {
 
     pub fn free(&mut self, slot: u32) -> bool {
         self.used
-            .get_mut(slot as usize)
-            .map(|used| std::mem::replace(used, false))
+            .0
+            .get(slot as usize)
+            .map(|used| used.swap(false, Ordering::AcqRel))
             .unwrap_or(false)
     }
 
     pub fn is_allocated(&self, slot: u32) -> bool {
-        self.used.get(slot as usize).copied().unwrap_or(false)
+        self.used.is_allocated(slot)
+    }
+
+    pub(crate) fn allocation_view(&self) -> TlsSlots {
+        self.used.clone()
     }
 
     /// Guest address of `slot` in the TLS block at `tls_data`

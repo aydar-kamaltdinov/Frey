@@ -44,7 +44,13 @@ pub fn ex_allocate_pool_type_with_tag(call: &mut Call) -> Result<Outcome, Failur
 pub fn ex_free_pool(call: &mut Call) -> Result<Outcome, Failure> {
     let block = call.argument_u32(0);
     match call.kernel.pool.live.remove(&block) {
-        Some(rounded) => call.kernel.pool.free.entry(rounded).or_default().push(block),
+        Some(rounded) => call
+            .kernel
+            .pool
+            .free
+            .entry(rounded)
+            .or_default()
+            .push(block),
         None => call
             .kernel
             .note_once("ExFreePool: a block the pool did not hand out, ignored"),

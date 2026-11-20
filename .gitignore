@@ -11,3 +11,7 @@ local.properties
 *.iso
 # Local copies of reference PDFs; only the index is tracked
 /references/cache/
+
+# Reference documents stay local; only the README lists what was used
+references/*
+!references/README.md

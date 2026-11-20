@@ -47,7 +47,7 @@ pub struct Graphics {
     /// How often the command processor ended a scheduler round in each state
     /// (None = idle, the ring empty)
     pub processor_states:
-        std::collections::HashMap<Option<frey_gpu::command_processor::WaitState>, u64>,
+        frey_gpu::fast_hash::FastMap<Option<frey_gpu::command_processor::WaitState>, u64>,
     /// Guest address of the front buffer's texture fetch constant at the last VdSwap
     pub front_buffer_constant: Option<u32>,
     /// Interrupts handed to the title's callback, by source (vblank, command processor)
@@ -58,6 +58,15 @@ impl Graphics {
     /// The command processor, locked (waits while the GPU thread is processing)
     pub fn processor(&self) -> MutexGuard<'_, CommandProcessor> {
         self.processor.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The command processor if no one holds it now (reports: a hung GPU thread holds it)
+    pub fn try_processor(&self) -> Option<MutexGuard<'_, CommandProcessor>> {
+        match self.processor.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(poison)) => Some(poison.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 
     /// Frames the command processor finished, without waiting for the GPU thread

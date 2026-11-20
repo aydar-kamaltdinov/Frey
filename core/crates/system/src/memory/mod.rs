@@ -85,13 +85,18 @@ pub struct WatchedValueSite {
 fn watch_value_range() -> Option<(u32, u32)> {
     let text = std::env::var("FREY_WATCH_VALUE").ok()?;
     let (low, high) = text.split_once('-')?;
-    Some((u32::from_str_radix(low, 16).ok()?, u32::from_str_radix(high, 16).ok()?))
+    Some((
+        u32::from_str_radix(low, 16).ok()?,
+        u32::from_str_radix(high, 16).ok()?,
+    ))
 }
 
 /// Physical pages handed out (the bump allocator of `allocate_physical`), shared by views
 #[derive(Default)]
 struct PhysicalPool {
     used: Vec<bool>,
+    /// Pages ever handed out before: virgin OS-zeroed pages (`false`) need no `.fill(0)`
+    dirty: Vec<bool>,
     next: usize,
 }
 
@@ -135,7 +140,9 @@ impl Default for GuestMemory {
 
 impl GuestMemory {
     pub fn new() -> Self {
-        let pages_state = Arc::new(PageState::new(frey_cpu::fastmem::Fastmem::new(PHYSICAL_SIZE)));
+        let pages_state = Arc::new(PageState::new(frey_cpu::fastmem::Fastmem::new(
+            PHYSICAL_SIZE,
+        )));
         let physical = match pages_state.fastmem_physical() {
             Some(shared) => Physical::Shared(shared),
             None => Physical::Owned(Arc::new(OwnedPhysical(std::cell::UnsafeCell::new(
@@ -158,6 +165,7 @@ impl GuestMemory {
             pages: (0..PAGE_COUNT).map(|_| AtomicU32::new(0)).collect(),
             pool: Arc::new(Mutex::new(PhysicalPool {
                 used: vec![false; PHYSICAL_PAGE_COUNT],
+                dirty: vec![false; PHYSICAL_PAGE_COUNT],
                 next: 0,
             })),
             pages_state,
@@ -196,7 +204,9 @@ impl GuestMemory {
     /// Flags the mapped pages of the watched range (`watched`) so stores to them reach
     /// `Memory`; again after new mappings
     pub fn mark_watched_range(&mut self) {
-        let Some((start, end)) = watched::range() else { return };
+        let Some((start, end)) = watched::range() else {
+            return;
+        };
         let mut address = start & !(PAGE_SIZE - 1);
         while address < end {
             if let Ok(physical) = self.translate(address, false) {
@@ -256,7 +266,11 @@ impl GuestMemory {
     pub fn reverse_pages(&self) -> Vec<u32> {
         let mut reverse = vec![0u32; PHYSICAL_SIZE >> PAGE_SHIFT];
         for page in (0..(PHYSICAL_64K_BASE >> PAGE_SHIFT) as usize).rev() {
-            if let Some(slot) = self.page_entry(page).checked_sub(1).and_then(|physical| reverse.get_mut(physical as usize)) {
+            if let Some(slot) = self
+                .page_entry(page)
+                .checked_sub(1)
+                .and_then(|physical| reverse.get_mut(physical as usize))
+            {
                 *slot = (page as u32) << PAGE_SHIFT;
             }
         }
@@ -269,11 +283,19 @@ impl GuestMemory {
     /// searches of guest data.
     pub fn dump(&self, path: &str) -> std::io::Result<()> {
         std::fs::write(format!("{path}.mem"), &*self.physical)?;
-        let table: Vec<u8> =
-            self.pages.iter().flat_map(|entry| entry.load(Ordering::Relaxed).to_be_bytes()).collect();
+        let table: Vec<u8> = self
+            .pages
+            .iter()
+            .flat_map(|entry| entry.load(Ordering::Relaxed).to_be_bytes())
+            .collect();
         std::fs::write(format!("{path}.pages"), table)?;
-        let registers = self.gpu_registers.range(0, frey_gpu::registers::REGISTER_COUNT as u32);
-        let registers: Vec<u8> = registers.iter().flat_map(|value| value.to_be_bytes()).collect();
+        let registers = self
+            .gpu_registers
+            .range(0, frey_gpu::registers::REGISTER_COUNT as u32);
+        let registers: Vec<u8> = registers
+            .iter()
+            .flat_map(|value| value.to_be_bytes())
+            .collect();
         std::fs::write(format!("{path}.regs"), registers)
     }
 
@@ -309,7 +331,13 @@ impl GuestMemory {
 
     /// Physical pages handed out so far
     pub fn physical_pages_used(&self) -> usize {
-        self.pool.lock().unwrap_or_else(|poison| poison.into_inner()).used.iter().filter(|used| **used).count()
+        self.pool
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .used
+            .iter()
+            .filter(|used| **used)
+            .count()
     }
 
     pub fn is_mapped(&self, address: u32) -> bool {
@@ -317,16 +345,29 @@ impl GuestMemory {
     }
 
     /// Takes `count` free physical pages, contiguous; returns the first page number.
-    fn allocate_physical(&mut self, count: usize) -> Option<usize> {
-        let mut pool = self.pool.lock().unwrap_or_else(|poison| poison.into_inner());
-        let mut start = pool.next;
-        while start + count <= PHYSICAL_PAGE_COUNT {
-            match (start..start + count).find(|&page| pool.used[page]) {
-                Some(used) => start = used + 1,
-                None => {
-                    pool.used[start..start + count].fill(true);
-                    pool.next = start + count;
-                    return Some(start);
+    /// Scans from `pool.next` to the end, then wraps around to `0..limit` so freed gaps below
+    /// `pool.next` are reused instead of failing with OOM. Returns `(first_frame, needs_zero)`.
+    fn allocate_physical(&mut self, count: usize) -> Option<(usize, bool)> {
+        let mut pool = self
+            .pool
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let origin = pool.next;
+        for (begin, end) in [
+            (origin, PHYSICAL_PAGE_COUNT),
+            (0, origin.saturating_add(count.saturating_sub(1)).min(PHYSICAL_PAGE_COUNT)),
+        ] {
+            let mut start = begin;
+            while start + count <= end {
+                match (start..start + count).find(|&page| pool.used[page]) {
+                    Some(used) => start = used + 1,
+                    None => {
+                        let needs_zero = pool.dirty[start..start + count].iter().any(|&d| d);
+                        pool.used[start..start + count].fill(true);
+                        pool.dirty[start..start + count].fill(true);
+                        pool.next = start + count;
+                        return Some((start, needs_zero));
+                    }
                 }
             }
         }
@@ -334,7 +375,8 @@ impl GuestMemory {
     }
 
     /// Takes a contiguous, aligned physical range inside `[low, high)` (byte addresses);
-    /// returns its physical address. The pages are zeroed.
+    /// returns its physical address. Recycled pages are zeroed; virgin OS-zeroed pages skip
+    /// redundant faulting under the kernel lock.
     pub fn allocate_physical_range(
         &mut self,
         size: u32,
@@ -346,33 +388,47 @@ impl GuestMemory {
         let step = (alignment.max(PAGE_SIZE) / PAGE_SIZE) as usize;
         let first = (low.div_ceil(PAGE_SIZE) as usize).next_multiple_of(step);
         let last = ((high as u64).min(PHYSICAL_SIZE as u64) / PAGE_SIZE as u64) as usize;
-        let pool = self.pool.clone();
-        let mut pool = pool.lock().unwrap_or_else(|poison| poison.into_inner());
-        let mut start = first;
-        while start + pages <= last {
-            match (start..start + pages)
-                .rev()
-                .find(|&page| pool.used[page])
-            {
-                Some(used) => start = (used + 1).next_multiple_of(step),
-                None => {
-                    pool.used[start..start + pages].fill(true);
-                    self.touch_pages(start..start + pages);
-                    let bytes = start << PAGE_SHIFT..(start + pages) << PAGE_SHIFT;
-                    self.physical[bytes].fill(0);
-                    return Some((start << PAGE_SHIFT) as u32);
+        let allocated = {
+            let mut pool = self.pool.lock().unwrap_or_else(|poison| poison.into_inner());
+            let mut start = first;
+            let mut found = None;
+            while start + pages <= last {
+                match (start..start + pages).rev().find(|&page| pool.used[page]) {
+                    Some(used) => start = (used + 1).next_multiple_of(step),
+                    None => {
+                        let needs_zero = pool.dirty[start..start + pages].iter().any(|&d| d);
+                        pool.used[start..start + pages].fill(true);
+                        pool.dirty[start..start + pages].fill(true);
+                        found = Some((start, needs_zero));
+                        break;
+                    }
                 }
             }
+            found
+        };
+        let (start, needs_zero) = allocated?;
+        self.touch_pages(start..start + pages);
+        if needs_zero {
+            let bytes = start << PAGE_SHIFT..(start + pages) << PAGE_SHIFT;
+            self.physical[bytes].fill(0);
         }
-        None
+        Some((start << PAGE_SHIFT) as u32)
     }
 
-    /// Returns a physical range to the pool.
+    /// Returns a physical range to the pool and marks the freed pages touched so any
+    /// GPU resource watching them is invalidated immediately.
     pub fn free_physical_range(&mut self, physical: u32, size: u32) {
         let first = (physical >> PAGE_SHIFT) as usize;
         let pages = size.div_ceil(PAGE_SIZE) as usize;
         let end = (first + pages).min(PHYSICAL_PAGE_COUNT);
-        let mut pool = self.pool.lock().unwrap_or_else(|poison| poison.into_inner());
+        if first >= end {
+            return;
+        }
+        self.touch_pages(first..end);
+        let mut pool = self
+            .pool
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         pool.used[first..end].fill(false);
         pool.next = pool.next.min(first);
     }
@@ -398,17 +454,23 @@ impl GuestMemory {
         if unmapped.is_empty() {
             return Ok(());
         }
-        let physical = self.allocate_physical(unmapped.len()).ok_or(fault)?;
-        // Fastmem views by runs of consecutive pages on consecutive frames (one mapping each)
+        let (physical, needs_zero) = self.allocate_physical(unmapped.len()).ok_or(fault)?;
+        // Zero recycled physical frames before publishing page table entries (Release) so
+        // other host threads never observe stale bytes; virgin OS-zeroed pages skip faulting.
+        if needs_zero {
+            let phys_start = physical << PAGE_SHIFT;
+            let phys_end = (physical + unmapped.len()) << PAGE_SHIFT;
+            self.physical[phys_start..phys_end].fill(0);
+        }
+        self.touch_pages(physical..physical + unmapped.len());
         let mut run: Option<(usize, usize, usize)> = None;
         for (index, page) in unmapped.into_iter().enumerate() {
             let frame = physical + index;
-            self.pages[page].store(frame as PageEntry + 1, Ordering::Relaxed);
-            self.touch_pages(frame..frame + 1);
-            let start = frame << PAGE_SHIFT;
-            self.physical[start..start + PAGE_SIZE as usize].fill(0);
+            self.pages[page].store(frame as PageEntry + 1, Ordering::Release);
             run = match run {
-                Some((first, first_frame, count)) if first + count == page && first_frame + count == frame => {
+                Some((first, first_frame, count))
+                    if first + count == page && first_frame + count == frame =>
+                {
                     Some((first, first_frame, count + 1))
                 }
                 Some((first, first_frame, count)) => {
@@ -421,25 +483,59 @@ impl GuestMemory {
         if let Some((first, first_frame, count)) = run {
             self.pages_state.map_virtual(first, first_frame, count);
         }
+        // New pages of the watched range (a heap growing) are watched from their first store
+        if let Some((start, end)) = watched::range() {
+            if address < end && address.wrapping_add(size) > start {
+                self.mark_watched_range();
+            }
+        }
         Ok(())
     }
 
     /// Releases the mapping of a range (the physical pages return to the pool).
+    /// Coalesces contiguous virtual runs into a single fastmem `unmap` syscall per run and
+    /// clears page table entries before returning frames to the pool under a single lock.
     pub fn unmap(&mut self, address: u32, size: u32) {
         let first = (address >> PAGE_SHIFT) as usize;
         let pages = size.div_ceil(PAGE_SIZE) as usize;
         let windows = (PHYSICAL_64K_BASE >> PAGE_SHIFT) as usize;
+        let mut freed = Vec::new();
+        let mut run_start = 0usize;
+        let mut run_frames: Vec<usize> = Vec::new();
         for page in first..(first + pages).min(windows) {
-            if let Some(frame) = self.page_entry(page).checked_sub(1) {
-                self.touch_pages(frame as usize..frame as usize + 1);
-                {
-                    let mut pool = self.pool.lock().unwrap_or_else(|poison| poison.into_inner());
-                    pool.used[frame as usize] = false;
-                    pool.next = pool.next.min(frame as usize);
+            let previous = self.pages[page].swap(0, Ordering::AcqRel);
+            if let Some(frame) = previous.checked_sub(1) {
+                let frame = frame as usize;
+                if !run_frames.is_empty() && run_start + run_frames.len() != page {
+                    self.pages_state
+                        .unmap_virtual_run(run_start, run_frames.len(), &run_frames);
+                    run_frames.clear();
                 }
-                self.pages_state.unmap_virtual(page, frame as usize);
+                if run_frames.is_empty() {
+                    run_start = page;
+                }
+                run_frames.push(frame);
+                self.touch_pages(frame..frame + 1);
+                freed.push(frame);
+            } else if !run_frames.is_empty() {
+                self.pages_state
+                    .unmap_virtual_run(run_start, run_frames.len(), &run_frames);
+                run_frames.clear();
             }
-            self.pages[page].store(0, Ordering::Relaxed);
+        }
+        if !run_frames.is_empty() {
+            self.pages_state
+                .unmap_virtual_run(run_start, run_frames.len(), &run_frames);
+        }
+        if !freed.is_empty() {
+            let mut pool = self
+                .pool
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            for frame in freed {
+                pool.used[frame] = false;
+                pool.next = pool.next.min(frame);
+            }
         }
     }
 
@@ -477,9 +573,9 @@ pub mod watched {
         static WRITES: std::cell::RefCell<Vec<Write>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    /// A range set while running (`FREY_WATCH_OBJECT`): start, end (0: none)
-    static DYNAMIC: [std::sync::atomic::AtomicU32; 2] =
-        [std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)];
+    /// A range set while running (`FREY_WATCH_OBJECT`): packed `(start << 32) | end` (end == 0: none),
+    /// stored in one atomic word so readers never observe a torn (start, end) pair.
+    static DYNAMIC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     /// The last write of a code site in the range
     #[derive(Clone, Copy, Debug, Default)]
@@ -491,12 +587,17 @@ pub mod watched {
         pub bytes: u8,
     }
 
-    static SITES: std::sync::Mutex<Option<std::collections::HashMap<u32, Site>>> = std::sync::Mutex::new(None);
+    static SITES: std::sync::Mutex<Option<frey_gpu::fast_hash::FastMap<u32, Site>>> =
+        std::sync::Mutex::new(None);
 
     /// The code sites that wrote into the range since it was set, by pc
     pub fn sites() -> Vec<(u32, Site)> {
         let sites = SITES.lock().unwrap_or_else(|poison| poison.into_inner());
-        let mut list: Vec<_> = sites.iter().flatten().map(|(pc, site)| (*pc, *site)).collect();
+        let mut list: Vec<_> = sites
+            .iter()
+            .flatten()
+            .map(|(pc, site)| (*pc, *site))
+            .collect();
         list.sort_by_key(|(pc, _)| *pc);
         list
     }
@@ -504,24 +605,88 @@ pub mod watched {
     /// Replaces the watched range (the caller flags its pages: `mark_watched_range`)
     pub fn set_range(start: u32, end: u32) {
         *SITES.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
-        DYNAMIC[0].store(start, std::sync::atomic::Ordering::Relaxed);
-        DYNAMIC[1].store(end, std::sync::atomic::Ordering::Relaxed);
+        let packed = (u64::from(start) << 32) | u64::from(end);
+        DYNAMIC.store(packed, std::sync::atomic::Ordering::Release);
     }
 
     /// The watched range (start, end): set while running, else the env's, read once
     pub fn range() -> Option<(u32, u32)> {
-        let end = DYNAMIC[1].load(std::sync::atomic::Ordering::Relaxed);
+        let packed = DYNAMIC.load(std::sync::atomic::Ordering::Acquire);
+        let end = packed as u32;
         if end != 0 {
-            return Some((DYNAMIC[0].load(std::sync::atomic::Ordering::Relaxed), end));
+            return Some(((packed >> 32) as u32, end));
         }
         static RANGE: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
         *RANGE.get_or_init(|| {
             let text = std::env::var("FREY_WATCH_RANGE").ok()?;
             let (start, length) = text.split_once(',')?;
-            let parse = |part: &str| u32::from_str_radix(part.trim().trim_start_matches("0x"), 16).ok();
+            let parse =
+                |part: &str| u32::from_str_radix(part.trim().trim_start_matches("0x"), 16).ok();
             let start = parse(start)?;
             Some((start, start.wrapping_add(parse(length)?)))
         })
+    }
+
+    /// Ranges longer than this (a heap) keep only the last writers: the per-site table and the
+    /// journal's write events take a lock or flood on every store
+    const SITES_LIMIT: u32 = 0x1_0000;
+    /// Bytes per last-writer entry
+    const GRANULE: u32 = 8;
+
+    /// The last store into each 8-byte granule of the watched range: pc << 32 | KTHREAD, and
+    /// the time (nanoseconds). Atomic words, no lock: a lock on every store would make guest
+    /// threads take turns and hide the races this is for
+    static LAST: std::sync::OnceLock<(u32, Box<[std::sync::atomic::AtomicU64]>)> =
+        std::sync::OnceLock::new();
+
+    /// The table for the current range (made for the first range: none after a change)
+    fn last_table() -> Option<&'static (u32, Box<[std::sync::atomic::AtomicU64]>)> {
+        let (start, end) = range()?;
+        let table = LAST.get_or_init(|| {
+            let granules = (end.wrapping_sub(start) / GRANULE) as usize;
+            (start, (0..granules * 2).map(|_| Default::default()).collect())
+        });
+        (table.0 == start).then_some(table)
+    }
+
+    fn note_last(address: u32, pc: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some((start, table)) = last_table() else { return };
+        let index = (address.wrapping_sub(*start) / GRANULE) as usize * 2;
+        if index + 1 < table.len() {
+            let kthread = crate::system::parallel::current_kthread();
+            table[index].store((pc as u64) << 32 | kthread as u64, Relaxed);
+            table[index + 1].store(frey_cpu::jit::trace::now_nanos(), Relaxed);
+        }
+    }
+
+    /// The last store into the granule holding `address`: pc, KTHREAD (0: not on a worker),
+    /// nanoseconds; None outside the range or never written since it was set
+    pub fn last_write(address: u32) -> Option<(u32, u32, u64)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (start, table) = last_table()?;
+        let (range_start, range_end) = range()?;
+        if address < range_start || address >= range_end {
+            return None;
+        }
+        let index = (address.wrapping_sub(*start) / GRANULE) as usize * 2;
+        let who = table.get(index)?.load(Relaxed);
+        let nanos = table.get(index + 1)?.load(Relaxed);
+        (who != 0).then_some(((who >> 32) as u32, who as u32, nanos))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn the_last_store_into_a_granule_names_its_instruction() {
+            super::set_range(0x4010_0000, 0x4010_1000);
+            super::note(0x4010_0008, &[1, 2, 3, 4], (0x8200_0010, 0));
+            super::note(0x4010_000C, &[5, 6, 7, 8], (0x8200_0020, 0));
+            let (pc, kthread, _) = super::last_write(0x4010_000A).expect("written");
+            assert_eq!((pc, kthread), (0x8200_0020, 0));
+            assert!(super::last_write(0x4010_0010).is_none());
+            assert!(super::last_write(0x4010_2000).is_none());
+        }
     }
 
     #[inline(always)]
@@ -530,20 +695,32 @@ pub mod watched {
         if address < start || address >= end {
             return;
         }
+        note_last(address, pc);
+        if end.wrapping_sub(start) > SITES_LIMIT {
+            return;
+        }
         let mut value = 0u64;
         for byte in data.iter().take(8) {
             value = value << 8 | *byte as u64;
         }
         // Per code site, for the live view (`/writes`) and the log
         let mut sites = SITES.lock().unwrap_or_else(|poison| poison.into_inner());
-        let site = sites.get_or_insert_with(Default::default).entry(pc).or_default();
+        let site = sites
+            .get_or_insert_with(Default::default)
+            .entry(pc)
+            .or_default();
         site.count += 1;
         site.lr = lr;
         site.address = address;
         site.value = value;
         site.bytes = data.len() as u8;
         drop(sites);
-        let write = Write { nanos: frey_cpu::jit::trace::now_nanos(), address, value, bytes: data.len() as u8 };
+        let write = Write {
+            nanos: frey_cpu::jit::trace::now_nanos(),
+            address,
+            value,
+            bytes: data.len() as u8,
+        };
         WRITES.with(|writes| writes.borrow_mut().push(write));
     }
 
@@ -576,7 +753,12 @@ fn is_gpu_register(address: u32) -> bool {
 
 impl GuestMemory {
     /// An XMA register access (`xma`): little-endian words
-    fn xma_register_access(&mut self, address: u32, buffer: &mut [u8], write: bool) -> Result<(), MemoryFault> {
+    fn xma_register_access(
+        &mut self,
+        address: u32,
+        buffer: &mut [u8],
+        write: bool,
+    ) -> Result<(), MemoryFault> {
         if buffer.len() != 4 || address % 4 != 0 {
             return Err(MemoryFault { address, write });
         }
@@ -630,7 +812,6 @@ fn gpu_address(address: u32) -> usize {
     frey_gpu::bus::physical_address(address) as usize
 }
 
-
 impl GpuBus for GuestMemory {
     fn read_physical(&mut self, physical: u32) -> u32 {
         let start = gpu_address(physical);
@@ -674,10 +855,30 @@ impl GpuBus for GuestMemory {
         self.pages_state.take_dirty(start, end)
     }
 
+    fn gpu_epoch(&self) -> Option<u64> {
+        Some(self.pages_state.gpu_epoch())
+    }
+
+    fn watch_for_textures(&mut self, physical: u32, length: u32) {
+        let start = gpu_address(physical);
+        let end = (start + length.max(1) as usize).min(PHYSICAL_SIZE);
+        if end > start {
+            self.pages_state.watch_for_textures(start, end);
+        }
+    }
+
+    fn texture_epoch(&self) -> Option<u64> {
+        Some(self.pages_state.texture_epoch())
+    }
+
     fn range_version(&self, physical: u32, length: u32) -> Option<u32> {
         let start = gpu_address(physical).min(PHYSICAL_SIZE);
         let end = (start + length.max(1) as usize).min(PHYSICAL_SIZE);
-        Some(if end > start { self.pages_state.range_version(start, end) } else { 0 })
+        Some(if end > start {
+            self.pages_state.range_version(start, end)
+        } else {
+            0
+        })
     }
 
     fn write_bytes(&mut self, physical: u32, data: &[u8]) {
@@ -731,11 +932,23 @@ impl GuestMemory {
     #[cold]
     fn note_watched_value(&mut self, address: u32, value: u32) {
         let (pc, lr) = self.watch_instruction;
-        if let Some(site) = self.watch_value_sites.iter_mut().find(|site| site.pc == pc && site.lr == lr) {
+        if let Some(site) = self
+            .watch_value_sites
+            .iter_mut()
+            .find(|site| site.pc == pc && site.lr == lr)
+        {
             site.count += 1;
         } else if self.watch_value_sites.len() < WATCH_VALUE_SITES {
-            eprintln!("watched value {value:08X} at {address:08X}: new site pc {pc:08X} lr {lr:08X}");
-            self.watch_value_sites.push(WatchedValueSite { pc, lr, address, value, count: 1 });
+            eprintln!(
+                "watched value {value:08X} at {address:08X}: new site pc {pc:08X} lr {lr:08X}"
+            );
+            self.watch_value_sites.push(WatchedValueSite {
+                pc,
+                lr,
+                address,
+                value,
+                count: 1,
+            });
         }
     }
 
@@ -903,7 +1116,12 @@ impl Memory for GuestMemory {
                     )
                     .is_ok(),
                 _ => AtomicU64::from_ptr(pointer.cast())
-                    .compare_exchange(expected.to_be(), new.to_be(), Ordering::AcqRel, Ordering::Acquire)
+                    .compare_exchange(
+                        expected.to_be(),
+                        new.to_be(),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
                     .is_ok(),
             }
         };
@@ -951,8 +1169,16 @@ impl Memory for GuestMemory {
                     let mut word = [0u8; 4];
                     word[..data.len().min(4)].copy_from_slice(&data[..data.len().min(4)]);
                     let length = data.len();
-                    return self.xma_register_access(address, &mut word[..length.min(4)], true)
-                        .and(if length == 4 { Ok(()) } else { Err(MemoryFault { address, write: true }) });
+                    return self
+                        .xma_register_access(address, &mut word[..length.min(4)], true)
+                        .and(if length == 4 {
+                            Ok(())
+                        } else {
+                            Err(MemoryFault {
+                                address,
+                                write: true,
+                            })
+                        });
                 }
                 Err(fault) => return Err(fault),
             };
@@ -1102,13 +1328,32 @@ mod tests {
         memory.unmap(0x1000_0000, PAGE_SIZE);
         assert!(!memory.is_mapped(0x1000_0000));
     }
+
+    #[test]
+    fn freeing_physical_range_returns_and_zeroes_pages_on_reuse() {
+        let mut memory = GuestMemory::new();
+        let a = memory
+            .allocate_physical_range(0x1_0000, 0x1_0000, 0, u32::MAX)
+            .unwrap();
+        let used_after_alloc = memory.physical_pages_used();
+        memory.write_u32(PHYSICAL_64K_BASE | a, 0xDEAD_BEEF).unwrap();
+        memory.free_physical_range(a, 0x1_0000);
+        assert_eq!(memory.physical_pages_used(), used_after_alloc - 16);
+        let b = memory
+            .allocate_physical_range(0x1_0000, 0x1_0000, 0, u32::MAX)
+            .unwrap();
+        assert_eq!(b, a);
+        assert_eq!(memory.read_u32(PHYSICAL_64K_BASE | b).unwrap(), 0);
+    }
 }
 
 /// FREY_TRACE_GPU_WRITE (hex register), read once
 fn trace_gpu_write() -> Option<u32> {
     static REGISTER: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *REGISTER.get_or_init(|| {
-        std::env::var("FREY_TRACE_GPU_WRITE").ok().and_then(|text| u32::from_str_radix(&text, 16).ok())
+        std::env::var("FREY_TRACE_GPU_WRITE")
+            .ok()
+            .and_then(|text| u32::from_str_radix(&text, 16).ok())
     })
 }
 
@@ -1145,7 +1390,10 @@ mod audit_frey_memory {
     fn atomic_increment(view: &mut GuestMemory, address: u32) {
         loop {
             let current = view.read_u32(address).unwrap() as u64;
-            if view.compare_exchange(address, 4, current, current + 1).unwrap() {
+            if view
+                .compare_exchange(address, 4, current, current + 1)
+                .unwrap()
+            {
                 return;
             }
         }

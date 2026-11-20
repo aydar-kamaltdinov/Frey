@@ -20,7 +20,9 @@ pub fn xam_show_message_box_ui(call: &mut Call) -> Result<Outcome, Failure> {
     let (focus, result) = (call.argument_u32(5), call.argument_u32(7));
     let overlapped = call.stack_argument(OVERLAPPED_ARGUMENT)?;
     let (title, text) = (wide_text(call, title)?, wide_text(call, text)?);
-    call.kernel.log.push(format!("XamShowMessageBoxUI: {title:?}: {text:?} -> button {focus}"));
+    call.kernel.log.push(format!(
+        "XamShowMessageBoxUI: {title:?}: {text:?} -> button {focus}"
+    ));
     if result != 0 {
         call.memory.write_u32(result, focus)?;
     }
@@ -38,8 +40,16 @@ pub fn xam_show_message_box_ui(call: &mut Call) -> Result<Outcome, Failure> {
 pub fn xam_show_signin_ui(call: &mut Call) -> Result<Outcome, Failure> {
     use crate::kernel::notifications::XN_SYS_UI;
     let (panes, flags) = (call.argument_u32(0), call.argument_u32(1));
-    let id = call.kernel.profiles.signin.lock().unwrap_or_else(|poison| poison.into_inner()).open();
-    call.kernel.log.push(format!("XamShowSigninUI: panes {panes}, flags {flags:#x}: prompt {id}"));
+    let id = call
+        .kernel
+        .profiles
+        .signin
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .open();
+    call.kernel.log.push(format!(
+        "XamShowSigninUI: panes {panes}, flags {flags:#x}: prompt {id}"
+    ));
     if !call.kernel.profiles.prompt_open {
         call.kernel.profiles.prompt_open = true;
         call.kernel.notifications.post(call.memory, XN_SYS_UI, 1)?;
@@ -60,4 +70,89 @@ fn wide_text(call: &mut Call, at: u32) -> Result<String, Failure> {
         }
     }
     Ok(String::from_utf16_lossy(&units))
+}
+
+/// ERROR_NOT_FOUND (a gamer tile that is not there)
+const ERROR_NOT_FOUND: u64 = 1168;
+
+/// XamShowKeyboardUI(user, flags, default text, title, description, result text, result
+/// characters, XOVERLAPPED*) (prototype: the Games for Windows LIVE XShowKeyboardUI of the
+/// same signature): the default text is entered at once (cut to the result's size with its
+/// terminator); the title is logged
+pub fn xam_show_keyboard_ui(call: &mut Call) -> Result<Outcome, Failure> {
+    let (default, title) = (call.argument_u32(2), call.argument_u32(3));
+    let (result, characters, overlapped) = (
+        call.argument_u32(5),
+        call.argument_u32(6),
+        call.argument_u32(7),
+    );
+    let (default, title) = (wide_text(call, default)?, wide_text(call, title)?);
+    call.kernel.log.push(format!(
+        "XamShowKeyboardUI: {title:?} -> the default text {default:?} entered"
+    ));
+    if result != 0 && characters != 0 {
+        let units: Vec<u16> = default
+            .encode_utf16()
+            .take(characters as usize - 1)
+            .chain([0])
+            .collect();
+        for (index, unit) in units.iter().enumerate() {
+            call.memory.write_u16(result + 2 * index as u32, *unit)?;
+        }
+    }
+    finish(call, overlapped, ERROR_SUCCESS)
+}
+
+/// XamShowGamerCardUIForXUID / XamShowAchievementsUI / XamShowMarketplaceUI: the screen is
+/// closed at once (the title goes on as after the player left it); noted once each
+pub fn xam_show_closed_at_once(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel
+        .note_once("XamShow{GamerCard,Achievements,Marketplace}UI: no UI, closed at once");
+    Ok(Outcome::Return(ERROR_SUCCESS))
+}
+
+/// XamShowDirtyDiscErrorUI(user): the console's fatal "disc unreadable" screen; it never
+/// returns, so the run stops with it
+pub fn xam_show_dirty_disc_error_ui(_call: &mut Call) -> Result<Outcome, Failure> {
+    Err(Failure::TitleStopped(
+        "the disc error screen (XamShowDirtyDiscErrorUI): the title found its data unreadable"
+            .into(),
+    ))
+}
+
+/// XamUserAreUsersFriends(user, XUIDs, count, BOOL* result, XOVERLAPPED*): nobody is a
+/// friend (no online profile)
+pub fn xam_user_are_users_friends(call: &mut Call) -> Result<Outcome, Failure> {
+    let (result, overlapped) = (call.argument_u32(3), call.argument_u32(4));
+    if result != 0 {
+        call.memory.write_u32(result, 0)?;
+    }
+    finish(call, overlapped, ERROR_SUCCESS)
+}
+
+/// XamReadTileToTexture(tile type, title, image id, user, texture, pitch, height,
+/// XOVERLAPPED*) (xkelib _xamext.h): no gamer tiles here → ERROR_NOT_FOUND
+pub fn xam_read_tile_to_texture(call: &mut Call) -> Result<Outcome, Failure> {
+    let overlapped = call.argument_u32(7);
+    call.kernel
+        .note_once("XamReadTileToTexture: no gamer tiles, answered ERROR_NOT_FOUND");
+    finish(call, overlapped, ERROR_NOT_FOUND)
+}
+
+/// XamParseGamerTileKey: the prototype is unknown (no public source); 0 is answered and
+/// nothing written, noted once
+pub fn xam_parse_gamer_tile_key(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel
+        .note_once("XamParseGamerTileKey: prototype unknown, answered 0 without writing");
+    Ok(Outcome::Return(0))
+}
+
+/// The answer of a call that takes an optional XOVERLAPPED: completed through it (and
+/// ERROR_IO_PENDING returned) or returned directly
+fn finish(call: &mut Call, overlapped: u32, result: u64) -> Result<Outcome, Failure> {
+    if overlapped != 0 {
+        complete_overlapped(call, overlapped, result as u32, 0)?;
+        return Ok(Outcome::Return(ERROR_IO_PENDING));
+    }
+    Ok(Outcome::Return(result))
 }

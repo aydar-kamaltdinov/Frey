@@ -11,16 +11,19 @@
 //! Places are word ranges, allocated first fit from a free list (`free`, by offset) and
 //! merged with their neighbours when freed.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+
+/// Looked up for every vertex buffer of every draw: the fast hasher (`frey_gpu::fast_hash`)
+type HashMap<K, V> = frey_gpu::fast_hash::FastMap<K, V>;
 
 /// Words of the cache buffer (128 MiB)
 pub const WORDS: u32 = 32 << 20;
 /// Places start at multiples of this many words
 const ALIGN_WORDS: u32 = 64;
 
-/// A cached copy
+/// A cached copy; `data` is what its user keeps with it (nothing for vertex buffers)
 #[derive(Clone, Copy, Debug)]
-pub struct Entry {
+pub struct Entry<T = ()> {
     /// Word offset in the cache buffer
     pub offset: u32,
     /// Words copied (from the buffer's start)
@@ -29,34 +32,85 @@ pub struct Entry {
     pub version: u32,
     /// The last submission reading it
     pub last_used: u64,
+    pub data: T,
 }
 
-#[derive(Default)]
-pub struct VertexCache {
-    entries: HashMap<(u32, u32), Entry>,
+/// Places in one GPU buffer of `words` words, by key `K` (`index_cache` keeps prepared index
+/// lists the same way). Eviction is least recently used, exact and incremental: `order` keeps
+/// the entries by the last submission that read them, so a full cache evicts the oldest
+/// entries one by one until the place asked for exists, and no more.
+pub struct PlaceCache<K, T = ()> {
+    /// Entries with their sequence numbers (which order entries read by the same submission)
+    /// and the use they are filed under in `order` (older than `last_used` after a touch)
+    entries: HashMap<K, (Entry<T>, u64, u64)>,
+    /// (last submission reading it, sequence number) → key, least recently used first
+    order: BTreeMap<(u64, u64), K>,
+    next_sequence: u64,
+    /// Words of the buffer
+    words: u32,
     /// Free places: offset → words
     free: BTreeMap<u32, u32>,
     /// Places to free once the submission retired: (submission, offset, words)
     pending: Vec<(u64, u32, u32)>,
     /// Entries evicted for room
     pub evicted: u64,
+    /// Keys evicted for room since the caller last took them (`take_evicted`), for logs
+    evicted_keys: Vec<K>,
 }
 
-impl VertexCache {
+/// Evicted keys kept for `take_evicted` between calls (more are only counted)
+const EVICTED_KEYS_KEPT: usize = 64;
+
+/// The vertex buffer cache, by (guest address, endian swap)
+pub type VertexCache = PlaceCache<(u32, u32)>;
+
+/// Words a place of `words` takes
+fn aligned(words: u32) -> u32 {
+    words.div_ceil(ALIGN_WORDS) * ALIGN_WORDS
+}
+
+impl<K: std::hash::Hash + Eq + Copy, T: Copy> PlaceCache<K, T> {
     pub fn new() -> Self {
-        let mut cache = Self::default();
-        cache.free.insert(0, WORDS);
-        cache
+        Self::with_words(WORDS)
     }
 
-    pub fn get(&self, key: (u32, u32)) -> Option<Entry> {
-        self.entries.get(&key).copied()
+    /// A cache over a buffer of `words` words
+    pub fn with_words(words: u32) -> Self {
+        let mut free = BTreeMap::new();
+        free.insert(0, words);
+        Self {
+            entries: HashMap::default(),
+            order: BTreeMap::new(),
+            next_sequence: 0,
+            words,
+            free,
+            pending: Vec::new(),
+            evicted: 0,
+            evicted_keys: Vec::new(),
+        }
     }
 
-    /// Marks `key` read by `submission`
-    pub fn touch(&mut self, key: (u32, u32), submission: u64) {
-        if let Some(entry) = self.entries.get_mut(&key) {
-            entry.last_used = submission;
+    /// The keys evicted for room since the last call
+    pub fn take_evicted(&mut self) -> Vec<K> {
+        std::mem::take(&mut self.evicted_keys)
+    }
+
+    /// The data kept with `key`'s entry
+    pub fn data_mut(&mut self, key: K) -> Option<&mut T> {
+        self.entries.get_mut(&key).map(|(entry, _, _)| &mut entry.data)
+    }
+
+    pub fn get(&self, key: K) -> Option<Entry<T>> {
+        self.entries.get(&key).map(|(entry, _, _)| *entry)
+    }
+
+    /// Marks `key` read by `submission`. Only the entry changes: its place in the eviction
+    /// order is brought up to date when eviction reaches it (`allocate`). Moving it in the
+    /// order at every touch (a removal and an insertion in a tree) was ~5 % of the renderer
+    /// with thousands of draws a frame and several submissions each
+    pub fn touch(&mut self, key: K, submission: u64) {
+        if let Some((entry, _, _)) = self.entries.get_mut(&key) {
+            entry.last_used = entry.last_used.max(submission);
         }
     }
 
@@ -74,51 +128,75 @@ impl VertexCache {
         }
     }
 
-    /// A place of `words`, evicting entries no submission from `retired` on reads when full
+    /// A place of `words`; when none is free, the least recently used entries no submission
+    /// from `retired` on reads are evicted, oldest first, until one is (None: the rest is in
+    /// flight)
     pub fn allocate(&mut self, words: u32, retired: u64) -> Option<u32> {
-        let words = words.div_ceil(ALIGN_WORDS) * ALIGN_WORDS;
-        if words > WORDS {
+        let words = aligned(words);
+        if words > self.words {
             return None;
         }
         if let Some(offset) = self.first_fit(words) {
             return Some(offset);
         }
-        let mut idle: Vec<((u32, u32), u64)> = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| entry.last_used < retired)
-            .map(|(&key, entry)| (key, entry.last_used))
-            .collect();
-        idle.sort_by_key(|&(_, used)| used);
-        for (key, _) in idle {
-            let entry = self.entries.remove(&key).expect("listed");
-            self.free_place(entry.offset, entry.words.div_ceil(ALIGN_WORDS) * ALIGN_WORDS);
+        loop {
+            let (&(used, sequence), &key) = self.order.iter().next()?;
+            // Ordered by use: this one and all after it are read by submissions in flight
+            if used >= retired {
+                return None;
+            }
+            self.order.remove(&(used, sequence));
+            // Touched since it was ordered: back in at its last use, the next oldest is tried
+            let filed = self.entries.get_mut(&key).expect("ordered entries exist");
+            let last_used = filed.0.last_used;
+            if last_used != used {
+                filed.2 = last_used;
+                self.order.insert((last_used, sequence), key);
+                continue;
+            }
+            let (entry, _, _) = self.entries.remove(&key).expect("ordered entries exist");
+            let (offset, size) = self.free_place(entry.offset, aligned(entry.words));
             self.evicted += 1;
-            if let Some(offset) = self.first_fit(words) {
+            if self.evicted_keys.len() < EVICTED_KEYS_KEPT {
+                self.evicted_keys.push(key);
+            }
+            if size >= words {
+                self.take(offset, size, words);
                 return Some(offset);
             }
         }
-        None
     }
 
     /// Records `entry` for `key`; a previous entry's place is freed after its last reader
-    pub fn insert(&mut self, key: (u32, u32), entry: Entry) {
-        if let Some(old) = self.entries.insert(key, entry) {
-            let words = old.words.div_ceil(ALIGN_WORDS) * ALIGN_WORDS;
-            self.pending.push((old.last_used, old.offset, words));
+    pub fn insert(&mut self, key: K, entry: Entry<T>) {
+        let sequence = self.next_sequence;
+        self.next_sequence += 1;
+        if let Some((old, old_sequence, old_filed)) =
+            self.entries.insert(key, (entry, sequence, entry.last_used))
+        {
+            self.order.remove(&(old_filed, old_sequence));
+            self.pending
+                .push((old.last_used, old.offset, aligned(old.words)));
         }
+        self.order.insert((entry.last_used, sequence), key);
     }
 
     fn first_fit(&mut self, words: u32) -> Option<u32> {
         let (&offset, &size) = self.free.iter().find(|(_, &size)| size >= words)?;
+        self.take(offset, size, words);
+        Some(offset)
+    }
+
+    /// Uses `words` from the start of the free place at `offset` (`size` words)
+    fn take(&mut self, offset: u32, size: u32, words: u32) {
         self.free.remove(&offset);
         if size > words {
             self.free.insert(offset + words, size - words);
         }
-        Some(offset)
     }
 
-    fn free_place(&mut self, mut offset: u32, mut words: u32) {
+    /// Returns a place to the free list, merged with free neighbours; the merged place
+    fn free_place(&mut self, mut offset: u32, mut words: u32) -> (u32, u32) {
         if let Some((&before, &size)) = self.free.range(..offset).next_back() {
             if before + size == offset {
                 self.free.remove(&before);
@@ -131,6 +209,7 @@ impl VertexCache {
             words += size;
         }
         self.free.insert(offset, words);
+        (offset, words)
     }
 }
 
@@ -140,12 +219,30 @@ mod tests {
 
     #[test]
     fn changed_buffer_moves_and_its_place_returns_after_retirement() {
-        let mut cache = VertexCache::new();
+        let mut cache: VertexCache = VertexCache::new();
         let a = cache.allocate(100, 0).unwrap();
-        cache.insert((1, 0), Entry { offset: a, words: 100, version: 1, last_used: 5 });
+        cache.insert(
+            (1, 0),
+            Entry {
+                offset: a,
+                words: 100,
+                version: 1,
+                last_used: 5,
+                data: (),
+            },
+        );
         let b = cache.allocate(100, 0).unwrap();
         assert_ne!(a, b, "the old place is still read by submission 5");
-        cache.insert((1, 0), Entry { offset: b, words: 100, version: 2, last_used: 6 });
+        cache.insert(
+            (1, 0),
+            Entry {
+                offset: b,
+                words: 100,
+                version: 2,
+                last_used: 6,
+                data: (),
+            },
+        );
         cache.release(5);
         assert!(cache.free.get(&a).is_none(), "submission 5 has not retired");
         cache.release(6);
@@ -154,15 +251,94 @@ mod tests {
     }
 
     #[test]
+    fn a_full_cache_evicts_only_the_least_recently_used_entries_it_needs() {
+        let entries = 100u32;
+        let mut cache: VertexCache = PlaceCache::with_words(ALIGN_WORDS * entries);
+        for key in 0..entries {
+            let offset = cache.allocate(ALIGN_WORDS, 0).unwrap();
+            cache.insert(
+                (key, 0),
+                Entry {
+                    offset,
+                    words: ALIGN_WORDS,
+                    version: 0,
+                    last_used: 1,
+                    data: (),
+                },
+            );
+        }
+        // Entry 0 read again by a later submission: no longer the oldest
+        cache.touch((0, 0), 2);
+        // One place needed: exactly one entry goes, the least recently used (entry 1)
+        assert!(cache.allocate(ALIGN_WORDS, 3).is_some());
+        assert_eq!(cache.evicted, 1);
+        assert!(
+            cache.get((0, 0)).is_some()
+                && cache.get((1, 0)).is_none()
+                && cache.get((2, 0)).is_some()
+        );
+        // Two places needed: the next two oldest, no more
+        assert!(cache.allocate(2 * ALIGN_WORDS, 3).is_some());
+        assert_eq!(cache.evicted, 3);
+        // Entries read by submissions in flight are never evicted
+        assert_eq!(cache.allocate(entries * ALIGN_WORDS, 1), None);
+    }
+
+    #[test]
     fn full_cache_evicts_idle_entries_oldest_first() {
-        let mut cache = VertexCache::new();
+        let mut cache: VertexCache = VertexCache::new();
         let half = WORDS / 2;
         let a = cache.allocate(half, 0).unwrap();
-        cache.insert((1, 0), Entry { offset: a, words: half, version: 0, last_used: 1 });
+        cache.insert(
+            (1, 0),
+            Entry {
+                offset: a,
+                words: half,
+                version: 0,
+                last_used: 1,
+                data: (),
+            },
+        );
         let b = cache.allocate(half, 0).unwrap();
-        cache.insert((2, 0), Entry { offset: b, words: half, version: 0, last_used: 2 });
+        cache.insert(
+            (2, 0),
+            Entry {
+                offset: b,
+                words: half,
+                version: 0,
+                last_used: 2,
+                data: (),
+            },
+        );
         assert_eq!(cache.allocate(64, 1), None, "both still in flight");
         assert_eq!(cache.allocate(64, 2), Some(a), "the older entry goes first");
         assert!(cache.get((1, 0)).is_none() && cache.get((2, 0)).is_some());
+    }
+
+    #[test]
+    fn a_touched_entry_is_evicted_after_untouched_ones() {
+        // Touches only mark the entry; eviction files it again at its last use
+        let mut cache: VertexCache = VertexCache::new();
+        let half = WORDS / 2;
+        let entry = |offset, last_used| Entry {
+            offset,
+            words: half,
+            version: 0,
+            last_used,
+            data: (),
+        };
+        let a = cache.allocate(half, 0).unwrap();
+        cache.insert((1, 0), entry(a, 1));
+        let b = cache.allocate(half, 0).unwrap();
+        cache.insert((2, 0), entry(b, 2));
+        // (1) read again by submission 5: (2) is the oldest now
+        cache.touch((1, 0), 5);
+        assert_eq!(cache.allocate(64, 3), Some(b), "the untouched entry goes first");
+        assert!(cache.get((1, 0)).is_some() && cache.get((2, 0)).is_none());
+        // (1) is read by submission 5, still in flight at 5
+        assert_eq!(cache.allocate(half, 5), None);
+        // Replaced after its touch: the stale filing goes with it
+        cache.insert((1, 0), entry(a, 6));
+        assert_eq!(cache.get((1, 0)).map(|e| e.last_used), Some(6));
     }
 }

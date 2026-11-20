@@ -93,7 +93,8 @@ impl ContentVolume {
     /// Open handles keep the file's data
     pub fn remove(&self, path: &str) -> bool {
         let path = path.to_ascii_lowercase();
-        self.files.lock().unwrap().remove(&path).is_some() || self.directories.lock().unwrap().remove(&path)
+        self.files.lock().unwrap().remove(&path).is_some()
+            || self.directories.lock().unwrap().remove(&path)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -205,7 +206,9 @@ impl Content {
     /// (content type, file name) of every package, for enumerations.
     /// Removes a package (a mounted one stays usable through its mount); whether it existed
     pub fn delete(&mut self, content_type: u32, name: &str) -> bool {
-        self.packages.remove(&(content_type, name.to_string())).is_some()
+        self.packages
+            .remove(&(content_type, name.to_string()))
+            .is_some()
     }
 
     pub fn list(&self) -> Vec<(u32, String)> {

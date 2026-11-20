@@ -12,15 +12,32 @@ pub mod depth_color;
 pub mod device;
 #[cfg(target_os = "android")]
 pub mod driver;
+mod frame_costs;
 pub mod gamma;
+mod geometry;
+mod gpu_timing;
+mod host_allocator;
+mod index_cache;
 pub mod pipeline_cache;
+mod interpreter;
+mod pipeline_pool;
+mod dynamic_state;
+mod texture_cache_log;
+mod texture_decode;
+mod mip_check;
+mod pipeline_library;
+mod pool_reset;
 pub mod present;
+mod recorder;
 pub mod renderdoc;
 pub mod renderer;
 mod resolve_rect;
 pub mod shader;
+pub mod shared_memory;
 pub mod spirv;
+pub mod stall;
 pub mod vertex_cache;
+pub(crate) mod xenos_formats;
 
 #[cfg(test)]
 mod tests;

@@ -236,6 +236,9 @@ fn write_inactive_system_buffer(
 
 /// VdSwap(command buffer, ...): writes the frame marker NOP into the reserved space; the other
 /// arguments (front buffer fetch constant, sizes) are kept in its payload for the renderer
+/// The journal clock's time of the last VdSwap (f64 bits; 0 before the first)
+static LAST_SWAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn vd_swap(call: &mut Call) -> Result<Outcome, Failure> {
     let buffer = call.argument_u32(0);
     let payload = SWAP_PACKET_WORDS - 1;
@@ -250,7 +253,10 @@ pub fn vd_swap(call: &mut Call) -> Result<Outcome, Failure> {
     let constant = call.argument_u32(1);
     let mut constant_words = [0u32; frey_gpu::texture::WORDS];
     for (index, word) in constant_words.iter_mut().enumerate() {
-        *word = call.memory.read_u32(constant + 4 * index as u32).unwrap_or(0);
+        *word = call
+            .memory
+            .read_u32(constant + 4 * index as u32)
+            .unwrap_or(0);
     }
     words[2] = frey_gpu::texture::FetchConstant::decode(&constant_words).base;
     for (index, word) in words.iter().enumerate() {
@@ -258,6 +264,16 @@ pub fn vd_swap(call: &mut Call) -> Result<Outcome, Failure> {
             .write_u32(buffer + 4 * (index as u32 + 1), *word)?;
     }
     call.kernel.graphics.swaps_requested += 1;
+    // The freeze journal: the title's own frames far apart (its code, not our presenting)
+    let now = frey_gpu::freeze_journal::seconds();
+    let last = LAST_SWAP.swap(now.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    let last = f64::from_bits(last);
+    if last > 0.0 && (now - last) * 1e3 >= frey_gpu::freeze_journal::FREEZE_MS {
+        let lr = call.state.lr as u32;
+        frey_gpu::freeze_journal::note(last, now, || {
+            format!("title asked for no frame (VdSwap, from {lr:08X})")
+        });
+    }
     // r4: the front buffer's texture fetch constant (NFS 82598B98: device + 0x10)
     call.kernel.graphics.front_buffer_constant = Some(call.argument_u32(1));
     Ok(Outcome::Return(0))

@@ -6,8 +6,10 @@
 //! block ran to its end (`state.pc` says where to go next) and nonzero when an exit happened
 //! (the context holds it).
 //!
-//! Guest registers live in `ThreadState`; each translated instruction loads what it reads into
-//! scratch registers and stores what it writes. The semantics are the interpreter's, in 32-bit
+//! Guest registers live in `ThreadState`; GPR1 and GPR31 also remain in callee-saved host
+//! registers across chained blocks. Writes stay current in the state, and helper calls reload
+//! those two registers because interpreter handlers may change them. Other guest registers
+//! are loaded into scratch registers when read. The semantics are the interpreter's, in 32-bit
 //! mode (MSR[SF] = 0; `Jit::run` leaves 64-bit mode to the interpreter):
 //! - **Native**: integer immediates and logic, rlwinm, compares, loads and stores, LR/CTR
 //!   moves and the branches.
@@ -36,8 +38,27 @@ mod vector;
 pub const MAX_BLOCK_INSTRUCTIONS: usize = 64;
 
 thread_local! {
+    /// Exits to blocks translated later are linked to them then (`jump_to_block`); off with
+    /// FREY_JIT_NO_LATE_LINKS=1
+    static LATE_LINKS: bool = std::env::var("FREY_JIT_NO_LATE_LINKS").is_err();
+    /// The retired count and limit in registers with fastmem (`Emitter::counter_in_register`);
+    /// off with FREY_JIT_COUNTER_IN_MEMORY=1
+    static COUNTER_IN_REGISTER: bool = std::env::var("FREY_JIT_COUNTER_IN_MEMORY").is_err();
+    /// Block-ending bc with a static target writes the pc only where it leaves
+    /// (`BlockEnd::StaticBranch`); off with FREY_JIT_NO_STATIC_BRANCH_ENDS=1
+    static STATIC_BRANCH_ENDS: bool = std::env::var("FREY_JIT_NO_STATIC_BRANCH_ENDS").is_err();
+    /// Eight cache registers with fastmem (`FASTMEM_CACHE_REGISTERS`); six with
+    /// FREY_JIT_NARROW_CACHE=1
+    static WIDE_CACHE: bool = std::env::var("FREY_JIT_NARROW_CACHE").is_err();
+    /// Loop registers kept in host registers across iterations (`LoopHead::bound`); off with
+    /// FREY_JIT_NO_LOOP_BINDING=1
+    static LOOP_BINDING: bool = std::env::var("FREY_JIT_NO_LOOP_BINDING").is_err();
+    /// Guest GPRs cached in host registers within blocks (`FREY_JIT_NO_GPR_CACHE=1` turns it off)
+    static CACHE_GPRS: bool = std::env::var("FREY_JIT_NO_GPR_CACHE").is_err();
     /// Side exits for conditional branches (`FREY_JIT_NO_SIDE_EXITS=1` turns them off)
     static SIDE_EXITS: bool = std::env::var("FREY_JIT_NO_SIDE_EXITS").is_err();
+    /// State load/store forwarding in the assembler (`FREY_JIT_NO_FORWARD=1` turns it off)
+    static FORWARD_STATE: bool = std::env::var("FREY_JIT_NO_FORWARD").is_err();
 }
 const PAGE_SHIFT: u32 = 12;
 const PAGE_BYTES: u32 = 1 << PAGE_SHIFT;
@@ -57,6 +78,9 @@ mod host {
     pub const LOOKUP: Reg = 25;
     /// The fastmem base: guest address a is at SPARE + a (`crate::fastmem`)
     pub const SPARE: Reg = 26;
+    /// Guest GPR1 (stack pointer) and GPR31, kept current across chained blocks
+    pub const GPR1: Reg = 27;
+    pub const GPR31: Reg = 28;
     /// Scratch
     pub const A: Reg = 9;
     pub const B: Reg = 10;
@@ -73,13 +97,19 @@ mod host {
     pub const T1: Reg = 4;
     pub const T2: Reg = 5;
     pub const T3: Reg = 6;
+    /// With fastmem (`Emitter::counter_in_register`): the retired count and the limit in the
+    /// callee-saved registers the page-table path would use (`PAGES`, `PHYSICAL`)
+    pub const RETIRED: Reg = 21;
+    pub const LIMIT: Reg = 22;
+    /// With fastmem: the lookup hash multiplier (x23 holds the code-page table otherwise)
+    pub const MULTIPLIER: Reg = 23;
 }
 
-/// Stack frame: FP/LR and x19-x26.
-const FRAME_BYTES: i32 = 80;
+/// Stack frame: FP/LR and x19-x28.
+const FRAME_BYTES: i32 = 96;
 /// Instructions of the prologue: a block chained to is entered after it (the first block of
 /// a run made the frame and loaded the registers, and every block's frame is the same).
-const PROLOGUE_INSTRUCTIONS: usize = 13;
+const PROLOGUE_INSTRUCTIONS: usize = 16;
 pub const PROLOGUE_BYTES: u32 = 4 * PROLOGUE_INSTRUCTIONS as u32;
 /// Entries of the lookup cache, log2 (a slot is 16 bytes: guest pc, entry)
 pub const LOOKUP_BITS: u32 = 16;
@@ -89,6 +119,14 @@ pub const LOOKUP_MULTIPLIER: u32 = 0x9E37_79B1;
 /// Offsets in `ThreadState` and the context.
 fn gpr(register: usize) -> u32 {
     (offset_of!(ThreadState, gpr) + 8 * register) as u32
+}
+
+fn cached_gpr(register: usize) -> Option<Reg> {
+    match register {
+        1 => Some(host::GPR1),
+        31 => Some(host::GPR31),
+        _ => None,
+    }
 }
 fn lr() -> u32 {
     offset_of!(ThreadState, lr) as u32
@@ -105,6 +143,17 @@ fn fpr(register: usize) -> u32 {
 fn carry() -> u32 {
     (offset_of!(ThreadState, xer) + offset_of!(crate::state::Xer, ca)) as u32
 }
+/// A field of the thread's reservation (`crate::state::Reservation`)
+fn reservation(field: usize) -> u32 {
+    (offset_of!(ThreadState, reservation) + field) as u32
+}
+
+/// Whether the host has the LSE atomics (CASAL, LDADDAL) native lwarx/stwcx. use
+fn lse() -> bool {
+    static LSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LSE.get_or_init(|| std::arch::is_aarch64_feature_detected!("lse"))
+}
+
 fn summary_overflow() -> u32 {
     (offset_of!(ThreadState, xer) + offset_of!(crate::state::Xer, so)) as u32
 }
@@ -113,6 +162,10 @@ fn pc() -> u32 {
 }
 fn retired() -> u32 {
     offset_of!(ThreadState, retired_instructions) as u32
+}
+
+fn yield_hints() -> u32 {
+    offset_of!(ThreadState, yield_hints) as u32
 }
 
 /// Addresses of the helpers generated code calls (`jit::mod`).
@@ -136,6 +189,8 @@ pub const CONTEXT_STOP_CHAINING: u32 = 40;
 pub const CONTEXT_SCRATCH: u32 = 48;
 /// The fastmem base (`crate::fastmem`), in SPARE while a block runs
 pub const CONTEXT_FASTMEM: u32 = 64;
+/// The lookup hash multiplier (`Context::lookup_multiplier`)
+pub const CONTEXT_LOOKUP_MULTIPLIER: u32 = 72;
 
 /// What the translator needs to know about one guest instruction.
 pub struct Decoded {
@@ -154,6 +209,17 @@ pub struct Translation {
     pub memory_accesses: usize,
     /// Fastmem accesses that may fault and their slow paths (instruction indexes)
     pub fault_sites: Vec<(usize, usize)>,
+    /// Jumps into other blocks: (instruction index, host address), a B to be pointed there
+    /// once the block's own address is known (`Jit` patches them before installing it)
+    pub far_jumps: Vec<(usize, u64)>,
+    /// Exits to blocks not translated yet: (instruction index of a B to the next
+    /// instruction, guest target), pointed at the target's block when it is translated
+    pub pending_links: Vec<(usize, u32)>,
+    /// Where the slow paths begin: the code from here on is installed apart from the main
+    /// path (`Jit`), so the main paths of the blocks that run lie close together
+    pub cold_start: usize,
+    /// The block's label branches (`arm64::Assembler::finish_with_branches`)
+    pub branches: Vec<(usize, usize, arm64::Branch)>,
 }
 
 /// How a load or store forms its address.
@@ -175,6 +241,8 @@ struct Access {
     float: bool,
     /// stfiwx: the low word of the FPR's bits, stored as they are
     fpr_bits: bool,
+    /// lhbrx/lwbrx/sthbrx/stwbrx: little-endian in memory (no byte swap)
+    reversed: bool,
 }
 
 /// The natively translated loads and stores.
@@ -220,6 +288,10 @@ fn access(mnemonic: &str) -> Option<Access> {
         "stwux" => (Indexed, 4, true, false, true),
         "stdx" => (Indexed, 8, true, false, false),
         "stdux" => (Indexed, 8, true, false, true),
+        "lhbrx" => (Indexed, 2, false, false, false),
+        "lwbrx" => (Indexed, 4, false, false, false),
+        "sthbrx" => (Indexed, 2, true, false, false),
+        "stwbrx" => (Indexed, 4, true, false, false),
         _ => return None,
     };
     Some(Access {
@@ -230,6 +302,7 @@ fn access(mnemonic: &str) -> Option<Access> {
         update,
         float: false,
         fpr_bits: false,
+        reversed: mnemonic.ends_with("brx"),
     })
 }
 
@@ -262,6 +335,7 @@ fn float_access(mnemonic: &str) -> Option<Access> {
         update,
         float: true,
         fpr_bits: mnemonic == "stfiwx",
+        reversed: false,
     })
 }
 
@@ -270,12 +344,17 @@ fn ends_block(mnemonic: &str) -> bool {
     matches!(mnemonic, "b" | "bc" | "bclr" | "bcctr" | "sc")
 }
 
+/// The guest stack pointer (r1): stores through it are the thread's own (`order_store`)
+const STACK_REGISTER: usize = 1;
+
 /// `or r31,r31,r31` (interpreter `integer::or`)
 const YIELD_HINT: u32 = 0x7FFF_FB78;
 
 /// SPR numbers moved natively
 const SPR_LR: u16 = 8;
 const SPR_CTR: u16 = 9;
+const SPR_TIME_BASE: u16 = 268;
+const SPR_TIME_BASE_UPPER: u16 = 269;
 
 /// BO bits (see interpreter `branch`)
 const BO_IGNORE_CONDITION: u32 = 0b10000;
@@ -298,6 +377,11 @@ enum Slow {
         /// What the fast path knew before the access (`arm64::Assembler::snapshot`): the slow
         /// path reloads those registers after its call, so both ways into `join` keep it
         known: Vec<arm64::Known>,
+        /// A store's value register (a cache register, or VALUE): the stub passes it on
+        store_source: Reg,
+        /// A GPR load straight into its cache register: (register, signed): the stub puts the
+        /// value read there too
+        load_target: Option<(Reg, bool)>,
     },
     /// The whole instruction through the interpreter's handler, after which the registers
     /// known before it are reloaded from the state and `result` (a vector register's state
@@ -330,6 +414,56 @@ enum Slow {
     },
 }
 
+/// Host registers holding guest GPRs within a block (`Emitter::cache`): caller-saved ones the
+/// rest of the translator leaves alone outside helper calls (x0-x2 are only call arguments).
+/// A cached register's value lives there and reaches the state when the block leaves, before
+/// helper calls and in slow paths: the state load and store of every operand were about a
+/// third of the instructions of guest code.
+const CACHE_REGISTERS: [Reg; 6] = [7, 8, 17, 0, 1, 2];
+/// With fastmem, T0 and T2 too (they translate addresses on the page-table path only): eight
+/// registers. With six, a fifth of the samples in Fable II's guest code were GPR loads and
+/// stores of the state
+const FASTMEM_CACHE_REGISTERS: [Reg; 8] = [7, 8, 17, 0, 1, 2, host::T0, host::T2];
+
+fn cache_registers(fastmem: bool) -> &'static [Reg] {
+    if fastmem && WIDE_CACHE.with(|on| *on) {
+        &FASTMEM_CACHE_REGISTERS
+    } else {
+        &CACHE_REGISTERS
+    }
+}
+
+/// The cache's name for CR (a 32-bit register held like a GPR: compares change one field of
+/// it and branches test a bit, both in a register instead of loading and storing CR)
+const CR_GUEST: usize = 32;
+
+/// The state store of a cached register (`Cached::guest`: a GPR, or CR in 32 bits)
+fn cache_store(host: Reg, guest: usize) -> u32 {
+    if guest == CR_GUEST {
+        arm64::str_w(host, host::STATE, cr())
+    } else {
+        arm64::str_x(host, host::STATE, gpr(guest))
+    }
+}
+
+/// The state load of a cached register
+fn cache_load(host: Reg, guest: usize) -> u32 {
+    if guest == CR_GUEST {
+        arm64::ldr_w(host, host::STATE, cr())
+    } else {
+        arm64::ldr_x(host, host::STATE, gpr(guest))
+    }
+}
+
+/// A guest GPR held in a host register (`CACHE_REGISTERS`); `dirty`: newer than the state
+#[derive(Clone, Copy, Debug)]
+struct Cached {
+    host: Reg,
+    guest: usize,
+    dirty: bool,
+    used: u64,
+}
+
 /// Where a block goes next, as far as known when it is translated: blocks already
 /// translated there are entered directly instead of through the lookup cache.
 #[derive(Clone, Copy)]
@@ -339,6 +473,12 @@ enum BlockEnd {
     Jump(u32),
     /// A conditional branch: C holds 1 when taken (`branch_conditional`)
     Branch { taken: Option<u32>, not_taken: u32 },
+    /// bc with a static target, the pc not written yet: C decides (`Emitter::branch_flag`)
+    StaticBranch {
+        taken: u32,
+        not_taken: u32,
+        taken_nonzero: bool,
+    },
 }
 
 struct Emitter<'a> {
@@ -347,6 +487,9 @@ struct Emitter<'a> {
     fast: bool,
     /// Accesses go through the fastmem reservation (`crate::fastmem`)
     fastmem: bool,
+    /// Spin-wait hints are counted in the thread's state instead of leaving the code
+    /// (`super::Jit::count_yield_hints`)
+    count_yield_hints: bool,
     /// Fastmem accesses (instruction index) and the slow path a fault there resumes at
     fault_sites: Vec<(usize, Label)>,
     end: BlockEnd,
@@ -361,11 +504,90 @@ struct Emitter<'a> {
     return_zero: Label,
     /// The last instruction translated was a bc with a side exit: the block goes on
     side_exit: bool,
+    /// The block's first guest pc
+    start: u32,
+    /// `Translation::far_jumps`
+    far_jumps: Vec<(usize, u64)>,
+    /// `Translation::pending_links`
+    pending_links: Vec<(usize, u32)>,
+    /// `Translation::cold_start`
+    cold_start: usize,
+    /// Guest GPRs held in host registers now (`CACHE_REGISTERS`) and a use counter (LRU)
+    cache: Vec<Cached>,
+    /// Emitting slow paths: GPR stores go straight to the state
+    in_stub: bool,
+    cache_tick: u64,
+    /// The cache when a slow path's entry label was made (what its stub writes back) and at
+    /// its join (what the stub loads again so both ways in agree)
+    entry_caches: Vec<(Label, Vec<Cached>)>,
+    join_caches: Vec<(Label, Vec<Cached>)>,
+    /// Loop heads in this block (targets of its own backward bc) and their labels, bound
+    /// where their instruction's code begins (`translate`)
+    loop_heads: Vec<LoopHead>,
+    /// The guest pc being translated
+    pc: u32,
+    /// First pass over a block with loops: each cache use, (guest pc, register)
+    /// (`LoopHead::bound`)
+    uses: Option<Vec<(u32, usize)>>,
     slow: Vec<Slow>,
     /// Statistics: host words of memory access fast paths and their number; main path length
     memory_words: usize,
     memory_accesses: usize,
     main_words: usize,
+}
+
+/// A loop of the block: `head` its first instruction, `last` the furthest branch back to it
+struct LoopHead {
+    head: u32,
+    last: u32,
+    label: Option<Label>,
+    /// The registers held in host registers from the head on (cache register, guest
+    /// register): loaded at the head, considered dirty there (exits from the loop write them
+    /// back), put back in place by each branch back (`side_exit_branch`). Chosen by how often
+    /// the loop uses them in a first pass over the block: with nothing cached at the head,
+    /// every iteration loaded its registers from the state and stored them back
+    bound: Vec<(Reg, usize)>,
+}
+
+/// The targets of the block's own backward conditional branches (bc without LK, to an
+/// instruction from `start` up to the branch): loops the block can run without leaving it.
+/// Such a loop went out through a side exit and back in through the lookup cache every
+/// iteration (~20 host instructions of dispatch, the block's start again and everything it
+/// had in registers lost: Fable II's audio filter loop at 82C626A0)
+fn loop_heads(
+    start: u32,
+    fetch: &mut impl FnMut(u32) -> Option<u32>,
+    decode: &impl Fn(u32) -> Option<Decoded>,
+) -> Vec<LoopHead> {
+    let mut heads: Vec<LoopHead> = Vec::new();
+    if !SIDE_EXITS.with(|on| *on) {
+        return heads;
+    }
+    for index in 0..MAX_BLOCK_INSTRUCTIONS {
+        let pc = start.wrapping_add(4 * index as u32);
+        if index > 0 && (pc ^ start) >> PAGE_SHIFT != 0 {
+            break;
+        }
+        let Some(word) = fetch(pc) else { break };
+        let Some(decoded) = decode(word) else { break };
+        if decoded.mnemonic == "bc" && !bit31(word) && !bit30(word) {
+            let target = pc.wrapping_add(bd(word) as u32);
+            if target.wrapping_sub(start) <= pc.wrapping_sub(start) {
+                match heads.iter_mut().find(|head| head.head == target) {
+                    Some(head) => head.last = pc,
+                    None => heads.push(LoopHead {
+                        head: target,
+                        last: pc,
+                        label: None,
+                        bound: Vec::new(),
+                    }),
+                }
+            }
+        } else if ends_block(decoded.mnemonic) {
+            break;
+        }
+    }
+    heads
 }
 
 /// Translates the block at `pc`. `fetch` reads instruction words, `decode` describes them
@@ -378,11 +600,85 @@ pub fn translate(
     helpers: Helpers,
     fast: bool,
     fastmem: bool,
+    count_yield_hints: bool,
     linked: &dyn Fn(u32) -> Option<u64>,
 ) -> Option<Translation> {
+    let mut heads = loop_heads(start, &mut fetch, &decode);
+    if !heads.is_empty() && CACHE_GPRS.with(|on| *on) && LOOP_BINDING.with(|on| *on) {
+        // A first pass counts the registers each loop uses (`LoopHead::bound`)
+        let first_heads = loop_heads(start, &mut fetch, &decode);
+        let (_, uses) = translate_pass(
+            start,
+            &mut fetch,
+            &decode,
+            helpers,
+            fast,
+            fastmem,
+            count_yield_hints,
+            linked,
+            first_heads,
+            true,
+        );
+        for head in &mut heads {
+            head.bound = loop_registers(head, uses.as_deref().unwrap_or_default(), fastmem);
+        }
+    }
+    translate_pass(
+        start,
+        &mut fetch,
+        &decode,
+        helpers,
+        fast,
+        fastmem,
+        count_yield_hints,
+        linked,
+        heads,
+        false,
+    )
+    .0
+}
+
+/// The registers bound at a loop's head: the ones its instructions use most, at least twice,
+/// one per cache register (r1 and r31 have their own)
+fn loop_registers(head: &LoopHead, uses: &[(u32, usize)], fastmem: bool) -> Vec<(Reg, usize)> {
+    let mut counts: Vec<(usize, u32)> = Vec::new();
+    for &(pc, register) in uses {
+        if pc.wrapping_sub(head.head) > head.last.wrapping_sub(head.head)
+            || cached_gpr(register).is_some()
+        {
+            continue;
+        }
+        match counts.iter_mut().find(|(r, _)| *r == register) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((register, 1)),
+        }
+    }
+    counts.sort_by_key(|&(register, count)| (std::cmp::Reverse(count), register));
+    counts
+        .iter()
+        .filter(|(_, count)| *count >= 2)
+        .zip(cache_registers(fastmem).iter().copied())
+        .map(|(&(register, _), host)| (host, register))
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn translate_pass(
+    start: u32,
+    fetch: &mut impl FnMut(u32) -> Option<u32>,
+    decode: &impl Fn(u32) -> Option<Decoded>,
+    helpers: Helpers,
+    fast: bool,
+    fastmem: bool,
+    count_yield_hints: bool,
+    linked: &dyn Fn(u32) -> Option<u64>,
+    loop_heads: Vec<LoopHead>,
+    count_uses: bool,
+) -> (Option<Translation>, Option<Vec<(u32, usize)>>) {
     let mut asm = Assembler::default();
-    if std::env::var("FREY_JIT_NO_FORWARD").is_err() {
-        asm.forward_state(host::STATE, host::PHYSICAL);
+    if FORWARD_STATE.with(|on| *on) {
+        // With fastmem guest memory is reached through SPARE: stores there never hit the state
+        asm.forward_state(host::STATE, if fastmem { host::SPARE } else { host::PHYSICAL });
     }
     let exit_code = asm.label();
     let exit_one = asm.label();
@@ -393,6 +689,7 @@ pub fn translate(
         helpers,
         fast,
         fastmem,
+        count_yield_hints,
         fault_sites: Vec::new(),
         end: BlockEnd::Unknown,
         linked,
@@ -401,6 +698,18 @@ pub fn translate(
         epilogue,
         return_zero,
         side_exit: false,
+        far_jumps: Vec::new(),
+        pending_links: Vec::new(),
+        cold_start: 0,
+        cache: Vec::new(),
+        in_stub: false,
+        cache_tick: 0,
+        entry_caches: Vec::new(),
+        join_caches: Vec::new(),
+        start,
+        loop_heads,
+        pc: start,
+        uses: count_uses.then(Vec::new),
         slow: Vec::new(),
         memory_words: 0,
         memory_accesses: 0,
@@ -416,6 +725,28 @@ pub fn translate(
         }
         let Some(word) = fetch(pc) else { break };
         let Some(decoded) = decode(word) else { break };
+        // A loop head: a branch back from later in the block jumps here (bound with nothing
+        // assumed about host registers, `Assembler::bind`)
+        emitter.pc = pc;
+        if let Some(at) = emitter.loop_heads.iter().position(|head| head.head == pc) {
+            // At a loop head the cache holds the loop's bound registers only, loaded from
+            // the state on the way in; every branch back puts them in place again
+            emitter.flush_cache();
+            emitter.cache.clear();
+            for (host, register) in emitter.loop_heads[at].bound.clone() {
+                emitter.emit(cache_load(host, register));
+                emitter.cache_tick += 1;
+                emitter.cache.push(Cached {
+                    host,
+                    guest: register,
+                    dirty: true,
+                    used: emitter.cache_tick,
+                });
+            }
+            let label = emitter.asm.label();
+            emitter.asm.bind(label);
+            emitter.loop_heads[at].label = Some(label);
+        }
         let terminator = emitter.instruction(&decoded, word, pc, count);
         count += 1;
         if terminator {
@@ -427,18 +758,17 @@ pub fn translate(
             continue;
         }
         if ends_block(decoded.mnemonic) {
-            // A fallback that fell through (a branch not taken)
-            emitter.set_pc(pc.wrapping_add(4));
+            // A fallback that fell through (a branch not taken); the pc is written where the
+            // block leaves for the run loop (`finish_block`)
             emitter.end = BlockEnd::Jump(pc.wrapping_add(4));
             ended = true;
             break;
         }
     }
     if count == 0 {
-        return None;
+        return (None, None);
     }
     if !ended {
-        emitter.set_pc(start.wrapping_add(4 * count as u32));
         emitter.end = BlockEnd::Jump(start.wrapping_add(4 * count as u32));
     }
     emitter.finish_block(count);
@@ -449,14 +779,24 @@ pub fn translate(
         .iter()
         .map(|&(access, resume)| (access, emitter.asm.position(resume).expect("slow path bound")))
         .collect();
-    Some(Translation {
+    let far_jumps = std::mem::take(&mut emitter.far_jumps);
+    let pending_links = std::mem::take(&mut emitter.pending_links);
+    let cold_start = emitter.cold_start;
+    let uses = emitter.uses.take();
+    let (code, branches) = emitter.asm.finish_with_branches();
+    let translation = Translation {
+        far_jumps,
+        pending_links,
+        cold_start,
+        branches,
         fault_sites,
-        code: emitter.finish(),
+        code,
         instructions: count,
         main_words,
         memory_words,
         memory_accesses,
-    })
+    };
+    (Some(translation), uses)
 }
 
 impl Emitter<'_> {
@@ -472,13 +812,26 @@ impl Emitter<'_> {
         self.emit(arm64::stp(PAGES, PHYSICAL, 32));
         self.emit(arm64::stp(CODE_PAGES, ADDRESS, 48));
         self.emit(arm64::stp(LOOKUP, SPARE, 64));
+        self.emit(arm64::stp(GPR1, GPR31, 80));
         self.emit(arm64::mov(STATE, 0));
         self.emit(arm64::mov(CONTEXT, 1));
-        self.emit(arm64::ldr_x(PAGES, CONTEXT, CONTEXT_PAGES));
-        self.emit(arm64::ldr_x(PHYSICAL, CONTEXT, CONTEXT_PHYSICAL));
-        self.emit(arm64::ldr_x(CODE_PAGES, CONTEXT, CONTEXT_CODE_PAGES));
+        if self.counter_in_register() {
+            self.emit(arm64::ldr_x(RETIRED, STATE, retired()));
+            self.emit(arm64::ldr_x(LIMIT, CONTEXT, CONTEXT_LIMIT));
+        } else {
+            self.emit(arm64::ldr_x(PAGES, CONTEXT, CONTEXT_PAGES));
+            self.emit(arm64::ldr_x(PHYSICAL, CONTEXT, CONTEXT_PHYSICAL));
+        }
+        if self.fastmem {
+            // No code-page table with fastmem (writes to code fault): x23 holds the lookup
+            // hash's multiplier instead (`lookup_next`)
+            self.emit(arm64::ldr_x(MULTIPLIER, CONTEXT, CONTEXT_LOOKUP_MULTIPLIER));
+        } else {
+            self.emit(arm64::ldr_x(CODE_PAGES, CONTEXT, CONTEXT_CODE_PAGES));
+        }
         self.emit(arm64::ldr_x(LOOKUP, CONTEXT, CONTEXT_LOOKUP));
         self.emit(arm64::ldr_x(SPARE, CONTEXT, CONTEXT_FASTMEM));
+        self.reload_cached_gprs();
         // Chained blocks enter past exactly this many instructions: checked in release too
         assert_eq!(self.asm.code.len(), PROLOGUE_INSTRUCTIONS);
     }
@@ -487,20 +840,54 @@ impl Emitter<'_> {
     /// epilogue and exits, then the slow paths.
     fn finish_block(&mut self, count: usize) {
         use host::*;
+        // Every way out of the block from here: the state holds every GPR
+        self.flush_cache();
         self.main_words = self.asm.code.len();
-        self.emit(arm64::ldr_x(A, STATE, retired()));
-        self.add_constant(true, A, A, count as i64);
-        self.emit(arm64::str_x(A, STATE, retired()));
+        let retired_now = self.add_retired(count);
         // Chaining: below the limit and the next block in the lookup cache → jump into it past
         // its prologue (changed code sets the limit to 0 with `stop_chaining`)
         let done = self.return_zero;
-        self.emit(arm64::ldr_x(B, CONTEXT, CONTEXT_LIMIT));
-        self.emit(arm64::cmp_reg(true, A, B));
-        self.asm.b_cond_to(cond::HS, done);
+        self.compare_limit(retired_now);
+        // A jump writes the guest pc only where it leaves for the run loop or looks the target
+        // up: a block chained to needs none (helpers and fault paths get the pc they need as
+        // an argument). The store of the pc at every block end was ~5 % of guest code time
+        let jump_out = match self.end {
+            BlockEnd::Jump(_) | BlockEnd::StaticBranch { .. } => self.asm.label(),
+            _ => done,
+        };
+        self.asm.b_cond_to(cond::HS, jump_out);
         // Static targets already translated: straight into them
         match self.end {
             BlockEnd::Unknown => {}
-            BlockEnd::Jump(target) => self.jump_to_block(target),
+            BlockEnd::Jump(target) => {
+                self.jump_to_block(target);
+                self.set_pc(target);
+            }
+            BlockEnd::StaticBranch {
+                taken,
+                not_taken,
+                taken_nonzero,
+            } => {
+                let taken_way = self.asm.label();
+                self.asm.compare_zero_to(C, false, taken_nonzero, taken_way);
+                match (self.linked)(not_taken) {
+                    Some(entry) => self.jump_to_entry(entry),
+                    None => {
+                        self.jump_to_block(not_taken);
+                        self.set_pc(not_taken);
+                        self.lookup_next(done);
+                    }
+                }
+                self.asm.bind(taken_way);
+                match (self.linked)(taken) {
+                    Some(entry) => self.jump_to_entry(entry),
+                    // Looked up below
+                    None => {
+                        self.jump_to_block(taken);
+                        self.set_pc(taken);
+                    }
+                }
+            }
             BlockEnd::Branch { taken, not_taken } => {
                 let (taken, not_taken) = (taken.and_then(self.linked), (self.linked)(not_taken));
                 if taken.is_some() || not_taken.is_some() {
@@ -519,9 +906,33 @@ impl Emitter<'_> {
             }
         }
         self.lookup_next(done);
+        if let BlockEnd::Jump(target) = self.end {
+            self.asm.bind(jump_out);
+            self.set_pc(target);
+            self.asm.b_to(done);
+        }
+        if let BlockEnd::StaticBranch {
+            taken,
+            not_taken,
+            taken_nonzero,
+        } = self.end
+        {
+            self.asm.bind(jump_out);
+            let taken_way = self.asm.label();
+            self.asm.compare_zero_to(C, false, taken_nonzero, taken_way);
+            self.set_pc(not_taken);
+            self.asm.b_to(done);
+            self.asm.bind(taken_way);
+            self.set_pc(taken);
+            self.asm.b_to(done);
+        }
         self.asm.bind(done);
         self.emit(arm64::movz(true, 0, 0, 0));
         self.asm.bind(self.epilogue);
+        if self.counter_in_register() {
+            self.emit(arm64::str_x(RETIRED, STATE, retired()));
+        }
+        self.emit(arm64::ldp(GPR1, GPR31, 80));
         self.emit(arm64::ldp(LOOKUP, SPARE, 64));
         self.emit(arm64::ldp(CODE_PAGES, ADDRESS, 48));
         self.emit(arm64::ldp(PAGES, PHYSICAL, 32));
@@ -535,6 +946,8 @@ impl Emitter<'_> {
         self.asm.bind(self.exit_one);
         self.emit(arm64::movz(true, 0, 1, 0));
         self.asm.b_to(self.epilogue);
+        self.in_stub = true;
+        self.cold_start = self.asm.code.len();
         for slow in std::mem::take(&mut self.slow) {
             self.slow_path(slow);
         }
@@ -545,52 +958,264 @@ impl Emitter<'_> {
         use host::*;
         self.emit(arm64::ldr_w(C, STATE, pc()));
         // The slot as `Jit::lookup_slot` computes it: ((pc >> 2) * multiplier) >> (32 - bits)
-        self.asm.load_constant(false, D, u64::from(LOOKUP_MULTIPLIER));
+        let multiplier = if self.fastmem {
+            MULTIPLIER
+        } else {
+            self.asm.load_constant(false, D, u64::from(LOOKUP_MULTIPLIER));
+            D
+        };
         self.emit(arm64::lsr(false, VALUE, C, 2));
-        self.emit(arm64::mul(false, VALUE, VALUE, D));
+        self.emit(arm64::mul(false, VALUE, VALUE, multiplier));
         self.emit(arm64::lsr(false, VALUE, VALUE, 32 - LOOKUP_BITS));
         self.emit(arm64::add_reg(true, VALUE, LOOKUP, VALUE, 4));
-        self.emit(arm64::ldr_x(D, VALUE, 0));
+        // The slot's guest pc and entry in one load
+        self.emit(arm64::ldp_from(D, E, VALUE, 0));
         self.emit(arm64::cmp_reg(true, D, C));
         self.asm.b_cond_to(cond::NE, miss);
-        self.emit(arm64::ldr_x(E, VALUE, 8));
         self.emit(arm64::add_imm(true, E, E, PROLOGUE_BYTES));
         self.emit(arm64::br(E));
     }
 
-    /// Into the translated block at `target` if there is one (else nothing is emitted).
+    /// Into the translated block at `target` if there is one; else a B to the next
+    /// instruction (the way through the lookup) that `Jit` points at `target`'s block once
+    /// that is translated (`Translation::pending_links`). A block translated before its
+    /// target went through the lookup on every pass otherwise (frey_audit F01)
     fn jump_to_block(&mut self, target: u32) {
         if let Some(entry) = (self.linked)(target) {
             self.jump_to_entry(entry);
+        } else if LATE_LINKS.with(|on| *on) {
+            self.pending_links.push((self.asm.code.len(), target));
+            self.emit(arm64::b(1));
         }
     }
 
     /// Into a translated block's code past its prologue. Blocks are only ever dropped all
     /// together with the code memory (`Jit::flush`), so the entry stays valid.
+    /// A single B, patched when the block is installed (the code arena is 64 MiB, within
+    /// B's ±128 MiB): it was a 64-bit constant (four moves) and BR on every chained jump
     fn jump_to_entry(&mut self, entry: u64) {
-        use host::*;
-        self.asm
-            .load_constant(true, E, entry + u64::from(PROLOGUE_BYTES));
-        self.emit(arm64::br(E));
-    }
-
-    fn finish(self) -> Vec<u32> {
-        self.asm.finish()
+        let at = self.asm.code.len();
+        self.emit(arm64::b(0));
+        self.far_jumps.push((at, entry + u64::from(PROLOGUE_BYTES)));
     }
 
     // Small building blocks
 
+    /// The host register holding guest GPR `register` in the cache, marked used
+    fn cached(&mut self, register: usize) -> Option<Reg> {
+        self.note_use(register);
+        self.cache_tick += 1;
+        let tick = self.cache_tick;
+        self.cache.iter_mut().find(|c| c.guest == register).map(|c| {
+            c.used = tick;
+            c.host
+        })
+    }
+
     fn load_gpr(&mut self, d: Reg, register: usize) {
-        self.emit(arm64::ldr_x(d, host::STATE, gpr(register)));
+        if let Some(cached) = cached_gpr(register).or_else(|| self.cached(register)) {
+            if d != cached {
+                self.emit(arm64::mov(d, cached));
+            }
+        } else {
+            // Not cached on a read: a load may sit on one way of a branch only (the cache
+            // must look the same at every join)
+            self.emit(arm64::ldr_x(d, host::STATE, gpr(register)));
+        }
     }
 
     /// The low word of a GPR (little-endian host: the first four bytes).
     fn load_gpr_word(&mut self, d: Reg, register: usize) {
-        self.emit(arm64::ldr_w(d, host::STATE, gpr(register)));
+        if let Some(cached) = cached_gpr(register).or_else(|| self.cached(register)) {
+            self.emit(arm64::logic_reg(false, Logic::Orr, false, d, ZR, cached));
+        } else {
+            self.emit(arm64::ldr_w(d, host::STATE, gpr(register)));
+        }
     }
 
     fn store_gpr(&mut self, s: Reg, register: usize) {
-        self.emit(arm64::str_x(s, host::STATE, gpr(register)));
+        if let Some(cached) = cached_gpr(register) {
+            // r1 and r31 stay current in the state (chained blocks and helpers rely on it)
+            self.emit(arm64::str_x(s, host::STATE, gpr(register)));
+            if cached != s {
+                self.emit(arm64::mov(cached, s));
+            }
+            return;
+        }
+        if self.in_stub || !CACHE_GPRS.with(|on| *on) {
+            self.emit(arm64::str_x(s, host::STATE, gpr(register)));
+            return;
+        }
+        let host = match self.cached(register) {
+            Some(host) => host,
+            None => self.allocate_cached(register),
+        };
+        if host != s {
+            self.emit(arm64::mov(host, s));
+        }
+        if let Some(c) = self.cache.iter_mut().find(|c| c.guest == register) {
+            c.dirty = true;
+        }
+    }
+
+    /// A guest GPR as an operand: the host register holding it (r1, r31, a cached one), else
+    /// loaded into `scratch`. The low word of it is the W form of the same register.
+    fn src(&mut self, register: usize, scratch: Reg) -> Reg {
+        match cached_gpr(register).or_else(|| self.cached(register)) {
+            Some(host) => host,
+            None => {
+                self.emit(arm64::ldr_x(scratch, host::STATE, gpr(register)));
+                scratch
+            }
+        }
+    }
+
+    /// Where an instruction writes guest GPR `register`: its cache register (taken now), or
+    /// `scratch` where it is not cached (r1, r31, stubs, the cache off). `commit` after.
+    /// Operands are taken first (`src`), so the least recently used register this may give
+    /// back is never one of them.
+    fn dst(&mut self, register: usize, scratch: Reg) -> Reg {
+        if cached_gpr(register).is_some() || self.in_stub || !CACHE_GPRS.with(|on| *on) {
+            return scratch;
+        }
+        match self.cached(register) {
+            Some(host) => host,
+            None => self.allocate_cached(register),
+        }
+    }
+
+    /// The value written to `d` (from `dst`) is guest GPR `register` now
+    fn commit(&mut self, d: Reg, register: usize) {
+        if let Some(c) = self
+            .cache
+            .iter_mut()
+            .find(|c| c.guest == register && c.host == d)
+        {
+            c.dirty = true;
+            return;
+        }
+        self.store_gpr(d, register);
+    }
+
+    /// A cache register for guest GPR `register`: a free one, else the least recently used
+    /// one written back
+    fn allocate_cached(&mut self, register: usize) -> Reg {
+        self.note_use(register);
+        self.cache_tick += 1;
+        let tick = self.cache_tick;
+        let free = cache_registers(self.fastmem)
+            .iter()
+            .copied()
+            .find(|host| !self.cache.iter().any(|c| c.host == *host));
+        let host = match free {
+            Some(host) => host,
+            None => {
+                let (at, victim) = self
+                    .cache
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .min_by_key(|(_, c)| c.used)
+                    .expect("full cache");
+                if victim.dirty {
+                    self.emit(cache_store(victim.host, victim.guest));
+                }
+                self.cache.remove(at);
+                victim.host
+            }
+        };
+        self.cache.push(Cached {
+            host,
+            guest: register,
+            dirty: false,
+            used: tick,
+        });
+        host
+    }
+
+    /// First pass over a block with loops: counts a use of `register` (`LoopHead::bound`)
+    fn note_use(&mut self, register: usize) {
+        if !self.in_stub {
+            let pc = self.pc;
+            if let Some(uses) = &mut self.uses {
+                uses.push((pc, register));
+            }
+        }
+    }
+
+    /// A branch back to a loop head: the cache as the head has it (`LoopHead::bound`). What
+    /// is cached elsewhere and dirty is written back first, then the bound registers not in
+    /// place are loaded; the emitter's own cache marks stay (the code goes on after the
+    /// branch with them)
+    fn emit_cache_for_head(&mut self, bound: &[(Reg, usize)]) {
+        let in_place = |c: &Cached| bound.iter().any(|&(h, g)| h == c.host && g == c.guest);
+        for c in self.cache.clone() {
+            if c.dirty && !in_place(&c) {
+                self.emit(cache_store(c.host, c.guest));
+            }
+        }
+        for &(host, guest) in bound {
+            if !self.cache.iter().any(|c| c.host == host && c.guest == guest) {
+                self.emit(cache_load(host, guest));
+            }
+        }
+    }
+
+    /// Writes the dirty cached GPRs to the state (they stay cached, now clean)
+    fn flush_cache(&mut self) {
+        for c in self.cache.iter_mut().filter(|c| c.dirty) {
+            c.dirty = false;
+            self.asm.emit(cache_store(c.host, c.guest));
+        }
+    }
+
+    /// The stores `flush_cache` makes, on one way only (the cache's own marks unchanged)
+    fn emit_cache_stores(&mut self, cache: &[Cached]) {
+        for c in cache.iter().filter(|c| c.dirty) {
+            self.emit(cache_store(c.host, c.guest));
+        }
+    }
+
+    /// A slow path's entry label, with the cache as it is when the fast path may branch there
+    fn slow_entry(&mut self) -> Label {
+        let label = self.asm.label();
+        self.entry_caches.push((label, self.cache.clone()));
+        label
+    }
+
+    /// Binds a slow path's join, noting the cache there (the stub loads those registers)
+    fn bind_join(&mut self, join: Label) {
+        self.asm.bind(join);
+        self.join_caches.push((join, self.cache.clone()));
+    }
+
+    /// In a stub: the cached GPRs the fast path has at `join`, loaded from the state
+    fn reload_for_join(&mut self, join: Label) {
+        let cache = self
+            .join_caches
+            .iter()
+            .find(|(label, _)| *label == join)
+            .map(|(_, cache)| cache.clone())
+            .unwrap_or_default();
+        for c in cache {
+            self.emit(cache_load(c.host, c.guest));
+        }
+    }
+
+    /// In a stub: writes back what the fast path had dirty at `entry`
+    fn flush_for_entry(&mut self, entry: Label) {
+        let cache = self
+            .entry_caches
+            .iter()
+            .find(|(label, _)| *label == entry)
+            .map(|(_, cache)| cache.clone())
+            .unwrap_or_default();
+        self.emit_cache_stores(&cache);
+    }
+
+    fn reload_cached_gprs(&mut self) {
+        self.emit(arm64::ldr_x(host::GPR1, host::STATE, gpr(1)));
+        self.emit(arm64::ldr_x(host::GPR31, host::STATE, gpr(31)));
     }
 
     /// d = n + imm, in 32 or 64 bits.
@@ -612,17 +1237,94 @@ impl Emitter<'_> {
 
     /// Calls a helper whose arguments are in place (x0 = context set here).
     fn call(&mut self, helper: u64) {
+        // Helpers read and add to the retired count in the state, and may lower the limit
+        // (`stop_chaining`): the registers go there before and come back after
+        if self.counter_in_register() {
+            self.emit(arm64::str_x(host::RETIRED, host::STATE, retired()));
+        }
         self.emit(arm64::mov(0, host::CONTEXT));
         self.asm.load_constant(true, host::CALL, helper);
         self.emit(arm64::blr(host::CALL));
+        // Fallback handlers may write either GPR. Read/write helpers also use this path;
+        // reloading preserves their x0/x1 results and gives every resume the same invariant.
+        self.reload_cached_gprs();
+        if self.counter_in_register() {
+            self.emit(arm64::ldr_x(host::RETIRED, host::STATE, retired()));
+            self.emit(arm64::ldr_x(host::LIMIT, host::CONTEXT, CONTEXT_LIMIT));
+        }
+    }
+
+    /// The retired count and the limit live in `host::RETIRED` / `host::LIMIT` (fastmem
+    /// blocks: the page-table registers are free there). A block end was a load, add and store
+    /// of the count and a load of the limit; now an add and a compare
+    fn counter_in_register(&self) -> bool {
+        self.fastmem && COUNTER_IN_REGISTER.with(|on| *on)
+    }
+
+    /// Adds `count` to the retired count; the register holding the new count
+    fn add_retired(&mut self, count: usize) -> Reg {
+        use host::*;
+        if self.counter_in_register() {
+            self.add_constant(true, RETIRED, RETIRED, count as i64);
+            RETIRED
+        } else {
+            self.emit(arm64::ldr_x(A, STATE, retired()));
+            self.add_constant(true, A, A, count as i64);
+            self.emit(arm64::str_x(A, STATE, retired()));
+            A
+        }
+    }
+
+    /// Compares `count` with the limit (HS: reached)
+    fn compare_limit(&mut self, count: Reg) {
+        use host::*;
+        if self.counter_in_register() {
+            self.emit(arm64::cmp_reg(true, count, LIMIT));
+        } else {
+            self.emit(arm64::ldr_x(B, CONTEXT, CONTEXT_LIMIT));
+            self.emit(arm64::cmp_reg(true, count, B));
+        }
     }
 
     /// Writes CR field `field` from the 4-bit value in `value` (clobbers D).
     fn set_cr_field(&mut self, field: u32, value: Reg) {
         use host::*;
-        self.emit(arm64::ldr_w(D, STATE, cr()));
-        self.emit(arm64::bfi(false, D, value, (7 - field) * 4, 4));
-        self.emit(arm64::str_w(D, STATE, cr()));
+        if self.in_stub || !CACHE_GPRS.with(|on| *on) {
+            self.emit(arm64::ldr_w(D, STATE, cr()));
+            self.emit(arm64::bfi(false, D, value, (7 - field) * 4, 4));
+            self.emit(arm64::str_w(D, STATE, cr()));
+            return;
+        }
+        let r = match self.cached(CR_GUEST) {
+            Some(r) => r,
+            None => {
+                let r = self.allocate_cached(CR_GUEST);
+                self.emit(arm64::ldr_w(r, STATE, cr()));
+                r
+            }
+        };
+        self.emit(arm64::bfi(false, r, value, (7 - field) * 4, 4));
+        if let Some(c) = self.cache.iter_mut().find(|c| c.guest == CR_GUEST) {
+            c.dirty = true;
+        }
+    }
+
+    /// CR into `d` (from its cache register when it has one)
+    fn load_cr(&mut self, d: Reg) {
+        match self.cached(CR_GUEST) {
+            Some(r) => self.emit(arm64::logic_reg(false, Logic::Orr, false, d, ZR, r)),
+            None => self.emit(arm64::ldr_w(d, host::STATE, cr())),
+        }
+    }
+
+    /// Before code that writes CR in the state itself: a cached CR written back and dropped
+    fn spill_cr(&mut self) {
+        if let Some(at) = self.cache.iter().position(|c| c.guest == CR_GUEST) {
+            let c = self.cache.remove(at);
+            if c.dirty {
+                self.emit(cache_store(c.host, c.guest));
+            }
+        }
     }
 
     /// The CR field of the flags of a compare just made: LT/GT/EQ by `signed` order, SO
@@ -647,7 +1349,7 @@ impl Emitter<'_> {
 
     /// Compares A (loaded, `wide`) with the second operand of cmp/cmpl (rB) or cmpi/cmpli (the
     /// immediate: CMP/CMN #imm12 when it fits, no constant register).
-    fn compare_operand(&mut self, wide: bool, mnemonic: &str, word: u32) {
+    fn compare_operand(&mut self, wide: bool, mnemonic: &str, word: u32, a: Reg) {
         use host::*;
         let immediate = match mnemonic {
             "cmpi" => Some(simm16(word) as i64),
@@ -656,23 +1358,20 @@ impl Emitter<'_> {
         };
         match immediate {
             Some(value) if (0..4096).contains(&value) => {
-                self.emit(arm64::cmp_imm(wide, A, value as u32))
+                self.emit(arm64::cmp_imm(wide, a, value as u32))
             }
             Some(value) if (-4095..0).contains(&value) => {
-                self.emit(arm64::cmn_imm(wide, A, (-value) as u32))
+                self.emit(arm64::cmn_imm(wide, a, (-value) as u32))
             }
             Some(value) => {
                 let bits = if wide { value as u64 } else { value as u32 as u64 };
                 self.asm.load_constant(wide, B, bits);
-                self.emit(arm64::cmp_reg(wide, A, B));
+                self.emit(arm64::cmp_reg(wide, a, B));
             }
             None => {
-                if wide {
-                    self.load_gpr(B, rb(word));
-                } else {
-                    self.load_gpr_word(B, rb(word));
-                }
-                self.emit(arm64::cmp_reg(wide, A, B));
+                // The W form compares the low words
+                let b = self.src(rb(word), B);
+                self.emit(arm64::cmp_reg(wide, a, b));
             }
         }
     }
@@ -708,12 +1407,15 @@ impl Emitter<'_> {
                     simm16(word) << 16
                 };
                 if ra(word) == 0 {
-                    self.asm.load_constant(true, A, imm as u64);
+                    let d = self.dst(rt(word), A);
+                    self.asm.load_constant(true, d, imm as u64);
+                    self.commit(d, rt(word));
                 } else {
-                    self.load_gpr(A, ra(word));
-                    self.add_constant(true, A, A, imm);
+                    let s = self.src(ra(word), A);
+                    let d = self.dst(rt(word), A);
+                    self.add_constant(true, d, s, imm);
+                    self.commit(d, rt(word));
                 }
-                self.store_gpr(A, rt(word));
             }
             "ori" | "oris" | "xori" | "xoris" | "andi." | "andis." => {
                 let shifted = matches!(decoded.mnemonic, "oris" | "xoris" | "andis.");
@@ -723,15 +1425,39 @@ impl Emitter<'_> {
                     "xori" | "xoris" => Logic::Eor,
                     _ => Logic::And,
                 };
-                self.load_gpr(A, rt(word));
-                self.asm.load_constant(true, B, imm);
-                self.emit(arm64::logic_reg(true, op, false, A, A, B));
-                self.store_gpr(A, ra(word));
+                let s = self.src(rt(word), A);
+                let d = self.dst(ra(word), A);
+                match arm64::logic_imm(true, op, d, s, imm) {
+                    Some(instruction) => self.emit(instruction),
+                    None => {
+                        self.asm.load_constant(true, B, imm);
+                        self.emit(arm64::logic_reg(true, op, false, d, s, B));
+                    }
+                }
+                self.commit(d, ra(word));
                 if matches!(op, Logic::And) {
-                    self.record(A);
+                    self.record(d);
                 }
             }
-            // The yield hint goes through the interpreter, which reports Exit::Yield
+            // The yield hint counted here: one more in the thread's state, and the limit the
+            // block ends compare with lowered by its cost, so the run ends when the quantum
+            // is used up as if each hint had been reported (titles spin on millions a second;
+            // leaving the code for each was most of the host time of Forza Horizon 2's main
+            // thread)
+            "or" if word == YIELD_HINT && self.count_yield_hints => {
+                self.emit(arm64::ldr_x(A, STATE, yield_hints()));
+                self.emit(arm64::add_imm(true, A, A, 1));
+                self.emit(arm64::str_x(A, STATE, yield_hints()));
+                self.emit(arm64::ldr_x(A, CONTEXT, CONTEXT_LIMIT));
+                self.emit(arm64::subs_imm(true, A, A, crate::state::YIELD_HINT_COST as u32));
+                // Below zero: no limit left
+                self.emit(arm64::csel(true, A, ZR, A, cond::LO));
+                self.emit(arm64::str_x(A, CONTEXT, CONTEXT_LIMIT));
+                if self.counter_in_register() {
+                    self.emit(arm64::mov(LIMIT, A));
+                }
+            }
+            // Otherwise it goes through the interpreter, which reports Exit::Yield
             "or" if word == YIELD_HINT => self.fallback(decoded, word, pc, index),
             "or" | "and" | "xor" | "nor" | "andc" | "orc" | "nand" | "eqv" => {
                 let (op, invert) = match decoded.mnemonic {
@@ -741,15 +1467,16 @@ impl Emitter<'_> {
                     "andc" => (Logic::And, true),
                     _ => (Logic::Eor, false),
                 };
-                self.load_gpr(A, rt(word));
-                self.load_gpr(B, rb(word));
-                self.emit(arm64::logic_reg(true, op, invert, A, A, B));
+                let a = self.src(rt(word), A);
+                let b = self.src(rb(word), B);
+                let d = self.dst(ra(word), A);
+                self.emit(arm64::logic_reg(true, op, invert, d, a, b));
                 if matches!(decoded.mnemonic, "nor" | "nand" | "eqv") {
-                    self.emit(arm64::logic_reg(true, Logic::Orr, true, A, ZR, A));
+                    self.emit(arm64::logic_reg(true, Logic::Orr, true, d, ZR, d));
                 }
-                self.store_gpr(A, ra(word));
+                self.commit(d, ra(word));
                 if rc {
-                    self.record(A);
+                    self.record(d);
                 }
             }
             "extsb" | "extsh" | "extsw" => {
@@ -758,29 +1485,26 @@ impl Emitter<'_> {
                     "extsh" => 16,
                     _ => 32,
                 };
-                self.load_gpr(A, rt(word));
-                self.emit(arm64::sign_extend(A, A, bits));
-                self.store_gpr(A, ra(word));
+                let s = self.src(rt(word), A);
+                let d = self.dst(ra(word), A);
+                self.emit(arm64::sign_extend(d, s, bits));
+                self.commit(d, ra(word));
                 if rc {
-                    self.record(A);
+                    self.record(d);
                 }
             }
             "add" | "subf" | "neg" if !oe => {
-                self.load_gpr(A, ra(word));
+                let a = self.src(ra(word), A);
+                let b = if decoded.mnemonic == "neg" { ZR } else { self.src(rb(word), B) };
+                let d = self.dst(rt(word), A);
                 match decoded.mnemonic {
-                    "add" => {
-                        self.load_gpr(B, rb(word));
-                        self.emit(arm64::add_reg(true, A, A, B, 0));
-                    }
-                    "subf" => {
-                        self.load_gpr(B, rb(word));
-                        self.emit(arm64::sub_reg(true, A, B, A));
-                    }
-                    _ => self.emit(arm64::sub_reg(true, A, ZR, A)),
+                    "add" => self.emit(arm64::add_reg(true, d, a, b, 0)),
+                    "subf" => self.emit(arm64::sub_reg(true, d, b, a)),
+                    _ => self.emit(arm64::sub_reg(true, d, ZR, a)),
                 }
-                self.store_gpr(A, rt(word));
+                self.commit(d, rt(word));
                 if rc {
-                    self.record(A);
+                    self.record(d);
                 }
             }
             "mullw" if !oe => {
@@ -792,6 +1516,29 @@ impl Emitter<'_> {
                 self.store_gpr(A, rt(word));
                 if rc {
                     self.record(A);
+                }
+            }
+            "rlwinm" if mb5(word) <= me5(word) => {
+                // A mask within the low word: the result is the low word rotated and masked,
+                // zero-extended (what the replicated rotate below gives then): ROR W + AND W #mask
+                let (mb, me, amount) = (mb5(word), me5(word), sh5(word));
+                let mask = (((1u64 << (me - mb + 1)) - 1) << (31 - me)) as u32;
+                let s = self.src(rt(word), A);
+                let d = self.dst(ra(word), A);
+                let rotated = if amount == 0 {
+                    s
+                } else {
+                    self.emit(arm64::ror_w(d, s, 32 - amount));
+                    d
+                };
+                match arm64::logic_imm(false, Logic::And, d, rotated, u64::from(mask)) {
+                    Some(instruction) => self.emit(instruction),
+                    // All 32 bits: the rotated word itself, zero-extended
+                    None => self.emit(arm64::logic_reg(false, Logic::Orr, false, d, ZR, rotated)),
+                }
+                self.commit(d, ra(word));
+                if rc {
+                    self.record(d);
                 }
             }
             "rlwinm" => {
@@ -813,8 +1560,8 @@ impl Emitter<'_> {
             "cmpi" | "cmpli" | "cmp" | "cmpl" if word & COMPARE_DOUBLEWORD != 0 => {
                 // L = 1: the whole doublewords
                 let signed = matches!(decoded.mnemonic, "cmpi" | "cmp");
-                self.load_gpr(A, ra(word));
-                self.compare_operand(true, decoded.mnemonic, word);
+                let a = self.src(ra(word), A);
+                self.compare_operand(true, decoded.mnemonic, word, a);
                 self.compare_field(crfd(word), signed);
             }
             "divw" if !oe => {
@@ -882,8 +1629,8 @@ impl Emitter<'_> {
             }
             "cmpi" | "cmpli" | "cmp" | "cmpl" if word & COMPARE_DOUBLEWORD == 0 => {
                 let signed = matches!(decoded.mnemonic, "cmpi" | "cmp");
-                self.load_gpr_word(A, ra(word));
-                self.compare_operand(false, decoded.mnemonic, word);
+                let a = self.src(ra(word), A);
+                self.compare_operand(false, decoded.mnemonic, word, a);
                 self.compare_field(crfd(word), signed);
             }
             "srawi" => {
@@ -976,6 +1723,27 @@ impl Emitter<'_> {
                 self.store_gpr(A, ra(word));
                 if rc {
                     self.record(A);
+                }
+            }
+            "addic" | "addic." if (-4095..4096).contains(&simm16(word)) => {
+                // 32-bit mode: CA is the carry out of the low words. RA + imm carries when
+                // imm >= 0 and RA + imm >= 2^32 (CMN #imm), or imm = -k and RA >= k (the
+                // carry of RA + 2^32 - k: CMP #k) — no constant to build (`addic. r,r,-1`
+                // counts Fable II's hottest loop down)
+                let imm = simm16(word);
+                let a = self.src(ra(word), A);
+                if imm >= 0 {
+                    self.emit(arm64::cmn_imm(false, a, imm as u32));
+                } else {
+                    self.emit(arm64::cmp_imm(false, a, (-imm) as u32));
+                }
+                self.emit(arm64::cset(C, cond::HS));
+                self.emit(arm64::strb(C, STATE, carry()));
+                let d = self.dst(rt(word), A);
+                self.add_constant(true, d, a, imm as i64);
+                self.commit(d, rt(word));
+                if decoded.mnemonic == "addic." {
+                    self.record(d);
                 }
             }
             "addic" | "addic." | "subfic" => {
@@ -1078,11 +1846,37 @@ impl Emitter<'_> {
                     self.record(A);
                 }
             }
-            // Cache hints
-            "dcbt" | "dcbtst" => {}
+            // Cache hints and flushes: nothing to do, as in the interpreter
+            // (`system::no_operation`)
+            "dcbt" | "dcbtst" | "dcbst" | "dcbf" => {}
             "dcbz" | "dcbz128" => {
                 let bytes = if decoded.mnemonic == "dcbz" { 32 } else { 128 };
                 self.zero_block(decoded.handler, bytes, word, pc, index);
+            }
+            "lwarx" | "stwcx." if self.fast && lse() => {
+                self.reserved_access(decoded.handler, decoded.mnemonic == "stwcx.", word, pc, index);
+            }
+            "mfcr" => {
+                // CR into the GPR, zero-extended (prologues save it this way)
+                self.load_cr(A);
+                self.store_gpr(A, rt(word));
+            }
+            "mtcrf" | "mtocrf" => {
+                // The selected fields from the GPR's low word, the others kept (epilogues)
+                let fxm = field(word, 12, 8);
+                let mask = (0..8)
+                    .filter(|field| fxm & (0x80 >> field) != 0)
+                    .fold(0u32, |mask, field| mask | (0xF000_0000 >> (field * 4)));
+                if mask != 0 {
+                    self.spill_cr();
+                    self.emit(arm64::ldr_w(A, STATE, cr()));
+                    self.load_gpr(B, rt(word));
+                    self.asm.load_constant(false, C, mask as u64);
+                    self.emit(arm64::logic_reg(false, Logic::And, true, A, A, C));
+                    self.emit(arm64::logic_reg(false, Logic::And, false, B, B, C));
+                    self.emit(arm64::logic_reg(false, Logic::Orr, false, A, A, B));
+                    self.emit(arm64::str_w(A, STATE, cr()));
+                }
             }
             "mfocrf" => {
                 // The selected fields of CR, the others zero (the interpreter's choice)
@@ -1090,7 +1884,7 @@ impl Emitter<'_> {
                 let mask = (0..8)
                     .filter(|field| fxm & (0x80 >> field) != 0)
                     .fold(0u32, |mask, field| mask | (0xF000_0000 >> (field * 4)));
-                self.emit(arm64::ldr_w(A, STATE, cr()));
+                self.load_cr(A);
                 self.asm.load_constant(false, B, mask as u64);
                 self.emit(arm64::logic_reg(false, Logic::And, false, A, A, B));
                 self.store_gpr(A, rt(word));
@@ -1098,6 +1892,7 @@ impl Emitter<'_> {
             "crand" | "cror" | "crxor" | "crnand" | "crnor" | "creqv" | "crandc" | "crorc" => {
                 // CR bit i (IBM numbering) is bit 31 - i of the register
                 let (target, a, b) = (field(word, 21, 5), field(word, 16, 5), field(word, 11, 5));
+                self.spill_cr();
                 self.emit(arm64::ldr_w(A, STATE, cr()));
                 self.emit(arm64::ubfx(false, B, A, 31 - a, 1));
                 self.emit(arm64::ubfx(false, C, A, 31 - b, 1));
@@ -1119,6 +1914,44 @@ impl Emitter<'_> {
                 self.emit(arm64::bfi(false, A, B, 31 - target, 1));
                 self.emit(arm64::str_w(A, STATE, cr()));
             }
+            // The most frequent interpreter fallbacks in Fable II (FREY_JIT_PROFILE: 57 M mtmsrd,
+            // 29 M mfmsr, 31 M mftb, 31 M divdu, 27 M mulld in a run), natively: each fallback
+            // cost a call into the interpreter (~100 ns)
+            "mfmsr" => {
+                let d = self.dst(rt(word), A);
+                self.emit(arm64::ldr_x(d, STATE, offset_of!(ThreadState, msr) as u32));
+                self.commit(d, rt(word));
+            }
+            // L = 1 (games around atomic sections): only EE and RI change (interpreter `mtmsrd`)
+            "mtmsrd" if field(word, 16, 1) == 1 => {
+                let value = self.src(rt(word), B);
+                self.emit(arm64::ldr_x(A, STATE, offset_of!(ThreadState, msr) as u32));
+                self.asm.load_constant(true, C, crate::state::msr::L1_MASK);
+                self.emit(arm64::logic_reg(true, Logic::And, true, A, A, C));
+                self.emit(arm64::logic_reg(true, Logic::And, false, C, value, C));
+                self.emit(arm64::logic_reg(true, Logic::Orr, false, A, A, C));
+                self.emit(arm64::str_x(A, STATE, offset_of!(ThreadState, msr) as u32));
+            }
+            "mftb" | "mfspr" if matches!(spr(word), SPR_TIME_BASE | SPR_TIME_BASE_UPPER) => {
+                let d = self.dst(rt(word), A);
+                self.emit(arm64::ldr_x(d, STATE, offset_of!(ThreadState, time_base) as u32));
+                if spr(word) == SPR_TIME_BASE_UPPER {
+                    self.emit(arm64::lsr(true, d, d, 32));
+                }
+                self.commit(d, rt(word));
+            }
+            "mulld" | "divdu" if !oe && !rc => {
+                let a = self.src(ra(word), A);
+                let b = self.src(rb(word), B);
+                let d = self.dst(rt(word), A);
+                if decoded.mnemonic == "mulld" {
+                    self.emit(arm64::mul(true, d, a, b));
+                } else {
+                    // A zero divisor gives 0 (the interpreter's choice; UDIV's too)
+                    self.emit(arm64::udiv(true, d, a, b));
+                }
+                self.commit(d, rt(word));
+            }
             "mfspr" if matches!(spr(word), SPR_LR | SPR_CTR) => {
                 let offset = if spr(word) == SPR_LR { lr() } else { ctr() };
                 self.emit(arm64::ldr_x(A, STATE, offset));
@@ -1137,7 +1970,6 @@ impl Emitter<'_> {
                     pc.wrapping_add(displacement)
                 };
                 self.link(word, pc);
-                self.set_pc(target);
                 self.end = BlockEnd::Jump(target);
                 return true;
             }
@@ -1178,6 +2010,59 @@ impl Emitter<'_> {
         }
     }
 
+    /// Whether bc `word` is taken, as a W value in C: taken when C is nonzero if this returns
+    /// true, when it is zero if false (`decrement`: the branch counts CTR down first). One
+    /// test only (CTR or one CR bit) leaves the decremented CTR or the extracted bit there
+    /// for CBZ / CBNZ: no flag of its own (5 instructions fewer)
+    fn branch_flag(&mut self, word: u32, decrement: bool) -> bool {
+        use host::*;
+        let bo = bo(word);
+        let test_condition = bo & BO_IGNORE_CONDITION == 0;
+        match (decrement, test_condition) {
+            (true, false) => {
+                self.emit(arm64::ldr_x(C, STATE, ctr()));
+                self.emit(arm64::sub_imm(true, C, C, 1));
+                self.emit(arm64::str_x(C, STATE, ctr()));
+                // 32-bit mode: the low word is tested
+                bo & BO_CTR_ZERO == 0
+            }
+            (false, true) => {
+                let cr = match self.cached(CR_GUEST) {
+                    Some(r) => r,
+                    None => {
+                        self.emit(arm64::ldr_w(B, STATE, cr()));
+                        B
+                    }
+                };
+                self.emit(arm64::ubfx(false, C, cr, 31 - bi(word), 1));
+                bo & BO_CONDITION_VALUE != 0
+            }
+            (false, false) => {
+                self.emit(arm64::movz(false, C, 1, 0));
+                true
+            }
+            (true, true) => {
+                self.emit(arm64::ldr_x(A, STATE, ctr()));
+                self.emit(arm64::sub_imm(true, A, A, 1));
+                self.emit(arm64::str_x(A, STATE, ctr()));
+                self.emit(arm64::cmp_imm(false, A, 0));
+                let when = if bo & BO_CTR_ZERO != 0 {
+                    cond::EQ
+                } else {
+                    cond::NE
+                };
+                self.emit(arm64::cset(C, when));
+                self.load_cr(B);
+                self.emit(arm64::ubfx(false, B, B, 31 - bi(word), 1));
+                if bo & BO_CONDITION_VALUE == 0 {
+                    self.emit(arm64::eor_one(B, B));
+                }
+                self.emit(arm64::logic_reg(false, Logic::And, false, C, C, B));
+                true
+            }
+        }
+    }
+
     /// bc (LK = 0) leaving the block when taken (`Slow::SideExit`), falling through in it
     fn side_exit_branch(&mut self, word: u32, pc: u32, index: usize) {
         use host::*;
@@ -1188,33 +2073,44 @@ impl Emitter<'_> {
         } else {
             pc.wrapping_add(displacement)
         };
-        // Taken flag into C (1 = taken), as in `branch_conditional`
         let decrement = bo & BO_KEEP_CTR == 0;
-        let test_condition = bo & BO_IGNORE_CONDITION == 0;
-        if decrement {
-            self.emit(arm64::ldr_x(A, STATE, ctr()));
-            self.emit(arm64::sub_imm(true, A, A, 1));
-            self.emit(arm64::str_x(A, STATE, ctr()));
-            self.emit(arm64::cmp_imm(false, A, 0));
-            let when = if bo & BO_CTR_ZERO != 0 {
-                cond::EQ
+        let taken_nonzero = self.branch_flag(word, decrement);
+        let flag = C;
+        let entry = self.slow_entry();
+        // A branch back to a loop head of this block: straight there while the quantum
+        // lasts, its instructions counted as each iteration begins (the block's own count at
+        // its end covers the first pass); past the limit, out through the side exit
+        let head = self
+            .loop_heads
+            .iter()
+            .find(|head| head.head == target)
+            .and_then(|head| Some((head.label?, head.bound.clone())));
+        if let Some((head, bound)) = head {
+            let iteration = index + 1 - (target.wrapping_sub(self.start) / 4) as usize;
+            let known = self.asm.snapshot();
+            let not_taken = self.asm.label();
+            self.asm.compare_zero_to(flag, false, !taken_nonzero, not_taken);
+            if self.counter_in_register() {
+                self.add_constant(true, A, RETIRED, iteration as i64);
             } else {
-                cond::NE
-            };
-            self.emit(arm64::cset(C, when));
-        } else {
-            self.emit(arm64::movz(false, C, 1, 0));
-        }
-        if test_condition {
-            self.emit(arm64::ldr_w(B, STATE, cr()));
-            self.emit(arm64::ubfx(false, B, B, 31 - bi(word), 1));
-            if bo & BO_CONDITION_VALUE == 0 {
-                self.emit(arm64::eor_one(B, B));
+                self.emit(arm64::ldr_x(A, STATE, retired()));
+                self.add_constant(true, A, A, iteration as i64);
             }
-            self.emit(arm64::logic_reg(false, Logic::And, false, C, C, B));
+            self.compare_limit(A);
+            self.asm.b_cond_to(cond::HS, entry);
+            self.emit_cache_for_head(&bound);
+            if self.counter_in_register() {
+                self.emit(arm64::mov(RETIRED, A));
+            } else {
+                self.emit(arm64::str_x(A, STATE, retired()));
+            }
+            self.asm.b_to(head);
+            self.asm.bind(not_taken);
+            // Only the not-taken way reaches here, before anything above changed
+            self.asm.restore(known, &[]);
+        } else {
+            self.asm.compare_zero_to(flag, false, taken_nonzero, entry);
         }
-        let entry = self.asm.label();
-        self.asm.compare_zero_to(C, false, true, entry);
         self.slow.push(Slow::SideExit {
             entry,
             target,
@@ -1225,6 +2121,24 @@ impl Emitter<'_> {
     fn branch_conditional(&mut self, mnemonic: &str, word: u32, pc: u32) {
         use host::*;
         let bo = bo(word);
+        if mnemonic == "bc" && STATIC_BRANCH_ENDS.with(|on| *on) {
+            // A static target: the pc is written only where the block leaves for the run
+            // loop or the lookup (`finish_block`), not before chaining into either block
+            let displacement = bd(word) as u32;
+            let taken = if bit30(word) {
+                displacement
+            } else {
+                pc.wrapping_add(displacement)
+            };
+            let taken_nonzero = self.branch_flag(word, bo & BO_KEEP_CTR == 0);
+            self.link(word, pc);
+            self.end = BlockEnd::StaticBranch {
+                taken,
+                not_taken: pc.wrapping_add(4),
+                taken_nonzero,
+            };
+            return;
+        }
         // Target into E, from LR/CTR before this instruction links (bclr) or decrements
         let mut static_target = None;
         match mnemonic {
@@ -1264,7 +2178,7 @@ impl Emitter<'_> {
             self.emit(arm64::movz(false, C, 1, 0));
         }
         if test_condition {
-            self.emit(arm64::ldr_w(B, STATE, cr()));
+            self.load_cr(B);
             self.emit(arm64::ubfx(false, B, B, 31 - bi(word), 1));
             if bo & BO_CONDITION_VALUE == 0 {
                 self.emit(arm64::eor_one(B, B));
@@ -1288,6 +2202,13 @@ impl Emitter<'_> {
     }
 
     fn fallback_handler(&mut self, handler: u64, word: u32, pc: u32, index: usize) {
+        // The handler reads and writes the state, and the call takes x0-x4: everything cached
+        // goes back first and nothing stays cached after (a stub writes back and reloads
+        // around this itself)
+        if !self.in_stub {
+            self.flush_cache();
+            self.cache.clear();
+        }
         self.asm.load_constant(true, 1, handler);
         self.asm.load_constant(true, 2, word as u64);
         self.asm.load_constant(true, 3, pc as u64);
@@ -1309,26 +2230,31 @@ impl Emitter<'_> {
                     self.asm
                         .load_constant(false, ADDRESS, displacement as u32 as u64);
                 } else {
-                    self.load_gpr_word(A, ra(word));
-                    self.add_constant(false, ADDRESS, A, displacement);
+                    // 32-bit operations on the register holding it: its low word
+                    let a = self.src(ra(word), A);
+                    self.add_constant(false, ADDRESS, a, displacement);
                 }
             }
             Form::Indexed => {
-                self.load_gpr_word(B, rb(word));
+                let b = self.src(rb(word), B);
                 if ra(word) == 0 {
-                    self.emit(arm64::logic_reg(false, Logic::Orr, false, ADDRESS, ZR, B));
+                    self.emit(arm64::logic_reg(false, Logic::Orr, false, ADDRESS, ZR, b));
                 } else {
-                    self.load_gpr_word(A, ra(word));
-                    self.emit(arm64::add_reg(false, ADDRESS, A, B, 0));
+                    let a = self.src(ra(word), A);
+                    self.emit(arm64::add_reg(false, ADDRESS, a, b, 0));
                 }
             }
         }
     }
 
-    /// After a guest store (either path, at its join): a store barrier when this host thread
-    /// orders stores (`super::set_ordered_stores`)
-    pub(super) fn order_store(&mut self) {
-        if super::ordered_stores() {
+    /// Before a guest store (both its paths follow): a store barrier when this host thread
+    /// orders stores (`super::set_ordered_stores`), so earlier stores are seen first. Stores
+    /// through r1 (the thread's own stack: prologues, spills, locals) go without one: a
+    /// barrier before the next other store orders them as well, so another thread still sees
+    /// stack data before a flag stored after it. One barrier after every store (before) cost
+    /// the stack's stores the most.
+    pub(super) fn order_store(&mut self, base: usize) {
+        if super::ordered_stores() && base != STACK_REGISTER {
             self.emit(arm64::DMB_ISHST);
         }
     }
@@ -1337,29 +2263,44 @@ impl Emitter<'_> {
     /// a page); pages with code and unmapped ones go to the interpreter's handler.
     fn zero_block(&mut self, handler: u64, bytes: u32, word: u32, pc: u32, index: usize) {
         use host::*;
+        self.order_store(ra(word));
         if !self.fast {
             self.fallback_handler(handler, word, pc, index);
             return;
         }
         self.effective_address(Form::Indexed, word);
         self.emit(arm64::clear_low_bits(ADDRESS, ADDRESS, bytes.trailing_zeros()));
-        let entry = self.asm.label();
+        let entry = self.slow_entry();
         let join = self.asm.label();
-        self.emit(arm64::lsr(false, A, ADDRESS, PAGE_SHIFT));
-        self.emit(arm64::load_store_register(4, true, B, PAGES, A, true));
-        self.asm.compare_zero_to(B, false, false, entry);
-        self.emit(arm64::ubfx(false, C, ADDRESS, 0, PAGE_SHIFT));
-        self.emit(arm64::sub_imm(false, B, B, 1));
-        self.emit(arm64::load_store_register(1, true, D, CODE_PAGES, B, false));
-        self.asm.compare_zero_to(D, false, true, entry);
-        self.emit(arm64::add_reg(true, B, C, B, PAGE_SHIFT));
-        self.emit(arm64::add_reg(true, B, PHYSICAL, B, 0));
-        self.emit(arm64::movi(0, 0, 0));
-        for offset in (0..bytes).step_by(16) {
-            self.emit(arm64::str_q(0, B, offset));
+        if self.fastmem {
+            // Through the fastmem view (PAGES / PHYSICAL may hold the retired count and limit,
+            // `counter_in_register`): unmapped and protected pages (code, GPU resources)
+            // fault at the first store, before anything is written (the block never crosses
+            // a page), and go to the handler
+            self.emit(arm64::add_reg(true, B, SPARE, ADDRESS, 0));
+            self.emit(arm64::movi(0, 0, 0));
+            for offset in (0..bytes).step_by(16) {
+                if offset == 0 {
+                    self.fault_sites.push((self.asm.code.len(), entry));
+                }
+                self.emit(arm64::str_q(0, B, offset));
+            }
+        } else {
+            self.emit(arm64::lsr(false, A, ADDRESS, PAGE_SHIFT));
+            self.emit(arm64::load_store_register(4, true, B, PAGES, A, true));
+            self.asm.compare_zero_to(B, false, false, entry);
+            self.emit(arm64::ubfx(false, C, ADDRESS, 0, PAGE_SHIFT));
+            self.emit(arm64::sub_imm(false, B, B, 1));
+            self.emit(arm64::load_store_register(1, true, D, CODE_PAGES, B, false));
+            self.asm.compare_zero_to(D, false, true, entry);
+            self.emit(arm64::add_reg(true, B, C, B, PAGE_SHIFT));
+            self.emit(arm64::add_reg(true, B, PHYSICAL, B, 0));
+            self.emit(arm64::movi(0, 0, 0));
+            for offset in (0..bytes).step_by(16) {
+                self.emit(arm64::str_q(0, B, offset));
+            }
         }
-        self.asm.bind(join);
-        self.order_store();
+        self.bind_join(join);
         self.slow.push(Slow::Handler {
             entry,
             join,
@@ -1370,9 +2311,136 @@ impl Emitter<'_> {
         });
     }
 
+    /// lwarx / stwcx. natively, as the interpreter (`interpreter::load_store`): lwarx keeps
+    /// the address, the word and the reservation generation (read first); stwcx. stores with
+    /// a host compare-and-swap of the reserved word when address and generation still match,
+    /// advances the generation when it stored, and sets CR0 (EQ: stored, SO from XER). The
+    /// reservation is consumed after the swap (an access the fast path cannot make goes to
+    /// the interpreter's handler with the reservation intact). Unaligned addresses, unmapped
+    /// and protected pages go to the handler.
+    fn reserved_access(&mut self, handler: u64, store: bool, word: u32, pc: u32, index: usize) {
+        use crate::state::Reservation;
+        use host::*;
+        let (address, size, value, generation) = (
+            reservation(offset_of!(Reservation, address)),
+            reservation(offset_of!(Reservation, size)),
+            reservation(offset_of!(Reservation, value)),
+            reservation(offset_of!(Reservation, generation)),
+        );
+        self.effective_address(Form::Indexed, word);
+        let entry = self.slow_entry();
+        let join = self.asm.label();
+        let changed: Vec<(bool, Reg)> =
+            [A, B, C, D, E, T0, T1, T2, T3, VALUE].map(|register| (false, register)).into();
+        let reservation_bytes = std::mem::size_of::<Reservation>() as u32;
+        let known: Vec<arm64::Known> = self
+            .asm
+            .snapshot()
+            .into_iter()
+            .filter(|known| !changed.contains(&(known.vector, known.register)))
+            // Both ways write these: the reservation, the destination (lwarx), CR (stwcx.)
+            .filter(|known| !known.covers(reservation(0), reservation_bytes))
+            .filter(|known| store || !known.covers(gpr(rt(word)), 8))
+            .filter(|known| !store || !known.covers(cr(), 4))
+            .collect();
+        // Aligned words only (an unaligned one goes to the handler)
+        self.emit(arm64::ubfx(false, A, ADDRESS, 0, 2));
+        self.asm.compare_zero_to(A, false, true, entry);
+        self.asm
+            .load_constant(true, B, crate::state::reservation_generation_address());
+        // T1: the host address of the word
+        if self.fastmem {
+            self.emit(arm64::add_reg(true, T1, SPARE, ADDRESS, 0));
+        } else {
+            self.emit(arm64::lsr(false, T0, ADDRESS, PAGE_SHIFT));
+            self.emit(arm64::load_store_register(4, true, T1, PAGES, T0, true));
+            self.asm.compare_zero_to(T1, false, false, entry);
+            self.emit(arm64::ubfx(false, T2, ADDRESS, 0, PAGE_SHIFT));
+            self.emit(arm64::sub_imm(false, T1, T1, 1));
+            if store {
+                // Pages holding decoded code: through the handler (invalidation)
+                self.emit(arm64::load_store_register(1, true, T3, CODE_PAGES, T1, false));
+                self.asm.compare_zero_to(T3, false, true, entry);
+            }
+            self.emit(arm64::add_reg(true, T1, T2, T1, PAGE_SHIFT));
+            self.emit(arm64::add_reg(true, T1, PHYSICAL, T1, 0));
+        }
+        if !store {
+            self.emit(arm64::ldar(true, D, B));
+            if self.fastmem {
+                self.fault_sites.push((self.asm.code.len(), entry));
+            }
+            self.emit(arm64::ldr_w(VALUE, T1, 0));
+            self.emit(arm64::rev(4, VALUE, VALUE));
+            self.emit(arm64::str_w(ADDRESS, STATE, address));
+            self.emit(arm64::movz(false, A, 4, 0));
+            self.emit(arm64::str_w(A, STATE, size));
+            self.emit(arm64::str_x(VALUE, STATE, value));
+            self.emit(arm64::str_x(D, STATE, generation));
+            self.store_gpr(VALUE, rt(word));
+        } else {
+            let failed = self.asm.label();
+            let done = self.asm.label();
+            // C: 1 when stored
+            self.emit(arm64::movz(false, C, 0, 0));
+            self.emit(arm64::ldr_w(A, STATE, size));
+            self.emit(arm64::cmp_imm(false, A, 4));
+            self.asm.b_cond_to(cond::NE, failed);
+            self.emit(arm64::ldr_w(A, STATE, address));
+            self.emit(arm64::cmp_reg(false, A, ADDRESS));
+            self.asm.b_cond_to(cond::NE, failed);
+            self.emit(arm64::ldar(true, A, B));
+            self.emit(arm64::ldr_x(D, STATE, generation));
+            self.emit(arm64::cmp_reg(true, A, D));
+            self.asm.b_cond_to(cond::NE, failed);
+            // E: the reserved word (memory order), the old one after the swap; D: a copy
+            self.emit(arm64::ldr_w(E, STATE, value));
+            self.emit(arm64::rev(4, E, E));
+            self.emit(arm64::mov(D, E));
+            self.load_gpr(VALUE, rt(word));
+            self.emit(arm64::rev(4, VALUE, VALUE));
+            if self.fastmem {
+                self.fault_sites.push((self.asm.code.len(), entry));
+            }
+            self.emit(arm64::casal(false, E, VALUE, T1));
+            self.emit(arm64::cmp_reg(false, E, D));
+            self.asm.b_cond_to(cond::NE, failed);
+            self.emit(arm64::movz(false, C, 1, 0));
+            // Every other reservation is lost: the generation advances
+            self.emit(arm64::movz(true, A, 1, 0));
+            self.emit(arm64::ldaddal(true, A, ZR, B));
+            self.asm.bind(failed);
+            // Consumed either way
+            self.emit(arm64::str_x(ZR, STATE, reservation(0)));
+            self.emit(arm64::str_x(ZR, STATE, value));
+            self.emit(arm64::str_x(ZR, STATE, generation));
+            // CR0: LT GT EQ SO = 0 0 stored SO
+            self.emit(arm64::lsl(false, C, C, 1));
+            self.emit(arm64::ldrb(E, STATE, summary_overflow()));
+            self.emit(arm64::add_reg(false, C, C, E, 0));
+            self.set_cr_field(0, C);
+            self.asm.bind(done);
+        }
+        self.bind_join(join);
+        self.asm.restore(known.clone(), &[]);
+        self.slow.push(Slow::HandlerKeeping {
+            entry,
+            join,
+            handler,
+            word,
+            pc,
+            index,
+            known,
+            result: None,
+        });
+    }
+
     fn memory_access(&mut self, access: Access, word: u32, pc: u32, index: usize) {
         use host::*;
         let started = self.asm.code.len();
+        if access.store {
+            self.order_store(ra(word));
+        }
         self.effective_address(access.form, word);
         if access.store {
             if access.fpr_bits {
@@ -1385,32 +2453,52 @@ impl Emitter<'_> {
                 } else {
                     self.emit(arm64::ldr_x(VALUE, STATE, fpr(rt(word))));
                 }
-            } else {
-                self.load_gpr(VALUE, rt(word));
             }
         }
-        let entry = self.asm.label();
+        // A GPR stored from the register holding it; a GPR loaded straight into its cache
+        // register (fastmem: the value passes no other register on the fast path)
+        let store_source = if access.store && !access.float && !access.fpr_bits {
+            if self.fastmem {
+                self.src(rt(word), VALUE)
+            } else {
+                self.load_gpr(VALUE, rt(word));
+                VALUE
+            }
+        } else {
+            VALUE
+        };
+        let load_target = if !access.store && !access.float && self.fastmem {
+            let d = self.dst(rt(word), VALUE);
+            (d != VALUE).then_some((d, access.signed))
+        } else {
+            None
+        };
+        let loaded = load_target.map_or(VALUE, |(d, _)| d);
+        let entry = self.slow_entry();
         let join = self.asm.label();
         // Registers the access changes either way; the rest of what is known survives it
-        let changed = [T0, T1, T2, T3, VALUE].map(|register| (false, register));
+        let changed = [T0, T1, T2, T3, VALUE, loaded].map(|register| (false, register));
         let known = self.asm.snapshot();
         if self.fastmem {
             // One access at base + address: unmapped pages, hardware windows and write-protected
             // pages (code, GPU resources) fault, and the fault goes to the slow path at `entry`
             if access.store {
-                let source = if access.bytes > 1 {
-                    self.emit(arm64::rev(access.bytes, T3, VALUE));
+                let source = if access.bytes > 1 && !access.reversed {
+                    self.emit(arm64::rev(access.bytes, T3, store_source));
                     T3
                 } else {
-                    VALUE
+                    store_source
                 };
                 self.fault_sites.push((self.asm.code.len(), entry));
                 self.emit(arm64::load_store_register(access.bytes, false, source, SPARE, ADDRESS, false));
             } else {
                 self.fault_sites.push((self.asm.code.len(), entry));
-                self.emit(arm64::load_store_register(access.bytes, true, VALUE, SPARE, ADDRESS, false));
-                if access.bytes > 1 {
-                    self.emit(arm64::rev(access.bytes, VALUE, VALUE));
+                self.emit(arm64::load_store_register(access.bytes, true, loaded, SPARE, ADDRESS, false));
+                if access.bytes > 1 && !access.reversed {
+                    self.emit(arm64::rev(access.bytes, loaded, loaded));
+                }
+                if load_target.is_some() && access.signed {
+                    self.emit(arm64::sign_extend(loaded, loaded, access.bytes * 8));
                 }
             }
         } else if self.fast {
@@ -1431,7 +2519,7 @@ impl Emitter<'_> {
             }
             self.emit(arm64::add_reg(true, T1, T2, T1, PAGE_SHIFT));
             if access.store {
-                let source = if access.bytes > 1 {
+                let source = if access.bytes > 1 && !access.reversed {
                     self.emit(arm64::rev(access.bytes, T3, VALUE));
                     T3
                 } else {
@@ -1454,17 +2542,14 @@ impl Emitter<'_> {
                     T1,
                     false,
                 ));
-                if access.bytes > 1 {
+                if access.bytes > 1 && !access.reversed {
                     self.emit(arm64::rev(access.bytes, VALUE, VALUE));
                 }
             }
         } else {
             self.asm.b_to(entry);
         }
-        self.asm.bind(join);
-        if access.store {
-            self.order_store();
-        }
+        self.bind_join(join);
         let known: Vec<arm64::Known> = known
             .into_iter()
             .filter(|known| !changed.contains(&(known.vector, known.register)))
@@ -1479,10 +2564,14 @@ impl Emitter<'_> {
                 self.emit(arm64::str_x(VALUE, STATE, fpr(rt(word))));
             }
         } else if !access.store {
-            if access.signed {
-                self.emit(arm64::sign_extend(VALUE, VALUE, access.bytes * 8));
+            if let Some((d, _)) = load_target {
+                self.commit(d, rt(word));
+            } else {
+                if access.signed {
+                    self.emit(arm64::sign_extend(VALUE, VALUE, access.bytes * 8));
+                }
+                self.store_gpr(VALUE, rt(word));
             }
-            self.store_gpr(VALUE, rt(word));
         }
         if access.update {
             self.store_gpr(ADDRESS, ra(word));
@@ -1497,6 +2586,8 @@ impl Emitter<'_> {
             index,
             update_register: ra(word),
             known,
+            store_source,
+            load_target,
         });
     }
 
@@ -1511,13 +2602,24 @@ impl Emitter<'_> {
                 index,
                 update_register,
                 known,
+                store_source,
+                load_target,
             } => {
                 self.asm.bind(entry);
+                self.flush_for_entry(entry);
+                if access.store && store_source != VALUE {
+                    self.emit(arm64::mov(VALUE, store_source));
+                }
                 self.emit(arm64::mov(1, ADDRESS));
                 self.emit(arm64::movz(true, 2, access.bytes, 0));
                 if access.store {
-                    // write(context, address, bytes, value, pc, index) -> failed
-                    self.emit(arm64::mov(3, VALUE));
+                    // write(context, address, bytes, value, pc, index) -> failed (the
+                    // helper stores big-endian: a byte-reversed store swaps first)
+                    if access.reversed {
+                        self.emit(arm64::rev(access.bytes, 3, VALUE));
+                    } else {
+                        self.emit(arm64::mov(3, VALUE));
+                    }
                     self.asm.load_constant(true, 4, pc as u64);
                     self.asm.load_constant(true, 5, index as u64);
                     self.call(self.helpers.write);
@@ -1533,9 +2635,7 @@ impl Emitter<'_> {
                         self.store_gpr(ADDRESS, update_register);
                     }
                     self.set_pc(pc.wrapping_add(4));
-                    self.emit(arm64::ldr_x(A, STATE, retired()));
-                    self.add_constant(true, A, A, index as i64 + 1);
-                    self.emit(arm64::str_x(A, STATE, retired()));
+                    self.add_retired(index + 1);
                     self.asm.b_to(self.return_zero);
                     self.asm.bind(resume);
                 } else {
@@ -1544,11 +2644,25 @@ impl Emitter<'_> {
                     self.asm.load_constant(true, 4, index as u64);
                     self.call(self.helpers.read);
                     self.asm.compare_zero_to(1, true, true, self.exit_one);
-                    self.emit(arm64::mov(VALUE, 0));
+                    if access.reversed {
+                        self.emit(arm64::rev(access.bytes, VALUE, 0));
+                    } else {
+                        self.emit(arm64::mov(VALUE, 0));
+                    }
                 }
                 // The registers the fast path knew, from the state the helper left alone
                 for held in known {
                     self.emit(held.reload(STATE));
+                }
+                self.reload_for_join(join);
+                // A load into its cache register: the value read goes there (after the reload,
+                // which loaded the register's old guest value)
+                if let Some((d, signed)) = load_target {
+                    if signed {
+                        self.emit(arm64::sign_extend(d, VALUE, access.bytes * 8));
+                    } else {
+                        self.emit(arm64::mov(d, VALUE));
+                    }
                 }
                 self.asm.b_to(join);
             }
@@ -1558,16 +2672,19 @@ impl Emitter<'_> {
                 executed,
             } => {
                 self.asm.bind(entry);
-                self.set_pc(target);
-                self.emit(arm64::ldr_x(A, STATE, retired()));
-                self.add_constant(true, A, A, executed as i64);
-                self.emit(arm64::str_x(A, STATE, retired()));
+                self.flush_for_entry(entry);
+                let retired_now = self.add_retired(executed);
                 let done = self.return_zero;
-                self.emit(arm64::ldr_x(B, CONTEXT, CONTEXT_LIMIT));
-                self.emit(arm64::cmp_reg(true, A, B));
-                self.asm.b_cond_to(cond::HS, done);
+                self.compare_limit(retired_now);
+                // The pc only where the run loop or the lookup needs it (`finish_block`)
+                let out = self.asm.label();
+                self.asm.b_cond_to(cond::HS, out);
                 self.jump_to_block(target);
+                self.set_pc(target);
                 self.lookup_next(done);
+                self.asm.bind(out);
+                self.set_pc(target);
+                self.asm.b_to(done);
             }
             Slow::HandlerKeeping {
                 entry,
@@ -1580,6 +2697,7 @@ impl Emitter<'_> {
                 result,
             } => {
                 self.asm.bind(entry);
+                self.flush_for_entry(entry);
                 self.fallback_handler(handler, word, pc, index);
                 for held in known {
                     self.emit(held.reload(STATE));
@@ -1587,6 +2705,7 @@ impl Emitter<'_> {
                 if let Some(offset) = result {
                     self.emit(arm64::ldr_q(0, STATE, offset));
                 }
+                self.reload_for_join(join);
                 self.asm.b_to(join);
             }
             Slow::Handler {
@@ -1598,7 +2717,9 @@ impl Emitter<'_> {
                 index,
             } => {
                 self.asm.bind(entry);
+                self.flush_for_entry(entry);
                 self.fallback_handler(handler, word, pc, index);
+                self.reload_for_join(join);
                 self.asm.b_to(join);
             }
         }

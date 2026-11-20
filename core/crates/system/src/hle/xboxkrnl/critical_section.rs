@@ -11,16 +11,19 @@
 //! | 0x14 | RecursionCount |
 //! | 0x18 | OwningThread |
 //!
-//! A thread that finds the section held by another thread waits on the section's own header,
-//! a synchronization event the last leave signals while threads wait; a guest trampoline loops
-//! "enter or wait" until it holds the section. Retrying every quantum instead (before) spent
+//! Workers enter and leave uncontended sections without the kernel's lock
+//! (`system::fast_calls`): the lock count, changed atomically, decides who holds a section.
+//! A thread that finds the section held by another thread counts itself in the lock count and
+//! waits on the section's own header, a synchronization event the last leave signals while
+//! threads wait; a guest trampoline loops "enter or wait" until it holds the section. Retrying every quantum instead (before) spent
 //! Fable II's loading on 93 million failed enters a minute.
 
-use frey_cpu::memory::Memory;
+use frey_cpu::memory::{Memory, MemoryFault};
 
 use super::super::{Call, Failure, Outcome};
 use crate::kernel::objects;
 use crate::kernel::scheduler::{Wait, WaitKind};
+use crate::memory::GuestMemory;
 
 const HEADER_SIZE: u32 = 0x10;
 const SPIN_COUNT: u32 = 0x02;
@@ -80,21 +83,77 @@ pub fn rtl_initialize_critical_section_and_spin_count(call: &mut Call) -> Result
     Ok(Outcome::Return(0))
 }
 
+/// Adds `delta` to the lock count atomically: waiters change it while the owner runs.
+fn add_lock_count(memory: &mut GuestMemory, section: u32, delta: u32) -> Result<(), MemoryFault> {
+    let address = section + LOCK_COUNT;
+    loop {
+        let count = memory.read_u32(address)?;
+        if memory.compare_exchange(address, 4, count as u64, count.wrapping_add(delta) as u64)? {
+            return Ok(());
+        }
+    }
+}
+
+fn take_ownership(memory: &mut GuestMemory, section: u32, thread: u32) -> Result<(), MemoryFault> {
+    memory.write_u32(section + RECURSION_COUNT, 1)?;
+    memory.write_u32(section + OWNING_THREAD, thread)
+}
+
+/// Takes the section for `thread`; false when it is held for another thread or handed to a
+/// waiter. Safe beside other workers: the lock count decides, and only the owner sees its own
+/// id in the owner field.
+pub fn try_enter_section(
+    memory: &mut GuestMemory,
+    section: u32,
+    thread: u32,
+) -> Result<bool, MemoryFault> {
+    if memory.read_u32(section + OWNING_THREAD)? == thread {
+        add_lock_count(memory, section, 1)?;
+        let recursion = memory.read_u32(section + RECURSION_COUNT)?;
+        memory.write_u32(section + RECURSION_COUNT, recursion + 1)?;
+        return Ok(true);
+    }
+    if !memory.compare_exchange(section + LOCK_COUNT, 4, FREE as u64, 0)? {
+        return Ok(false);
+    }
+    take_ownership(memory, section, thread)?;
+    Ok(true)
+}
+
+/// Leaves the section unless that needs the kernel: false (nothing done) when a waiter must be
+/// woken. Only a new waiter can register during the last step, and those never take the
+/// section by themselves (`enter_or_wait`), so ownership can be put back.
+pub fn leave_section_uncontended(
+    memory: &mut GuestMemory,
+    section: u32,
+) -> Result<bool, MemoryFault> {
+    let recursion = memory.read_u32(section + RECURSION_COUNT)?;
+    if recursion > 1 {
+        memory.write_u32(section + RECURSION_COUNT, recursion - 1)?;
+        add_lock_count(memory, section, FREE)?;
+        return Ok(true);
+    }
+    let count = memory.read_u32(section + LOCK_COUNT)?;
+    if count == FREE {
+        return Ok(true);
+    }
+    if count != 0 {
+        return Ok(false);
+    }
+    let owner = memory.read_u32(section + OWNING_THREAD)?;
+    memory.write_u32(section + RECURSION_COUNT, 0)?;
+    memory.write_u32(section + OWNING_THREAD, 0)?;
+    if memory.compare_exchange(section + LOCK_COUNT, 4, 0, FREE as u64)? {
+        return Ok(true);
+    }
+    take_ownership(memory, section, owner)?;
+    Ok(false)
+}
+
 /// Takes the section for the current thread; false when another thread owns it.
 fn try_enter(call: &mut Call, section: u32) -> Result<bool, Failure> {
     let thread = call.current_thread();
-    let owner = call.memory.read_u32(section + OWNING_THREAD)?;
-    let lock_count = call.memory.read_u32(section + LOCK_COUNT)?;
-    if lock_count != FREE && owner != thread {
-        return Ok(false);
-    }
-    let recursion = call.memory.read_u32(section + RECURSION_COUNT)?;
-    call.memory
-        .write_u32(section + LOCK_COUNT, lock_count.wrapping_add(1))?;
-    call.memory
-        .write_u32(section + RECURSION_COUNT, recursion + 1)?;
-    call.memory.write_u32(section + OWNING_THREAD, thread)?;
-    Ok(true)
+    Ok(try_enter_section(call.memory, section, thread)?)
 }
 
 pub fn rtl_enter_critical_section(call: &mut Call) -> Result<Outcome, Failure> {
@@ -121,7 +180,9 @@ pub fn rtl_enter_critical_section(call: &mut Call) -> Result<Outcome, Failure> {
                 .internal_calls
                 .insert(stub + 4 * ENTER_STUB_SC, enter_or_wait);
             call.kernel.critical_section_stub = stub;
-            call.kernel.log.push(format!("critical section trampoline at {stub:08X}"));
+            call.kernel
+                .log
+                .push(format!("critical section trampoline at {stub:08X}"));
         }
         return Ok(Outcome::TailCall {
             target: call.kernel.critical_section_stub,
@@ -131,22 +192,60 @@ pub fn rtl_enter_critical_section(call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(0))
 }
 
-/// Internal call of the trampoline: 1 once the section (r3) is taken, else a wait on its header
+/// Counts the thread as a waiter in the lock count (as NT); true when the section turned out
+/// free and is the thread's instead.
+fn register_waiter(
+    memory: &mut GuestMemory,
+    section: u32,
+    thread: u32,
+) -> Result<bool, MemoryFault> {
+    let address = section + LOCK_COUNT;
+    loop {
+        let count = memory.read_u32(address)?;
+        if memory.compare_exchange(address, 4, count as u64, count.wrapping_add(1) as u64)? {
+            if count == FREE {
+                take_ownership(memory, section, thread)?;
+            }
+            return Ok(count == FREE);
+        }
+    }
+}
+
+/// Internal call of the trampoline: 1 once the section (r3) is taken, else a wait on its header.
+/// A section with waiters is handed over: the last leave keeps the lock count (nobody else can
+/// take it) and signals the header; the woken waiter finds no owner and becomes it.
 fn enter_or_wait(call: &mut Call) -> Result<Outcome, Failure> {
     let section = call.argument_u32(0);
     let thread = call.current_thread();
-    if try_enter(call, section)? {
-        if let Some(waiters) = call.kernel.section_waiters.get_mut(&section) {
-            waiters.remove(&thread);
-            if waiters.is_empty() {
-                call.kernel.section_waiters.remove(&section);
+    let waiting = call
+        .kernel
+        .section_waiters
+        .get(&section)
+        .is_some_and(|waiters| waiters.contains(&thread));
+    if waiting {
+        if call.memory.read_u32(section + OWNING_THREAD)? == 0 {
+            take_ownership(call.memory, section, thread)?;
+            add_lock_count(call.memory, section, FREE)?;
+            if let Some(waiters) = call.kernel.section_waiters.get_mut(&section) {
+                waiters.remove(&thread);
+                if waiters.is_empty() {
+                    call.kernel.section_waiters.remove(&section);
+                }
             }
+            // A wake meant for this thread is used up (headers left as notification events too)
+            objects::set_signal_state(call.memory, section, 0)?;
+            return Ok(Outcome::Return(1));
         }
-        // A wake meant for this thread is used up (headers left as notification events too)
-        objects::set_signal_state(call.memory, section, 0)?;
-        return Ok(Outcome::Return(1));
+    } else {
+        if try_enter(call, section)? || register_waiter(call.memory, section, thread)? {
+            return Ok(Outcome::Return(1));
+        }
+        call.kernel
+            .section_waiters
+            .entry(section)
+            .or_default()
+            .insert(thread);
     }
-    call.kernel.section_waiters.entry(section).or_default().insert(thread);
     Ok(Outcome::Wait(Wait {
         objects: vec![section],
         kind: WaitKind::Any,
@@ -161,23 +260,83 @@ pub fn rtl_try_enter_critical_section(call: &mut Call) -> Result<Outcome, Failur
 
 pub fn rtl_leave_critical_section(call: &mut Call) -> Result<Outcome, Failure> {
     let section = call.argument_u32(0);
-    let recursion = call.memory.read_u32(section + RECURSION_COUNT)?;
-    let lock_count = call.memory.read_u32(section + LOCK_COUNT)?;
-    let recursion = recursion.saturating_sub(1);
-    call.memory
-        .write_u32(section + RECURSION_COUNT, recursion)?;
-    call.memory
-        .write_u32(section + LOCK_COUNT, lock_count.wrapping_sub(1))?;
-    if recursion == 0 {
-        call.memory.write_u32(section + OWNING_THREAD, 0)?;
-        call.memory.write_u32(section + LOCK_COUNT, FREE)?;
-        // One waiter may take it now. The leaving thread ends its quantum: on the console the
-        // waiter runs on another hardware thread at once, here the leaver would take the section
-        // again first (Fable II's loader lost it to the render thread's every frame)
-        if call.kernel.section_waiters.contains_key(&section) {
-            objects::set_signal_state(call.memory, section, 1)?;
-            return Ok(Outcome::Yield(0));
-        }
+    if leave_section_uncontended(call.memory, section)? {
+        return Ok(Outcome::Return(0));
     }
-    Ok(Outcome::Return(0))
+    // Handed to a waiter: the lock count stays. The leaving thread ends its quantum: on the
+    // console the waiter runs on another hardware thread at once
+    call.memory.write_u32(section + RECURSION_COUNT, 0)?;
+    call.memory.write_u32(section + OWNING_THREAD, 0)?;
+    objects::set_signal_state(call.memory, section, 1)?;
+    Ok(Outcome::Yield(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECTION: u32 = 0x1000;
+    const COUNTER: u32 = 0x1040;
+    const THREADS: u32 = 4;
+    const ROUNDS: u32 = 20_000;
+
+    fn memory() -> GuestMemory {
+        let mut memory = GuestMemory::new();
+        memory.map(0, 0x10000).unwrap();
+        initialize_section(&mut memory, SECTION, 0).unwrap();
+        memory
+    }
+
+    #[test]
+    fn enters_recursively_and_frees_on_the_last_leave() {
+        let mut memory = memory();
+        assert!(try_enter_section(&mut memory, SECTION, 1).unwrap());
+        assert!(try_enter_section(&mut memory, SECTION, 1).unwrap());
+        assert!(!try_enter_section(&mut memory, SECTION, 2).unwrap());
+        assert_eq!(memory.read_u32(SECTION + LOCK_COUNT).unwrap(), 1);
+        assert!(leave_section_uncontended(&mut memory, SECTION).unwrap());
+        assert!(!try_enter_section(&mut memory, SECTION, 2).unwrap());
+        assert!(leave_section_uncontended(&mut memory, SECTION).unwrap());
+        assert_eq!(memory.read_u32(SECTION + LOCK_COUNT).unwrap(), FREE);
+        assert!(try_enter_section(&mut memory, SECTION, 2).unwrap());
+    }
+
+    #[test]
+    fn a_waiter_keeps_the_last_leave_from_freeing_the_section() {
+        let mut memory = memory();
+        assert!(try_enter_section(&mut memory, SECTION, 1).unwrap());
+        assert!(!register_waiter(&mut memory, SECTION, 2).unwrap());
+        assert!(!leave_section_uncontended(&mut memory, SECTION).unwrap());
+        assert_eq!(memory.read_u32(SECTION + OWNING_THREAD).unwrap(), 1);
+        assert_eq!(memory.read_u32(SECTION + LOCK_COUNT).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_free_section_goes_to_the_thread_registering_as_waiter() {
+        let mut memory = memory();
+        assert!(register_waiter(&mut memory, SECTION, 2).unwrap());
+        assert_eq!(memory.read_u32(SECTION + OWNING_THREAD).unwrap(), 2);
+        assert_eq!(memory.read_u32(SECTION + LOCK_COUNT).unwrap(), 0);
+    }
+
+    #[test]
+    fn threads_exclude_each_other() {
+        let mut memory = memory();
+        std::thread::scope(|scope| {
+            for thread in 1..=THREADS {
+                let mut view = memory.view();
+                scope.spawn(move || {
+                    for _ in 0..ROUNDS {
+                        while !try_enter_section(&mut view, SECTION, thread).unwrap() {
+                            std::hint::spin_loop();
+                        }
+                        let count = view.read_u32(COUNTER).unwrap();
+                        view.write_u32(COUNTER, count + 1).unwrap();
+                        assert!(leave_section_uncontended(&mut view, SECTION).unwrap());
+                    }
+                });
+            }
+        });
+        assert_eq!(memory.read_u32(COUNTER).unwrap(), THREADS * ROUNDS);
+    }
 }

@@ -209,13 +209,10 @@ fn open(
             code
         }
     };
-    call.kernel
-        .files
-        .log
-        .push(format!(
-            "open {name:?} -> {code:08X} at {:.2} s",
-            call.kernel.clock.elapsed_nanos() as f64 / 1e9
-        ));
+    call.kernel.files.log.push(format!(
+        "open {name:?} -> {code:08X} at {:.2} s",
+        call.kernel.clock.elapsed_nanos() as f64 / 1e9
+    ));
     Ok(Outcome::Return(code as u64))
 }
 
@@ -252,14 +249,60 @@ fn open_file<'a>(call: &'a mut Call, handle: u32) -> Option<&'a mut OpenFile> {
     call.kernel.files.open.get_mut(&object)
 }
 
+/// Bytes each FILE_SEGMENT_ELEMENT of NtReadFileScatter receives (a page)
+const SCATTER_SEGMENT_BYTES: usize = 0x1000;
+/// FILE_SEGMENT_ELEMENT: a 64-bit pointer (PVOID64), the address in its low word
+const SEGMENT_ELEMENT_BYTES: u32 = 8;
+
+/// Where a read's bytes go
+#[derive(Clone, Copy)]
+pub enum ReadTarget {
+    /// NtReadFile: one buffer
+    Buffer(u32),
+    /// NtReadFileScatter: a FILE_SEGMENT_ELEMENT array, a page per element
+    Segments(u32),
+}
+
+/// A validated file read whose blocking storage I/O can execute outside the kernel lock.
+pub struct PreparedRead {
+    pub storage: std::sync::Arc<dyn frey_formats::storage::ReadAt>,
+    pub position: u64,
+    pub count: usize,
+    pub target: ReadTarget,
+    pub io_status: u32,
+    pub event: u32,
+    pub pending: bool,
+}
+
 /// NtReadFile(handle, event, APC routine, APC context, io status, buffer, length,
 /// PLARGE_INTEGER offset)
 pub fn nt_read_file(call: &mut Call) -> Result<Outcome, Failure> {
+    let buffer = call.argument_u32(5);
+    read_file(call, ReadTarget::Buffer(buffer))
+}
+
+/// NtReadFileScatter(handle, event, APC routine, APC context, io status, FILE_SEGMENT_ELEMENT
+/// array, length, PLARGE_INTEGER offset): NtReadFile into pages listed one per element
+pub fn nt_read_file_scatter(call: &mut Call) -> Result<Outcome, Failure> {
+    let segments = call.argument_u32(5);
+    // The element layout is Win32 ReadFileScatter's (an analogue: not documented for the
+    // console)
+    call.kernel.note_once(
+        "NtReadFileScatter: 4 KiB per element, the address in its low word (assumed as on Win32)",
+    );
+    read_file(call, ReadTarget::Segments(segments))
+}
+
+/// Validates arguments and advances file state under the kernel lock, returning either a
+/// `PreparedRead` ready for lock-free I/O or an immediate `Outcome` (invalid handle / EOF).
+pub fn prepare_read_file(
+    call: &mut Call,
+    target: ReadTarget,
+) -> Result<Result<PreparedRead, Outcome>, Failure> {
     let handle = call.argument_u32(0);
     let event = call.argument_u32(1);
     let routine = call.argument_u32(2);
     let io_status = call.argument_u32(4);
-    let buffer = call.argument_u32(5);
     let length = call.argument_u32(6);
     let offset_pointer = call.argument_u32(7);
     // A completion routine runs as a user APC at the thread's next alertable wait (the read
@@ -267,7 +310,11 @@ pub fn nt_read_file(call: &mut Call) -> Result<Outcome, Failure> {
     if routine != 0 {
         let thread = call.current_thread();
         let context = call.argument_u32(3);
-        call.kernel.user_apcs.entry(thread).or_default().push_back([routine, context, io_status]);
+        call.kernel
+            .user_apcs
+            .entry(thread)
+            .or_default()
+            .push_back([routine, context, io_status]);
     }
     let offset = if offset_pointer != 0 {
         Some(call.memory.read_u64(offset_pointer)?)
@@ -276,15 +323,23 @@ pub fn nt_read_file(call: &mut Call) -> Result<Outcome, Failure> {
     };
     // The calling code (file log: who reads, Forza Horizon 2's streaming)
     const LOGGED_FRAMES: usize = 8;
-    let callers: Vec<String> = call.backtrace(LOGGED_FRAMES).iter().map(|a| format!("{a:08X}")).collect();
+    let callers: Vec<String> = call
+        .backtrace(LOGGED_FRAMES)
+        .iter()
+        .map(|a| format!("{a:08X}"))
+        .collect();
     let kthread = call.current_thread();
-    let thread = call.kernel.scheduler.by_kthread(kthread).map_or(0, |thread| thread.block.id);
+    let thread = call
+        .kernel
+        .scheduler
+        .by_kthread(kthread)
+        .map_or(0, |thread| thread.block.id);
     let seconds = call.kernel.clock.elapsed_nanos() as f64 / 1e9;
     let Some(file) = open_file(call, handle) else {
-        return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
+        return Ok(Err(Outcome::Return(status::INVALID_HANDLE as u64)));
     };
     let Node::File(storage) = &file.node else {
-        return Ok(Outcome::Return(status::INVALID_DEVICE_REQUEST as u64));
+        return Ok(Err(Outcome::Return(status::INVALID_DEVICE_REQUEST as u64)));
     };
     let storage = storage.clone();
     let pending = file.asynchronous && (event != 0 || routine != 0);
@@ -301,26 +356,73 @@ pub fn nt_read_file(call: &mut Call) -> Result<Outcome, Failure> {
     call.kernel.files.log.push(note);
     if count == 0 && length > 0 {
         call.write_io_status(io_status, status::END_OF_FILE, 0)?;
-        return Ok(Outcome::Return(status::END_OF_FILE as u64));
+        return Ok(Err(Outcome::Return(status::END_OF_FILE as u64)));
     }
-    let mut bytes = vec![0; count];
-    storage
-        .read_at(position, &mut bytes)
+    Ok(Ok(PreparedRead {
+        storage,
+        position,
+        count,
+        target,
+        io_status,
+        event,
+        pending,
+    }))
+}
+
+/// Executes the blocking storage read and writes guest memory + IO_STATUS_BLOCK without
+/// needing the kernel lock.
+pub fn execute_prepared_read(
+    read: &PreparedRead,
+    memory: &mut crate::memory::GuestMemory,
+) -> Result<(), Failure> {
+    let mut bytes = vec![0; read.count];
+    read.storage
+        .read_at(read.position, &mut bytes)
         .map_err(|error| Failure::Unsupported(format!("disc read failed: {error}")))?;
-    call.memory.write_bytes(buffer, &bytes)?;
-    call.write_io_status(io_status, status::SUCCESS, count as u32)?;
-    if event != 0 {
-        if let Some(object) = call.kernel.handles.object(event) {
-            crate::kernel::objects::set_signal_state(call.memory, object, 1)?;
+    match read.target {
+        ReadTarget::Buffer(buffer) => memory.write_bytes(buffer, &bytes)?,
+        ReadTarget::Segments(array) => {
+            for (index, page) in bytes.chunks(SCATTER_SEGMENT_BYTES).enumerate() {
+                let element = array + SEGMENT_ELEMENT_BYTES * index as u32;
+                let address = memory.read_u32(element + 4)?;
+                memory.write_bytes(address, page)?;
+            }
+        }
+    }
+    if read.io_status != 0 {
+        memory.write_u32(read.io_status + IO_STATUS, status::SUCCESS)?;
+        memory.write_u32(read.io_status + IO_INFORMATION, read.count as u32)?;
+    }
+    Ok(())
+}
+
+/// Signals the optional completion event (under the kernel lock) and returns the NT status.
+pub fn finish_prepared_read(
+    read: &PreparedRead,
+    memory: &mut crate::memory::GuestMemory,
+    handles: &crate::kernel::handles::Handles,
+) -> Result<Outcome, Failure> {
+    if read.event != 0 {
+        if let Some(object) = handles.object(read.event) {
+            crate::kernel::objects::set_signal_state(memory, object, 1)?;
         }
     }
     // An asynchronous read reports pending although done (event set, io status written):
     // titles count on it, Forza Horizon 2 reissues a read whose ReadFile returns TRUE without
     // moving on (82DFCFF0) and spun on one textures.zip block
-    if pending {
+    if read.pending {
         return Ok(Outcome::Return(status::PENDING as u64));
     }
     Ok(Outcome::Return(status::SUCCESS as u64))
+}
+
+fn read_file(call: &mut Call, target: ReadTarget) -> Result<Outcome, Failure> {
+    let prepared = match prepare_read_file(call, target)? {
+        Ok(prepared) => prepared,
+        Err(outcome) => return Ok(outcome),
+    };
+    execute_prepared_read(&prepared, call.memory)?;
+    finish_prepared_read(&prepared, call.memory, &call.kernel.handles)
 }
 
 /// NtFlushBuffersFile(handle, io status): writes reach their package at once, nothing waits
@@ -346,7 +448,11 @@ pub fn nt_write_file(call: &mut Call) -> Result<Outcome, Failure> {
     if routine != 0 {
         let thread = call.current_thread();
         let context = call.argument_u32(3);
-        call.kernel.user_apcs.entry(thread).or_default().push_back([routine, context, io_status]);
+        call.kernel
+            .user_apcs
+            .entry(thread)
+            .or_default()
+            .push_back([routine, context, io_status]);
     }
     let offset = if offset_pointer != 0 {
         Some(call.memory.read_u64(offset_pointer)?)
@@ -445,8 +551,9 @@ pub fn nt_query_information_file(call: &mut Call) -> Result<Outcome, Failure> {
         // Unknown classes fail as the kernel's own would (Fable II's CRT asks class 26 for
         // 4 bytes and takes -1 on failure); noted once each
         other => {
-            call.kernel
-                .note_once(&format!("NtQueryInformationFile: class {other} unknown, failed"));
+            call.kernel.note_once(&format!(
+                "NtQueryInformationFile: class {other} unknown, failed"
+            ));
             return Ok(Outcome::Return(status::INVALID_INFO_CLASS as u64));
         }
     };
@@ -472,7 +579,9 @@ pub fn nt_set_information_file(call: &mut Call) -> Result<Outcome, Failure> {
         },
         // Packages grow as they are written: nothing to set aside (Forza Horizon 2 saves)
         FILE_ALLOCATION_INFORMATION if file.writable.is_some() => {}
-        FILE_ALLOCATION_INFORMATION => return Ok(Outcome::Return(status::MEDIA_WRITE_PROTECTED as u64)),
+        FILE_ALLOCATION_INFORMATION => {
+            return Ok(Outcome::Return(status::MEDIA_WRITE_PROTECTED as u64))
+        }
         // Deleted at once rather than at the close (open handles keep the data)
         FILE_DISPOSITION_INFORMATION => match &file.content {
             Some(package) if value >> 56 != 0 => {
@@ -519,7 +628,8 @@ pub fn nt_query_full_attributes_file(call: &mut Call) -> Result<Outcome, Failure
 /// FscSetCacheElementCount(partition, count): the file system cache's size. Files are read
 /// from the host without a guest-side cache, so the request is accepted (STATUS_SUCCESS).
 pub fn fsc_set_cache_element_count(call: &mut Call) -> Result<Outcome, Failure> {
-    call.kernel.note_once("FscSetCacheElementCount: accepted, no file system cache");
+    call.kernel
+        .note_once("FscSetCacheElementCount: accepted, no file system cache");
     Ok(Outcome::Return(status::SUCCESS as u64))
 }
 
@@ -584,7 +694,10 @@ pub fn nt_query_volume_information_file(call: &mut Call) -> Result<Outcome, Fail
             bytes.extend_from_slice(&0u32.to_be_bytes());
         }
         FILE_FS_ATTRIBUTE_INFORMATION => {
-            let name: Vec<u8> = file_system.encode_utf16().flat_map(u16::to_be_bytes).collect();
+            let name: Vec<u8> = file_system
+                .encode_utf16()
+                .flat_map(u16::to_be_bytes)
+                .collect();
             bytes.extend_from_slice(&0u32.to_be_bytes());
             bytes.extend_from_slice(&max_component.to_be_bytes());
             bytes.extend_from_slice(&(name.len() as u32).to_be_bytes());
@@ -597,7 +710,11 @@ pub fn nt_query_volume_information_file(call: &mut Call) -> Result<Outcome, Fail
             bytes.extend_from_slice(&SECTORS_PER_UNIT.to_be_bytes());
             bytes.extend_from_slice(&BYTES_PER_SECTOR.to_be_bytes());
         }
-        other => return Err(Failure::Unsupported(format!("volume information class {other}"))),
+        other => {
+            return Err(Failure::Unsupported(format!(
+                "volume information class {other}"
+            )))
+        }
     }
     let written = bytes.len().min(length as usize);
     call.memory.write_bytes(out, &bytes[..written])?;
@@ -634,7 +751,11 @@ pub fn nt_query_directory_file(call: &mut Call) -> Result<Outcome, Failure> {
         call.argument_u32(7),
     );
     let restart = call.stack_argument(8)? != 0;
-    let mask = if mask_at != 0 { strings::read_ansi(call, mask_at)? } else { b"*".to_vec() };
+    let mask = if mask_at != 0 {
+        strings::read_ansi(call, mask_at)?
+    } else {
+        b"*".to_vec()
+    };
     let mask = if mask.is_empty() { b"*".to_vec() } else { mask };
     let Some(file) = open_file(call, handle) else {
         return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
@@ -651,7 +772,11 @@ pub fn nt_query_directory_file(call: &mut Call) -> Result<Outcome, Failure> {
         .find(|(_, entry)| matches_mask(entry.name.as_bytes(), &mask));
     let Some((index, entry)) = found else {
         file.enumeration = entries.len();
-        let result = if first { status::NO_SUCH_FILE } else { status::NO_MORE_FILES };
+        let result = if first {
+            status::NO_SUCH_FILE
+        } else {
+            status::NO_MORE_FILES
+        };
         call.write_io_status(io_status, result, 0)?;
         return Ok(Outcome::Return(result as u64));
     };
@@ -662,13 +787,20 @@ pub fn nt_query_directory_file(call: &mut Call) -> Result<Outcome, Failure> {
         call.write_io_status(io_status, status::BUFFER_OVERFLOW, 0)?;
         return Ok(Outcome::Return(status::BUFFER_OVERFLOW as u64));
     }
-    call.memory.write_bytes(out, &[0; DIRECTORY_INFORMATION_NAME as usize])?;
+    call.memory
+        .write_bytes(out, &[0; DIRECTORY_INFORMATION_NAME as usize])?;
     call.memory.write_u64(out + 0x28, size)?;
-    call.memory.write_u64(out + 0x30, size.next_multiple_of(ALLOCATION_UNIT))?;
-    let attributes = if directory { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL };
+    call.memory
+        .write_u64(out + 0x30, size.next_multiple_of(ALLOCATION_UNIT))?;
+    let attributes = if directory {
+        FILE_ATTRIBUTE_DIRECTORY
+    } else {
+        FILE_ATTRIBUTE_NORMAL
+    };
     call.memory.write_u32(out + 0x38, attributes)?;
     call.memory.write_u32(out + 0x3C, name.len() as u32)?;
-    call.memory.write_bytes(out + DIRECTORY_INFORMATION_NAME, name.as_bytes())?;
+    call.memory
+        .write_bytes(out + DIRECTORY_INFORMATION_NAME, name.as_bytes())?;
     call.write_io_status(io_status, status::SUCCESS, needed)?;
     Ok(Outcome::Return(status::SUCCESS as u64))
 }

@@ -30,7 +30,13 @@ impl Hash {
 }
 
 const SHA1: Hash = Hash {
-    initial: &[0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0],
+    initial: &[
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ],
     compress: |words, block| {
         let mut state: [u32; 5] = words.try_into().expect("five words");
         sha1::compress(&mut state, &[GenericArray::clone_from_slice(block)]);
@@ -40,7 +46,14 @@ const SHA1: Hash = Hash {
 
 const SHA256: Hash = Hash {
     initial: &[
-        0x6A09_E667, 0xBB67_AE85, 0x3C6E_F372, 0xA54F_F53A, 0x510E_527F, 0x9B05_688C, 0x1F83_D9AB, 0x5BE0_CD19,
+        0x6A09_E667,
+        0xBB67_AE85,
+        0x3C6E_F372,
+        0xA54F_F53A,
+        0x510E_527F,
+        0x9B05_688C,
+        0x1F83_D9AB,
+        0x5BE0_CD19,
     ],
     compress: |words, block| {
         let mut state: [u32; 8] = words.try_into().expect("eight words");
@@ -50,6 +63,35 @@ const SHA256: Hash = Hash {
 };
 
 /// XeCryptShaInit(state)
+/// SHA-1 of up to three byte runs one after another (empty or null ones skipped)
+fn sha1_of(parts: &[&[u8]]) -> [u8; 20] {
+    use sha1::Digest;
+    let mut hasher = sha1::Sha1::new();
+    for part in parts {
+        hasher.update(part);
+    }
+    hasher.finalize().into()
+}
+
+/// XeCryptSha(input 1, length 1, input 2, length 2, input 3, length 3, out, out length): the
+/// SHA-1 of the three inputs together, its first `out length` bytes (at most 20) written
+pub fn xe_crypt_sha(call: &mut Call) -> Result<Outcome, Failure> {
+    let mut parts = Vec::new();
+    for index in 0..3 {
+        let (address, length) = (call.argument_u32(2 * index), call.argument_u32(2 * index + 1));
+        let mut bytes = vec![0u8; if address == 0 { 0 } else { length as usize }];
+        for (offset, byte) in bytes.iter_mut().enumerate() {
+            *byte = call.memory.read_u8(address + offset as u32)?;
+        }
+        parts.push(bytes);
+    }
+    let digest = sha1_of(&parts.iter().map(Vec::as_slice).collect::<Vec<_>>());
+    let (out, out_length) = (call.argument_u32(6), call.argument_u32(7));
+    let written = (out_length as usize).min(digest.len());
+    call.memory.write_bytes(out, &digest[..written])?;
+    Ok(Outcome::Return(0))
+}
+
 pub fn xe_crypt_sha_init(call: &mut Call) -> Result<Outcome, Failure> {
     init(call, &SHA1)
 }
@@ -94,7 +136,8 @@ pub fn xe_keys_obscure_key(call: &mut Call) -> Result<Outcome, Failure> {
         *byte ^= mask;
     }
     call.memory.write_bytes(output, &key)?;
-    call.kernel.note_once("XeKeysObscureKey: hidden under a fixed console key");
+    call.kernel
+        .note_once("XeKeysObscureKey: hidden under a fixed console key");
     Ok(Outcome::Return(0))
 }
 
@@ -104,8 +147,16 @@ pub fn xe_keys_obscure_key(call: &mut Call) -> Result<Outcome, Failure> {
 /// of 16)
 pub fn xe_keys_aes_cbc_using_key(call: &mut Call) -> Result<Outcome, Failure> {
     use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
-    let (key_at, input, length) = (call.argument_u32(0), call.argument_u32(1), call.argument_u32(2));
-    let (output, feed, encrypt) = (call.argument_u32(3), call.argument_u32(4), call.argument_u32(5) != 0);
+    let (key_at, input, length) = (
+        call.argument_u32(0),
+        call.argument_u32(1),
+        call.argument_u32(2),
+    );
+    let (output, feed, encrypt) = (
+        call.argument_u32(3),
+        call.argument_u32(4),
+        call.argument_u32(5) != 0,
+    );
     if length % KEY_BYTES != 0 {
         return Err(Failure::Unsupported(format!("AES-CBC of {length} bytes")));
     }
@@ -122,13 +173,19 @@ pub fn xe_keys_aes_cbc_using_key(call: &mut Call) -> Result<Outcome, Failure> {
     for block in data.chunks_exact_mut(KEY_BYTES as usize) {
         let mut array = GenericArray::clone_from_slice(block);
         if encrypt {
-            array.iter_mut().zip(chain).for_each(|(byte, previous)| *byte ^= previous);
+            array
+                .iter_mut()
+                .zip(chain)
+                .for_each(|(byte, previous)| *byte ^= previous);
             cipher.encrypt_block(&mut array);
             chain.copy_from_slice(&array);
         } else {
             let ciphertext: [u8; KEY_BYTES as usize] = array.into();
             cipher.decrypt_block(&mut array);
-            array.iter_mut().zip(chain).for_each(|(byte, previous)| *byte ^= previous);
+            array
+                .iter_mut()
+                .zip(chain)
+                .for_each(|(byte, previous)| *byte ^= previous);
             chain = ciphertext;
         }
         block.copy_from_slice(&array);
@@ -146,7 +203,11 @@ fn init(call: &mut Call, hash: &Hash) -> Result<Outcome, Failure> {
 }
 
 fn update_call(call: &mut Call, hash: &Hash) -> Result<Outcome, Failure> {
-    let (state, data, size) = (call.argument_u32(0), call.argument_u32(1), call.argument_u32(2));
+    let (state, data, size) = (
+        call.argument_u32(0),
+        call.argument_u32(1),
+        call.argument_u32(2),
+    );
     let mut input = vec![0u8; size as usize];
     call.memory.read(data, &mut input)?;
     update(call.memory, hash, state, &input)?;
@@ -154,9 +215,14 @@ fn update_call(call: &mut Call, hash: &Hash) -> Result<Outcome, Failure> {
 }
 
 fn final_call(call: &mut Call, hash: &Hash) -> Result<Outcome, Failure> {
-    let (state, out, out_size) = (call.argument_u32(0), call.argument_u32(1), call.argument_u32(2));
+    let (state, out, out_size) = (
+        call.argument_u32(0),
+        call.argument_u32(1),
+        call.argument_u32(2),
+    );
     let digest = finish(call.memory, hash, state)?;
-    call.memory.write_bytes(out, &digest[..out_size.min(hash.digest_bytes()) as usize])?;
+    call.memory
+        .write_bytes(out, &digest[..out_size.min(hash.digest_bytes()) as usize])?;
     Ok(Outcome::Return(0))
 }
 
@@ -164,12 +230,19 @@ fn final_call(call: &mut Call, hash: &Hash) -> Result<Outcome, Failure> {
 fn finish(memory: &mut GuestMemory, hash: &Hash, state: u32) -> Result<Vec<u8>, Failure> {
     let count = memory.read_u32(state + STATE_COUNT)?;
     let used = count as usize % BLOCK;
-    let padding = if used < BLOCK - 8 { BLOCK - 8 - used } else { 2 * BLOCK - 8 - used };
+    let padding = if used < BLOCK - 8 {
+        BLOCK - 8 - used
+    } else {
+        2 * BLOCK - 8 - used
+    };
     let mut tail = vec![0u8; padding];
     tail[0] = 0x80;
     tail.extend_from_slice(&(u64::from(count) * 8).to_be_bytes());
     update(memory, hash, state, &tail)?;
-    Ok(read_words(memory, hash, state)?.iter().flat_map(|word| word.to_be_bytes()).collect())
+    Ok(read_words(memory, hash, state)?
+        .iter()
+        .flat_map(|word| word.to_be_bytes())
+        .collect())
 }
 
 /// Adds `input` to the hash at `state`: fills the block buffer, compresses whole blocks
@@ -219,16 +292,42 @@ mod tests {
         for part in parts {
             update(&mut memory, hash, STATE, part).unwrap();
         }
-        finish(&mut memory, hash, STATE).unwrap().iter().map(|byte| format!("{byte:02x}")).collect()
+        finish(&mut memory, hash, STATE)
+            .unwrap()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
     }
 
     #[test]
     fn digests_match_fips_vectors() {
         let message = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
         let (head, tail) = message.split_at(10);
-        assert_eq!(digest(&SHA256, &[b"abc"]), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-        assert_eq!(digest(&SHA256, &[head, tail]), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
-        assert_eq!(digest(&SHA1, &[b"abc"]), "a9993e364706816aba3e25717850c26c9cd0d89d");
-        assert_eq!(digest(&SHA1, &[head, tail]), "84983e441c3bd26ebaae4aa1f95129e5e54670f1");
+        assert_eq!(
+            digest(&SHA256, &[b"abc"]),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            digest(&SHA256, &[head, tail]),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(
+            digest(&SHA1, &[b"abc"]),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(
+            digest(&SHA1, &[head, tail]),
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+        );
+    }
+
+    #[test]
+    fn one_shot_sha_joins_its_inputs() {
+        let hex = |bytes: [u8; 20]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let message = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        let (head, rest) = message.split_at(10);
+        let (middle, tail) = rest.split_at(20);
+        assert_eq!(hex(sha1_of(&[head, middle, tail])), "84983e441c3bd26ebaae4aa1f95129e5e54670f1");
+        assert_eq!(hex(sha1_of(&[b"abc", b"", b""])), "a9993e364706816aba3e25717850c26c9cd0d89d");
     }
 }

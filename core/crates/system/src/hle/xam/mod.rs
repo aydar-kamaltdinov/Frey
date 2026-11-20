@@ -1,5 +1,7 @@
 //! xam.xex: system services of the dashboard library, one module per area.
 
+#[cfg(test)]
+mod batch_tests;
 mod content;
 mod heap;
 mod input;
@@ -8,6 +10,7 @@ mod messages;
 mod net;
 mod notify;
 mod overlapped;
+mod task;
 mod ui;
 mod user;
 mod video;
@@ -23,7 +26,10 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ("XMsgStartIORequest", messages::x_msg_start_io_request),
     ("XMsgStartIORequestEx", messages::x_msg_start_io_request_ex),
     ("XMsgCancelIORequest", messages::x_msg_cancel_io_request),
-    ("XamSessionCreateHandle", messages::xam_session_create_handle),
+    (
+        "XamSessionCreateHandle",
+        messages::xam_session_create_handle,
+    ),
     ("XMsgInProcessCall", messages::x_msg_in_process_call),
     ("XMsgSendMessage", messages::x_msg_send_message),
     ("XGetVideoMode", video::x_get_video_mode),
@@ -31,10 +37,16 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ("XGetGameRegion", video::x_get_game_region),
     ("XGetLanguage", video::x_get_language),
     ("XamGetLocale", video::xam_get_locale),
-    ("XamGetActiveDashAppInfo", video::xam_get_active_dash_app_info),
+    (
+        "XamGetActiveDashAppInfo",
+        video::xam_get_active_dash_app_info,
+    ),
     ("XamGetLocaleEx", video::xam_get_locale),
     ("XNotifyPositionUI", notify::x_notify_position_ui),
-    ("XamUserWriteProfileSettings", user::xam_user_write_profile_settings),
+    (
+        "XamUserWriteProfileSettings",
+        user::xam_user_write_profile_settings,
+    ),
     ("XamGetSystemVersion", loader::xam_get_system_version),
     ("XamAlloc", heap::xam_alloc),
     ("XamFree", heap::xam_free),
@@ -47,8 +59,14 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ("NetDll_WSAStartup", net::wsa_startup),
     ("NetDll_WSACleanup", net::net_cleanup),
     ("NetDll_XNetGetTitleXnAddr", net::xnet_get_title_xn_addr),
-    ("NetDll_XNetGetEthernetLinkStatus", net::xnet_get_ethernet_link_status),
-    ("NetDll_XNetXnAddrToMachineId", net::xnet_xn_addr_to_machine_id),
+    (
+        "NetDll_XNetGetEthernetLinkStatus",
+        net::xnet_get_ethernet_link_status,
+    ),
+    (
+        "NetDll_XNetXnAddrToMachineId",
+        net::xnet_xn_addr_to_machine_id,
+    ),
     ("XNetLogonGetTitleID", net::xnet_logon_get_title_id),
     ("NetDll_socket", net::socket),
     ("NetDll_closesocket", net::closesocket),
@@ -67,6 +85,22 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ("NetDll_recvfrom", net::socket_call),
     ("NetDll_send", net::socket_call),
     ("NetDll_sendto", net::socket_call),
+    ("NetDll_WSARecv", net::socket_call),
+    ("NetDll_WSARecvFrom", net::socket_call),
+    ("NetDll_WSASend", net::socket_call),
+    ("NetDll_WSASendTo", net::socket_call),
+    ("NetDll_WSAGetOverlappedResult", net::wsa_get_overlapped_result),
+    ("NetDll___WSAFDIsSet", net::wsa_fd_is_set),
+    ("NetDll_inet_addr", net::inet_addr),
+    ("NetDll_XNetRegisterKey", net::xnet_refused),
+    ("NetDll_XNetXnAddrToInAddr", net::xnet_refused),
+    ("NetDll_XNetInAddrToXnAddr", net::xnet_refused),
+    ("NetDll_XNetConnect", net::xnet_refused),
+    ("NetDll_XNetQosListen", net::xnet_refused),
+    ("NetDll_XNetQosRelease", net::xnet_undone),
+    ("NetDll_XNetUnregisterKey", net::xnet_undone),
+    ("NetDll_XNetUnregisterInAddr", net::xnet_undone),
+    ("NetDll_XNetGetConnectStatus", net::xnet_get_connect_status),
     ("NetDll_WSAGetLastError", net::wsa_get_last_error),
     ("NetDll_WSASetLastError", net::wsa_set_last_error),
     (
@@ -90,7 +124,10 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ),
     ("XamUserGetName", user::xam_user_get_name),
     ("XamUserGetSigninInfo", user::xam_user_get_signin_info),
-    ("XamUserReadProfileSettings", user::xam_user_read_profile_settings),
+    (
+        "XamUserReadProfileSettings",
+        user::xam_user_read_profile_settings,
+    ),
     (
         "XamContentCreateEnumerator",
         content::xam_content_create_enumerator,
@@ -143,12 +180,18 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ),
     ("XamInputGetKeystroke", input::xam_input_get_keystroke),
     ("XamInputGetKeystrokeEx", input::xam_input_get_keystroke),
-    ("XamVoiceIsActiveProcess", input::xam_voice_is_active_process),
+    (
+        "XamVoiceIsActiveProcess",
+        input::xam_voice_is_active_process,
+    ),
     ("XamVoiceCreate", input::xam_voice_create),
     ("XamNuiGetDeviceStatus", input::xam_nui_get_device_status),
     ("XamNuiCameraElevationGetAngle", input::xam_nui_unavailable),
     ("XamNuiCameraElevationSetAngle", input::xam_nui_unavailable),
-    ("XamNuiCameraElevationStopMovement", input::xam_nui_unavailable),
+    (
+        "XamNuiCameraElevationStopMovement",
+        input::xam_nui_unavailable,
+    ),
     ("XamNuiCameraRememberFloor", input::xam_nui_unavailable),
     ("XamNuiCameraTiltGetStatus", input::xam_nui_unavailable),
     ("XamNuiCameraTiltReportStatus", input::xam_nui_unavailable),
@@ -158,6 +201,25 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ("XamUserNuiGetEnrollmentIndex", input::xam_nui_unavailable),
     ("XamUserNuiGetUserIndex", input::xam_nui_unavailable),
     ("XamShowMessageBoxUI", ui::xam_show_message_box_ui),
+    // The Ex form adds a trailing argument (a completion callback, unused here)
+    ("XamShowMessageBoxUIEx", ui::xam_show_message_box_ui),
+    ("XamShowKeyboardUI", ui::xam_show_keyboard_ui),
+    ("XamShowGamerCardUIForXUID", ui::xam_show_closed_at_once),
+    ("XamShowAchievementsUI", ui::xam_show_closed_at_once),
+    ("XamShowMarketplaceUI", ui::xam_show_closed_at_once),
+    ("XamShowDirtyDiscErrorUI", ui::xam_show_dirty_disc_error_ui),
+    ("XamUserAreUsersFriends", ui::xam_user_are_users_friends),
+    ("XamReadTileToTexture", ui::xam_read_tile_to_texture),
+    ("XamParseGamerTileKey", ui::xam_parse_gamer_tile_key),
+    ("XamLoaderTerminateTitle", loader::xam_loader_terminate_title),
+    ("XamLoaderLaunchTitle", loader::xam_loader_launch_title),
+    ("XamTaskSchedule", task::xam_task_schedule),
+    ("XamGetOverlappedResult", overlapped::xam_get_overlapped_result),
+    ("XMsgCompleteIORequest", overlapped::x_msg_complete_io_request),
+    ("XamSessionRefObjByHandle", net::xam_session_ref_obj_by_handle),
+    ("XamVoiceHeadsetPresent", input::xam_voice_headset_present),
+    ("XamVoiceClose", input::xam_voice_nothing),
+    ("XamVoiceSubmitPacket", input::xam_voice_nothing),
     ("XamXStudioRequest", messages::xam_xstudio_request),
     ("XamShowSigninUI", ui::xam_show_signin_ui),
     (

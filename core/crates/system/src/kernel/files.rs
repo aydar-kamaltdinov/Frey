@@ -9,7 +9,7 @@
 //! guest threads run on host threads, reads must leave the kernel lock. With the single-threaded
 //! scheduler of stage 5 they are synchronous.
 
-use std::collections::HashMap;
+use frey_gpu::fast_hash::FastMap as HashMap;
 use std::sync::Arc;
 
 use frey_formats::storage::ReadAt;
@@ -129,6 +129,13 @@ impl FileSystem {
             .unwrap_or(&link)
             .to_string();
         self.links.insert(link, normalize(target));
+    }
+
+    /// Drops the link `link` (ObDeleteSymbolicLink)
+    pub fn remove_link(&mut self, link: &str) {
+        let link = normalize(link);
+        let link = link.strip_prefix(DOS_DEVICES_PREFIX).unwrap_or(&link);
+        self.links.remove(link);
     }
 
     /// Resolves an absolute guest path (device prefix included).

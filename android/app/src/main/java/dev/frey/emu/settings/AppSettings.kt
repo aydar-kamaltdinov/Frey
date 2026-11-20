@@ -17,13 +17,19 @@ class AppSettings(context: Context) {
         get() = prefs.getBoolean(SHOW_REPORT, false)
         set(value) = prefs.edit { putBoolean(SHOW_REPORT, value) }
 
-    /** The installed Vulkan driver games render with ([DriverStore] id); null: the system's. */
+    /** The installed Vulkan driver games render with ([Drivers] id); null or empty: the system's. */
     var vulkanDriver: String?
         get() = prefs.getString(VULKAN_DRIVER, null)
         set(value) = prefs.edit { putString(VULKAN_DRIVER, value) }
 
+    /** Turnip's own flags (`TU_DEBUG`, comma separated, e.g. `gmem,nolrz`), set before a chosen driver loads. */
+    var tuDebug: String
+        get() = prefs.getString(TU_DEBUG, "").orEmpty()
+        set(value) = prefs.edit { putString(TU_DEBUG, value) }
+
     private companion object {
         const val PREFERENCES = "settings"
+        const val TU_DEBUG = "tu_debug"
         const val VULKAN_DRIVER = "vulkan_driver"
         const val SHOW_FPS = "show_fps"
         const val SHOW_REPORT = "show_report"

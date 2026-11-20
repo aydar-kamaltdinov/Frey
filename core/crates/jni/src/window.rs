@@ -160,9 +160,9 @@ impl Pacer {
     }
 
     fn period(&self) -> Duration {
-        let refreshes = self
-            .average
-            .map_or(1.0, |average| (average / REFRESH.as_secs_f64()).round().max(1.0));
+        let refreshes = self.average.map_or(1.0, |average| {
+            (average / REFRESH.as_secs_f64()).round().max(1.0)
+        });
         REFRESH.mul_f64(refreshes)
     }
 }
@@ -190,8 +190,7 @@ impl Display {
                 loop {
                     let frame = {
                         let (lock, ready) = &*shared;
-                        let mut mailbox =
-                            lock.lock().unwrap_or_else(|poison| poison.into_inner());
+                        let mut mailbox = lock.lock().unwrap_or_else(|poison| poison.into_inner());
                         loop {
                             if mailbox.stop {
                                 return;

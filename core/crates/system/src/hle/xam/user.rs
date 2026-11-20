@@ -95,7 +95,8 @@ pub fn xam_user_get_device_context(call: &mut Call) -> Result<Outcome, Failure> 
     if out != 0 {
         call.memory.write_u32(out, 0)?;
     }
-    call.kernel.note_once("XamUserGetDeviceContext: no device reported (context 0)");
+    call.kernel
+        .note_once("XamUserGetDeviceContext: no device reported (context 0)");
     Ok(Outcome::Return(ERROR_SUCCESS))
 }
 
@@ -192,7 +193,8 @@ pub fn xam_user_read_profile_settings(call: &mut Call) -> Result<Outcome, Failur
 /// defaults); completes at once, through the overlapped block when one is given
 pub fn xam_user_write_profile_settings(call: &mut Call) -> Result<Outcome, Failure> {
     let overlapped = call.argument_u32(4);
-    call.kernel.note_once("XamUserWriteProfileSettings: accepted, profiles not stored");
+    call.kernel
+        .note_once("XamUserWriteProfileSettings: accepted, profiles not stored");
     if overlapped != 0 {
         complete_overlapped(call, overlapped, ERROR_SUCCESS as u32, 0)?;
         return Ok(Outcome::Return(ERROR_IO_PENDING));
@@ -203,12 +205,16 @@ pub fn xam_user_write_profile_settings(call: &mut Call) -> Result<Outcome, Failu
 /// XamUserGetOnlineCountryFromXUID(XUID) → country byte: the console's XConfig country (no
 /// online account; Fable II stores the low byte, 82CFAF34)
 pub fn xam_user_get_online_country_from_xuid(_call: &mut Call) -> Result<Outcome, Failure> {
-    Ok(Outcome::Return(crate::kernel::xconfig::COUNTRY_UNITED_STATES as u64))
+    Ok(Outcome::Return(
+        crate::kernel::xconfig::COUNTRY_UNITED_STATES as u64,
+    ))
 }
 
 /// XamUserGetOnlineLanguageFromXUID(XUID) → language: the console's XConfig language
 pub fn xam_user_get_online_language_from_xuid(_call: &mut Call) -> Result<Outcome, Failure> {
-    Ok(Outcome::Return(crate::kernel::xconfig::LANGUAGE_ENGLISH as u64))
+    Ok(Outcome::Return(
+        crate::kernel::xconfig::LANGUAGE_ENGLISH as u64,
+    ))
 }
 
 /// XamUserGetMembershipTierFromXUID(XUID) → tier byte: 0, an offline profile with no Live

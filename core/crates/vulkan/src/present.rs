@@ -117,7 +117,11 @@ impl Presenter {
         .ok()?;
         // SAFETY: our queue family and new surface
         let supported = unsafe {
-            surfaces.get_physical_device_surface_support(device.physical, device.queue_family, surface)
+            surfaces.get_physical_device_surface_support(
+                device.physical,
+                device.queue_family,
+                surface,
+            )
         };
         if supported != Ok(true) {
             // SAFETY: nothing uses it yet
@@ -139,7 +143,15 @@ impl Presenter {
             rotated: false,
             dropped: 0,
         };
-        presenter.remake(device, vk::Extent2D { width: 1280, height: 720 }).then_some(presenter)
+        presenter
+            .remake(
+                device,
+                vk::Extent2D {
+                    width: 1280,
+                    height: 720,
+                },
+            )
+            .then_some(presenter)
     }
 
     /// (Re)makes the swapchain for the window's current size (`fallback`: when it has none).
@@ -213,7 +225,9 @@ impl Presenter {
                     .image_color_space(format.color_space)
                     .image_extent(extent)
                     .image_array_layers(1)
-                    .image_usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT)
+                    .image_usage(
+                        vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                    )
                     .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
                     .pre_transform(transform)
                     .composite_alpha(alpha)
@@ -229,10 +243,16 @@ impl Presenter {
                 self.swapchains.destroy_swapchain(old, None);
             }
             self.swapchain = swapchain;
-            self.images = self.swapchains.get_swapchain_images(swapchain).unwrap_or_default();
+            self.images = self
+                .swapchains
+                .get_swapchain_images(swapchain)
+                .unwrap_or_default();
             self.extent = extent;
             while self.rendered.len() < self.images.len() {
-                match device.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) {
+                match device
+                    .device
+                    .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+                {
                     Ok(semaphore) => self.rendered.push(semaphore),
                     Err(_) => return false,
                 }
@@ -250,7 +270,12 @@ impl Presenter {
         let acquired = match self.spare.pop() {
             Some(semaphore) => semaphore,
             // SAFETY: object creation with a valid info
-            None => unsafe { device.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }.ok()?,
+            None => unsafe {
+                device
+                    .device
+                    .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+            }
+            .ok()?,
         };
         // SAFETY: our swapchain; timeout 0 never waits
         let result = unsafe {

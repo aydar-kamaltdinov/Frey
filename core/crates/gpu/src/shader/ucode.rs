@@ -494,7 +494,11 @@ impl Fetch {
     /// Filters set by the instruction: mag, min, mip (each 0 point, 1 linear, 2 base map,
     /// 3 the fetch constant's)
     pub fn texture_filters(self) -> [u32; 3] {
-        [self.0.bits(32 + 12, 2), self.0.bits(32 + 14, 2), self.0.bits(32 + 16, 2)]
+        [
+            self.0.bits(32 + 12, 2),
+            self.0.bits(32 + 14, 2),
+            self.0.bits(32 + 16, 2),
+        ]
     }
     /// Sample location: true at the pixel center, false at the centroid
     pub fn texture_sample_center(self) -> bool {

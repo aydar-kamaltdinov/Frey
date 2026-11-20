@@ -38,7 +38,7 @@ pub(crate) fn clear_depth(bits: u32, floating: bool) -> f32 {
 }
 
 /// The stencil byte of the packed colour
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum Stencil {
     /// The draw wrote none: the colour's low byte (blue) is left as it is
     Kept,
@@ -48,6 +48,8 @@ pub enum Stencil {
     Image,
 }
 
+/// Handles only: copied into the recording thread's commands (`recorder`)
+#[derive(Clone, Copy)]
 pub struct DepthColorPipeline {
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
@@ -81,15 +83,24 @@ impl DepthColorPipeline {
                 None,
             )?;
             let set_layouts = [set_layout];
-            let ranges = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::FRAGMENT).size(PUSH_BYTES)];
+            let ranges = [vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+                .size(PUSH_BYTES)];
             let layout = device.create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts).push_constant_ranges(&ranges),
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&set_layouts)
+                    .push_constant_ranges(&ranges),
                 None,
             )?;
             let (vertex_words, fragment_words) = (words(VERTEX_SPIRV), words(FRAGMENT_SPIRV));
-            let vertex = device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&vertex_words), None)?;
-            let fragment =
-                device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&fragment_words), None)?;
+            let vertex = device.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(&vertex_words),
+                None,
+            )?;
+            let fragment = device.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(&fragment_words),
+                None,
+            )?;
             let stages = [
                 vk::PipelineShaderStageCreateInfo::default()
                     .stage(vk::ShaderStageFlags::VERTEX)
@@ -101,28 +112,36 @@ impl DepthColorPipeline {
                     .name(c"main"),
             ];
             let formats = [TARGET_FORMAT];
-            let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
+            let mut rendering =
+                vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
             let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
-            let assembly =
-                vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-            let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+            let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+                .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            let viewport = vk::PipelineViewportStateCreateInfo::default()
+                .viewport_count(1)
+                .scissor_count(1);
             let raster = vk::PipelineRasterizationStateCreateInfo::default()
                 .polygon_mode(vk::PolygonMode::FILL)
                 .cull_mode(vk::CullModeFlags::NONE)
                 .line_width(1.0);
-            let multisample =
-                vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+                .rasterization_samples(vk::SampleCountFlags::TYPE_1);
             let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-            let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+            let dynamic =
+                vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
             let depth = vk::PipelineDepthStencilStateCreateInfo::default();
             let masks = [
                 vk::ColorComponentFlags::RGBA,
-                vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::A,
+                vk::ColorComponentFlags::R
+                    | vk::ColorComponentFlags::G
+                    | vk::ColorComponentFlags::A,
             ];
             let mut pipelines = [vk::Pipeline::null(); 2];
             for (pipeline, mask) in pipelines.iter_mut().zip(masks) {
-                let attachments = [vk::PipelineColorBlendAttachmentState::default().color_write_mask(mask)];
-                let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
+                let attachments =
+                    [vk::PipelineColorBlendAttachmentState::default().color_write_mask(mask)];
+                let blend =
+                    vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
                 let info = vk::GraphicsPipelineCreateInfo::default()
                     .stages(&stages)
                     .vertex_input_state(&vertex_input)
@@ -151,7 +170,12 @@ impl DepthColorPipeline {
                     .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
                 None,
             )?;
-            Ok(Self { set_layout, layout, pipelines, sampler })
+            Ok(Self {
+                set_layout,
+                layout,
+                pipelines,
+                sampler,
+            })
         }
     }
 
@@ -172,8 +196,11 @@ impl DepthColorPipeline {
         let layouts = [self.set_layout];
         // SAFETY: allocation from a pool of the caller's, then valid writes into the new set
         unsafe {
-            let set = device
-                .allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts))?[0];
+            let set = device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(pool)
+                    .set_layouts(&layouts),
+            )?[0];
             let info = |view: vk::ImageView| {
                 [vk::DescriptorImageInfo::default()
                     .sampler(self.sampler)
@@ -217,7 +244,13 @@ impl DepthColorPipeline {
             Stencil::Constant(value) => (self.pipelines[0], 1, value),
             Stencil::Image => (self.pipelines[0], 0, 0),
         };
-        let push = [delta[0] as u32, delta[1] as u32, use_constant, constant, floating_depth as u32];
+        let push = [
+            delta[0] as u32,
+            delta[1] as u32,
+            use_constant,
+            constant,
+            floating_depth as u32,
+        ];
         let push: Vec<u8> = push.iter().flat_map(|value| value.to_le_bytes()).collect();
         let attachments = [vk::RenderingAttachmentInfo::default()
             .image_view(target)
@@ -228,11 +261,27 @@ impl DepthColorPipeline {
         unsafe {
             device.cmd_begin_rendering(
                 command,
-                &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&attachments),
+                &vk::RenderingInfo::default()
+                    .render_area(area)
+                    .layer_count(1)
+                    .color_attachments(&attachments),
             );
             device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline);
-            device.cmd_bind_descriptor_sets(command, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[set], &[]);
-            device.cmd_push_constants(command, self.layout, vk::ShaderStageFlags::FRAGMENT, 0, &push);
+            device.cmd_bind_descriptor_sets(
+                command,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.layout,
+                0,
+                &[set],
+                &[],
+            );
+            device.cmd_push_constants(
+                command,
+                self.layout,
+                vk::ShaderStageFlags::FRAGMENT,
+                0,
+                &push,
+            );
             device.cmd_set_viewport(
                 command,
                 0,

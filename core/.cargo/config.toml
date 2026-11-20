@@ -5,3 +5,7 @@ rustflags = ["--cfg", "aes_armv8"]
 
 [target.aarch64-linux-android]
 rustflags = ["--cfg", "aes_armv8"]
+
+# Build output outside the repository (the repository holds code only)
+[build]
+target-dir = "../../frey-target/cargo"

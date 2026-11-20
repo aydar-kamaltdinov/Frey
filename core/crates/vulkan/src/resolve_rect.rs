@@ -14,6 +14,7 @@ use frey_gpu::shader::ucode::{cf_pair, Alu, CfOpcode, Fetch, Slot};
 const RECTANGLE_LIST: u32 = 8;
 const SOURCE_AUTO: u32 = 2;
 const FLOAT2: u32 = 37;
+const FLOAT3: u32 = 57;
 const EXPORT_POSITION: u32 = 62;
 const VECTOR_MAX: u32 = 2;
 const RETAIN_PREVIOUS: u32 = 50;
@@ -74,6 +75,156 @@ pub(crate) fn rectangle(bus: &mut dyn GpuBus, draw: &Draw<'_>) -> Result<[i32; 4
         }
     }
     bounds(vertices, center)
+}
+
+/// Screen-space rectangles a RECTLIST draw of any number of rectangles covers, exclusive
+/// pixel bounds [left, top, right, bottom] before the window offset, when its vertex shader
+/// exports a fetched float2 or float3 vertex unchanged as the position (other outputs may
+/// follow it). Fable II marks the borders of its 280×180 and 560×360 passes with two such
+/// rectangles in one depth-only draw (`VulkanRenderer::depth_as_color`).
+pub(crate) fn rectangles(bus: &mut dyn GpuBus, draw: &Draw<'_>) -> Result<Vec<[i32; 4]>, String> {
+    if draw.primitive() != RECTANGLE_LIST
+        || draw.count() == 0
+        || draw.count() % 3 != 0
+        || draw.source_select() != SOURCE_AUTO
+    {
+        return Err("rectangles: expected auto-indexed RECTLIST vertices".into());
+    }
+    let fetch = position_fetch(draw.vertex_shader)?;
+    let r = bus.registers();
+    if r.get(PA_CL_VTE_CNTL) & XY_SCREEN_SPACE == 0 {
+        return Err("rectangles: viewport-transformed positions are unsupported".into());
+    }
+    let base = FETCH_CONSTANTS + 2 * fetch.vertex_constant();
+    let (first, second) = (r.get(base), r.get(base + 1));
+    if first & 3 != 3 {
+        return Err("rectangles: invalid vertex fetch constant".into());
+    }
+    let start = r.get(VGT_INDX_OFFSET);
+    let center = if r.get(PA_SU_VTX_CNTL) & PIX_CENTER_OPENGL == 0 {
+        0.5
+    } else {
+        0.0
+    };
+    let address = physical_address(first & !3);
+    let words = (second >> 2) & 0xFF_FFFF;
+    let mut out = Vec::new();
+    for rectangle in 0..draw.count() / 3 {
+        let mut vertices = [[0.0; 2]; 3];
+        for (corner, xy) in vertices.iter_mut().enumerate() {
+            let vertex = rectangle * 3 + corner as u32;
+            let word = start
+                .checked_add(vertex)
+                .and_then(|index| index.checked_mul(fetch.vertex_stride()))
+                .and_then(|word| word.checked_add(fetch.vertex_offset()))
+                .filter(|&word| word.checked_add(2).is_some_and(|end| end <= words))
+                .ok_or("rectangles: vertex fetch outside its buffer")?;
+            let at = word
+                .checked_mul(4)
+                .and_then(|offset| address.checked_add(offset))
+                .filter(|&at| at <= frey_gpu::bus::PHYSICAL_MASK - 7)
+                .ok_or("rectangles: vertex address overflow")?;
+            let mut bytes = [0; 8];
+            bus.read_bytes(at, &mut bytes);
+            frey_gpu::compressed::swap_endian(&mut bytes, second & 3);
+            for (axis, value) in xy.iter_mut().enumerate() {
+                *value = f32::from_le_bytes(bytes[axis * 4..axis * 4 + 4].try_into().unwrap());
+            }
+        }
+        out.push(bounds(vertices, center)?);
+    }
+    Ok(out)
+}
+
+/// The vertex fetch whose register the shader exports unchanged as the position: x and y of a
+/// float2 or float3 vertex in the register's x and y
+fn position_fetch(words: &[u32]) -> Result<Fetch, String> {
+    let slots = slots(words);
+    let mut first_instruction = slots.len();
+    let mut instructions: Vec<(bool, Slot)> = Vec::new();
+    'clauses: for (index, slot) in slots.iter().enumerate() {
+        if index >= first_instruction {
+            break;
+        }
+        for clause in cf_pair(*slot) {
+            match clause.opcode() {
+                CfOpcode::Exec | CfOpcode::ExecEnd => {
+                    let address = clause.exec_address() as usize;
+                    let count = clause.exec_count() as usize;
+                    first_instruction = first_instruction.min(address);
+                    let body = slots
+                        .get(address..address + count)
+                        .ok_or("rectangles: truncated vertex shader")?;
+                    for (i, &instruction) in body.iter().enumerate() {
+                        instructions
+                            .push((clause.exec_sequence() & (1 << (2 * i)) != 0, instruction));
+                    }
+                    if clause.opcode().is_end() {
+                        break 'clauses;
+                    }
+                }
+                CfOpcode::Alloc | CfOpcode::Nop | CfOpcode::MarkVsFetchDone => {}
+                _ => return Err("rectangles: vertex shader control flow is unsupported".into()),
+            }
+        }
+    }
+    // The position export: MAX of one temporary with itself, unchanged
+    let register = instructions
+        .iter()
+        .filter(|(fetch, _)| !fetch)
+        .map(|&(_, slot)| Alu(slot))
+        .find(|alu| alu.export() && alu.vector_dest() == EXPORT_POSITION)
+        .ok_or("rectangles: no position export")
+        .and_then(|alu| {
+            let (a, b) = (alu.source(1), alu.source(2));
+            let unchanged = |o: &frey_gpu::shader::ucode::AluSource| {
+                o.temporary && o.channels() == [0, 1, 2, 3] && !o.negate && !o.absolute
+            };
+            if alu.vector_opcode() == VECTOR_MAX
+                && alu.vector_write_mask() & 3 == 3
+                && !alu.vector_clamp()
+                && !alu.vector_dest_relative()
+                && unchanged(&a)
+                && unchanged(&b)
+                && a.index == b.index
+            {
+                Ok(a.index)
+            } else {
+                Err("rectangles: position export transforms its register")
+            }
+        })?;
+    // Its fetch, before any ALU instruction writes that register
+    let mut found = None;
+    for &(is_fetch, slot) in &instructions {
+        if is_fetch {
+            let fetch = Fetch(slot);
+            if fetch.opcode() == 0 && fetch.dest_register() == register {
+                found = Some(fetch);
+            }
+        } else {
+            let alu = Alu(slot);
+            if alu.vector_dest() == EXPORT_POSITION && alu.export() {
+                break;
+            }
+            if !alu.export() && alu.vector_dest() == register && alu.vector_write_mask() & 3 != 0 {
+                return Err("rectangles: the position register is computed".into());
+            }
+        }
+    }
+    let fetch = found.ok_or("rectangles: no vertex fetch into the position register")?;
+    let swizzle = fetch.dest_swizzle();
+    if !matches!(fetch.vertex_format(), FLOAT2 | FLOAT3)
+        || fetch.source_register() != 0
+        || fetch.vertex_source_swizzle() != 0
+        || fetch.vertex_exponent_adjust() != 0
+        || fetch.vertex_stride() < 2
+        || fetch.predicate_select()
+        || swizzle & 7 != 0
+        || (swizzle >> 3) & 7 != 1
+    {
+        return Err("rectangles: position fetch is not a plain float2/float3".into());
+    }
+    Ok(fetch)
 }
 
 fn pass_through_fetch(words: &[u32]) -> Result<Fetch, String> {
@@ -294,5 +445,44 @@ mod tests {
             bus.registers.set(FETCH_CONSTANTS + 191, (14 << 2) | endian);
             assert!(rectangle(&mut bus, &draw).is_err());
         }
+    }
+
+    #[test]
+    fn rectangles_reads_every_rectangle_of_the_draw() {
+        // Two border rectangles in one draw, as Fable II marks its passes' bottom and right
+        // edges (its own coordinates; the shader is the homebrew pass-through above)
+        let draw = Draw {
+            opcode: 0x22,
+            initiator: (6 << 16) | (SOURCE_AUTO << 6) | RECTANGLE_LIST,
+            payload: &[],
+            vertex_shader: &SHADER,
+            pixel_shader: &[],
+            vertex_hash: 0,
+            pixel_hash: 0,
+        };
+        let mut bus = Bus {
+            memory: [0; 256],
+            registers: Registers::default(),
+        };
+        bus.registers.set(FETCH_CONSTANTS, 64 | 3);
+        bus.registers.set(FETCH_CONSTANTS + 1, 12 << 2);
+        bus.registers.set(PA_CL_VTE_CNTL, XY_SCREEN_SPACE);
+        let corners = [
+            [239.5f32, -0.5],
+            [279.5, -0.5],
+            [279.5, 179.5],
+            [-0.5, 175.5],
+            [239.5, 175.5],
+            [239.5, 179.5],
+        ];
+        for (index, xy) in corners.iter().enumerate() {
+            let bytes: Vec<_> = xy.iter().flat_map(|value| value.to_le_bytes()).collect();
+            let at = 64 + index * 8;
+            bus.memory[at..at + 8].copy_from_slice(&bytes);
+        }
+        assert_eq!(
+            rectangles(&mut bus, &draw).unwrap(),
+            vec![[240, 0, 280, 180], [0, 176, 240, 180]]
+        );
     }
 }

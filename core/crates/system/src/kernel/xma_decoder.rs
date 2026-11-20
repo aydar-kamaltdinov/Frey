@@ -14,7 +14,8 @@
 //!
 //! Output: big-endian 16-bit samples, channels interleaved. Loops are not applied yet.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
+use frey_gpu::fast_hash::FastMap as HashMap;
 
 use frey_cpu::memory::{Memory, MemoryFault};
 
@@ -41,6 +42,20 @@ struct Stream {
     channels: u32,
     rate: u32,
     pending: VecDeque<i16>,
+    /// The input ran out and the decoder was drained (`drain_at_end`); a new packet clears it
+    drained: bool,
+}
+
+/// What the decoder did, for the report
+#[derive(Default, Clone, Copy)]
+pub struct XmaCounts {
+    pub packets: u64,
+    /// Streams whose input ran out, drained then
+    pub drains: u64,
+    /// Samples the drains gave back (the last frames' tails, lost before)
+    pub drained_samples: u64,
+    /// Silence added to complete a last block
+    pub padded_samples: u64,
 }
 
 #[derive(Default)]
@@ -50,6 +65,7 @@ pub struct XmaDecoder {
     streams: HashMap<u32, Stream>,
     /// Packets that failed to decode (reported once each kind)
     pub errors: u64,
+    pub counts: XmaCounts,
 }
 
 impl XmaDecoder {
@@ -61,9 +77,14 @@ impl XmaDecoder {
             self.streams.remove(&number);
         }
         self.active.extend(std::mem::take(&mut memory.xma().kicked));
-        self.active.retain(|number| memory.xma().used.contains(number));
-        self.streams.retain(|number, _| memory.xma().used.contains(number));
-        let (lock, array) = { let xma = memory.xma(); (xma.lock, xma.array) };
+        self.active
+            .retain(|number| memory.xma().used.contains(number));
+        self.streams
+            .retain(|number, _| memory.xma().used.contains(number));
+        let (lock, array) = {
+            let xma = memory.xma();
+            (xma.lock, xma.array)
+        };
         if lock == 2 || array == 0 {
             return Ok(());
         }
@@ -94,7 +115,13 @@ impl XmaDecoder {
                 };
                 self.streams.insert(
                     number,
-                    Stream { decoder, channels, rate, pending: VecDeque::new() },
+                    Stream {
+                        decoder,
+                        channels,
+                        rate,
+                        pending: VecDeque::new(),
+                        drained: false,
+                    },
                 );
                 self.streams.get_mut(&number).expect("inserted")
             }
@@ -112,9 +139,34 @@ impl XmaDecoder {
         while output_valid {
             // Enough samples for a block: decode packets until there are
             while stream.pending.len() < block_samples {
-                if !next_packet(memory, &mut words, stream, &mut self.errors)? {
-                    break;
+                if next_packet(memory, &mut words, stream, &mut self.errors)? {
+                    self.counts.packets += 1;
+                    stream.drained = false;
+                    continue;
                 }
+                // The input ran out: the decoder's last frame tail comes out once, and the
+                // last block is completed with silence, so the stream's end reaches the ring
+                // (without it every voice line lost its last frame or so)
+                if !stream.drained {
+                    stream.drained = true;
+                    let tail: Vec<i16> = match stream.decoder.drain() {
+                        Ok(samples) => samples
+                            .iter()
+                            .map(|v| (v.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
+                            .collect(),
+                        Err(_) => Vec::new(),
+                    };
+                    self.counts.drains += 1;
+                    self.counts.drained_samples += tail.len() as u64;
+                    stream.pending.extend(tail);
+                    let partial = stream.pending.len() % block_samples;
+                    if partial != 0 {
+                        let padding = block_samples - partial;
+                        self.counts.padded_samples += padding as u64;
+                        stream.pending.extend(std::iter::repeat_n(0, padding));
+                    }
+                }
+                break;
             }
             if stream.pending.len() < block_samples {
                 break;
@@ -157,15 +209,18 @@ fn next_packet(
         let offset = words[2] & OFFSET_MASK;
         let packet = offset / PACKET_BITS;
         if valid && packet < packets {
-            let address = PHYSICAL_64K_BASE | ((words[5 + current] & PHYSICAL_MASK) + packet * PACKET_BYTES);
-            let mut data = vec![0u8; PACKET_BYTES as usize];
+            let address =
+                PHYSICAL_64K_BASE | ((words[5 + current] & PHYSICAL_MASK) + packet * PACKET_BYTES);
+            let mut data = [0u8; frey_xma::PACKET_BYTES];
             memory.read(address, &mut data)?;
             // Header byte 3: packets of other streams to skip after this one
             let skip = data[3] as u32;
             match stream.decoder.decode(&data) {
-                Ok(samples) => stream
-                    .pending
-                    .extend(samples.iter().map(|v| (v.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)),
+                Ok(samples) => stream.pending.extend(
+                    samples
+                        .iter()
+                        .map(|v| (v.clamp(-1.0, 1.0) * i16::MAX as f32) as i16),
+                ),
                 Err(_) => *errors += 1,
             }
             let next = packet + 1 + skip;
@@ -181,7 +236,11 @@ fn next_packet(
         if words[0] & INPUT_VALID[other] == 0 {
             return Ok(false);
         }
-        words[4] = if other == 1 { words[4] | CURRENT_BUFFER } else { words[4] & !CURRENT_BUFFER };
+        words[4] = if other == 1 {
+            words[4] | CURRENT_BUFFER
+        } else {
+            words[4] & !CURRENT_BUFFER
+        };
         words[2] = (words[2] & !OFFSET_MASK) | PACKET_HEADER_BITS;
     }
     Ok(false)

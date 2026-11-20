@@ -31,17 +31,22 @@ const GAME_REGION: u32 = 0x00FF;
 
 /// XGetLanguage() -> the console's XConfig language
 pub fn x_get_language(_call: &mut Call) -> Result<Outcome, Failure> {
-    Ok(Outcome::Return(crate::kernel::xconfig::LANGUAGE_ENGLISH as u64))
+    Ok(Outcome::Return(
+        crate::kernel::xconfig::LANGUAGE_ENGLISH as u64,
+    ))
 }
 
 /// XamGetLocale() / XamGetLocaleEx() -> the console's locale (agrees with its XConfig country)
 pub fn xam_get_locale(_call: &mut Call) -> Result<Outcome, Failure> {
-    Ok(Outcome::Return(crate::kernel::xconfig::LOCALE_UNITED_STATES as u64))
+    Ok(Outcome::Return(
+        crate::kernel::xconfig::LOCALE_UNITED_STATES as u64,
+    ))
 }
 
 /// XGetGameRegion() -> the console's game region
 pub fn x_get_game_region(call: &mut Call) -> Result<Outcome, Failure> {
-    call.kernel.note_once("XGetGameRegion: reported 0x00FF (North America, assumed)");
+    call.kernel
+        .note_once("XGetGameRegion: reported 0x00FF (North America, assumed)");
     Ok(Outcome::Return(GAME_REGION as u64))
 }
 
@@ -52,7 +57,8 @@ const DASH_APP_INFO_BYTES: u32 = 16;
 pub fn xam_get_active_dash_app_info(call: &mut Call) -> Result<Outcome, Failure> {
     let out = call.argument_u32(0);
     if out != 0 {
-        call.memory.write_bytes(out, &[0; DASH_APP_INFO_BYTES as usize])?;
+        call.memory
+            .write_bytes(out, &[0; DASH_APP_INFO_BYTES as usize])?;
     }
     Ok(Outcome::Return(0))
 }

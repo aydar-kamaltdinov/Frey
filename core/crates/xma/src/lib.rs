@@ -11,6 +11,7 @@ const PACKET_OUTPUT_CAPACITY: usize = 64 * 512 * 2;
 extern "C" {
     fn frey_xma_open(channels: i32, sample_rate: i32) -> *mut c_void;
     fn frey_xma_decode(xma: *mut c_void, data: *const u8, size: i32, out: *mut f32, capacity: i32) -> i32;
+    fn frey_xma_drain(xma: *mut c_void, out: *mut f32, capacity: i32) -> i32;
     fn frey_xma_close(xma: *mut c_void);
 }
 
@@ -51,7 +52,23 @@ impl Decoder {
         if written < 0 {
             return Err(written);
         }
-        Ok(&self.output[..written as usize])
+        let count = (written as usize).min(self.output.len());
+        Ok(&self.output[..count])
+    }
+}
+
+impl Decoder {
+    /// The end of the stream: the samples the decoder still holds (the last frame's overlap),
+    /// then it is ready for a new stream
+    pub fn drain(&mut self) -> Result<&[f32], i32> {
+        // SAFETY: the output slice is valid for its length
+        let written =
+            unsafe { frey_xma_drain(self.handle, self.output.as_mut_ptr(), self.output.len() as i32) };
+        if written < 0 {
+            return Err(written);
+        }
+        let count = (written as usize).min(self.output.len());
+        Ok(&self.output[..count])
     }
 }
 

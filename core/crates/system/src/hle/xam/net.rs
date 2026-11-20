@@ -17,7 +17,9 @@ pub fn wsa_create_event(call: &mut Call) -> Result<Outcome, Failure> {
 /// WSACloseEvent(handle) → TRUE
 pub fn wsa_close_event(call: &mut Call) -> Result<Outcome, Failure> {
     let result = sync::nt_close(call)?;
-    Ok(Outcome::Return(matches!(result, Outcome::Return(code) if code == status::SUCCESS as u64) as u64))
+    Ok(Outcome::Return(
+        matches!(result, Outcome::Return(code) if code == status::SUCCESS as u64) as u64,
+    ))
 }
 
 /// WSAResetEvent(handle) → TRUE
@@ -63,7 +65,8 @@ pub fn wsa_startup(call: &mut Call) -> Result<Outcome, Failure> {
 pub fn xnet_get_title_xn_addr(call: &mut Call) -> Result<Outcome, Failure> {
     let address = call.argument_u32(1);
     if address != 0 {
-        call.memory.write_bytes(address, &[0; XNADDR_SIZE as usize])?;
+        call.memory
+            .write_bytes(address, &[0; XNADDR_SIZE as usize])?;
     }
     Ok(Outcome::Return(XNADDR_NONE as u64))
 }
@@ -146,7 +149,9 @@ pub fn select(_call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(0))
 }
 
-/// Socket traffic (connect, listen, accept, send, recv...) → SOCKET_ERROR, WSAENETDOWN
+/// Socket traffic (connect, listen, accept, send, recv, and the WSA forms with overlapped
+/// I/O: WSARecvFrom from Fable II, 82CFAB84) → SOCKET_ERROR, WSAENETDOWN: no network, and
+/// nothing pending, so no overlapped completion is owed
 pub fn socket_call(call: &mut Call) -> Result<Outcome, Failure> {
     call.kernel.network_error = WSAENETDOWN;
     Ok(Outcome::Return(SOCKET_ERROR))
@@ -156,10 +161,10 @@ pub fn socket_call(call: &mut Call) -> Result<Outcome, Failure> {
 /// the result with its session data, 82CFAF70; what the argument selects is unknown)
 pub fn xnet_logon_get_title_id(call: &mut Call) -> Result<Outcome, Failure> {
     let index = call.argument_u32(0);
-    call.kernel.note_once_keyed(
-        crate::kernel::NOTE_LOGON_TITLE_ID | index as u64,
-        || format!("XNetLogonGetTitleID({index}): answered the running title's id"),
-    );
+    call.kernel
+        .note_once_keyed(crate::kernel::NOTE_LOGON_TITLE_ID | index as u64, || {
+            format!("XNetLogonGetTitleID({index}): answered the running title's id")
+        });
     Ok(Outcome::Return(call.image.title_id as u64))
 }
 
@@ -167,7 +172,8 @@ pub fn xnet_logon_get_title_id(call: &mut Call) -> Result<Outcome, Failure> {
 /// (Forza Horizon 2 logs its "XTS Transport" failing offline, 82B37CA0); noted per HRESULT
 pub fn xam_lrc_log_error(call: &mut Call) -> Result<Outcome, Failure> {
     let result = call.argument_u32(2);
-    call.kernel.note_once(&format!("XamLrcLogError: HRESULT {result:08X}"));
+    call.kernel
+        .note_once(&format!("XamLrcLogError: HRESULT {result:08X}"));
     Ok(Outcome::Return(0))
 }
 
@@ -183,4 +189,62 @@ pub fn xnet_random(call: &mut Call) -> Result<Outcome, Failure> {
         call.memory.write_u8(buffer + offset, state as u8)?;
     }
     Ok(Outcome::Return(0))
+}
+
+// Secure network (XNet) and the rest of WinSock with no network: titles that made a socket
+// (`socket` answers with a handle since Forza Horizon 2) go on to these. Each answer is the
+// "network down" one and is noted once as an approximation.
+
+/// XNET_CONNECT_STATUS_LOST (XNetGetConnectStatus): the connection is gone
+const XNET_CONNECT_STATUS_LOST: u64 = 3;
+/// INADDR_NONE (inet_addr of no address)
+const INADDR_NONE: u64 = 0xFFFF_FFFF;
+
+fn no_network(call: &mut Call, name: &str, answer: u64) -> Result<Outcome, Failure> {
+    call.kernel
+        .note_once(&format!("{name}: no network, answered {answer:#x}"));
+    Ok(Outcome::Return(answer))
+}
+
+/// NetDll_WSAGetOverlappedResult(caller, socket, overlapped, bytes, wait, flags) → FALSE:
+/// nothing was pending (every transfer failed at once)
+pub fn wsa_get_overlapped_result(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel.network_error = WSAENETDOWN;
+    no_network(call, "NetDll_WSAGetOverlappedResult", 0)
+}
+
+/// NetDll___WSAFDIsSet(socket, set) → 0: no socket is ever ready (`select` answers 0)
+pub fn wsa_fd_is_set(call: &mut Call) -> Result<Outcome, Failure> {
+    no_network(call, "NetDll___WSAFDIsSet", 0)
+}
+
+/// NetDll_inet_addr(text) → INADDR_NONE
+pub fn inet_addr(call: &mut Call) -> Result<Outcome, Failure> {
+    no_network(call, "NetDll_inet_addr", INADDR_NONE)
+}
+
+/// XNet calls that set something up (register a key, translate addresses, connect, QoS)
+/// → WSAENETDOWN
+pub fn xnet_refused(call: &mut Call) -> Result<Outcome, Failure> {
+    no_network(call, "NetDll_XNet (register, translate, connect, QoS)", WSAENETDOWN as u64)
+}
+
+/// XNet calls that undo something (unregister a key or an address) → 0: nothing to undo
+pub fn xnet_undone(call: &mut Call) -> Result<Outcome, Failure> {
+    no_network(call, "NetDll_XNet (unregister)", 0)
+}
+
+/// NetDll_XNetGetConnectStatus(caller, address) → XNET_CONNECT_STATUS_LOST
+pub fn xnet_get_connect_status(call: &mut Call) -> Result<Outcome, Failure> {
+    no_network(call, "NetDll_XNetGetConnectStatus", XNET_CONNECT_STATUS_LOST)
+}
+
+/// XamSessionRefObjByHandle(handle, object*): no sessions exist without the network →
+/// STATUS_INVALID_HANDLE, nothing written
+pub fn xam_session_ref_obj_by_handle(call: &mut Call) -> Result<Outcome, Failure> {
+    no_network(
+        call,
+        "XamSessionRefObjByHandle",
+        crate::hle::status::INVALID_HANDLE as u64,
+    )
 }

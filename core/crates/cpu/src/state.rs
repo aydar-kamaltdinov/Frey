@@ -69,12 +69,29 @@ impl Xer {
 /// guest thread ran and no store-conditional succeeded since (`reservation_generation`),
 /// and memory still holds `value` at `address` (`Memory::compare_exchange`). The value alone
 /// let another thread's write of a different value and back (ABA) through.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// A plain layout (`size` 0: none) so generated code reads and writes it (`jit` lwarx/stwcx.).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
 pub struct Reservation {
     pub address: u32,
-    pub size: usize,
+    /// 4 (lwarx) or 8 (ldarx); 0: no reservation
+    pub size: u32,
     pub value: u64,
     pub generation: u64,
+}
+
+impl Reservation {
+    /// The reservation, leaving none (a store-conditional consumes it either way)
+    pub fn take(&mut self) -> Option<Reservation> {
+        let reservation = std::mem::take(self);
+        (reservation.size != 0).then_some(reservation)
+    }
+}
+
+/// The generation counter's address, for generated code (`jit` lwarx/stwcx.)
+pub fn reservation_generation_address() -> u64 {
+    &RESERVATION_GENERATION as *const std::sync::atomic::AtomicU64 as u64
 }
 
 /// Reservations made before the generation changed are lost: it advances when a
@@ -124,11 +141,19 @@ pub struct ThreadState {
     pub msr: u64,
     /// Address of the next instruction
     pub pc: u32,
-    pub reservation: Option<Reservation>,
+    pub reservation: Reservation,
     /// Time base, advanced by the system layer; read by mftb
     pub time_base: u64,
     pub retired_instructions: u64,
+    /// Spin-wait hints (`or r31,r31,r31`) generated code passed without leaving
+    /// (`Jit::count_yield_hints`); whoever runs the thread takes the count and charges each
+    /// `YIELD_HINT_COST` of its quantum
+    pub yield_hints: u64,
 }
+
+/// Instructions of the quantum a spin-wait hint (`or r31,r31,r31`) uses up: spin delays issue
+/// dozens in a row, so a hint costs part of the quantum rather than ending it
+pub const YIELD_HINT_COST: u64 = 512;
 
 impl Default for ThreadState {
     fn default() -> Self {
@@ -145,9 +170,10 @@ impl Default for ThreadState {
             vrsave: 0,
             msr: 0,
             pc: 0,
-            reservation: None,
+            reservation: Reservation::default(),
             time_base: 0,
             retired_instructions: 0,
+            yield_hints: 0,
         }
     }
 }

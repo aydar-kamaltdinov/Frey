@@ -1,6 +1,6 @@
 //! Kernel pool blocks (`hle::xboxkrnl::pool`).
 
-use std::collections::HashMap;
+use frey_gpu::fast_hash::FastMap as HashMap;
 
 #[derive(Default)]
 pub struct Pool {

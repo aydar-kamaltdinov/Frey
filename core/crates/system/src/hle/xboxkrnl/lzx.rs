@@ -25,7 +25,11 @@ pub fn ldi_create_decompression(call: &mut Call) -> Result<Outcome, Failure> {
     let (block_max, configuration) = (call.argument_u32(0), call.argument_u32(1));
     let (source_min, handle_out) = (call.argument_u32(4), call.argument_u32(5));
     let window = call.memory.read_u32(configuration)?;
-    let bytes = if window < LOG2_LIMIT { 1u32 << window } else { window };
+    let bytes = if window < LOG2_LIMIT {
+        1u32 << window
+    } else {
+        window
+    };
     let Ok(size) = frey_formats::xex::image::window(bytes) else {
         return Err(Failure::Unsupported(format!("LZX window {window:#x}")));
     };
@@ -42,7 +46,11 @@ pub fn ldi_create_decompression(call: &mut Call) -> Result<Outcome, Failure> {
 }
 
 pub fn ldi_decompress(call: &mut Call) -> Result<Outcome, Failure> {
-    let (handle, source, source_size) = (call.argument_u32(0), call.argument_u32(1), call.argument_u32(2));
+    let (handle, source, source_size) = (
+        call.argument_u32(0),
+        call.argument_u32(1),
+        call.argument_u32(2),
+    );
     let (destination, result) = (call.argument_u32(3), call.argument_u32(4));
     let wanted = call.memory.read_u32(result)?.min(FRAME_SIZE);
     let mut chunk = vec![0u8; source_size as usize];

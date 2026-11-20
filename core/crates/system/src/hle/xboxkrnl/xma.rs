@@ -18,7 +18,8 @@ pub fn xma_create_context(call: &mut Call) -> Result<Outcome, Failure> {
     };
     let physical = array + number * CONTEXT_SIZE;
     for offset in (0..CONTEXT_SIZE).step_by(4) {
-        call.memory.write_u32(PHYSICAL_64K_BASE | (physical + offset), 0)?;
+        call.memory
+            .write_u32(PHYSICAL_64K_BASE | (physical + offset), 0)?;
     }
     let context = PHYSICAL_64K_BASE | physical;
     call.kernel
@@ -56,9 +57,11 @@ fn with_context<T: Into<u64>>(
     call: &mut Call,
     change: impl FnOnce(&mut crate::kernel::audio::XmaContext) -> T,
 ) -> Result<Outcome, Failure> {
-    call.kernel.note_once_keyed(crate::kernel::NOTE_XMA_SILENT, || {
-        "XMA: decoding is silent (input consumed at once, the output ring filled with silence)".to_string()
-    });
+    call.kernel
+        .note_once_keyed(crate::kernel::NOTE_XMA_SILENT, || {
+            "XMA: decoding is silent (input consumed at once, the output ring filled with silence)"
+                .to_string()
+        });
     let context = call.argument_u32(0);
     let (result, silence) = match call.kernel.audio.contexts.get_mut(&context) {
         Some(state) => {

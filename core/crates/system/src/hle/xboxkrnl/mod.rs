@@ -1,29 +1,33 @@
 //! xboxkrnl.exe: the kernel's exports, one module per subsystem.
 
 pub(crate) mod critical_section;
+#[cfg(test)]
+mod batch_tests;
+mod debug;
+mod devices;
 mod crypt;
 mod dpc;
 mod errors;
 mod executable;
-mod files;
+pub(crate) mod files;
 mod irql;
 mod lzx;
 mod memory;
 mod physical;
 mod pool;
 mod printf;
-mod process;
+pub(super) mod process;
 mod rtl_memory;
+mod slist;
 mod statistics;
 mod strings;
-mod slist;
 pub(crate) mod sync;
 mod threads;
 mod time;
 mod timers;
 mod tls;
 mod video;
-mod xaudio;
+pub(crate) mod xaudio;
 mod xconfig;
 mod xma;
 
@@ -79,10 +83,42 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ("XexGetModuleHandle", executable::xex_get_module_handle),
     ("XexGetModuleSection", executable::xex_get_module_section),
     ("XexLoadImage", executable::xex_load_image),
-    ("XexGetProcedureAddress", executable::xex_get_procedure_address),
+    (
+        "XexGetProcedureAddress",
+        executable::xex_get_procedure_address,
+    ),
     ("XexUnloadImage", executable::xex_unload_image),
     ("XeKeysObscureKey", crypt::xe_keys_obscure_key),
     ("XeKeysAesCbcUsingKey", crypt::xe_keys_aes_cbc_using_key),
+    ("XeCryptSha", crypt::xe_crypt_sha),
+    ("KeBugCheck", debug::ke_bug_check),
+    ("KeBugCheckEx", debug::ke_bug_check_ex),
+    ("HalReturnToFirmware", debug::hal_return_to_firmware),
+    ("DbgPrint", debug::dbg_print),
+    ("DbgBreakPoint", debug::dbg_break_point),
+    ("KeLockL2", debug::ke_l2_lock),
+    ("KeUnlockL2", debug::ke_l2_lock),
+    ("RtlCaptureContext", debug::exception_machinery),
+    ("RtlUnwind", debug::exception_machinery),
+    ("__C_specific_handler", debug::exception_machinery),
+    ("ObCreateSymbolicLink", devices::ob_create_symbolic_link),
+    ("ObDeleteSymbolicLink", devices::ob_delete_symbolic_link),
+    ("ObReferenceObject", devices::ob_reference_object),
+    ("ObIsTitleObject", devices::ob_is_title_object),
+    ("IoCreateDevice", devices::io_create_device),
+    ("IoDeleteDevice", devices::io_nothing),
+    ("IoCompleteRequest", devices::io_nothing),
+    ("IoSetShareAccess", devices::io_nothing),
+    ("IoRemoveShareAccess", devices::io_nothing),
+    ("IoCheckShareAccess", devices::io_check_share_access),
+    ("IoInvalidDeviceRequest", devices::io_invalid_device_request),
+    ("StfsCreateDevice", devices::stfs_device),
+    ("StfsControlDevice", devices::stfs_device),
+    ("RtlCompareStringN", strings::rtl_compare_string_n),
+    ("RtlUpcaseUnicodeChar", strings::rtl_upcase_unicode_char),
+    ("NtProtectVirtualMemory", memory::nt_protect_virtual_memory),
+    ("NtQueueApcThread", threads::nt_queue_apc_thread),
+    ("RtlImageXexHeaderField", executable::rtl_image_xex_header_field),
     ("XeCryptShaInit", crypt::xe_crypt_sha_init),
     ("XeCryptShaUpdate", crypt::xe_crypt_sha_update),
     ("XeCryptShaFinal", crypt::xe_crypt_sha_final),
@@ -100,10 +136,17 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
         "ExRegisterTitleTerminateNotification",
         process::ex_register_title_terminate_notification,
     ),
-    ("FscSetCacheElementCount", files::fsc_set_cache_element_count),
-    ("NtQueryVolumeInformationFile", files::nt_query_volume_information_file),
+    (
+        "FscSetCacheElementCount",
+        files::fsc_set_cache_element_count,
+    ),
+    (
+        "NtQueryVolumeInformationFile",
+        files::nt_query_volume_information_file,
+    ),
     ("NtQueryDirectoryFile", files::nt_query_directory_file),
     ("NtFlushBuffersFile", files::nt_flush_buffers_file),
+    ("NtReadFileScatter", files::nt_read_file_scatter),
     ("RtlRaiseException", process::rtl_raise_exception),
     ("LDICreateDecompression", lzx::ldi_create_decompression),
     ("LDIDecompress", lzx::ldi_decompress),
@@ -113,6 +156,8 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ("_snprintf", printf::snprintf),
     ("vsprintf", printf::vsprintf),
     ("_vsnprintf", printf::vsnprintf),
+    ("vswprintf", printf::vswprintf),
+    ("_snwprintf", printf::snwprintf),
     ("PsCamDeviceRequest", process::ps_cam_device_request),
     ("EtxProducerRegister", process::etx_producer),
     ("EtxProducerUnregister", process::etx_producer),
@@ -120,18 +165,33 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ("EtxProducerLogV", process::etx_producer),
     ("RtlTimeToTimeFields", time::rtl_time_to_time_fields),
     ("RtlTimeFieldsToTime", time::rtl_time_fields_to_time),
-    ("InterlockedPushEntrySList", slist::interlocked_push_entry_s_list),
-    ("InterlockedPopEntrySList", slist::interlocked_pop_entry_s_list),
+    (
+        "InterlockedPushEntrySList",
+        slist::interlocked_push_entry_s_list,
+    ),
+    (
+        "InterlockedPopEntrySList",
+        slist::interlocked_pop_entry_s_list,
+    ),
     ("InterlockedFlushSList", slist::interlocked_flush_s_list),
-    ("RtlMultiByteToUnicodeN", strings::rtl_multi_byte_to_unicode_n),
-    ("RtlUnicodeToMultiByteN", strings::rtl_unicode_to_multi_byte_n),
+    (
+        "RtlMultiByteToUnicodeN",
+        strings::rtl_multi_byte_to_unicode_n,
+    ),
+    (
+        "RtlUnicodeToMultiByteN",
+        strings::rtl_unicode_to_multi_byte_n,
+    ),
     ("MmSetAddressProtect", memory::mm_set_address_protect),
     ("MmQueryAllocationSize", physical::mm_query_allocation_size),
     ("KeEnableFpuExceptions", threads::ke_enable_fpu_exceptions),
     ("ExTerminateThread", threads::ex_terminate_thread),
     ("MmCreateKernelStack", threads::mm_create_kernel_stack),
     ("MmDeleteKernelStack", threads::mm_delete_kernel_stack),
-    ("KeSetCurrentStackPointers", threads::ke_set_current_stack_pointers),
+    (
+        "KeSetCurrentStackPointers",
+        threads::ke_set_current_stack_pointers,
+    ),
     ("KeResumeThread", threads::ke_resume_thread),
     ("KeSuspendThread", threads::ke_suspend_thread),
     ("NtResumeThread", threads::nt_resume_thread),
@@ -223,10 +283,22 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ("XMAIsInputBuffer1Valid", xma::xma_is_input_buffer1_valid),
     ("XMASetOutputBufferValid", xma::xma_set_output_buffer_valid),
     ("XMAIsOutputBufferValid", xma::xma_is_output_buffer_valid),
-    ("XMAGetOutputBufferReadOffset", xma::xma_get_output_buffer_read_offset),
-    ("XMAGetOutputBufferWriteOffset", xma::xma_get_output_buffer_write_offset),
-    ("XMASetOutputBufferReadOffset", xma::xma_set_output_buffer_read_offset),
-    ("XMASetInputBufferReadOffset", xma::xma_set_input_buffer_read_offset),
+    (
+        "XMAGetOutputBufferReadOffset",
+        xma::xma_get_output_buffer_read_offset,
+    ),
+    (
+        "XMAGetOutputBufferWriteOffset",
+        xma::xma_get_output_buffer_write_offset,
+    ),
+    (
+        "XMASetOutputBufferReadOffset",
+        xma::xma_set_output_buffer_read_offset,
+    ),
+    (
+        "XMASetInputBufferReadOffset",
+        xma::xma_set_input_buffer_read_offset,
+    ),
     ("XMASetLoopData", xma::xma_set_loop_data),
     ("KeRaiseIrqlToDpcLevel", irql::ke_raise_irql_to_dpc_level),
     ("KfRaiseIrql", irql::kf_raise_irql),
@@ -253,10 +325,7 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
         "XAudioUnregisterRenderDriverClient",
         xaudio::x_audio_unregister_render_driver_client,
     ),
-    (
-        "XAudioGetSpeakerConfig",
-        xaudio::x_audio_get_speaker_config,
-    ),
+    ("XAudioGetSpeakerConfig", xaudio::x_audio_get_speaker_config),
     (
         "XAudioSubmitRenderDriverFrame",
         xaudio::x_audio_submit_render_driver_frame,
@@ -276,7 +345,10 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ("ExGetXConfigSetting", xconfig::ex_get_x_config_setting),
     ("ExAllocatePool", pool::ex_allocate_pool),
     ("ExAllocatePoolWithTag", pool::ex_allocate_pool_with_tag),
-    ("ExAllocatePoolTypeWithTag", pool::ex_allocate_pool_type_with_tag),
+    (
+        "ExAllocatePoolTypeWithTag",
+        pool::ex_allocate_pool_type_with_tag,
+    ),
     ("ExFreePool", pool::ex_free_pool),
     ("ExQueryPoolBlockSize", pool::ex_query_pool_block_size),
     ("VdInitializeEngines", video::vd_initialize_engines),

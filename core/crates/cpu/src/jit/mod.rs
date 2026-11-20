@@ -41,11 +41,37 @@ pub struct Context<M: Memory> {
     scratch: [u64; 2],
     /// The fastmem base (`FastTables::fastmem`), null without
     fastmem: *mut u8,
+    /// `translate::LOOKUP_MULTIPLIER`, loaded into a register by fastmem blocks' prologue
+    /// (`translate::host::MULTIPLIER`)
+    lookup_multiplier: u64,
     state: *mut ThreadState,
     memory: *mut M,
     exit: Option<Exit>,
     /// Count interpreted instructions (`FREY_JIT_PROFILE=1`)
     profile: bool,
+    /// The run's call hook (`Jit::run_with_calls`): valid while `run_with_calls` runs
+    calls: Option<*mut CallHook<'static, M>>,
+}
+
+/// What a call hook did with an `sc` (`Jit::run_with_calls`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallAnswer {
+    /// Not made: the `sc` leaves guest code as `Exit::SystemCall`
+    NotHandled,
+    /// Made: guest code goes on after the `sc` without leaving
+    Continue,
+    /// Made, and the thread's quantum ends (`Exit::CallHandled`)
+    EndQuantum,
+    PollWait,
+}
+
+/// Makes a kernel call at its `sc` (thread state, memory, the `sc`'s address) when it can
+/// without leaving guest code; `state.pc` is past the `sc` when it is called
+pub type CallHook<'a, M> = dyn FnMut(&mut ThreadState, &mut M, u32) -> CallAnswer + 'a;
+
+/// `sc` (any level): primary opcode 17, bit 30 set
+fn is_system_call(word: u32) -> bool {
+    word & 0xFC00_0002 == 0x4400_0002
 }
 
 const _: () = {
@@ -80,6 +106,10 @@ const _: () = {
     assert!(
         std::mem::offset_of!(Context<crate::memory::FlatMemory>, fastmem)
             == translate::CONTEXT_FASTMEM as usize
+    );
+    assert!(
+        std::mem::offset_of!(Context<crate::memory::FlatMemory>, lookup_multiplier)
+            == translate::CONTEXT_LOOKUP_MULTIPLIER as usize
     );
 };
 
@@ -132,6 +162,32 @@ pub mod trace {
 
     /// Nanoseconds since the process's first call: one clock for every host thread's records
     /// (traces, watched writes, the workers' journal)
+    ///
+    /// On ARM64 the processor's own counter (CNTVCT_EL0, readable in user mode on Linux,
+    /// Android and macOS): no library call. The workers take several times a kernel call, and
+    /// the system clock for them was 4 % of all host time in Forza Horizon 2's level.
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    pub fn now_nanos() -> u64 {
+        /// (first count, nanoseconds a count in 32.32 fixed point: no division per reading)
+        static START: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+        let count = || {
+            let value: u64;
+            // SAFETY: reads a counter register user mode may read; no memory, no flags
+            unsafe { std::arch::asm!("mrs {}, cntvct_el0", out(reg) value, options(nomem, nostack, preserves_flags)) };
+            value
+        };
+        let &(first, frequency) = START.get_or_init(|| {
+            let frequency: u64;
+            // SAFETY: as above, the counter's frequency register
+            unsafe { std::arch::asm!("mrs {}, cntfrq_el0", out(reg) frequency, options(nomem, nostack, preserves_flags)) };
+            (count(), ((1_000_000_000u128 << 32) / frequency.max(1) as u128) as u64)
+        });
+        let &(first, scale) = &(first, frequency);
+        ((count().wrapping_sub(first) as u128 * scale as u128) >> 32) as u64
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
     pub fn now_nanos() -> u64 {
         static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
         EPOCH.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
@@ -252,6 +308,24 @@ extern "C" fn fallback<M: Memory>(
     }
     if trace::traced(pc) {
         trace::note(pc, state);
+    }
+    // A kernel call the run's hook makes here: no exit from guest code, no return through the
+    // run loop and back into the block (~2.8 million calls a second in Fable II)
+    if let Some(hook) = context.calls.filter(|_| is_system_call(word as u32)) {
+        state.pc = pc.wrapping_add(4);
+        // SAFETY: `run_with_calls` set it from a live borrow for the duration of the run
+        let answer = unsafe { (*hook)(state, memory, pc) };
+        match answer {
+            CallAnswer::NotHandled => {}
+            CallAnswer::Continue => return HELPER_NEXT,
+            CallAnswer::EndQuantum | CallAnswer::PollWait => {
+                state.retired_instructions += index + 1;
+                context.exit = Some(Exit::CallHandled {
+                    poll: answer == CallAnswer::PollWait,
+                });
+                return HELPER_EXIT;
+            }
+        }
     }
     memory.note_instruction(pc, state.lr as u32);
     let epoch = memory.code_epoch();
@@ -409,13 +483,99 @@ pub struct Jit<M: Memory> {
     epoch: u64,
     statistics: JitStatistics,
     profile: bool,
+    /// Spin-wait hints are counted in `ThreadState::yield_hints` by generated code instead of
+    /// ending the run with `Exit::Yield` (`count_yield_hints`)
+    count_yield_hints: bool,
     /// Fastmem accesses of the generated code and their slow paths (the fault handler's)
     fault_sites: Box<crate::fastmem::FaultSites>,
+    /// Exits waiting for their target block: guest target → host addresses of the B to
+    /// point at it once translated (`translate::Translation::pending_links`); cleared with
+    /// the code memory
+    pending_links: std::collections::BTreeMap<u32, Vec<usize>>,
+    /// Exits pointed at their target later (report)
+    late_links: u64,
     /// Debugging (env `FREY_JIT_MAP=<file>`): a line per compiled block, "host address,
     /// bytes, guest pc, offset in <file>.code" in hex, and "flush" when the code memory was
     /// reused; the block's instructions go to <file>.code. Host profiler samples of generated
     /// code map back to guest code (and to the host instruction) through it
     map: Option<BlockMap>,
+}
+
+/// A translated block split for installing: the main path (`hot`, at `hot_base`) and the slow
+/// paths (`cold`, at `cold_base`), each followed by the veneers its conditional branches to
+/// the other part go through (B.cond / CBZ reach 1 MiB, B 128 MiB)
+struct Placed {
+    hot: Vec<u32>,
+    cold: Vec<u32>,
+    hot_base: u64,
+    cold_base: u64,
+    cold_start: usize,
+}
+
+impl Placed {
+    /// Where instruction `index` of the translation runs
+    fn address(&self, index: usize) -> u64 {
+        if index < self.cold_start {
+            self.hot_base + 4 * index as u64
+        } else {
+            self.cold_base + 4 * (index - self.cold_start) as u64
+        }
+    }
+}
+
+/// Splits `translation` at its `cold_start` for the code memory's two halves: branches between
+/// the parts pointed again (a B directly, B.cond / CBZ through a veneer B at the end of its
+/// part), jumps into other blocks pointed there
+fn place_split(translation: &translate::Translation, hot_base: u64, cold_base: u64) -> Placed {
+    let split = translation.cold_start;
+    let mut placed = Placed {
+        hot: translation.code[..split].to_vec(),
+        cold: translation.code[split..].to_vec(),
+        hot_base,
+        cold_base,
+        cold_start: split,
+    };
+    let encode = |kind: arm64::Branch, from: u64, to: u64| -> u32 {
+        kind.encode((to as i64 - from as i64) / 4)
+            .expect("branch between a block's parts out of range")
+    };
+    for &(at, target, kind) in &translation.branches {
+        if (at < split) == (target < split) {
+            continue;
+        }
+        let (from, to) = (placed.address(at), placed.address(target));
+        match kind {
+            arm64::Branch::Always => {
+                let word = encode(kind, from, to);
+                if at < split {
+                    placed.hot[at] = word;
+                } else {
+                    placed.cold[at - split] = word;
+                }
+            }
+            _ => {
+                // Through a veneer at the end of the branch's own part
+                let (part, base) = if at < split {
+                    (&mut placed.hot, hot_base)
+                } else {
+                    (&mut placed.cold, cold_base)
+                };
+                let veneer = base + 4 * part.len() as u64;
+                part.push(encode(arm64::Branch::Always, veneer, to));
+                let local = if at < split { at } else { at - split };
+                part[local] = encode(kind, from, veneer);
+            }
+        }
+    }
+    for &(at, target) in &translation.far_jumps {
+        let word = encode(arm64::Branch::Always, placed.address(at), target);
+        if at < split {
+            placed.hot[at] = word;
+        } else {
+            placed.cold[at - split] = word;
+        }
+    }
+    placed
 }
 
 /// `Jit::map`: the map file, the code file and how much code it holds
@@ -427,8 +587,16 @@ struct BlockMap {
 
 impl BlockMap {
     fn create(path: &str) -> Option<Self> {
+        // One map per JIT (parallel workers each have their own): <path>, <path>.1, ...
+        static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let number = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = if number == 0 {
+            path.to_string()
+        } else {
+            format!("{path}.{number}")
+        };
         Some(Self {
-            lines: std::fs::File::create(path).ok()?,
+            lines: std::fs::File::create(&path).ok()?,
             code: std::fs::File::create(format!("{path}.code")).ok()?,
             code_bytes: 0,
         })
@@ -465,6 +633,8 @@ impl<M: Memory> Jit<M> {
             .then(ExecMemory::new)
             .flatten();
         Self {
+            pending_links: Default::default(),
+            late_links: 0,
             interpreter: Interpreter::new(),
             code,
             blocks: (0..PAGE_COUNT).map(|_| None).collect(),
@@ -481,6 +651,7 @@ impl<M: Memory> Jit<M> {
             statistics: JitStatistics::default(),
             fault_sites: Default::default(),
             profile: std::env::var("FREY_JIT_PROFILE").is_ok_and(|value| value == "1"),
+            count_yield_hints: false,
             map: std::env::var("FREY_JIT_MAP")
                 .ok()
                 .and_then(|path| BlockMap::create(&path)),
@@ -520,6 +691,8 @@ impl<M: Memory> Jit<M> {
         for page in self.filled.drain(..) {
             self.blocks[page as usize] = None;
         }
+        // Waiting exits lived in the code being dropped
+        self.pending_links.clear();
         if let Some(code) = &mut self.code {
             code.clear();
         }
@@ -603,26 +776,61 @@ impl<M: Memory> Jit<M> {
                 helpers,
                 fast,
                 fastmem,
+                self.count_yield_hints,
                 &linked,
             )?;
-            let bytes = attempt.code.len() * arm64::INSTRUCTION_BYTES;
-            if self.code.as_ref()?.remaining() >= bytes {
+            // Room for both parts and a veneer per branch between them
+            let spare = attempt.branches.len() * arm64::INSTRUCTION_BYTES;
+            let hot = attempt.cold_start * arm64::INSTRUCTION_BYTES + spare;
+            let cold = (attempt.code.len() - attempt.cold_start) * arm64::INSTRUCTION_BYTES + spare;
+            let memory = self.code.as_ref()?;
+            if memory.remaining() >= hot && memory.cold_remaining() >= cold {
                 translation = Some(attempt);
                 break;
             }
             self.flush();
         }
         let translation = translation?;
+        let (hot_base, cold_base) = {
+            let code = self.code.as_ref()?;
+            (code.next_address(), code.next_cold_address())
+        };
+        let placed = place_split(&translation, hot_base, cold_base);
         let bytes = translation.code.len() * arm64::INSTRUCTION_BYTES;
         // The block stays inside its page: one mark covers it
         memory.watch_code(pc);
-        let entry = self.code.as_mut()?.append(&translation.code)?;
+        let entry = self.code.as_mut()?.append(&placed.hot)?;
+        debug_assert_eq!(entry as u64, hot_base);
+        let cold_entry = self.code.as_mut()?.append_cold(&placed.cold)?;
+        debug_assert_eq!(cold_entry as u64, cold_base);
         for &(access, resume) in &translation.fault_sites {
-            let at = |index: usize| entry as usize + index * arm64::INSTRUCTION_BYTES;
-            self.fault_sites.add(at(access), at(resume));
+            self.fault_sites
+                .add(placed.address(access) as usize, placed.address(resume) as usize);
+        }
+        // This block's exits to blocks not translated yet wait for them; exits that waited
+        // for this block jump into it now (past its prologue, as chained jumps do)
+        for &(at, target) in &translation.pending_links {
+            self.pending_links
+                .entry(target)
+                .or_default()
+                .push(placed.address(at) as usize);
+        }
+        if let Some(waiting) = self.pending_links.remove(&pc) {
+            let into = entry as u64 + u64::from(translate::PROLOGUE_BYTES);
+            for site in waiting {
+                if let Some(word) =
+                    arm64::Branch::Always.encode((into as i64 - site as i64) / 4)
+                {
+                    if let Some(code) = &mut self.code {
+                        code.patch_instruction(site as *const u8, word);
+                        self.late_links += 1;
+                    }
+                }
+            }
         }
         if let Some(map) = &mut self.map {
-            map.block(entry as usize, pc, &translation.code);
+            map.block(entry as usize, pc, &placed.hot);
+            map.block(cold_entry as usize, pc, &placed.cold);
         }
         self.statistics.blocks += 1;
         self.statistics.guest_instructions += translation.instructions as u64;
@@ -638,12 +846,36 @@ impl<M: Memory> Jit<M> {
 
     /// Runs up to `budget` instructions (a block may finish past it); returns how many retired
     /// and the exit, if any — as [`Interpreter::run`].
+    /// Generated code from now on counts spin-wait hints in `ThreadState::yield_hints` and
+    /// goes on, the budget of `run` reduced by `YIELD_HINT_COST` for each; the caller takes
+    /// the count and charges the same. Off, a hint ends the run with `Exit::Yield` (as the
+    /// interpreter always does). Set before the first run: blocks made earlier keep their way.
+    pub fn count_yield_hints(&mut self, on: bool) {
+        self.count_yield_hints = on;
+    }
+
     pub fn run(
         &mut self,
         state: &mut ThreadState,
         memory: &mut M,
         budget: u64,
     ) -> (u64, Option<Exit>) {
+        self.run_with_calls(state, memory, budget, None)
+    }
+
+    /// `run`, with kernel calls made by `calls` at their `sc` where it can (`CallHook`)
+    pub fn run_with_calls(
+        &mut self,
+        state: &mut ThreadState,
+        memory: &mut M,
+        budget: u64,
+        calls: Option<&mut CallHook<'_, M>>,
+    ) -> (u64, Option<Exit>) {
+        // SAFETY: only the lifetime is erased; the pointer is used by `fallback` during this
+        // call alone (contexts made below do not outlive it)
+        let calls: Option<*mut CallHook<'static, M>> = calls.map(|hook| unsafe {
+            std::mem::transmute::<*mut CallHook<'_, M>, *mut CallHook<'static, M>>(hook)
+        });
         crate::state::note_running_thread(state);
         if self.code.is_none() || interpreted_mode(state) {
             return self.interpreter.run(state, memory, budget);
@@ -661,9 +893,12 @@ impl<M: Memory> Jit<M> {
             crate::fastmem::set_active_sites(&*self.fault_sites);
         }
         let start = state.retired_instructions;
+        let hints_before = state.yield_hints;
         loop {
             let steps = state.retired_instructions - start;
-            if steps >= budget {
+            // Hints counted by generated code use up the budget too (`count_yield_hints`)
+            let hinted = (state.yield_hints - hints_before).saturating_mul(crate::state::YIELD_HINT_COST);
+            if steps.saturating_add(hinted) >= budget {
                 return (steps, None);
             }
             // Blocks are 32-bit, round-to-nearest code: an instruction that left that mode
@@ -704,14 +939,16 @@ impl<M: Memory> Jit<M> {
                 physical: tables.physical,
                 code_pages: tables.code_pages,
                 lookup: self.lookup.as_ptr(),
-                limit: start.saturating_add(budget),
+                limit: start.saturating_add(budget).saturating_sub(hinted),
                 stop_chaining: 0,
                 scratch: [0; 2],
                 fastmem: tables.fastmem,
+                lookup_multiplier: u64::from(translate::LOOKUP_MULTIPLIER),
                 state: state_pointer,
                 memory,
                 exit: None,
                 profile: self.profile,
+                calls,
             };
             // SAFETY: the block was generated for this state layout and memory type; the
             // context outlives the call and nothing else touches the state or memory meanwhile

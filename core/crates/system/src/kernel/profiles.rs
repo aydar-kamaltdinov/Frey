@@ -32,8 +32,13 @@ impl Profile {
         const FNV_PRIME: u64 = 0x0000_0100_0000_01B3;
         const XUID_BITS: u64 = 0x0FFF_FFFF_FFFF_FFFF;
         let gamertag: String = gamertag.chars().take(GAMERTAG_CAPACITY - 1).collect();
-        let hash = gamertag.bytes().fold(FNV_OFFSET, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME));
-        Self { xuid: OFFLINE_XUID_BASE | (hash & XUID_BITS), gamertag }
+        let hash = gamertag.bytes().fold(FNV_OFFSET, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME)
+        });
+        Self {
+            xuid: OFFLINE_XUID_BASE | (hash & XUID_BITS),
+            gamertag,
+        }
     }
 }
 
@@ -96,7 +101,9 @@ pub const DEFAULT_GAMERTAG: &str = "Frey";
 impl Default for Profiles {
     fn default() -> Self {
         // Debugging (env FREY_SIGNED_OUT): nobody signed in at start
-        let first = std::env::var_os("FREY_SIGNED_OUT").is_none().then(|| Profile::local(DEFAULT_GAMERTAG));
+        let first = std::env::var_os("FREY_SIGNED_OUT")
+            .is_none()
+            .then(|| Profile::local(DEFAULT_GAMERTAG));
         Self {
             signed_in: [first, None, None, None],
             signin: Arc::default(),
@@ -112,7 +119,9 @@ impl Profiles {
 
     /// Bit n set for each user index n signed in (XN_SYS_SIGNINCHANGED's parameter)
     pub fn signed_in_mask(&self) -> u32 {
-        (0..MAX_USERS).filter(|&index| self.signed_in[index].is_some()).fold(0, |mask, index| mask | 1 << index)
+        (0..MAX_USERS)
+            .filter(|&index| self.signed_in[index].is_some())
+            .fold(0, |mask, index| mask | 1 << index)
     }
 
     pub fn signin_state(&self, index: u32) -> u32 {

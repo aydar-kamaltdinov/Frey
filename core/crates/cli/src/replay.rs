@@ -110,7 +110,18 @@ fn main() -> ExitCode {
                         if listed.insert(hash) {
                             let _ = std::fs::create_dir_all(directory);
                             let path = format!("{directory}/{prefix}-{hash:016x}.txt");
-                            let _ = std::fs::write(&path, disassemble(words, stage));
+                            // The raw words too, in frey-run's FREY_DUMP_SHADERS layout (tests
+                            // translate shaders from such listings)
+                            let raw: String = words
+                                .chunks(3)
+                                .enumerate()
+                                .map(|(i, c)| {
+                                    let words: Vec<String> = c.iter().map(|w| format!("{w:08x}")).collect();
+                                    format!("{i:3x}: {}\n", words.join(" "))
+                                })
+                                .collect();
+                            let text = format!("{}\n-- raw slots\n{raw}", disassemble(words, stage));
+                            let _ = std::fs::write(&path, text);
                         }
                     }
                 }
@@ -127,6 +138,12 @@ fn main() -> ExitCode {
             }
             Call::SampleCount { address } => {
                 renderer.sample_count(&mut replay.bus, address);
+                // Debugging (env FREY_REPLAY_IDLE): the command processor idle after each
+                // sample count, as live runs are while the title polls for the count (idle
+                // calls are not recorded)
+                if std::env::var_os("FREY_REPLAY_IDLE").is_some() {
+                    renderer.idle(&mut replay.bus);
+                }
             }
             Call::FrameEnd { front_buffer } => {
                 let began = Instant::now();
@@ -136,7 +153,11 @@ fn main() -> ExitCode {
                 if let Some(directory) = &frames_dir {
                     save(&mut renderer, &format!("{directory}/frame-{frames:03}.png"));
                     // FREY_REPLAY_RESOLVES: every resolve output after each frame too
-                    if std::env::var("FREY_REPLAY_RESOLVES").is_ok() {
+                    // (`=<frame>`: that frame only)
+                    let resolves = std::env::var("FREY_REPLAY_RESOLVES").ok();
+                    if resolves.as_deref().is_some_and(|v| {
+                        v.parse::<u64>().map_or(true, |frame| frame == frames as u64)
+                    }) {
                         // FREY_REPLAY_ALPHA: alpha kept (passes that write only alpha)
                         let keep_alpha = std::env::var("FREY_REPLAY_ALPHA").is_ok();
                         for (address, width, height, mut rgba) in renderer.resolved_images() {
@@ -150,7 +171,10 @@ fn main() -> ExitCode {
                             let path = format!(
                                 "{directory}/frame-{frames:03}-resolve-{address:08x}-{width}x{height}.png"
                             );
-                            let _ = std::fs::write(&path, frey_formats::png::encode(width, height, &rgba));
+                            let _ = std::fs::write(
+                                &path,
+                                frey_formats::png::encode(width, height, &rgba),
+                            );
                         }
                     }
                 }

@@ -7,7 +7,8 @@
 //!
 //! Ids (XDK): bits 25 and up give the area, whose XNOTIFY_* bit is 1 << area.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
+use frey_gpu::fast_hash::FastMap as HashMap;
 
 use frey_cpu::memory::MemoryFault;
 
@@ -17,6 +18,10 @@ use crate::memory::GuestMemory;
 pub const XN_SYS_UI: u32 = 0x9;
 /// Signed-in users changed (parameter: the mask of signed-in users)
 pub const XN_SYS_SIGNINCHANGED: u32 = 0xA;
+/// Input devices changed. Id from memory, not from a source: experiment (`post_initial_state`)
+pub const XN_SYS_INPUTDEVICESCHANGED: u32 = 0x12;
+/// Id Forza Horizon 2 reads beside sign-in (8246D478); its name is unconfirmed
+pub const XN_SYS_PROFILE_SETTINGS: u32 = 0xE;
 const AREA_SHIFT: u32 = 25;
 
 #[derive(Default)]
@@ -33,7 +38,12 @@ pub struct Notifications {
 
 impl Notifications {
     /// Queues (`id`, `parameter`) for every listener of its area and signals them
-    pub fn post(&mut self, memory: &mut GuestMemory, id: u32, parameter: u32) -> Result<(), MemoryFault> {
+    pub fn post(
+        &mut self,
+        memory: &mut GuestMemory,
+        id: u32,
+        parameter: u32,
+    ) -> Result<(), MemoryFault> {
         let area = 1u64 << (id >> AREA_SHIFT);
         for (&event, listener) in &mut self.listeners {
             if listener.areas & area == 0 {

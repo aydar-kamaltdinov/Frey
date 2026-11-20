@@ -20,6 +20,24 @@ pub fn xam_notify_create_listener(call: &mut Call) -> Result<Outcome, Failure> {
             ..Listener::default()
         },
     );
+    // Experiment (env FREY_NOTIFY_ON_LISTEN=1): the current state as events, for titles that
+    // query devices and users only when told to
+    if std::env::var("FREY_NOTIFY_ON_LISTEN").as_deref() == Ok("1") {
+        use crate::kernel::notifications::{
+            XN_SYS_INPUTDEVICESCHANGED, XN_SYS_PROFILE_SETTINGS, XN_SYS_SIGNINCHANGED,
+        };
+        let users = (0..4).filter(|&user| call.kernel.profiles.user(user).is_some());
+        let mask = users.fold(0, |mask, user| mask | 1 << user);
+        call.kernel
+            .notifications
+            .post(call.memory, XN_SYS_SIGNINCHANGED, mask)?;
+        call.kernel
+            .notifications
+            .post(call.memory, XN_SYS_INPUTDEVICESCHANGED, 0)?;
+        call.kernel
+            .notifications
+            .post(call.memory, XN_SYS_PROFILE_SETTINGS, mask)?;
+    }
     let handle = call.kernel.handles.insert(event);
     Ok(Outcome::Return(handle as u64))
 }
@@ -59,6 +77,7 @@ pub fn x_notify_get_next(call: &mut Call) -> Result<Outcome, Failure> {
 /// XNotifyPositionUI(position): where system notifications appear; there is no system UI
 /// here, so the position is accepted (no result)
 pub fn x_notify_position_ui(call: &mut Call) -> Result<Outcome, Failure> {
-    call.kernel.note_once("XNotifyPositionUI: accepted, no system notification UI");
+    call.kernel
+        .note_once("XNotifyPositionUI: accepted, no system notification UI");
     Ok(Outcome::Return(0))
 }

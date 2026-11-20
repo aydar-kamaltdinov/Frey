@@ -38,7 +38,8 @@ fn wait(
             wait.objects
         )));
     }
-    match scheduler::evaluate(call.memory, &wait, thread, now)? {
+    let contended = call.kernel.scheduler.contended.clone();
+    match scheduler::evaluate_marking(call.memory, &wait, thread, now, &contended)? {
         Some(result) => Ok(Outcome::Return(result as u64)),
         None => Ok(Outcome::Wait(wait)),
     }
@@ -128,7 +129,8 @@ pub fn nt_wait_for_multiple_objects_ex(call: &mut Call) -> Result<Outcome, Failu
 pub fn nt_signal_and_wait_for_single_object_ex(call: &mut Call) -> Result<Outcome, Failure> {
     let (signal_handle, wait_handle) = (call.argument_u32(0), call.argument_u32(1));
     let timeout = call.argument_u32(4);
-    let (Some(signal), Some(waited)) = (object(call, signal_handle), object(call, wait_handle)) else {
+    let (Some(signal), Some(waited)) = (object(call, signal_handle), object(call, wait_handle))
+    else {
         return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
     };
     match objects::object_type(call.memory, signal)? {
@@ -215,9 +217,12 @@ pub fn nt_create_event(call: &mut Call) -> Result<Outcome, Failure> {
 pub fn nt_create_semaphore(call: &mut Call) -> Result<Outcome, Failure> {
     let handle_out = call.argument_u32(0);
     let initial = call.argument_u32(2) as i32;
-    let maximum = call.argument_u32(3);
+    let maximum = call.argument_u32(3) as i32;
+    if initial < 0 || maximum <= 0 || initial > maximum {
+        return Ok(Outcome::Return(status::INVALID_PARAMETER as u64));
+    }
     let (object, handle) = create(call, SEMAPHORE_SIZE, ObjectType::Semaphore, initial)?;
-    call.memory.write_u32(object + SEMAPHORE_LIMIT, maximum)?;
+    call.memory.write_u32(object + SEMAPHORE_LIMIT, maximum as u32)?;
     call.memory.write_u32(handle_out, handle)?;
     Ok(Outcome::Return(status::SUCCESS as u64))
 }
@@ -292,14 +297,20 @@ pub fn nt_clear_event(call: &mut Call) -> Result<Outcome, Failure> {
 
 // Semaphores
 
-/// Adds `count` to a semaphore; the previous count, or None past its limit.
+/// Adds `count` to a semaphore; the previous count, or None if `count <= 0` or past its limit.
 fn release_semaphore(call: &mut Call, semaphore: u32, count: i32) -> Result<Option<i32>, Failure> {
-    let previous = objects::signal_state(call.memory, semaphore)?;
-    let limit = call.memory.read_u32(semaphore + SEMAPHORE_LIMIT)? as i32;
-    if previous + count > limit {
+    if count <= 0 {
         return Ok(None);
     }
-    objects::set_signal_state(call.memory, semaphore, previous + count)?;
+    let previous = objects::signal_state(call.memory, semaphore)?;
+    let limit = call.memory.read_u32(semaphore + SEMAPHORE_LIMIT)? as i32;
+    let Some(next) = previous.checked_add(count) else {
+        return Ok(None);
+    };
+    if next > limit {
+        return Ok(None);
+    }
+    objects::set_signal_state(call.memory, semaphore, next)?;
     Ok(Some(previous))
 }
 
@@ -347,6 +358,8 @@ pub fn nt_release_semaphore(call: &mut Call) -> Result<Outcome, Failure> {
 /// Releases one level of ownership; the previous signal state, or None when not the owner.
 fn release_mutant(call: &mut Call, mutant: u32) -> Result<Option<i32>, Failure> {
     let thread = call.current_thread();
+    let contended = call.kernel.scheduler.contended.clone();
+    let _held = contended.lock().unwrap_or_else(|p| p.into_inner());
     if call.memory.read_u32(mutant + MUTANT_OWNER)? != thread {
         return Ok(None);
     }
@@ -390,10 +403,15 @@ pub fn ke_release_mutant(call: &mut Call) -> Result<Outcome, Failure> {
 /// NtClose(handle)
 pub fn nt_close(call: &mut Call) -> Result<Outcome, Failure> {
     let handle = call.argument_u32(0);
-    if let Some(object) = call.kernel.handles.object(handle) {
-        call.kernel.files.open.remove(&object);
-    }
+    let object = call.kernel.handles.object(handle);
     let closed = call.kernel.handles.close(handle);
+    if closed {
+        if let Some(object) = object {
+            if !call.kernel.handles.has_object(object) {
+                call.kernel.files.open.remove(&object);
+            }
+        }
+    }
     Ok(Outcome::Return(if closed {
         status::SUCCESS
     } else {
@@ -429,15 +447,16 @@ pub fn nt_duplicate_object(call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(status::SUCCESS as u64))
 }
 
-/// The APC trampoline: saves LR, calls the routine in r6 with r3-r5, returns STATUS_USER_APC
-/// (0xC0: an alertable wait ended to run user APCs) to the wait's caller
+/// The APC trampoline: saves LR, allocates a 96-byte (0x60) PowerPC ABI frame so the callee's
+/// parameter home area (0x14..0x54(r1)) cannot overwrite the saved LR at old_r1 - 8, calls
+/// the routine in r6 with r3-r5, and returns STATUS_USER_APC (0xC0) to the wait's caller.
 const APC_STUB: [u32; 10] = [
     0x7C08_02A6, // mflr r0
     0x9001_FFF8, // stw r0,-8(r1)
-    0x9421_FFE0, // stwu r1,-32(r1)
+    0x9421_FFA0, // stwu r1,-96(r1)
     0x7CC9_03A6, // mtctr r6
     0x4E80_0421, // bctrl
-    0x3821_0020, // addi r1,r1,32
+    0x3821_0060, // addi r1,r1,96
     0x8001_FFF8, // lwz r0,-8(r1)
     0x7C08_03A6, // mtlr r0
     0x3860_00C0, // li r3,0xC0
@@ -451,18 +470,25 @@ pub fn deliver_apc(call: &mut Call, alertable: u32) -> Result<Option<Outcome>, F
         return Ok(None);
     }
     let thread = call.current_thread();
-    let Some([routine, context, io_status]) =
-        call.kernel.user_apcs.get_mut(&thread).and_then(|queue| queue.pop_front())
+    let Some([routine, context, io_status]) = call
+        .kernel
+        .user_apcs
+        .get_mut(&thread)
+        .and_then(|queue| queue.pop_front())
     else {
         return Ok(None);
     };
     if call.kernel.apc_stub == 0 {
-        let stub = call.data.allocate_code(call.memory, 4 * APC_STUB.len() as u32)?;
+        let stub = call
+            .data
+            .allocate_code(call.memory, 4 * APC_STUB.len() as u32)?;
         for (index, word) in APC_STUB.iter().enumerate() {
             call.memory.write_u32(stub + 4 * index as u32, *word)?;
         }
         call.kernel.apc_stub = stub;
-        call.kernel.log.push(format!("APC trampoline at {stub:08X}"));
+        call.kernel
+            .log
+            .push(format!("APC trampoline at {stub:08X}"));
     }
     Ok(Some(Outcome::TailCall {
         target: call.kernel.apc_stub,

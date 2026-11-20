@@ -44,8 +44,10 @@ pub fn interlocked_flush_s_list(call: &mut Call) -> Result<Outcome, Failure> {
 /// Depth by `change`, sequence by one
 fn adjust(call: &mut Call, header: u32, change: i32) -> Result<(), Failure> {
     let depth = call.memory.read_u16(header + DEPTH)?;
-    call.memory.write_u16(header + DEPTH, (depth as i32 + change) as u16)?;
+    call.memory
+        .write_u16(header + DEPTH, (depth as i32 + change) as u16)?;
     let sequence = call.memory.read_u16(header + SEQUENCE)?;
-    call.memory.write_u16(header + SEQUENCE, sequence.wrapping_add(1))?;
+    call.memory
+        .write_u16(header + SEQUENCE, sequence.wrapping_add(1))?;
     Ok(())
 }

@@ -79,6 +79,20 @@ impl ObjectType {
 }
 
 /// Writes a fresh header: type and signal state, an empty wait list pointing at itself.
+/// Counts every change of a dispatcher object's signal state (`initialize`,
+/// `set_signal_state`): a kernel call that left it unchanged readied no waiter through an
+/// object (`system::wake`)
+static SIGNALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The signal changes so far (`SIGNALS`)
+pub fn signals() -> u64 {
+    SIGNALS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn note_signal() {
+    SIGNALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn initialize(
     memory: &mut GuestMemory,
     object: u32,
@@ -88,6 +102,7 @@ pub fn initialize(
     memory.write_bytes(object, &[0; header::SIZE as usize])?;
     memory.write_u8(object + header::TYPE, kind.raw())?;
     memory.write_u32(object + header::SIGNAL_STATE, signal as u32)?;
+    note_signal();
     memory.write_u32(object + header::WAIT_LIST, object + header::WAIT_LIST)?;
     memory.write_u32(object + header::WAIT_LIST + 4, object + header::WAIT_LIST)?;
     Ok(())
@@ -106,6 +121,7 @@ pub fn set_signal_state(
     object: u32,
     value: i32,
 ) -> Result<(), MemoryFault> {
+    note_signal();
     memory.write_u32(object + header::SIGNAL_STATE, value as u32)
 }
 

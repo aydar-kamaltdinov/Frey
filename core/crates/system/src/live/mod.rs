@@ -20,7 +20,8 @@ pub mod watch;
 
 use crate::memory::GuestMemory;
 use frey_gpu::registers::Registers;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
+use frey_gpu::fast_hash::FastMap as HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -92,7 +93,12 @@ pub struct Live {
 impl Live {
     /// Starts the server and the sampler on `memory` (a view of guest memory) and `registers`.
     /// `watches`: the first items, `;`-separated.
-    pub fn start(port: u16, memory: GuestMemory, registers: Registers, watches: &str) -> std::io::Result<Self> {
+    pub fn start(
+        port: u16,
+        memory: GuestMemory,
+        registers: Registers,
+        watches: &str,
+    ) -> std::io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", port))?;
         let shared = Arc::new(Mutex::new(Shared::default()));
         set_watches(&mut lock(&shared), watches);
@@ -105,7 +111,11 @@ impl Live {
         std::thread::Builder::new()
             .name("frey-live-sampler".into())
             .spawn(move || sample(sampler, memory, registers, started))?;
-        Ok(Self { shared, last_publish: Instant::now() - PUBLISH_INTERVAL, port })
+        Ok(Self {
+            shared,
+            last_publish: Instant::now() - PUBLISH_INTERVAL,
+            port,
+        })
     }
 
     /// From the emulation thread: the frame count, guest time and import calls (name, calls),
@@ -122,7 +132,11 @@ impl Live {
         self.last_publish = Instant::now();
         let imports = imports();
         let mut shared = lock(&self.shared);
-        shared.snapshot = Snapshot { frames, guest_seconds, imports };
+        shared.snapshot = Snapshot {
+            frames,
+            guest_seconds,
+            imports,
+        };
     }
 }
 
@@ -132,7 +146,10 @@ impl Live {
         let now = Instant::now();
         let mut shared = lock(&self.shared);
         shared.presses.retain(|(_, until)| *until > now);
-        shared.presses.iter().fold(0, |buttons, (button, _)| buttons | button)
+        shared
+            .presses
+            .iter()
+            .fold(0, |buttons, (button, _)| buttons | button)
     }
 }
 
@@ -148,7 +165,9 @@ fn set_watches(shared: &mut Shared, list: &str) {
 }
 
 fn add_watch(shared: &mut Shared, text: &str) -> bool {
-    let Some(item) = Item::parse(text) else { return false };
+    let Some(item) = Item::parse(text) else {
+        return false;
+    };
     if !shared.watches.iter().any(|watch| watch.text == item.text) {
         shared.watches.push(item);
     }
@@ -172,7 +191,9 @@ fn sample(shared: Arc<Mutex<Shared>>, memory: GuestMemory, registers: Registers,
                     history: VecDeque::new(),
                 });
                 if value.bits != bits {
-                    let show = |bits: Option<u64>| bits.map_or("unmapped".to_string(), |bits| item.show(bits));
+                    let show = |bits: Option<u64>| {
+                        bits.map_or("unmapped".to_string(), |bits| item.show(bits))
+                    };
                     shared.changes.push_back(Change {
                         id: shared.next_change,
                         time,
@@ -190,7 +211,10 @@ fn sample(shared: Arc<Mutex<Shared>>, memory: GuestMemory, registers: Registers,
                     value.last_change = time;
                 }
                 if let Some(bits) = bits {
-                    let changed = value.history.back().is_none_or(|&(_, last)| last != item.number(bits));
+                    let changed = value
+                        .history
+                        .back()
+                        .is_none_or(|&(_, last)| last != item.number(bits));
                     // Changes, and a point a second while steady so plots keep their time axis
                     let stale = value.history.back().is_none_or(|&(at, _)| time - at >= 1.0);
                     if changed || stale {
@@ -217,8 +241,20 @@ struct Server {
 }
 
 /// The server thread: one request at a time
-fn serve(listener: TcpListener, shared: Arc<Mutex<Shared>>, registers: Registers, memory: GuestMemory, started: Instant) {
-    let mut server = Server { shared, registers, memory, scan: None, started };
+fn serve(
+    listener: TcpListener,
+    shared: Arc<Mutex<Shared>>,
+    registers: Registers,
+    memory: GuestMemory,
+    started: Instant,
+) {
+    let mut server = Server {
+        shared,
+        registers,
+        memory,
+        scan: None,
+        started,
+    };
     for stream in listener.incoming().flatten() {
         let _ = answer(stream, &mut server);
     }
@@ -248,9 +284,14 @@ fn answer(mut stream: TcpStream, server: &mut Server) -> std::io::Result<()> {
     };
     let (kind, body) = match path {
         "/" => ("text/html; charset=utf-8", PAGE.to_string()),
-        "/state" => ("application/json", state_json(&lock(shared), registers, started)),
+        "/state" => (
+            "application/json",
+            state_json(&lock(shared), registers, started),
+        ),
         "/changes" => {
-            let since = parameter("since").and_then(|text| text.parse().ok()).unwrap_or(0);
+            let since = parameter("since")
+                .and_then(|text| text.parse().ok())
+                .unwrap_or(0);
             ("application/json", changes_json(&lock(shared), since))
         }
         "/history" => {
@@ -270,14 +311,20 @@ fn answer(mut stream: TcpStream, server: &mut Server) -> std::io::Result<()> {
             if let Some(list) = parameter("set") {
                 set_watches(&mut guard, &list);
             }
-            let body = if ok { state_json(&guard, registers, started) } else { "{\"error\":\"bad item\"}".into() };
+            let body = if ok {
+                state_json(&guard, registers, started)
+            } else {
+                "{\"error\":\"bad item\"}".into()
+            };
             ("application/json", body)
         }
         "/scan" => ("application/json", scan_answer(server, &parameter)),
         // /writes?start=<hex>&len=<hex>: who writes this range from now on (code sites); without
         // parameters the sites so far
         "/writes" => {
-            let hex = |name: &str| parameter(name).and_then(|text| u32::from_str_radix(text.trim(), 16).ok());
+            let hex = |name: &str| {
+                parameter(name).and_then(|text| u32::from_str_radix(text.trim(), 16).ok())
+            };
             if let (Some(start), Some(length)) = (hex("start"), hex("len")) {
                 crate::memory::watched::set_range(start, start.wrapping_add(length));
                 server.memory.mark_watched_range();
@@ -299,13 +346,19 @@ fn answer(mut stream: TcpStream, server: &mut Server) -> std::io::Result<()> {
         }
         // /peek?at=<hex>&words=<n>: memory now, as hex and floats
         "/peek" => {
-            let at = parameter("at").and_then(|text| u32::from_str_radix(text.trim(), 16).ok()).unwrap_or(0);
-            let count: u32 = parameter("words").and_then(|text| text.parse().ok()).unwrap_or(16);
+            let at = parameter("at")
+                .and_then(|text| u32::from_str_radix(text.trim(), 16).ok())
+                .unwrap_or(0);
+            let count: u32 = parameter("words")
+                .and_then(|text| text.parse().ok())
+                .unwrap_or(16);
             let lines: Vec<String> = (0..count)
                 .map(|index| {
                     let address = at.wrapping_add(4 * index);
                     match server.memory.peek_u32(address) {
-                        Some(word) => format!("{address:08X} {word:08X} {:?}", f32::from_bits(word)),
+                        Some(word) => {
+                            format!("{address:08X} {word:08X} {:?}", f32::from_bits(word))
+                        }
                         None => format!("{address:08X} unmapped"),
                     }
                 })
@@ -314,12 +367,19 @@ fn answer(mut stream: TcpStream, server: &mut Server) -> std::io::Result<()> {
         }
         "/press" => {
             let names = parameter("button").unwrap_or_default();
-            let buttons: Option<Vec<u16>> = names.split(',').map(crate::kernel::input::button_named).collect();
-            let hold = parameter("ms").and_then(|ms| ms.parse().ok()).map_or(PRESS_HOLD, Duration::from_millis);
+            let buttons: Option<Vec<u16>> = names
+                .split(',')
+                .map(crate::kernel::input::button_named)
+                .collect();
+            let hold = parameter("ms")
+                .and_then(|ms| ms.parse().ok())
+                .map_or(PRESS_HOLD, Duration::from_millis);
             let body = match buttons {
                 Some(buttons) if !names.is_empty() => {
                     let until = Instant::now() + hold;
-                    lock(shared).presses.extend(buttons.into_iter().map(|button| (button, until)));
+                    lock(shared)
+                        .presses
+                        .extend(buttons.into_iter().map(|button| (button, until)));
                     "{}".to_string()
                 }
                 _ => "{\"error\":\"unknown button\"}".to_string(),
@@ -372,7 +432,11 @@ fn state_json(shared: &Shared, registers: &Registers, started: Instant) -> Strin
     let gamma = registers.display().gamma;
     let channel = |index: usize| {
         let points: Vec<String> = (0..GAMMA_POINTS)
-            .map(|point| gamma.output(index, point * 1023 / (GAMMA_POINTS - 1)).to_string())
+            .map(|point| {
+                gamma
+                    .output(index, point * 1023 / (GAMMA_POINTS - 1))
+                    .to_string()
+            })
             .collect();
         format!("[{}]", points.join(","))
     };
@@ -397,19 +461,25 @@ fn scan_answer(server: &mut Server, parameter: &dyn Fn(&str) -> Option<String>) 
     let value = parameter("value").unwrap_or_default();
     let result = if let Some(kind) = parameter("kind") {
         match scan::Kind::parse(&kind) {
-            Some(kind) => scan::Scan::new(&server.memory, kind, &value).map(|scan| server.scan = Some(scan)),
+            Some(kind) => {
+                scan::Scan::new(&server.memory, kind, &value).map(|scan| server.scan = Some(scan))
+            }
             None => Err("kind is w, h, b or f".to_string()),
         }
     } else if let Some(filter) = parameter("filter") {
         match (scan::Filter::parse(&filter), server.scan.as_mut()) {
             (Some(filter), Some(scan)) => scan.filter(&server.memory, filter, &value),
-            (None, _) => Err("filter is changed, unchanged, increased, decreased or eq".to_string()),
+            (None, _) => {
+                Err("filter is changed, unchanged, increased, decreased or eq".to_string())
+            }
             (_, None) => Err("no search yet".to_string()),
         }
     } else {
         Ok(())
     };
-    let error = result.err().map_or("null".to_string(), |error| json_string(&error));
+    let error = result
+        .err()
+        .map_or("null".to_string(), |error| json_string(&error));
     let Some(scan) = &server.scan else {
         return format!("{{\"error\":{error},\"count\":0,\"found\":[]}}");
     };
@@ -426,7 +496,11 @@ fn scan_answer(server: &mut Server, parameter: &dyn Fn(&str) -> Option<String>) 
             )
         })
         .collect();
-    format!("{{\"error\":{error},\"count\":{},\"found\":[{}]}}", scan.count(), found.join(","))
+    format!(
+        "{{\"error\":{error},\"count\":{},\"found\":[{}]}}",
+        scan.count(),
+        found.join(",")
+    )
 }
 
 fn changes_json(shared: &Shared, since: u64) -> String {
@@ -472,7 +546,9 @@ fn json_string(text: &str) -> String {
         match character {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
-            character if (character as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", character as u32)),
+            character if (character as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", character as u32))
+            }
             character => out.push(character),
         }
     }

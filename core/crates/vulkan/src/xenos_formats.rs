@@ -1,0 +1,372 @@
+//! Pure Xenos format, surface, stencil, resolve, linear-volume, and window/scissor helpers
+//! extracted from `renderer.rs` so format and coordinate math stay self-contained and unit-tested.
+
+use ash::vk;
+use frey_gpu::texture::{FORMAT_8, FORMAT_8_8_8_8};
+
+/// Render targets a draw can write (pixel shader exports 0-3)
+pub(crate) const MAX_TARGETS: usize = 4;
+
+/// Render targets are this tall at most (EDRAM holds 1280×720 at 32 bpp with MSAA 2x)
+pub(crate) const TARGET_HEIGHT: u32 = 2048;
+
+/// Depth buffers: 24-bit depth and 8-bit stencil on the console (D32 holds the depth exactly)
+pub(crate) const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT_S8_UINT;
+
+/// The depth buffers' aspects (views, barriers, clears); copies take the depth alone
+pub(crate) const DEPTH_STENCIL: vk::ImageAspectFlags = vk::ImageAspectFlags::from_raw(
+    vk::ImageAspectFlags::DEPTH.as_raw() | vk::ImageAspectFlags::STENCIL.as_raw(),
+);
+
+/// Depth buffers as attachments (and for clears)
+pub(crate) const DEPTH_LAYOUT: vk::ImageLayout = vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+/// RB_DEPTHCONTROL stencil fields (a2xx rnndb): STENCIL_ENABLE bit 0, BACKFACE_ENABLE bit 7,
+/// then 3-bit fields STENCILFUNC 8, STENCILFAIL 11, STENCILZPASS 14, STENCILZFAIL 17 and their
+/// back-face forms 20, 23, 26, 29. Functions and operations are in Vulkan's order
+pub(crate) const STENCIL_ENABLE: u32 = 1 << 0;
+pub(crate) const STENCIL_BACKFACE: u32 = 1 << 7;
+pub(crate) const STENCIL_FIELDS: u32 = STENCIL_ENABLE | 0xFFFF_FF80;
+
+/// RB_DEPTHCONTROL: Z_ENABLE, Z_WRITE_ENABLE (ZFUNC in bits 4-6, Vulkan's CompareOp order)
+pub(crate) const DEPTH_ENABLE: u32 = 1 << 1;
+pub(crate) const DEPTH_WRITE: u32 = 1 << 2;
+
+/// PA_SC_WINDOW_SCISSOR_TL bit 31: the scissor ignores the window offset
+pub(crate) const SCISSOR_WINDOW_OFFSET_DISABLE: u32 = 1 << 31;
+/// PA_SU_SC_MODE_CNTL: the window offset applies to vertices
+pub(crate) const VTX_WINDOW_OFFSET_ENABLE: u32 = 1 << 16;
+
+/// Texture format 16:16:16:16 float
+pub(crate) const FORMAT_16_16_16_16_FLOAT: u32 = 32;
+/// Texture formats 2:10:10:10 and 16:16
+pub(crate) const FORMAT_2_10_10_10: u32 = 7;
+pub(crate) const FORMAT_16_16: u32 = 25;
+/// 16:16:16:16 fixed: Forza Horizon 2 resolves its 320×180 float bloom targets into it
+pub(crate) const FORMAT_16_16_16_16: u32 = 26;
+/// Texture format 32 float
+pub(crate) const FORMAT_32_FLOAT: u32 = 36;
+/// 32:32 and 32:32:32:32 float (memory export elements)
+pub(crate) const FORMAT_32_32_FLOAT_EXPORT: u32 = 37;
+pub(crate) const FORMAT_32_32_32_32_FLOAT_EXPORT: u32 = 38;
+/// Texture format 16 (one 16-bit channel: Fable II's terrain heights)
+pub(crate) const FORMAT_16: u32 = 24;
+/// Texture format 8:8 (two channels)
+pub(crate) const FORMAT_8_8: u32 = 10;
+/// Texture format 1:5:5:5 (Fable II's in-level textures)
+pub(crate) const FORMAT_1_5_5_5: u32 = 3;
+/// Texture format 16:16:16:16 "expand": taken as four half floats (assumption; Fable II's
+/// 64×1 tables)
+pub(crate) const FORMAT_16_16_16_16_EXPAND: u32 = 29;
+/// FMT_24_8 (a2xx_sq_surfaceformat): depth 24, stencil 8
+pub(crate) const FORMAT_24_8: u32 = 22;
+
+/// SQ_TEX_3 (freedreno adreno-a2xx.xml): component selects precede the signed 6-bit
+/// exponent adjustment. Mesa fd2_texture.c emits it; fd2_util.c uses -16 for 16.16 fixed.
+const TEXTURE_EXPONENT_SHIFT: u32 = 13;
+const TEXTURE_EXPONENT_BITS: u32 = 6;
+const TEXTURE_SWIZZLE_SHIFT: u32 = 1;
+const TEXTURE_SWIZZLE_BITS: u32 = 3;
+
+/// Runtime texture gains as uniform words. All signed-six-bit powers of two (-32..31)
+/// are exact normal f32 values. Descriptor-injected zero/one retain their value; real
+/// components, including alpha, receive the exponent adjustment.
+pub(crate) fn texture_gain_bits(word3: u32) -> [u32; 4] {
+    let raw = (word3 >> TEXTURE_EXPONENT_SHIFT) & ((1 << TEXTURE_EXPONENT_BITS) - 1);
+    let exponent = ((raw << (32 - TEXTURE_EXPONENT_BITS)) as i32) >> (32 - TEXTURE_EXPONENT_BITS);
+    let gain = ((127 + exponent) as u32) << 23;
+    std::array::from_fn(|component| {
+        let select = (word3 >> (TEXTURE_SWIZZLE_SHIFT + component as u32 * TEXTURE_SWIZZLE_BITS))
+            & ((1 << TEXTURE_SWIZZLE_BITS) - 1);
+        if select < 4 {
+            gain
+        } else {
+            1.0f32.to_bits()
+        }
+    })
+}
+
+/// Render target formats (RB_COLOR_INFO): 8:8:8:8 (0, 1 gamma), 2:10:10:10 (2, 10),
+/// 2:10:10:10 float (3, 12: Gears of War's HDR scene; 10-bit floats kept as 16-bit ones),
+/// 16:16 and 16:16:16:16 fixed (4, 5: kept as 16-bit floats, their -32..32 range fits),
+/// 16:16 and 16:16:16:16 float (6, 7), 32 and 32:32 float (14, 15)
+pub(crate) fn color_format(format: u32) -> Option<vk::Format> {
+    match format {
+        0 | 1 => Some(vk::Format::R8G8B8A8_UNORM),
+        // 2:10:10:10 in all its views (one image, `format_class`); the integer views clamp
+        // their outputs to 0..1 (`ControlConstants::unorm_targets`)
+        2 | 3 | 5 | 7 | 10 | 12 => Some(vk::Format::R16G16B16A16_SFLOAT),
+        4 | 6 => Some(vk::Format::R16G16_SFLOAT),
+        14 => Some(vk::Format::R32_SFLOAT),
+        15 => Some(vk::Format::R32G32_SFLOAT),
+        _ => None,
+    }
+}
+
+/// One image for the formats that are views of the same EDRAM data: 2:10:10:10 (2), its float
+/// form (3), and the views 10 and 12. Gears of War draws its scene as 3 and resolves the same
+/// place as 10 and 12; Fable II draws its title background as 2, the letters over it as 10 and
+/// resolves 2. Apart, the resolves read never-drawn images. Likewise 8:8:8:8 (0) and its gamma
+/// variant (1, kept as the same image format): Forza Horizon 2 draws its intro movie as 1 and
+/// resolves the place as 0.
+pub(crate) fn format_class(format: u32) -> u32 {
+    match format {
+        1 => 0,
+        2 | 10 | 12 => 3,
+        other => other,
+    }
+}
+
+/// The stencil state of front and back faces from RB_DEPTHCONTROL (`STENCIL_FIELDS`):
+/// without BACKFACE_ENABLE the back faces take the front's; reference and masks are dynamic
+pub(crate) fn stencil_states(control: u32) -> (vk::StencilOpState, vk::StencilOpState) {
+    let state = |shift: u32| {
+        let field = |offset: u32| ((control >> (shift + offset)) & 7) as i32;
+        vk::StencilOpState::default()
+            .compare_op(vk::CompareOp::from_raw(field(0)))
+            .fail_op(vk::StencilOp::from_raw(field(3)))
+            .pass_op(vk::StencilOp::from_raw(field(6)))
+            .depth_fail_op(vk::StencilOp::from_raw(field(9)))
+    };
+    let front = state(8);
+    let back = if control & STENCIL_BACKFACE != 0 {
+        state(20)
+    } else {
+        front
+    };
+    (front, back)
+}
+
+/// A resolve's colour scale: RB_COPY_DEST_INFO bits 16-21 are a signed exponent bias, the
+/// colour times 2^bias. Gears of War resolves its HDR scene with -3 and multiplies by 8 when
+/// drawing it back (unscaled, its scene came out 8 times as bright as on the reference
+/// emulator); it leaves alpha as it is, so the bias is taken to scale RGB only
+pub(crate) fn resolve_scale(info: u32) -> f32 {
+    let bias = (((info >> 16) & 0x3F) as i32) << 26 >> 26;
+    2f32.powi(bias)
+}
+
+/// Linear volume slices start on a 32-row boundary, independently of their logical height.
+/// Measured in the title's linear 16³ colour LUT: pitch 64 texels, slice starts 0x2000 bytes
+/// apart, with 16 rows of texels followed by 16 padding rows. The 32³ LUT is unchanged.
+const LINEAR_VOLUME_SLICE_ROWS: u32 = 32;
+
+pub(crate) fn texture_slice_rows(height: u32, depth: u32) -> u32 {
+    if depth > 1 {
+        height.next_multiple_of(LINEAR_VOLUME_SLICE_ROWS)
+    } else {
+        height
+    }
+}
+
+/// Source bytes through the last logical row of the final slice; its trailing padding is
+/// not read. `texture_volume` bounds the result before allocating or reading guest memory.
+pub(crate) fn linear_volume_bytes(pitch: u32, height: u32, depth: u32) -> u64 {
+    let rows = u64::from(texture_slice_rows(height, depth)) * u64::from(depth.saturating_sub(1))
+        + u64::from(height);
+    rows * u64::from(pitch) * 4
+}
+
+/// Endian-converted RGBA8 volume memory, compacted for the host's tightly packed image.
+pub(crate) fn linear_volume_texels(
+    source: &[u8],
+    size: [u32; 3],
+    pitch: u32,
+    select: [u32; 4],
+) -> Vec<u8> {
+    let [width, height, depth] = size;
+    let slice_rows = texture_slice_rows(height, depth);
+    let mut texels = Vec::with_capacity((width * height * depth * 4) as usize);
+    for z in 0..depth {
+        for y in 0..height {
+            for x in 0..width {
+                let at = (((z * slice_rows + y) * pitch + x) * 4) as usize;
+                let data = &source[at..at + 4];
+                // X is the least significant byte after endian conversion, as for 2D RGBA8.
+                for &which in &select {
+                    texels.push(match which {
+                        0..=3 => data[which as usize],
+                        4 => 0,
+                        _ => 0xFF,
+                    });
+                }
+            }
+        }
+    }
+    texels
+}
+
+/// The output image format of a resolve's RB_COPY_DEST_INFO format: 8:8:8:8 (6) and
+/// 16:16:16:16 float (32, sampled later as that texture format)
+pub(crate) fn resolve_format(format: u32) -> Option<vk::Format> {
+    match format {
+        FORMAT_8_8_8_8 => Some(vk::Format::R8G8B8A8_UNORM),
+        FORMAT_16_16_16_16_FLOAT => Some(vk::Format::R16G16B16A16_SFLOAT),
+        // 16:16:16:16 fixed kept as 16-bit floats like the render targets of the format (their
+        // -32..32 range fits); sampled as they are
+        FORMAT_16_16_16_16 => Some(vk::Format::R16G16B16A16_SFLOAT),
+        // 2:10:10:10 (Gears of War); 16:16 kept as floats, sampled as they are
+        FORMAT_2_10_10_10 => Some(vk::Format::A2B10G10R10_UNORM_PACK32),
+        FORMAT_16_16 => Some(vk::Format::R16G16_SFLOAT),
+        // 32-bit float (Fable II's luminance chain), sampled as that texture format
+        FORMAT_32_FLOAT => Some(vk::Format::R32_SFLOAT),
+        // 8-bit (Fable II's loading screen): sampled as (r, 0, 0, 1), not yet with the value
+        // in every component as memory textures of the format are
+        FORMAT_8 => Some(vk::Format::R8_UNORM),
+        // 1:5:5:5 (Fable II's 256×256 mip chain), kept as 8:8:8:8: sampled from the image
+        FORMAT_1_5_5_5 => Some(vk::Format::R8G8B8A8_UNORM),
+        _ => None,
+    }
+}
+
+/// Bytes of a texel of resolve destination format `format` in memory (the output image may
+/// hold it wider: 1:5:5:5 is kept as 8:8:8:8)
+pub(crate) fn resolve_texel_bytes(format: u32) -> u32 {
+    match format {
+        FORMAT_16_16_16_16_FLOAT | FORMAT_16_16_16_16 => 8,
+        FORMAT_8 => 1,
+        FORMAT_1_5_5_5 => 2,
+        _ => 4,
+    }
+}
+
+/// One texel of a write-back from its image (`texel`) into guest memory (`out`, before the
+/// endian swap): the same size copied; an 8:8:8:8 image packed into 1:5:5:5 (X in the low five
+/// bits, W the top bit, as textures of the format are read) or into 8 (X)
+pub(crate) fn pack_written_back_texel(texel: &[u8], out: &mut [u8]) {
+    match out.len() {
+        2 if texel.len() == 4 => {
+            let five = |c: u8| (u16::from(c) * 31 + 127) / 255;
+            let value = five(texel[0])
+                | five(texel[1]) << 5
+                | five(texel[2]) << 10
+                | u16::from(texel[3] >= 128) << 15;
+            out.copy_from_slice(&value.to_le_bytes());
+        }
+        1 => out[0] = texel[0],
+        _ => out.copy_from_slice(&texel[..out.len()]),
+    }
+}
+
+/// PA_SC_WINDOW_OFFSET: x (bits 0-14) and y (bits 16-30), signed 15-bit
+pub(crate) fn window_offset(value: u32) -> (i32, i32) {
+    let field = |v: u32| ((v & 0x7FFF) << 17) as i32 >> 17;
+    (field(value), field(value >> 16))
+}
+
+/// PA_SC_WINDOW_SCISSOR_TL/BR: x (bits 0-14), y (bits 16-30)
+pub(crate) fn scissor_point(value: u32) -> (u32, u32) {
+    (value & 0x7FFF, (value >> 16) & 0x7FFF)
+}
+
+/// A copy-mode rectangle is rasterized against the window scissor, like other draws.
+/// In a tiled pass the other bands' rectangles lie outside that scissor: neither their
+/// copy nor their clear executes. The destination moves by the amount clipped off its left
+/// and top, so clipping does not stretch or relocate a partial copy.
+pub(crate) fn clipped_resolve_rect(
+    bounds: [i32; 4],
+    scissor: [u32; 2],
+    window: u32,
+    mode: u32,
+    pitch: u32,
+) -> (vk::Rect2D, [u32; 2]) {
+    let window = window_offset(window);
+    let vertex_window = if mode & VTX_WINDOW_OFFSET_ENABLE != 0 {
+        window
+    } else {
+        (0, 0)
+    };
+    let scissor_window = if scissor[0] & SCISSOR_WINDOW_OFFSET_DISABLE == 0 {
+        window
+    } else {
+        (0, 0)
+    };
+    let (tl, br) = (scissor_point(scissor[0]), scissor_point(scissor[1]));
+    let left = (tl.0 as i32 + scissor_window.0).clamp(0, pitch as i32);
+    let top = (tl.1 as i32 + scissor_window.1).clamp(0, TARGET_HEIGHT as i32);
+    let right = (br.0 as i32 + scissor_window.0).clamp(0, pitch as i32);
+    let bottom = (br.1 as i32 + scissor_window.1).clamp(0, TARGET_HEIGHT as i32);
+    let x = (bounds[0] + vertex_window.0)
+        .max(left)
+        .clamp(0, pitch as i32);
+    let y = (bounds[1] + vertex_window.1)
+        .max(top)
+        .clamp(0, TARGET_HEIGHT as i32);
+    let end_x = (bounds[2] + vertex_window.0).min(right).max(x);
+    let end_y = (bounds[3] + vertex_window.1).min(bottom).max(y);
+    (
+        vk::Rect2D {
+            offset: vk::Offset2D { x, y },
+            extent: vk::Extent2D {
+                width: (end_x - x) as u32,
+                height: (end_y - y) as u32,
+            },
+        },
+        [(x - left) as u32, (y - top) as u32],
+    )
+}
+
+/// A hash of guest bytes (the texture cache log's check for the same data at another
+/// address): a multiply-rotate over 8-byte words
+pub(crate) fn bytes_hash(bytes: &[u8]) -> u64 {
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut hash = bytes.len() as u64;
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_le_bytes(chunk.try_into().expect("8 bytes"));
+        hash = (hash ^ word).wrapping_mul(K).rotate_left(29);
+    }
+    for &byte in chunks.remainder() {
+        hash = (hash ^ byte as u64).wrapping_mul(K).rotate_left(29);
+    }
+    hash
+}
+
+#[cfg(test)]
+mod linear_volume_tests {
+    use super::*;
+
+    #[test]
+    fn a_small_volume_skips_slice_padding_and_reads_its_last_slice() {
+        let mut source = vec![0xEE; linear_volume_bytes(64, 16, 16) as usize];
+        // A synthetic identity LUT: padding cannot masquerade as any valid sample.
+        for z in 0..16usize {
+            for y in 0..16usize {
+                for x in 0..16usize {
+                    let at = ((z * 32 + y) * 64 + x) * 4;
+                    source[at..at + 4].copy_from_slice(&[
+                        2,
+                        (x * 17) as u8,
+                        (y * 17) as u8,
+                        (z * 17) as u8,
+                    ]);
+                }
+            }
+        }
+        let texels = linear_volume_texels(&source, [16, 16, 16], 64, [1, 2, 3, 0]);
+        for z in 0..16usize {
+            for y in 0..16usize {
+                for x in 0..16usize {
+                    let at = ((z * 16 + y) * 16 + x) * 4;
+                    assert_eq!(
+                        &texels[at..at + 4],
+                        &[(x * 17) as u8, (y * 17) as u8, (z * 17) as u8, 2]
+                    );
+                }
+            }
+        }
+        assert_eq!(&texels[texels.len() - 4..], &[255, 255, 255, 2]);
+    }
+
+    #[test]
+    fn full_height_and_single_slice_volumes_keep_their_layout() {
+        assert_eq!(texture_slice_rows(32, 32), 32);
+        assert_eq!(linear_volume_bytes(32, 32, 32), 32 * 32 * 32 * 4);
+        assert_eq!(texture_slice_rows(1, 1), 1);
+        assert_eq!(linear_volume_bytes(1, 1, 1), 4);
+        assert_eq!(
+            linear_volume_texels(&[1, 2, 3, 4], [1, 1, 1], 1, [0, 1, 2, 3]),
+            [1, 2, 3, 4]
+        );
+    }
+}

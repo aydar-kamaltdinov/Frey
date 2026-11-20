@@ -5,7 +5,7 @@ use frey_cpu::memory::Memory;
 use super::super::{Call, Failure, Outcome};
 
 /// Process types (assumption: titles run as type 1, the system as 2; to confirm by behaviour)
-const PROCESS_TYPE_TITLE: u64 = 1;
+pub(crate) const PROCESS_TYPE_TITLE: u64 = 1;
 
 pub fn ke_get_current_process_type(_call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(PROCESS_TYPE_TITLE))
@@ -44,7 +44,9 @@ pub fn rtl_raise_exception(call: &mut Call) -> Result<Outcome, Failure> {
             byte => name.push(byte as char),
         }
     }
-    call.kernel.log.push(format!("thread {thread:08X} named {name:?}"));
+    call.kernel
+        .log
+        .push(format!("thread {thread:08X} named {name:?}"));
     Ok(Outcome::Return(0))
 }
 
@@ -52,13 +54,17 @@ pub fn rtl_raise_exception(call: &mut Call) -> Result<Outcome, Failure> {
 /// no consumer here, so producers are accepted and their events dropped (Forza Horizon 2
 /// registers one, 82C5EEB0, and ignores the result)
 pub fn etx_producer(call: &mut Call) -> Result<Outcome, Failure> {
-    call.kernel.note_once("Etx: event tracing has no consumer, events dropped");
+    call.kernel
+        .note_once("Etx: event tracing has no consumer, events dropped");
     Ok(Outcome::Return(0))
 }
 
 /// PsCamDeviceRequest(...): there is no Kinect camera; Forza Horizon 2 skips the camera on a
 /// failed status (82C5C358)
 pub fn ps_cam_device_request(call: &mut Call) -> Result<Outcome, Failure> {
-    call.kernel.note_once("PsCamDeviceRequest: no Kinect camera");
-    Ok(Outcome::Return(super::super::status::DEVICE_NOT_CONNECTED as u64))
+    call.kernel
+        .note_once("PsCamDeviceRequest: no Kinect camera");
+    Ok(Outcome::Return(
+        super::super::status::DEVICE_NOT_CONNECTED as u64,
+    ))
 }

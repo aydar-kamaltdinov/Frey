@@ -59,3 +59,5 @@ impl Hasher for FastHasher {
 }
 
 pub type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+/// A set with the same hasher as `FastMap`
+pub type FastSet<K> = std::collections::HashSet<K, BuildHasherDefault<FastHasher>>;

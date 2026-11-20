@@ -42,7 +42,9 @@ fn unavailable(call: &mut Call, function: &str) -> Result<Outcome, Failure> {
     let app = call.argument_u32(0);
     let message = call.argument_u32(1);
     let key = NOTE_APP_MESSAGE | u64::from(app & 0xFF) << 24 | u64::from(message & 0xFF_FFFF);
-    call.kernel.note_once_keyed(key, || format!("{function}: app {app:#x} message {message:#x} -> E_NOTIMPL"));
+    call.kernel.note_once_keyed(key, || {
+        format!("{function}: app {app:#x} message {message:#x} -> E_NOTIMPL")
+    });
     Ok(Outcome::Return(E_NOTIMPL as u64))
 }
 
@@ -51,7 +53,11 @@ pub fn x_msg_start_io_request(call: &mut Call) -> Result<Outcome, Failure> {
 }
 
 pub fn x_msg_in_process_call(call: &mut Call) -> Result<Outcome, Failure> {
-    let (app, message, block) = (call.argument_u32(0), call.argument_u32(1), call.argument_u32(2));
+    let (app, message, block) = (
+        call.argument_u32(0),
+        call.argument_u32(1),
+        call.argument_u32(2),
+    );
     if app == APP_SYSTEM && NUI_MESSAGES.contains(&message) {
         let key = NOTE_APP_MESSAGE | u64::from(app & 0xFF) << 24 | u64::from(message & 0xFF_FFFF);
         call.kernel.note_once_keyed(key, || {
@@ -60,7 +66,9 @@ pub fn x_msg_in_process_call(call: &mut Call) -> Result<Outcome, Failure> {
         return Ok(Outcome::Return(S_OK));
     }
     if app == APP_ONLINE && message == ONLINE_CALL {
-        call.kernel.note_once("XMsgInProcessCall: online call 0x58046 answered success (unconfirmed, no result data)");
+        call.kernel.note_once(
+            "XMsgInProcessCall: online call 0x58046 answered success (unconfirmed, no result data)",
+        );
         return Ok(Outcome::Return(S_OK));
     }
     if app != APP_MUSIC_PLAYER || message != MUSIC_PLAYER_CONTROL || block == 0 {
@@ -72,7 +80,8 @@ pub fn x_msg_in_process_call(call: &mut Call) -> Result<Outcome, Failure> {
             call.memory.write_u32(out, 0)?;
         }
     }
-    call.kernel.note_once("XMsgInProcessCall: music player: the title plays its own music");
+    call.kernel
+        .note_once("XMsgInProcessCall: music player: the title plays its own music");
     Ok(Outcome::Return(S_OK))
 }
 
@@ -104,6 +113,7 @@ pub fn xam_session_create_handle(call: &mut Call) -> Result<Outcome, Failure> {
 /// XamXStudioRequest(kind, out*) → HRESULT: the studio service is not available; Forza
 /// Horizon 2 hooks it only on success (82C5A580)
 pub fn xam_xstudio_request(call: &mut Call) -> Result<Outcome, Failure> {
-    call.kernel.note_once("XamXStudioRequest: service unavailable, answered E_NOTIMPL");
+    call.kernel
+        .note_once("XamXStudioRequest: service unavailable, answered E_NOTIMPL");
     Ok(Outcome::Return(E_NOTIMPL as u64))
 }

@@ -72,7 +72,8 @@ pub fn rtl_time_to_time_fields(call: &mut Call) -> Result<Outcome, Failure> {
         weekday,
     ];
     for (index, value) in values.iter().enumerate() {
-        call.memory.write_u16(fields + 2 * index as u32, *value as u16)?;
+        call.memory
+            .write_u16(fields + 2 * index as u32, *value as u16)?;
     }
     Ok(Outcome::Return(0))
 }
@@ -90,6 +91,7 @@ pub fn rtl_time_fields_to_time(call: &mut Call) -> Result<Outcome, Failure> {
         + values[4] * 60_000
         + values[5] * 1000
         + values[6];
-    call.memory.write_u64(time, (milliseconds * TICKS_PER_MILLISECOND) as u64)?;
+    call.memory
+        .write_u64(time, (milliseconds * TICKS_PER_MILLISECOND) as u64)?;
     Ok(Outcome::Return(1))
 }

@@ -21,7 +21,7 @@ it uses t= (seconds since the game's screen appeared; frame / 60 when missing), 
 
 Commands:
     refshots.py frey <scenario> <out dir> [--game DIR] [--seconds N]
-        frey-run (core/target/release) with frame-timed presses (FREY_PRESS) and shots
+        frey-run (frey-target/cargo/release) with frame-timed presses (FREY_PRESS) and shots
         (FREY_SHOTS); frey-run exits after the last shot.
     refshots.py reference <scenario> <out dir> [--device SERIAL] [--time-scale K]
                           [--game-title TEXT]

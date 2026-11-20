@@ -55,7 +55,9 @@ pub fn rtl_nt_status_to_dos_error(call: &mut Call) -> Result<Outcome, Failure> {
     let code = call.argument_u32(0);
     let error = dos_error(code);
     if error == win32::MR_MID_NOT_FOUND {
-        call.kernel.note_once(&format!("RtlNtStatusToDosError: {code:08X} has no mapping, 317"));
+        call.kernel.note_once(&format!(
+            "RtlNtStatusToDosError: {code:08X} has no mapping, 317"
+        ));
     }
     Ok(Outcome::Return(error as u64))
 }

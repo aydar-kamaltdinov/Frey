@@ -56,9 +56,13 @@ pub fn mm_allocate_physical_memory_ex(call: &mut Call) -> Result<Outcome, Failur
 }
 
 pub fn mm_free_physical_memory(call: &mut Call) -> Result<Outcome, Failure> {
-    // MmFreePhysicalMemory(type, address): the size is not passed; nothing is freed until the
-    // allocator keeps sizes (titles rarely free their big physical blocks)
-    let _address = call.argument_u32(1);
+    // MmFreePhysicalMemory(type, address): remove from tracked physical allocations and
+    // return the backing frames to PhysicalPool so long sessions do not exhaust 512 MiB RAM.
+    let address = call.argument_u32(1);
+    if let Some((size, _protect)) = call.kernel.physical_allocations.remove(&address) {
+        let physical = window_to_physical(address);
+        call.memory.free_physical_range(physical, size);
+    }
     Ok(Outcome::Return(0))
 }
 
@@ -92,7 +96,12 @@ pub fn mm_query_allocation_size(call: &mut Call) -> Result<Outcome, Failure> {
         .filter(|(&start, &(size, _))| address < start + size)
         .map(|(_, &(size, _))| size);
     let size = physical
-        .or_else(|| call.kernel.virtual_memory.region_of(address).map(|(_, region)| region.size))
+        .or_else(|| {
+            call.kernel
+                .virtual_memory
+                .region_of(address)
+                .map(|(_, region)| region.size)
+        })
         .unwrap_or(0);
     Ok(Outcome::Return(size as u64))
 }

@@ -13,8 +13,19 @@ pub const FORMAT_8_8_8_8: u32 = 6;
 /// 2:10:10:10, 10:11:11 and 11:11:10, sampled with 16-bit precision (a2xx_sq_surfaceformat);
 /// read here as their base format. Forza Horizon 2's menus use DXT1/DXT4_5 ones (51, 53)
 pub fn base_format(format: u32) -> u32 {
-    const AS_16_16_16_16: [(u32, u32); 7] = [(50, 6), (51, 18), (52, 19), (53, 20), (54, 7), (55, 16), (56, 17)];
-    AS_16_16_16_16.iter().find(|&&(expanded, _)| expanded == format).map_or(format, |&(_, base)| base)
+    const AS_16_16_16_16: [(u32, u32); 7] = [
+        (50, 6),
+        (51, 18),
+        (52, 19),
+        (53, 20),
+        (54, 7),
+        (55, 16),
+        (56, 17),
+    ];
+    AS_16_16_16_16
+        .iter()
+        .find(|&&(expanded, _)| expanded == format)
+        .map_or(format, |&(_, base)| base)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

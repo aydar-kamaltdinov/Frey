@@ -10,7 +10,7 @@
 //! A write to a GPU resource page clears its PAGE_GPU after counting (the ranges made from it
 //! are dirty until each is copied again, which watches it again): later writes need no slow path.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use frey_gpu::bus::GpuBus;
@@ -34,6 +34,13 @@ pub struct PageState {
     flags: Box<[AtomicU8]>,
     /// Per GPU resource page: how many times it was written (wrapping)
     gpu_versions: Box<[AtomicU32]>,
+    /// Changes whenever any page's GPU version does: a range checked at this count before
+    /// has the version it had then (`GpuView::range_version`)
+    gpu_epoch: AtomicU64,
+    /// Per physical page: watched for a texture (`watch_for_textures`); and the count writes
+    /// to such pages change (`texture_epoch`)
+    texture_pages: Box<[AtomicBool]>,
+    texture_epoch: AtomicU64,
     /// Per watched range (start, end): the pages' version the renderer's copy was made at.
     /// Each range keeps its own: one texture's check no longer took a shared dirty flag
     /// from another made from the same page
@@ -62,13 +69,22 @@ impl Default for PageState {
 
 impl PageState {
     pub fn new(fastmem: Option<Fastmem>) -> Self {
-        let virtual_count = if fastmem.is_some() { PHYSICAL_PAGE_COUNT } else { 0 };
+        let virtual_count = if fastmem.is_some() {
+            PHYSICAL_PAGE_COUNT
+        } else {
+            0
+        };
         let state = Self {
             fastmem,
             virtual_page: (0..virtual_count).map(|_| AtomicU32::new(0)).collect(),
             views: Default::default(),
             flags: (0..PHYSICAL_PAGE_COUNT).map(|_| AtomicU8::new(0)).collect(),
-            gpu_versions: (0..PHYSICAL_PAGE_COUNT).map(|_| AtomicU32::new(0)).collect(),
+            gpu_versions: (0..PHYSICAL_PAGE_COUNT)
+                .map(|_| AtomicU32::new(0))
+                .collect(),
+            gpu_epoch: AtomicU64::new(0),
+            texture_pages: (0..PHYSICAL_PAGE_COUNT).map(|_| AtomicBool::new(false)).collect(),
+            texture_epoch: AtomicU64::new(0),
             seen: Default::default(),
             code_epoch: AtomicU64::new(0),
             code_pages: Default::default(),
@@ -81,14 +97,21 @@ impl PageState {
             fastmem.map(PHYSICAL_16M_BASE, 0, PHYSICAL_SIZE, true);
             let shifted = PHYSICAL_SIZE - PHYSICAL_4K_OFFSET as usize;
             fastmem.map(PHYSICAL_4K_BASE, PHYSICAL_4K_OFFSET as usize, shifted, true);
-            fastmem.map(PHYSICAL_4K_BASE + shifted as u32, 0, PHYSICAL_4K_OFFSET as usize, true);
+            fastmem.map(
+                PHYSICAL_4K_BASE + shifted as u32,
+                0,
+                PHYSICAL_4K_OFFSET as usize,
+                true,
+            );
         }
         state
     }
 
     /// The fastmem reservation's base for generated code, or null
     pub fn fastmem_base(&self) -> *mut u8 {
-        self.fastmem.as_ref().map_or(std::ptr::null_mut(), Fastmem::base)
+        self.fastmem
+            .as_ref()
+            .map_or(std::ptr::null_mut(), Fastmem::base)
     }
 
     /// The physical memory when fastmem holds it
@@ -122,6 +145,52 @@ impl PageState {
         old
     }
 
+    /// Read-only, in every view, the pages of `pages` (in ascending order) that had no flags
+    /// and have `bits` now: consecutive pages with one mprotect per view. A watched vertex
+    /// buffer or texture spans many pages and four views each: page by page, these calls
+    /// were ~3 % of the GPU thread in Fable II
+    fn set_flags_pages(&self, pages: &[usize], bits: u8) {
+        let _views = self.lock_views();
+        let newly: Vec<usize> = pages
+            .iter()
+            .copied()
+            .filter(|&page| self.flags[page].fetch_or(bits, Ordering::AcqRel) == 0)
+            .collect();
+        let Some(fastmem) = &self.fastmem else { return };
+        let size = PAGE_SIZE as usize;
+        let views: [&dyn Fn(usize) -> Option<u32>; 4] = [
+            &|page| Some(PHYSICAL_64K_BASE | ((page << PAGE_SHIFT) as u32)),
+            &|page| Some(PHYSICAL_16M_BASE | ((page << PAGE_SHIFT) as u32)),
+            &|page| Some(physical_to_window((page << PAGE_SHIFT) as u32, PHYSICAL_4K_BASE)),
+            &|page| {
+                self.virtual_page[page]
+                    .load(Ordering::Relaxed)
+                    .checked_sub(1)
+                    .map(|virtual_page| (virtual_page << PAGE_SHIFT) as u32)
+            },
+        ];
+        for view in views {
+            // (start, bytes) of the current run of consecutive addresses
+            let mut run: Option<(u32, usize)> = None;
+            for &page in &newly {
+                let Some(address) = view(page) else { continue };
+                run = match run {
+                    Some((start, bytes)) if start as usize + bytes == address as usize => {
+                        Some((start, bytes + size))
+                    }
+                    Some((start, bytes)) => {
+                        fastmem.protect(start, bytes, false);
+                        Some((address, size))
+                    }
+                    None => Some((address, size)),
+                };
+            }
+            if let Some((start, bytes)) = run {
+                fastmem.protect(start, bytes, false);
+            }
+        }
+    }
+
     /// Protection of every view of physical page `page` (with `views` held)
     fn protect(&self, page: usize, writable: bool) {
         let Some(fastmem) = &self.fastmem else { return };
@@ -129,8 +198,15 @@ impl PageState {
         let size = PAGE_SIZE as usize;
         fastmem.protect(PHYSICAL_64K_BASE | physical, size, writable);
         fastmem.protect(PHYSICAL_16M_BASE | physical, size, writable);
-        fastmem.protect(physical_to_window(physical, PHYSICAL_4K_BASE), size, writable);
-        if let Some(virtual_page) = self.virtual_page[page].load(Ordering::Relaxed).checked_sub(1) {
+        fastmem.protect(
+            physical_to_window(physical, PHYSICAL_4K_BASE),
+            size,
+            writable,
+        );
+        if let Some(virtual_page) = self.virtual_page[page]
+            .load(Ordering::Relaxed)
+            .checked_sub(1)
+        {
             fastmem.protect(virtual_page << PAGE_SHIFT, size, writable);
         }
     }
@@ -155,12 +231,15 @@ impl PageState {
         }
     }
 
-    /// Fastmem: virtual page `page`, showing physical page `frame`, shows nothing any more.
-    pub fn unmap_virtual(&self, page: usize, frame: usize) {
+    /// Fastmem: virtual pages `page..page + count` show nothing any more, and each physical
+    /// frame in `frames` drops its virtual-alias link, in one `mmap` syscall and one lock.
+    pub fn unmap_virtual_run(&self, page: usize, count: usize, frames: &[usize]) {
         let Some(fastmem) = &self.fastmem else { return };
         let _views = self.views.lock().unwrap_or_else(|p| p.into_inner());
-        fastmem.unmap((page << PAGE_SHIFT) as u32, PAGE_SIZE as usize);
-        self.virtual_page[frame].store(0, Ordering::Relaxed);
+        fastmem.unmap((page << PAGE_SHIFT) as u32, count << PAGE_SHIFT);
+        for &frame in frames {
+            self.virtual_page[frame].store(0, Ordering::Relaxed);
+        }
     }
 
     /// The flag bytes as generated code reads them
@@ -204,7 +283,10 @@ impl PageState {
             return;
         }
         if self.set_flags(page, PAGE_CODE) & PAGE_CODE == 0 {
-            self.code_pages.lock().unwrap_or_else(|p| p.into_inner()).push(page as u32);
+            self.code_pages
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(page as u32);
         }
     }
 
@@ -226,6 +308,33 @@ impl PageState {
         }
     }
 
+    /// The GPU thread's own write to physical pages `range` (resolve write-backs, exported
+    /// memory): copies made from them are stale, as after a CPU write, but the pages stay
+    /// watched. The CPU's way (`written`) stops watching, which changes the protection of the
+    /// pages' views, and the next resolve there watched them again: two `mprotect` calls a
+    /// write-back, 52 write-backs a frame in Forza Horizon 2 (6 % of the GPU thread).
+    /// Pages with other marks (code, a wait packet's page, debugging) go the CPU's way.
+    pub fn written_by_gpu(&self, range: std::ops::Range<usize>) {
+        if range.clone().any(|page| self.flags(page) & !PAGE_GPU != 0) {
+            return self.written(range);
+        }
+        let mut changed = false;
+        let mut texture = false;
+        for page in range {
+            if self.flags(page) & PAGE_GPU != 0 {
+                self.gpu_versions[page].fetch_add(1, Ordering::AcqRel);
+                changed = true;
+                texture |= self.texture_pages[page].load(Ordering::Acquire);
+            }
+        }
+        if changed {
+            if texture {
+                self.texture_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            self.gpu_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
     /// A write to flagged pages.
     #[cold]
     pub fn written(&self, pages: std::ops::Range<usize>) {
@@ -243,6 +352,11 @@ impl PageState {
             // more than needed, never clean when it is not)
             if flags & PAGE_GPU != 0 && self.clear_flags(page, PAGE_GPU) & PAGE_GPU != 0 {
                 self.gpu_versions[page].fetch_add(1, Ordering::AcqRel);
+                // Before the general count: a texture memo stamped between them is stale
+                if self.texture_pages[page].swap(false, Ordering::AcqRel) {
+                    self.texture_epoch.fetch_add(1, Ordering::AcqRel);
+                }
+                self.gpu_epoch.fetch_add(1, Ordering::AcqRel);
             }
         }
         if code {
@@ -261,6 +375,24 @@ impl PageState {
         self.code_epoch.fetch_add(1, Ordering::Release);
     }
 
+    /// Changes whenever a watched page was written (any page's GPU version changed)
+    pub fn gpu_epoch(&self) -> u64 {
+        self.gpu_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn texture_epoch(&self) -> u64 {
+        self.texture_epoch.load(Ordering::Acquire)
+    }
+
+    /// `watch`, the pages marked as a texture's (`texture_epoch`); marked before the watch:
+    /// a write after the mark changes the count
+    pub fn watch_for_textures(&self, start: usize, end: usize) {
+        for page in start >> PAGE_SHIFT..=(end - 1) >> PAGE_SHIFT {
+            self.texture_pages[page].store(true, Ordering::Release);
+        }
+        self.watch(start, end);
+    }
+
     /// The summed versions of the pages of `start..end`: changes with any write to them
     pub fn range_version(&self, start: usize, end: usize) -> u32 {
         (start >> PAGE_SHIFT..=(end - 1) >> PAGE_SHIFT)
@@ -272,13 +404,17 @@ impl PageState {
     /// the range's copy is taken as current. Called before the copy is read, so a write
     /// during or after the read shows up at the next `take_dirty`
     pub fn watch(&self, start: usize, end: usize) {
-        for page in start >> PAGE_SHIFT..=(end - 1) >> PAGE_SHIFT {
-            if self.flags(page) & PAGE_GPU == 0 {
-                self.set_flags(page, PAGE_GPU);
-            }
+        let pages: Vec<usize> = (start >> PAGE_SHIFT..=(end - 1) >> PAGE_SHIFT)
+            .filter(|&page| self.flags(page) & PAGE_GPU == 0)
+            .collect();
+        if !pages.is_empty() {
+            self.set_flags_pages(&pages, PAGE_GPU);
         }
         let version = self.range_version(start, end);
-        self.seen.lock().unwrap_or_else(|p| p.into_inner()).insert((start, end), version);
+        self.seen
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert((start, end), version);
     }
 
     /// `GpuBus::take_dirty` on physical bytes `start..end`: whether they were written since
@@ -303,7 +439,16 @@ pub struct GpuView {
     physical: *mut u8,
     pages: Arc<PageState>,
     registers: Registers,
+    /// Versions of long ranges by (start, end), with the page state's epoch they were summed
+    /// at: the renderer asks for each texture of each draw, and a 1280×720 output is 900
+    /// pages (4 % of the GPU thread in Forza Horizon 2's level before this)
+    range_versions: std::cell::RefCell<frey_gpu::fast_hash::FastMap<(usize, usize), (u64, u32)>>,
 }
+
+/// Ranges of at most this many pages are summed each time (cheaper than the lookup)
+const MEMO_MIN_PAGES: usize = 8;
+/// Remembered ranges at most (all forgotten beyond: textures come and go with levels)
+const MEMO_RANGES: usize = 8192;
 
 // SAFETY: the physical bytes live as long as the GuestMemory they came from, which outlives
 // the GPU thread (`System` joins it on drop)
@@ -315,6 +460,7 @@ impl GpuView {
             physical,
             pages,
             registers,
+            range_versions: Default::default(),
         }
     }
 
@@ -341,7 +487,9 @@ impl GpuBus for GpuView {
         if start + 4 <= PHYSICAL_SIZE {
             // SAFETY: inside physical memory; an unaligned read of bytes the CPU may write
             // meanwhile, as the console's CPU may
-            return u32::from_be(unsafe { (self.physical.add(start) as *const u32).read_unaligned() });
+            return u32::from_be(unsafe {
+                (self.physical.add(start) as *const u32).read_unaligned()
+            });
         }
         let mut word = [0u8; 4];
         self.read_bytes(physical, &mut word);
@@ -369,7 +517,8 @@ impl GpuBus for GpuView {
     fn write_bytes(&mut self, physical: u32, data: &[u8]) {
         let (start, end) = self.span(super::gpu_address(physical), data.len());
         if end > start {
-            self.pages.touch_pages(start >> PAGE_SHIFT..((end - 1) >> PAGE_SHIFT) + 1);
+            self.pages
+                .written_by_gpu(start >> PAGE_SHIFT..((end - 1) >> PAGE_SHIFT) + 1);
         }
         // SAFETY: as in read_bytes
         unsafe {
@@ -406,9 +555,44 @@ impl GpuBus for GpuView {
         end > start && self.pages.take_dirty(start, end)
     }
 
+    fn gpu_epoch(&self) -> Option<u64> {
+        Some(self.pages.gpu_epoch())
+    }
+
+    fn watch_for_textures(&mut self, physical: u32, length: u32) {
+        let (start, end) = self.span(super::gpu_address(physical), length.max(1) as usize);
+        if end > start {
+            self.pages.watch_for_textures(start, end);
+        }
+    }
+
+    fn texture_epoch(&self) -> Option<u64> {
+        Some(self.pages.texture_epoch())
+    }
+
     fn range_version(&self, physical: u32, length: u32) -> Option<u32> {
         let (start, end) = self.span(super::gpu_address(physical), length.max(1) as usize);
-        Some(if end > start { self.pages.range_version(start, end) } else { 0 })
+        if end <= start {
+            return Some(0);
+        }
+        if (end - start) >> PAGE_SHIFT < MEMO_MIN_PAGES {
+            return Some(self.pages.range_version(start, end));
+        }
+        // The epoch read before the sum: a write during it leaves an older epoch stored, and
+        // the next call sums again
+        let epoch = self.pages.gpu_epoch();
+        let mut memo = self.range_versions.borrow_mut();
+        if let Some(&(at, version)) = memo.get(&(start, end)) {
+            if at == epoch {
+                return Some(version);
+            }
+        }
+        let version = self.pages.range_version(start, end);
+        if memo.len() >= MEMO_RANGES {
+            memo.clear();
+        }
+        memo.insert((start, end), (epoch, version));
+        Some(version)
     }
 }
 
@@ -436,5 +620,30 @@ mod audit_frey_benchmarks {
             timings.sort_by(f64::total_cmp);
             eprintln!("AUDIT_CODE_WRITE marked={code} median_us_per_write={:.3} pages={PHYSICAL_PAGE_COUNT}", timings[2]);
         }
+    }
+}
+
+#[cfg(test)]
+mod texture_epoch_tests {
+    use super::*;
+
+    #[test]
+    fn only_writes_to_texture_pages_change_the_texture_epoch() {
+        let pages = PageState::new(None);
+        let page = PAGE_SIZE as usize;
+        // A vertex buffer at page 1, a texture at pages 4-5
+        pages.watch(page, 2 * page);
+        pages.watch_for_textures(4 * page, 6 * page);
+        let (texture, general) = (pages.texture_epoch(), pages.gpu_epoch());
+        pages.written(1..2);
+        assert_eq!(pages.texture_epoch(), texture, "vertex buffer write");
+        assert!(pages.gpu_epoch() > general);
+        pages.written(5..6);
+        assert!(pages.texture_epoch() > texture, "texture write");
+        // The GPU's own write to a texture page (a resolve write-back) counts too
+        pages.watch_for_textures(4 * page, 6 * page);
+        let texture = pages.texture_epoch();
+        pages.written_by_gpu(4..5);
+        assert!(pages.texture_epoch() > texture);
     }
 }

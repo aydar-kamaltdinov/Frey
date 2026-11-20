@@ -19,6 +19,9 @@ use super::{arm64, host, Emitter, Slow, PAGE_SHIFT};
 use crate::isa::fields::{field, ra, rb, rc, rt, sign_extend, va128, vb128, vd128};
 use crate::state::ThreadState;
 use arm64::{simd, Narrow, Reg};
+
+/// XZR as the index register of a register-offset access: no offset
+const ZERO: Reg = 31;
 use std::mem::offset_of;
 
 /// Host vector registers (caller-saved, free between guest instructions). TBL takes B and A
@@ -409,8 +412,7 @@ impl Emitter<'_> {
                     self.emit(arm64::simd3(op, 0, RESULT, TABLE, SECOND));
                     self.flush(RESULT);
                     // NaNs in VMX operand order: vA, then vB
-                    self.nan_override(SECOND);
-                    self.nan_override(TABLE);
+                    self.vector_nan_priority(&[SECOND, TABLE]);
                 }
                 FloatOp::MultiplyAdd(x, y, z) => {
                     self.load_vr(TABLE, x);
@@ -423,9 +425,7 @@ impl Emitter<'_> {
                     self.emit(arm64::simd3(simd::FMLA, 0, RESULT, TABLE, SECOND));
                     self.flush(RESULT);
                     // NaNs in VMX operand order: the first factor, the addend, the second factor
-                    self.nan_override(SECOND);
-                    self.nan_override(THIRD);
-                    self.nan_override(TABLE);
+                    self.vector_nan_priority(&[SECOND, THIRD, TABLE]);
                 }
                 FloatOp::Dot(count, x, y) => {
                     // Flushed factors, products rounded each, summed element 0 first (host
@@ -600,9 +600,10 @@ impl Emitter<'_> {
                 self.emit(arm64::ucvtf_vector(RESULT, TABLE, scale));
                 self.store_vr(RESULT, d);
             }
-            "vctsxs" => {
+            "vctsxs" | "vcfpsxws128" => {
                 // Floats × 2^UIMM truncated and saturated (FCVTZS; NaN gives 0); VSCR[SAT]
                 // where the value is NaN or outside [-2^31, 2^31) before scaling back
+                // VMX128 uses the same unsigned 5-bit scale, with VD/VB decoded above.
                 let scale = ra(word) as u32;
                 self.load_vr(TABLE, b);
                 self.emit(arm64::fcvtzs_vector(RESULT, TABLE, scale));
@@ -693,6 +694,27 @@ impl Emitter<'_> {
         self.emit(arm64::simd3(simd::BIC, 0, v, v, TEMP));
     }
 
+    /// The propagating binary/FMLA operations can have no NaN operands when every result
+    /// lane is numeric. Only a result containing a NaN needs the operand-priority repair.
+    /// UMINV makes one NaN lane sufficient; flushing above preserves NaN classification.
+    fn vector_nan_priority(&mut self, operands: &[Reg]) {
+        let done = self.asm.label();
+        self.emit(arm64::simd3(simd::FCMEQ, 0, TEMP, RESULT, RESULT));
+        self.emit(arm64::uminv_bytes(TEMP, TEMP));
+        self.emit(arm64::fmov_to_general(host::A, TEMP));
+        self.asm.compare_zero_to(host::A, false, true, done);
+        let known = self.asm.snapshot();
+        for &operand in operands {
+            self.nan_override(operand);
+        }
+        self.asm.bind(done);
+        // nan_override quiets all lanes of its host operand, including numeric lanes.
+        // A cached state load in those registers is invalid on one way into this join.
+        let mut changed = vec![(true, RESULT), (true, TEMP), (true, WRAPPED), (false, host::A)];
+        changed.extend(operands.iter().map(|&operand| (true, operand)));
+        self.asm.restore(known, &changed);
+    }
+
     /// RESULT = v quieted in the lanes where `v` is a NaN (applied from the lowest-priority
     /// operand up, so the first NaN in operand order wins; clobbers v, TEMP, WRAPPED)
     fn nan_override(&mut self, v: Reg) {
@@ -736,7 +758,7 @@ impl Emitter<'_> {
         self.emit(arm64::ubfx(false, VALUE, ADDRESS, 0, 4));
         self.emit(arm64::lsr(false, ADDRESS, ADDRESS, 4));
         self.emit(arm64::lsl(false, ADDRESS, ADDRESS, 4));
-        let entry = self.asm.label();
+        let entry = self.slow_entry();
         let join = self.asm.label();
         let base = if self.fastmem {
             self.emit(arm64::mov(B, ADDRESS));
@@ -768,7 +790,7 @@ impl Emitter<'_> {
         }
         self.emit(arm64::tbl1(RESULT, TABLE, THIRD));
         self.store_vr(RESULT, register);
-        self.asm.bind(join);
+        self.bind_join(join);
         self.slow.push(Slow::Handler {
             entry,
             join,
@@ -794,6 +816,7 @@ impl Emitter<'_> {
         index: usize,
     ) {
         use host::*;
+        self.order_store(ra(word));
         if !self.fast {
             self.fallback_handler(handler, word, pc, index);
             return;
@@ -802,11 +825,10 @@ impl Emitter<'_> {
         self.emit(arm64::ubfx(false, VALUE, ADDRESS, 0, 4));
         self.emit(arm64::lsr(false, ADDRESS, ADDRESS, 4));
         self.emit(arm64::lsl(false, ADDRESS, ADDRESS, 4));
-        let entry = self.asm.label();
+        let entry = self.slow_entry();
         let join = self.asm.label();
         let base = if self.fastmem {
             self.emit(arm64::mov(B, ADDRESS));
-            self.fault_sites.push((self.asm.code.len(), entry));
             SPARE
         } else {
             self.emit(arm64::lsr(false, A, ADDRESS, PAGE_SHIFT));
@@ -819,9 +841,6 @@ impl Emitter<'_> {
             self.emit(arm64::add_reg(true, B, C, B, PAGE_SHIFT));
             PHYSICAL
         };
-        // The block in register order
-        self.emit(arm64::ldr_q_reg(WRAPPED, base, B));
-        self.reverse_vector(WRAPPED);
         self.load_vr(TABLE, register);
         self.load_constant_vector(THIRD, &ASCENDING);
         // TBL indices: lane + sh (- 16 for stvrx)
@@ -832,25 +851,47 @@ impl Emitter<'_> {
             self.emit(arm64::simd3(simd::SUB, 0, SECOND, SECOND, TEMP));
         }
         self.emit(arm64::tbl1(RESULT, TABLE, SECOND));
-        // Mask: lanes i < 16 - sh (stvlx) or i >= 16 - sh (stvrx)
-        self.asm.load_constant(false, A, 16);
-        self.emit(arm64::sub_reg(false, A, A, VALUE));
-        self.emit(arm64::dup_general(0, TEMP, A));
+        // Only the bytes the instruction covers are stored: [sh, 16) of the block for stvlx,
+        // [0, sh) for stvrx (none when sh = 0), as the interpreter. Loading the whole block,
+        // merging and storing it back undid other threads' stores to the rest of the block
+        // between the load and the store (Fable II's heap: string bytes over map nodes and
+        // free lists, only with guest threads on several cores)
+        self.reverse_vector(RESULT);
+        self.emit(arm64::str_q(RESULT, CONTEXT, super::CONTEXT_SCRATCH));
+        // C: the first covered byte in the scratch, D: in guest memory, VALUE: their count
+        self.emit(arm64::add_imm(true, C, CONTEXT, super::CONTEXT_SCRATCH));
+        self.emit(arm64::add_reg(true, D, base, B, 0));
         if left {
-            self.emit(arm64::simd3(simd::CMHI, 0, TEMP, TEMP, THIRD));
-        } else {
-            self.emit(arm64::simd3(simd::CMHI, 0, TEMP, TEMP, THIRD));
-            self.emit(arm64::simd2(simd::NOT, 0, TEMP, TEMP));
+            self.emit(arm64::add_reg(true, C, C, VALUE, 0));
+            self.emit(arm64::add_reg(true, D, D, VALUE, 0));
+            self.asm.load_constant(false, A, 16);
+            self.emit(arm64::sub_reg(false, VALUE, A, VALUE));
         }
-        self.emit(arm64::simd3(simd::BSL, 0, TEMP, RESULT, WRAPPED));
-        self.reverse_vector(TEMP);
-        if self.fastmem {
-            // The merged block's store faults on a read-only page (the load above did not)
-            self.fault_sites.push((self.asm.code.len(), entry));
+        // By the count's bits: 16, 8, 4, 2, 1 bytes (16 only when the block is whole)
+        for (bit, bytes) in [(4u32, 16u32), (3, 8), (2, 4), (1, 2), (0, 1)] {
+            let skip = self.asm.label();
+            self.emit(arm64::ubfx(false, A, VALUE, bit, 1));
+            self.asm.compare_zero_to(A, false, false, skip);
+            if bytes == 16 {
+                self.emit(arm64::ldr_q_reg(TEMP, C, ZERO));
+                if self.fastmem {
+                    self.fault_sites.push((self.asm.code.len(), entry));
+                }
+                self.emit(arm64::str_q_reg(TEMP, D, ZERO));
+            } else {
+                self.emit(arm64::load_store_register(bytes, true, E, C, ZERO, false));
+                if self.fastmem {
+                    self.fault_sites.push((self.asm.code.len(), entry));
+                }
+                self.emit(arm64::load_store_register(bytes, false, E, D, ZERO, false));
+            }
+            if bit != 0 {
+                self.emit(arm64::add_imm(true, C, C, bytes));
+                self.emit(arm64::add_imm(true, D, D, bytes));
+            }
+            self.asm.bind(skip);
         }
-        self.emit(arm64::str_q_reg(TEMP, base, B));
-        self.asm.bind(join);
-        self.order_store();
+        self.bind_join(join);
         self.slow.push(Slow::Handler {
             entry,
             join,
@@ -874,6 +915,9 @@ impl Emitter<'_> {
         index: usize,
     ) {
         use host::*;
+        if store {
+            self.order_store(ra(word));
+        }
         if !self.fast {
             self.fallback_handler(handler, word, pc, index);
             return;
@@ -881,10 +925,10 @@ impl Emitter<'_> {
         self.effective_address(super::Form::Indexed, word);
         // Aligned to the access: it never crosses a page
         self.emit(arm64::clear_low_bits(ADDRESS, ADDRESS, bytes.trailing_zeros()));
-        let entry = self.asm.label();
+        let entry = self.slow_entry();
         let join = self.asm.label();
         // Registers either way changes; what else is known survives (the slow path reloads it)
-        let changed: Vec<(bool, Reg)> = [T0, T1, T2, T3, VALUE]
+        let changed: Vec<(bool, Reg)> = [T0, T1, T2, T3, E, VALUE]
             .map(|register| (false, register))
             .into_iter()
             .chain([(true, RESULT)])
@@ -920,11 +964,12 @@ impl Emitter<'_> {
                 }
                 self.emit(arm64::str_q_reg(RESULT, base, T1));
             } else {
-                // The element's word in guest order, through the context's scratch
+                // The element's word in guest order, through the context's scratch. E, not T2:
+                // with fastmem T0 and T2 hold cached guest GPRs (`FASTMEM_CACHE_REGISTERS`)
                 self.emit(arm64::str_q(RESULT, CONTEXT, super::CONTEXT_SCRATCH));
-                self.emit(arm64::ubfx(false, T2, ADDRESS, 0, 4));
+                self.emit(arm64::ubfx(false, E, ADDRESS, 0, 4));
                 self.emit(arm64::add_imm(true, T3, CONTEXT, super::CONTEXT_SCRATCH));
-                self.emit(arm64::load_store_register(4, true, VALUE, T3, T2, false));
+                self.emit(arm64::load_store_register(4, true, VALUE, T3, E, false));
                 if self.fastmem {
                     self.fault_sites.push((self.asm.code.len(), entry));
                 }
@@ -937,10 +982,7 @@ impl Emitter<'_> {
             self.emit(arm64::ldr_q_reg(RESULT, base, T1));
             self.reverse_vector(RESULT);
         }
-        self.asm.bind(join);
-        if store {
-            self.order_store();
-        }
+        self.bind_join(join);
         self.asm.restore(known.clone(), &[]);
         if !store {
             // Both ways: RESULT holds the loaded vector (the slow path read it from the state)

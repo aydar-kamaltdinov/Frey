@@ -18,16 +18,26 @@ FreyXma *frey_xma_open(int channels, int sample_rate) {
     const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_XMA2);
     if (!codec) return NULL;
     FreyXma *xma = calloc(1, sizeof(FreyXma));
+    if (!xma) return NULL;
     xma->context = avcodec_alloc_context3(codec);
+    if (!xma->context) {
+        free(xma);
+        return NULL;
+    }
     av_channel_layout_default(&xma->context->ch_layout, channels);
     xma->context->sample_rate = sample_rate;
     // XMA2WAVEFORMATEX (34 bytes): one stream, no channel mask
     xma->context->extradata = av_mallocz(34 + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (!xma->context->extradata) {
+        avcodec_free_context(&xma->context);
+        free(xma);
+        return NULL;
+    }
     xma->context->extradata_size = 34;
     xma->context->extradata[0] = 1;
     xma->packet = av_packet_alloc();
     xma->frame = av_frame_alloc();
-    if (avcodec_open2(xma->context, codec, NULL) < 0) {
+    if (!xma->packet || !xma->frame || avcodec_open2(xma->context, codec, NULL) < 0) {
         avcodec_free_context(&xma->context);
         av_packet_free(&xma->packet);
         av_frame_free(&xma->frame);
@@ -62,6 +72,27 @@ int frey_xma_decode(FreyXma *xma, const uint8_t *data, int size, float *out, int
         }
         av_frame_unref(xma->frame);
     }
+    return written;
+}
+
+// The end of a stream: the frames the decoder still holds (its overlap with the next frame,
+// which never comes) are taken out with an empty packet, then the decoder is made ready for a
+// new stream. Writes them as frey_xma_decode does; the floats written or a negative error.
+int frey_xma_drain(FreyXma *xma, float *out, int capacity) {
+    int result = avcodec_send_packet(xma->context, NULL);
+    if (result < 0 && result != AVERROR_EOF) return result;
+    int written = 0;
+    while (avcodec_receive_frame(xma->context, xma->frame) >= 0) {
+        int channels = xma->frame->ch_layout.nb_channels;
+        for (int i = 0; i < xma->frame->nb_samples; i++) {
+            for (int c = 0; c < channels; c++) {
+                if (written < capacity)
+                    out[written++] = ((const float *)xma->frame->extended_data[c])[i];
+            }
+        }
+        av_frame_unref(xma->frame);
+    }
+    avcodec_flush_buffers(xma->context);
     return written;
 }
 

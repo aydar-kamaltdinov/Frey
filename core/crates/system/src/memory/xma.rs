@@ -49,7 +49,7 @@ pub struct XmaHardware {
     /// The lock register's last value (2: the driver reads contexts back)
     pub lock: u32,
     /// Plain registers (others than the above), by offset
-    plain: std::collections::HashMap<u32, u32>,
+    plain: frey_gpu::fast_hash::FastMap<u32, u32>,
 }
 
 impl XmaHardware {

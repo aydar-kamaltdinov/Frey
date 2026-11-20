@@ -65,6 +65,11 @@ enum Mode {
     DualView,
     /// One mapping, mprotect around each update (mprotect granularity `page`).
     Protect { page: usize },
+    /// One anonymous read-write-execute mapping on 2 MiB boundaries with transparent huge
+    /// pages asked for (`FREY_JIT_HUGE=1`): the generated code's instruction fetches then miss
+    /// the TLB less than across 4 KiB pages of a shared memory file (no huge pages for those)
+    #[cfg(not(target_os = "macos"))]
+    Huge,
 }
 
 pub struct ExecMemory {
@@ -73,7 +78,10 @@ pub struct ExecMemory {
     /// Where code is written (the same as `base` except with two views).
     write: NonNull<u8>,
     capacity: usize,
+    /// The main paths fill the first half from its start, the slow paths the second half
+    /// (`append_cold`): within 64 MiB of each other, so a B reaches across
     used: usize,
+    cold_used: usize,
     mode: Mode,
 }
 
@@ -107,12 +115,18 @@ impl ExecMemory {
                 write: base,
                 capacity,
                 used: 0,
+                cold_used: 0,
                 mode: Mode::MapJit,
             })
         }
         #[cfg(not(target_os = "macos"))]
         {
-            Self::dual_view(capacity).or_else(|| {
+            let huge = std::env::var("FREY_JIT_HUGE").is_ok_and(|value| value == "1");
+            let huge = huge.then(|| Self::huge(capacity)).flatten();
+            if huge.is_none() && std::env::var("FREY_JIT_HUGE").is_ok() {
+                eprintln!("jit: FREY_JIT_HUGE: no read-write-execute mapping, two views instead");
+            }
+            huge.or_else(|| Self::dual_view(capacity)).or_else(|| {
                 let base = map(
                     libc::PROT_READ | libc::PROT_EXEC,
                     libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
@@ -126,10 +140,47 @@ impl ExecMemory {
                     write: base,
                     capacity,
                     used: 0,
+                    cold_used: 0,
                     mode: Mode::Protect { page },
                 })
             })
         }
+    }
+
+    /// `Mode::Huge`; None when the system refuses a writable executable mapping
+    #[cfg(not(target_os = "macos"))]
+    fn huge(capacity: usize) -> Option<Self> {
+        const HUGE_PAGE: usize = 2 << 20;
+        let span = capacity + HUGE_PAGE;
+        let start = map(
+            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            span,
+        )?;
+        let address = start.as_ptr() as usize;
+        let aligned = address.next_multiple_of(HUGE_PAGE);
+        // SAFETY: parts of the mapping just made, outside the aligned range kept
+        unsafe {
+            if aligned > address {
+                libc::munmap(start.as_ptr().cast(), aligned - address);
+            }
+            let tail = aligned + capacity;
+            if address + span > tail {
+                libc::munmap(tail as *mut libc::c_void, address + span - tail);
+            }
+            libc::madvise(aligned as *mut libc::c_void, capacity, libc::MADV_HUGEPAGE);
+        }
+        let base = NonNull::new(aligned as *mut u8)?;
+        eprintln!("jit: code memory on huge pages ({} MiB)", capacity >> 20);
+        Some(Self {
+            base,
+            write: base,
+            capacity,
+            used: 0,
+            cold_used: 0,
+            mode: Mode::Huge,
+        })
     }
 
     /// Two views of one memory file; None when the system refuses the executable view.
@@ -138,7 +189,11 @@ impl ExecMemory {
         // SAFETY: plain system calls; the descriptor is closed once both views exist (the
         // mappings keep the memory)
         unsafe {
-            let fd = libc::syscall(libc::SYS_memfd_create, c"frey-jit".as_ptr(), 0) as libc::c_int;
+            let fd = libc::syscall(
+                libc::SYS_memfd_create,
+                c"frey-jit".as_ptr(),
+                libc::MFD_CLOEXEC,
+            ) as libc::c_int;
             if fd < 0 {
                 return None;
             }
@@ -168,6 +223,7 @@ impl ExecMemory {
                     write,
                     capacity,
                     used: 0,
+                    cold_used: 0,
                     mode: Mode::DualView,
                 }),
                 (None, Some(write)) => {
@@ -179,13 +235,54 @@ impl ExecMemory {
         }
     }
 
+    /// Room left for main paths
     pub fn remaining(&self) -> usize {
-        self.capacity - self.used
+        self.capacity / 2 - self.used
+    }
+
+    /// Room left for slow paths
+    pub fn cold_remaining(&self) -> usize {
+        self.capacity / 2 - self.cold_used
     }
 
     /// Drops all code (the caller forgets every block pointing into it).
     pub fn clear(&mut self) {
         self.used = 0;
+        self.cold_used = 0;
+    }
+
+    /// Where the next `append` will run
+    pub fn next_address(&self) -> u64 {
+        // SAFETY: an address inside (or one past) the reservation, not dereferenced
+        unsafe { self.base.as_ptr().add(self.used) as u64 }
+    }
+
+    /// Where the next `append_cold` will run
+    pub fn next_cold_address(&self) -> u64 {
+        // SAFETY: as in `next_address`
+        unsafe { self.base.as_ptr().add(self.capacity / 2 + self.cold_used) as u64 }
+    }
+
+    /// `append` into the slow path half
+    pub fn append_cold(&mut self, code: &[u32]) -> Option<*const u8> {
+        let bytes = code.len() * 4;
+        if bytes > self.cold_remaining() {
+            return None;
+        }
+        let offset = self.capacity / 2 + self.cold_used;
+        // SAFETY: inside both views, past everything handed out before in this half
+        let (run, write) = unsafe {
+            (
+                self.base.as_ptr().add(offset),
+                self.write.as_ptr().add(offset),
+            )
+        };
+        self.begin_write(write, bytes);
+        // SAFETY: the range is in the mapping and writable now
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr().cast::<u8>(), write, bytes) };
+        self.end_write(run, write, bytes);
+        self.cold_used = (self.cold_used + bytes).next_multiple_of(16);
+        Some(run.cast_const())
     }
 
     /// Copies `code` (whole instructions) in and returns where it runs; None when full.
@@ -217,9 +314,12 @@ impl ExecMemory {
         let offset = address as usize - self.base.as_ptr() as usize;
         let bytes = super::arm64::INSTRUCTION_BYTES;
         assert_eq!(offset % bytes, 0);
-        assert!(offset
-            .checked_add(bytes)
-            .is_some_and(|end| end <= self.used));
+        let limit = if offset < self.capacity / 2 {
+            self.used
+        } else {
+            self.capacity / 2 + self.cold_used
+        };
+        assert!(offset.checked_add(bytes).is_some_and(|end| end <= limit));
         // SAFETY: the checked offset is inside both mappings, and no JIT code runs
         // while the backend compiles, invalidates or links blocks.
         let write = unsafe { self.write.as_ptr().add(offset) };
@@ -270,7 +370,7 @@ impl ExecMemory {
                 clear_instruction_cache(run, bytes);
             }
             #[cfg(not(target_os = "macos"))]
-            Mode::DualView => clear_instruction_cache(run, bytes),
+            Mode::DualView | Mode::Huge => clear_instruction_cache(run, bytes),
             _ => {
                 let _ = (run, write, bytes);
             }
@@ -293,6 +393,7 @@ impl Drop for ExecMemory {
 #[cfg(test)]
 impl ExecMemory {
     pub(super) fn audit_exhaust(&mut self) {
-        self.used = self.capacity;
+        self.used = self.capacity / 2;
+        self.cold_used = self.capacity / 2;
     }
 }

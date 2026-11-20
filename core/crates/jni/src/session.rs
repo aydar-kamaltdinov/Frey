@@ -21,6 +21,10 @@ use crate::window::{Display, Frame};
 
 /// Instructions per `System::run` call: short enough to check the clock and frames often.
 const SLICE_STEPS: u64 = 2_000_000;
+/// How often workers stop for the host's turn (`System::run_for`)
+const HOST_TURN_EVERY: Duration = Duration::from_millis(50);
+/// The same while the frames shown go through `show_new_frame`
+const HOST_TURN_FOR_FRAMES: Duration = Duration::from_millis(16);
 /// Frames shown per second at most; presented frames in between are not read back.
 const MAX_SHOWN_PER_SECOND: u32 = 60;
 
@@ -57,7 +61,7 @@ pub struct Session {
     running_time: Duration,
     /// The previous report's snapshot (frames, running time, host ns per guest thread): the
     /// report shows what happened since, so a movie and a menu read apart
-    last_report: Option<(u64, Duration, std::collections::HashMap<u32, u64>, u64)>,
+    last_report: Option<(u64, Duration, frey_gpu::fast_hash::FastMap<u32, u64>, u64)>,
     /// The per-window lines so far (the newest `HISTORY_LINES`), oldest first
     history: std::collections::VecDeque<String>,
 }
@@ -78,8 +82,8 @@ fn load(path: &Path) -> Result<(Xex, Option<Arc<dyn Volume>>), String> {
     let error = |e: frey_formats::Error| e.to_string();
     if let Some(dump) = game::open(path).map_err(error)? {
         let volume: Arc<dyn Volume> = Arc::from(dump.open_volume().map_err(error)?);
-        let xex = Xex::read(volume.open(game::EXECUTABLE).map_err(error)?.as_ref())
-            .map_err(error)?;
+        let xex =
+            Xex::read(volume.open(game::EXECUTABLE).map_err(error)?.as_ref()).map_err(error)?;
         return Ok((xex, Some(volume)));
     }
     let storage: Arc<dyn ReadAt> = Arc::new(FileStorage::open(path).map_err(error)?);
@@ -91,20 +95,46 @@ impl Session {
     /// renderer.
     pub fn open(path: &Path) -> Result<Self, String> {
         let (xex, disc) = load(path)?;
+        // The freeze journal starts fresh with each title session
+        frey_gpu::freeze_journal::reset();
+        frey_gpu::freeze_journal::start_host_probe();
         let mut system = System::load(&xex, disc).map_err(|e| format!("load: {e:?}"))?;
         // The app shows sign-in prompts (a name field with the system keyboard)
-        system.kernel.profiles.signin.lock().unwrap_or_else(|poison| poison.into_inner()).host = true;
+        system
+            .kernel
+            .profiles
+            .signin
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .host = true;
         // The live view on the device's loopback (reach it with adb forward); a busy port only
         // leaves it off
         let _ = system.start_live(frey_system::live::DEFAULT_PORT, "");
         let renderer = frey_vulkan::renderer::VulkanRenderer::new()?;
         let name = renderer.device_name().to_string();
-        system.kernel.graphics.processor().renderer = Some(Box::new(renderer));
+        system.kernel.graphics.processor().renderer = Some(match recording_spec() {
+            Some((path, when, frames)) => {
+                let after = match when {
+                    When::Seconds(seconds) => Duration::from_secs_f64(seconds),
+                    _ => Duration::ZERO,
+                };
+                let recorder =
+                    frey_gpu::replay::RecordingRenderer::new(Box::new(renderer), &path, after, frames);
+                Box::new(match when {
+                    When::File(trigger) => recorder.when_file(&trigger),
+                    When::Frames(frame) => recorder.after_frames(frame),
+                    When::Seconds(_) => recorder,
+                })
+            }
+            None => Box::new(renderer),
+        });
         if frey_system::gpu_thread::wanted() {
             system.start_gpu_thread();
         }
         #[cfg(target_os = "android")]
         let sound = crate::sound::Sound::start(system.kernel.audio.output.clone());
+        let controls: Arc<Mutex<Controls>> = Arc::default();
+        system.controls = Some(controls.clone());
         Ok(Self {
             #[cfg(target_os = "android")]
             _sound: sound,
@@ -114,7 +144,7 @@ impl Session {
             presented: Arc::default(),
             capture: Arc::default(),
             captures: [0; 2],
-            controls: Arc::default(),
+            controls,
             shown_swaps: 0,
             last_shown: None,
             frames_shown: 0,
@@ -165,7 +195,14 @@ impl Session {
                 let taken = self.request_capture();
                 self.captures[taken as usize] += 1;
             }
-            let stop = self.system.run(SLICE_STEPS);
+            // A picture copied here needs the host's turn for each frame
+            let turn = if frey_vulkan::present::cpu_path_allowed() {
+                HOST_TURN_FOR_FRAMES
+            } else {
+                HOST_TURN_EVERY
+            };
+            let stop = self.system.run_for(turn, SLICE_STEPS);
+            self.dump_frame_on_request();
             self.show_new_frame();
             self.presented
                 .store(self.system.kernel.graphics.frames(), Ordering::Relaxed);
@@ -193,7 +230,10 @@ impl Session {
             return;
         }
         let interval = Duration::from_secs(1) / MAX_SHOWN_PER_SECOND;
-        if self.last_shown.is_some_and(|last| last.elapsed() < interval) {
+        if self
+            .last_shown
+            .is_some_and(|last| last.elapsed() < interval)
+        {
             return;
         }
         // The swap counts as shown once its picture arrived: the GPU thread hands frames over
@@ -212,9 +252,10 @@ impl Session {
             self.recent_frames.push_back(frame);
             while self.recent_frames.len() > RECENT_FRAMES {
                 let old = self.recent_frames.pop_front().expect("non-empty");
-                if let (Ok(old), Some(thread)) =
-                    (Arc::try_unwrap(old), &self.system.kernel.graphics.gpu_thread)
-                {
+                if let (Ok(old), Some(thread)) = (
+                    Arc::try_unwrap(old),
+                    &self.system.kernel.graphics.gpu_thread,
+                ) {
                     thread.recycle(old.rgba);
                 }
             }
@@ -232,7 +273,9 @@ impl Session {
             let x = (point % BLACK_GRID * 2 + 1) * width / (BLACK_GRID * 2);
             let y = (point / BLACK_GRID * 2 + 1) * height / (BLACK_GRID * 2);
             let at = (y * width + x) * 4;
-            frame.rgba[at..at + 3].iter().all(|&channel| channel < BLACK_LEVEL)
+            frame.rgba[at..at + 3]
+                .iter()
+                .all(|&channel| channel < BLACK_LEVEL)
         });
         if !black {
             self.lit_frame_seen = true;
@@ -246,10 +289,61 @@ impl Session {
     }
 
     fn lock_display(&self) -> std::sync::MutexGuard<'_, Option<Display>> {
-        self.display.lock().unwrap_or_else(|poison| poison.into_inner())
+        self.display
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     /// The front buffer of the last frame the GPU finished (copied at its end).
+    /// Debugging (env `FREY_DUMP_PRESENT=<folder>`): when `<folder>/dump-now` appears (`adb
+    /// shell touch`), the frame the game presents now is saved as `<folder>/present-<frame>.ppm`
+    /// (the front buffer before the display gamma and the window), its size logged
+    fn dump_frame_on_request(&mut self) {
+        static FOLDER: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+        let Some(folder) = FOLDER
+            .get_or_init(|| std::env::var("FREY_DUMP_PRESENT").ok().map(Into::into))
+            .clone()
+        else {
+            return;
+        };
+        let trigger = folder.join("dump-now");
+        if !trigger.exists() || std::fs::remove_file(&trigger).is_err() {
+            return;
+        }
+        let frame = self.system.kernel.graphics.frames();
+        // Frames shown straight through the swapchain are not read back: the front buffer's
+        // resolve output is read from the renderer instead
+        let picture = self.front_buffer().or_else(|| {
+            let mut processor = self.system.kernel.graphics.processor();
+            let address = processor.last_front_buffer;
+            let (width, height, rgba) = processor.renderer.as_mut()?.capture(address)?;
+            eprintln!("present dump: front buffer {address:08X} read from its resolve output");
+            Some(Frame {
+                width,
+                height,
+                rgba,
+            })
+        });
+        let Some(picture) = picture else {
+            eprintln!("present dump at frame {frame}: no frame readable");
+            return;
+        };
+        let path = folder.join(format!("present-{frame}.ppm"));
+        let mut bytes = format!("P6\n{} {}\n255\n", picture.width, picture.height).into_bytes();
+        for pixel in picture.rgba.chunks_exact(4) {
+            bytes.extend_from_slice(&pixel[..3]);
+        }
+        match std::fs::write(&path, bytes) {
+            Ok(()) => eprintln!(
+                "present dump at frame {frame}: {}x{} into {}",
+                picture.width,
+                picture.height,
+                path.display()
+            ),
+            Err(error) => eprintln!("present dump at frame {frame}: {error}"),
+        }
+    }
+
     fn front_buffer(&mut self) -> Option<Frame> {
         let graphics = &self.system.kernel.graphics;
         let (width, height, rgba) = match &graphics.gpu_thread {
@@ -273,16 +367,22 @@ impl Session {
             .map(|index| self.system.backtrace(index))
             .collect();
         let system = &self.system;
-        let (waiting_on, waiting_at) = {
-            let processor = system.kernel.graphics.processor();
-            (processor.waiting_on, processor.waiting_at)
-        };
-        let mut lines = vec![format!(
-            "gpu waiting on: {waiting_on:?} at {waiting_at:?}"
-        )];
+        let mut lines = vec![match system.kernel.graphics.try_processor() {
+            Some(processor) => format!(
+                "gpu waiting on: {:?} at {:?}",
+                processor.waiting_on, processor.waiting_at
+            ),
+            None => format!(
+                "gpu: busy (holds the command processor): {}",
+                frey_vulkan::stall::describe()
+            ),
+        }];
         lines.push("threads (id, instructions, pc, lr, status):".into());
         for (thread, calls) in system.kernel.scheduler.threads.iter().zip(&backtraces) {
-            if matches!(thread.status, frey_system::kernel::scheduler::ThreadStatus::Exited(_)) {
+            if matches!(
+                thread.status,
+                frey_system::kernel::scheduler::ThreadStatus::Exited(_)
+            ) {
                 continue;
             }
             let calls: Vec<String> = calls.iter().map(|a| format!("{a:08X}")).collect();
@@ -335,6 +435,8 @@ impl Session {
 
     pub fn report(&mut self) -> String {
         let graphics = &self.system.kernel.graphics;
+        let audio = &self.system.kernel.audio;
+        let pcm = audio.output.stats();
         let seconds = self.running_time.as_secs_f64().max(1e-9);
         let mut lines = vec![
             format!("renderer: {}", self.renderer),
@@ -350,16 +452,36 @@ impl Session {
                 seconds,
                 self.system.retired_instructions as f64 / seconds / 1e6
             ),
+            format!(
+                "audio frames: {} called, {} submitted",
+                audio.frames_called, audio.frames_submitted
+            ),
+            format!(
+                "audio PCM16 samples (both channels): {} produced, {} consumed, {} requested; silence_empty {}, silence_lock {}, overflow_discarded {}",
+                pcm.produced, pcm.consumed, pcm.requested,
+                pcm.silence_empty, pcm.silence_lock, pcm.overflow_discarded
+            ),
+            {
+                let xma = self.system.kernel.xma_decoder.lock().unwrap_or_else(|p| p.into_inner());
+                format!(
+                    "xma: {} packets decoded, {} failed; {} stream ends drained ({} samples of last frames recovered, {} of silence completing a block)",
+                    xma.counts.packets, xma.errors, xma.counts.drains, xma.counts.drained_samples, xma.counts.padded_samples
+                )
+            },
         ];
         // Since the previous report: frames per second and where host time went by thread
-        let threads: std::collections::HashMap<u32, u64> = self
+        let threads: frey_gpu::fast_hash::FastMap<u32, u64> = self
             .system
             .thread_time
             .iter()
             .map(|(&thread, &(_, _, nanos))| (thread, nanos))
             .collect();
         if let Some((frames, time, previous, graphics_before)) = &self.last_report {
-            let window = self.running_time.saturating_sub(*time).as_secs_f64().max(1e-9);
+            let window = self
+                .running_time
+                .saturating_sub(*time)
+                .as_secs_f64()
+                .max(1e-9);
             let mut shares: Vec<(u32, f64)> = threads
                 .iter()
                 .map(|(&thread, &nanos)| {
@@ -377,8 +499,10 @@ impl Session {
             if self.history.len() == HISTORY_LINES {
                 self.history.pop_front();
             }
-            let graphics_share = self.system.graphics_busy_nanos().saturating_sub(*graphics_before)
-                as f64
+            let graphics_share = self
+                .system
+                .graphics_busy_nanos()
+                .saturating_sub(*graphics_before) as f64
                 / 1e9
                 / window;
             // What the CPU thread did not spend running guest threads: idle waits, scheduling
@@ -392,8 +516,28 @@ impl Session {
                 listed.join(", ")
             ));
         }
+        let workers = &self.system.worker_time;
+        let seconds = |counter: &std::sync::atomic::AtomicU64| {
+            counter.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9
+        };
+        lines.push(format!(
+            "workers: guest code {:.1} s, kernel lock held {:.1} s, waited for {:.1} s, idle {:.1} s",
+            seconds(&workers.guest),
+            seconds(&workers.locked),
+            seconds(&workers.lock_wait),
+            seconds(&workers.idle)
+        ));
+        lines.extend(self.system.lock_report());
+        lines.extend(self.system.timeout_report());
+        lines.push(frey_gpu::freeze_journal::report());
         if let Some(stop) = &self.stop {
-            lines.push(format!("stopped: {stop}"));
+            // A fault prints the journal (threads, registers, last calls) into the log
+            let journal = if stop.contains("MemoryFault") {
+                " (why: the journal at the end of log.txt next to this report)"
+            } else {
+                ""
+            };
+            lines.push(format!("stopped: {stop}{journal}"));
         }
         if self.black_frame_count > 0 {
             let listed: Vec<String> = self
@@ -416,13 +560,24 @@ impl Session {
         if let Some(thread) = &graphics.gpu_thread {
             lines.extend(thread.time_report());
         }
-        {
-            let processor = graphics.processor();
-            if let Some(renderer) = &processor.renderer {
-                lines.push(renderer.report());
+        // Without waiting: a GPU thread hung in the renderer holds the processor, and the
+        // report must still come out (with what the render threads wait for)
+        lines.push(format!(
+            "render threads: {}",
+            frey_vulkan::stall::describe()
+        ));
+        match graphics.try_processor() {
+            Some(processor) => {
+                if let Some(renderer) = &processor.renderer {
+                    lines.push(renderer.report());
+                }
+                for (warning, count) in processor.warning_list() {
+                    lines.push(format!("missing {count} x {warning}"));
+                }
             }
-            for (warning, count) in processor.warning_list() {
-                lines.push(format!("missing {count} x {warning}"));
+            None => {
+                lines.push("renderer report as last published (the GPU thread holds the command processor):".into());
+                lines.push(frey_vulkan::stall::published_report());
             }
         }
         self.last_report = Some((
@@ -436,4 +591,37 @@ impl Session {
         lines.extend(self.state_lines());
         lines.join("\n")
     }
+}
+
+/// When a recording begins (`recording_spec`)
+enum When {
+    Seconds(f64),
+    Frames(u64),
+    /// At the first frame end after this file appears
+    File(String),
+}
+
+/// Debugging (env `FREY_RECORD=<file>,<seconds | f<frame> | file:<trigger>>,<frames>`, set
+/// through the `debug.frey.env` property): record the renderer's inputs for frey-replay, as
+/// frey-run does; `file:` begins when the trigger file appears (`adb shell touch` once the
+/// player reached the scene; a relative trigger lies next to the recording)
+fn recording_spec() -> Option<(String, When, u32)> {
+    let spec = std::env::var("FREY_RECORD").ok()?;
+    let mut parts = spec.split(',');
+    let path = parts.next()?.to_string();
+    let when = parts.next()?;
+    let when = if let Some(trigger) = when.strip_prefix("file:") {
+        // A relative trigger lies next to the recording (the property holds 92 bytes)
+        let trigger = std::path::Path::new(&path)
+            .parent()
+            .filter(|_| !trigger.starts_with('/'))
+            .map_or(trigger.into(), |folder| folder.join(trigger));
+        When::File(trigger.to_string_lossy().into_owned())
+    } else if let Some(frame) = when.strip_prefix('f') {
+        When::Frames(frame.parse().ok()?)
+    } else {
+        When::Seconds(when.parse().ok()?)
+    };
+    let frames = parts.next().and_then(|n| n.parse().ok()).unwrap_or(1);
+    Some((path, when, frames))
 }

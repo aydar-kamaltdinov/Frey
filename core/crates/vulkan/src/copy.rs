@@ -25,6 +25,8 @@ pub const FORMATS: [vk::Format; 6] = [
 /// One triangle covers the viewport
 const VERTICES: u32 = 3;
 
+/// Handles only: copied into the recording thread's commands (`recorder`)
+#[derive(Clone, Copy)]
 pub struct CopyPipeline {
     pub set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
@@ -40,7 +42,10 @@ fn words(bytes: &[u8]) -> Vec<u32> {
 }
 
 /// A shader module from SPIR-V bytes
-pub(crate) fn shader_module(device: &ash::Device, bytes: &[u8]) -> Result<vk::ShaderModule, vk::Result> {
+pub(crate) fn shader_module(
+    device: &ash::Device,
+    bytes: &[u8],
+) -> Result<vk::ShaderModule, vk::Result> {
     let code = words(bytes);
     // SAFETY: valid SPIR-V compiled from this crate's sources; the caller destroys the module
     unsafe { device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }
@@ -71,10 +76,11 @@ pub(crate) fn fullscreen_pipeline(
             .name(c"main"),
     ];
     let formats = [format];
-    let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
+    let mut rendering =
+        vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
-    let assembly =
-        vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
     let viewport = vk::PipelineViewportStateCreateInfo::default()
         .viewport_count(1)
         .scissor_count(1);
@@ -82,10 +88,10 @@ pub(crate) fn fullscreen_pipeline(
         .polygon_mode(vk::PolygonMode::FILL)
         .cull_mode(vk::CullModeFlags::NONE)
         .line_width(1.0);
-    let multisample =
-        vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
-    let attachments =
-        [vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA)];
+    let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let attachments = [vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::RGBA)];
     let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
     let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
@@ -224,7 +230,13 @@ impl CopyPipeline {
                 &[set],
                 &[],
             );
-            device.cmd_push_constants(command, self.layout, vk::ShaderStageFlags::FRAGMENT, 0, &push);
+            device.cmd_push_constants(
+                command,
+                self.layout,
+                vk::ShaderStageFlags::FRAGMENT,
+                0,
+                &push,
+            );
             device.cmd_set_viewport(
                 command,
                 0,

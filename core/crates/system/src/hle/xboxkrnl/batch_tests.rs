@@ -1,0 +1,156 @@
+//! Tests of the kernel calls added for Fable II's missing imports, through real `Call`s.
+
+use frey_cpu::memory::Memory;
+use frey_cpu::state::ThreadState;
+
+use super::super::{Call, Failure, Outcome};
+use crate::memory::GuestMemory;
+
+const MEMORY: u32 = 0x4000_0000;
+
+/// Runs `function` with `arguments` in r3... over a fresh memory `setup` fills; the outcome and
+/// the memory
+fn run(
+    function: fn(&mut Call) -> Result<Outcome, Failure>,
+    arguments: &[u64],
+    setup: impl FnOnce(&mut GuestMemory),
+) -> (Result<Outcome, Failure>, GuestMemory) {
+    let mut memory = GuestMemory::new();
+    memory.map(MEMORY, 0x10000).unwrap();
+    setup(&mut memory);
+    let mut state = ThreadState::default();
+    for (index, value) in arguments.iter().enumerate() {
+        state.gpr[3 + index] = *value;
+    }
+    let mut data = Default::default();
+    let mut kernel = Default::default();
+    let image = Default::default();
+    let outcome = function(&mut Call {
+        state: &mut state,
+        memory: &mut memory,
+        data: &mut data,
+        kernel: &mut kernel,
+        image: &image,
+    });
+    (outcome, memory)
+}
+
+fn returned(outcome: Result<Outcome, Failure>) -> u64 {
+    match outcome {
+        Ok(Outcome::Return(value)) => value,
+        other => panic!("not a return: {:?}", other.err()),
+    }
+}
+
+fn write_wide(memory: &mut GuestMemory, at: u32, text: &str) {
+    for (index, unit) in text.encode_utf16().chain([0]).enumerate() {
+        memory.write_u16(at + 2 * index as u32, unit).unwrap();
+    }
+}
+
+fn read_wide(memory: &mut GuestMemory, at: u32) -> String {
+    let mut units = Vec::new();
+    for index in 0.. {
+        match memory.read_u16(at + 2 * index).unwrap() {
+            0 => break,
+            unit => units.push(unit),
+        }
+    }
+    String::from_utf16_lossy(&units)
+}
+
+#[test]
+fn vswprintf_formats_wide_and_narrow_strings() {
+    let (buffer, format, list, wide, narrow) =
+        (MEMORY, MEMORY + 0x1000, MEMORY + 0x2000, MEMORY + 0x3000, MEMORY + 0x3100);
+    let (outcome, mut memory) = run(super::printf::vswprintf, &[buffer as u64, format as u64, list as u64], |m| {
+        write_wide(m, format, "%s/%hs=%d %c");
+        write_wide(m, wide, "Fable");
+        m.write_bytes(narrow, b"save\0").unwrap();
+        for (index, value) in [wide as u64, narrow as u64, 42, 'Z' as u64].iter().enumerate() {
+            m.write_u64(list + 8 * index as u32, *value).unwrap();
+        }
+    });
+    assert_eq!(returned(outcome), 15);
+    assert_eq!(read_wide(&mut memory, buffer), "Fable/save=42 Z");
+}
+
+#[test]
+fn rtl_compare_string_n_compares_bytes_then_lengths() {
+    let (a, b) = (MEMORY, MEMORY + 0x100);
+    let compare = |first: &'static [u8], second: &'static [u8], insensitive: u64| {
+        let (outcome, _) = run(
+            super::strings::rtl_compare_string_n,
+            &[a as u64, first.len() as u64, b as u64, second.len() as u64, insensitive],
+            |m| {
+                m.write_bytes(a, first).unwrap();
+                m.write_bytes(b, second).unwrap();
+            },
+        );
+        returned(outcome) as i64 as i32
+    };
+    assert_eq!(compare(b"Data", b"DATA", 1), 0);
+    assert!(compare(b"Data", b"DATA", 0) > 0);
+    assert!(compare(b"dat", b"data", 1) < 0);
+    assert!(compare(b"datb", b"data", 1) > 0);
+}
+
+#[test]
+fn rtl_upcase_unicode_char_maps_one_unit() {
+    let upper = |c: char| returned(run(super::strings::rtl_upcase_unicode_char, &[c as u64], |_| {}).0);
+    assert_eq!(upper('a'), 'A' as u64);
+    assert_eq!(upper('ж'), 'Ж' as u64);
+    assert_eq!(upper('1'), '1' as u64);
+    // ß upper-cases to two characters: kept
+    assert_eq!(upper('ß'), 'ß' as u64);
+}
+
+#[test]
+fn xe_crypt_sha_hashes_its_inputs_together() {
+    let (input, out) = (MEMORY, MEMORY + 0x100);
+    let (outcome, mut memory) = run(
+        super::crypt::xe_crypt_sha,
+        &[input as u64, 1, input as u64 + 1, 2, 0, 0, out as u64, 20],
+        |m| m.write_bytes(input, b"abc").unwrap(),
+    );
+    returned(outcome);
+    let mut digest = [0u8; 20];
+    for (index, byte) in digest.iter_mut().enumerate() {
+        *byte = memory.read_u8(out + index as u32).unwrap();
+    }
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(hex, "a9993e364706816aba3e25717850c26c9cd0d89d");
+}
+
+#[test]
+fn rtl_image_xex_header_field_finds_values_and_data() {
+    let header = MEMORY;
+    let field = |key: u64| {
+        returned(
+            run(super::executable::rtl_image_xex_header_field, &[header as u64, key], |m| {
+                m.write_u32(header, 0x5845_5832).unwrap();
+                m.write_u32(header + 0x14, 2).unwrap();
+                // A value field (low byte 1) and a data field at offset 0x200
+                for (index, (key, value)) in [(0x0001_0001u32, 0x1234u32), (0x0002_0104, 0x200)].iter().enumerate() {
+                    m.write_u32(header + 0x18 + 8 * index as u32, *key).unwrap();
+                    m.write_u32(header + 0x1C + 8 * index as u32, *value).unwrap();
+                }
+            })
+            .0,
+        )
+    };
+    assert_eq!(field(0x0001_0001), 0x1234);
+    assert_eq!(field(0x0002_0104), (header + 0x200) as u64);
+    assert_eq!(field(0x0003_0001), 0);
+}
+
+#[test]
+fn a_bug_check_stops_the_title_with_its_code() {
+    let (outcome, _) = run(super::debug::ke_bug_check_ex, &[0xF4, 1, 2, 3, 4], |_| {});
+    match outcome {
+        Err(Failure::TitleStopped(reason)) => {
+            assert!(reason.contains("000000F4") && reason.contains("00000004"), "{reason}");
+        }
+        other => panic!("{:?}", other.err()),
+    }
+}

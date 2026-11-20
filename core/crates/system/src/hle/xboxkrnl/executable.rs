@@ -25,14 +25,19 @@ pub fn xex_check_executable_privilege(call: &mut Call) -> Result<Outcome, Failur
 pub fn xex_get_module_handle(call: &mut Call) -> Result<Outcome, Failure> {
     let (name_at, out) = (call.argument_u32(0), call.argument_u32(1));
     let name = read_name(call, name_at)?;
-    let handle = call.kernel.modules.by_name(&name).map(|module| module.handle);
+    let handle = call
+        .kernel
+        .modules
+        .by_name(&name)
+        .map(|module| module.handle);
     if out != 0 {
         call.memory.write_u32(out, handle.unwrap_or(0))?;
     }
     if handle.is_some() {
         return Ok(Outcome::Return(status::SUCCESS as u64));
     }
-    call.kernel.note_once(&format!("XexGetModuleHandle: {name:?} reported not found"));
+    call.kernel
+        .note_once(&format!("XexGetModuleHandle: {name:?} reported not found"));
     Ok(Outcome::Return(status::DLL_NOT_FOUND as u64))
 }
 
@@ -59,10 +64,17 @@ pub fn xex_load_image(call: &mut Call) -> Result<Outcome, Failure> {
         if out != 0 {
             call.memory.write_u32(out, 0)?;
         }
-        call.kernel.note_once(&format!("XexLoadImage: system module {name} reported not found"));
+        call.kernel.note_once(&format!(
+            "XexLoadImage: system module {name} reported not found"
+        ));
         return Ok(Outcome::Return(status::DLL_NOT_FOUND as u64));
     }
-    if let Some(handle) = call.kernel.modules.by_name(&name).map(|module| module.handle) {
+    if let Some(handle) = call
+        .kernel
+        .modules
+        .by_name(&name)
+        .map(|module| module.handle)
+    {
         if let Some(module) = call.kernel.modules.by_handle(handle) {
             module.references += 1;
         }
@@ -72,14 +84,24 @@ pub fn xex_load_image(call: &mut Call) -> Result<Outcome, Failure> {
         return Ok(Outcome::Return(status::SUCCESS as u64));
     }
     let Some(xex) = read_module(call, &name) else {
-        call.kernel.log.push(format!("XexLoadImage: {name} not found"));
+        call.kernel
+            .log
+            .push(format!("XexLoadImage: {name} not found"));
         return Ok(Outcome::Return(status::DLL_NOT_FOUND as u64));
     };
-    let shared: Vec<_> = call.image.variables.iter().chain(&call.kernel.modules.variables).cloned().collect();
+    let shared: Vec<_> = call
+        .image
+        .variables
+        .iter()
+        .chain(&call.kernel.modules.variables)
+        .cloned()
+        .collect();
     let (image, exports) = crate::loader::load_module(&xex, call.memory, call.data, &shared)
         .map_err(|error| Failure::Unsupported(format!("loading module {name}: {error:?}")))?;
     if image.tls.slot_count != 0 {
-        return Err(Failure::Unsupported(format!("module {name} with TLS slots")));
+        return Err(Failure::Unsupported(format!(
+            "module {name} with TLS slots"
+        )));
     }
     let module_variables = crate::kernel::variables::initialize(&image, call.memory)?;
     if call.kernel.variables.time_stamp_bundle.is_none() {
@@ -130,12 +152,18 @@ fn read_module(call: &mut Call, name: &str) -> Option<frey_formats::xex::Xex> {
 /// XexGetProcedureAddress(module, ordinal, address*): an export of a loaded module by ordinal
 pub fn xex_get_procedure_address(call: &mut Call) -> Result<Outcome, Failure> {
     const ORDINAL_LIMIT: u32 = 0x1_0000;
-    let (handle, ordinal, out) = (call.argument_u32(0), call.argument_u32(1), call.argument_u32(2));
+    let (handle, ordinal, out) = (
+        call.argument_u32(0),
+        call.argument_u32(1),
+        call.argument_u32(2),
+    );
     if ordinal >= ORDINAL_LIMIT {
         return Err(Failure::Unsupported("procedures by name".into()));
     }
     let Some(module) = call.kernel.modules.by_handle(handle) else {
-        return Err(Failure::Unsupported(format!("procedures of module handle {handle:08X}")));
+        return Err(Failure::Unsupported(format!(
+            "procedures of module handle {handle:08X}"
+        )));
     };
     let address = module.exports.address(ordinal);
     if out != 0 {
@@ -179,7 +207,11 @@ fn read_name(call: &mut Call, at: u32) -> Result<String, Failure> {
 /// are C strings of up to 8 characters.
 pub fn xex_get_module_section(call: &mut Call) -> Result<Outcome, Failure> {
     const NAME_LENGTH: u32 = 8;
-    let (name_at, data_out, size_out) = (call.argument_u32(1), call.argument_u32(2), call.argument_u32(3));
+    let (name_at, data_out, size_out) = (
+        call.argument_u32(1),
+        call.argument_u32(2),
+        call.argument_u32(3),
+    );
     let mut name = String::new();
     for offset in 0..NAME_LENGTH {
         match call.memory.read_u8(name_at + offset)? {
@@ -188,7 +220,8 @@ pub fn xex_get_module_section(call: &mut Call) -> Result<Outcome, Failure> {
         }
     }
     let Some(&(_, address, size)) = call.image.resources.iter().find(|(n, _, _)| *n == name) else {
-        call.kernel.note_once(&format!("XexGetModuleSection: no section {name:?}"));
+        call.kernel
+            .note_once(&format!("XexGetModuleSection: no section {name:?}"));
         return Ok(Outcome::Return(status::NOT_FOUND as u64));
     };
     if data_out != 0 {
@@ -198,4 +231,35 @@ pub fn xex_get_module_section(call: &mut Call) -> Result<Outcome, Failure> {
         call.memory.write_u32(size_out, size)?;
     }
     Ok(Outcome::Return(status::SUCCESS as u64))
+}
+
+/// "XEX2", the header's magic
+const XEX2_MAGIC: u32 = 0x5845_5832;
+/// The optional header count and the first (key, value) pair
+const XEX_HEADER_COUNT: u32 = 0x14;
+const XEX_HEADER_ENTRIES: u32 = 0x18;
+/// Optional headers read at most
+const XEX_HEADER_LIMIT: u32 = 256;
+
+/// RtlImageXexHeaderField(XEX header, key) (xkelib keXexInfo.h): the optional header `key` of
+/// the header at the address: its value for keys whose low byte is 0 or 1 (the value is the
+/// data), else the address of its data; 0 when the field or the header is not there
+pub fn rtl_image_xex_header_field(call: &mut Call) -> Result<Outcome, Failure> {
+    let (header, key) = (call.argument_u32(0), call.argument_u32(1));
+    if header == 0 || call.memory.read_u32(header)? != XEX2_MAGIC {
+        call.kernel.note_once(&format!(
+            "RtlImageXexHeaderField({header:08X}, {key:08X}): no XEX header there, answered 0"
+        ));
+        return Ok(Outcome::Return(0));
+    }
+    let count = call.memory.read_u32(header + XEX_HEADER_COUNT)?.min(XEX_HEADER_LIMIT);
+    for index in 0..count {
+        let entry = header + XEX_HEADER_ENTRIES + 8 * index;
+        if call.memory.read_u32(entry)? == key {
+            let value = call.memory.read_u32(entry + 4)?;
+            let answer = if key & 0xFF <= 1 { value } else { header + value };
+            return Ok(Outcome::Return(answer as u64));
+        }
+    }
+    Ok(Outcome::Return(0))
 }

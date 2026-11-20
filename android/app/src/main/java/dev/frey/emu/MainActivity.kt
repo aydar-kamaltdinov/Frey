@@ -1,6 +1,7 @@
 package dev.frey.emu
 
 import android.content.Intent
+import dev.frey.emu.core.NativeCore
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
@@ -22,6 +23,27 @@ import dev.frey.emu.run.RunScreen
 import dev.frey.emu.run.dumpPath
 import dev.frey.emu.ui.theme.FreyTheme
 
+/** Intent extra: the installed driver (`Drivers` id, "" for the system's) for this launch's runs. */
+const val EXTRA_DRIVER = "driver"
+
+/**
+ * Intent extra: a driver zip the app can read (for example pushed into its files folder) to
+ * install and use for this launch's runs.
+ */
+const val EXTRA_DRIVER_ZIP = "driver_zip"
+
+/** Intent extra: Turnip flags (`TU_DEBUG`) for this launch in place of the settings' ("" for none). */
+const val EXTRA_TU_DEBUG = "tu_debug"
+
+/** Options of this launch given by intent extras (scripted runs), over the settings; as Loki's. */
+object LaunchOptions {
+    /** See [EXTRA_DRIVER]; null: the settings decide. */
+    var driver: String? = null
+
+    /** See [EXTRA_TU_DEBUG]; null: the settings decide. */
+    var tuDebug: String? = null
+}
+
 class MainActivity : ComponentActivity() {
     private val library: LibraryViewModel by viewModels()
 
@@ -39,6 +61,19 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // ... --es driver "<installed id>" or --es driver_zip "<path of a zip the app can read>"
+        LaunchOptions.driver = intent?.getStringExtra(EXTRA_DRIVER)
+        LaunchOptions.tuDebug = intent?.getStringExtra(EXTRA_TU_DEBUG)
+        intent?.getStringExtra(EXTRA_DRIVER_ZIP)?.let { path ->
+            when (val result = dev.frey.emu.settings.Drivers.installZip(this, java.io.File(path))) {
+                is dev.frey.emu.settings.DriverResult.Ok -> LaunchOptions.driver = result.driver.id
+                is dev.frey.emu.settings.DriverResult.Error -> android.util.Log.w("frey", "driver zip $path: ${result.message}")
+            }
+        }
+        val displays = getSystemService(android.hardware.display.DisplayManager::class.java)
+        displays.getDisplay(android.view.Display.DEFAULT_DISPLAY)?.let { display ->
+            NativeCore.setDisplayRefreshRate(kotlin.math.round(display.refreshRate).toInt())
+        }
         enableEdgeToEdge()
         setContent {
             FreyTheme {

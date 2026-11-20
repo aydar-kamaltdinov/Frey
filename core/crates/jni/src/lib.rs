@@ -120,6 +120,24 @@ pub extern "system" fn Java_dev_frey_emu_core_NativeCore_setVulkanDriver(
     let _ = path;
 }
 
+/// Turnip's flags (`TU_DEBUG`, comma separated; empty: none): Turnip reads them from the
+/// environment when the chosen driver makes its device, so they are set before the next session
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_setTuDebug(
+    mut env: JNIEnv,
+    _class: JClass,
+    flags: JString,
+) {
+    let flags: String = env.get_string(&flags).map(Into::into).unwrap_or_default();
+    // SAFETY: set before the session's threads start (no other thread reads the environment)
+    if flags.is_empty() {
+        std::env::remove_var("TU_DEBUG");
+    } else {
+        std::env::set_var("TU_DEBUG", &flags);
+        eprintln!("renderer: TU_DEBUG={flags}");
+    }
+}
+
 /// Whether frames go straight into the window through a Vulkan swapchain (else the app
 /// copies them into it). Any thread; renderers follow at their next frame.
 #[no_mangle]
@@ -129,6 +147,16 @@ pub extern "system" fn Java_dev_frey_emu_core_NativeCore_setDirectPresent(
     enabled: jboolean,
 ) {
     frey_vulkan::present::set_wanted(enabled != JNI_FALSE);
+}
+
+/// The display's refresh rate, read once when the app starts.
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_setDisplayRefreshRate(
+    _env: JNIEnv,
+    _class: JClass,
+    hz: jni::sys::jint,
+) {
+    frey_system::system::parallel::set_display_hz(hz.max(0) as u32);
 }
 
 /// The directory sessions opened from now on keep the Vulkan pipeline cache in (the app's
@@ -147,6 +175,38 @@ pub extern "system" fn Java_dev_frey_emu_core_NativeCore_setPipelineCacheDirecto
     frey_vulkan::pipeline_cache::set_directory(path.map(std::path::PathBuf::from));
 }
 
+/// The kernel's log (stdout and stderr: warnings, unimplemented calls, the journal printed when
+/// the game stops on a fault — threads, registers, last kernel calls) goes to the file at `path`
+/// from now on, emptied first. An app's stdout and stderr go nowhere on Android: without this a
+/// stopped game left no trace of why.
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_setLogFile(
+    mut env: JNIEnv,
+    _class: JClass,
+    path: JString,
+) -> jboolean {
+    let Ok(path) = env.get_string(&path).map(String::from) else {
+        return JNI_FALSE;
+    };
+    let Ok(file) = std::fs::File::create(&path) else {
+        return JNI_FALSE;
+    };
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    use std::os::fd::AsRawFd;
+    // SAFETY: duplicating a file descriptor this function owns onto the process's standard ones
+    let redirected = unsafe {
+        libc::dup2(file.as_raw_fd(), libc::STDOUT_FILENO) >= 0
+            && libc::dup2(file.as_raw_fd(), libc::STDERR_FILENO) >= 0
+    };
+    if redirected {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
 /// Debugging on the phone without a rebuild: the system property `debug.frey.env` holds
 /// `NAME=value` pairs separated by `;` (`adb shell setprop debug.frey.env
 /// "FREY_JIT_MAP=/sdcard/Android/data/dev.frey.emu/files/jit.map"`), set as environment
@@ -155,7 +215,10 @@ pub extern "system" fn Java_dev_frey_emu_core_NativeCore_setPipelineCacheDirecto
 #[cfg(target_os = "android")]
 fn environment_from_property() {
     extern "C" {
-        fn __system_property_get(name: *const std::ffi::c_char, value: *mut std::ffi::c_char) -> i32;
+        fn __system_property_get(
+            name: *const std::ffi::c_char,
+            value: *mut std::ffi::c_char,
+        ) -> i32;
     }
     // PROP_VALUE_MAX
     let mut value = [0 as std::ffi::c_char; 92];
@@ -338,7 +401,10 @@ pub extern "system" fn Java_dev_frey_emu_core_NativeCore_signinPrompt(
 ) -> jlong {
     // SAFETY: as in setSurface; only the sign-in slot is touched
     let slot = unsafe { &(*(session as *const Handle)).signin };
-    let pending = slot.lock().unwrap_or_else(|poison| poison.into_inner()).pending();
+    let pending = slot
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .pending();
     pending.unwrap_or(0) as jlong
 }
 
@@ -359,7 +425,9 @@ pub extern "system" fn Java_dev_frey_emu_core_NativeCore_answerSignin(
     };
     // SAFETY: as in setSurface; only the sign-in slot is touched
     let slot = unsafe { &(*(session as *const Handle)).signin };
-    slot.lock().unwrap_or_else(|poison| poison.into_inner()).answer(id as u64, name);
+    slot.lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .answer(id as u64, name);
 }
 
 #[no_mangle]

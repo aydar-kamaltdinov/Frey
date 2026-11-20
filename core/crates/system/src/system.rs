@@ -20,6 +20,14 @@ use crate::system_data::SystemData;
 pub(crate) mod fast_calls;
 mod journal;
 pub mod parallel;
+pub(crate) mod spin_trace;
+mod wake;
+mod worker_pool;
+
+/// A hold of the workers' lock longer than this is listed in the report (nanoseconds)
+pub const LONG_HOLD_NANOS: u64 = 1_000_000;
+/// Long holds listed at most (the latest)
+pub const LONG_HOLDS_KEPT: usize = 40;
 
 /// Instructions a thread runs before the scheduler moves on
 const QUANTUM: u64 = 10_000;
@@ -29,7 +37,10 @@ const QUANTUM: u64 = 10_000;
 fn quantum() -> u64 {
     static VALUE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *VALUE.get_or_init(|| {
-        std::env::var("FREY_QUANTUM").ok().and_then(|text| text.parse().ok()).unwrap_or(QUANTUM)
+        std::env::var("FREY_QUANTUM")
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(QUANTUM)
     })
 }
 /// `twi 31,r0,20`: the debug-print service trap
@@ -38,7 +49,7 @@ const DEBUG_PRINT_TRAP: u32 = 0x0FE0_0014;
 const DEBUG_PRINTS_NOTED: usize = 64;
 
 /// Instructions of the quantum a thread-priority hint (`or r31,r31,r31`) uses up
-const YIELD_HINT_COST: u64 = 512;
+use frey_cpu::state::YIELD_HINT_COST;
 /// Bytes kept free above the initial stack pointer (back chain and LR save area of the ABI)
 pub const STACK_RESERVE: u32 = 0x100;
 /// VSCR non-Java mode: Xenon vector code runs with denormals flushed
@@ -75,6 +86,13 @@ pub enum Stop {
         reason: String,
         thread: u32,
     },
+    /// The title stopped itself (bug check, back to the dashboard, another executable)
+    TitleStopped {
+        import: Import,
+        reason: String,
+        caller: u32,
+        thread: u32,
+    },
     /// The main thread returned or exited
     Exited(u32),
     /// Every thread waits and nothing can wake them
@@ -109,11 +127,14 @@ pub struct System {
     import_by_site: crate::address_map::AddressMap<usize>,
     pub retired_instructions: u64,
     /// Samples of (thread id, pc at the end of a quantum), counted: a cheap profile
-    pub samples: std::collections::HashMap<
-        (u32, u32),
-        u64,
-        std::hash::BuildHasherDefault<crate::address_map::AddressHasher>,
-    >,
+    /// Whether `samples` started over (`FREY_HOT_FROM`)
+    samples_reset: bool,
+    /// Spin hints by thread and pc (`FREY_HOT_FILE`): spinning retires few instructions, so
+    /// it hardly shows in `samples`
+    pub yield_hints: frey_gpu::fast_hash::FastMap<(u32, u32), u64>,
+    /// Kernel calls by import slot, thread and return address since `FREY_HOT_FROM`
+    pub import_callers: frey_gpu::fast_hash::FastMap<(u32, u32, u32), u64>,
+    pub samples: frey_gpu::fast_hash::FastMap<(u32, u32), u64>,
     /// Something may have satisfied a wait since the last check (a kernel call, an interrupt
     /// event): `Scheduler::wake` reads every waiting thread's objects, so it runs only then,
     /// at a deadline, or every `WAKE_CHECK_TURNS` turns
@@ -144,8 +165,27 @@ pub struct System {
     pub worker_time: parallel::WorkerTime,
     /// When workers last serviced graphics and checked waits (`parallel`)
     last_housekeeping: u64,
+    /// Report: the longest time between two housekeeping checks (100 ns ticks) and when (s);
+    /// no check means no deadline is noticed
+    pub housekeeping_gap: (u64, f32),
+    housekeeping_seen: u64,
     /// The workers' event rings, kept across runs (`journal`)
     journal: Vec<journal::Ring>,
+    /// Pad 0 as the host last set it, read while workers run (`run_for`)
+    pub controls: Option<std::sync::Arc<std::sync::Mutex<crate::kernel::input::Controls>>>,
+    /// The workers' JITs between runs (`parallel`)
+    worker_cpus: Vec<parallel::WorkerCpu>,
+    /// Kernel calls made under the workers' lock, by call site: (calls, nanoseconds held)
+    pub locked_call_time: frey_gpu::fast_hash::FastMap<u32, (u64, u64)>,
+    /// The longest hold of the workers' lock per call site, and the latest holds over
+    /// `LONG_HOLD_NANOS` (call site or 0 for a pick, nanoseconds, seconds since start):
+    /// while one is held no other worker reaches the kernel
+    pub longest_hold: frey_gpu::fast_hash::FastMap<u32, (u64, f32)>,
+    pub long_holds: std::collections::VecDeque<(u32, u64, f32)>,
+    /// The host threads the workers run on, started with the first run (`worker_pool`)
+    worker_pool: Option<worker_pool::WorkerPool>,
+    /// Cached fast-call tables kept across worker runs (`fast_calls::FastCalls::refresh`)
+    fast_calls: Option<fast_calls::FastCalls>,
     /// The live view's server, when started (`start_live`)
     pub live: Option<crate::live::Live>,
 }
@@ -161,9 +201,16 @@ fn watch_object() -> Option<(u32, u32, u32, u32)> {
     static SPEC: std::sync::OnceLock<Option<(u32, u32, u32, u32)>> = std::sync::OnceLock::new();
     *SPEC.get_or_init(|| {
         let text = std::env::var("FREY_WATCH_OBJECT").ok()?;
-        let mut parts = text.split(',').map(|part| u32::from_str_radix(part.trim(), 16).ok());
+        let mut parts = text
+            .split(',')
+            .map(|part| u32::from_str_radix(part.trim(), 16).ok());
         // A fourth field: the register (hex), r3 without it
-        Some((parts.next()??, parts.next()??, parts.next()??, parts.next().flatten().unwrap_or(3)))
+        Some((
+            parts.next()??,
+            parts.next()??,
+            parts.next()??,
+            parts.next().flatten().unwrap_or(3),
+        ))
     })
 }
 
@@ -171,7 +218,12 @@ fn watch_object() -> Option<(u32, u32, u32, u32)> {
 /// Words printed at each register of a traced instruction (`FREY_TRACE_WORDS`, default 1)
 fn traced_words() -> u32 {
     static WORDS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *WORDS.get_or_init(|| std::env::var("FREY_TRACE_WORDS").ok().and_then(|text| text.parse().ok()).unwrap_or(1))
+    *WORDS.get_or_init(|| {
+        std::env::var("FREY_TRACE_WORDS")
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(1)
+    })
 }
 
 fn trace_limit() -> u64 {
@@ -207,9 +259,15 @@ pub fn create_thread(
     if kernel.title_process == 0 {
         use crate::kernel::layout::process;
         kernel.title_process = data.allocate(memory, process::SIZE)?;
-        memory.write_u32(kernel.title_process + process::THREAD_QUANTUM, process::DEFAULT_THREAD_QUANTUM)?;
+        memory.write_u32(
+            kernel.title_process + process::THREAD_QUANTUM,
+            process::DEFAULT_THREAD_QUANTUM,
+        )?;
     }
-    memory.write_u32(block.kthread + crate::kernel::layout::thread::PROCESS, kernel.title_process)?;
+    memory.write_u32(
+        block.kthread + crate::kernel::layout::thread::PROCESS,
+        kernel.title_process,
+    )?;
     let mut state = ThreadState {
         pc,
         lr: kernel.thread_exit_stub as u64,
@@ -232,10 +290,22 @@ pub fn create_thread(
         affinity: 0,
         waiting_since: None,
         backoff_until: 0,
+        poll_until: 0,
         quantum_ends: [0; crate::kernel::scheduler::SPIN_WINDOW],
         quantum_end_count: 0,
         running: false,
     }))
+}
+
+/// The frame hot spots count from (env `FREY_HOT_FROM`; never started over without it)
+fn hot_from() -> u64 {
+    static FROM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FROM.get_or_init(|| {
+        std::env::var("FREY_HOT_FROM")
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(u64::MAX)
+    })
 }
 
 impl System {
@@ -304,6 +374,31 @@ impl System {
                 calls: 0,
             });
         }
+        // Every import the title links that has no implementation, at once: a call to one
+        // stops the run, and finding them one stop at a time cost a run each
+        let mut missing: Vec<(u32, String)> = image
+            .thunks
+            .iter()
+            .filter(|(_, import)| {
+                import
+                    .name
+                    .and_then(|name| hle::find(&import.library, name))
+                    .is_none()
+            })
+            .map(|(&site, import)| (site, import.display_name()))
+            .collect();
+        missing.sort();
+        let missing: Vec<String> = missing
+            .into_iter()
+            .map(|(site, name)| format!("{name} (thunk {site:08X})"))
+            .collect();
+        if !missing.is_empty() {
+            eprintln!(
+                "warning: {} imports without an implementation (a call stops the run): {}",
+                missing.len(),
+                missing.join(", ")
+            );
+        }
         Ok(Self {
             memory,
             data,
@@ -316,7 +411,9 @@ impl System {
             trace_import: std::env::var("FREY_TRACE_IMPORT").ok(),
             thread_time: Default::default(),
             graphics_nanos: 0,
-            trace_after: std::env::var("FREY_TRACE_AFTER").ok().filter(|text| !text.is_empty()),
+            trace_after: std::env::var("FREY_TRACE_AFTER")
+                .ok()
+                .filter(|text| !text.is_empty()),
             debug_prints: 0,
             trace_skip: std::env::var("FREY_TRACE_SKIP")
                 .map(|text| text.split(',').map(str::to_string).collect())
@@ -325,9 +422,21 @@ impl System {
             tracing_call: false,
             worker_time: Default::default(),
             last_housekeeping: 0,
+            housekeeping_gap: (0, 0.0),
+            housekeeping_seen: 0,
             journal: Vec::new(),
+            worker_cpus: Vec::new(),
+            locked_call_time: Default::default(),
+            longest_hold: Default::default(),
+            long_holds: Default::default(),
+            worker_pool: None,
+            fast_calls: None,
+            controls: None,
             live: None,
             samples: Default::default(),
+            samples_reset: false,
+            yield_hints: Default::default(),
+            import_callers: Default::default(),
             wake_pending: true,
             turns: 0,
             yielded: false,
@@ -383,7 +492,8 @@ impl System {
             return;
         }
         let view = self.memory.gpu_view();
-        let thread = crate::gpu_thread::GpuThread::start(self.kernel.graphics.processor.clone(), view);
+        let thread =
+            crate::gpu_thread::GpuThread::start(self.kernel.graphics.processor.clone(), view);
         self.memory.gpu_kick = thread.thread();
         self.kernel.graphics.gpu_thread = Some(thread);
     }
@@ -503,10 +613,9 @@ impl System {
                     // At most IDLE_WAIT_LIMIT: Sleep(0) alone does not prove the thread only
                     // waits (it may count or work between yields); with no event at all the
                     // wait had no end but the GPU thread's next wake-up
-                    let wait = Duration::from_micros(
-                        nearest.saturating_sub(now) / TICKS_PER_MICROSECOND,
-                    )
-                    .min(IDLE_WAIT_LIMIT);
+                    let wait =
+                        Duration::from_micros(nearest.saturating_sub(now) / TICKS_PER_MICROSECOND)
+                            .min(IDLE_WAIT_LIMIT);
                     // Until the nearest event, or the GPU thread's wake-up (finished packets,
                     // interrupts): what such a thread polls for
                     if !wait.is_zero() {
@@ -566,8 +675,11 @@ impl System {
             }
         };
         graphics.last_frames = frames;
-        if graphics.last_frames != frames_before && graphics.present_times.len() < PRESENT_LOG_LIMIT {
-            graphics.present_times.push(self.kernel.clock.elapsed_nanos());
+        if graphics.last_frames != frames_before && graphics.present_times.len() < PRESENT_LOG_LIMIT
+        {
+            graphics
+                .present_times
+                .push(self.kernel.clock.elapsed_nanos());
         }
         if let Some(live) = self.live.as_mut() {
             let imports = &self.imports;
@@ -601,7 +713,9 @@ impl System {
         }
         if graphics.interrupt_callback.is_some() && now >= graphics.next_vblank {
             let processor = graphics.interrupt_processor;
-            graphics.pending.push_back((graphics::SOURCE_VBLANK, processor));
+            graphics
+                .pending
+                .push_back((graphics::SOURCE_VBLANK, processor));
             graphics.vblanks += 1;
             let period = match graphics.vblank_ticks {
                 0 => graphics::VBLANK_TICKS,
@@ -660,6 +774,7 @@ impl System {
             // spent the host on scheduling (153 million 3-instruction turns a minute)
             if exit == Exit::Yield {
                 steps += YIELD_HINT_COST;
+                *self.yield_hints.entry((thread_id, state.pc)).or_default() += 1;
                 if steps >= budget {
                     self.yielded = true;
                     break;
@@ -669,7 +784,11 @@ impl System {
             // twi 31,r0,20: the debug-print service (DbgPrint, an ANSI_STRING* in r3). Without
             // a debugger the console goes on; the text is noted (Fable II's Bink warning,
             // 82CCA3F0)
-            if exit == (Exit::Trap { word: DEBUG_PRINT_TRAP }) {
+            if exit
+                == (Exit::Trap {
+                    word: DEBUG_PRINT_TRAP,
+                })
+            {
                 self.debug_print(&state);
                 state.pc = state.pc.wrapping_add(4);
                 continue;
@@ -702,6 +821,12 @@ impl System {
         }
         self.retired_instructions += state.retired_instructions - before;
         // Weighted by the instructions of the quantum: where time goes, not where quanta end
+        // FREY_HOT_FROM=<frame>: hot spots of what runs from that frame on (a level, not its load)
+        if !self.samples_reset && self.kernel.graphics.frames() >= hot_from() {
+            self.samples.clear();
+            self.yield_hints.clear();
+            self.samples_reset = true;
+        }
         *self.samples.entry((thread_id, state.pc)).or_default() +=
             state.retired_instructions - before;
         // Debugging (env FREY_REGS_AT=<hex pc>): a thread's registers the first few times a
@@ -709,11 +834,15 @@ impl System {
         static REGS_AT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
         static REGS_PRINTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if let Some(at) = *REGS_AT.get_or_init(|| {
-            std::env::var("FREY_REGS_AT").ok().and_then(|v| u32::from_str_radix(&v, 16).ok())
+            std::env::var("FREY_REGS_AT")
+                .ok()
+                .and_then(|v| u32::from_str_radix(&v, 16).ok())
         }) {
-            if state.pc == at && REGS_PRINTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
-                let gprs: Vec<String> =
-                    (0..32).map(|i| format!("r{i}={:08X}", state.gpr[i] as u32)).collect();
+            if state.pc == at && REGS_PRINTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3
+            {
+                let gprs: Vec<String> = (0..32)
+                    .map(|i| format!("r{i}={:08X}", state.gpr[i] as u32))
+                    .collect();
                 println!("regs at {at:08X} thread {thread_id}: {}", gprs.join(" "));
             }
         }
@@ -749,8 +878,11 @@ impl System {
             // that part of the object r3 holds at the traced pc are watched from then on
             if let Some((pc, offset, length, register)) = watch_object() {
                 if record.pc == pc {
-                    let index = frey_cpu::jit::trace::REGISTERS.iter().position(|&r| r as u32 == register);
-                    let start = record.registers[index.expect("a traced register")].wrapping_add(offset);
+                    let index = frey_cpu::jit::trace::REGISTERS
+                        .iter()
+                        .position(|&r| r as u32 == register);
+                    let start =
+                        record.registers[index.expect("a traced register")].wrapping_add(offset);
                     if crate::memory::watched::range().map(|range| range.0) != Some(start) {
                         crate::memory::watched::set_range(start, start + length);
                         self.memory.mark_watched_range();
@@ -765,10 +897,14 @@ impl System {
                 for chain in spec.split(',') {
                     let mut parts = chain.split(':');
                     let register: u32 = parts.next().and_then(|r| r.parse().ok()).unwrap_or(0);
-                    let index = frey_cpu::jit::trace::REGISTERS.iter().position(|&r| r as u32 == register);
+                    let index = frey_cpu::jit::trace::REGISTERS
+                        .iter()
+                        .position(|&r| r as u32 == register);
                     let Some(index) = index else { continue };
                     let mut at = record.registers[index];
-                    let offsets: Vec<u32> = parts.filter_map(|o| u32::from_str_radix(o, 16).ok()).collect();
+                    let offsets: Vec<u32> = parts
+                        .filter_map(|o| u32::from_str_radix(o, 16).ok())
+                        .collect();
                     for (place, offset) in offsets.iter().enumerate() {
                         at = at.wrapping_add(*offset);
                         if place + 1 < offsets.len() {
@@ -778,7 +914,11 @@ impl System {
                     let floats: Vec<f32> = (0..4)
                         .map(|i| f32::from_bits(self.memory.read_u32(at + 4 * i).unwrap_or(0)))
                         .collect();
-                    eprintln!("peek pc {:08X} {chain} at {at:08X}: {floats:?} t {:.2}", record.pc, record.nanos as f64 / 1e9);
+                    eprintln!(
+                        "peek pc {:08X} {chain} at {at:08X}: {floats:?} t {:.2}",
+                        record.pc,
+                        record.nanos as f64 / 1e9
+                    );
                 }
             }
             let registers: Vec<String> = frey_cpu::jit::trace::REGISTERS
@@ -795,27 +935,161 @@ impl System {
                     }
                 })
                 .collect();
-            self.kernel
-                .log
-                .push(format!(
-                    "pc {:08X} thread {thread_id}: {} lr {:08X} at {:.2} s",
-                    record.pc,
-                    registers.join(" "),
-                    record.lr,
-                    record.nanos as f64 / 1e9
-                ));
+            self.kernel.log.push(format!(
+                "pc {:08X} thread {thread_id}: {} lr {:08X} at {:.2} s",
+                record.pc,
+                registers.join(" "),
+                record.lr,
+                record.nanos as f64 / 1e9
+            ));
         }
     }
 
     /// Runs the HLE function behind the thunk at `call_site` for thread `index`.
+    /// Where the workers' lock time went, for reports: picks and give-backs, then the kernel
+    /// calls that held it longest, by name
+    /// Guest waits on objects that ended by their deadline, most time first: a long wait that
+    /// times out means the wake-up it waited for never came (or came late)
+    pub fn timeout_report(&self) -> Vec<String> {
+        /// Places listed
+        const LISTED: usize = 12;
+        let mut waits: Vec<_> = self
+            .kernel
+            .scheduler
+            .wait_profile
+            .iter()
+            .filter(|(_, totals)| totals.timeouts > 0)
+            .collect();
+        waits.sort_by_key(|(_, totals)| std::cmp::Reverse(totals.timeout_ticks));
+        let ms = |ticks: u64| ticks as f64 / 10_000.0;
+        let mut lines = vec![format!(
+            "guest waits ended by timeout (thread, call, caller: timed out / all, ms timed out, longest wait ms, latest past deadline ms, over 10 ms late); longest time between deadline checks {:.1} ms at {:.1} s:",
+            ms(self.housekeeping_gap.0),
+            self.housekeeping_gap.1
+        )];
+        for ((thread, call, caller), t) in waits.iter().take(LISTED) {
+            lines.push(format!(
+                "  thread {thread:>2} {call:08X} {caller:08X}: {} / {}, {:.0} ms, longest {:.1} ms, late {:.1} ms, {} late",
+                t.timeouts,
+                t.count,
+                ms(t.timeout_ticks),
+                ms(t.longest),
+                ms(t.late_longest),
+                t.late_over_10ms
+            ));
+        }
+        // The long waits with when they ended (seconds since start), for the long frames' times
+        let started = self.kernel.clock.system_time() - self.kernel.clock.interrupt_time();
+        lines.push(
+            "guest waits of 100 ms to 1 s, last ones (thread call caller: ms, status, ended at s):"
+                .into(),
+        );
+        for &(thread, call, caller, ticks, status, end) in &self.kernel.scheduler.long_waits {
+            lines.push(format!(
+                "  thread {thread:>2} {call:08X} {caller:08X}: {:.1} ms, {status:X}, at {:.1} s",
+                ms(ticks),
+                (end - started) as f64 / 1e7
+            ));
+        }
+        lines
+    }
+
+    /// What a kernel-lock hold site is: an import's name, the pick, or an internal address
+    pub fn site_name(&self, site: u32) -> String {
+        match self.import_by_site.get(&site) {
+            Some(&slot) => self.imports[slot].import.display_name().to_string(),
+            None if site == 0 => "pick (housekeeping: timers, waits, interrupts)".to_string(),
+            None => format!("internal {site:08X}"),
+        }
+    }
+
+    pub fn lock_report(&self) -> Vec<String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        /// Calls listed
+        const LISTED: usize = 14;
+        let time = &self.worker_time;
+        let seconds = |nanos: u64| nanos as f64 / 1e9;
+        let mut lines = vec![format!(
+            "kernel lock: picks {} ({} found nothing) {:.1} s, give-backs {:.1} s",
+            time.picks.load(Relaxed) + time.idle_picks.load(Relaxed),
+            time.idle_picks.load(Relaxed),
+            seconds(time.locked_picks.load(Relaxed)),
+            seconds(time.locked_finishes.load(Relaxed)),
+        )];
+        let name_of = |site: u32| match self.import_by_site.get(&site) {
+            Some(&slot) => self.imports[slot].import.display_name().to_string(),
+            None if site == 0 => "pick (housekeeping: timers, waits, interrupts)".to_string(),
+            None => format!("internal {site:08X}"),
+        };
+        let mut longest: Vec<(String, u64, f32)> = Default::default();
+        for (&site, &(nanos, at)) in &self.longest_hold {
+            let name = name_of(site);
+            match longest.iter_mut().find(|(known, ..)| *known == name) {
+                Some(entry) if entry.1 >= nanos => {}
+                Some(entry) => (entry.1, entry.2) = (nanos, at),
+                None => longest.push((name, nanos, at)),
+            }
+        }
+        longest.sort_by_key(|(_, nanos, _)| std::cmp::Reverse(*nanos));
+        lines.push(format!(
+            "kernel lock, longest single holds: {}",
+            longest
+                .iter()
+                .take(8)
+                .map(|(name, nanos, at)| format!(
+                    "{name} {:.2} ms at {at:.1} s",
+                    *nanos as f64 / 1e6
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        lines.push(format!(
+            "kernel lock holds over {:.1} ms (latest {}):",
+            LONG_HOLD_NANOS as f64 / 1e6,
+            self.long_holds.len()
+        ));
+        for &(site, nanos, at) in &self.long_holds {
+            lines.push(format!(
+                "  {at:8.2} s  {:6.2} ms  {}",
+                nanos as f64 / 1e6,
+                name_of(site)
+            ));
+        }
+        let mut by_name: frey_gpu::fast_hash::FastMap<String, (u64, u64)> = Default::default();
+        for (site, &(calls, nanos)) in &self.locked_call_time {
+            let name = match self.import_by_site.get(site) {
+                Some(&slot) => self.imports[slot].import.display_name().to_string(),
+                None => format!("internal {site:08X}"),
+            };
+            let entry = by_name.entry(name).or_default();
+            entry.0 += calls;
+            entry.1 += nanos;
+        }
+        let mut calls: Vec<_> = by_name.into_iter().collect();
+        calls.sort_by_key(|(_, (_, nanos))| std::cmp::Reverse(*nanos));
+        let total: u64 = calls.iter().map(|(_, (_, nanos))| nanos).sum();
+        lines.push(format!(
+            "kernel calls under the lock: {:.1} s in all, longest:",
+            seconds(total)
+        ));
+        for (name, (count, nanos)) in calls.into_iter().take(LISTED) {
+            lines.push(format!(
+                "  {:>8.2} s  {count:>10} x {:>6.1} µs  {name}",
+                seconds(nanos),
+                nanos as f64 / 1e3 / count.max(1) as f64
+            ));
+        }
+        lines
+    }
+
     fn call_import(&mut self, index: usize, state: &mut ThreadState, call_site: u32) -> AfterCall {
-        // A kernel call may signal objects other threads wait on
-        self.wake_pending = true;
         let thread_id = self.kernel.scheduler.threads[index].block.id;
         if let Some(function) = self.kernel.internal_calls.get(&call_site).copied() {
+            self.wake_pending = true;
             return self.finish_call(index, state, call_site, None, function);
         }
         let Some(&slot) = self.import_by_site.get(&call_site) else {
+            self.wake_pending = true;
             return AfterCall::Stop(Stop::Cpu {
                 exit: Exit::SystemCall { level: 0 },
                 pc: call_site,
@@ -823,6 +1097,14 @@ impl System {
             });
         };
         let entry = &mut self.imports[slot];
+        // Pure queries cannot ready another thread. Preserve a wake requested earlier: an
+        // event signal followed by a query must still reach the next scheduler check.
+        // Calls that ready threads only through an object's signal: decided after the call
+        let signals_before =
+            wake::signals_only(&entry.import).then(crate::kernel::objects::signals);
+        if signals_before.is_none() {
+            self.wake_pending |= wake::may_signal_waiters(&entry.import);
+        }
         entry.calls += 1;
         let (calls, function) = (entry.calls, entry.function);
         let all = self.trace_import.as_deref() == Some("*");
@@ -848,13 +1130,19 @@ impl System {
         }
         // FREY_TRACE_IMPORT=<name>[,<name>...]: those imports (or * for all)
         let named = self.trace_import.as_deref().is_some_and(|list| {
-            self.imports[slot].import.name.is_some_and(|name| list.split(',').any(|item| item == name))
+            self.imports[slot]
+                .import
+                .name
+                .is_some_and(|name| list.split(',').any(|item| item == name))
         });
         if traced_all || (named && calls <= trace_limit()) {
             self.tracing_call = true;
             let name = self.imports[slot].import.display_name();
-            let callers: Vec<String> =
-                self.guest_callers(state).iter().map(|address| format!("{address:08X}")).collect();
+            let callers: Vec<String> = self
+                .guest_callers(state)
+                .iter()
+                .map(|address| format!("{address:08X}"))
+                .collect();
             self.kernel.log.push(format!(
                 "trace {:.3} s {name}: thread {thread_id} r3-r6 {:08X} {:08X} {:08X} {:08X} calls {}",
                 self.kernel.clock.elapsed_nanos() as f64 / 1e9,
@@ -865,6 +1153,12 @@ impl System {
                 callers.join(" ")
             ));
         }
+        if self.samples_reset {
+            *self
+                .import_callers
+                .entry((slot as u32, thread_id, state.lr as u32))
+                .or_default() += 1;
+        }
         let Some(function) = function else {
             return AfterCall::Stop(Stop::UnimplementedImport {
                 arguments: std::array::from_fn(|i| state.gpr[3 + i]),
@@ -874,6 +1168,9 @@ impl System {
             });
         };
         let after = self.finish_call(index, state, call_site, Some(slot), function);
+        if signals_before.is_some_and(|before| before != crate::kernel::objects::signals()) {
+            self.wake_pending = true;
+        }
         if !self.kernel.modules.new_thunks.is_empty() {
             self.bind_module_thunks();
         }
@@ -889,7 +1186,9 @@ impl System {
         let mut callers = vec![state.lr as u32];
         let mut frame = state.gpr[1] as u32;
         while callers.len() < FRAMES {
-            let Ok(caller) = self.memory.read_u32(frame) else { break };
+            let Ok(caller) = self.memory.read_u32(frame) else {
+                break;
+            };
             if caller <= frame {
                 break;
             }
@@ -905,9 +1204,15 @@ impl System {
     /// Binds the thunks of modules the last call loaded (XexLoadImage) like the title's
     fn bind_module_thunks(&mut self) {
         for (site, import) in std::mem::take(&mut self.kernel.modules.new_thunks) {
-            let function = import.name.and_then(|name| hle::find(&import.library, name));
+            let function = import
+                .name
+                .and_then(|name| hle::find(&import.library, name));
             self.import_by_site.insert(site, self.imports.len());
-            self.imports.push(ImportSlot { import, function, calls: 0 });
+            self.imports.push(ImportSlot {
+                import,
+                function,
+                calls: 0,
+            });
         }
     }
 
@@ -975,11 +1280,7 @@ impl System {
                     .read_u32(state.gpr[1] as u32)
                     .and_then(|frame| self.memory.read_u32(frame.wrapping_sub(8)))
                     .unwrap_or(0);
-                let since = (
-                    self.kernel.clock.system_time(),
-                    state.lr as u32,
-                    caller,
-                );
+                let since = (self.kernel.clock.system_time(), state.lr as u32, caller);
                 let thread = &mut self.kernel.scheduler.threads[index];
                 thread.status = ThreadStatus::Waiting(wait);
                 thread.waiting_since = Some(since);
@@ -999,6 +1300,12 @@ impl System {
                 reason,
                 thread: thread_id,
             }),
+            Err(Failure::TitleStopped(reason)) => AfterCall::Stop(Stop::TitleStopped {
+                import: describe(&self.imports),
+                reason,
+                caller: state.lr as u32,
+                thread: thread_id,
+            }),
         }
     }
 }
@@ -1011,25 +1318,208 @@ impl Drop for System {
     }
 }
 
-
 #[cfg(test)]
 mod audit_deep {
     use super::*;
 
     fn empty_system() -> System {
         System {
-            memory: GuestMemory::new(), data: Default::default(), image: Default::default(),
-            kernel: Default::default(), cpu: Jit::interpreter_only(), imports: Vec::new(),
-            import_by_site: Default::default(), retired_instructions: 0,
-            samples: Default::default(), wake_pending: false, turns: 0, yielded: false,
-            trace_import: None, thread_time: Default::default(), graphics_nanos: 0,
-            trace_after: None, trace_skip: Vec::new(), debug_prints: 0, traced: 0,
+            memory: GuestMemory::new(),
+            data: Default::default(),
+            image: Default::default(),
+            kernel: Default::default(),
+            cpu: Jit::interpreter_only(),
+            imports: Vec::new(),
+            import_by_site: Default::default(),
+            retired_instructions: 0,
+            samples: Default::default(),
+            samples_reset: false,
+            yield_hints: Default::default(),
+            import_callers: Default::default(),
+            wake_pending: false,
+            turns: 0,
+            yielded: false,
+            trace_import: None,
+            thread_time: Default::default(),
+            graphics_nanos: 0,
+            trace_after: None,
+            trace_skip: Vec::new(),
+            debug_prints: 0,
+            traced: 0,
             tracing_call: false,
             worker_time: Default::default(),
             last_housekeeping: 0,
+            housekeeping_gap: (0, 0.0),
+            housekeeping_seen: 0,
             journal: Vec::new(),
+            worker_cpus: Vec::new(),
+            locked_call_time: Default::default(),
+            longest_hold: Default::default(),
+            long_holds: Default::default(),
+            worker_pool: None,
+            fast_calls: None,
+            controls: None,
             live: None,
         }
+    }
+
+    fn import_test_system() -> (System, ThreadState) {
+        let mut system = empty_system();
+        system.kernel.tls = crate::kernel::tls::Tls::new(Default::default());
+        create_thread(
+            &mut system.memory,
+            &mut system.data,
+            &mut system.kernel,
+            0x1000,
+            0x1000,
+            &[],
+            false,
+        )
+        .unwrap();
+        let state = system.kernel.scheduler.threads[0].state.clone();
+        (system, state)
+    }
+
+    fn add_test_import(system: &mut System, name: &'static str) -> u32 {
+        let slot = system.imports.len();
+        let site = 0x1000 + 4 * slot as u32;
+        system.import_by_site.insert(site, slot);
+        system.imports.push(ImportSlot {
+            import: Import {
+                library: "xboxkrnl.exe".into(),
+                ordinal: 0,
+                name: Some(name),
+            },
+            function: hle::find("xboxkrnl.exe", name),
+            calls: 0,
+        });
+        site
+    }
+
+    #[test]
+    fn pure_queries_still_execute_and_trace_without_requesting_a_wake() {
+        let (mut system, mut state) = import_test_system();
+        system.trace_import = Some("*".into());
+        let frequency = add_test_import(&mut system, "KeQueryPerformanceFrequency");
+        assert!(matches!(
+            system.call_import(0, &mut state, frequency),
+            AfterCall::Continue
+        ));
+        assert_eq!(state.gpr[3], crate::kernel::time::TIME_BASE_FREQUENCY);
+        assert!(!system.wake_pending);
+        assert_eq!(system.imports[0].calls, 1);
+        assert!(system
+            .kernel
+            .log
+            .iter()
+            .any(|line| line.contains("trace ") && line.contains("KeQueryPerformanceFrequency")));
+
+        let protect = add_test_import(&mut system, "MmQueryAddressProtect");
+        let address = system.data.allocate(&mut system.memory, 4).unwrap();
+        state.gpr[3] = address as u64;
+        assert!(matches!(
+            system.call_import(0, &mut state, protect),
+            AfterCall::Continue
+        ));
+        assert_eq!(state.gpr[3], 4); // PAGE_READWRITE
+        assert!(!system.wake_pending);
+
+        let get_tls = add_test_import(&mut system, "KeTlsGetValue");
+        let slot = system.kernel.tls.allocate();
+        let tls_data = system.kernel.scheduler.threads[0].block.tls_data;
+        let tls_address = crate::kernel::tls::Tls::slot_address(tls_data, slot);
+        for value in [17, 29] {
+            system.memory.write_u32(tls_address, value).unwrap();
+            state.gpr[3] = slot as u64;
+            assert!(matches!(
+                system.call_import(0, &mut state, get_tls),
+                AfterCall::Continue
+            ));
+            assert_eq!(
+                state.gpr[3], value as u64,
+                "query must read the current value"
+            );
+            assert!(!system.wake_pending);
+        }
+    }
+
+    #[test]
+    fn a_query_preserves_the_wake_requested_by_an_event_signal() {
+        use crate::kernel::scheduler::{Wait, WaitKind};
+
+        let (mut system, mut state) = import_test_system();
+        let waiter = create_thread(
+            &mut system.memory,
+            &mut system.data,
+            &mut system.kernel,
+            0x1000,
+            0x2000,
+            &[],
+            false,
+        )
+        .unwrap();
+        let event = system
+            .data
+            .allocate(&mut system.memory, objects::EVENT_SIZE)
+            .unwrap();
+        let event_handle = system.kernel.handles.insert(event);
+        let frequency = add_test_import(&mut system, "KeQueryPerformanceFrequency");
+        for name in ["KeSetEvent", "NtSetEvent"] {
+            objects::initialize(&mut system.memory, event, ObjectType::NotificationEvent, 0)
+                .unwrap();
+            system.kernel.scheduler.threads[waiter].status = ThreadStatus::Waiting(Wait {
+                objects: vec![event],
+                kind: WaitKind::Any,
+                deadline: None,
+            });
+            system.wake_pending = false;
+            let signal = add_test_import(&mut system, name);
+            state.gpr[3] = if name == "KeSetEvent" {
+                event
+            } else {
+                event_handle
+            } as u64;
+            state.gpr[4] = 0;
+            assert!(matches!(
+                system.call_import(0, &mut state, signal),
+                AfterCall::Continue
+            ));
+            assert!(system.wake_pending, "{name} must request a scheduler check");
+            assert!(matches!(
+                system.call_import(0, &mut state, frequency),
+                AfterCall::Continue
+            ));
+            assert!(
+                system.wake_pending,
+                "the following query must preserve that request"
+            );
+            system.kernel.scheduler.wake(&mut system.memory, 0).unwrap();
+            assert!(matches!(
+                system.kernel.scheduler.threads[waiter].status,
+                ThreadStatus::Ready
+            ));
+        }
+    }
+
+    #[test]
+    fn internal_and_unknown_calls_keep_the_conservative_wake() {
+        let (mut system, mut state) = import_test_system();
+        let site = 0x3000;
+        system.kernel.internal_calls.insert(
+            site,
+            hle::find("xboxkrnl.exe", "KeGetCurrentProcessType").unwrap(),
+        );
+        assert!(matches!(
+            system.call_import(0, &mut state, site),
+            AfterCall::Continue
+        ));
+        assert!(system.wake_pending);
+        system.wake_pending = false;
+        assert!(matches!(
+            system.call_import(0, &mut state, site + 4),
+            AfterCall::Stop(_)
+        ));
+        assert!(system.wake_pending);
     }
 
     #[test]
@@ -1041,9 +1531,20 @@ mod audit_deep {
         let late = 5 * period + 100;
         system.service_graphics(late).unwrap();
         assert_eq!(system.kernel.graphics.pending.len(), 1);
-        eprintln!("late vblank: now={late}, next={}", system.kernel.graphics.next_vblank);
+        eprintln!(
+            "late vblank: now={late}, next={}",
+            system.kernel.graphics.next_vblank
+        );
         system.service_graphics(late + 1).unwrap();
-        eprintln!("100ns later: pending={}, next={}", system.kernel.graphics.pending.len(), system.kernel.graphics.next_vblank);
-        assert_eq!(system.kernel.graphics.pending.len(), 1, "Coalescing missed vblanks must advance to a future deadline");
+        eprintln!(
+            "100ns later: pending={}, next={}",
+            system.kernel.graphics.pending.len(),
+            system.kernel.graphics.next_vblank
+        );
+        assert_eq!(
+            system.kernel.graphics.pending.len(),
+            1,
+            "Coalescing missed vblanks must advance to a future deadline"
+        );
     }
 }

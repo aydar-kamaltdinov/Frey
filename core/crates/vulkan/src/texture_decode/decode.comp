@@ -1,0 +1,156 @@
+#version 450
+// DXT1 / DXT2_3 / DXT4_5 blocks to RGBA8 on the GPU (`texture_decode.rs`), exactly as the CPU
+// path: endian swap (`frey_gpu::compressed::swap_endian`), tiling (`frey_gpu::tiling::tiled_offset`,
+// with the packed tail's corner), block decoding (`frey_gpu::compressed::decode_block`) and the
+// fetch swizzle (`VulkanRenderer::texture`). The texture's bytes as the guest holds them and the
+// texels both live in the upload buffer.
+
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) buffer Upload {
+    uint words[];
+} upload;
+
+layout(push_constant) uniform Push {
+    uint source;    // first word of the texture's bytes (this face's)
+    uint target;    // first word of the texels (one word = one RGBA8 texel, R lowest)
+    uint blocks_x;
+    uint blocks_y;
+    uint width;
+    uint height;
+    uint format;    // 18 DXT1, 19 DXT2_3, 20 DXT4_5
+    uint swizzle;   // SQ_TEX_3 SWIZ_X..W: 3 bits each, 0-3 a component, 4 zero, else one
+    uint tiled;     // 1: tiled layout
+    uint tail_x;    // the packed mip tail's corner, in blocks
+    uint tail_y;
+    uint pitch;     // row pitch in blocks
+    uint endian;    // 0 none, 1 8-in-16, 2 8-in-32, 3 16-in-32
+    uint words;     // words of the texture's bytes from `source` (reads past them give zero)
+    uint mode;      // 0: decode to texels; 1: blocks only, swapped and untiled, in row order
+                    // (native BC images: `VulkanRenderer::texture_native`)
+} p;
+
+// `frey_gpu::tiling::tiled_offset`: element index of element (x, y), `width` elements wide,
+// elements 2^log_bytes long
+uint tiled_offset(uint x, uint y, uint width, uint log_bytes) {
+    uint aligned_width = (width + 31u) & ~31u;
+    uint macro_tile = ((x >> 5) + (y >> 5) * (aligned_width >> 5)) << (log_bytes + 7u);
+    uint micro = ((x & 7u) + ((y & 6u) << 2)) << log_bytes;
+    uint offset = macro_tile + ((micro & ~15u) << 1) + (micro & 15u) + ((y & 8u) << (3u + log_bytes)) + ((y & 1u) << 4);
+    return (((offset & ~511u) << 3) + ((offset & 448u) << 2) + (offset & 63u) + ((y & 16u) << 7)
+        + (((((y & 8u) >> 2) + (x >> 3)) & 3u) << 6)) >> log_bytes;
+}
+
+// `frey_gpu::compressed::swap_endian` on one little-endian word
+uint swapped(uint w) {
+    if (p.endian == 1u) return ((w & 0x00FF00FFu) << 8) | ((w >> 8) & 0x00FF00FFu);
+    if (p.endian == 2u) return (w << 24) | ((w & 0xFF00u) << 8) | ((w >> 8) & 0xFF00u) | (w >> 24);
+    if (p.endian == 3u) return (w << 16) | (w >> 16);
+    return w;
+}
+
+uint read_word(uint word) {
+    return word < p.words ? swapped(upload.words[p.source + word]) : 0u;
+}
+
+const uint FORMAT_DXT1 = 18u;
+const uint FORMAT_DXT2_3 = 19u;
+
+uvec3 rgb565(uint value) {
+    uint r = (value >> 11) & 31u;
+    uint g = (value >> 5) & 63u;
+    uint b = value & 31u;
+    return uvec3((r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2));
+}
+
+// Index i (3 bits) of a DXT5 alpha block's 48 index bits: words w0 (bytes 0-3), w1 (bytes 4-7)
+uint alpha_index(uint w0, uint w1, uint i) {
+    uint low = (w0 >> 16) | (w1 << 16);  // index bits 0-31
+    uint high = w1 >> 16;                 // index bits 32-47
+    uint bit = 3u * i;
+    if (bit + 3u <= 32u) {
+        return (low >> bit) & 7u;
+    }
+    if (bit >= 32u) {
+        return (high >> (bit - 32u)) & 7u;
+    }
+    return ((low >> bit) | (high << (32u - bit))) & 7u;
+}
+
+uint alpha_value(uint a0, uint a1, uint index) {
+    if (index == 0u) return a0;
+    if (index == 1u) return a1;
+    if (a0 > a1) return ((8u - index) * a0 + (index - 1u) * a1) / 7u;
+    if (index == 6u) return 0u;
+    if (index == 7u) return 255u;
+    return ((6u - index) * a0 + (index - 1u) * a1) / 5u;
+}
+
+uint select_component(uvec4 texel, uint which) {
+    if (which < 4u) return texel[which];
+    if (which == 4u) return 0u;
+    return 255u;
+}
+
+void main() {
+    uint block = gl_GlobalInvocationID.x;
+    if (block >= p.blocks_x * p.blocks_y) {
+        return;
+    }
+    uint bx = block % p.blocks_x;
+    uint by = block / p.blocks_x;
+    bool dxt1 = p.format == FORMAT_DXT1;
+    uint index = p.tiled != 0u
+        ? tiled_offset(bx + p.tail_x, by + p.tail_y, p.pitch, dxt1 ? 3u : 4u)
+        : by * p.pitch + bx;
+    uint at = index * (dxt1 ? 2u : 4u);
+    uint color = dxt1 ? at : at + 2u;
+    if (p.mode == 1u) {
+        uint words_per_block = dxt1 ? 2u : 4u;
+        for (uint k = 0u; k < words_per_block; k++) {
+            upload.words[p.target + block * words_per_block + k] = read_word(at + k);
+        }
+        return;
+    }
+    uint ends = read_word(color);
+    uint indices = read_word(color + 1u);
+    uint c0 = ends & 0xFFFFu;
+    uint c1 = ends >> 16;
+    uvec3 a = rgb565(c0);
+    uvec3 b = rgb565(c1);
+    uvec4 palette[4];
+    palette[0] = uvec4(a, 255u);
+    palette[1] = uvec4(b, 255u);
+    if (!dxt1 || c0 > c1) {
+        palette[2] = uvec4((a * 2u + b) / 3u, 255u);
+        palette[3] = uvec4((a + b * 2u) / 3u, 255u);
+    } else {
+        palette[2] = uvec4((a + b) / 2u, 255u);
+        palette[3] = uvec4(0u);
+    }
+    uint w0 = dxt1 ? 0u : read_word(at);
+    uint w1 = dxt1 ? 0u : read_word(at + 1u);
+    uint a0 = w0 & 0xFFu;
+    uint a1 = (w0 >> 8) & 0xFFu;
+    for (uint i = 0u; i < 16u; i++) {
+        uint x = bx * 4u + (i & 3u);
+        uint y = by * 4u + (i >> 2);
+        if (x >= p.width || y >= p.height) {
+            continue;
+        }
+        uvec4 texel = palette[(indices >> (2u * i)) & 3u];
+        if (p.format == FORMAT_DXT2_3) {
+            uint nibble = ((i < 8u ? w0 : w1) >> (4u * (i & 7u))) & 15u;
+            texel.a = nibble * 17u;
+        } else if (!dxt1) {
+            texel.a = alpha_value(a0, a1, alpha_index(w0, w1, i));
+        }
+        uvec4 out_texel = uvec4(
+            select_component(texel, p.swizzle & 7u),
+            select_component(texel, (p.swizzle >> 3) & 7u),
+            select_component(texel, (p.swizzle >> 6) & 7u),
+            select_component(texel, (p.swizzle >> 9) & 7u));
+        upload.words[p.target + y * p.width + x] =
+            out_texel.r | (out_texel.g << 8) | (out_texel.b << 16) | (out_texel.a << 24);
+    }
+}

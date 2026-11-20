@@ -29,11 +29,17 @@ object NativeCore {
      */
     external fun setVulkanDriver(path: String?)
 
+    /** Turnip's flags (`TU_DEBUG`, comma separated; empty: none), set before a chosen driver loads. */
+    external fun setTuDebug(flags: String)
+
     /**
      * The directory sessions opened from now on keep the Vulkan pipeline cache in (compiled
      * pipelines load from it on the next run); null: none.
      */
     external fun setPipelineCacheDirectory(path: String?)
+
+    /** The display's refresh rate in Hz: polls for a video frame keep to it. */
+    external fun setDisplayRefreshRate(hz: Int)
 
     /**
      * Whether frames go straight into the window through a Vulkan swapchain (false: the
@@ -45,6 +51,12 @@ object NativeCore {
      * Opens the game at [path] (dump folder, disc image or package); a handle for the calls
      * below. Throws IllegalArgumentException when it cannot be loaded.
      */
+    /**
+     * The kernel's log (warnings, the journal of a fault: threads, registers, last calls) goes
+     * to the file at [path] from now on, emptied first; false if it could not be opened.
+     */
+    external fun setLogFile(path: String): Boolean
+
     external fun openSession(path: String): Long
 
     /** Runs the game for [millis] ms of real time; false once it has stopped. */

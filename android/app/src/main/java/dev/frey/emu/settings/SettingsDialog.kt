@@ -25,17 +25,30 @@ import androidx.compose.ui.unit.dp
 fun SettingsDialog(settings: AppSettings, onDismiss: () -> Unit) {
     var showFps by remember { mutableStateOf(settings.showFps) }
     var showReport by remember { mutableStateOf(settings.showReport) }
-    var choosingDriver by remember { mutableStateOf(false) }
     val context = LocalContext.current
-    var driverName by remember {
-        mutableStateOf(DriverStore(context.applicationContext).find(settings.vulkanDriver)?.name ?: "Системный")
+    var gpuDriver by remember { mutableStateOf(settings.vulkanDriver.orEmpty()) }
+    var choosingDriver by remember { mutableStateOf(false) }
+    var tuDebug by remember { mutableStateOf(settings.tuDebug) }
+    var editingTuDebug by remember { mutableStateOf(false) }
+    if (editingTuDebug) {
+        TuDebugDialog(
+            current = tuDebug,
+            onSave = {
+                tuDebug = it
+                settings.tuDebug = it
+            },
+            onDismiss = { editingTuDebug = false },
+        )
     }
     if (choosingDriver) {
-        DriverDialog(settings) {
-            choosingDriver = false
-            driverName = DriverStore(context.applicationContext).find(settings.vulkanDriver)?.name ?: "Системный"
-        }
-        return
+        DriverDialog(
+            selected = gpuDriver,
+            onSelect = {
+                gpuDriver = it
+                settings.vulkanDriver = it
+            },
+            onDismiss = { choosingDriver = false },
+        )
     }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -43,15 +56,18 @@ fun SettingsDialog(settings: AppSettings, onDismiss: () -> Unit) {
         title = { Text("Настройки") },
         text = {
             Column {
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .clickable { choosingDriver = true }
-                        .padding(vertical = 8.dp),
-                ) {
-                    Text("Драйвер GPU", style = MaterialTheme.typography.bodyLarge)
-                    Text(driverName, style = MaterialTheme.typography.bodySmall)
-                }
+                ChoiceRow(
+                    title = "Драйвер GPU",
+                    summary = "Нажмите, чтобы выбрать системный драйвер или установленный (zip с Turnip)",
+                    choice = Drivers.installed(context).firstOrNull { it.id == gpuDriver }?.name ?: "Системный",
+                    onClick = { choosingDriver = true },
+                )
+                ChoiceRow(
+                    title = "TU_DEBUG",
+                    summary = "Нажмите, чтобы ввести флаги Turnip через запятую (gmem,nolrz); для установленного драйвера",
+                    choice = tuDebug.ifEmpty { "Нет" },
+                    onClick = { editingTuDebug = true },
+                )
                 OptionRow(
                     title = "Показывать FPS",
                     summary = "Частота кадров игры поверх картинки",
@@ -74,6 +90,24 @@ fun SettingsDialog(settings: AppSettings, onDismiss: () -> Unit) {
             }
         },
     )
+}
+
+/** A setting chosen in its own dialog: a tap opens it (as Loki's). */
+@Composable
+private fun ChoiceRow(title: String, summary: String, choice: String, onClick: () -> Unit) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(vertical = 8.dp),
+    ) {
+        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(summary, style = MaterialTheme.typography.bodySmall)
+        }
+        Text(choice, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
+    }
 }
 
 @Composable

@@ -18,7 +18,7 @@
 //! u32 + words), 4 frame end (front buffer u32), 5 sample-count event (address u32),
 //! 6 gamma snapshot (GAMMA_SNAPSHOT_WORDS u32 words, including its version).
 
-use std::collections::HashMap;
+use crate::fast_hash::FastMap as HashMap;
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,12 @@ use crate::registers::{Registers, REGISTER_COUNT};
 use crate::renderer::{Draw, Renderer};
 
 const MAGIC: &[u8; 8] = b"FREYREC1";
+/// Debugging: env FREY_REPLAY_LOG_MEMORY set
+fn log_memory() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FREY_REPLAY_LOG_MEMORY").is_some())
+}
+
 /// Physical memory the console has (512 MB)
 const PHYSICAL_SIZE: usize = 512 << 20;
 const PAGE: usize = 4096;
@@ -60,6 +66,8 @@ pub struct RecordingRenderer {
     after: Duration,
     /// Frames to let pass first instead of `after` (0: by time)
     after_frames: u64,
+    /// Begins at the first frame end after this file appears instead (`when_file`)
+    trigger: Option<std::path::PathBuf>,
     frames_seen: u64,
     frames: u32,
     recording: Option<Recording>,
@@ -73,6 +81,13 @@ impl RecordingRenderer {
         self
     }
 
+    /// Begins at the first frame end after `path` exists (the player reached the scene and
+    /// the file was made, `adb shell touch`), instead of after a time; the file is removed
+    pub fn when_file(mut self, path: &str) -> Self {
+        self.trigger = Some(path.into());
+        self
+    }
+
     /// Records `frames` frames into `path`, beginning at the first frame end `after` from now.
     pub fn new(inner: Box<dyn Renderer>, path: &str, after: Duration, frames: u32) -> Self {
         Self {
@@ -81,6 +96,7 @@ impl RecordingRenderer {
             start: Instant::now(),
             after,
             after_frames: 0,
+            trigger: None,
             frames_seen: 0,
             frames: frames.max(1),
             recording: None,
@@ -218,8 +234,20 @@ impl GpuBus for RecordingBus<'_> {
         self.inner.watch(physical, length);
     }
 
+    fn watch_for_textures(&mut self, physical: u32, length: u32) {
+        self.inner.watch_for_textures(physical, length);
+    }
+
+    fn texture_epoch(&self) -> Option<u64> {
+        self.inner.texture_epoch()
+    }
+
     fn take_dirty(&mut self, physical: u32, length: u32) -> bool {
         self.inner.take_dirty(physical, length)
+    }
+
+    fn gpu_epoch(&self) -> Option<u64> {
+        self.inner.gpu_epoch()
     }
 
     fn range_version(&self, physical: u32, length: u32) -> Option<u32> {
@@ -313,12 +341,13 @@ impl Renderer for RecordingRenderer {
                 self.end();
             }
         } else if !self.finished
-            && if self.after_frames > 0 {
-                self.frames_seen >= self.after_frames
-            } else {
-                self.start.elapsed() >= self.after
+            && match &self.trigger {
+                Some(file) => file.exists() && std::fs::remove_file(file).map_or(true, |()| true),
+                None if self.after_frames > 0 => self.frames_seen >= self.after_frames,
+                None => self.start.elapsed() >= self.after,
             }
         {
+            println!("recording {} frames into {} from frame {}", self.frames, self.path, self.frames_seen);
             if let Err(error) = self.begin(bus) {
                 println!("recording failed: {error}");
                 self.finished = true;
@@ -362,9 +391,14 @@ impl Drop for RecordingRenderer {
 #[derive(Default)]
 pub struct ReplayBus {
     pages: HashMap<u32, Box<[u8; PAGE]>>,
-    /// Change number of each page (pages never written are 0)
-    page_epochs: HashMap<u32, u64>,
+    /// Change number of each physical page (unwritten pages are 0). Allocated on the first
+    /// memory event: range checks scan adjacent words rather than hashing every page. The
+    /// fixed 512 MiB address space bounds this table to 1 MiB, independently of the input.
+    page_epochs: Vec<u64>,
     epoch: u64,
+    /// Pages watched for textures and the count writes to them change (`texture_epoch`)
+    texture_pages: Vec<bool>,
+    texture_epoch: u64,
     asked: HashMap<(u32, u32), u64>,
     registers: Registers,
 }
@@ -384,9 +418,25 @@ impl ReplayBus {
             let (number, offset) = ((address / PAGE) as u32, address % PAGE);
             let length = rest.len().min(PAGE - offset);
             self.page(number)[offset..offset + length].copy_from_slice(&rest[..length]);
-            self.page_epochs.insert(number, self.epoch);
+            if self.page_epochs.is_empty() {
+                self.page_epochs.resize(PHYSICAL_SIZE / PAGE, 0);
+            }
+            self.page_epochs[number as usize] = self.epoch;
+            if self.texture_pages.get(number as usize).copied().unwrap_or(false) {
+                self.texture_epoch += 1;
+            }
             (address, rest) = (address + length, &rest[length..]);
         }
+    }
+
+    /// Epochs of the physical pages intersecting a request. Bytes outside physical memory
+    /// have always read as zero and cannot have changed; use wide arithmetic so a request
+    /// at the end of the u32 address space cannot wrap back into physical memory.
+    fn epochs(&self, physical: u32, length: u32) -> &[u64] {
+        let first = (physical as usize / PAGE).min(self.page_epochs.len());
+        let end = ((u64::from(physical) + u64::from(length.max(1)) - 1) / PAGE as u64 + 1)
+            .min(self.page_epochs.len() as u64) as usize;
+        &self.page_epochs[first..end]
     }
 
     fn load(&self, physical: u32, out: &mut [u8]) {
@@ -425,14 +475,16 @@ impl GpuBus for ReplayBus {
     }
 
     fn take_dirty(&mut self, physical: u32, length: u32) -> bool {
-        let first = physical / PAGE as u32;
-        let last = (physical + length.max(1) - 1) / PAGE as u32;
-        let newest = (first..=last)
-            .filter_map(|page| self.page_epochs.get(&page))
-            .max()
+        let newest = self
+            .epochs(physical, length)
+            .iter()
             .copied()
+            .max()
             .unwrap_or(0);
-        let asked = self.asked.insert((physical, length), self.epoch).unwrap_or(0);
+        let asked = self
+            .asked
+            .insert((physical, length), self.epoch)
+            .unwrap_or(0);
         newest > asked || asked == 0
     }
 
@@ -440,13 +492,32 @@ impl GpuBus for ReplayBus {
         self.store(physical, data);
     }
 
+    /// Every memory event changes it
+    fn gpu_epoch(&self) -> Option<u64> {
+        Some(self.epoch)
+    }
+
+    fn watch_for_textures(&mut self, physical: u32, length: u32) {
+        if self.texture_pages.is_empty() {
+            self.texture_pages.resize(PHYSICAL_SIZE / PAGE, false);
+        }
+        let first = (physical as usize / PAGE).min(self.texture_pages.len());
+        let end = ((u64::from(physical) + u64::from(length.max(1)) - 1) / PAGE as u64 + 1)
+            .min(self.texture_pages.len() as u64) as usize;
+        self.texture_pages[first..end].fill(true);
+    }
+
+    /// Memory events on pages watched for textures change it
+    fn texture_epoch(&self) -> Option<u64> {
+        Some(self.texture_epoch)
+    }
+
     /// The pages' change numbers summed: changes when any of them was written
     fn range_version(&self, physical: u32, length: u32) -> Option<u32> {
-        let first = physical / PAGE as u32;
-        let last = (physical + length.max(1) - 1) / PAGE as u32;
         Some(
-            (first..=last)
-                .map(|page| self.page_epochs.get(&page).copied().unwrap_or(0) as u32)
+            self.epochs(physical, length)
+                .iter()
+                .map(|&epoch| epoch as u32)
                 .fold(0u32, u32::wrapping_add),
         )
     }
@@ -524,6 +595,11 @@ impl Replay {
                     let length = self.u32()? as usize;
                     let mut bytes = vec![0u8; length];
                     self.input.read_exact(&mut bytes)?;
+                    // Debugging (env FREY_REPLAY_LOG_MEMORY): memory the console changed between
+                    // calls (after the starting snapshot), the CPU's writes the GPU then read
+                    if !self.bus.registers.get(0).eq(&u32::MAX) && log_memory() {
+                        eprintln!("replay memory {address:08X} {length}");
+                    }
                     self.bus.store(address, &bytes);
                 }
                 TAG_REGISTERS => {
@@ -535,9 +611,12 @@ impl Replay {
                 TAG_GAMMA => {
                     let mut bytes = [0; GAMMA_SNAPSHOT_WORDS * 4];
                     self.input.read_exact(&mut bytes)?;
-                    let words = std::array::from_fn(|i| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()));
-                    let gamma = GammaLut::from_snapshot(&words)
-                        .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidData, message))?;
+                    let words = std::array::from_fn(|i| {
+                        u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
+                    });
+                    let gamma = GammaLut::from_snapshot(&words).map_err(|message| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, message)
+                    })?;
                     self.bus.registers.restore_gamma(gamma);
                     self.gamma_snapshot_seen = true;
                 }
@@ -558,11 +637,13 @@ impl Replay {
                     self.warn_legacy_gamma();
                     return Ok(Some(Call::FrameEnd {
                         front_buffer: self.u32()?,
-                    }))
+                    }));
                 }
                 TAG_SAMPLE_COUNT => {
                     self.warn_legacy_gamma();
-                    return Ok(Some(Call::SampleCount { address: self.u32()? }));
+                    return Ok(Some(Call::SampleCount {
+                        address: self.u32()?,
+                    }));
                 }
                 other => return Err(std::io::Error::other(format!("unknown event {other}"))),
             }
@@ -573,36 +654,168 @@ impl Replay {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::display::{LutKind, DC_LUT_30_COLOR, DC_LUT_PWL_DATA, DC_LUT_RW_INDEX,
-        DC_LUT_RW_MODE, DC_LUT_WRITE_EN_MASK, PWL_SEGMENTS, TABLE_ENTRIES};
+    use crate::display::{
+        LutKind, DC_LUT_30_COLOR, DC_LUT_PWL_DATA, DC_LUT_RW_INDEX, DC_LUT_RW_MODE,
+        DC_LUT_WRITE_EN_MASK, PWL_SEGMENTS, TABLE_ENTRIES,
+    };
+
+    #[test]
+    fn page_versions_and_dirty_checks_keep_overlapping_ranges_independent() {
+        let mut bus = ReplayBus::default();
+        assert_eq!(bus.range_version(0, PAGE as u32 * 3), Some(0));
+        assert!(bus.page_epochs.is_empty());
+        bus.store(PAGE as u32 - 1, &[1, 2]);
+        assert_eq!(bus.range_version(0, PAGE as u32), Some(1));
+        assert_eq!(bus.range_version(PAGE as u32, PAGE as u32), Some(1));
+        assert_eq!(bus.range_version(0, PAGE as u32 * 2), Some(2));
+        assert_eq!(bus.range_version(PAGE as u32 * 2, 0), Some(0));
+        for (address, bytes) in [(0, PAGE as u32), (0, PAGE as u32 * 2), (PAGE as u32, 1)] {
+            assert!(bus.take_dirty(address, bytes));
+            assert!(!bus.take_dirty(address, bytes));
+        }
+        bus.store(PAGE as u32, &[3]);
+        assert!(!bus.take_dirty(0, PAGE as u32));
+        assert!(bus.take_dirty(0, PAGE as u32 * 2));
+        assert!(bus.take_dirty(PAGE as u32, 1));
+        assert_eq!(bus.range_version(0, PAGE as u32 * 2), Some(3));
+        let mut bytes = [0; 2];
+        bus.load(PAGE as u32 - 1, &mut bytes);
+        assert_eq!(bytes, [1, 3]);
+    }
+
+    #[test]
+    fn page_versions_bound_requests_and_writes_to_physical_memory() {
+        let mut bus = ReplayBus::default();
+        bus.store(PHYSICAL_SIZE as u32 - 1, &[1, 2]);
+        assert_eq!(bus.range_version(PHYSICAL_SIZE as u32 - 1, 0), Some(1));
+        assert_eq!(
+            bus.range_version(PHYSICAL_SIZE as u32 - 1, u32::MAX),
+            Some(1)
+        );
+        assert_eq!(bus.range_version(PHYSICAL_SIZE as u32, u32::MAX), Some(0));
+        assert_eq!(bus.range_version(u32::MAX, u32::MAX), Some(0));
+        assert_eq!(bus.range_version(0, u32::MAX), Some(1));
+        bus.store(PHYSICAL_SIZE as u32, &[3]);
+        assert_eq!(bus.range_version(0, u32::MAX), Some(1));
+        assert!(bus.take_dirty(u32::MAX, u32::MAX));
+        assert!(!bus.take_dirty(u32::MAX, u32::MAX));
+        // The public version is the same wrapping u32 sum as before.
+        bus.page_epochs[0] = u32::MAX as u64;
+        bus.page_epochs[1] = 3;
+        assert_eq!(bus.range_version(0, PAGE as u32 * 2), Some(2));
+    }
+
+    #[test]
+    fn dense_page_versions_match_a_sparse_reference_after_random_writes() {
+        const PAGES: usize = 32;
+        let mut bus = ReplayBus::default();
+        let mut reference = HashMap::<u32, u64>::default();
+        let mut random = 0x7456_3123u32;
+        for _ in 0..500 {
+            random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+            let start = random as usize % (PAGE * (PAGES - 1));
+            let bytes = vec![0xA5; random as usize % (PAGE + 1)];
+            bus.store(start as u32, &bytes);
+            if !bytes.is_empty() {
+                for page in start / PAGE..=(start + bytes.len() - 1) / PAGE {
+                    reference.insert(page as u32, bus.epoch);
+                }
+            }
+            for _ in 0..4 {
+                random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+                let physical = random % (PAGE * PAGES) as u32;
+                let length = random.rotate_left(17) % (PAGE * PAGES) as u32;
+                let expected = (physical / PAGE as u32
+                    ..=(physical + length.max(1) - 1) / PAGE as u32)
+                    .map(|page| reference.get(&page).copied().unwrap_or(0) as u32)
+                    .fold(0u32, u32::wrapping_add);
+                assert_eq!(bus.range_version(physical, length), Some(expected));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "local replay range-version microbenchmark; run in release mode"]
+    fn benchmark_dense_replay_versions() {
+        use std::hint::black_box;
+        let mut bus = ReplayBus::default();
+        bus.store(0, &[1]);
+        let reference: HashMap<u32, u64> = (0..PHYSICAL_SIZE / PAGE)
+            .map(|page| (page as u32, page as u64 + 1))
+            .collect();
+        for (&page, &epoch) in &reference {
+            bus.page_epochs[page as usize] = epoch;
+        }
+        for pages in [1u32, 16, 64, 256, 1024] {
+            let mut samples = [Vec::new(), Vec::new()];
+            for _ in 0..5 {
+                for (variant, times) in samples.iter_mut().enumerate() {
+                    let started = Instant::now();
+                    for index in 0..10_000u32 {
+                        let first = black_box(index * 37 % (PHYSICAL_SIZE / PAGE) as u32);
+                        let end = (first + pages).min((PHYSICAL_SIZE / PAGE) as u32);
+                        black_box(if variant == 0 {
+                            (first..end)
+                                .map(|page| reference.get(&page).copied().unwrap_or(0) as u32)
+                                .fold(0u32, u32::wrapping_add)
+                        } else {
+                            bus.range_version(first * PAGE as u32, (end - first) * PAGE as u32)
+                                .unwrap()
+                        });
+                    }
+                    times.push(started.elapsed().as_secs_f64() * 1e9 / 10_000.0);
+                }
+            }
+            for times in &mut samples {
+                times.sort_by(f64::total_cmp);
+            }
+            eprintln!(
+                "REPLAY_VERSION pages={pages} sparse_ns={:.2} dense_ns={:.2}",
+                samples[0][2], samples[1][2]
+            );
+        }
+    }
 
     struct TestFile(std::path::PathBuf);
     impl TestFile {
         fn new() -> Self {
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Self(std::env::temp_dir().join(format!("frey-gamma-replay-{}-{id}.rec", std::process::id())))
+            Self(
+                std::env::temp_dir()
+                    .join(format!("frey-gamma-replay-{}-{id}.rec", std::process::id())),
+            )
         }
         fn recording(&self) -> Recording {
             let mut writer = std::io::BufWriter::new(std::fs::File::create(&self.0).unwrap());
             writer.write_all(MAGIC).unwrap();
             Recording {
                 out: lz4_flex::frame::FrameEncoder::new(writer),
-                memory: Vec::new(), registers: vec![0; REGISTER_COUNT],
-                gamma_revision: None, frames_left: 1,
+                memory: Vec::new(),
+                registers: vec![0; REGISTER_COUNT],
+                gamma_revision: None,
+                frames_left: 1,
             }
         }
-        fn replay(&self) -> Replay { Replay::open(self.0.to_str().unwrap()).unwrap() }
+        fn replay(&self) -> Replay {
+            Replay::open(self.0.to_str().unwrap()).unwrap()
+        }
     }
     impl Drop for TestFile {
-        fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
     }
     fn frame(recording: &mut Recording) {
         recording.out.write_all(&[TAG_FRAME_END]).unwrap();
         recording.out.write_all(&0u32.to_le_bytes()).unwrap();
     }
-    fn finish(recording: Recording) { recording.out.finish().unwrap().flush().unwrap(); }
-    fn port(registers: &mut Registers, byte_offset: u32, value: u32) { registers.set(byte_offset / 4, value); }
+    fn finish(recording: Recording) {
+        recording.out.finish().unwrap().flush().unwrap();
+    }
+    fn port(registers: &mut Registers, byte_offset: u32, value: u32) {
+        registers.set(byte_offset / 4, value);
+    }
 
     #[test]
     fn gamma_snapshot_round_trips_both_nonidentity_ramps_and_write_cursor() {
@@ -611,7 +824,11 @@ mod tests {
         port(&mut registers, DC_LUT_RW_MODE, 0);
         port(&mut registers, DC_LUT_RW_INDEX, 0);
         for entry in 0..TABLE_ENTRIES as u32 {
-            port(&mut registers, DC_LUT_30_COLOR, (entry * 2) << 20 | entry << 10 | (1023 - entry * 3));
+            port(
+                &mut registers,
+                DC_LUT_30_COLOR,
+                (entry * 2) << 20 | entry << 10 | (1023 - entry * 3),
+            );
         }
         port(&mut registers, DC_LUT_RW_MODE, 1);
         port(&mut registers, DC_LUT_RW_INDEX, 0);
@@ -630,7 +847,10 @@ mod tests {
         frame(&mut recording);
         finish(recording);
         let mut replay = file.replay();
-        assert!(matches!(replay.next().unwrap(), Some(Call::FrameEnd { .. })));
+        assert!(matches!(
+            replay.next().unwrap(),
+            Some(Call::FrameEnd { .. })
+        ));
         assert_eq!(replay.bus.registers.gamma().snapshot(), expected.snapshot());
         assert!(replay.gamma_snapshot_seen && !replay.gamma_warning_shown);
         // Restoring just the colours would miss the active mode, cursor, channel or mask.
@@ -640,7 +860,10 @@ mod tests {
         port(&mut replay.bus.registers, DC_LUT_RW_MODE, 0);
         port(&mut registers, DC_LUT_30_COLOR, 0x003abcde);
         port(&mut replay.bus.registers, DC_LUT_30_COLOR, 0x003abcde);
-        assert_eq!(replay.bus.registers.gamma().snapshot(), registers.gamma().snapshot());
+        assert_eq!(
+            replay.bus.registers.gamma().snapshot(),
+            registers.gamma().snapshot()
+        );
     }
 
     #[test]
@@ -656,8 +879,14 @@ mod tests {
         port(&mut registers, DC_LUT_30_COLOR, 0x12345678); // Same data, next table entry.
         let second = registers.gamma();
         recording.write_registers(&registers).unwrap();
-        assert_eq!(recording.registers, raw_registers, "the ordinary register delta is empty");
-        assert_ne!(first.output_of(LutKind::Table, 0, 4), second.output_of(LutKind::Table, 0, 4));
+        assert_eq!(
+            recording.registers, raw_registers,
+            "the ordinary register delta is empty"
+        );
+        assert_ne!(
+            first.output_of(LutKind::Table, 0, 4),
+            second.output_of(LutKind::Table, 0, 4)
+        );
         frame(&mut recording);
         finish(recording);
         let mut replay = file.replay();
@@ -681,9 +910,16 @@ mod tests {
         let generation = registers.gamma_generation();
         port(&mut registers, DC_LUT_RW_INDEX, 0); // Same raw register value; next write is red.
         let expected = registers.gamma();
-        assert_eq!(registers.gamma_generation(), generation, "no ramp upload occurred");
+        assert_eq!(
+            registers.gamma_generation(),
+            generation,
+            "no ramp upload occurred"
+        );
         recording.write_registers(&registers).unwrap();
-        assert_eq!(recording.registers, raw_registers, "the ordinary register delta is empty");
+        assert_eq!(
+            recording.registers, raw_registers,
+            "the ordinary register delta is empty"
+        );
         frame(&mut recording);
         finish(recording);
         let mut replay = file.replay();
@@ -692,7 +928,11 @@ mod tests {
         assert_eq!(replay.bus.registers.gamma().snapshot(), expected.snapshot());
         port(&mut registers, DC_LUT_PWL_DATA, 0x18005678);
         port(&mut replay.bus.registers, DC_LUT_PWL_DATA, 0x18005678);
-        assert_eq!(replay.bus.registers.gamma().snapshot(), registers.gamma().snapshot(), "both resume at the red channel");
+        assert_eq!(
+            replay.bus.registers.gamma().snapshot(),
+            registers.gamma().snapshot(),
+            "both resume at the red channel"
+        );
     }
 
     #[test]
@@ -716,7 +956,11 @@ mod tests {
         replay.next().unwrap().unwrap();
         replay.next().unwrap().unwrap();
         assert_eq!(replay.bus.registers.gamma().snapshot(), expected.snapshot());
-        assert_eq!(replay.bus.registers.gamma().generation, 0, "an ignored write stays ignored");
+        assert_eq!(
+            replay.bus.registers.gamma().generation,
+            0,
+            "an ignored write stays ignored"
+        );
     }
 
     #[test]
@@ -730,10 +974,16 @@ mod tests {
         frame(&mut recording);
         finish(recording);
         let mut replay = file.replay();
-        assert!(matches!(replay.next().unwrap(), Some(Call::FrameEnd { .. })));
+        assert!(matches!(
+            replay.next().unwrap(),
+            Some(Call::FrameEnd { .. })
+        ));
         assert!(!replay.gamma_snapshot_seen && replay.gamma_warning_shown);
         // Preserve the old file's available data; the missing ramp cannot be recovered.
-        assert_eq!(replay.bus.registers.gamma().output_of(LutKind::Table, 0, 0), 1023);
+        assert_eq!(
+            replay.bus.registers.gamma().output_of(LutKind::Table, 0, 0),
+            1023
+        );
     }
 
     #[test]
@@ -742,6 +992,9 @@ mod tests {
         let mut recording = file.recording();
         recording.out.write_all(&[TAG_GAMMA, 1, 0, 0, 0]).unwrap();
         finish(recording);
-        assert_eq!(file.replay().next().err().unwrap().kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(
+            file.replay().next().err().unwrap().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
     }
 }

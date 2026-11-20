@@ -56,17 +56,39 @@ pub struct Device {
     pub device_id: u32,
     /// Nanoseconds per timestamp tick, when the queue writes timestamps.
     pub timestamp_period: Option<f32>,
+    /// Low timestamp bits written by this graphics queue (zero means unsupported).
+    pub timestamp_valid_bits: u32,
     /// Occlusion queries count samples exactly (else they may answer only 0 or not 0)
     pub precise_occlusion: bool,
     /// Depth clamping instead of clipping (draws with Xenos clipping disabled)
     pub depth_clamp: bool,
+    /// Graphics pipeline libraries with fast linking are on (`pipeline_library`)
+    pub pipeline_library: bool,
+    /// Active `VK_EXT_extended_dynamic_state3` capabilities (blend/mask, alpha-to-coverage,
+    /// depth clamp). Collapses pipeline variants and duplicate shader parts on Turnip.
+    pub(crate) eds3: crate::dynamic_state::Eds3Caps,
+    /// `vkMapMemory2` (core 1.4 or `VK_KHR_map_memory2`) when `VK_EXT_map_memory_placed` is
+    /// enabled (`shared_memory`). Opt-out via `FREY_NO_PLACED_MEMORY=1`.
+    pub map_memory2: Option<vk::PFN_vkMapMemory2KHR>,
+    /// Minimum alignment required for `VK_EXT_map_memory_placed` addresses and sizes
+    /// (`VkPhysicalDeviceMapMemoryPlacedPropertiesEXT::minPlacedMemoryMapAlignment`).
+    pub min_placed_memory_map_alignment: u64,
+    /// `VK_EXT_external_memory_host` device loader when enabled (e.g. Turnip with
+    /// `TU_DEBUG=host-import`). Opt-out via `FREY_NO_HOST_IMPORT=1`.
+    pub external_memory_host: Option<ash::ext::external_memory_host::Device>,
+    /// Minimum alignment required for `VK_EXT_external_memory_host` pointers and sizes
+    /// (`VkPhysicalDeviceExternalMemoryHostPropertiesEXT::minImportedHostPointerAlignment`).
+    pub min_imported_host_pointer_alignment: u64,
+    /// Upload buffer sub-allocation alignment satisfying UBO, SSBO, and buffer-to-image copy
+    /// offset alignment limits of this device.
+    pub upload_alignment: u64,
     /// Quad group operations work in fragment shaders (pixel programs' quad shuffles run
     /// as them).
     pub quad_operations: bool,
 }
 
 fn load_entry() -> Result<ash::Entry, DeviceError> {
-    // A driver the user chose in the app (`driver`): straight from its library
+    // A driver the user chose in the app (`driver`): through the system loader, else directly
     #[cfg(target_os = "android")]
     if let Some(path) = crate::driver::chosen() {
         return crate::driver::load(&path).map_err(DeviceError::Loader);
@@ -113,9 +135,11 @@ impl Device {
                 extension_names.push(ash::khr::surface::NAME.as_ptr());
                 extension_names.push(ash::khr::android_surface::NAME.as_ptr());
             }
+            // Request Vulkan 1.4 so Turnip exposes core `vkMapMemory2` for placed memory maps;
+            // Vulkan 1.3 devices (e.g. Qualcomm) still pass the >= 1.3 check below.
             let application = vk::ApplicationInfo::default()
                 .application_name(APPLICATION_NAME)
-                .api_version(vk::API_VERSION_1_3);
+                .api_version(vk::make_api_version(0, 1, 4, 0));
             let instance = entry.create_instance(
                 &vk::InstanceCreateInfo::default()
                     .application_info(&application)
@@ -160,12 +184,152 @@ impl Device {
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let device_extensions = instance.enumerate_device_extension_properties(physical)?;
+            // Capabilities worth knowing for later work, logged once
+            eprintln!(
+                "device extensions: external_memory_host={} external_memory_fd={} map_memory_placed={} extended_dynamic_state3={} graphics_pipeline_library={} robustness2={} push_descriptor={} custom_border_color={}",
+                has_extension(&device_extensions, ash::ext::external_memory_host::NAME),
+                has_extension(&device_extensions, ash::khr::external_memory_fd::NAME),
+                has_extension(&device_extensions, ash::ext::map_memory_placed::NAME),
+                has_extension(&device_extensions, ash::ext::extended_dynamic_state3::NAME),
+                has_extension(&device_extensions, ash::ext::graphics_pipeline_library::NAME),
+                has_extension(&device_extensions, ash::ext::robustness2::NAME),
+                has_extension(&device_extensions, ash::khr::push_descriptor::NAME),
+                has_extension(&device_extensions, ash::ext::custom_border_color::NAME),
+            );
             let mut device_extension_names: Vec<*const c_char> = Vec::new();
             // A portability driver must have its subset enabled
             if has_extension(&device_extensions, PORTABILITY_SUBSET) {
                 device_extension_names.push(PORTABILITY_SUBSET.as_ptr());
             }
-            let presentable = surfaces && has_extension(&device_extensions, ash::khr::swapchain::NAME);
+            // Graphics pipeline libraries with fast linking (Turnip; Qualcomm's driver has none):
+            // each shader compiles on its own when it comes and draws link pairs in a moment
+            // (`pipeline_library`). Off with FREY_NO_PIPELINE_LIBRARY=1
+            let pipeline_library = std::env::var_os("FREY_NO_PIPELINE_LIBRARY").is_none()
+                && has_extension(&device_extensions, ash::ext::graphics_pipeline_library::NAME)
+                && has_extension(&device_extensions, ash::khr::pipeline_library::NAME)
+                && {
+                    let mut library = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default();
+                    let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut library);
+                    instance.get_physical_device_features2(physical, &mut features2);
+                    let mut library_properties = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
+                    let mut properties2 = vk::PhysicalDeviceProperties2::default().push_next(&mut library_properties);
+                    instance.get_physical_device_properties2(physical, &mut properties2);
+                    library.graphics_pipeline_library == vk::TRUE
+                        && library_properties.graphics_pipeline_library_fast_linking == vk::TRUE
+                };
+            if pipeline_library {
+                device_extension_names.push(ash::khr::pipeline_library::NAME.as_ptr());
+                device_extension_names.push(ash::ext::graphics_pipeline_library::NAME.as_ptr());
+            }
+            eprintln!("graphics pipeline libraries: {}", if pipeline_library { "on (fast linking)" } else { "off" });
+            let supported = instance.get_physical_device_features(physical);
+            // VK_EXT_extended_dynamic_state3 (Turnip): dynamic blend/write-mask, alpha-to-coverage,
+            // and depth clamp. Opt-out via FREY_NO_DYNAMIC_EDS3=1 (all) or FREY_NO_DYNAMIC_BLEND=1
+            // (blend/mask only), or FREY_STATIC_RASTER=1.
+            let eds3_caps = if std::env::var_os("FREY_NO_DYNAMIC_EDS3").is_none()
+                && crate::dynamic_state::enabled()
+                && has_extension(&device_extensions, ash::ext::extended_dynamic_state3::NAME)
+            {
+                let mut eds3 = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
+                let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut eds3);
+                instance.get_physical_device_features2(physical, &mut features2);
+                let blend = std::env::var_os("FREY_NO_DYNAMIC_BLEND").is_none()
+                    && eds3.extended_dynamic_state3_color_blend_enable == vk::TRUE
+                    && eds3.extended_dynamic_state3_color_blend_equation == vk::TRUE
+                    && eds3.extended_dynamic_state3_color_write_mask == vk::TRUE;
+                let alpha_to_coverage =
+                    eds3.extended_dynamic_state3_alpha_to_coverage_enable == vk::TRUE;
+                let depth_clamp = supported.depth_clamp != 0
+                    && eds3.extended_dynamic_state3_depth_clamp_enable == vk::TRUE;
+                crate::dynamic_state::Eds3Caps { blend, alpha_to_coverage, depth_clamp }
+            } else {
+                crate::dynamic_state::Eds3Caps::default()
+            };
+            if eds3_caps.any() {
+                device_extension_names.push(ash::ext::extended_dynamic_state3::NAME.as_ptr());
+            }
+            eprintln!(
+                "extended dynamic state 3: blend={} alpha_to_coverage={} depth_clamp={}",
+                eds3_caps.blend, eds3_caps.alpha_to_coverage, eds3_caps.depth_clamp
+            );
+            // VK_EXT_robustness2 (Turnip): out-of-bounds buffer/image reads return zero (matching
+            // Xenos hardware). Opt-out via FREY_NO_ROBUSTNESS2=1.
+            let (robust_buffer2, robust_image2) = if std::env::var_os("FREY_NO_ROBUSTNESS2").is_none()
+                && has_extension(&device_extensions, ash::ext::robustness2::NAME)
+            {
+                let mut rob2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+                let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut rob2);
+                instance.get_physical_device_features2(physical, &mut features2);
+                (
+                    rob2.robust_buffer_access2 == vk::TRUE,
+                    rob2.robust_image_access2 == vk::TRUE,
+                )
+            } else {
+                (false, false)
+            };
+            if robust_buffer2 || robust_image2 {
+                device_extension_names.push(ash::ext::robustness2::NAME.as_ptr());
+            }
+            eprintln!("robustness2: buffer={} image={}", robust_buffer2, robust_image2);
+            // VK_EXT_map_memory_placed (Turnip): placed host-cached Vulkan memory (`shared_memory`).
+            // Opt-out via FREY_NO_PLACED_MEMORY=1.
+            let placed_maps = if std::env::var_os("FREY_NO_PLACED_MEMORY").is_none()
+                && has_extension(&device_extensions, ash::ext::map_memory_placed::NAME)
+            {
+                let map2_extension = has_extension(&device_extensions, ash::khr::map_memory2::NAME);
+                let api_1_4 = properties.api_version >= vk::make_api_version(0, 1, 4, 0);
+                if map2_extension || api_1_4 {
+                    let mut placed = vk::PhysicalDeviceMapMemoryPlacedFeaturesEXT::default();
+                    let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut placed);
+                    instance.get_physical_device_features2(physical, &mut features2);
+                    (placed.memory_map_placed == vk::TRUE).then_some(map2_extension)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let min_placed_memory_map_alignment = if let Some(map2_extension) = placed_maps {
+                device_extension_names.push(ash::ext::map_memory_placed::NAME.as_ptr());
+                if map2_extension {
+                    device_extension_names.push(ash::khr::map_memory2::NAME.as_ptr());
+                }
+                let mut placed_props = vk::PhysicalDeviceMapMemoryPlacedPropertiesEXT::default();
+                let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut placed_props);
+                instance.get_physical_device_properties2(physical, &mut props2);
+                placed_props.min_placed_memory_map_alignment.max(4096)
+            } else {
+                4096
+            };
+            // VK_EXT_external_memory_host (e.g. Turnip with TU_DEBUG=host-import): zero-copy
+            // import of Fastmem's physical RAM pointer into Vulkan. Opt-out via FREY_NO_HOST_IMPORT=1.
+            let host_import = std::env::var_os("FREY_NO_HOST_IMPORT").is_none()
+                && has_extension(&device_extensions, ash::ext::external_memory_host::NAME);
+            let min_imported_host_pointer_alignment = if host_import {
+                device_extension_names.push(ash::ext::external_memory_host::NAME.as_ptr());
+                let mut host_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+                let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut host_props);
+                instance.get_physical_device_properties2(physical, &mut props2);
+                host_props.min_imported_host_pointer_alignment.max(4096)
+            } else {
+                4096
+            };
+            let upload_alignment = properties
+                .limits
+                .min_uniform_buffer_offset_alignment
+                .max(properties.limits.min_storage_buffer_offset_alignment)
+                .max(properties.limits.optimal_buffer_copy_offset_alignment)
+                .max(16);
+            eprintln!(
+                "placed memory maps: {} (align={}); host memory import: {} (align={}); upload alignment: {}",
+                if placed_maps.is_some() { "on" } else { "off" },
+                min_placed_memory_map_alignment,
+                if host_import { "on" } else { "off" },
+                min_imported_host_pointer_alignment,
+                upload_alignment,
+            );
+            let presentable =
+                surfaces && has_extension(&device_extensions, ash::khr::swapchain::NAME);
             if presentable {
                 device_extension_names.push(ash::khr::swapchain::NAME.as_ptr());
             }
@@ -177,7 +341,6 @@ impl Device {
                 .dynamic_rendering(true)
                 .synchronization2(true);
             // Pixel shader stores: probes (debugging) write their logs with them
-            let supported = instance.get_physical_device_features(physical);
             let features = vk::PhysicalDeviceFeatures::default()
                 .fragment_stores_and_atomics(supported.fragment_stores_and_atomics != 0)
                 .vertex_pipeline_stores_and_atomics(
@@ -188,24 +351,59 @@ impl Device {
                 .independent_blend(supported.independent_blend != 0)
                 // Sample counts of ZPASS_DONE queries (HDR exposure measures brightness so)
                 .occlusion_query_precise(supported.occlusion_query_precise != 0)
-                .depth_clamp(supported.depth_clamp != 0);
+                .depth_clamp(supported.depth_clamp != 0)
+                // Native BC1-BC5 compressed textures (`texture_native`)
+                .texture_compression_bc(supported.texture_compression_bc != 0);
             let depth_clamp = supported.depth_clamp != 0;
             let precise_occlusion = supported.occlusion_query_precise != 0;
-            let device = instance.create_device(
-                physical,
-                &vk::DeviceCreateInfo::default()
-                    .queue_create_infos(&queues)
-                    .enabled_extension_names(&device_extension_names)
-                    .enabled_features(&features)
-                    .push_next(&mut vulkan13),
-                None,
-            )?;
+            let mut library_features =
+                vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default().graphics_pipeline_library(true);
+            let mut eds3_features = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default()
+                .extended_dynamic_state3_color_blend_enable(eds3_caps.blend)
+                .extended_dynamic_state3_color_blend_equation(eds3_caps.blend)
+                .extended_dynamic_state3_color_write_mask(eds3_caps.blend)
+                .extended_dynamic_state3_alpha_to_coverage_enable(eds3_caps.alpha_to_coverage)
+                .extended_dynamic_state3_depth_clamp_enable(eds3_caps.depth_clamp);
+            let mut robustness2_features = vk::PhysicalDeviceRobustness2FeaturesEXT::default()
+                .robust_buffer_access2(robust_buffer2)
+                .robust_image_access2(robust_image2);
+            let mut placed_features = vk::PhysicalDeviceMapMemoryPlacedFeaturesEXT::default()
+                .memory_map_placed(true);
+            let mut device_info = vk::DeviceCreateInfo::default()
+                .queue_create_infos(&queues)
+                .enabled_extension_names(&device_extension_names)
+                .enabled_features(&features)
+                .push_next(&mut vulkan13);
+            if pipeline_library {
+                device_info = device_info.push_next(&mut library_features);
+            }
+            if eds3_caps.any() {
+                device_info = device_info.push_next(&mut eds3_features);
+            }
+            if robust_buffer2 || robust_image2 {
+                device_info = device_info.push_next(&mut robustness2_features);
+            }
+            if placed_maps.is_some() {
+                device_info = device_info.push_next(&mut placed_features);
+            }
+            let device = instance.create_device(physical, &device_info, None)?;
+            let map_memory2 = placed_maps.and_then(|map2_extension| {
+                let name: &CStr = if map2_extension {
+                    c"vkMapMemory2KHR"
+                } else {
+                    c"vkMapMemory2"
+                };
+                let function = (instance.fp_v1_0().get_device_proc_addr)(device.handle(), name.as_ptr())?;
+                Some(std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkMapMemory2KHR>(function))
+            });
+            let external_memory_host = host_import
+                .then(|| ash::ext::external_memory_host::Device::new(&instance, &device));
             let queue = device.get_device_queue(queue_family, 0);
-            let timestamps = instance.get_physical_device_queue_family_properties(physical)
-                [queue_family as usize]
-                .timestamp_valid_bits
-                > 0;
-            let timestamp_period = timestamps.then_some(properties.limits.timestamp_period);
+            let timestamp_valid_bits = instance
+                .get_physical_device_queue_family_properties(physical)[queue_family as usize]
+                .timestamp_valid_bits;
+            let timestamp_period =
+                (timestamp_valid_bits > 0).then_some(properties.limits.timestamp_period);
             let memory_properties = instance.get_physical_device_memory_properties(physical);
             Ok(Self {
                 entry,
@@ -222,9 +420,17 @@ impl Device {
                 vendor_id: properties.vendor_id,
                 device_id: properties.device_id,
                 timestamp_period,
+                timestamp_valid_bits,
                 precise_occlusion,
                 depth_clamp,
                 quad_operations,
+                pipeline_library,
+                eds3: eds3_caps,
+                map_memory2,
+                min_placed_memory_map_alignment,
+                external_memory_host,
+                min_imported_host_pointer_alignment,
+                upload_alignment,
             })
         }
     }

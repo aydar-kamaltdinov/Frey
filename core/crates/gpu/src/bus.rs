@@ -51,11 +51,30 @@ pub trait GpuBus {
     /// Starts reporting CPU writes to `[physical, physical + length)` (`take_dirty`).
     fn watch(&mut self, _physical: u32, _length: u32) {}
 
+    /// `watch` for a texture's memory: writes there also change `texture_epoch`
+    fn watch_for_textures(&mut self, physical: u32, length: u32) {
+        self.watch(physical, length);
+    }
+
+    /// Like `gpu_epoch`, changed only by writes to memory watched for textures: a texture
+    /// found unchanged at one count is unchanged while it stays, whatever else (vertex
+    /// buffers the title rewrites every frame) is written. None: not kept
+    fn texture_epoch(&self) -> Option<u64> {
+        self.gpu_epoch()
+    }
+
     /// The range's write count (summed per page versions, wrapping) without locks, when the
     /// bus keeps them: a reader compares it with the count when it copied the range instead of
     /// asking `take_dirty` (a mutex and a map lookup per texture of every draw). None: ask
     /// `take_dirty`.
     fn range_version(&self, _physical: u32, _length: u32) -> Option<u32> {
+        None
+    }
+
+    /// A count that changes whenever any watched memory is written (or, for buses without
+    /// watches, any memory): what was found unchanged at one count is still unchanged while
+    /// it stays. None: not kept, every check goes to `range_version` / `take_dirty`.
+    fn gpu_epoch(&self) -> Option<u64> {
         None
     }
 

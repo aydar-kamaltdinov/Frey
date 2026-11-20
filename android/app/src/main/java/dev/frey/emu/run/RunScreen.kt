@@ -61,7 +61,8 @@ import androidx.core.view.WindowInsetsControllerCompat
 import dev.frey.emu.core.ControllerState
 import dev.frey.emu.core.NativeCore
 import dev.frey.emu.settings.AppSettings
-import dev.frey.emu.settings.DriverStore
+import dev.frey.emu.LaunchOptions
+import dev.frey.emu.settings.Drivers
 import java.io.File
 import java.util.concurrent.Executors
 import kotlin.coroutines.coroutineContext
@@ -87,6 +88,7 @@ private const val OVERLAY_ALPHA = 0.6f
 
 /** The session's report, in the app's external files directory (reachable by `adb pull`). */
 private const val REPORT_FILE = "report.txt"
+private const val LOG_FILE = "log.txt"
 
 /** The one thread that touches sessions. */
 private val emulation = Executors.newSingleThreadExecutor { Thread(it, "frey-emulation") }
@@ -146,13 +148,16 @@ fun RunScreen(path: String, onBack: () -> Unit) {
     LaunchedEffect(path) {
         withContext(emulation) {
             val handle = try {
-                NativeCore.setVulkanDriver(
-                    DriverStore(context).find(settings.vulkanDriver)?.library?.absolutePath,
-                )
+                // The driver and Turnip flags: this launch's (`LaunchOptions`, scripted runs), else the settings'
+                val driverId = LaunchOptions.driver ?: settings.vulkanDriver.orEmpty()
+                NativeCore.setTuDebug(LaunchOptions.tuDebug ?: settings.tuDebug)
+                NativeCore.setVulkanDriver(Drivers.library(context, driverId)?.absolutePath)
                 NativeCore.setPipelineCacheDirectory(
                     java.io.File(context.cacheDir, "pipelines").absolutePath,
                 )
                 NativeCore.setDirectPresent(true)
+                // Next to the report: why a game stopped is in it (the report only names the stop)
+                NativeCore.setLogFile(File(context.getExternalFilesDir(null), LOG_FILE).absolutePath)
                 NativeCore.openSession(path)
             } catch (error: Exception) {
                 withContext(Dispatchers.Main) {

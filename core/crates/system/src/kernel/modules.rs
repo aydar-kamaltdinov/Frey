@@ -31,11 +31,16 @@ impl Modules {
     }
 
     pub fn by_handle(&mut self, handle: u32) -> Option<&mut Module> {
-        self.loaded.iter_mut().find(|module| module.handle == handle)
+        self.loaded
+            .iter_mut()
+            .find(|module| module.handle == handle)
     }
 }
 
 /// The lowercase file name of a guest path
 pub fn file_name(path: &str) -> String {
-    path.rsplit(['\\', '/']).next().unwrap_or(path).to_ascii_lowercase()
+    path.rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase()
 }

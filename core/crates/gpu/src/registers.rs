@@ -1,7 +1,7 @@
 //! The Xenos register file: 0x8000 dword registers, byte offset = number × 4 in the MMIO window.
 //! Numbers from freedreno rnndb (`adreno-common.xml`, `adreno-a2xx.xml`).
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Registers in the file (the MMIO window is 0x20000 bytes)
@@ -65,6 +65,10 @@ pub const RBBM_STATUS_IDLE: u32 = 0;
 #[derive(Clone)]
 pub struct Registers {
     values: Arc<[AtomicU32]>,
+    /// Writes to the vertex and the pixel shader float constants (`constant_writes`)
+    constant_writes: Arc<[AtomicU64; 2]>,
+    /// Float constant vectors written since `take_constant_dirty` (bit n = vector n of 512)
+    constant_dirty: Arc<[AtomicU64; 8]>,
     /// The display controller block (bytes 0x6000-0x67FF: scanout, gamma LUT): what the display
     /// hardware is told
     display: Arc<Mutex<Display>>,
@@ -86,12 +90,59 @@ impl Default for Registers {
     fn default() -> Self {
         Self {
             values: (0..REGISTER_COUNT).map(|_| AtomicU32::new(0)).collect(),
+            constant_writes: Arc::default(),
+            constant_dirty: Arc::default(),
             display: Arc::default(),
         }
     }
 }
 
+/// The float constants: 256 vectors of the vertex shader, then 256 of the pixel shader
+const FLOAT_CONSTANT_FIRST: u32 = 0x4000;
+const FLOAT_CONSTANT_STAGE_WORDS: u32 = 0x400;
+
 impl Registers {
+    /// How many writes the vertex and the pixel shader constants have had: a reader that
+    /// copied them at one count need not compare them again while it stays (a draw compared
+    /// 2 × 4 KiB of constants with the previous draw's: 2-3 % of the GPU thread)
+    pub fn constant_writes(&self) -> [u64; 2] {
+        [0, 1].map(|stage| self.constant_writes[stage].load(Ordering::Relaxed))
+    }
+
+    /// The float constant vectors written since the last call (bit n of word n / 64: vector
+    /// n, vertex 0-255, pixel 256-511). One reader takes them (the renderer): with them it
+    /// compares only what was written instead of every constant a draw reads
+    pub fn take_constant_dirty(&self) -> [u64; 8] {
+        std::array::from_fn(|word| self.constant_dirty[word].swap(0, Ordering::Relaxed))
+    }
+
+    /// Counts writes to registers `first..end` that touch the float constants and marks
+    /// their vectors (`take_constant_dirty`); after the values are stored
+    fn note_constant_writes(&self, first: u32, end: u32) {
+        let last = FLOAT_CONSTANT_FIRST + 2 * FLOAT_CONSTANT_STAGE_WORDS;
+        if first >= last || end <= FLOAT_CONSTANT_FIRST {
+            return;
+        }
+        for stage in 0..2u32 {
+            let low = FLOAT_CONSTANT_FIRST + stage * FLOAT_CONSTANT_STAGE_WORDS;
+            if first < low + FLOAT_CONSTANT_STAGE_WORDS && end > low {
+                self.constant_writes[stage as usize].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let from = (first.max(FLOAT_CONSTANT_FIRST) - FLOAT_CONSTANT_FIRST) / 4;
+        let to = (end.min(last) - FLOAT_CONSTANT_FIRST).div_ceil(4);
+        // One atomic OR per 64 vectors (a packet sets up to 256 vectors at once)
+        let mut vector = from;
+        while vector < to {
+            let word = vector / 64;
+            let until = to.min((word + 1) * 64);
+            let count = until - vector;
+            let mask = if count == 64 { u64::MAX } else { ((1u64 << count) - 1) << (vector % 64) };
+            self.constant_dirty[word as usize].fetch_or(mask, Ordering::Relaxed);
+            vector = until;
+        }
+    }
+
     /// Where a write of `register` is mirrored in memory: the scratch registers enabled in
     /// SCRATCH_UMSK go to SCRATCH_ADDR + 4 x index, whoever writes them (the command stream or
     /// the CPU: Beyond Good & Evil HD's interrupt handler clears scratch 0 by MMIO and the
@@ -130,15 +181,25 @@ impl Registers {
             let changed = count.0 == 0 || count.1 != value;
             if changed
                 && *LOG.get_or_init(|| std::env::var("FREY_LOG_DISPLAY").is_ok())
-                && !matches!(register * 4, crate::display::DC_LUT_PWL_DATA | crate::display::DC_LUT_30_COLOR)
+                && !matches!(
+                    register * 4,
+                    crate::display::DC_LUT_PWL_DATA | crate::display::DC_LUT_30_COLOR
+                )
             {
-                eprintln!("display {:04X} = {value:08X} (write {})", register * 4, count.0 + 1);
+                eprintln!(
+                    "display {:04X} = {value:08X} (write {})",
+                    register * 4,
+                    count.0 + 1
+                );
             }
             *count = (count.0 + 1, value);
             display.gamma.write(register * 4, value);
         }
         if let Some(slot) = self.values.get(register as usize) {
             slot.store(value, Ordering::Relaxed);
+        }
+        if register.wrapping_sub(FLOAT_CONSTANT_FIRST) < 2 * FLOAT_CONSTANT_STAGE_WORDS {
+            self.note_constant_writes(register, register + 1);
         }
     }
 
@@ -150,6 +211,7 @@ impl Registers {
             if let (Some(slot), Some(&last)) = (self.values.get(first as usize), values.last()) {
                 slot.store(last, Ordering::Relaxed);
             }
+            self.note_constant_writes(first, first + 1);
             return;
         }
         let start = first as usize;
@@ -159,6 +221,7 @@ impl Registers {
                 slot.store(value, Ordering::Relaxed);
             }
         }
+        self.note_constant_writes(first, first + values.len() as u32);
     }
 
     /// Whether `set_run` may write `first..first + count` (no display controller register)
@@ -169,26 +232,61 @@ impl Registers {
 
     /// The display controller state so far
     pub fn display(&self) -> Display {
-        self.display.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.display
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// The gamma ramp
     pub fn gamma(&self) -> crate::display::GammaLut {
-        self.display.lock().unwrap_or_else(|e| e.into_inner()).gamma.clone()
+        self.display
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .gamma
+            .clone()
     }
 
     /// The gamma ramp's change count (`GammaLut::generation`)
     pub fn gamma_generation(&self) -> u64 {
-        self.display.lock().unwrap_or_else(|e| e.into_inner()).gamma.generation
+        self.display
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .gamma
+            .generation
     }
 
     /// Every gamma-port write, including cursor changes that do not change the ramp.
     pub(crate) fn gamma_revision(&self) -> u64 {
-        self.display.lock().unwrap_or_else(|e| e.into_inner()).gamma.revision()
+        self.display
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .gamma
+            .revision()
     }
 
     /// Restores the full indexed LUT state after a replay's ordinary register delta.
     pub(crate) fn restore_gamma(&mut self, gamma: crate::display::GammaLut) {
         self.display.lock().unwrap_or_else(|e| e.into_inner()).gamma = gamma;
+    }
+}
+
+#[cfg(test)]
+mod constant_dirty_tests {
+    use super::*;
+
+    #[test]
+    fn runs_mark_exactly_their_vectors() {
+        for (first, count) in [(0u32, 4u32), (3, 1), (5, 300), (250, 20), (0, 2048), (1020, 8)] {
+            let mut registers = Registers::default();
+            registers.set_run(FLOAT_CONSTANT_FIRST + first, &vec![1; count as usize], false);
+            let dirty = registers.take_constant_dirty();
+            for vector in 0..512u32 {
+                let expected = vector * 4 + 4 > first && vector * 4 < first + count;
+                let set = dirty[vector as usize / 64] >> (vector % 64) & 1 == 1;
+                assert_eq!(set, expected, "run {first}+{count}, vector {vector}");
+            }
+            assert_eq!(registers.take_constant_dirty(), [0; 8]);
+        }
     }
 }

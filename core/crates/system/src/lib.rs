@@ -7,6 +7,7 @@
 pub mod address_map;
 pub mod gpu_thread;
 pub mod hle;
+pub mod host_priority;
 pub mod kernel;
 pub mod live;
 pub mod loader;

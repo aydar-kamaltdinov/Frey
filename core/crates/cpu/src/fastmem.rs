@@ -20,8 +20,10 @@ use std::ffi::c_void;
 
 /// Host page size fastmem works with
 pub const HOST_PAGE: usize = 4096;
-/// The reservation: every 32-bit effective address
-const SPAN: usize = 1 << 32;
+/// The reservation: every 32-bit effective address plus one PROT_NONE guard page so a
+/// multi-byte access near 0xFFFF_FFFF faults cleanly into the slow path instead of crossing
+/// past the 4 GiB reservation into unrelated host memory.
+const SPAN: usize = (1 << 32) + HOST_PAGE;
 
 pub struct Fastmem {
     /// The reservation's start: guest address `a` is at `base + a`

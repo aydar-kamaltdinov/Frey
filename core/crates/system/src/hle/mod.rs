@@ -9,9 +9,11 @@
 pub mod names;
 pub mod status;
 mod xam;
-mod xboxkrnl;
+pub(crate) mod xboxkrnl;
 
 pub(crate) use xboxkrnl::critical_section::initialize_section as critical_section_initialize;
+pub(crate) use xboxkrnl::critical_section::{leave_section_uncontended, try_enter_section};
+pub(crate) use xboxkrnl::process::PROCESS_TYPE_TITLE;
 
 use frey_cpu::memory::MemoryFault;
 use frey_cpu::state::ThreadState;
@@ -59,7 +61,9 @@ impl Call<'_> {
         let mut addresses = vec![self.state.lr as u32];
         let mut frame = self.state.gpr[1] as u32;
         while addresses.len() < frames {
-            let Ok(caller) = self.memory.read_u32(frame) else { break };
+            let Ok(caller) = self.memory.read_u32(frame) else {
+                break;
+            };
             if caller <= frame {
                 break;
             }
@@ -94,6 +98,9 @@ pub enum Failure {
     Memory(MemoryFault),
     /// The function is registered but cannot handle these arguments yet
     Unsupported(String),
+    /// The title stopped itself (a bug check, a return to the dashboard, a launch of another
+    /// executable): why, in words
+    TitleStopped(String),
 }
 
 impl From<MemoryFault> for Failure {

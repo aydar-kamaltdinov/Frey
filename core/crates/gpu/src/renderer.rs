@@ -22,7 +22,9 @@ pub struct Draw<'a> {
 pub fn shader_hash(words: &[u32]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    words.to_vec().hash(&mut hasher);
+    // A slice hashes as the Vec it was copied into did (length, then the words): the same
+    // names as ever, without a copy of the shader for every draw
+    words.hash(&mut hasher);
     hasher.finish()
 }
 

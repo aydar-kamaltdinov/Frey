@@ -233,6 +233,22 @@ enum When {
 /// Scripted triggers, above the 16 button bits (`PressScript::presses`)
 const LEFT_TRIGGER: u32 = 1 << 16;
 const RIGHT_TRIGGER: u32 = 1 << 17;
+/// Sticks pushed fully, as press script names (LSUP..RSRIGHT): bits 18.. in the order of
+/// `STICK_NAMES`, each (thumb index, value) in `STICK_PUSH`
+const STICK_FIRST: u32 = 18;
+const STICK_NAMES: [&str; 8] = [
+    "LSUP", "LSDOWN", "LSLEFT", "LSRIGHT", "RSUP", "RSDOWN", "RSLEFT", "RSRIGHT",
+];
+const STICK_PUSH: [(usize, i16); 8] = [
+    (1, i16::MAX),
+    (1, -i16::MAX),
+    (0, -i16::MAX),
+    (0, i16::MAX),
+    (3, i16::MAX),
+    (3, -i16::MAX),
+    (2, -i16::MAX),
+    (2, i16::MAX),
+];
 
 /// Frames a frame-timed press is held unless given
 const DEFAULT_HOLD_FRAMES: u64 = 15;
@@ -246,6 +262,60 @@ struct Shots {
     /// The run's start, for the time of each shot (the frames between two shots over the
     /// seconds between them: the speed of a scene)
     started: Instant,
+    /// At the previous shot: its frame, time, host threads' CPU time and guest threads' host
+    /// time, for the frame budget between two shots (`budget`)
+    last: Option<BudgetPoint>,
+}
+
+/// Times at a shot (`Shots::budget`)
+struct BudgetPoint {
+    frame: u64,
+    at: Instant,
+    /// Host thread name -> CPU nanoseconds (/proc/self/task; empty where there is none)
+    host: std::collections::BTreeMap<String, u64>,
+    /// Guest thread -> (host nanoseconds running it, guest instructions retired)
+    guest: std::collections::BTreeMap<u32, (u64, u64)>,
+    gpu_busy: u64,
+}
+
+impl BudgetPoint {
+    fn now(system: &System) -> Self {
+        let mut host = std::collections::BTreeMap::new();
+        // Clock ticks of each host thread (utime + stime, fields 14 and 15 of stat), summed
+        // by name (frey-cpu-0 .. frey-gpu, frey-record ...)
+        let tick_nanos = 1_000_000_000 / (unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64);
+        if let Ok(tasks) = std::fs::read_dir("/proc/self/task") {
+            for task in tasks.flatten() {
+                let path = task.path();
+                let (Ok(stat), Ok(comm)) = (
+                    std::fs::read_to_string(path.join("stat")),
+                    std::fs::read_to_string(path.join("comm")),
+                ) else {
+                    continue;
+                };
+                // Fields after the ")" that ends the name
+                let Some(rest) = stat.rsplit_once(')').map(|(_, rest)| rest) else {
+                    continue;
+                };
+                let fields: Vec<&str> = rest.split_whitespace().collect();
+                let ticks = |i: usize| fields.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                // rest starts at field 3 (state): utime is field 14, stime 15
+                *host.entry(comm.trim().to_string()).or_default() += (ticks(11) + ticks(12)) * tick_nanos;
+            }
+        }
+        let guest = system
+            .thread_time
+            .iter()
+            .map(|(&thread, &(_, instructions, nanos))| (thread, (nanos, instructions)))
+            .collect();
+        Self {
+            frame: system.kernel.graphics.frames(),
+            at: Instant::now(),
+            host,
+            guest,
+            gpu_busy: system.graphics_busy_nanos(),
+        }
+    }
 }
 
 impl Shots {
@@ -265,6 +335,7 @@ impl Shots {
             pending,
             directory,
             started: Instant::now(),
+            last: None,
         })
     }
 
@@ -282,6 +353,7 @@ impl Shots {
                 ),
                 Err(reason) => println!("shot {name} at frame {frame} not saved: {reason}"),
             }
+            self.budget(system);
             if std::env::var("FREY_SHOTS_MEMORY").is_ok_and(|value| value == "1") {
                 let base = format!("{}/{name}", self.directory);
                 if let Err(reason) = system.memory.dump(&base) {
@@ -290,6 +362,58 @@ impl Shots {
             }
         }
         self.pending.is_empty()
+    }
+}
+
+impl Shots {
+    /// The frame budget since the previous shot: milliseconds a frame of each host thread's
+    /// CPU time and of each guest thread's running time (the target: every thread a frame
+    /// depends on well under 33.3 ms, ideally 16.7)
+    fn budget(&mut self, system: &System) {
+        let now = BudgetPoint::now(system);
+        if let Some(last) = &self.last {
+            let frames = now.frame.saturating_sub(last.frame).max(1) as f64;
+            let per_frame = |nanos: u64| nanos as f64 / 1e6 / frames;
+            println!(
+                "frame budget, frames {}..{}: {:.1} ms a frame of wall time; GPU thread busy {:.1} ms",
+                last.frame,
+                now.frame,
+                per_frame(now.at.duration_since(last.at).as_nanos() as u64),
+                per_frame(now.gpu_busy.saturating_sub(last.gpu_busy)),
+            );
+            let mut host: Vec<(String, f64)> = now
+                .host
+                .iter()
+                .map(|(name, &nanos)| {
+                    (name.clone(), per_frame(nanos.saturating_sub(last.host.get(name).copied().unwrap_or(0))))
+                })
+                .filter(|(_, ms)| *ms >= 0.1)
+                .collect();
+            host.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let listed: Vec<String> = host.iter().map(|(n, ms)| format!("{n} {ms:.1}")).collect();
+            println!("  host threads, CPU ms a frame: {}", listed.join(", "));
+            // Per guest thread: host ms a frame, guest instructions a frame (millions) and host
+            // nanoseconds an instruction (the JIT's speed, apart from how much the title runs)
+            let mut guest: Vec<(u32, f64, f64, f64)> = now
+                .guest
+                .iter()
+                .map(|(&t, &(nanos, instructions))| {
+                    let (before_nanos, before_instructions) = last.guest.get(&t).copied().unwrap_or((0, 0));
+                    let (nanos, instructions) = (nanos.saturating_sub(before_nanos), instructions.saturating_sub(before_instructions));
+                    let ns = if instructions > 0 { nanos as f64 / instructions as f64 } else { 0.0 };
+                    (t, per_frame(nanos), instructions as f64 / frames / 1e6, ns)
+                })
+                .filter(|(_, ms, _, _)| *ms >= 0.1)
+                .collect();
+            guest.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let listed: Vec<String> = guest
+                .iter()
+                .take(10)
+                .map(|(t, ms, mi, ns)| format!("t{t} {ms:.1} ({mi:.2} M instr, {ns:.2} ns each)"))
+                .collect();
+            println!("  guest threads, host ms a frame running them: {}", listed.join(", "));
+        }
+        self.last = Some(now);
     }
 }
 
@@ -332,6 +456,10 @@ impl PressScript {
                 let button = match name.to_ascii_uppercase().as_str() {
                     "LT" => Some(LEFT_TRIGGER),
                     "RT" => Some(RIGHT_TRIGGER),
+                    stick if STICK_NAMES.contains(&stick) => STICK_NAMES
+                        .iter()
+                        .position(|known| *known == stick)
+                        .map(|index| 1 << (STICK_FIRST + index as u32)),
                     _ => frey_system::kernel::input::button_named(name).map(u32::from),
                 };
                 if button.is_none() {
@@ -358,13 +486,22 @@ impl PressScript {
                 When::Frames(at, hold) => (at..at + hold).contains(&frame),
             })
             .fold(0, |buttons, (button, _)| buttons | button)
-            | system.live.as_ref().map_or(0, |live| live.held_buttons() as u32);
+            | system
+                .live
+                .as_ref()
+                .map_or(0, |live| live.held_buttons() as u32);
         let trigger = |bit: u32| if held & bit != 0 { u8::MAX } else { 0 };
+        let mut thumbs = [0i16; 4];
+        for (index, &(thumb, value)) in STICK_PUSH.iter().enumerate() {
+            if held & (1 << (STICK_FIRST + index as u32)) != 0 {
+                thumbs[thumb] = value;
+            }
+        }
         system.kernel.input.pads[0].apply(frey_system::kernel::input::Controls {
             buttons: held as u16,
             left_trigger: trigger(LEFT_TRIGGER),
             right_trigger: trigger(RIGHT_TRIGGER),
-            ..Default::default()
+            thumbs,
         });
     }
 }
@@ -376,7 +513,10 @@ const SCRIPT_SLICE: u64 = 20_000_000;
 fn print_stall(system: &System, frame: u64, seconds: f64) {
     println!("stall: no frame after {frame} for {seconds} s");
     for thread in &system.kernel.scheduler.threads {
-        if matches!(thread.status, frey_system::kernel::scheduler::ThreadStatus::Exited(_)) {
+        if matches!(
+            thread.status,
+            frey_system::kernel::scheduler::ThreadStatus::Exited(_)
+        ) {
             continue;
         }
         let state = &thread.state;
@@ -402,10 +542,12 @@ fn run_limited(system: &mut System, steps: u64) -> Stop {
     let mut shots = Shots::from_env();
     let script = PressScript::from_env().or_else(|| {
         // A real-time limit, screenshots or the live view (its presses) alone run in slices too
-        (std::env::var("FREY_SECONDS").is_ok() || shots.is_some() || system.live.is_some()).then(|| PressScript {
-            presses: Vec::new(),
-            started: Instant::now(),
-        })
+        (std::env::var("FREY_SECONDS").is_ok() || shots.is_some() || system.live.is_some()).then(
+            || PressScript {
+                presses: Vec::new(),
+                started: Instant::now(),
+            },
+        )
     });
     // FREY_STALL_DUMP=<seconds>: frames stopped that long → print every thread's registers
     // and stop (rare hangs caught unattended)
@@ -557,6 +699,9 @@ fn run(arguments: &[String]) -> Result<()> {
         .and_then(|text| text.parse().ok())
         .unwrap_or(DEFAULT_STEPS);
     let (xex, disc) = load(Path::new(path))?;
+    // The freeze journal's clock starts with the title
+    frey_gpu::freeze_journal::seconds();
+    frey_gpu::freeze_journal::start_host_probe();
     let mut system =
         System::load(&xex, disc).map_err(|error| Error::malformed(format!("load: {error:?}")))?;
     println!(
@@ -623,7 +768,10 @@ fn run(arguments: &[String]) -> Result<()> {
     if let Ok(count) = std::env::var("FREY_LOG_DRAWS") {
         system.kernel.graphics.processor().draw_log_remaining = count.parse().unwrap_or(64);
         // FREY_LOG_DRAWS_FROM=<frame>: describe draws from that presented frame on
-        if let Some(frame) = std::env::var("FREY_LOG_DRAWS_FROM").ok().and_then(|v| v.parse().ok()) {
+        if let Some(frame) = std::env::var("FREY_LOG_DRAWS_FROM")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
             system.kernel.graphics.processor().draw_log_from = frame;
         }
     }
@@ -663,7 +811,10 @@ fn run(arguments: &[String]) -> Result<()> {
             let lines: String = profile
                 .iter()
                 .map(|(word, count)| {
-                    let name = decoder.decode(*word).map(|i| i.opcode.mnemonic).unwrap_or("?");
+                    let name = decoder
+                        .decode(*word)
+                        .map(|i| i.opcode.mnemonic)
+                        .unwrap_or("?");
                     format!("{word:08X} {count} {name}\n")
                 })
                 .collect();
@@ -792,11 +943,12 @@ fn run(arguments: &[String]) -> Result<()> {
         let thread = &system.kernel.scheduler.threads[index];
         let calls: Vec<String> = calls.iter().map(|a| format!("{a:08X}")).collect();
         println!(
-            "thread {:>2}  {:>6.2}G instr  kthread {:08X}  processor {}  pc {:08X}  lr {:08X}  suspend {}  {:?}  calls {}",
+            "thread {:>2}  {:>6.2}G instr  kthread {:08X}  processor {} mask {:02X}  pc {:08X}  lr {:08X}  suspend {}  {:?}  calls {}",
             thread.block.id,
             thread.state.retired_instructions as f64 / 1e9,
             thread.block.kthread,
             thread.processor(),
+            thread.affinity,
             thread.state.pc,
             thread.state.lr,
             thread.suspend_count,
@@ -856,7 +1008,12 @@ fn run(arguments: &[String]) -> Result<()> {
         "  predicated packets skipped: {}",
         statistics.predicated_skipped
     );
-    for (opcode, count) in statistics.predicated_skipped_by_opcode.iter().enumerate().filter(|(_, c)| **c > 0) {
+    for (opcode, count) in statistics
+        .predicated_skipped_by_opcode
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| **c > 0)
+    {
         println!("    skipped type-3 {opcode:#04x}: {count}");
     }
     println!(
@@ -891,10 +1048,7 @@ fn run(arguments: &[String]) -> Result<()> {
             println!("  {line}");
         }
     }
-    let wait_at = processor
-        .waiting_on
-        .as_ref()
-        .and(processor.waiting_at);
+    let wait_at = processor.waiting_on.as_ref().and(processor.waiting_at);
     for (opcode, count) in statistics
         .type3
         .iter()
@@ -921,8 +1075,10 @@ fn run(arguments: &[String]) -> Result<()> {
             println!("  {} {value:#x}", if *by_gpu { "gpu" } else { "cpu" });
         }
         // The code behind the CPU writes (interpreter runs only): count, pc, lr, last value
-        let mut sites: std::collections::BTreeMap<(u32, u32), (usize, u32, std::collections::BTreeSet<u32>)> =
-            Default::default();
+        let mut sites: std::collections::BTreeMap<
+            (u32, u32),
+            (usize, u32, std::collections::BTreeSet<u32>),
+        > = Default::default();
         for &(pc, lr, value) in &system.memory.watch_sites {
             let site = sites.entry((pc, lr)).or_default();
             site.0 += 1;
@@ -973,6 +1129,9 @@ fn run(arguments: &[String]) -> Result<()> {
             seconds(&workers.idle),
             workers.calls.load(std::sync::atomic::Ordering::Relaxed)
         );
+        for line in system.lock_report() {
+            println!("{line}");
+        }
     }
     if !system.kernel.audio.render_clients.is_empty() {
         println!(
@@ -1048,7 +1207,11 @@ fn run(arguments: &[String]) -> Result<()> {
         let lines: Vec<&str> = log.iter().map(String::as_str).collect();
         let _ = std::fs::write(&path, lines.join("\n"));
     }
-    println!("file requests: {} (older ones dropped: {})", log.len(), log.dropped);
+    println!(
+        "file requests: {} (older ones dropped: {})",
+        log.len(),
+        log.dropped
+    );
     for line in log.iter().rev().take(FILE_LOG_SHOWN).rev() {
         println!("  {line}");
     }
@@ -1063,8 +1226,15 @@ fn run(arguments: &[String]) -> Result<()> {
     let display = system.memory.gpu_registers.display();
     if !display.counts.is_empty() {
         let gamma = &display.gamma;
-        println!("gamma ramp: {:?} shown, {} data writes", gamma.shown(), gamma.generation);
-        for kind in [frey_gpu::display::LutKind::Table, frey_gpu::display::LutKind::Pwl] {
+        println!(
+            "gamma ramp: {:?} shown, {} data writes",
+            gamma.shown(),
+            gamma.generation
+        );
+        for kind in [
+            frey_gpu::display::LutKind::Table,
+            frey_gpu::display::LutKind::Pwl,
+        ] {
             let samples: Vec<String> = [0u32, 64, 128, 256, 384, 512, 640, 768, 896, 1023]
                 .iter()
                 .map(|&input| {
@@ -1079,8 +1249,17 @@ fn run(arguments: &[String]) -> Result<()> {
             println!("  {:04X}: {count:>5}  {value:08X}", register * 4);
         }
     }
-    for ((select, ran), count) in &system.kernel.graphics.processor().statistics.predicated_draws {
-        println!("  predicated draws, bin select {select:016X}: {count} {}", if *ran { "drawn" } else { "skipped" });
+    for ((select, ran), count) in &system
+        .kernel
+        .graphics
+        .processor()
+        .statistics
+        .predicated_draws
+    {
+        println!(
+            "  predicated draws, bin select {select:016X}: {count} {}",
+            if *ran { "drawn" } else { "skipped" }
+        );
     }
     if std::env::var("FREY_PACING").is_ok() {
         // Per second: frames presented, longest interval, intervals over 50 ms
@@ -1091,7 +1270,10 @@ fn run(arguments: &[String]) -> Result<()> {
         for pair in times.windows(2) {
             let at = pair[1] / 1_000_000_000;
             if at != second {
-                println!("  {second:>4}: {count:>3} {:>6.1} {long:>3}", longest as f64 / 1e6);
+                println!(
+                    "  {second:>4}: {count:>3} {:>6.1} {long:>3}",
+                    longest as f64 / 1e6
+                );
                 (second, count, longest, long) = (at, 0, 0, 0);
             }
             let interval = pair[1] - pair[0];
@@ -1112,16 +1294,46 @@ fn run(arguments: &[String]) -> Result<()> {
         );
     }
     let mut waits: Vec<_> = system.kernel.scheduler.wait_profile.iter().collect();
-    waits.sort_by_key(|(_, (_, ticks))| std::cmp::Reverse(*ticks));
-    println!("waits (thread, call, caller: count, total ms):");
-    for ((thread, call, caller), (count, ticks)) in waits.iter().take(24) {
+    waits.sort_by_key(|(_, totals)| std::cmp::Reverse(totals.ticks));
+    println!("{}", frey_gpu::freeze_journal::report());
+    for line in system.timeout_report() {
+        println!("{line}");
+    }
+    println!("waits (thread, call, caller: count, total ms, longest ms, timed out):");
+    for ((thread, call, caller), t) in waits.iter().take(24) {
         println!(
-            "  thread {thread:>2}  {call:08X} {caller:08X}  {count:>8}  {:>9.1} ms",
-            *ticks as f64 / 10_000.0
+            "  thread {thread:>2}  {call:08X} {caller:08X}  {:>8}  {:>9.1} ms  {:>7.1} ms  {}",
+            t.count,
+            t.ticks as f64 / 10_000.0,
+            t.longest as f64 / 10_000.0,
+            t.timeouts
         );
     }
     let mut samples: Vec<_> = system.samples.iter().collect();
     samples.sort_by_key(|(_, count)| std::cmp::Reverse(**count));
+    // FREY_HOT_FILE=<path>: all of them, "count thread pc" (hex) a line
+    if let Ok(path) = std::env::var("FREY_HOT_FILE") {
+        let lines: Vec<String> = samples
+            .iter()
+            .map(|((thread, pc), count)| format!("{count} {thread} {pc:08x}"))
+            .collect();
+        let hints: Vec<String> = system
+            .yield_hints
+            .iter()
+            .map(|((thread, pc), count)| format!("{count} {thread} {pc:08x}"))
+            .collect();
+        let _ = std::fs::write(format!("{path}.hints"), hints.join("\n"));
+        let callers: Vec<String> = system
+            .import_callers
+            .iter()
+            .map(|((slot, thread, lr), count)| {
+                let name = system.imports[*slot as usize].import.display_name();
+                format!("{count} {thread} {lr:08x} {name}")
+            })
+            .collect();
+        let _ = std::fs::write(format!("{path}.calls"), callers.join("\n"));
+        let _ = std::fs::write(path, lines.join("\n"));
+    }
     println!("hot spots (thread, pc at quantum end):");
     for ((thread, pc), count) in samples.iter().take(16) {
         println!("  {count:>7}  thread {thread:>2}  {pc:08X}");

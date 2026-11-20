@@ -2,7 +2,6 @@
 //! Handle values look like the console's (high, multiples of 4) so they never collide with
 //! small integers titles use as sentinels.
 
-
 /// First handle value and spacing
 const FIRST_HANDLE: u32 = 0xF800_0004;
 const HANDLE_STEP: u32 = 4;
@@ -13,6 +12,7 @@ pub const CURRENT_PROCESS: u32 = 0xFFFF_FFFF;
 pub struct Handles {
     next: u32,
     objects: crate::address_map::AddressMap<u32>,
+    generation: u64,
 }
 
 impl Default for Handles {
@@ -20,6 +20,7 @@ impl Default for Handles {
         Self {
             next: FIRST_HANDLE,
             objects: Default::default(),
+            generation: 0,
         }
     }
 }
@@ -29,6 +30,7 @@ impl Handles {
         let handle = self.next;
         self.next += HANDLE_STEP;
         self.objects.insert(handle, object);
+        self.generation += 1;
         handle
     }
 
@@ -37,8 +39,36 @@ impl Handles {
     }
 
     pub fn close(&mut self, handle: u32) -> bool {
-        self.objects.remove(&handle).is_some()
+        if self.objects.remove(&handle).is_some() {
+            self.generation += 1;
+            CLOSES.fetch_add(1, std::sync::atomic::Ordering::Release);
+            true
+        } else {
+            false
+        }
     }
+
+    /// Monotonically incremented whenever a handle is inserted or closed
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Whether any open handle still references `object` (for duplicated handles on close)
+    pub fn has_object(&self, object: u32) -> bool {
+        self.objects.values().any(|&entry| entry == object)
+    }
+
+    /// Every handle with its object (`system::fast_calls` copies the mutants')
+    pub fn iter(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.objects.iter().map(|(&handle, &object)| (handle, object))
+    }
+}
+
+/// Handles closed so far: a copy of the table (`system::fast_calls`) is good while it stays
+static CLOSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn closes() -> u64 {
+    CLOSES.load(std::sync::atomic::Ordering::Acquire)
 }
 
 #[cfg(test)]

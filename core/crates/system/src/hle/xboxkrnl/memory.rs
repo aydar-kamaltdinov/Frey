@@ -19,6 +19,13 @@ mod allocation {
     pub const LARGE_PAGES: u32 = 0x2000_0000;
 }
 
+/// Debugging (env FREY_VM_LOG=1): log every NtAllocate/FreeVirtualMemory call into kernel.log.
+/// Off by default: titles call these tens of thousands of times under the kernel lock.
+fn log_virtual_memory() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FREY_VM_LOG").is_some())
+}
+
 fn status_of(error: VirtualError) -> u32 {
     match error {
         VirtualError::NoSpace => status::NO_MEMORY,
@@ -75,10 +82,12 @@ pub fn nt_allocate_virtual_memory(call: &mut Call) -> Result<Outcome, Failure> {
     };
     call.memory.write_u32(base_pointer, base)?;
     call.memory.write_u32(size_pointer, size)?;
-    let thread = call.current_thread();
-    call.kernel.log.push(format!(
-        "virtual memory: allocate {base:08X}+{size:#x} type {kind:08X} by KTHREAD {thread:08X}"
-    ));
+    if log_virtual_memory() {
+        let thread = call.current_thread();
+        call.kernel.log.push(format!(
+            "virtual memory: allocate {base:08X}+{size:#x} type {kind:08X} by KTHREAD {thread:08X}"
+        ));
+    }
     call.kernel
         .virtual_memory
         .set_protect(base, call.argument_u32(3));
@@ -134,7 +143,10 @@ pub fn nt_query_virtual_memory(call: &mut Call) -> Result<Outcome, Failure> {
         .filter(|(&start, (size, _))| address < start + size)
         .map(|(&start, &(size, protect))| (start, size, protect));
     let allocation = physical.or_else(|| {
-        call.kernel.virtual_memory.region_of(address).map(|(start, region)| (start, region.size, region.protect))
+        call.kernel
+            .virtual_memory
+            .region_of(address)
+            .map(|(start, region)| (start, region.size, region.protect))
     });
     let fields = match allocation {
         Some((start, size, protect)) => {
@@ -145,7 +157,15 @@ pub fn nt_query_virtual_memory(call: &mut Call) -> Result<Outcome, Failure> {
                 run_end += QUERY_PAGE;
             }
             let state = if committed { MEM_COMMIT } else { MEM_RESERVE };
-            [page, start, protect, run_end - page, state, if committed { protect } else { 0 }, MEM_PRIVATE]
+            [
+                page,
+                start,
+                protect,
+                run_end - page,
+                state,
+                if committed { protect } else { 0 },
+                MEM_PRIVATE,
+            ]
         }
         None => [page, 0, 0, QUERY_PAGE, MEM_FREE, 0, 0],
     };
@@ -171,10 +191,12 @@ pub fn nt_free_virtual_memory(call: &mut Call) -> Result<Outcome, Failure> {
     };
     match result {
         Ok((freed_base, freed_size)) => {
-            let thread = call.current_thread();
-            call.kernel.log.push(format!(
-                "virtual memory: free {freed_base:08X}+{freed_size:#x} type {kind:08X} (asked {base:08X}+{size:#x}) by KTHREAD {thread:08X}"
-            ));
+            if log_virtual_memory() {
+                let thread = call.current_thread();
+                call.kernel.log.push(format!(
+                    "virtual memory: free {freed_base:08X}+{freed_size:#x} type {kind:08X} (asked {base:08X}+{size:#x}) by KTHREAD {thread:08X}"
+                ));
+            }
             let (base, size) = (freed_base, freed_size);
             call.memory.write_u32(base_pointer, base)?;
             call.memory.write_u32(size_pointer, size)?;
@@ -187,6 +209,32 @@ pub fn nt_free_virtual_memory(call: &mut Call) -> Result<Outcome, Failure> {
 /// MmSetAddressProtect(address, size, protect): page protection is not modelled (every
 /// mapped page is readable, writable and executable), so the change is accepted (no result).
 pub fn mm_set_address_protect(call: &mut Call) -> Result<Outcome, Failure> {
-    call.kernel.note_once("MmSetAddressProtect: accepted, page protection not modelled");
+    call.kernel
+        .note_once("MmSetAddressProtect: accepted, page protection not modelled");
     Ok(Outcome::Return(0))
+}
+
+/// NtProtectVirtualMemory(PVOID* base, SIZE* size, new protection, ULONG* old protection, 0)
+/// (no process handle on the console: Fable II's call, 82CBBB80): the region's protection is
+/// recorded and the old one returned; page protection itself is not modelled (every mapped
+/// page stays readable, writable, executable)
+pub fn nt_protect_virtual_memory(call: &mut Call) -> Result<Outcome, Failure> {
+    let (base_pointer, protect, old_out) = (
+        call.argument_u32(0),
+        call.argument_u32(2),
+        call.argument_u32(3),
+    );
+    let base = call.memory.read_u32(base_pointer)?;
+    let old = call
+        .kernel
+        .virtual_memory
+        .region_of(base)
+        .map_or(PAGE_READWRITE, |(_, region)| region.protect);
+    call.kernel.virtual_memory.set_protect(base, protect);
+    if old_out != 0 {
+        call.memory.write_u32(old_out, old)?;
+    }
+    call.kernel
+        .note_once("NtProtectVirtualMemory: protection recorded, not enforced");
+    Ok(Outcome::Return(status::SUCCESS as u64))
 }

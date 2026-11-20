@@ -2,7 +2,7 @@
 //! translator emits. Instructions are words; each section is kept apart and joined in the
 //! order the specification fixes. Types and constants are made once and shared.
 
-use std::collections::HashMap;
+use frey_gpu::fast_hash::FastMap as HashMap;
 
 pub type Id = u32;
 
@@ -35,8 +35,11 @@ pub mod op {
     pub const CONSTANT_FALSE: u16 = 42;
     pub const SPEC_CONSTANT_FALSE: u16 = 49;
     pub const CONSTANT: u16 = 43;
+    pub const CONSTANT_COMPOSITE: u16 = 44;
     pub const FUNCTION: u16 = 54;
+    pub const FUNCTION_PARAMETER: u16 = 55;
     pub const FUNCTION_END: u16 = 56;
+    pub const FUNCTION_CALL: u16 = 57;
     pub const VARIABLE: u16 = 59;
     pub const LOAD: u16 = 61;
     pub const STORE: u16 = 62;
@@ -48,6 +51,7 @@ pub mod op {
     pub const COMPOSITE_CONSTRUCT: u16 = 80;
     pub const VECTOR_EXTRACT_DYNAMIC: u16 = 77;
     pub const COMPOSITE_EXTRACT: u16 = 81;
+    pub const COMPOSITE_INSERT: u16 = 82;
     pub const COPY_OBJECT: u16 = 83;
     pub const IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
     pub const IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
@@ -119,6 +123,7 @@ pub mod op {
     pub const DPDX: u16 = 207;
     pub const DPDY: u16 = 208;
     pub const RETURN: u16 = 253;
+    pub const RETURN_VALUE: u16 = 254;
 }
 
 /// Enumerants used.
@@ -157,6 +162,7 @@ pub mod value {
     pub const BUILT_IN_POSITION: u32 = 0;
     pub const BUILT_IN_POINT_SIZE: u32 = 1;
     pub const BUILT_IN_FRAG_COORD: u32 = 15;
+    pub const BUILT_IN_FRONT_FACING: u32 = 17;
     pub const BUILT_IN_FRAG_DEPTH: u32 = 22;
     pub const BUILT_IN_VERTEX_INDEX: u32 = 42;
     pub const DIM_2D: u32 = 1;
@@ -166,6 +172,7 @@ pub mod value {
     pub const FUNCTION_CONTROL_NONE: u32 = 0;
     pub const SELECTION_CONTROL_NONE: u32 = 0;
     pub const LOOP_CONTROL_NONE: u32 = 0;
+    pub const LOOP_CONTROL_DONT_UNROLL: u32 = 2;
 }
 
 /// GLSL.std.450 extended instructions used.
@@ -226,6 +233,7 @@ pub struct Module {
     functions: Vec<u32>,
     types: HashMap<Vec<u32>, Id>,
     constants: HashMap<(Id, u32), Id>,
+    composite_constants: HashMap<(Id, Vec<Id>), Id>,
     glsl: Option<Id>,
     /// SPIR-V 1.3 (group operations) rather than 1.0.
     version_1_3: bool,
@@ -340,6 +348,13 @@ impl Module {
         self.type_of(op::TYPE_FUNCTION, &[result])
     }
 
+    pub fn function_type_with(&mut self, result: Id, params: &[Id]) -> Id {
+        let mut operands = Vec::with_capacity(1 + params.len());
+        operands.push(result);
+        operands.extend_from_slice(params);
+        self.type_of(op::TYPE_FUNCTION, &operands)
+    }
+
     /// An array of `length` elements: not shared, since arrays carry their own stride
     /// decoration.
     pub fn array(&mut self, element: Id, length: u32) -> Id {
@@ -413,11 +428,31 @@ impl Module {
         self.constant_of(int, value as u32)
     }
 
+    /// A composite constant (e.g. vec4 / uvec4), emitted once in the global section.
+    pub fn constant_composite(&mut self, type_id: Id, constituents: &[Id]) -> Id {
+        let key = (type_id, constituents.to_vec());
+        if let Some(&id) = self.composite_constants.get(&key) {
+            return id;
+        }
+        let id = self.id();
+        let mut words = Vec::with_capacity(2 + constituents.len());
+        words.push(type_id);
+        words.push(id);
+        words.extend_from_slice(constituents);
+        instruction(&mut self.globals, op::CONSTANT_COMPOSITE, &words);
+        self.composite_constants.insert(key, id);
+        id
+    }
+
     /// Declares the image size queries (OpImageQuerySizeLod), once
     pub fn enable_image_query(&mut self) {
         if !self.image_query {
             self.image_query = true;
-            instruction(&mut self.capabilities, op::CAPABILITY, &[value::CAPABILITY_IMAGE_QUERY]);
+            instruction(
+                &mut self.capabilities,
+                op::CAPABILITY,
+                &[value::CAPABILITY_IMAGE_QUERY],
+            );
         }
     }
 
@@ -554,5 +589,16 @@ mod tests {
         assert_eq!(words[0], MAGIC);
         // The bound is one past the highest id
         assert_eq!(words[3], 3);
+    }
+
+    #[test]
+    fn composite_constants_are_deduplicated() {
+        let mut module = Module::new();
+        let float = module.float();
+        let vec4 = module.vector(float, 4);
+        let zero = module.float_constant(0.0);
+        let a = module.constant_composite(vec4, &[zero; 4]);
+        let b = module.constant_composite(vec4, &[zero; 4]);
+        assert_eq!(a, b);
     }
 }

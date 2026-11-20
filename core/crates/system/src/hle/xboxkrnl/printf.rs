@@ -43,6 +43,13 @@ impl Arguments {
     }
 }
 
+/// The text of the call's format argument `index` with its variadic arguments after it
+/// (DbgPrint)
+pub fn format_arguments(call: &mut Call, index: usize) -> Result<Vec<u8>, Failure> {
+    let format = call.argument_u32(index);
+    format_guest(call, format, Arguments::Call(index + 1))
+}
+
 /// sprintf(buffer, format, ...)
 pub fn sprintf(call: &mut Call) -> Result<Outcome, Failure> {
     let (buffer, format) = (call.argument_u32(0), call.argument_u32(1));
@@ -52,21 +59,33 @@ pub fn sprintf(call: &mut Call) -> Result<Outcome, Failure> {
 
 /// _snprintf(buffer, count, format, ...)
 pub fn snprintf(call: &mut Call) -> Result<Outcome, Failure> {
-    let (buffer, count, format) = (call.argument_u32(0), call.argument_u32(1), call.argument_u32(2));
+    let (buffer, count, format) = (
+        call.argument_u32(0),
+        call.argument_u32(1),
+        call.argument_u32(2),
+    );
     let text = format_guest(call, format, Arguments::Call(3))?;
     write_counted(call, buffer, count, &text)
 }
 
 /// vsprintf(buffer, format, va_list)
 pub fn vsprintf(call: &mut Call) -> Result<Outcome, Failure> {
-    let (buffer, format, list) = (call.argument_u32(0), call.argument_u32(1), call.argument_u32(2));
+    let (buffer, format, list) = (
+        call.argument_u32(0),
+        call.argument_u32(1),
+        call.argument_u32(2),
+    );
     let text = format_guest(call, format, Arguments::List(list))?;
     write_all(call, buffer, &text)
 }
 
 /// _vsnprintf(buffer, count, format, va_list)
 pub fn vsnprintf(call: &mut Call) -> Result<Outcome, Failure> {
-    let (buffer, count, format) = (call.argument_u32(0), call.argument_u32(1), call.argument_u32(2));
+    let (buffer, count, format) = (
+        call.argument_u32(0),
+        call.argument_u32(1),
+        call.argument_u32(2),
+    );
     let list = call.argument_u32(3);
     let text = format_guest(call, format, Arguments::List(list))?;
     write_counted(call, buffer, count, &text)
@@ -81,7 +100,12 @@ fn write_all(call: &mut Call, buffer: u32, text: &[u8]) -> Result<Outcome, Failu
 
 /// _snprintf's contract: at most `count` bytes; the terminator only when it fits; -1 when the
 /// text was cut
-fn write_counted(call: &mut Call, buffer: u32, count: u32, text: &[u8]) -> Result<Outcome, Failure> {
+fn write_counted(
+    call: &mut Call,
+    buffer: u32,
+    count: u32,
+    text: &[u8],
+) -> Result<Outcome, Failure> {
     let kept = text.len().min(count as usize);
     call.memory.write_bytes(buffer, &text[..kept])?;
     if text.len() < count as usize {
@@ -92,6 +116,60 @@ fn write_counted(call: &mut Call, buffer: u32, count: u32, text: &[u8]) -> Resul
         return Ok(Outcome::Return(text.len() as u64));
     }
     Ok(Outcome::Return(u64::MAX))
+}
+
+/// A NUL-terminated string of big-endian UTF-16 units, at most `limit` of them
+fn read_wide_string(call: &mut Call, at: u32, limit: usize) -> Result<Vec<u16>, Failure> {
+    let mut units = Vec::new();
+    while units.len() < limit.min(TEXT_LIMIT as usize) {
+        match call.memory.read_u16(at + 2 * units.len() as u32)? {
+            0 => break,
+            unit => units.push(unit),
+        }
+    }
+    Ok(units)
+}
+
+/// The formatted text of a wide function, as big-endian UTF-16 units
+fn format_wide(call: &mut Call, format: u32, arguments: Arguments) -> Result<Vec<u16>, Failure> {
+    let format = String::from_utf16_lossy(&read_wide_string(call, format, TEXT_LIMIT as usize)?);
+    let text = format_text(call, format.as_bytes(), arguments, true)?;
+    Ok(String::from_utf8_lossy(&text).encode_utf16().collect())
+}
+
+/// vswprintf(buffer, format, va_list) → characters written (the terminator not counted)
+pub fn vswprintf(call: &mut Call) -> Result<Outcome, Failure> {
+    let (buffer, format, list) = (
+        call.argument_u32(0),
+        call.argument_u32(1),
+        call.argument_u32(2),
+    );
+    let text = format_wide(call, format, Arguments::List(list))?;
+    for (index, unit) in text.iter().chain([&0]).enumerate() {
+        call.memory.write_u16(buffer + 2 * index as u32, *unit)?;
+    }
+    Ok(Outcome::Return(text.len() as u64))
+}
+
+/// _snwprintf(buffer, count, format, ...) → characters written, -1 when cut (`count` in
+/// characters; the terminator only when it fits)
+pub fn snwprintf(call: &mut Call) -> Result<Outcome, Failure> {
+    let (buffer, count, format) = (
+        call.argument_u32(0),
+        call.argument_u32(1),
+        call.argument_u32(2),
+    );
+    let text = format_wide(call, format, Arguments::Call(3))?;
+    let written = text.len().min(count as usize);
+    for (index, unit) in text[..written].iter().enumerate() {
+        call.memory.write_u16(buffer + 2 * index as u32, *unit)?;
+    }
+    if text.len() < count as usize {
+        call.memory.write_u16(buffer + 2 * text.len() as u32, 0)?;
+        Ok(Outcome::Return(text.len() as u64))
+    } else {
+        Ok(Outcome::Return(u32::MAX as u64))
+    }
 }
 
 fn read_string(call: &mut Call, at: u32, limit: usize) -> Result<Vec<u8>, Failure> {
@@ -144,8 +222,19 @@ impl Spec {
     }
 }
 
-fn format_guest(call: &mut Call, format: u32, mut arguments: Arguments) -> Result<Vec<u8>, Failure> {
+fn format_guest(call: &mut Call, format: u32, arguments: Arguments) -> Result<Vec<u8>, Failure> {
     let format = read_string(call, format, TEXT_LIMIT as usize)?;
+    format_text(call, &format, arguments, false)
+}
+
+/// The formatting of `format` (UTF-8 here, whatever the guest's encoding); `wide`: the
+/// wide-character functions' rules (%s and %c take wide characters, %hs %S %hc narrow ones)
+fn format_text(
+    call: &mut Call,
+    format: &[u8],
+    mut arguments: Arguments,
+    wide_strings: bool,
+) -> Result<Vec<u8>, Failure> {
     let mut out = Vec::new();
     let mut index = 0;
     while index < format.len() {
@@ -203,9 +292,19 @@ fn format_guest(call: &mut Call, format: u32, mut arguments: Arguments) -> Resul
             }
             index += 1;
         }
-        let Some(&conversion) = format.get(index) else { break };
+        let Some(&conversion) = format.get(index) else {
+            break;
+        };
         index += 1;
-        let text = convert(call, &mut arguments, &spec, conversion, wide, narrow)?;
+        let text = convert(
+            call,
+            &mut arguments,
+            &spec,
+            conversion,
+            wide,
+            narrow,
+            wide_strings,
+        )?;
         out.extend_from_slice(&text);
     }
     Ok(out)
@@ -214,7 +313,9 @@ fn format_guest(call: &mut Call, format: u32, mut arguments: Arguments) -> Resul
 fn digits(format: &[u8], index: &mut usize) -> usize {
     let mut value = 0usize;
     while let Some(&digit) = format.get(*index).filter(|byte| byte.is_ascii_digit()) {
-        value = value.saturating_mul(10).saturating_add((digit - b'0') as usize);
+        value = value
+            .saturating_mul(10)
+            .saturating_add((digit - b'0') as usize);
         *index += 1;
     }
     value
@@ -227,6 +328,7 @@ fn convert(
     conversion: u8,
     wide: bool,
     narrow: u32,
+    wide_strings: bool,
 ) -> Result<Vec<u8>, Failure> {
     let integer = |raw: u64, signed: bool| -> (bool, u64) {
         let value = match (wide, narrow, signed) {
@@ -243,14 +345,20 @@ fn convert(
     };
     let with_precision = |digits: String| match spec.precision {
         Some(0) if digits == "0" => String::new(),
-        Some(precision) if digits.len() < precision => format!("{}{digits}", "0".repeat(precision - digits.len())),
+        Some(precision) if digits.len() < precision => {
+            format!("{}{digits}", "0".repeat(precision - digits.len()))
+        }
         _ => digits,
     };
     let text = match conversion {
         b'%' => "%".to_string(),
         b'd' | b'i' => {
             let (negative, value) = integer(arguments.next(call)?, true);
-            spec.pad(spec.sign(negative), &with_precision(value.to_string()), true)
+            spec.pad(
+                spec.sign(negative),
+                &with_precision(value.to_string()),
+                true,
+            )
         }
         b'u' => {
             let (_, value) = integer(arguments.next(call)?, false);
@@ -275,21 +383,47 @@ fn convert(
             let value = arguments.next(call)? as u32;
             spec.pad("", &format!("{value:08X}"), true)
         }
-        b'c' => spec.pad("", &((arguments.next(call)? as u8) as char).to_string(), false),
-        b's' => {
+        // In the wide functions %c and %s take wide characters unless h narrows them; %C and
+        // %S take the other width
+        b'c' | b'C' => {
+            let value = arguments.next(call)?;
+            let wide_char = (wide_strings && narrow == 0) ^ (conversion == b'C');
+            let character = if wide_char {
+                char::from_u32(value as u16 as u32).unwrap_or('\u{FFFD}')
+            } else {
+                (value as u8) as char
+            };
+            spec.pad("", &character.to_string(), false)
+        }
+        b's' | b'S' => {
             let at = arguments.next(call)? as u32;
             let limit = spec.precision.unwrap_or(TEXT_LIMIT as usize);
-            let bytes = if at == 0 { b"(null)".to_vec() } else { read_string(call, at, limit)? };
-            let body = String::from_utf8_lossy(&bytes).into_owned();
+            let wide_string = (wide_strings && narrow == 0) ^ (conversion == b'S');
+            let body = if at == 0 {
+                "(null)".to_string()
+            } else if wide_string {
+                String::from_utf16_lossy(&read_wide_string(call, at, limit)?)
+            } else {
+                String::from_utf8_lossy(&read_string(call, at, limit)?).into_owned()
+            };
             spec.pad("", &body, false)
         }
         b'f' | b'F' | b'e' | b'E' | b'g' | b'G' => {
             let value = f64::from_bits(arguments.next(call)?);
             let precision = spec.precision.unwrap_or(6);
             let body = float(value.abs(), conversion, precision, spec.alternate);
-            spec.pad(spec.sign(value.is_sign_negative() && !value.is_nan()), &body, value.is_finite())
+            spec.pad(
+                spec.sign(value.is_sign_negative() && !value.is_nan()),
+                &body,
+                value.is_finite(),
+            )
         }
-        other => return Err(Failure::Unsupported(format!("printf conversion {:?}", other as char))),
+        other => {
+            return Err(Failure::Unsupported(format!(
+                "printf conversion {:?}",
+                other as char
+            )))
+        }
     };
     Ok(text.into_bytes())
 }
@@ -299,21 +433,33 @@ fn float(value: f64, conversion: u8, precision: usize, alternate: bool) -> Strin
     let upper = conversion.is_ascii_uppercase();
     if !value.is_finite() {
         let text = if value.is_nan() { "nan" } else { "inf" };
-        return if upper { text.to_uppercase() } else { text.to_string() };
+        return if upper {
+            text.to_uppercase()
+        } else {
+            text.to_string()
+        };
     }
     let exponential = |precision: usize| {
         let text = format!("{value:.precision$e}");
         let (mantissa, exponent) = text.split_once('e').expect("exponent");
         let exponent: i32 = exponent.parse().expect("number");
         let sign = if exponent < 0 { '-' } else { '+' };
-        format!("{mantissa}{}{sign}{:02}", if upper { 'E' } else { 'e' }, exponent.unsigned_abs())
+        format!(
+            "{mantissa}{}{sign}{:02}",
+            if upper { 'E' } else { 'e' },
+            exponent.unsigned_abs()
+        )
     };
     match conversion.to_ascii_lowercase() {
         b'f' => format!("{value:.precision$}"),
         b'e' => exponential(precision),
         _ => {
             let precision = precision.max(1);
-            let exponent = if value == 0.0 { 0 } else { value.log10().floor() as i32 };
+            let exponent = if value == 0.0 {
+                0
+            } else {
+                value.log10().floor() as i32
+            };
             let mut text = if exponent < -4 || exponent >= precision as i32 {
                 exponential(precision - 1)
             } else {
@@ -348,9 +494,17 @@ mod tests {
 
     #[test]
     fn padding_puts_zeros_after_the_sign() {
-        let spec = Spec { zero: true, width: 6, ..Spec::default() };
+        let spec = Spec {
+            zero: true,
+            width: 6,
+            ..Spec::default()
+        };
         assert_eq!(spec.pad("-", "42", true), "-00042");
-        let left = Spec { left: true, width: 5, ..Spec::default() };
+        let left = Spec {
+            left: true,
+            width: 5,
+            ..Spec::default()
+        };
         assert_eq!(left.pad("", "ab", false), "ab   ");
     }
 }

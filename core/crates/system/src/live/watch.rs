@@ -56,7 +56,12 @@ impl Item {
         if path.is_empty() || (path.len() > 1 && !pointer) {
             return None;
         }
-        Some(Self { text: text.to_string(), label, kind, path })
+        Some(Self {
+            text: text.to_string(),
+            label,
+            kind,
+            path,
+        })
     }
 
     /// The value's bits (floats as their bits widened to 64), or None when unmapped
@@ -70,9 +75,15 @@ impl Item {
         }
         Some(match self.kind {
             Kind::Word | Kind::Float => memory.peek_u32(address)? as u64,
-            Kind::Half => (memory.peek_u32(address & !3)? >> (16 - 8 * (address & 2))) as u64 & 0xFFFF,
-            Kind::Byte => (memory.peek_u32(address & !3)? >> (24 - 8 * (address & 3))) as u64 & 0xFF,
-            Kind::Double => (memory.peek_u32(address)? as u64) << 32 | memory.peek_u32(address + 4)? as u64,
+            Kind::Half => {
+                (memory.peek_u32(address & !3)? >> (16 - 8 * (address & 2))) as u64 & 0xFFFF
+            }
+            Kind::Byte => {
+                (memory.peek_u32(address & !3)? >> (24 - 8 * (address & 3))) as u64 & 0xFF
+            }
+            Kind::Double => {
+                (memory.peek_u32(address)? as u64) << 32 | memory.peek_u32(address + 4)? as u64
+            }
             Kind::Register => unreachable!(),
         })
     }
@@ -105,9 +116,15 @@ mod tests {
     #[test]
     fn parses_kinds_labels_and_pointer_paths() {
         let item = Item::parse("speed=f:82B71360").unwrap();
-        assert_eq!((item.label.as_str(), item.kind, item.path.clone()), ("speed", Kind::Float, vec![0x82B71360]));
+        assert_eq!(
+            (item.label.as_str(), item.kind, item.path.clone()),
+            ("speed", Kind::Float, vec![0x82B71360])
+        );
         assert_eq!(Item::parse("82B71360").unwrap().kind, Kind::Word);
-        assert_eq!(Item::parse("p:82B71360+1C+4").unwrap().path, vec![0x82B71360, 0x1C, 4]);
+        assert_eq!(
+            Item::parse("p:82B71360+1C+4").unwrap().path,
+            vec![0x82B71360, 0x1C, 4]
+        );
         assert_eq!(Item::parse("r:1925").unwrap().kind, Kind::Register);
         assert!(Item::parse("w:82B71360+4").is_none());
         assert!(Item::parse("x:1").is_none());

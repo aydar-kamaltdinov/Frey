@@ -175,3 +175,44 @@ pub fn rtl_unicode_to_multi_byte_n(call: &mut Call) -> Result<Outcome, Failure> 
     }
     Ok(Outcome::Return(status::SUCCESS as u64))
 }
+
+/// RtlCompareStringN(s1, length 1, s2, length 2, case insensitive) → < 0, 0, > 0 (the raw-buffer
+/// form of RtlCompareString; argument order from Fable II's call, 82CC2E6C: the buffer and
+/// Length of a STRING, a second buffer and a byte length, TRUE): byte by byte up to the
+/// shorter length, then the lengths
+pub fn rtl_compare_string_n(call: &mut Call) -> Result<Outcome, Failure> {
+    let (first, first_length) = (call.argument_u32(0), call.argument_u32(1) & 0xFFFF);
+    let (second, second_length) = (call.argument_u32(2), call.argument_u32(3) & 0xFFFF);
+    let insensitive = call.argument_u32(4) & 0xFF != 0;
+    for index in 0..first_length.min(second_length) {
+        let (mut a, mut b) = (
+            call.memory.read_u8(first + index)?,
+            call.memory.read_u8(second + index)?,
+        );
+        if insensitive {
+            (a, b) = (a.to_ascii_uppercase(), b.to_ascii_uppercase());
+        }
+        if a != b {
+            return Ok(Outcome::Return((a as i32 - b as i32) as i64 as u64));
+        }
+    }
+    Ok(Outcome::Return(
+        (first_length as i32 - second_length as i32) as i64 as u64,
+    ))
+}
+
+/// RtlUpcaseUnicodeChar(character) → its upper case (one UTF-16 unit; characters whose upper
+/// case is not one unit stay as they are)
+pub fn rtl_upcase_unicode_char(call: &mut Call) -> Result<Outcome, Failure> {
+    let unit = call.argument_u32(0) as u16;
+    let upper = char::from_u32(unit as u32)
+        .map(|c| {
+            let mut upper = c.to_uppercase();
+            match (upper.next(), upper.next()) {
+                (Some(u), None) if (u as u32) < 0x1_0000 => u as u16,
+                _ => unit,
+            }
+        })
+        .unwrap_or(unit);
+    Ok(Outcome::Return(upper as u64))
+}

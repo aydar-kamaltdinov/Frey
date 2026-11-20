@@ -32,3 +32,25 @@ const SYSTEM_VERSION: u32 = 0x202D_6A00;
 pub fn xam_get_system_version(_call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(SYSTEM_VERSION as u64))
 }
+
+/// XamLoaderTerminateTitle(): back to the dashboard; the run stops with it
+pub fn xam_loader_terminate_title(_call: &mut Call) -> Result<Outcome, Failure> {
+    Err(Failure::TitleStopped("back to the dashboard (XamLoaderTerminateTitle)".into()))
+}
+
+/// XamLoaderLaunchTitle(path, flags) (xkelib _xamext.h): the title starts another executable;
+/// not supported yet, the run stops naming it
+pub fn xam_loader_launch_title(call: &mut Call) -> Result<Outcome, Failure> {
+    let (path, flags) = (call.argument_u32(0), call.argument_u32(1));
+    let mut name = Vec::new();
+    for offset in 0..260 {
+        match call.memory.read_u8(path + offset)? {
+            0 => break,
+            byte => name.push(byte),
+        }
+    }
+    Err(Failure::TitleStopped(format!(
+        "launch of another executable {:?}, flags {flags:08X} (XamLoaderLaunchTitle, not supported yet)",
+        String::from_utf8_lossy(&name)
+    )))
+}

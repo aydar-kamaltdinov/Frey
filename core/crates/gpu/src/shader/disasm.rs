@@ -75,7 +75,13 @@ fn alu(text: &mut String, alu: Alu, stage: Stage, serialize: bool) {
     let (name, sources) = VECTOR_OPCODES[alu.vector_opcode() as usize];
     // Debugging (env FREY_DISASM_RAW): the instruction's three words
     if std::env::var("FREY_DISASM_RAW").is_ok() {
-        let _ = write!(text, "\t\t[{:08X} {:08X} {:08X}]\n", alu.0.bits(0, 32), alu.0.bits(32, 32), alu.0.bits(64, 32));
+        let _ = write!(
+            text,
+            "\t\t[{:08X} {:08X} {:08X}]\n",
+            alu.0.bits(0, 32),
+            alu.0.bits(32, 32),
+            alu.0.bits(64, 32)
+        );
     }
     let _ = write!(
         text,
@@ -123,13 +129,12 @@ fn alu(text: &mut String, alu: Alu, stage: Stage, serialize: bool) {
             SCALAR_OPCODES[alu.scalar_opcode() as usize]
         );
         // An export's scalar result goes to the vector's export (as the translator writes it)
-        let scalar_dest = if alu.export() { alu.vector_dest() } else { alu.scalar_dest() };
-        destination(
-            text,
-            scalar_dest,
-            alu.scalar_write_mask(),
-            alu.export(),
-        );
+        let scalar_dest = if alu.export() {
+            alu.vector_dest()
+        } else {
+            alu.scalar_dest()
+        };
+        destination(text, scalar_dest, alu.scalar_write_mask(), alu.export());
         text.push_str(" = ");
         if (CONSTANT_SCALAR_FIRST..=CONSTANT_SCALAR_LAST).contains(&alu.scalar_opcode()) {
             let operands = alu.constant_scalar_operands();
@@ -179,7 +184,13 @@ fn fetch_destination(text: &mut String, fetch: Fetch) {
 fn fetch(text: &mut String, fetch: Fetch, serialize: bool) {
     // Debugging (env FREY_DISASM_RAW): the instruction's three words
     if std::env::var("FREY_DISASM_RAW").is_ok() {
-        let _ = write!(text, "\t\t[{:08X} {:08X} {:08X}]\n", fetch.0.bits(0, 32), fetch.0.bits(32, 32), fetch.0.bits(64, 32));
+        let _ = write!(
+            text,
+            "\t\t[{:08X} {:08X} {:08X}]\n",
+            fetch.0.bits(0, 32),
+            fetch.0.bits(32, 32),
+            fetch.0.bits(64, 32)
+        );
     }
     let _ = write!(
         text,

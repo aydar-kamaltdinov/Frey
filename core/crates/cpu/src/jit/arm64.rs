@@ -89,6 +89,15 @@ pub fn fcvtzs_word(d: Reg, n: Reg) -> u32 {
     0x1E78_0000 | (n << 5) | d
 }
 
+/// FCVTZS Xd, Dn (toward zero) and FCVTNS Xd, Dn (to nearest, ties to even): saturating; NaN
+/// gives 0
+pub fn fcvtzs_doubleword(d: Reg, n: Reg) -> u32 {
+    0x9E78_0000 | (n << 5) | d
+}
+pub fn fcvtns_doubleword(d: Reg, n: Reg) -> u32 {
+    0x9E60_0000 | (n << 5) | d
+}
+
 /// FMOV Xd, Dn and FMOV Dd, Xn
 pub fn fmov_double_to_general(d: Reg, n: Reg) -> u32 {
     0x9E66_0000 | (n << 5) | d
@@ -109,6 +118,22 @@ pub fn load_store_offset(bytes: u32, load: bool, t: Reg, n: Reg, offset: u32) ->
 pub fn ldr_x(t: Reg, n: Reg, offset: u32) -> u32 {
     load_store_offset(8, true, t, n, offset)
 }
+/// CASAL Ws/Xs, Wt/Xt, [Xn] (LSE): if [Xn] equals s, stores t; s gets the old value.
+/// Acquire and release.
+pub fn casal(wide: bool, s: Reg, t: Reg, n: Reg) -> u32 {
+    (if wide { 0xC8E0_FC00 } else { 0x88E0_FC00 }) | (s << 16) | (n << 5) | t
+}
+
+/// LDADDAL Ws/Xs, Wt/Xt, [Xn] (LSE): [Xn] += s atomically, t gets the old value.
+pub fn ldaddal(wide: bool, s: Reg, t: Reg, n: Reg) -> u32 {
+    (if wide { 0xF8E0_0000 } else { 0xB8E0_0000 }) | (s << 16) | (n << 5) | t
+}
+
+/// LDAR Wt/Xt, [Xn]: a load with acquire.
+pub fn ldar(wide: bool, t: Reg, n: Reg) -> u32 {
+    (if wide { 0xC8DF_FC00 } else { 0x88DF_FC00 }) | (n << 5) | t
+}
+
 pub fn str_x(t: Reg, n: Reg, offset: u32) -> u32 {
     load_store_offset(8, false, t, n, offset)
 }
@@ -148,6 +173,10 @@ pub fn stp(a: Reg, b: Reg, offset: i32) -> u32 {
 pub fn ldp(a: Reg, b: Reg, offset: i32) -> u32 {
     0xA940_0000 | ((((offset / 8) as u32) & 0x7f) << 15) | (b << 10) | (SP << 5) | a
 }
+/// LDP Xa, Xb, [Xbase, #offset] (signed offset, multiple of 8)
+pub fn ldp_from(a: Reg, b: Reg, base: Reg, offset: i32) -> u32 {
+    0xA940_0000 | ((((offset / 8) as u32) & 0x7f) << 15) | (b << 10) | (base << 5) | a
+}
 
 // Arithmetic. `wide` selects X (64-bit) over W (32-bit) registers.
 
@@ -163,6 +192,11 @@ pub fn add_imm(wide: bool, d: Reg, n: Reg, imm: u32) -> u32 {
 pub fn sub_imm(wide: bool, d: Reg, n: Reg, imm: u32) -> u32 {
     debug_assert!(imm < 4096);
     sf(wide) | 0x5100_0000 | (imm << 10) | (n << 5) | d
+}
+/// SUBS Rd, Rn, #imm12 (sets the flags: LO when the result wrapped below zero)
+pub fn subs_imm(wide: bool, d: Reg, n: Reg, imm: u32) -> u32 {
+    debug_assert!(imm < 4096);
+    sf(wide) | 0x7100_0000 | (imm << 10) | (n << 5) | d
 }
 /// CMP Rn, #imm12 (SUBS ZR).
 pub fn cmp_imm(wide: bool, n: Reg, imm: u32) -> u32 {
@@ -210,6 +244,68 @@ pub enum Logic {
     And = 0,
     Orr = 1,
     Eor = 2,
+}
+
+/// AND / ORR / EOR Rd, Rn, #value when `value` is a bitmask immediate (a rotated run of ones
+/// repeated in elements of 2-64 bits, ARMv8 DecodeBitMasks); None otherwise. Masks of rlwinm
+/// and many andi./ori operands are: one instruction instead of a constant built in a register.
+pub fn logic_imm(wide: bool, op: Logic, d: Reg, n: Reg, value: u64) -> Option<u32> {
+    let (big_n, immr, imms) = bitmask_immediate(value, wide)?;
+    Some(
+        sf(wide)
+            | ((op as u32) << 29)
+            | 0x1200_0000
+            | (big_n << 22)
+            | (immr << 16)
+            | (imms << 10)
+            | (n << 5)
+            | d,
+    )
+}
+
+/// The (N, immr, imms) fields encoding `value` as a bitmask immediate in 32 or 64 bits
+pub fn bitmask_immediate(value: u64, wide: bool) -> Option<(u32, u32, u32)> {
+    let width = if wide { 64 } else { 32 };
+    let value = if wide { value } else { value & 0xFFFF_FFFF };
+    if value == 0 || (wide && value == u64::MAX) || (!wide && value == 0xFFFF_FFFF) {
+        return None;
+    }
+    // The smallest element size the value repeats in
+    let mut size = width;
+    while size > 2 {
+        let half = size / 2;
+        let mask = (1u64 << half) - 1;
+        if (value & mask) != ((value >> half) & mask) {
+            break;
+        }
+        size = half;
+    }
+    let mask = if size == 64 { u64::MAX } else { (1u64 << size) - 1 };
+    let element = value & mask;
+    let ones = element.count_ones();
+    if ones == 0 || ones == size {
+        return None;
+    }
+    // Rotate right until the ones sit at the bottom as one run
+    let rotate_right = |x: u64, r: u32| -> u64 {
+        if r == 0 {
+            x
+        } else {
+            ((x >> r) | (x << (size - r))) & mask
+        }
+    };
+    let run = (1u64 << ones) - 1;
+    let rotation = (0..size).find(|&r| rotate_right(element, r) == run)?;
+    // immr: the right rotation that takes the run back to the element
+    let immr = (size - rotation) % size;
+    let imms = ((!(size - 1) << 1) | (ones - 1)) & 0x3F;
+    let big_n = (size == 64) as u32;
+    Some((big_n, immr, imms))
+}
+
+/// ROR Wd, Wn, #shift (EXTR Wd, Wn, Wn).
+pub fn ror_w(d: Reg, n: Reg, shift: u32) -> u32 {
+    0x1380_0000 | (n << 16) | (shift << 10) | (n << 5) | d
 }
 
 /// <op> Rd, Rn, Rm (`invert`: BIC / ORN / EON — Rm inverted).
@@ -607,6 +703,34 @@ enum Site {
     CompareZero(usize, Reg, bool, bool),
 }
 
+/// A label branch's kind (`Assembler::finish_with_branches`)
+#[derive(Clone, Copy, Debug)]
+pub enum Branch {
+    /// B: ±128 MiB
+    Always,
+    /// B.cond: ±1 MiB
+    Condition(u32),
+    /// CBZ / CBNZ: ±1 MiB
+    CompareZero(Reg, bool, bool),
+}
+
+impl Branch {
+    /// The instruction branching `offset` instructions on, or None out of its range
+    pub fn encode(self, offset: i64) -> Option<u32> {
+        match self {
+            Branch::Always => {
+                (-(1i64 << 25)..(1i64 << 25)).contains(&offset).then(|| b(offset as i32))
+            }
+            Branch::Condition(condition) => (-(1i64 << 18)..(1i64 << 18))
+                .contains(&offset)
+                .then(|| b_cond(condition, offset as i32)),
+            Branch::CompareZero(t, wide, nonzero) => (-(1i64 << 18)..(1i64 << 18))
+                .contains(&offset)
+                .then(|| compare_zero(t, wide, nonzero, offset as i32)),
+        }
+    }
+}
+
 /// A branch target: an index into the assembler's labels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Label(usize);
@@ -765,8 +889,8 @@ impl Assembler {
                 return None;
             }
             self.forget_bytes(access.offset, access.bytes);
-            self.known
-                .retain(|known| !(known.vector == vector && known.register == register));
+            // STR changes the destination state bytes, not its source register. The source
+            // still holds any other state bytes it already matched (register-copy aliases).
             self.known.push(Known {
                 vector,
                 register,
@@ -853,6 +977,26 @@ impl Assembler {
         }
     }
 
+    /// The code with every branch resolved, and those branches: (instruction, target, kind),
+    /// for moving parts of the code apart (`Jit` installs a block's slow paths elsewhere)
+    pub fn finish_with_branches(self) -> (Vec<u32>, Vec<(usize, usize, Branch)>) {
+        let branches = self
+            .sites
+            .iter()
+            .map(|&(label, site)| {
+                let target = self.labels[label.0].expect("branch to an unbound label");
+                match site {
+                    Site::B(at) => (at, target, Branch::Always),
+                    Site::Cond(at, condition) => (at, target, Branch::Condition(condition)),
+                    Site::CompareZero(at, t, wide, nonzero) => {
+                        (at, target, Branch::CompareZero(t, wide, nonzero))
+                    }
+                }
+            })
+            .collect();
+        (self.finish(), branches)
+    }
+
     /// The code with every branch resolved.
     pub fn finish(mut self) -> Vec<u32> {
         for (label, site) in std::mem::take(&mut self.sites) {
@@ -872,6 +1016,74 @@ impl Assembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_copy_stores_preserve_the_source_for_later_loads() {
+        // GPR words/doublewords, scalar FP and VMX register copies all leave their source
+        // unchanged. Loading the original field after its copy needs no second state read.
+        for (load, store, copy) in [
+            (
+                ldr_w as fn(Reg, Reg, u32) -> u32,
+                str_w as fn(Reg, Reg, u32) -> u32,
+                logic_reg(false, Logic::Orr, false, 10, ZR, 9),
+            ),
+            (ldr_x, str_x, mov(10, 9)),
+            (ldr_d, str_d, simd3(simd::ORR, 0, 10, 9, 9)),
+            (ldr_q, str_q, simd3(simd::ORR, 0, 10, 9, 9)),
+        ] {
+            let mut asm = Assembler::default();
+            asm.forward_state(19, 22);
+            let original = load(9, 19, 0);
+            let copied = store(9, 19, 32);
+            asm.emit(original);
+            asm.emit(copied);
+            asm.emit(load(10, 19, 0));
+            assert_eq!(asm.forwarded, 1);
+            assert_eq!(asm.code, [original, copied, copy]);
+        }
+    }
+
+    #[test]
+    fn overwriting_a_source_register_invalidates_all_its_state_aliases() {
+        let mut asm = Assembler::default();
+        asm.forward_state(19, 22);
+        asm.emit(ldr_x(9, 19, 0));
+        asm.emit(str_x(9, 19, 8));
+        asm.emit(add_imm(true, 9, 9, 1));
+        let original = ldr_x(10, 19, 0);
+        let copied = ldr_x(11, 19, 8);
+        asm.emit(original);
+        asm.emit(copied);
+        assert_eq!(asm.forwarded, 0);
+        assert_eq!(&asm.code[3..], [original, copied]);
+    }
+
+    #[test]
+    fn overwriting_a_state_alias_preserves_only_the_unchanged_source() {
+        let mut asm = Assembler::default();
+        asm.forward_state(19, 22);
+        asm.emit(ldr_x(9, 19, 0));
+        asm.emit(str_x(9, 19, 8));
+        asm.emit(ldr_x(10, 19, 16));
+        asm.emit(str_x(10, 19, 8));
+        asm.emit(ldr_x(11, 19, 0));
+        asm.emit(ldr_x(12, 19, 8));
+        assert_eq!(asm.forwarded, 2);
+        assert_eq!(&asm.code[4..], [mov(11, 9), mov(12, 10)]);
+    }
+
+    #[test]
+    fn repeated_stores_to_a_state_alias_do_not_grow_the_known_set() {
+        let mut asm = Assembler::default();
+        asm.forward_state(19, 22);
+        asm.emit(ldr_x(9, 19, 0));
+        for _ in 0..100 {
+            asm.emit(str_x(9, 19, 8));
+        }
+        assert_eq!(asm.snapshot().len(), 2);
+        asm.emit(ldr_x(10, 19, 0));
+        assert_eq!(asm.forwarded, 1);
+    }
 
     // Expected words from the system assembler (clang, arm64)
     #[test]
@@ -1086,5 +1298,60 @@ mod system_assembler {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod bitmask_tests {
+    use super::*;
+
+    /// ARMv8 DecodeBitMasks, the reference the encoder must invert
+    fn decode(big_n: u32, immr: u32, imms: u32, wide: bool) -> u64 {
+        let combined = (big_n << 6) | (!imms & 0x3F);
+        let len = 31 - combined.leading_zeros();
+        let size = 1u32 << len;
+        let levels = size - 1;
+        let s = imms & levels;
+        let r = immr & levels;
+        let mask = if size == 64 { u64::MAX } else { (1u64 << size) - 1 };
+        let welem = (1u64 << (s + 1)) - 1;
+        let element = if r == 0 { welem } else { ((welem >> r) | (welem << (size - r))) & mask };
+        let width = if wide { 64 } else { 32 };
+        let mut value = 0u64;
+        let mut at = 0;
+        while at < width {
+            value |= element << at;
+            at += size;
+        }
+        if wide { value } else { value & 0xFFFF_FFFF }
+    }
+
+    #[test]
+    fn bitmask_immediates_round_trip() {
+        let mut values: Vec<(u64, bool)> = Vec::new();
+        for mb in 0..32u32 {
+            for me in 0..32u32 {
+                // rlwinm masks (wrapping too), in 32 bits
+                let mut m = 0u64;
+                let mut b = mb;
+                loop {
+                    m |= 1u64 << (31 - b);
+                    if b == me { break; }
+                    b = (b + 1) % 32;
+                }
+                values.push((m, false));
+                values.push((m, true));
+            }
+        }
+        values.extend([(0x5555_5555_5555_5555, true), (0x00FF_00FF_00FF_00FF, true), (0xF0F0_F0F0, false), (0x1234, false), (0xFFFF, false)]);
+        for (value, wide) in values {
+            if let Some((n, r, s)) = bitmask_immediate(value, wide) {
+                assert_eq!(decode(n, r, s, wide), if wide { value } else { value & 0xFFFF_FFFF }, "{value:#x} wide {wide}");
+            }
+        }
+        // Contiguous runs always encode
+        assert!(bitmask_immediate(0x0000_FFF0, false).is_some());
+        assert!(bitmask_immediate(0x8000_0001, false).is_some());
+        assert!(bitmask_immediate(0x1234, false).is_none());
     }
 }

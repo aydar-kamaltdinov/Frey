@@ -16,6 +16,8 @@ const RAMP_TEXEL_BYTES: u64 = 8;
 pub const OUTPUT_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 const VERTICES: u32 = 3;
 
+/// Handles only: copied into the recording thread's commands (`recorder`)
+#[derive(Clone, Copy)]
 pub struct GammaPipeline {
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
@@ -39,30 +41,34 @@ impl GammaPipeline {
                 None,
             )?;
             let set_layouts = [set_layout];
-            let layout = device
-                .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts), None)?;
+            let layout = device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts),
+                None,
+            )?;
             let vertex = crate::copy::fullscreen_vertex(device)?;
             let fragment = crate::copy::shader_module(device, FRAGMENT_SPIRV)?;
-            let pipeline = crate::copy::fullscreen_pipeline(device, layout, vertex, fragment, OUTPUT_FORMAT);
+            let pipeline =
+                crate::copy::fullscreen_pipeline(device, layout, vertex, fragment, OUTPUT_FORMAT);
             device.destroy_shader_module(vertex, None);
             device.destroy_shader_module(fragment, None);
-            Ok(Self { set_layout, layout, pipeline: pipeline? })
+            Ok(Self {
+                set_layout,
+                layout,
+                pipeline: pipeline?,
+            })
         }
     }
 
-    /// Records the pass: `source` (SHADER_READ_ONLY_OPTIMAL) through `ramp` into `target` (an
-    /// `OUTPUT_FORMAT` image of the same size, left in TRANSFER_SRC_OPTIMAL for the blit). The
-    /// descriptor set comes from `pool`.
-    pub fn record(
+    /// The pass's descriptor set, from `pool`: `source` and `ramp` (both
+    /// SHADER_READ_ONLY_OPTIMAL when the pass runs)
+    pub fn set(
         &self,
         device: &ash::Device,
-        command: vk::CommandBuffer,
         pool: vk::DescriptorPool,
         sampler: vk::Sampler,
         source: vk::ImageView,
         ramp: vk::ImageView,
-        target: &Image,
-    ) -> Result<(), vk::Result> {
+    ) -> Result<vk::DescriptorSet, vk::Result> {
         let layouts = [self.set_layout];
         let image_info = |view| {
             [vk::DescriptorImageInfo::default()
@@ -71,15 +77,12 @@ impl GammaPipeline {
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)]
         };
         let (source_info, ramp_info) = (image_info(source), image_info(ramp));
-        let area = vk::Rect2D {
-            offset: vk::Offset2D::default(),
-            extent: vk::Extent2D { width: target.width, height: target.height },
-        };
-        // SAFETY: allocation from the caller's pool and recording into a command buffer being
-        // recorded, outside any rendering pass
+        // SAFETY: allocation from the caller's pool, then valid writes into the new set
         unsafe {
             let set = device.allocate_descriptor_sets(
-                &vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts),
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(pool)
+                    .set_layouts(&layouts),
             )?[0];
             let writes = [(0, &source_info), (1, &ramp_info)].map(|(binding, info)| {
                 vk::WriteDescriptorSet::default()
@@ -89,46 +92,79 @@ impl GammaPipeline {
                     .image_info(info)
             });
             device.update_descriptor_sets(&writes, &[]);
-            image_barrier(
-                device,
-                command,
-                target.image,
-                vk::ImageAspectFlags::COLOR,
-                vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            );
-            let attachments = [vk::RenderingAttachmentInfo::default()
-                .image_view(target.view)
-                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .load_op(vk::AttachmentLoadOp::DONT_CARE)
-                .store_op(vk::AttachmentStoreOp::STORE)];
+            Ok(set)
+        }
+    }
+
+    /// Records the pass with `set` (`set`) into `target` (an `OUTPUT_FORMAT` image and view
+    /// of `width` × `height`, left in TRANSFER_SRC_OPTIMAL for the blit), outside any
+    /// rendering pass
+    #[allow(clippy::too_many_arguments)]
+    pub fn record(
+        &self,
+        device: &ash::Device,
+        command: vk::CommandBuffer,
+        set: vk::DescriptorSet,
+        target: vk::Image,
+        target_view: vk::ImageView,
+        width: u32,
+        height: u32,
+    ) {
+        let area = vk::Rect2D {
+            offset: vk::Offset2D::default(),
+            extent: vk::Extent2D { width, height },
+        };
+        image_barrier(
+            device,
+            command,
+            target,
+            vk::ImageAspectFlags::COLOR,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        );
+        let attachments = [vk::RenderingAttachmentInfo::default()
+            .image_view(target_view)
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .store_op(vk::AttachmentStoreOp::STORE)];
+        // SAFETY: recording into a command buffer being recorded, outside any rendering pass
+        unsafe {
             device.cmd_begin_rendering(
                 command,
-                &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&attachments),
+                &vk::RenderingInfo::default()
+                    .render_area(area)
+                    .layer_count(1)
+                    .color_attachments(&attachments),
             );
             device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
-            device.cmd_bind_descriptor_sets(command, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[set], &[]);
+            device.cmd_bind_descriptor_sets(
+                command,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.layout,
+                0,
+                &[set],
+                &[],
+            );
             device.cmd_set_viewport(
                 command,
                 0,
                 &[vk::Viewport::default()
-                    .width(target.width as f32)
-                    .height(target.height as f32)
+                    .width(width as f32)
+                    .height(height as f32)
                     .max_depth(1.0)],
             );
             device.cmd_set_scissor(command, 0, &[area]);
             device.cmd_draw(command, VERTICES, 1, 0, 0);
             device.cmd_end_rendering(command);
-            image_barrier(
-                device,
-                command,
-                target.image,
-                vk::ImageAspectFlags::COLOR,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-            );
         }
-        Ok(())
+        image_barrier(
+            device,
+            command,
+            target,
+            vk::ImageAspectFlags::COLOR,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+        );
     }
 
     pub fn destroy(&self, device: &ash::Device) {
@@ -144,12 +180,10 @@ impl GammaPipeline {
 /// Bytes of a ramp's texels (the staging buffer `upload_ramp` needs)
 pub const RAMP_BYTES: u64 = RAMP_ENTRIES as u64 * RAMP_TEXEL_BYTES;
 
-/// A new ramp image holding `texels` (red, green, blue, 1 per 10-bit input), left in
-/// SHADER_READ_ONLY_OPTIMAL by commands recorded into `command` that read `staging` (mapped,
-/// `RAMP_BYTES` at least; the caller frees it once they ran).
+/// A new ramp image for `texels` (red, green, blue, 1 per 10-bit input), written into
+/// `staging` (mapped, `RAMP_BYTES` at least); `record_ramp_upload` copies it into the image
 pub fn upload_ramp(
     context: &Context,
-    command: vk::CommandBuffer,
     texels: &[[u16; 4]],
     staging: &Buffer,
 ) -> Result<Image, vk::Result> {
@@ -160,40 +194,58 @@ pub fn upload_ramp(
         vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
         vk::ImageAspectFlags::COLOR,
     )?;
-    let size = RAMP_BYTES;
-    let bytes: Vec<u8> = texels.iter().flatten().flat_map(|value| value.to_le_bytes()).collect();
-    let device = context.vk();
-    // SAFETY: the staging buffer is mapped and holds `size` bytes; the image is ours, its
-    // layouts set by the barriers around the copy
+    let bytes: Vec<u8> = texels
+        .iter()
+        .flatten()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    let mapped = staging.mapped.expect("host buffer");
+    // SAFETY: the staging buffer is mapped and holds RAMP_BYTES
     unsafe {
-        let mapped = staging.mapped.expect("host buffer");
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped, bytes.len().min(size as usize));
-        image_barrier(
-            device,
-            command,
-            image.image,
-            vk::ImageAspectFlags::COLOR,
-            vk::ImageLayout::UNDEFINED,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-        );
-        let region = vk::BufferImageCopy::default()
-            .image_subresource(layers(vk::ImageAspectFlags::COLOR))
-            .image_extent(vk::Extent3D { width: RAMP_ENTRIES, height: 1, depth: 1 });
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped, bytes.len().min(RAMP_BYTES as usize))
+    };
+    Ok(image)
+}
+
+/// Copies the ramp `upload_ramp` wrote into `staging` into `image`, left in
+/// SHADER_READ_ONLY_OPTIMAL (the caller frees the staging buffer once the commands ran)
+pub fn record_ramp_upload(
+    device: &ash::Device,
+    command: vk::CommandBuffer,
+    image: vk::Image,
+    staging: vk::Buffer,
+) {
+    image_barrier(
+        device,
+        command,
+        image,
+        vk::ImageAspectFlags::COLOR,
+        vk::ImageLayout::UNDEFINED,
+        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+    );
+    let region = vk::BufferImageCopy::default()
+        .image_subresource(layers(vk::ImageAspectFlags::COLOR))
+        .image_extent(vk::Extent3D {
+            width: RAMP_ENTRIES,
+            height: 1,
+            depth: 1,
+        });
+    // SAFETY: the image in TRANSFER_DST layout, the buffer holding the ramp
+    unsafe {
         device.cmd_copy_buffer_to_image(
             command,
-            staging.buffer,
-            image.image,
+            staging,
+            image,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             &[region],
-        );
-        image_barrier(
-            device,
-            command,
-            image.image,
-            vk::ImageAspectFlags::COLOR,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-        );
-    }
-    Ok(image)
+        )
+    };
+    image_barrier(
+        device,
+        command,
+        image,
+        vk::ImageAspectFlags::COLOR,
+        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+    );
 }

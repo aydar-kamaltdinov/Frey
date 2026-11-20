@@ -55,7 +55,9 @@ impl Kind {
 
     fn read(self, bytes: &[u8], at: usize) -> u32 {
         match self {
-            Self::Word | Self::Float => u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]),
+            Self::Word | Self::Float => {
+                u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+            }
             Self::Half => u16::from_be_bytes([bytes[at], bytes[at + 1]]) as u32,
             Self::Byte => bytes[at] as u32,
         }
@@ -143,12 +145,18 @@ impl Scan {
         let wanted = kind.bits(value).ok_or("bad value")?;
         let bytes = memory.physical_bytes();
         let size = kind.size();
-        let mut scan = Self { kind, offsets: Vec::new(), values: Vec::new() };
+        let mut scan = Self {
+            kind,
+            offsets: Vec::new(),
+            values: Vec::new(),
+        };
         for at in (0..bytes.len() - size + 1).step_by(size) {
             let bits = kind.read(bytes, at);
             if kind.equal(bits, wanted) {
                 if scan.offsets.len() == CANDIDATE_LIMIT {
-                    return Err(format!("over {CANDIDATE_LIMIT} matches: search a more specific value"));
+                    return Err(format!(
+                        "over {CANDIDATE_LIMIT} matches: search a more specific value"
+                    ));
                 }
                 scan.offsets.push(at as u32);
                 scan.values.push(bits);
@@ -158,7 +166,12 @@ impl Scan {
     }
 
     /// Keeps the candidates that pass `filter` now (`value` for `Filter::Equal`)
-    pub fn filter(&mut self, memory: &GuestMemory, filter: Filter, value: &str) -> Result<(), String> {
+    pub fn filter(
+        &mut self,
+        memory: &GuestMemory,
+        filter: Filter,
+        value: &str,
+    ) -> Result<(), String> {
         let wanted = match filter {
             Filter::Equal => Some(self.kind.bits(value).ok_or("bad value")?),
             _ => None,
@@ -205,7 +218,10 @@ impl Scan {
                     0 => PHYSICAL_64K_BASE | offset,
                     page => page | (offset & page_mask),
                 };
-                Found { address, bits: self.kind.read(bytes, offset as usize) }
+                Found {
+                    address,
+                    bits: self.kind.read(bytes, offset as usize),
+                }
             })
             .collect()
     }

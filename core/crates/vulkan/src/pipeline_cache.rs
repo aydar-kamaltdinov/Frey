@@ -49,19 +49,56 @@ pub struct PipelineCache {
     last_save: Instant,
     /// Bytes of driver data loaded at start (report)
     pub loaded_bytes: usize,
+    /// A save under way on a thread of its own (`save`): whether it wrote the file
+    saving: Option<std::thread::JoinHandle<bool>>,
+}
+
+/// Takes the driver's data and writes the file; false when either failed
+fn write_file(
+    device: &ash::Device,
+    cache: vk::PipelineCache,
+    path: &std::path::Path,
+    uuid: [u8; 16],
+    driver_version: u32,
+) -> bool {
+    // SAFETY: the cache belongs to this device; taking its data needs no external
+    // synchronization with pipeline creation (Vulkan: only merging into and destroying a
+    // cache do)
+    let Ok(data) = (unsafe { device.get_pipeline_cache_data(cache) }) else {
+        return false;
+    };
+    if data.len() + HEADER_BYTES > MAX_BYTES {
+        return false;
+    }
+    let file = with_header(&data, &uuid, driver_version);
+    // Written aside, then renamed: a run stopped midway leaves the old file whole
+    let temporary = path.with_extension("tmp");
+    path.parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&temporary, &file))
+        .and_then(|()| std::fs::rename(&temporary, path))
+        .is_ok()
 }
 
 impl PipelineCache {
     /// The cache for `device`, from its file when there is a matching one.
     pub fn new(device: &Device) -> Self {
-        let path = directory().map(|directory| {
-            directory.join(format!("pipelines-{:04x}-{:08x}.bin", device.vendor_id, device.device_id))
+        // Every launch cold (user's rule: smooth from the first launch; a cache from earlier
+        // launches hid what a first launch costs and mixed up comparisons): nothing is read
+        // from disk or written there unless FREY_DISK_PIPELINE_CACHE=1. The cache object
+        // itself stays: pipelines of one run share compiled shaders through it
+        let path = disk_cache_enabled().then(directory).flatten().map(|directory| {
+            directory.join(format!(
+                "pipelines-{:04x}-{:08x}.bin",
+                device.vendor_id, device.device_id
+            ))
         });
         let data = path
             .as_ref()
             .and_then(|path| std::fs::read(path).ok())
             .and_then(|bytes| {
-                payload(&bytes, &device.pipeline_cache_uuid, device.driver_version).map(<[u8]>::to_vec)
+                payload(&bytes, &device.pipeline_cache_uuid, device.driver_version)
+                    .map(<[u8]>::to_vec)
             })
             .unwrap_or_default();
         let create = |data: &[u8]| {
@@ -84,6 +121,7 @@ impl PipelineCache {
             unsaved: 0,
             last_save: Instant::now(),
             loaded_bytes,
+            saving: None,
         }
     }
 
@@ -92,31 +130,48 @@ impl PipelineCache {
         self.unsaved += 1;
     }
 
-    /// Writes the cache when pipelines were added and the interval passed (`force`: now).
+    /// Writes the cache when pipelines were added and the interval passed (`force`: now, and
+    /// waited for). Otherwise the work is done on a thread of its own: taking 23 MiB from the
+    /// driver and writing them stopped the renderer's thread for the length of several frames
+    /// every time a scene brought new pipelines.
     pub fn save(&mut self, device: &Device, force: bool) {
-        let Some(path) = &self.path else { return };
-        if self.unsaved == 0 || (!force && self.last_save.elapsed() < SAVE_INTERVAL) {
-            return;
-        }
-        // SAFETY: the cache belongs to this device
-        let Ok(data) = (unsafe { device.device.get_pipeline_cache_data(self.cache) }) else {
+        let Some(path) = self.path.clone() else {
             return;
         };
-        if data.len() + HEADER_BYTES > MAX_BYTES {
+        // A save that finished: pipelines it failed to write are still unsaved
+        if self
+            .saving
+            .as_ref()
+            .is_some_and(|saving| force || saving.is_finished())
+        {
+            let written = self
+                .saving
+                .take()
+                .and_then(|saving| saving.join().ok())
+                .unwrap_or(false);
+            self.unsaved += !written as u32;
+        }
+        if self.saving.is_some()
+            || self.unsaved == 0
+            || (!force && self.last_save.elapsed() < SAVE_INTERVAL)
+        {
             return;
         }
-        let file = with_header(&data, &device.pipeline_cache_uuid, device.driver_version);
-        // Written aside, then renamed: a run stopped midway leaves the old file whole
-        let temporary = path.with_extension("tmp");
-        let written = path
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&temporary, &file))
-            .and_then(|()| std::fs::rename(&temporary, path));
-        if written.is_ok() {
-            self.unsaved = 0;
-            self.last_save = Instant::now();
+        let (uuid, driver_version) = (device.pipeline_cache_uuid, device.driver_version);
+        self.unsaved = 0;
+        self.last_save = Instant::now();
+        if force {
+            self.unsaved +=
+                !write_file(&device.device, self.cache, &path, uuid, driver_version) as u32;
+            return;
         }
+        let (vulkan, cache) = (device.device.clone(), self.cache);
+        self.saving = std::thread::Builder::new()
+            .name("frey-pipeline-save".into())
+            .spawn(move || write_file(&vulkan, cache, &path, uuid, driver_version))
+            .ok();
+        // No thread: the pipelines are still unsaved
+        self.unsaved += self.saving.is_none() as u32;
     }
 
     /// Saves what is new and destroys the cache.
@@ -165,9 +220,19 @@ mod tests {
         assert_eq!(payload(&file, &uuid, 42), Some(&b"driver data"[..]));
         assert_eq!(payload(&file, &other, 42), None, "another device");
         assert_eq!(payload(&file, &uuid, 43), None, "another driver version");
-        assert_eq!(payload(&file[..file.len() - 1], &uuid, 42), None, "cut short");
+        assert_eq!(
+            payload(&file[..file.len() - 1], &uuid, 42),
+            None,
+            "cut short"
+        );
         let mut damaged = file.clone();
         damaged[0] ^= 1;
         assert_eq!(payload(&damaged, &uuid, 42), None, "not ours");
     }
+}
+
+/// Whether the pipeline cache is read from and written to disk (env FREY_DISK_PIPELINE_CACHE=1;
+/// off by default: every launch is a first launch)
+fn disk_cache_enabled() -> bool {
+    std::env::var_os("FREY_DISK_PIPELINE_CACHE").is_some_and(|v| v == "1")
 }

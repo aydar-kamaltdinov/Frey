@@ -54,6 +54,8 @@ pub struct GuestThread {
     /// A spinning thread (yields without work) is passed over until then (FILETIME) while
     /// other threads can run: on the console they run on other hardware threads at once
     pub backoff_until: u64,
+    /// Not run before this time: it polls a module for a video frame (`parallel`)
+    pub poll_until: u64,
     /// Where its last full quanta ended (a ring, `quantum_end_count` written so far): a thread
     /// whose full quanta keep ending at the same few places is polling in a loop
     pub quantum_ends: [u32; SPIN_WINDOW],
@@ -98,7 +100,11 @@ impl GuestThread {
     /// number its PCR holds: code that keeps per-processor data and guards it only by raising
     /// the IRQL must not see two threads of one processor run at once)
     pub fn processor(&self) -> u32 {
-        if self.affinity == 0 { 0 } else { self.affinity.trailing_zeros() }
+        if self.affinity == 0 {
+            0
+        } else {
+            self.affinity.trailing_zeros()
+        }
     }
 
     /// Whether host worker `worker` of `workers` runs it: its processor's worker (processors
@@ -113,9 +119,42 @@ pub struct Scheduler {
     pub threads: Vec<GuestThread>,
     /// Finished waits by (thread id, return address, its caller): count and total FILETIME ticks — where
     /// threads spend their time when they are not running (reports)
-    pub wait_profile: frey_gpu::fast_hash::FastMap<(u32, u32, u32), (u64, u64)>,
+    pub wait_profile: frey_gpu::fast_hash::FastMap<(u32, u32, u32), WaitTotals>,
+    /// Report: the last waits of `LONG_WAIT_TICKS`..`LONG_WAIT_TICKS_MAX` (a frame's stall is
+    /// one of them): thread, call, caller, ticks, NTSTATUS, end (system time)
+    pub long_waits: std::collections::VecDeque<(u32, u32, u32, u64, u32, u64)>,
     /// Where the round-robin search starts next
     cursor: usize,
+    /// The objects waiting threads wait on (`Contended`)
+    pub contended: Contended,
+}
+
+/// Objects some thread waits on, and the lock every change of a mutant's state is made under
+/// (`evaluate_marking`, `hle::xboxkrnl::sync::release_mutant`, the workers' fast mutant calls
+/// in `system::fast_calls`). A mutant not in the set has no waiter: a worker may take or give
+/// it back without the kernel's lock (Fable II waits on and releases one mutant ~100000 times
+/// a second; through the kernel's lock workers queued for it). A wait that finds its objects
+/// unsignaled marks them in the same hold, so a release after that goes through the kernel and
+/// wakes it; `Scheduler::wake` makes the set again from the waits left
+pub type Contended = std::sync::Arc<std::sync::Mutex<frey_gpu::fast_hash::FastSet<u32>>>;
+
+/// Waits journaled in `Scheduler::long_waits`: 100 ms to 1 s (longer ones are idle threads)
+const LONG_WAIT_TICKS: u64 = 1_000_000;
+const LONG_WAIT_TICKS_MAX: u64 = 10_000_000;
+const LONG_WAITS_KEPT: usize = 48;
+
+/// Waits of one (thread, call, caller), in 100 ns ticks
+#[derive(Default, Clone, Copy, Debug)]
+pub struct WaitTotals {
+    pub count: u64,
+    pub ticks: u64,
+    pub longest: u64,
+    /// Waits that ended by their deadline (STATUS_TIMEOUT), and their ticks
+    pub timeouts: u64,
+    pub timeout_ticks: u64,
+    /// Timed-out waits ended this long after their deadline at most, and those over 10 ms late
+    pub late_longest: u64,
+    pub late_over_10ms: u64,
 }
 
 /// Reads an NT timeout argument (pointer to a LARGE_INTEGER, 0 = infinite) as a deadline.
@@ -140,6 +179,31 @@ pub fn deadline(
 /// Tries to complete `wait` for `thread` (its KTHREAD): the NTSTATUS to return, or `None` to
 /// keep waiting.
 pub fn evaluate(
+    memory: &mut GuestMemory,
+    wait: &Wait,
+    thread: u32,
+    now: u64,
+) -> Result<Option<u32>, MemoryFault> {
+    evaluate_marking(memory, wait, thread, now, &Contended::default())
+}
+
+/// `evaluate` under the `Contended` lock; an unsatisfied wait marks its objects there
+pub fn evaluate_marking(
+    memory: &mut GuestMemory,
+    wait: &Wait,
+    thread: u32,
+    now: u64,
+    contended: &Contended,
+) -> Result<Option<u32>, MemoryFault> {
+    let mut contended = contended.lock().unwrap_or_else(|p| p.into_inner());
+    let result = evaluate_held(memory, wait, thread, now)?;
+    if result.is_none() {
+        contended.extend(wait.objects.iter().copied());
+    }
+    Ok(result)
+}
+
+fn evaluate_held(
     memory: &mut GuestMemory,
     wait: &Wait,
     thread: u32,
@@ -192,6 +256,7 @@ impl Scheduler {
 
     /// Wakes every waiting thread whose wait is now satisfied; the result goes to its r3.
     pub fn wake(&mut self, memory: &mut GuestMemory, now: u64) -> Result<(), MemoryFault> {
+        let contended = self.contended.clone();
         for thread in &mut self.threads {
             let ThreadStatus::Waiting(wait) = &thread.status else {
                 continue;
@@ -202,7 +267,10 @@ impl Scheduler {
             if thread.running {
                 continue;
             }
-            if let Some(result) = evaluate(memory, wait, thread.block.kthread, now)? {
+            let deadline = wait.deadline;
+            if let Some(result) =
+                evaluate_marking(memory, wait, thread.block.kthread, now, &contended)?
+            {
                 thread.state.gpr[3] = result as u64;
                 thread.status = ThreadStatus::Ready;
                 if let Some((since, call, caller)) = thread.waiting_since.take() {
@@ -210,9 +278,48 @@ impl Scheduler {
                         .wait_profile
                         .entry((thread.block.id, call, caller))
                         .or_default();
-                    entry.0 += 1;
-                    entry.1 += now.saturating_sub(since);
+                    let ticks = now.saturating_sub(since);
+                    // The freeze journal: guest waits of 50 ms to 2 s (longer: idle threads)
+                    if (500_000..20_000_000).contains(&ticks) {
+                        let end = frey_gpu::freeze_journal::seconds();
+                        let id = thread.block.id;
+                        frey_gpu::freeze_journal::note(end - ticks as f64 / 1e7, end, || {
+                            format!("guest thread {id} waited at {call:08X} (caller {caller:08X}), status {result:X}")
+                        });
+                    }
+                    if (LONG_WAIT_TICKS..LONG_WAIT_TICKS_MAX).contains(&ticks) {
+                        if self.long_waits.len() == LONG_WAITS_KEPT {
+                            self.long_waits.pop_front();
+                        }
+                        self.long_waits.push_back((
+                            thread.block.id,
+                            call,
+                            caller,
+                            ticks,
+                            result,
+                            now,
+                        ));
+                    }
+                    entry.count += 1;
+                    entry.ticks += ticks;
+                    entry.longest = entry.longest.max(ticks);
+                    // Waits on objects that ended by their deadline: a wake-up never came
+                    if result == status::TIMEOUT {
+                        entry.timeouts += 1;
+                        entry.timeout_ticks += ticks;
+                        let late = now.saturating_sub(deadline.unwrap_or(now));
+                        entry.late_longest = entry.late_longest.max(late);
+                        entry.late_over_10ms += u64::from(late > 100_000);
+                    }
                 }
+            }
+        }
+        // The waits left: their objects stay marked, the rest are free for fast calls again
+        let mut set = contended.lock().unwrap_or_else(|p| p.into_inner());
+        set.clear();
+        for thread in &self.threads {
+            if let ThreadStatus::Waiting(wait) = &thread.status {
+                set.extend(wait.objects.iter().copied());
             }
         }
         Ok(())
@@ -220,7 +327,10 @@ impl Scheduler {
 
     /// Threads that could run now
     pub fn runnable_count(&self) -> usize {
-        self.threads.iter().filter(|thread| thread.runnable()).count()
+        self.threads
+            .iter()
+            .filter(|thread| thread.runnable())
+            .count()
     }
 
     /// The next runnable thread after the previous one, round-robin; threads backing off
@@ -252,7 +362,10 @@ impl Scheduler {
         let order = |start: usize| (0..count).map(move |offset| (start + offset) % count);
         let eligible = |index: &usize| {
             let thread = &self.threads[*index];
-            thread.runnable() && !thread.running && thread.runs_on(worker, workers)
+            thread.runnable()
+                && !thread.running
+                && thread.poll_until <= now
+                && thread.runs_on(worker, workers)
         };
         let found = order(*cursor)
             .filter(eligible)

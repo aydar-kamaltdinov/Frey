@@ -44,7 +44,8 @@ const ALL_CHANNELS: u32 = 0x7;
 /// Fixed, versioned snapshot of both ramps and the write-port cursor for renderer replays.
 /// Last register values cannot reconstruct repeated writes to the LUT's indexed data ports.
 const GAMMA_SNAPSHOT_HEADER: usize = 10;
-pub(crate) const GAMMA_SNAPSHOT_WORDS: usize = GAMMA_SNAPSHOT_HEADER + TABLE_ENTRIES + PWL_SEGMENTS * CHANNELS;
+pub(crate) const GAMMA_SNAPSHOT_WORDS: usize =
+    GAMMA_SNAPSHOT_HEADER + TABLE_ENTRIES + PWL_SEGMENTS * CHANNELS;
 const GAMMA_SNAPSHOT_VERSION: u32 = 1;
 
 /// Which table scanout uses
@@ -102,13 +103,26 @@ impl GammaLut {
     pub(crate) fn snapshot(&self) -> [u32; GAMMA_SNAPSHOT_WORDS] {
         let mut words = [0; GAMMA_SNAPSHOT_WORDS];
         words[..GAMMA_SNAPSHOT_HEADER].copy_from_slice(&[
-            GAMMA_SNAPSHOT_VERSION, self.mode, self.index, self.pwl_channel as u32,
-            self.write_mask, match self.shown { LutKind::Table => 0, LutKind::Pwl => 1 },
-            self.generation as u32, (self.generation >> 32) as u32,
-            self.revision as u32, (self.revision >> 32) as u32,
+            GAMMA_SNAPSHOT_VERSION,
+            self.mode,
+            self.index,
+            self.pwl_channel as u32,
+            self.write_mask,
+            match self.shown {
+                LutKind::Table => 0,
+                LutKind::Pwl => 1,
+            },
+            self.generation as u32,
+            (self.generation >> 32) as u32,
+            self.revision as u32,
+            (self.revision >> 32) as u32,
         ]);
-        words[GAMMA_SNAPSHOT_HEADER..GAMMA_SNAPSHOT_HEADER + TABLE_ENTRIES].copy_from_slice(&self.table);
-        for (out, segment) in words[GAMMA_SNAPSHOT_HEADER + TABLE_ENTRIES..].chunks_exact_mut(CHANNELS).zip(&self.pwl) {
+        words[GAMMA_SNAPSHOT_HEADER..GAMMA_SNAPSHOT_HEADER + TABLE_ENTRIES]
+            .copy_from_slice(&self.table);
+        for (out, segment) in words[GAMMA_SNAPSHOT_HEADER + TABLE_ENTRIES..]
+            .chunks_exact_mut(CHANNELS)
+            .zip(&self.pwl)
+        {
             out.copy_from_slice(segment);
         }
         words
@@ -127,16 +141,25 @@ impl GammaLut {
             _ => return Err("invalid gamma snapshot table selection"),
         };
         Ok(Self {
-            mode: words[1], index: words[2], pwl_channel: words[3] as usize,
-            write_mask: words[4], shown,
+            mode: words[1],
+            index: words[2],
+            pwl_channel: words[3] as usize,
+            write_mask: words[4],
+            shown,
             generation: words[6] as u64 | (words[7] as u64) << 32,
             revision: words[8] as u64 | (words[9] as u64) << 32,
             table: std::array::from_fn(|i| words[GAMMA_SNAPSHOT_HEADER + i]),
-            pwl: std::array::from_fn(|i| std::array::from_fn(|channel| words[GAMMA_SNAPSHOT_HEADER + TABLE_ENTRIES + i * CHANNELS + channel])),
+            pwl: std::array::from_fn(|i| {
+                std::array::from_fn(|channel| {
+                    words[GAMMA_SNAPSHOT_HEADER + TABLE_ENTRIES + i * CHANNELS + channel]
+                })
+            }),
         })
     }
 
-    pub(crate) fn revision(&self) -> u64 { self.revision }
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
 
     /// A write of the LUT register at byte `offset`; false when it is none of them.
     pub fn write(&mut self, offset: u32, value: u32) -> bool {
@@ -253,9 +276,12 @@ impl GammaLut {
 
     /// Whether `kind`'s table maps every 8-bit input to itself
     pub fn is_identity(&self, kind: LutKind) -> bool {
-        self.rgb8(kind)
-            .iter()
-            .all(|channel| channel.iter().enumerate().all(|(input, &output)| input as u8 == output))
+        self.rgb8(kind).iter().all(|channel| {
+            channel
+                .iter()
+                .enumerate()
+                .all(|(input, &output)| input as u8 == output)
+        })
     }
 }
 

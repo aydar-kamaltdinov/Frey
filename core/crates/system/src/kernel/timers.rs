@@ -97,7 +97,6 @@ mod tests {
     }
 }
 
-
 #[cfg(test)]
 mod audit_deep {
     use super::*;
@@ -134,7 +133,11 @@ mod audit_deep {
                 assert_eq!(timers.earliest(), Some(NOW + TICKS_PER_MILLISECOND));
             }
             times.sort();
-            eprintln!("timer skipped_periods={} median_ms={:.6}", periods + 1, times[2] as f64 / 1e6);
+            eprintln!(
+                "timer skipped_periods={} median_ms={:.6}",
+                periods + 1,
+                times[2] as f64 / 1e6
+            );
         }
     }
 }

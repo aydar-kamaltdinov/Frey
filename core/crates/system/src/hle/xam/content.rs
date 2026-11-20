@@ -105,7 +105,10 @@ pub fn xam_content_get_device_name(call: &mut Call) -> Result<Outcome, Failure> 
         return Ok(Outcome::Return(ERROR_DEVICE_NOT_CONNECTED));
     }
     if buffer != 0 && length != 0 {
-        let units: Vec<u16> = HARD_DRIVE_NAME.encode_utf16().take(length as usize - 1).collect();
+        let units: Vec<u16> = HARD_DRIVE_NAME
+            .encode_utf16()
+            .take(length as usize - 1)
+            .collect();
         for (index, unit) in units.iter().chain(std::iter::once(&0)).enumerate() {
             call.memory.write_u16(buffer + 2 * index as u32, *unit)?;
         }
@@ -255,21 +258,36 @@ pub fn xam_content_close(call: &mut Call) -> Result<Outcome, Failure> {
 /// first from a title update (none installed: not found), then from the disc
 /// (`GAME:\\nuisp1033`, 890A5EF4)
 pub fn xam_content_open_file(call: &mut Call) -> Result<Outcome, Failure> {
-    let (root, path) = (read_text(call, call.argument_u32(1))?, read_text(call, call.argument_u32(2))?);
+    let (root, path) = (
+        read_text(call, call.argument_u32(1))?,
+        read_text(call, call.argument_u32(2))?,
+    );
     let Some(volume) = open_package_file(call, &path) else {
-        call.kernel.log.push(format!("XamContentOpenFile: {path:?} not found"));
+        call.kernel
+            .log
+            .push(format!("XamContentOpenFile: {path:?} not found"));
         return Ok(Outcome::Return(ERROR_FILE_NOT_FOUND));
     };
-    call.kernel.log.push(format!("XamContentOpenFile: {path:?} mounted at {root}:"));
-    call.kernel.files.content.read_only.insert(crate::kernel::content::mount_key(&root), volume);
+    call.kernel
+        .log
+        .push(format!("XamContentOpenFile: {path:?} mounted at {root}:"));
+    call.kernel
+        .files
+        .content
+        .read_only
+        .insert(crate::kernel::content::mount_key(&root), volume);
     Ok(Outcome::Return(ERROR_SUCCESS))
 }
 
 /// The STFS package in the guest file at `path`, opened
-fn open_package_file(call: &mut Call, path: &str) -> Option<std::sync::Arc<dyn frey_formats::volume::Volume>> {
+fn open_package_file(
+    call: &mut Call,
+    path: &str,
+) -> Option<std::sync::Arc<dyn frey_formats::volume::Volume>> {
     use frey_formats::xcontent::{VolumeDescriptor, XContentHeader};
     let resolved = call.kernel.files.resolve(path)?;
-    let Some((crate::kernel::files::Node::File(storage), _)) = crate::kernel::files::FileSystem::open_node(&resolved)
+    let Some((crate::kernel::files::Node::File(storage), _)) =
+        crate::kernel::files::FileSystem::open_node(&resolved)
     else {
         return None;
     };
@@ -277,7 +295,9 @@ fn open_package_file(call: &mut Call, path: &str) -> Option<std::sync::Arc<dyn f
     let VolumeDescriptor::Stfs(descriptor) = header.descriptor else {
         return None;
     };
-    let volume = frey_formats::volume::stfs::StfsVolume::open(storage, header.header_size, descriptor).ok()?;
+    let volume =
+        frey_formats::volume::stfs::StfsVolume::open(storage, header.header_size, descriptor)
+            .ok()?;
     Some(std::sync::Arc::new(volume))
 }
 
@@ -311,7 +331,11 @@ const ERROR_NOT_LOGGED_ON: u64 = 0x4DF;
 /// every package is made in this run by a signed-in profile, so the asking user is its creator
 /// (Forza Horizon 2 checks its save this way, 82DEB8B8)
 pub fn xam_content_get_creator(call: &mut Call) -> Result<Outcome, Failure> {
-    let (user, is_creator, creator) = (call.argument_u32(0), call.argument_u32(2), call.argument_u32(3));
+    let (user, is_creator, creator) = (
+        call.argument_u32(0),
+        call.argument_u32(2),
+        call.argument_u32(3),
+    );
     let overlapped = call.argument_u32(4);
     let Some(profile) = call.kernel.profiles.user(user).cloned() else {
         return Ok(Outcome::Return(ERROR_NOT_LOGGED_ON));

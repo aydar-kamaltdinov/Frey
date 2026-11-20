@@ -27,6 +27,9 @@ use frey_gpu::command_processor::{CommandProcessor, Progress};
 
 use crate::memory::GpuView;
 
+mod thread_cpu_time;
+use thread_cpu_time::ThreadCpuTime;
+
 /// A wait packet whose wake-up source is not known (none expected): looked at again after this
 const UNKNOWN_WAIT_POLL: Duration = Duration::from_millis(1);
 /// How soon the thread looks again for GPU results the title may poll for (sample counts)
@@ -59,9 +62,13 @@ struct Shared {
     idle_nanos: AtomicU64,
     /// Time spent sleeping on a wait packet, by what it waits for (memory or register
     /// address): rounds, nanoseconds
-    waits: Mutex<std::collections::HashMap<(bool, u32), (u64, u64)>>,
-    /// Time spent on rounds (commands, renderer, the driver), not sleeping: the thread's load
+    waits: Mutex<frey_gpu::fast_hash::FastMap<(bool, u32), (u64, u64)>>,
+    /// Wall time spent on rounds (commands, renderer, driver waits), excluding explicit parks
     busy_nanos: AtomicU64,
+    /// Actual host CPU time consumed by the worker since its timing baseline
+    cpu_nanos: AtomicU64,
+    /// False before the first sample or when the thread CPU clock is unavailable
+    cpu_time_available: AtomicBool,
     /// Called with the system thread's wake-up (packets done, interrupts): host threads running
     /// guest code that sleep elsewhere (`System::run_parallel`)
     waker: Mutex<Option<Waker>>,
@@ -72,7 +79,12 @@ pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 fn wake_cpu(shared: &Shared, cpu: &std::thread::Thread) {
     cpu.unpark();
-    if let Some(waker) = shared.waker.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+    if let Some(waker) = shared
+        .waker
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
         waker();
     }
 }
@@ -110,19 +122,24 @@ impl GpuThread {
         let handle = std::thread::Builder::new()
             .name("frey-gpu".into())
             .spawn(move || {
-                let mut time_from: Option<u64> =
-                    std::env::var("FREY_GPU_TIME_FROM").ok().and_then(|v| v.parse().ok());
+                crate::host_priority::raise_this_thread();
+                let mut time_from: Option<u64> = std::env::var("FREY_GPU_TIME_FROM")
+                    .ok()
+                    .and_then(|v| v.parse().ok());
+                let mut cpu_time = ThreadCpuTime::new();
                 // CPU writes to the page a wait packet watches wake this thread
                 view.wake_this_thread();
                 let mut armed: Option<u32> = None;
                 let mut consumed = 0u64;
                 while !published.stop.load(Ordering::Acquire) {
                     let began = std::time::Instant::now();
+                    let mut reset_cpu_time = false;
                     let (progress, waiting_on, results_pending) = {
                         let mut processor = processor.lock().unwrap_or_else(|e| e.into_inner());
                         let progress = processor.process(&mut view);
                         let results_pending = processor.results_pending();
-                        let waiting_on = processor.waiting_on.map(|wait| (wait.memory, wait.address));
+                        let waiting_on =
+                            processor.waiting_on.map(|wait| (wait.memory, wait.address));
                         let raised = processor.take_interrupts();
                         // Packets done: fences and read pointers moved, a polling CPU thread
                         // has something new to see
@@ -132,10 +149,19 @@ impl GpuThread {
                         }
                         published.frames.store(processor.frames, Ordering::Release);
                         // FREY_GPU_TIME_FROM=<frame>: the time report covers frames from there on
-                        if Some(processor.frames) == time_from.take_if(|from| *from <= processor.frames).map(|_| processor.frames) {
+                        if Some(processor.frames)
+                            == time_from
+                                .take_if(|from| *from <= processor.frames)
+                                .map(|_| processor.frames)
+                        {
                             published.busy_nanos.store(0, Ordering::Relaxed);
                             published.idle_nanos.store(0, Ordering::Relaxed);
-                            published.waits.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                            published
+                                .waits
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clear();
+                            reset_cpu_time = true;
                         }
                         if !raised.is_empty() {
                             published
@@ -179,6 +205,13 @@ impl GpuThread {
                     published
                         .busy_nanos
                         .fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    match cpu_time.finish_round(reset_cpu_time) {
+                        Some(nanos) => {
+                            published.cpu_nanos.store(nanos, Ordering::Relaxed);
+                            published.cpu_time_available.store(true, Ordering::Release);
+                        }
+                        None => published.cpu_time_available.store(false, Ordering::Release),
+                    }
                     // Sleep until an event, not a period: new packets, a register write
                     // (MMIO wakes), a CPU write to the page a wait packet watches
                     // (PAGE_WAKE), a frame asked for, the end
@@ -242,7 +275,13 @@ impl GpuThread {
 
     /// Interrupts raised since the last call
     pub fn take_interrupts(&self) -> Vec<u32> {
-        std::mem::take(&mut *self.shared.interrupts.lock().unwrap_or_else(|e| e.into_inner()))
+        std::mem::take(
+            &mut *self
+                .shared
+                .interrupts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
     }
 
     /// The renderer's latest frame copied since the last call, if any; asks for the next one
@@ -265,6 +304,11 @@ impl GpuThread {
             ms(self.shared.busy_nanos.load(Ordering::Relaxed)),
             ms(self.shared.idle_nanos.load(Ordering::Relaxed))
         )];
+        lines.push(match self.cpu_nanos() {
+            Some(nanos) => format!("  host worker CPU time: {:.0} ms", ms(nanos)),
+            None => "  host worker CPU time: unavailable".to_string(),
+        });
+        lines.push(format!("  {}", crate::host_priority::report()));
         let mut waits: Vec<_> = self
             .shared
             .waits
@@ -284,9 +328,18 @@ impl GpuThread {
         lines
     }
 
-    /// Time the thread has spent working (not sleeping) so far
+    /// Wall time inside command-processing rounds, not hardware GPU busy time
     pub fn busy_nanos(&self) -> u64 {
         self.shared.busy_nanos.load(Ordering::Relaxed)
+    }
+
+    /// Actual host CPU time used by this worker, sampled after completed rounds. This
+    /// includes command processing and driver CPU work, not hardware GPU execution time.
+    pub fn cpu_nanos(&self) -> Option<u64> {
+        self.shared
+            .cpu_time_available
+            .load(Ordering::Acquire)
+            .then(|| self.shared.cpu_nanos.load(Ordering::Relaxed))
     }
 
     /// Gives a shown frame's vector back for a later frame
@@ -307,5 +360,41 @@ impl Drop for GpuThread {
             handle.thread().unpark();
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod time_report_tests {
+    use super::*;
+
+    #[test]
+    fn cpu_time_is_optional_and_separate_from_round_wall_time() {
+        let thread = GpuThread {
+            shared: Arc::new(Shared::default()),
+            handle: None,
+        };
+        assert_eq!(thread.cpu_nanos(), None);
+        assert!(thread
+            .time_report()
+            .iter()
+            .any(|line| line.contains("CPU time: unavailable")));
+        thread
+            .shared
+            .busy_nanos
+            .store(100_000_000, Ordering::Relaxed);
+        thread.shared.cpu_nanos.store(42_000_000, Ordering::Relaxed);
+        thread
+            .shared
+            .cpu_time_available
+            .store(true, Ordering::Release);
+        assert_eq!(thread.cpu_nanos(), Some(42_000_000));
+        let lines = thread.time_report();
+        assert!(lines[0].contains("working 100 ms"));
+        assert!(lines[1].contains("CPU time: 42 ms"));
+        thread
+            .shared
+            .cpu_time_available
+            .store(false, Ordering::Release);
+        assert_eq!(thread.cpu_nanos(), None);
     }
 }

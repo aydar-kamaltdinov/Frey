@@ -319,16 +319,19 @@ pub fn stswx<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
 
 fn load_reserved<M: Memory>(core: &mut Core<M>, word: u32, size: usize) -> ExecResult {
     let address = core.address(word, Address::Indexed);
+    // The generation before the value: a store-conditional of another thread that succeeds
+    // between the two then fails this one (read after, it slipped through)
+    let generation = crate::state::reservation_generation();
     let value = match size {
         4 => core.memory.read_u32(address)? as u64,
         _ => core.memory.read_u64(address)?,
     };
-    core.state.reservation = Some(Reservation {
+    core.state.reservation = Reservation {
         address,
-        size,
+        size: size as u32,
         value,
-        generation: crate::state::reservation_generation(),
-    });
+        generation,
+    };
     core.set_gpr(rt(word), value);
     Ok(Flow::Next)
 }
@@ -339,7 +342,7 @@ fn store_conditional<M: Memory>(core: &mut Core<M>, word: u32, size: usize) -> E
     let stored = match core.state.reservation.take() {
         Some(reservation)
             if reservation.address == address
-                && reservation.size == size
+                && reservation.size as usize == size
                 && reservation.generation == crate::state::reservation_generation() =>
         {
             let new = if size == 4 {

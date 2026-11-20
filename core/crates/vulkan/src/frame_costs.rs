@@ -1,0 +1,164 @@
+//! Where a long frame's time went on the GPU thread, for finding stutters: at each frame end the
+//! renderer compares its counters with the previous frame end, and a frame that took longer
+//! than `LONG_FRAME_MS` is described in the report (the last `KEPT` of them).
+//!
+//! The interval is the GPU thread's wall time between two frame ends: a long one with little
+//! renderer work in it waited for the title (the emulated CPU, the kernel) or for the
+//! recording thread.
+
+use std::collections::VecDeque;
+
+/// A frame longer than this is described (milliseconds; two display refreshes at 60 Hz is 33)
+pub(crate) const LONG_FRAME_MS: f64 = 45.0;
+/// Long frames described at most (the latest)
+const KEPT: usize = 40;
+
+/// Nanoseconds on a monotonic clock, cheap enough to read around every draw: on ARM64 the
+/// processor's counter (CNTVCT_EL0, user-readable on Linux, Android and macOS)
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub(crate) fn now_nanos() -> u64 {
+    /// (first count, nanoseconds a count in 32.32 fixed point)
+    static START: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    let count = || {
+        let value: u64;
+        // SAFETY: reads a counter register user mode may read; no memory, no flags
+        unsafe {
+            std::arch::asm!("mrs {}, cntvct_el0", out(reg) value, options(nomem, nostack, preserves_flags))
+        };
+        value
+    };
+    let &(first, scale) = START.get_or_init(|| {
+        let frequency: u64;
+        // SAFETY: as above, the counter's frequency register
+        unsafe { std::arch::asm!("mrs {}, cntfrq_el0", out(reg) frequency, options(nomem, nostack, preserves_flags)) };
+        (count(), ((1_000_000_000u128 << 32) / frequency.max(1) as u128) as u64)
+    });
+    ((count().wrapping_sub(first) as u128 * scale as u128) >> 32) as u64
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+pub(crate) fn now_nanos() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_nanos() as u64
+}
+
+/// Counters of the renderer, compared between frame ends
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Counters {
+    /// Host time inside the renderer's calls (draws, resolves, frame ends)
+    pub busy: u64,
+    pub shader_nanos: u64,
+    pub shaders: u64,
+    pub pipeline_nanos: u64,
+    pub pipelines: u64,
+    pub texture_nanos: u64,
+    pub textures: u64,
+    pub outputs: u64,
+    pub submissions: u64,
+    pub draws: u64,
+    /// The recording thread's busy time
+    pub recording: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct FrameCosts {
+    last_end: Option<std::time::Instant>,
+    at_last_end: Counters,
+    long_frames: u64,
+    frames: u64,
+    described: VecDeque<String>,
+}
+
+impl FrameCosts {
+    /// A frame ended with the counters `now`
+    /// `presenting`: frames reach a screen (else a long frame is the freeze, `freeze_journal`)
+    pub(crate) fn frame_end(&mut self, now: Counters, frame: u64, presenting: bool) {
+        let time = std::time::Instant::now();
+        let before = std::mem::replace(&mut self.at_last_end, now);
+        let Some(last) = self.last_end.replace(time) else {
+            return;
+        };
+        self.frames += 1;
+        let interval = time.duration_since(last).as_secs_f64() * 1e3;
+        if interval < LONG_FRAME_MS {
+            return;
+        }
+        self.long_frames += 1;
+        let ms = |nanos: u64| nanos as f64 / 1e6;
+        let line = format!(
+            "frame {frame}: {interval:.0} ms; renderer {:.1} ms, shaders {} ({:.1} ms), pipelines {} ({:.1} ms), texture uploads {} ({:.1} ms), resolve outputs made {}, submissions {}, draws {}, recording thread {:.1} ms",
+            ms(now.busy - before.busy),
+            now.shaders - before.shaders,
+            ms(now.shader_nanos - before.shader_nanos),
+            now.pipelines - before.pipelines,
+            ms(now.pipeline_nanos - before.pipeline_nanos),
+            now.textures - before.textures,
+            ms(now.texture_nanos - before.texture_nanos),
+            now.outputs - before.outputs,
+            now.submissions - before.submissions,
+            now.draws - before.draws,
+            ms(now.recording - before.recording),
+        );
+        let end = frey_gpu::freeze_journal::seconds();
+        if !presenting {
+            frey_gpu::freeze_journal::freeze(end - interval / 1e3, end);
+        }
+        frey_gpu::freeze_journal::note(end - interval / 1e3, end, || format!("GPU thread {line}"));
+        if self.described.len() == KEPT {
+            self.described.pop_front();
+        }
+        self.described.push_back(line);
+    }
+
+    pub(crate) fn report(&self) -> String {
+        let mut text = format!(
+            "\n  GPU thread frames over {LONG_FRAME_MS:.0} ms: {} of {}",
+            self.long_frames, self.frames
+        );
+        for line in &self.described {
+            text += "\n    ";
+            text += line;
+        }
+        text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_long_frames_are_described_with_their_own_costs() {
+        let mut costs = FrameCosts::default();
+        costs.frame_end(Counters::default(), 1, true);
+        costs.frame_end(
+            Counters {
+                draws: 10,
+                ..Default::default()
+            },
+            2,
+            true,
+        );
+        assert_eq!(costs.long_frames, 0, "a short frame");
+        std::thread::sleep(std::time::Duration::from_millis(LONG_FRAME_MS as u64 + 5));
+        costs.frame_end(
+            Counters {
+                draws: 25,
+                pipelines: 2,
+                ..Default::default()
+            },
+            3,
+            true,
+        );
+        assert_eq!(costs.long_frames, 1);
+        let line = costs.described.back().unwrap();
+        assert!(
+            line.contains("frame 3") && line.contains("pipelines 2") && line.contains("draws 15"),
+            "{line}"
+        );
+    }
+}

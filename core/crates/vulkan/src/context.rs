@@ -9,8 +9,96 @@ use crate::device::{Device, DeviceError};
 pub const CUBE_FACES: u32 = 6;
 
 pub struct Context {
-    pub device: Device,
+    /// Shared with the recording thread (`recorder`), which presents with it
+    pub device: std::sync::Arc<Device>,
     pub pool: vk::CommandPool,
+    /// Device memory for images, handed out in places of large blocks (`ImageMemory`)
+    image_memory: std::sync::Mutex<ImageMemory>,
+    /// Blocks allocated ahead on a thread of their own (`spare_blocks`)
+    spare: std::sync::Arc<SpareBlocks>,
+}
+
+/// Image memory blocks allocated ahead: allocating device memory costs time in proportion
+/// to its size on Adreno (the kernel hands out and clears pages), so blocks come from a
+/// thread (`frey-image-memory`) that keeps `SPARE_BLOCKS` ready, not from the GPU thread
+#[derive(Default)]
+struct SpareBlocks {
+    /// (memory type index, memory) ready; `stop` ends the thread
+    ready: std::sync::Mutex<(Vec<(u32, vk::DeviceMemory)>, Option<u32>, bool)>,
+    changed: std::sync::Condvar,
+}
+
+/// Blocks kept ready per memory type: a scene's first textures take several blocks at once
+/// (GoW start.rec: 7); with 1 ready, 2 were allocated on the GPU thread (27 ms on Adreno 830)
+const SPARE_BLOCKS: usize = 3;
+
+/// Bytes of one block of image memory
+const IMAGE_BLOCK_BYTES: u64 = 64 << 20;
+/// Images larger than this get memory of their own (allocated on the calling thread: 3 such
+/// images cost 13 ms on Adreno 830 with a quarter-block limit)
+const IMAGE_PLACE_LIMIT: u64 = IMAGE_BLOCK_BYTES / 2;
+
+/// Images' device memory as places in blocks: a vkAllocateMemory per image cost ~1 ms on
+/// Adreno 830 (kgsl_sharedmem_alloc), most of a texture upload's time at a scene's start.
+/// Invariant: the free places of a block, by offset, never overlap or touch (merged).
+#[derive(Default)]
+struct ImageMemory {
+    /// Per memory type index, its blocks
+    blocks: frey_gpu::fast_hash::FastMap<u32, Vec<ImageBlock>>,
+}
+
+struct ImageBlock {
+    memory: vk::DeviceMemory,
+    /// Free places: offset → bytes
+    free: std::collections::BTreeMap<u64, u64>,
+}
+
+/// Where an image's memory is: a place in a block (memory type, block), or its own
+pub type ImagePlace = Option<(u32, usize)>;
+
+impl ImageBlock {
+    /// A place of `size` bytes aligned to `alignment`, first fit
+    fn take(&mut self, size: u64, alignment: u64) -> Option<u64> {
+        let (&start, &length) = self.free.iter().find(|(&start, &length)| {
+            let aligned = start.next_multiple_of(alignment);
+            aligned + size <= start + length
+        })?;
+        let aligned = start.next_multiple_of(alignment);
+        self.free.remove(&start);
+        if aligned > start {
+            self.free.insert(start, aligned - start);
+        }
+        let end = aligned + size;
+        if end < start + length {
+            self.free.insert(end, start + length - end);
+        }
+        Some(aligned)
+    }
+
+    /// Returns a place, merged with its free neighbours
+    fn give_back(&mut self, mut offset: u64, mut size: u64) {
+        // A place already free: given back twice, so two images would share its memory
+        let overlaps = self
+            .free
+            .range(..offset + size)
+            .next_back()
+            .is_some_and(|(&start, &length)| start + length > offset);
+        if overlaps {
+            eprintln!("image memory {offset:#x}+{size:#x} given back while (part of it) free");
+        }
+        if let Some((&before, &length)) = self.free.range(..offset).next_back() {
+            if before + length == offset {
+                self.free.remove(&before);
+                offset = before;
+                size += length;
+            }
+        }
+        if let Some(&length) = self.free.get(&(offset + size)) {
+            self.free.remove(&(offset + size));
+            size += length;
+        }
+        self.free.insert(offset, size);
+    }
 }
 
 /// A buffer with its memory, host-visible (mapped) or device-local.
@@ -31,6 +119,10 @@ unsafe impl Send for Buffer {}
 pub struct Image {
     pub image: vk::Image,
     pub memory: vk::DeviceMemory,
+    /// Its place in image memory (`Context::bind_image`): offset, bytes, block
+    pub memory_offset: u64,
+    pub memory_size: u64,
+    pub place: ImagePlace,
     pub view: vk::ImageView,
     pub format: vk::Format,
     pub width: u32,
@@ -52,11 +144,106 @@ impl Context {
                 None,
             )?
         };
-        Ok(Self { device, pool })
+        let device = std::sync::Arc::new(device);
+        let spare = std::sync::Arc::new(SpareBlocks::default());
+        // The memory type of a sampled colour image, from a probe image: the spare blocks are
+        // allocated from the start instead of after the first texture asked (that first block
+        // was allocated on the GPU thread)
+        // SAFETY: a probe image created and destroyed here
+        unsafe {
+            let probe = device.device.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(vk::Format::R8G8B8A8_UNORM)
+                    .extent(vk::Extent3D { width: 64, height: 64, depth: 1 })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            );
+            if let Ok(probe) = probe {
+                let bits = device.device.get_image_memory_requirements(probe).memory_type_bits;
+                device.device.destroy_image(probe, None);
+                if let Some(index) = device.memory_type(bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+                    spare.ready.lock().unwrap_or_else(|p| p.into_inner()).1 = Some(index);
+                }
+            }
+        }
+        {
+            let (device, spare) = (device.clone(), spare.clone());
+            let _ = std::thread::Builder::new().name("frey-image-memory".into()).spawn(move || spare_blocks(&device, &spare));
+        }
+        Ok(Self { device, pool, image_memory: Default::default(), spare })
     }
 
     pub fn vk(&self) -> &ash::Device {
         &self.device.device
+    }
+
+    /// Device-local memory for `image`, bound: a place in a block, or memory of its own when
+    /// large; (memory, offset, bytes, place)
+    fn bind_image(&self, image: vk::Image) -> Result<(vk::DeviceMemory, u64, u64, ImagePlace), vk::Result> {
+        // SAFETY: requirements of our image
+        let requirements = unsafe { self.vk().get_image_memory_requirements(image) };
+        if requirements.size > IMAGE_PLACE_LIMIT {
+            let began = now();
+            let memory = self.allocate(requirements, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+            // count in the high half, microseconds in the low one
+            cost(7, (1 << 32) + began.elapsed().as_micros() as u64);
+            // SAFETY: fresh memory of the image's requirements
+            unsafe { self.vk().bind_image_memory(image, memory, 0)? };
+            return Ok((memory, 0, requirements.size, None));
+        }
+        let index = self
+            .device
+            .memory_type(requirements.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            .ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
+        let mut images = self.image_memory.lock().unwrap_or_else(|p| p.into_inner());
+        let blocks = images.blocks.entry(index).or_default();
+        let found = blocks
+            .iter_mut()
+            .enumerate()
+            .find_map(|(n, block)| block.take(requirements.size, requirements.alignment).map(|offset| (n, offset)));
+        let (n, offset) = match found {
+            Some(found) => found,
+            None => {
+                let memory = match self.take_spare(index) {
+                    Some(memory) => {
+                        cost(6, 1);
+                        memory
+                    }
+                    None => {
+                        let began = now();
+                        let block_requirements = vk::MemoryRequirements { size: IMAGE_BLOCK_BYTES, ..requirements };
+                        let memory = self.allocate(block_requirements, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+                        cost(2, 1);
+                        cost(3, began.elapsed().as_nanos() as u64);
+                        memory
+                    }
+                };
+                let mut block = ImageBlock { memory, free: std::collections::BTreeMap::from([(0, IMAGE_BLOCK_BYTES)]) };
+                let offset = block.take(requirements.size, requirements.alignment).expect("a new block holds it");
+                blocks.push(block);
+                (blocks.len() - 1, offset)
+            }
+        };
+        let memory = blocks[n].memory;
+        // SAFETY: a free place of a block of the right type, aligned as required
+        unsafe { self.vk().bind_image_memory(image, memory, offset)? };
+        Ok((memory, offset, requirements.size, Some((index, n))))
+    }
+
+    /// A block of memory type `index` allocated ahead, if one is ready; asks for the next
+    fn take_spare(&self, index: u32) -> Option<vk::DeviceMemory> {
+        let mut ready = self.spare.ready.lock().unwrap_or_else(|p| p.into_inner());
+        ready.1 = Some(index);
+        let taken = ready.0.iter().position(|&(i, _)| i == index).map(|at| ready.0.swap_remove(at).1);
+        drop(ready);
+        self.spare.changed.notify_all();
+        taken
     }
 
     fn allocate(
@@ -179,8 +366,25 @@ impl Context {
         aspect: vk::ImageAspectFlags,
         levels: u32,
     ) -> Result<Image, vk::Result> {
+        self.image_levels_mapped(width, height, format, usage, aspect, levels, vk::ComponentMapping::default())
+    }
+
+    /// `image_levels` whose view maps its components (`components`: the fetch swizzle of a
+    /// native compressed texture)
+    #[allow(clippy::too_many_arguments)]
+    pub fn image_levels_mapped(
+        &self,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        aspect: vk::ImageAspectFlags,
+        levels: u32,
+        components: vk::ComponentMapping,
+    ) -> Result<Image, vk::Result> {
         // SAFETY: object creation with valid infos; the memory is bound once
         unsafe {
+            let began = now();
             let image = self.vk().create_image(
                 &vk::ImageCreateInfo::default()
                     .image_type(vk::ImageType::TYPE_2D)
@@ -198,20 +402,28 @@ impl Context {
                     .initial_layout(vk::ImageLayout::UNDEFINED),
                 None,
             )?;
-            let requirements = self.vk().get_image_memory_requirements(image);
-            let memory = self.allocate(requirements, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
-            self.vk().bind_image_memory(image, memory, 0)?;
+            let created = now();
+            cost(0, (created - began).as_nanos() as u64);
+            let (memory, memory_offset, memory_size, place) = self.bind_image(image)?;
+            let bound = now();
+            cost(1, (bound - created).as_nanos() as u64);
             let view = self.vk().create_image_view(
                 &vk::ImageViewCreateInfo::default()
                     .image(image)
                     .view_type(vk::ImageViewType::TYPE_2D)
                     .format(format)
+                    .components(components)
                     .subresource_range(range(aspect)),
                 None,
             )?;
+            cost(5, bound.elapsed().as_nanos() as u64);
+            cost(4, 1);
             Ok(Image {
                 image,
                 memory,
+                memory_offset,
+                memory_size,
+                place,
                 view,
                 format,
                 width,
@@ -276,9 +488,7 @@ impl Context {
                     .initial_layout(vk::ImageLayout::UNDEFINED),
                 None,
             )?;
-            let requirements = self.vk().get_image_memory_requirements(image);
-            let memory = self.allocate(requirements, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
-            self.vk().bind_image_memory(image, memory, 0)?;
+            let (memory, memory_offset, memory_size, place) = self.bind_image(image)?;
             let view = self.vk().create_image_view(
                 &vk::ImageViewCreateInfo::default()
                     .image(image)
@@ -290,6 +500,9 @@ impl Context {
             Ok(Image {
                 image,
                 memory,
+                memory_offset,
+                memory_size,
+                place,
                 view,
                 format,
                 width: size,
@@ -328,9 +541,7 @@ impl Context {
                     .initial_layout(vk::ImageLayout::UNDEFINED),
                 None,
             )?;
-            let requirements = self.vk().get_image_memory_requirements(image);
-            let memory = self.allocate(requirements, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
-            self.vk().bind_image_memory(image, memory, 0)?;
+            let (memory, memory_offset, memory_size, place) = self.bind_image(image)?;
             let view = self.vk().create_image_view(
                 &vk::ImageViewCreateInfo::default()
                     .image(image)
@@ -342,6 +553,9 @@ impl Context {
             Ok(Image {
                 image,
                 memory,
+                memory_offset,
+                memory_size,
+                place,
                 view,
                 format,
                 width,
@@ -397,7 +611,16 @@ impl Context {
         unsafe {
             self.vk().destroy_image_view(image.view, None);
             self.vk().destroy_image(image.image, None);
-            self.vk().free_memory(image.memory, None);
+        }
+        match image.place {
+            Some((index, n)) => {
+                let mut images = self.image_memory.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(block) = images.blocks.get_mut(&index).and_then(|blocks| blocks.get_mut(n)) {
+                    block.give_back(image.memory_offset, image.memory_size);
+                }
+            }
+            // SAFETY: memory of its own, no longer bound to a live image
+            None => unsafe { self.vk().free_memory(image.memory, None) },
         }
     }
 
@@ -471,6 +694,17 @@ impl Drop for Context {
         unsafe {
             let _ = self.vk().device_wait_idle();
             self.vk().destroy_command_pool(self.pool, None);
+            let images = self.image_memory.lock().unwrap_or_else(|p| p.into_inner());
+            for block in images.blocks.values().flatten() {
+                self.vk().free_memory(block.memory, None);
+            }
+            let mut ready = self.spare.ready.lock().unwrap_or_else(|p| p.into_inner());
+            ready.2 = true;
+            for (_, memory) in ready.0.drain(..) {
+                self.vk().free_memory(memory, None);
+            }
+            drop(ready);
+            self.spare.changed.notify_all();
         }
     }
 }
@@ -486,6 +720,33 @@ pub fn range(aspect: vk::ImageAspectFlags) -> vk::ImageSubresourceRange {
 /// Fills levels 1.. of `image` (all in TRANSFER_DST, level 0 written) by halving blits of the
 /// level above, then makes every level SHADER_READ_ONLY. Barriers are full, as `barrier`.
 pub fn generate_mips(device: &ash::Device, command: vk::CommandBuffer, image: &Image) {
+    generate_mips_of(device, command, MipChain::of(image));
+}
+
+/// What `generate_mips` needs of an image (handles and sizes: copied into recorded commands)
+#[derive(Clone, Copy)]
+pub struct MipChain {
+    pub image: vk::Image,
+    pub aspect: vk::ImageAspectFlags,
+    pub width: u32,
+    pub height: u32,
+    pub levels: u32,
+}
+
+impl MipChain {
+    pub fn of(image: &Image) -> Self {
+        Self {
+            image: image.image,
+            aspect: image.aspect,
+            width: image.width,
+            height: image.height,
+            levels: image.levels,
+        }
+    }
+}
+
+/// `generate_mips` by handle and sizes
+pub fn generate_mips_of(device: &ash::Device, command: vk::CommandBuffer, image: MipChain) {
     let level_barrier = |base: u32, count: u32, from: vk::ImageLayout, to: vk::ImageLayout| {
         vk::ImageMemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
@@ -604,4 +865,62 @@ pub fn image_barrier(
             &vk::DependencyInfo::default().image_memory_barriers(&barriers),
         )
     };
+}
+
+/// What making images cost on the calling thread (ns, counts), for the report: creating the
+/// image, binding memory (of it: blocks allocated there because no spare was ready, and their
+/// time), creating the view, images made, spare blocks taken
+pub static IMAGE_COSTS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+fn cost(index: usize, nanos: u64) {
+    IMAGE_COSTS[index].fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn now() -> std::time::Instant {
+    std::time::Instant::now()
+}
+
+/// The image costs as a report line
+pub fn image_costs_report() -> String {
+    let v: Vec<u64> = IMAGE_COSTS.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    format!(
+        "\n  images made: {} (create {:.1} ms, bind memory {:.1} ms of which {} blocks allocated in place {:.1} ms, views {:.1} ms; {} spare blocks taken; large images with memory of their own {} in {:.1} ms)",
+        v[4], v[0] as f64 / 1e6, v[1] as f64 / 1e6, v[2], v[3] as f64 / 1e6, v[5] as f64 / 1e6, v[6], v[7] >> 32, (v[7] & 0xFFFF_FFFF) as f64 / 1e3
+    )
+}
+
+/// The spare block thread: keeps `SPARE_BLOCKS` image memory blocks ready for the memory type
+/// last asked for (the first ask names it; until then it sleeps)
+fn spare_blocks(device: &Device, spare: &SpareBlocks) {
+    loop {
+        let index = {
+            let mut ready = spare.ready.lock().unwrap_or_else(|p| p.into_inner());
+            loop {
+                if ready.2 {
+                    return;
+                }
+                if let Some(index) = ready.1 {
+                    if ready.0.iter().filter(|&&(i, _)| i == index).count() < SPARE_BLOCKS {
+                        break index;
+                    }
+                }
+                ready = spare.changed.wait(ready).unwrap_or_else(|p| p.into_inner());
+            }
+        };
+        // SAFETY: a plain allocation of a valid type
+        let memory = unsafe {
+            device.device.allocate_memory(
+                &vk::MemoryAllocateInfo::default().allocation_size(IMAGE_BLOCK_BYTES).memory_type_index(index),
+                None,
+            )
+        };
+        let Ok(memory) = memory else { return };
+        let mut ready = spare.ready.lock().unwrap_or_else(|p| p.into_inner());
+        if ready.2 {
+            // SAFETY: never used
+            unsafe { device.device.free_memory(memory, None) };
+            return;
+        }
+        ready.0.push((index, memory));
+    }
 }

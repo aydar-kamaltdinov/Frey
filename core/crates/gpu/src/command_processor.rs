@@ -29,7 +29,9 @@ const CONSTANT_TYPE_SHIFT: u32 = 16;
 fn trace_address() -> Option<u32> {
     static ADDRESS: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *ADDRESS.get_or_init(|| {
-        std::env::var("FREY_TRACE_ADDRESS").ok().and_then(|text| u32::from_str_radix(&text, 16).ok())
+        std::env::var("FREY_TRACE_ADDRESS")
+            .ok()
+            .and_then(|text| u32::from_str_radix(&text, 16).ok())
     })
 }
 
@@ -37,7 +39,9 @@ fn trace_address() -> Option<u32> {
 fn trace_register() -> Option<u32> {
     static REGISTER: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *REGISTER.get_or_init(|| {
-        std::env::var("FREY_TRACE_REGISTER").ok().and_then(|text| u32::from_str_radix(&text, 16).ok())
+        std::env::var("FREY_TRACE_REGISTER")
+            .ok()
+            .and_then(|text| u32::from_str_radix(&text, 16).ok())
     })
 }
 const CONSTANT_OFFSET_MASK: u32 = 0x7FF;
@@ -152,19 +156,31 @@ fn count_at(counts: &mut Vec<u64>, index: usize) {
     counts[index] += 1;
 }
 
+/// Places in memory shaders are remembered at (`CommandProcessor::shaders_at`); all are
+/// forgotten beyond
+const KNOWN_SHADER_PLACES: usize = 8192;
+
 #[derive(Default)]
 pub struct CommandProcessor {
     /// Physical address of the type-3 packet being executed (FREY_TRACE_REGISTER output)
     trace_packet: u32,
     /// Executes draws (the Vulkan renderer); None counts and drops them
     pub renderer: Option<Box<dyn crate::renderer::Renderer>>,
+    /// The front buffer the last swap presented (VdSwap's image address; debugging dumps)
+    pub last_front_buffer: u32,
     pub ring: Option<Ring>,
     pub read_pointer: u32,
     /// Physical address the read pointer is written back to
     pub read_pointer_writeback: Option<u32>,
     /// Last loaded shader microcode
-    pub vertex_shader: Vec<u32>,
-    pub pixel_shader: Vec<u32>,
+    pub vertex_shader: std::sync::Arc<Vec<u32>>,
+    pub pixel_shader: std::sync::Arc<Vec<u32>>,
+    /// Shaders loaded from memory before, by (type, address, words): the bytes memory held, the
+    /// words and their hash. A title loads its shaders before each draw, mostly a different
+    /// one than the last: while memory still holds those bytes the shader is the known one,
+    /// with nothing to read, hash or allocate (5 % of the GPU thread in Forza Horizon 2)
+    shaders_at:
+        crate::fast_hash::FastMap<(u32, u32, u32), (Vec<u8>, std::sync::Arc<Vec<u32>>, u64)>,
     /// Hashes of the loaded shaders' words (as shader dump names), made once per load
     pub vertex_shader_hash: u64,
     pub pixel_shader_hash: u64,
@@ -207,6 +223,8 @@ pub struct CommandProcessor {
     /// Where that packet is: stream base, its size in dwords, packet index, ring (wraps)
     pub waiting_at: Option<(u32, u32, u32, bool)>,
     payload: Vec<u32>,
+    /// Reusable buffer for SET_SHADER_CONSTANTS reads (avoids heap allocation per packet)
+    constants_scratch: Vec<u32>,
 }
 
 /// A 64-bit bin register; all bins until a title sets it.
@@ -257,7 +275,9 @@ fn unknown_opcode_warning(opcode: u8) -> &'static str {
     TEXTS.get_or_init(|| {
         (0..=u8::MAX)
             .map(|opcode| {
-                &*Box::leak(format!("pm4: type-3 opcode {opcode:#04x} not implemented").into_boxed_str())
+                &*Box::leak(
+                    format!("pm4: type-3 opcode {opcode:#04x} not implemented").into_boxed_str(),
+                )
             })
             .collect()
     })[opcode as usize]
@@ -280,9 +300,17 @@ impl CommandProcessor {
     /// of times a second)
     /// Every warning with its count: `warnings` and the ignored packets and events
     pub fn warning_list(&self) -> Vec<(String, u64)> {
-        let mut list: Vec<(String, u64)> =
-            self.warnings.iter().map(|(reason, &count)| (reason.to_string(), count)).collect();
-        for (opcode, &count) in self.ignored_packets.iter().enumerate().filter(|(_, c)| **c > 0) {
+        let mut list: Vec<(String, u64)> = self
+            .warnings
+            .iter()
+            .map(|(reason, &count)| (reason.to_string(), count))
+            .collect();
+        for (opcode, &count) in self
+            .ignored_packets
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| **c > 0)
+        {
             let name = if opcode as u8 == VIZ_QUERY {
                 "pm4: VIZ_QUERY ignored (visibility query not emulated)".to_string()
             } else {
@@ -290,7 +318,12 @@ impl CommandProcessor {
             };
             list.push((name, count));
         }
-        for (event, &count) in self.ignored_events.iter().enumerate().filter(|(_, c)| **c > 0) {
+        for (event, &count) in self
+            .ignored_events
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| **c > 0)
+        {
             list.push((format!("pm4: event write {event:#x} has no effect"), count));
         }
         list
@@ -313,7 +346,9 @@ impl CommandProcessor {
 
     /// The renderer still owes results the title may poll for (`Renderer::results_pending`)
     pub fn results_pending(&self) -> bool {
-        self.renderer.as_ref().is_some_and(|renderer| renderer.results_pending())
+        self.renderer
+            .as_ref()
+            .is_some_and(|renderer| renderer.results_pending())
     }
 
     pub fn process(&mut self, bus: &mut dyn GpuBus) -> Progress {
@@ -468,7 +503,10 @@ impl CommandProcessor {
         // The payload in one piece when it does not wrap around the ring
         let first = stream.address(index + 1);
         let contiguous = !stream.wrap || index + 1 + words <= stream.size;
-        match bus.physical_bytes(first, 4 * words as usize).filter(|_| contiguous) {
+        match bus
+            .physical_bytes(first, 4 * words as usize)
+            .filter(|_| contiguous)
+        {
             Some(bytes) => self.payload.extend(
                 bytes
                     .chunks_exact(4)
@@ -510,14 +548,20 @@ impl CommandProcessor {
                 self.statistics.type3[opcode as usize] += 1;
                 // Debugging (env FREY_TRACE_ADDRESS=<hex physical>): packets naming that 256-byte area
                 if let Some(watched) = trace_address() {
-                    if self.payload.iter().any(|&w| (w & 0x1FFF_FF00) == watched & 0x1FFF_FF00) {
-                        eprintln!("trace address: type-3 {opcode:#04x} payload {:08X?}", &self.payload[..self.payload.len().min(8)]);
+                    if self
+                        .payload
+                        .iter()
+                        .any(|&w| (w & 0x1FFF_FF00) == watched & 0x1FFF_FF00)
+                    {
+                        eprintln!(
+                            "trace address: type-3 {opcode:#04x} payload {:08X?}",
+                            &self.payload[..self.payload.len().min(8)]
+                        );
                     }
                 }
                 // Predicated packets run only in the bin passes the bin mask selects (D3D's
                 // predicated tiling replays a frame once per screen band)
-                let skipped = predicated
-                    && self.bin_mask.0 & self.bin_select.0 == 0;
+                let skipped = predicated && self.bin_mask.0 & self.bin_select.0 == 0;
                 if predicated && matches!(opcode, DRAW_INDX | DRAW_INDX_2) {
                     *self
                         .statistics
@@ -530,7 +574,13 @@ impl CommandProcessor {
                     let key = ObjectKey {
                         vertex: self.vertex_shader_hash,
                         pixel: self.pixel_shader_hash,
-                        packet: payload.get(1..).unwrap_or(&[]).iter().take(3).copied().collect(),
+                        packet: payload
+                            .get(1..)
+                            .unwrap_or(&[])
+                            .iter()
+                            .take(3)
+                            .copied()
+                            .collect(),
                     };
                     let entry = self.objects.now.entry(key).or_default();
                     if skipped {
@@ -570,14 +620,24 @@ impl CommandProcessor {
 
     /// `values` into the registers from `first` on (`one_register`: all into `first`): one
     /// store run when none of them needs more than the store, else register by register.
-    fn write_registers(&mut self, bus: &mut dyn GpuBus, first: u32, values: &[u32], one_register: bool) {
+    fn write_registers(
+        &mut self,
+        bus: &mut dyn GpuBus,
+        first: u32,
+        values: &[u32],
+        one_register: bool,
+    ) {
         let count = if one_register { 1 } else { values.len() as u32 };
         let end = first.saturating_add(count);
         if let Some(register) = trace_register() {
             if register >= first && register < end {
                 eprintln!(
                     "trace register {register:04X} = {:08X} (write {first:04X} x{count}) draws {}",
-                    values[if one_register { values.len() - 1 } else { (register - first) as usize }],
+                    values[if one_register {
+                        values.len() - 1
+                    } else {
+                        (register - first) as usize
+                    }],
                     self.statistics.draws
                 );
             }
@@ -588,7 +648,11 @@ impl CommandProcessor {
             || !Registers::plain_run(first, count);
         if special {
             for (offset, &value) in values.iter().enumerate() {
-                let register = if one_register { first } else { first + offset as u32 };
+                let register = if one_register {
+                    first
+                } else {
+                    first + offset as u32
+                };
                 self.write_register(bus, register, value);
             }
             return;
@@ -627,6 +691,8 @@ impl CommandProcessor {
             NOP if payload.starts_with(&crate::pm4::SWAP_MARKER) => {
                 self.objects.frame_end(self.frames);
                 self.frames += 1;
+                crate::shader_early::frame(bus, self.frames as u64);
+                self.last_front_buffer = p(2, &payload);
                 if let Some(renderer) = self.renderer.as_mut() {
                     // VdSwap's payload: marker (2 words), the front buffer image, more arguments
                     renderer.frame_end(bus, p(2, &payload));
@@ -723,7 +789,9 @@ impl CommandProcessor {
                 let address = bus.registers().get(RB_SAMPLE_COUNT_ADDR) & ADDRESS_MASK;
                 // Debugging (env FREY_SAMPLES_BY_DRAWS): the draw-count approximation even with a
                 // renderer, so every query that drew something reads as visible
-                let by_draws = std::env::var("FREY_SAMPLES_BY_DRAWS").is_ok();
+                static BY_DRAWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let by_draws = *BY_DRAWS
+                    .get_or_init(|| std::env::var("FREY_SAMPLES_BY_DRAWS").is_ok());
                 if let Some(renderer) = self.renderer.as_mut().filter(|_| !by_draws) {
                     if renderer.sample_count(bus, address) {
                         self.payload = payload;
@@ -776,16 +844,22 @@ impl CommandProcessor {
             }
             LOAD_CONSTANT_CONTEXT => self.warn("pm4: LOAD_CONSTANT_CONTEXT not implemented"),
             SET_SHADER_CONSTANTS => {
-                let (address, target, count) =
-                    (p(0, &payload) & ADDRESS_MASK, p(1, &payload), p(2, &payload));
+                let (address, target, count) = (
+                    p(0, &payload) & ADDRESS_MASK,
+                    p(1, &payload),
+                    p(2, &payload),
+                );
                 let kind = (target >> CONSTANT_TYPE_SHIFT) as usize;
                 match CONSTANT_BASES.get(kind) {
                     Some(base) => {
                         let first = base + (target & CONSTANT_OFFSET_MASK);
-                        let values: Vec<u32> =
-                            (0..count).map(|word| bus.read_physical(address + 4 * word)).collect();
+                        let mut values = std::mem::take(&mut self.constants_scratch);
+                        values.clear();
+                        values.extend((0..count).map(|word| bus.read_physical(address + 4 * word)));
                         // Debugging (env FREY_TRACE_REGISTER): where in memory that register came from
-                        if let Some(register) = trace_register().filter(|&r| r >= first && r < first + count) {
+                        if let Some(register) =
+                            trace_register().filter(|&r| r >= first && r < first + count)
+                        {
                             eprintln!(
                                 "trace register {register:04X} = {:08X} (SET_SHADER_CONSTANTS from {:08X} x{count}) draws {}",
                                 values[(register - first) as usize],
@@ -794,6 +868,7 @@ impl CommandProcessor {
                             );
                         }
                         self.write_registers(bus, first, &values, false);
+                        self.constants_scratch = values;
                     }
                     None => self.warn(format!("pm4: SET_SHADER_CONSTANTS type {kind}")),
                 }
@@ -804,7 +879,9 @@ impl CommandProcessor {
             SET_BIN_SELECT => {
                 self.bin_select = BinRegister(p(0, &payload) as u64 | (p(1, &payload) as u64) << 32)
             }
-            SET_BIN_MASK_LO => self.bin_mask.0 = (self.bin_mask.0 & !LOW_WORD) | p(0, &payload) as u64,
+            SET_BIN_MASK_LO => {
+                self.bin_mask.0 = (self.bin_mask.0 & !LOW_WORD) | p(0, &payload) as u64
+            }
             SET_BIN_MASK_HI => {
                 self.bin_mask.0 = (self.bin_mask.0 & LOW_WORD) | (p(0, &payload) as u64) << 32
             }
@@ -830,17 +907,29 @@ impl CommandProcessor {
                 let same = current.len() == size as usize
                     && size > 0
                     && match bus.physical_bytes(address, 4 * size as usize) {
-                        Some(bytes) => bytes
-                            .chunks_exact(4)
-                            .zip(current)
-                            .all(|(word, &known)| u32::from_be_bytes(word.try_into().expect("4 bytes")) == known),
-                        None => (0..size).all(|i| bus.read_physical(address + 4 * i) == current[i as usize]),
+                        Some(bytes) => {
+                            bytes
+                                .chunks_exact(4)
+                                .zip(current.iter())
+                                .all(|(word, &known)| {
+                                    u32::from_be_bytes(word.try_into().expect("4 bytes")) == known
+                                })
+                        }
+                        None => (0..size)
+                            .all(|i| bus.read_physical(address + 4 * i) == current[i as usize]),
                     };
-                if !same {
+                let known = !same
+                    && matches!(kind, SHADER_VERTEX | SHADER_PIXEL)
+                    && self.load_known_shader(bus, kind, address, size);
+                if !same && !known {
                     let words: Vec<u32> = (0..size)
                         .map(|i| bus.read_physical(address + 4 * i))
                         .collect();
                     self.store_shader(kind, words);
+                    self.remember_shader(bus, kind, address, size);
+                    let hash = if kind == SHADER_PIXEL { self.pixel_shader_hash } else { self.vertex_shader_hash };
+                    let current = if kind == SHADER_PIXEL { &self.pixel_shader } else { &self.vertex_shader };
+                    crate::shader_early::note_load(self.frames as u64, address, size, hash, kind == SHADER_PIXEL, current);
                 }
             }
             IM_LOAD_IMMEDIATE => {
@@ -869,8 +958,10 @@ impl CommandProcessor {
                 const LOGGED_UNKNOWN: u32 = 40;
                 static LOG_UNKNOWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                let log = *LOG_UNKNOWN.get_or_init(|| std::env::var("FREY_LOG_UNKNOWN_PM4").is_ok());
-                if log && LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < LOGGED_UNKNOWN {
+                let log =
+                    *LOG_UNKNOWN.get_or_init(|| std::env::var("FREY_LOG_UNKNOWN_PM4").is_ok());
+                if log && LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < LOGGED_UNKNOWN
+                {
                     eprintln!("pm4 {other:#04x} payload {:08X?}", payload);
                 }
                 self.warn(unknown_opcode_warning(other))
@@ -942,7 +1033,11 @@ impl CommandProcessor {
             .filter_map(|slot| {
                 let base = VERTEX_FETCH_CONSTANTS + 6 * slot;
                 (r.get(base) & 3 == 2).then(|| {
-                    format!("t{slot} {:08X} {:08X}", r.get(base + 1) & !0xFFF, r.get(base + 2))
+                    format!(
+                        "t{slot} {:08X} {:08X}",
+                        r.get(base + 1) & !0xFFF,
+                        r.get(base + 2)
+                    )
                 })
             })
             .collect();
@@ -983,11 +1078,11 @@ impl CommandProcessor {
     fn store_shader(&mut self, kind: u32, words: Vec<u32>) {
         // The same shader again (titles load it before each draw that uses it): nothing to hash
         let current = match kind {
-            SHADER_VERTEX => &self.vertex_shader,
-            SHADER_PIXEL => &self.pixel_shader,
-            _ => &Vec::new(),
+            SHADER_VERTEX => self.vertex_shader.as_slice(),
+            SHADER_PIXEL => self.pixel_shader.as_slice(),
+            _ => &[],
         };
-        if !words.is_empty() && *current == words {
+        if !words.is_empty() && current == words.as_slice() {
             return;
         }
         let hash = match self.shader_names.get(words.as_slice()) {
@@ -1004,10 +1099,50 @@ impl CommandProcessor {
                 .or_insert_with(|| (kind == SHADER_PIXEL, words.clone()));
         }
         match kind {
-            SHADER_VERTEX => (self.vertex_shader, self.vertex_shader_hash) = (words, hash),
-            SHADER_PIXEL => (self.pixel_shader, self.pixel_shader_hash) = (words, hash),
+            SHADER_VERTEX => (self.vertex_shader, self.vertex_shader_hash) = (words.into(), hash),
+            SHADER_PIXEL => (self.pixel_shader, self.pixel_shader_hash) = (words.into(), hash),
             other => self.warn(format!("pm4: IM_LOAD shader type {other}")),
         }
+    }
+
+    /// Makes the shader loaded from (`address`, `size`) before the current one of `kind`, if
+    /// memory still holds the bytes it was made from; false when it is not known
+    fn load_known_shader(
+        &mut self,
+        bus: &mut dyn GpuBus,
+        kind: u32,
+        address: u32,
+        size: u32,
+    ) -> bool {
+        let Some((bytes, words, hash)) = self.shaders_at.get(&(kind, address, size)) else {
+            return false;
+        };
+        if bus.physical_bytes(address, 4 * size as usize) != Some(bytes.as_slice()) {
+            return false;
+        }
+        match kind {
+            SHADER_VERTEX => (self.vertex_shader, self.vertex_shader_hash) = (words.clone(), *hash),
+            _ => (self.pixel_shader, self.pixel_shader_hash) = (words.clone(), *hash),
+        }
+        true
+    }
+
+    /// Remembers the current shader of `kind` as what (`address`, `size`) holds
+    /// (`load_known_shader`)
+    fn remember_shader(&mut self, bus: &mut dyn GpuBus, kind: u32, address: u32, size: u32) {
+        let (words, hash) = match kind {
+            SHADER_VERTEX => (&self.vertex_shader, self.vertex_shader_hash),
+            SHADER_PIXEL => (&self.pixel_shader, self.pixel_shader_hash),
+            _ => return,
+        };
+        let Some(bytes) = bus.physical_bytes(address, 4 * size as usize) else {
+            return;
+        };
+        if self.shaders_at.len() >= KNOWN_SHADER_PLACES {
+            self.shaders_at.clear();
+        }
+        self.shaders_at
+            .insert((kind, address, size), (bytes.to_vec(), words.clone(), hash));
     }
 
     pub fn take_interrupts(&mut self) -> Vec<u32> {
@@ -1270,14 +1405,16 @@ struct ObjectSeen {
 #[derive(Default)]
 struct ObjectLog {
     lines: Option<Option<usize>>,
-    now: std::collections::HashMap<ObjectKey, ObjectSeen>,
-    before: std::collections::HashMap<ObjectKey, ObjectSeen>,
+    now: crate::fast_hash::FastMap<ObjectKey, ObjectSeen>,
+    before: crate::fast_hash::FastMap<ObjectKey, ObjectSeen>,
 }
 
 impl ObjectLog {
     fn enabled(&mut self) -> bool {
         let lines = *self.lines.get_or_insert_with(|| {
-            std::env::var("FREY_LOG_OBJECTS").ok().map(|text| text.parse().unwrap_or(8))
+            std::env::var("FREY_LOG_OBJECTS")
+                .ok()
+                .map(|text| text.parse().unwrap_or(8))
         });
         lines.is_some()
     }
@@ -1289,11 +1426,24 @@ impl ObjectLog {
         let describe = |key: &ObjectKey, seen: &ObjectSeen| {
             format!(
                 "vs {:08x} ps {:08x} packet {:08X?} ran {} skipped {} bin mask {:016X}",
-                key.vertex >> 32, key.pixel >> 32, key.packet, seen.ran, seen.skipped, seen.bin_mask
+                key.vertex >> 32,
+                key.pixel >> 32,
+                key.packet,
+                seen.ran,
+                seen.skipped,
+                seen.bin_mask
             )
         };
-        let gone: Vec<_> = self.before.iter().filter(|(key, _)| !self.now.contains_key(key)).collect();
-        let new: Vec<_> = self.now.iter().filter(|(key, _)| !self.before.contains_key(key)).collect();
+        let gone: Vec<_> = self
+            .before
+            .iter()
+            .filter(|(key, _)| !self.now.contains_key(key))
+            .collect();
+        let new: Vec<_> = self
+            .now
+            .iter()
+            .filter(|(key, _)| !self.before.contains_key(key))
+            .collect();
         let unran: Vec<_> = self.now.iter().filter(|(_, seen)| seen.ran == 0).collect();
         // Ran last frame, skipped in every band now
         let dropped: Vec<_> = unran
@@ -1305,18 +1455,27 @@ impl ObjectLog {
             self.now.len(), new.len(), gone.len(), unran.len(), dropped.len()
         );
         // Draws per shader pair whose count changed: a group of objects coming and going
-        let pairs = |map: &std::collections::HashMap<ObjectKey, ObjectSeen>| {
+        let pairs = |map: &crate::fast_hash::FastMap<ObjectKey, ObjectSeen>| {
             let mut counts: std::collections::BTreeMap<(u64, u64), u32> = Default::default();
             for (key, seen) in map.iter().filter(|(_, seen)| seen.ran > 0) {
                 let _ = seen;
-                *counts.entry((key.vertex >> 32, key.pixel >> 32)).or_default() += 1;
+                *counts
+                    .entry((key.vertex >> 32, key.pixel >> 32))
+                    .or_default() += 1;
             }
             counts
         };
         let (now_pairs, before_pairs) = (pairs(&self.now), pairs(&self.before));
         let mut changed = Vec::new();
-        for pair in now_pairs.keys().chain(before_pairs.keys()).collect::<std::collections::BTreeSet<_>>() {
-            let (a, b) = (before_pairs.get(pair).copied().unwrap_or(0), now_pairs.get(pair).copied().unwrap_or(0));
+        for pair in now_pairs
+            .keys()
+            .chain(before_pairs.keys())
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            let (a, b) = (
+                before_pairs.get(pair).copied().unwrap_or(0),
+                now_pairs.get(pair).copied().unwrap_or(0),
+            );
             if a != b {
                 changed.push(format!("{:08x}/{:08x} {a}->{b}", pair.0, pair.1));
             }

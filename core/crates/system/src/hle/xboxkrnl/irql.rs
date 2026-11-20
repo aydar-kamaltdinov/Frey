@@ -30,11 +30,18 @@ impl Call<'_> {
     /// Compare-exchange, as workers take spin locks without the kernel's lock
     /// (`system::fast_calls`).
     fn take_spin_lock(&mut self, lock: u32) -> Result<bool, Failure> {
-        Ok(crate::system::fast_calls::take_spin_lock(self.state, self.memory, lock)?)
+        Ok(crate::system::fast_calls::take_spin_lock(
+            self.state,
+            self.memory,
+            lock,
+        )?)
     }
 
     fn release_spin_lock(&mut self, lock: u32) -> Result<(), Failure> {
-        Ok(crate::system::fast_calls::release_spin_lock(self.memory, lock)?)
+        Ok(crate::system::fast_calls::release_spin_lock(
+            self.memory,
+            lock,
+        )?)
     }
 }
 

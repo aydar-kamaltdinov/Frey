@@ -59,12 +59,21 @@ pub enum Exit {
     /// system ends the thread's quantum (on the console the other hardware thread of the core
     /// gets the cycles). Architecturally a no-op: `pc` already points past it.
     Yield,
+    /// `sc` the run's call hook made (`jit::CallAnswer`) and that ends the thread's quantum:
+    /// `poll` when it waits for the display (a poll), else a plain end. `pc` is where the hook
+    /// left it (past the `sc`, or at it to make the call again)
+    CallHandled {
+        poll: bool,
+    },
 }
 
 impl Exit {
     /// The instruction completed and `pc` points past it (it counts as retired).
     pub fn after_instruction(&self) -> bool {
-        matches!(self, Exit::SystemCall { .. } | Exit::Yield)
+        matches!(
+            self,
+            Exit::SystemCall { .. } | Exit::Yield | Exit::CallHandled { .. }
+        )
     }
 }
 

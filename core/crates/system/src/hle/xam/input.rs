@@ -123,7 +123,8 @@ pub fn xam_voice_create(call: &mut Call) -> Result<Outcome, Failure> {
 /// with "device not connected" (Forza Horizon 2 sets a tilt callback at start and ignores the
 /// result, 82C71C98)
 pub fn xam_nui_unavailable(call: &mut Call) -> Result<Outcome, Failure> {
-    call.kernel.note_once("XamNui*: no Kinect, calls fail (device not connected)");
+    call.kernel
+        .note_once("XamNui*: no Kinect, calls fail (device not connected)");
     Ok(Outcome::Return(VOICE_NO_DEVICE))
 }
 
@@ -134,7 +135,22 @@ const NUI_STATUS_BYTES: u32 = 0x10;
 /// XamNuiGetDeviceStatus(status*): no Kinect is attached (a zeroed status)
 pub fn xam_nui_get_device_status(call: &mut Call) -> Result<Outcome, Failure> {
     let status = call.argument_u32(0);
-    call.memory.write_bytes(status, &[0; NUI_STATUS_BYTES as usize])?;
-    call.kernel.note_once("XamNuiGetDeviceStatus: no Kinect (zeroed status)");
+    call.memory
+        .write_bytes(status, &[0; NUI_STATUS_BYTES as usize])?;
+    call.kernel
+        .note_once("XamNuiGetDeviceStatus: no Kinect (zeroed status)");
+    Ok(Outcome::Return(0))
+}
+
+/// XamVoiceHeadsetPresent(voice) → FALSE: no headset
+pub fn xam_voice_headset_present(_call: &mut Call) -> Result<Outcome, Failure> {
+    Ok(Outcome::Return(0))
+}
+
+/// XamVoiceClose(voice) / XamVoiceSubmitPacket(voice, ...): no voice object is ever made
+/// (`xam_voice_create` fails), nothing to close or send → 0
+pub fn xam_voice_nothing(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel
+        .note_once("XamVoiceClose/XamVoiceSubmitPacket: no voice, nothing done");
     Ok(Outcome::Return(0))
 }

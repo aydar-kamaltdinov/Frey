@@ -9,7 +9,8 @@
 //! The context layout is not documented in a source we hold; every field we touch is kept here,
 //! on the host side.
 
-use std::collections::HashMap;
+use frey_gpu::fast_hash::FastMap as HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Size and alignment of one hardware context
 pub const CONTEXT_SIZE: u32 = 0x40;
@@ -72,7 +73,10 @@ impl XmaContext {
         let count = free.min(self.pending_blocks);
         let mut at = self.output_write_offset % blocks;
         for _ in 0..count {
-            silence.push((self.output_buffer + at * OUTPUT_BLOCK_BYTES, OUTPUT_BLOCK_BYTES));
+            silence.push((
+                self.output_buffer + at * OUTPUT_BLOCK_BYTES,
+                OUTPUT_BLOCK_BYTES,
+            ));
             at = (at + 1) % blocks;
         }
         self.pending_blocks -= count;
@@ -91,6 +95,31 @@ impl XmaContext {
 pub struct AudioOutput {
     samples: std::sync::Mutex<std::collections::VecDeque<i16>>,
     wanted: std::sync::atomic::AtomicBool,
+    counters: OutputCounters,
+}
+
+#[derive(Default)]
+struct OutputCounters {
+    produced: AtomicU64,
+    consumed: AtomicU64,
+    requested: AtomicU64,
+    silence_empty: AtomicU64,
+    silence_lock: AtomicU64,
+    overflow_discarded: AtomicU64,
+}
+
+/// Session totals in individual PCM16 samples (both stereo channels counted).
+/// Read without the queue lock; concurrent callbacks may advance between counter loads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AudioOutputStats {
+    /// Samples accepted from the guest while host output is wanted, including overflow.
+    pub produced: u64,
+    /// Queued samples supplied to the host, excluding inserted silence.
+    pub consumed: u64,
+    pub requested: u64,
+    pub silence_empty: u64,
+    pub silence_lock: u64,
+    pub overflow_discarded: u64,
 }
 
 /// Samples kept at most (both channels): 200 ms; older ones are dropped, so a stalled host
@@ -98,9 +127,21 @@ pub struct AudioOutput {
 const KEPT_SAMPLES: usize = 48_000 * 2 / 5;
 
 impl AudioOutput {
+    pub fn stats(&self) -> AudioOutputStats {
+        AudioOutputStats {
+            produced: self.counters.produced.load(Ordering::Relaxed),
+            consumed: self.counters.consumed.load(Ordering::Relaxed),
+            requested: self.counters.requested.load(Ordering::Relaxed),
+            silence_empty: self.counters.silence_empty.load(Ordering::Relaxed),
+            silence_lock: self.counters.silence_lock.load(Ordering::Relaxed),
+            overflow_discarded: self.counters.overflow_discarded.load(Ordering::Relaxed),
+        }
+    }
+
     /// Host side: whether an output stream takes the sound (nothing is kept otherwise).
     pub fn set_wanted(&self, wanted: bool) {
-        self.wanted.store(wanted, std::sync::atomic::Ordering::Relaxed);
+        self.wanted
+            .store(wanted, std::sync::atomic::Ordering::Relaxed);
         if !wanted {
             self.lock().clear();
         }
@@ -111,7 +152,9 @@ impl AudioOutput {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::VecDeque<i16>> {
-        self.samples.lock().unwrap_or_else(|poison| poison.into_inner())
+        self.samples
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     /// Guest side: interleaved stereo samples.
@@ -127,11 +170,21 @@ impl AudioOutput {
         let excess = queue.len().saturating_sub(KEPT_SAMPLES);
         let dropped = excess.next_multiple_of(2).min(queue.len());
         queue.drain(..dropped);
+        drop(queue);
+        self.counters
+            .produced
+            .fetch_add(mixed.len() as u64, Ordering::Relaxed);
+        self.counters
+            .overflow_discarded
+            .fetch_add(dropped as u64, Ordering::Relaxed);
     }
 
     /// Host side: fills `out` with the oldest samples, the rest with silence; returns how
     /// many there were.
     pub fn pull(&self, out: &mut [i16]) -> usize {
+        self.counters
+            .requested
+            .fetch_add(out.len() as u64, Ordering::Relaxed);
         // The audio callback never waits: while the guest side holds the lock (a copy) this
         // buffer is silence
         let mut queue = match self.samples.try_lock() {
@@ -139,6 +192,9 @@ impl AudioOutput {
             Err(std::sync::TryLockError::Poisoned(poison)) => poison.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
                 out.fill(0);
+                self.counters
+                    .silence_lock
+                    .fetch_add(out.len() as u64, Ordering::Relaxed);
                 return 0;
             }
         };
@@ -147,7 +203,99 @@ impl AudioOutput {
             *slot = sample;
         }
         out[count..].fill(0);
+        drop(queue);
+        self.counters
+            .consumed
+            .fetch_add(count as u64, Ordering::Relaxed);
+        self.counters
+            .silence_empty
+            .fetch_add((out.len() - count) as u64, Ordering::Relaxed);
         count
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    #[test]
+    fn empty_and_partial_pulls_count_only_inserted_silence() {
+        let output = AudioOutput::default();
+        output.set_wanted(true);
+        let mut samples = [99; 6];
+        assert_eq!(output.pull(&mut samples), 0);
+        assert_eq!(samples, [0; 6]);
+        output.push([11, 12, 13, 14]);
+        assert_eq!(output.pull(&mut samples), 4);
+        assert_eq!(samples, [11, 12, 13, 14, 0, 0]);
+        assert_eq!(
+            output.stats(),
+            AudioOutputStats {
+                produced: 4,
+                consumed: 4,
+                requested: 12,
+                silence_empty: 8,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn contended_pull_does_not_wait_or_consume_queued_samples() {
+        let output = AudioOutput::default();
+        output.set_wanted(true);
+        output.push([11, 12]);
+        let queue = output.lock();
+        let mut samples = [99; 4];
+        assert_eq!(output.pull(&mut samples), 0);
+        assert_eq!(samples, [0; 4]);
+        // Statistics remain readable while the queue lock is held too.
+        assert_eq!(
+            output.stats(),
+            AudioOutputStats {
+                produced: 2,
+                requested: 4,
+                silence_lock: 4,
+                ..Default::default()
+            }
+        );
+        drop(queue);
+        assert_eq!(output.pull(&mut samples), 2);
+        assert_eq!(samples, [11, 12, 0, 0]);
+        assert_eq!(
+            output.stats(),
+            AudioOutputStats {
+                produced: 2,
+                consumed: 2,
+                requested: 8,
+                silence_empty: 2,
+                silence_lock: 4,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn overflow_discards_oldest_samples_and_keeps_the_existing_capacity() {
+        let output = AudioOutput::default();
+        output.set_wanted(true);
+        output.push((0..KEPT_SAMPLES + 6).map(|sample| sample as i16));
+        let mut samples = vec![0; KEPT_SAMPLES];
+        assert_eq!(output.pull(&mut samples), KEPT_SAMPLES);
+        assert!(samples
+            .iter()
+            .copied()
+            .eq((6..KEPT_SAMPLES + 6).map(|sample| sample as i16)));
+        assert_eq!(
+            output.stats(),
+            AudioOutputStats {
+                produced: (KEPT_SAMPLES + 6) as u64,
+                consumed: KEPT_SAMPLES as u64,
+                requested: KEPT_SAMPLES as u64,
+                overflow_discarded: 6,
+                ..Default::default()
+            }
+        );
     }
 }
 

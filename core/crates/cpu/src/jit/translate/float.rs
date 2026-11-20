@@ -24,6 +24,8 @@ const QUIET_NAN: u64 = 1 << 51;
 const FPCC_SHIFT: u32 = 12;
 /// fctiw of a NaN: the most negative word
 const WORD_NAN_RESULT: u64 = 0x8000_0000;
+/// What fctid and fctidz give for a NaN (the interpreter's `to_doubleword`)
+const DOUBLEWORD_NAN_RESULT: u64 = 0x8000_0000_0000_0000;
 
 fn fpscr() -> u32 {
     offset_of!(ThreadState, fpscr) as u32
@@ -139,6 +141,18 @@ impl Emitter<'_> {
             return true;
         }
         match mnemonic {
+            "fsel" => {
+                // frA >= 0 selects frC, otherwise frB (including unordered). GE is false
+                // for FCMP's NaN flags; both signed zeroes compare equal. Select raw bits
+                // so a chosen signaling NaN keeps its payload and is not quieted.
+                self.load_fpr(FIRST, ra(word));
+                self.emit(arm64::fmov_general_to_double(SECOND, arm64::ZR));
+                self.emit(arm64::fcmp(FIRST, SECOND));
+                self.emit(arm64::ldr_x(A, STATE, fpr(rc(word))));
+                self.emit(arm64::ldr_x(B, STATE, fpr(rb(word))));
+                self.emit(arm64::csel(true, A, A, B, cond::GE));
+                self.emit(arm64::str_x(A, STATE, fpr(rt(word))));
+            }
             "fnmadd" | "fnmadds" | "fnmsub" | "fnmsubs" => {
                 // -(frA × frC ± frB) with NaN priority frA, frB, frC; a NaN result keeps its
                 // sign (interpreter `negate_unless_nan`)
@@ -203,6 +217,22 @@ impl Emitter<'_> {
                 self.asm.load_constant(false, B, WORD_NAN_RESULT);
                 self.emit(arm64::fcmp(FIRST, FIRST));
                 self.emit(arm64::csel(false, A, B, A, cond::VS));
+                self.emit(arm64::str_x(A, STATE, fpr(rt(word))));
+            }
+            "fctid" | "fctidz" => {
+                // Saturated; NaN gives the most negative doubleword (the host's conversion
+                // gives 0). fctid rounds by FPSCR[RN]: translated code only runs with RN
+                // round to nearest (`interpreted_mode`), ties to even as FCVTNS. Forza Horizon
+                // 2 converts 2.3 million values a second this way
+                self.load_fpr(FIRST, rb(word));
+                self.emit(if mnemonic == "fctid" {
+                    arm64::fcvtns_doubleword(A, FIRST)
+                } else {
+                    arm64::fcvtzs_doubleword(A, FIRST)
+                });
+                self.asm.load_constant(true, B, DOUBLEWORD_NAN_RESULT);
+                self.emit(arm64::fcmp(FIRST, FIRST));
+                self.emit(arm64::csel(true, A, B, A, cond::VS));
                 self.emit(arm64::str_x(A, STATE, fpr(rt(word))));
             }
             "fcmpu" | "fcmpo" => {

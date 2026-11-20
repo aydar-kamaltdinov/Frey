@@ -50,7 +50,15 @@ const MAX_FRAMES_BEHIND: u64 = 8;
 /// clock, which its movie player follows, ran slow).
 pub fn wait_for_frame(call: &mut Call) -> Result<Outcome, Failure> {
     dump_xma_contexts(call)?;
-    call.kernel.xma_decoder.run(call.memory)?;
+    // The workers decode before they take the kernel's lock (`decode_frame_ahead`): FFmpeg's
+    // work for every playing voice held it 0.3 ms, 187 times a second
+    if !std::mem::take(&mut call.kernel.xma_decoded_ahead) {
+        let decoder = call.kernel.xma_decoder.clone();
+        decoder
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .run(call.memory)?;
+    }
     let now = call.kernel.clock.system_time();
     let client = call.state.gpr[CLIENT_REGISTER] as u32;
     let previous = call.kernel.audio.frame_deadlines.get(&client).copied();
@@ -65,6 +73,12 @@ pub fn wait_for_frame(call: &mut Call) -> Result<Outcome, Failure> {
         kind: WaitKind::Delay,
         deadline: Some(deadline),
     }))
+}
+
+/// Whether `function` is the audio driver's frame call (`wait_for_frame`): its decoding may
+/// be done ahead, outside the kernel's lock
+pub fn is_frame_call(function: crate::hle::Function) -> bool {
+    function as usize == wait_for_frame as crate::hle::Function as usize
 }
 
 /// XAudioRegisterRenderDriverClient(XAUDIO_CALLBACK*, PVOID* driver)
@@ -100,9 +114,9 @@ pub fn x_audio_register_render_driver_client(call: &mut Call) -> Result<Outcome,
     thread.state.gpr[CLIENT_REGISTER] = client as u64;
     let driver = DRIVER_HANDLE_BASE + thread.block.id;
     call.kernel.audio.render_clients.insert(driver, index);
-    call.kernel
-        .log
-        .push(format!("audio client {driver:08X}: callback {function:08X} context {context:08X}"));
+    call.kernel.log.push(format!(
+        "audio client {driver:08X}: callback {function:08X} context {context:08X}"
+    ));
     call.memory.write_u32(driver_out, driver)?;
     Ok(Outcome::Return(status::SUCCESS as u64))
 }
@@ -143,24 +157,37 @@ pub fn x_audio_submit_render_driver_frame(call: &mut Call) -> Result<Outcome, Fa
         return Ok(Outcome::Return(status::SUCCESS as u64));
     }
     let samples = call.argument_u32(1);
+    const FRAME_BYTES: usize = FRAME_CHANNELS as usize * FRAME_SAMPLES as usize * 4;
+    let mut raw = [0u8; FRAME_BYTES];
+    call.memory.read(samples, &mut raw)?;
     let mut frame = [[0f32; FRAME_SAMPLES as usize]; FRAME_CHANNELS as usize];
     for (channel, values) in frame.iter_mut().enumerate() {
+        let offset = channel * FRAME_SAMPLES as usize * 4;
         for (index, value) in values.iter_mut().enumerate() {
-            let address = samples + 4 * (channel as u32 * FRAME_SAMPLES + index as u32);
-            *value = f32::from_bits(call.memory.read_u32(address)?);
+            let at = offset + index * 4;
+            *value = f32::from_be_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]);
         }
     }
     if let Some(path) = dump {
-        let bytes: Vec<u8> = frame.iter().flatten().flat_map(|v| v.to_bits().to_be_bytes()).collect();
+        let bytes: Vec<u8> = frame
+            .iter()
+            .flatten()
+            .flat_map(|v| v.to_bits().to_be_bytes())
+            .collect();
         use std::io::Write;
-        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
             let _ = file.write_all(&bytes);
         }
     }
     let pcm = |value: f32| (value.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
     output.push((0..FRAME_SAMPLES as usize).flat_map(|i| {
         let center = frame[CHANNEL_CENTER][i] * SIDE_MIX;
-        let left = frame[CHANNEL_FRONT_LEFT][i] + center + frame[CHANNEL_SURROUND_LEFT][i] * SIDE_MIX;
+        let left =
+            frame[CHANNEL_FRONT_LEFT][i] + center + frame[CHANNEL_SURROUND_LEFT][i] * SIDE_MIX;
         let right =
             frame[CHANNEL_FRONT_RIGHT][i] + center + frame[CHANNEL_SURROUND_RIGHT][i] * SIDE_MIX;
         [pcm(left), pcm(right)]
@@ -211,8 +238,11 @@ pub fn x_audio_get_speaker_config(call: &mut Call) -> Result<Outcome, Failure> {
 fn dump_xma_contexts(call: &mut Call) -> Result<(), Failure> {
     static EVERY: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let Some(every) = *EVERY.get_or_init(|| std::env::var("FREY_XMA_DUMP").ok().and_then(|t| t.parse().ok()))
-    else {
+    let Some(every) = *EVERY.get_or_init(|| {
+        std::env::var("FREY_XMA_DUMP")
+            .ok()
+            .and_then(|t| t.parse().ok())
+    }) else {
         return Ok(());
     };
     let frame = FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

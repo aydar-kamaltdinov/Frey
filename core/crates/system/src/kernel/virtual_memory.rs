@@ -117,9 +117,12 @@ impl VirtualMemory {
     }
 
     fn overlaps(&self, base: u32, end: u32) -> bool {
+        // Regions are disjoint and sorted by start: only the last region starting before `end`
+        // can reach past `base`.
         self.regions
-            .iter()
-            .any(|(&start, region)| start < end && base < start + region.size)
+            .range(..end)
+            .next_back()
+            .is_some_and(|(&start, region)| base < start + region.size)
     }
 
     fn find_from_bottom(&self, low: u32, high: u32, size: u32) -> Option<u32> {

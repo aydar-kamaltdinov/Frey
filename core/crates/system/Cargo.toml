@@ -13,3 +13,6 @@ frey-xma = { path = "../xma" }
 lzxd = "0.2"
 sha1 = { version = "0.10", default-features = false, features = ["compress"] }
 sha2 = { version = "0.10", default-features = false, features = ["compress"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

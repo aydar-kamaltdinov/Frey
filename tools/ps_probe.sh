@@ -6,7 +6,7 @@
 rec=$1; hash=$2; x=$3; y=$4; at=$5; shift 5
 for w in "$@"; do
   printf "%-6s @%s: " $w $at
-  FREY_PS_SHOW=$w FREY_PS_SHOW_AT=$at FREY_PS_SHOW_BITS=1 FREY_PS_SHOW_HASH=$hash FREY_PIXEL_HISTORY=$x,$y ~/Documents/claude/frey/core/target/release/frey-replay $rec /dev/null 2>&1 | grep -a "ps $hash" | sed -E 's/^pixel draw ([0-9]+).*]: /\1 /' | python3 -c "
+  FREY_PS_SHOW=$w FREY_PS_SHOW_AT=$at FREY_PS_SHOW_BITS=1 FREY_PS_SHOW_HASH=$hash FREY_PIXEL_HISTORY=$x,$y ~/Documents/claude/frey-target/cargo/release/frey-replay $rec /dev/null 2>&1 | grep -a "ps $hash" | sed -E 's/^pixel draw ([0-9]+).*]: /\1 /' | python3 -c "
 import sys,struct
 for l in sys.stdin:
     t=l.split(); print('d'+t[0]+'=', end='')

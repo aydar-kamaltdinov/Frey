@@ -64,6 +64,8 @@ pub struct Session {
     last_report: Option<(u64, Duration, frey_gpu::fast_hash::FastMap<u32, u64>, u64)>,
     /// The per-window lines so far (the newest `HISTORY_LINES`), oldest first
     history: std::collections::VecDeque<String>,
+    /// Device temperatures and clocks added to each history line
+    heat: frey_system::device_heat::DeviceHeat,
 }
 
 /// Shown frames kept until the display (which queues up to 3) has surely let go of them
@@ -76,7 +78,8 @@ const BLACK_GRID: usize = 16;
 const BLACK_LEVEL: u8 = 8;
 
 /// Window lines kept in the report (about two minutes at one report a second)
-const HISTORY_LINES: usize = 120;
+/// 20 minutes of one-second lines: a whole run, so heat and throttling over time stay visible
+const HISTORY_LINES: usize = 1200;
 
 fn load(path: &Path) -> Result<(Xex, Option<Arc<dyn Volume>>), String> {
     let error = |e: frey_formats::Error| e.to_string();
@@ -156,6 +159,7 @@ impl Session {
             running_time: Duration::ZERO,
             last_report: None,
             history: Default::default(),
+            heat: frey_system::device_heat::DeviceHeat::find(),
         })
     }
 
@@ -446,6 +450,7 @@ impl Session {
                 self.frames_shown,
                 graphics.frames() as f64 / seconds
             ),
+            frey_system::system::display_sync::summary(),
             format!(
                 "cpu: {} instructions in {:.1} s ({:.0} M/s)",
                 self.system.retired_instructions,
@@ -508,12 +513,13 @@ impl Session {
             // What the CPU thread did not spend running guest threads: idle waits, scheduling
             let guest: f64 = shares.iter().map(|(_, share)| share).sum();
             self.history.push_back(format!(
-                "{:>6.1} s: {:>5.1} frames/s; GPU commands+renderer {:.0}%; CPU thread not in guest code {:.0}%; host time by guest thread (incl. renderer): {}",
+                "{:>6.1} s: {:>5.1} frames/s; GPU commands+renderer {:.0}%; CPU thread not in guest code {:.0}%; host time by guest thread (incl. renderer): {}; {}",
                 self.running_time.as_secs_f64(),
                 (graphics.frames() - frames) as f64 / window,
                 graphics_share * 100.0,
                 (1.0 - guest).max(0.0) * 100.0,
-                listed.join(", ")
+                listed.join(", "),
+                self.heat.sample()
             ));
         }
         let workers = &self.system.worker_time;

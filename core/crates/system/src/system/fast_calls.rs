@@ -71,6 +71,7 @@ pub(super) enum FastCall {
     UserXuid,
     NotifyGetNext,
     PerformanceFrequency,
+    QuerySystemTime,
     CurrentProcessType,
     TlsGetValue,
     WaitForMutant,
@@ -98,6 +99,7 @@ impl FastCall {
             "XamUserGetXUID" => Self::UserXuid,
             "XNotifyGetNext" => Self::NotifyGetNext,
             "KeQueryPerformanceFrequency" => Self::PerformanceFrequency,
+            "KeQuerySystemTime" => Self::QuerySystemTime,
             "KeGetCurrentProcessType" => Self::CurrentProcessType,
             "KeTlsGetValue" => Self::TlsGetValue,
             "NtWaitForSingleObjectEx" => Self::WaitForMutant,
@@ -122,6 +124,7 @@ pub(super) struct FastCalls {
     sites: AddressMap<(FastCall, usize)>,
     slots: usize,
     tls: TlsSlots,
+    clock: crate::kernel::time::ClockView,
     /// Exports of the modules loaded when the run began, by (handle, ordinal): Forza Horizon 2
     /// asks for one on every look for a video frame, tens of thousands of times a second
     exports: HashMap<(u32, u32), u32>,
@@ -155,6 +158,7 @@ impl FastCalls {
             sites: AddressMap::default(),
             slots: 0,
             tls: system.kernel.tls.allocation_view(),
+            clock: system.kernel.clock.view(),
             exports: HashMap::default(),
             xuids: [None; USERS],
             notifications_pending: false,
@@ -305,6 +309,11 @@ fn run(
         // Both answers are properties of the emulated console/title, not the clock or
         // scheduler. Taking the kernel lock cannot make either answer more current.
         FastCall::PerformanceFrequency => crate::kernel::time::TIME_BASE_FREQUENCY,
+        FastCall::QuerySystemTime => {
+            let out = argument(0) as u32;
+            memory.write_u64(out, answers.clock.system_time())?;
+            0
+        }
         FastCall::CurrentProcessType => crate::hle::PROCESS_TYPE_TITLE,
         FastCall::TlsGetValue => {
             let slot = argument(0) as u32;
@@ -568,6 +577,7 @@ mod tests {
             sites: Default::default(),
             slots: 0,
             tls: Default::default(),
+            clock: Default::default(),
             exports: HashMap::default(),
             xuids: [None; USERS],
             notifications_pending: false,
@@ -629,6 +639,7 @@ mod tests {
             sites: Default::default(),
             slots: 1,
             tls: Default::default(),
+            clock: Default::default(),
             exports: HashMap::default(),
             xuids: [None; USERS],
             notifications_pending: false,
@@ -686,6 +697,7 @@ mod tests {
             sites: Default::default(),
             slots: 0,
             tls: tls.allocation_view(),
+            clock: Default::default(),
             exports: HashMap::default(),
             xuids: [None; USERS],
             notifications_pending: false,
@@ -740,6 +752,7 @@ mod tests {
             sites: Default::default(),
             slots: 0,
             tls: Default::default(),
+            clock: Default::default(),
             exports: HashMap::default(),
             xuids: [None; USERS],
             notifications_pending: false,

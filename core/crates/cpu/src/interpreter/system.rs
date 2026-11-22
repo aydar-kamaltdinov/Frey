@@ -136,10 +136,11 @@ pub fn storage_barrier<M: Memory>(_core: &mut Core<M>, _word: u32) -> ExecResult
 }
 
 fn zero_block<M: Memory>(core: &mut Core<M>, word: u32, size: u32) -> ExecResult {
+    const ZERO_LINE: [u8; DCBZ128_BYTES as usize] = [0; DCBZ128_BYTES as usize];
     let address =
         core.effective_address(core.gpr_or_zero(ra(word)).wrapping_add(core.gpr(rb(word))));
     let start = address & !(size - 1);
-    core.memory.write(start, &vec![0; size as usize])?;
+    core.memory.write(start, &ZERO_LINE[..size as usize])?;
     Ok(Flow::Next)
 }
 

@@ -43,7 +43,7 @@ const BATCH_CAPACITY: usize = 256;
 
 
 /// Upper bounds of the present-gap buckets (milliseconds); the last bucket is beyond them
-const GAP_BUCKETS_MS: [f64; 6] = [20.0, 40.0, 50.0, 70.0, 100.0, 200.0];
+const GAP_BUCKETS_MS: [f64; 8] = [20.0, 34.0, 40.0, 45.0, 50.0, 70.0, 100.0, 200.0];
 /// Longest present gaps kept for the report
 const LONGEST_GAPS: usize = 12;
 
@@ -59,8 +59,8 @@ pub(crate) struct DrawOp {
     pub layout: vk::PipelineLayout,
     /// Set 0 (constants, vertices) with dynamic offsets for binding 0 (vertex) and binding 5 (pixel)
     pub buffers: (vk::DescriptorSet, u32, u32),
-    /// Set `textures_index` (textures)
-    pub textures: vk::DescriptorSet,
+    /// Set `textures_index` (textures): a made set, or the views pushed at the draw
+    pub textures: DrawTextures,
     pub textures_index: u32,
     pub push: [u8; PUSH_BYTES],
     pub viewport: vk::Viewport,
@@ -70,6 +70,8 @@ pub(crate) struct DrawOp {
     /// Slope-scaled depth bias from PA_SU_POLY_OFFSET_FRONT/BACK_SCALE (constant offset is
     /// applied in depth units in the vertex shader)
     pub depth_bias_slope: f32,
+    /// The constant of the CONSTANT_* blend factors (RB_BLEND_RED..ALPHA)
+    pub blend_constants: [f32; 4],
     /// Culling, depth, stencil and topology set at the draw (`dynamic_state`; None: kept in
     /// the pipeline)
     pub raster: Option<crate::dynamic_state::Raster>,
@@ -89,6 +91,14 @@ pub(crate) struct DrawOp {
     pub index_count: u32,
 }
 
+/// A draw's texture set: one made and kept (`VulkanRenderer::make_set`), or its texture views
+/// and samplers pushed into the command buffer (`VK_KHR_push_descriptor`)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DrawTextures {
+    Set(vk::DescriptorSet),
+    Push([(vk::ImageView, vk::Sampler); crate::renderer::TEXTURE_SLOTS as usize]),
+}
+
 /// Bytes of a draw's push constants
 pub(crate) const PUSH_BYTES: usize = crate::interpreter::PUSH_BYTES as usize;
 
@@ -104,9 +114,12 @@ pub(crate) struct PresentOp {
 }
 
 enum Op {
-    /// Recording of `command` begins (its pool was reset)
-    Begin(vk::CommandBuffer),
+    /// Recording of `command` begins (its pool was reset); `early` goes before it in the
+    /// same submission (`Recorder::early_commands`)
+    Begin(vk::CommandBuffer, vk::CommandBuffer),
     Commands(Commands),
+    /// Commands for the early command buffer, submitted before the main one
+    Early(Commands),
     Draw(DrawOp),
     /// The command buffer ends and is submitted with `fence`; `number` is the submission's
     Submit {
@@ -134,6 +147,8 @@ struct Shared {
     /// (their fences can signal). A fence is waited for only after its submission (`submitted`):
     /// on Adreno a wait begun on a fence not yet submitted slept to its timeout
     submitted: Mutex<u64>,
+    /// `submitted` without the lock, for checks that do not wait (`Recorder::is_submitted`)
+    submitted_now: AtomicU64,
     submitted_changed: std::sync::Condvar,
     /// Fence waits that had to wait for their submission first: count, nanoseconds
     submission_waits: AtomicU64,
@@ -168,6 +183,7 @@ struct Shared {
 impl Shared {
     fn note_submitted(&self, number: u64) {
         *self.submitted.lock().unwrap_or_else(|p| p.into_inner()) = number + 1;
+        self.submitted_now.store(number + 1, Ordering::Release);
         self.submitted_changed.notify_all();
     }
 
@@ -254,10 +270,19 @@ impl Recorder {
         }
     }
 
-    pub(crate) fn begin(&mut self, command: vk::CommandBuffer) {
-        self.push(Op::Begin(command));
+    pub(crate) fn begin(&mut self, command: vk::CommandBuffer, early: vk::CommandBuffer) {
+        self.push(Op::Begin(command, early));
     }
 
+    /// Commands that run before everything recorded in this submission's main command buffer
+    /// (the early one, submitted first): work on images nothing in the submission used yet,
+    /// such as a new texture's upload, recorded without ending the open rendering pass
+    pub(crate) fn early_commands(
+        &mut self,
+        commands: impl FnOnce(&ash::Device, vk::CommandBuffer) + Send + 'static,
+    ) {
+        self.push(Op::Early(Box::new(commands)));
+    }
 
     /// Commands for the command buffer being recorded; they own what they use
     pub(crate) fn commands(
@@ -305,6 +330,13 @@ impl Recorder {
     /// Submissions before `number` finished on the GPU (their fences were waited for)
     pub(crate) fn retired(&self, number: u64) {
         self.shared.retired.store(number, Ordering::Release);
+    }
+
+    /// Whether submission `number` is on the queue: its fence may be queried from now on
+    /// (vkQueueSubmit uses the fence with external synchronization, so a status query while
+    /// the recording thread submits it is a race)
+    pub(crate) fn is_submitted(&self, number: u64) -> bool {
+        self.shared.submitted_now.load(Ordering::Acquire) > number
     }
 
     /// Returns once submission `number` is on the queue (its fence can signal) or the recording
@@ -360,6 +392,11 @@ impl Recorder {
     /// The recording thread's busy time so far (nanoseconds), for per-frame accounting
     pub(crate) fn busy_nanos(&self) -> u64 {
         self.shared.busy_nanos.load(Ordering::Relaxed)
+    }
+
+    /// Its waits for pipelines being made so far (nanoseconds), for per-frame accounting
+    pub(crate) fn pipeline_wait_nanos(&self) -> u64 {
+        self.shared.pipeline_wait_nanos.load(Ordering::Relaxed)
     }
 
     pub(crate) fn report(&self) -> String {
@@ -442,11 +479,12 @@ fn raise_priority() {
 struct Bound {
     pipeline: vk::Pipeline,
     buffers: (vk::DescriptorSet, u32, u32),
-    textures: vk::DescriptorSet,
+    textures: Option<DrawTextures>,
     viewport: [u32; 6],
     scissor: [i64; 4],
     stencil: Option<[u32; 2]>,
     depth_bias_slope: Option<u32>,
+    blend_constants: Option<[u32; 4]>,
     raster: Option<crate::dynamic_state::Raster>,
     blend: Option<crate::dynamic_state::Blend>,
     alpha_to_coverage: Option<bool>,
@@ -474,6 +512,10 @@ struct Side {
     shared: Arc<Shared>,
     /// The command buffer being recorded (null between a submission and the next begin)
     command: vk::CommandBuffer,
+    /// The early command buffer of this submission, and whether it was begun (its first
+    /// early commands begin it; submitted before `command`)
+    early: vk::CommandBuffer,
+    early_open: bool,
     bound: Bound,
     presenter: Option<Presenter>,
     /// The swapchain image the command buffer being recorded blits into
@@ -496,6 +538,8 @@ impl Side {
             eds3,
             shared,
             command: vk::CommandBuffer::null(),
+            early: vk::CommandBuffer::null(),
+            early_open: false,
             bound: Bound::default(),
             presenter: None,
             pending: None,
@@ -508,8 +552,8 @@ impl Side {
     fn run(&mut self, op: Op) {
         use crate::stall::Op as Doing;
         crate::stall::recorder_does(match &op {
-            Op::Begin(_) => Doing::Begin,
-            Op::Commands(_) => Doing::Commands,
+            Op::Begin(..) => Doing::Begin,
+            Op::Commands(_) | Op::Early(_) => Doing::Commands,
             Op::Draw(_) => Doing::Draw,
             Op::Submit { .. } => Doing::Submit,
             Op::Present(_) => Doing::Present,
@@ -517,7 +561,29 @@ impl Side {
             Op::Host(_) | Op::Sync(_) => Doing::Host,
         });
         match op {
-            Op::Begin(command) => self.begin(command),
+            Op::Begin(command, early) => {
+                self.early = early;
+                self.early_open = false;
+                self.begin(command)
+            }
+            Op::Early(commands) => {
+                if !self.early_open {
+                    // SAFETY: the slot's early command buffer, its pool reset with the main one's
+                    let result = unsafe {
+                        self.device.device.begin_command_buffer(
+                            self.early,
+                            &vk::CommandBufferBeginInfo::default()
+                                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                        )
+                    };
+                    if let Err(error) = result {
+                        self.shared.fail(format!("begin early command buffer: {error}"));
+                        return;
+                    }
+                    self.early_open = true;
+                }
+                commands(&self.device.device, self.early);
+            }
             Op::Commands(commands) => {
                 commands(&self.device.device, self.command);
                 // They may have bound anything
@@ -622,23 +688,49 @@ impl Side {
             } else {
                 skipped += 1;
             }
-            if self.bound.textures != op.textures {
-                device.cmd_bind_descriptor_sets(
-                    command,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    op.layout,
-                    op.textures_index,
-                    &[op.textures],
-                    &[],
-                );
-                self.bound.textures = op.textures;
+            if self.bound.textures != Some(op.textures) {
+                match &op.textures {
+                    DrawTextures::Set(set) => device.cmd_bind_descriptor_sets(
+                        command,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        op.layout,
+                        op.textures_index,
+                        &[*set],
+                        &[],
+                    ),
+                    DrawTextures::Push(views) => {
+                        let image_infos: [vk::DescriptorImageInfo; crate::renderer::TEXTURE_SLOTS as usize] =
+                            std::array::from_fn(|slot| {
+                                vk::DescriptorImageInfo::default()
+                                    .sampler(views[slot].1)
+                                    .image_view(views[slot].0)
+                                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                            });
+                        let writes: [vk::WriteDescriptorSet; crate::renderer::TEXTURE_SLOTS as usize] =
+                            std::array::from_fn(|slot| {
+                                vk::WriteDescriptorSet::default()
+                                    .dst_binding(crate::shader::BINDING_FIRST_TEXTURE + slot as u32)
+                                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                                    .image_info(std::slice::from_ref(&image_infos[slot]))
+                            });
+                        let push = self.device.push_descriptor.as_ref().expect("push textures with push descriptors on");
+                        push.cmd_push_descriptor_set(
+                            command,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            op.layout,
+                            op.textures_index,
+                            &writes,
+                        );
+                    }
+                }
+                self.bound.textures = Some(op.textures);
             } else {
                 skipped += 1;
             }
             device.cmd_push_constants(
                 command,
                 op.layout,
-                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                shader_stages(&self.device),
                 0,
                 &op.push,
             );
@@ -668,6 +760,11 @@ impl Side {
             if self.bound.depth_bias_slope != Some(slope_bits) {
                 device.cmd_set_depth_bias(command, 0.0, 0.0, op.depth_bias_slope);
                 self.bound.depth_bias_slope = Some(slope_bits);
+            }
+            let blend_bits = op.blend_constants.map(f32::to_bits);
+            if self.bound.blend_constants != Some(blend_bits) {
+                device.cmd_set_blend_constants(command, &op.blend_constants);
+                self.bound.blend_constants = Some(blend_bits);
             }
             if let Some(raster) = op.raster.filter(|r| self.bound.raster != Some(*r)) {
                 crate::dynamic_state::record(device, command, &raster);
@@ -710,16 +807,19 @@ impl Side {
         let device = &self.device.device;
         let pending = self.pending.take();
         // SAFETY: the command buffer this thread recorded; its resources live until the fence
+        let early_open = std::mem::take(&mut self.early_open);
         let result = unsafe {
-            device.end_command_buffer(self.command).and_then(|()| {
-                let commands = [self.command];
+            let early = if early_open { device.end_command_buffer(self.early) } else { Ok(()) };
+            early.and_then(|()| device.end_command_buffer(self.command)).and_then(|()| {
+                let both = [self.early, self.command];
+                let commands = if early_open { &both[..] } else { &both[1..] };
                 let waits: Vec<vk::Semaphore> = pending.iter().map(|p| p.acquired).collect();
                 let stages = [vk::PipelineStageFlags::TRANSFER];
                 let signals: Vec<vk::Semaphore> = pending.iter().map(|p| p.rendered).collect();
                 device.queue_submit(
                     self.device.queue,
                     &[vk::SubmitInfo::default()
-                        .command_buffers(&commands)
+                        .command_buffers(commands)
                         .wait_semaphores(&waits)
                         .wait_dst_stage_mask(&stages[..waits.len()])
                         .signal_semaphores(&signals)],
@@ -947,5 +1047,16 @@ pub(crate) fn journal_if_long(nanos: u64, what: impl FnOnce() -> String) {
     if nanos >= JOURNAL_NANOS {
         let end = frey_gpu::freeze_journal::seconds();
         frey_gpu::freeze_journal::note(end - nanos as f64 / 1e9, end, what);
+    }
+}
+
+/// The stages the draws' pipeline layout serves (descriptors, push constants): vertex and
+/// pixel, and tessellation evaluation when the device tessellates (`crate::tessellation`)
+pub(crate) fn shader_stages(device: &crate::device::Device) -> vk::ShaderStageFlags {
+    let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
+    if device.tessellation {
+        stages | vk::ShaderStageFlags::TESSELLATION_EVALUATION
+    } else {
+        stages
     }
 }

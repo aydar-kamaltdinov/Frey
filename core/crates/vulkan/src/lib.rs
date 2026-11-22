@@ -16,6 +16,7 @@ mod frame_costs;
 pub mod gamma;
 mod geometry;
 mod gpu_timing;
+mod pass_timing;
 mod host_allocator;
 mod index_cache;
 pub mod pipeline_cache;
@@ -36,6 +37,7 @@ pub mod shader;
 pub mod shared_memory;
 pub mod spirv;
 pub mod stall;
+mod tessellation;
 pub mod vertex_cache;
 pub(crate) mod xenos_formats;
 

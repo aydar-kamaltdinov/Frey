@@ -129,6 +129,7 @@ pub mod op {
 /// Enumerants used.
 pub mod value {
     pub const CAPABILITY_SHADER: u32 = 1;
+    pub const CAPABILITY_TESSELLATION: u32 = 3;
     pub const CAPABILITY_IMAGE_QUERY: u32 = 50;
     pub const CAPABILITY_GROUP_NON_UNIFORM: u32 = 61;
     pub const CAPABILITY_GROUP_NON_UNIFORM_QUAD: u32 = 68;
@@ -137,6 +138,12 @@ pub mod value {
     pub const ADDRESSING_LOGICAL: u32 = 0;
     pub const MEMORY_MODEL_GLSL450: u32 = 1;
     pub const EXECUTION_MODEL_VERTEX: u32 = 0;
+    pub const EXECUTION_MODEL_TESSELLATION_EVALUATION: u32 = 2;
+    pub const EXECUTION_MODE_SPACING_EQUAL: u32 = 1;
+    pub const EXECUTION_MODE_VERTEX_ORDER_CW: u32 = 4;
+    pub const EXECUTION_MODE_QUADS: u32 = 24;
+    pub const BUILT_IN_TESS_COORD: u32 = 13;
+    pub const DECORATION_PATCH: u32 = 15;
     pub const EXECUTION_MODEL_FRAGMENT: u32 = 4;
     pub const EXECUTION_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
     pub const EXECUTION_MODE_DEPTH_REPLACING: u32 = 12;
@@ -206,6 +213,8 @@ pub mod glsl {
     /// Minimum and maximum giving the other operand for a NaN.
     pub const N_MIN: u32 = 79;
     pub const N_MAX: u32 = 80;
+    /// Clamp giving the low bound for a NaN (NMax then NMin)
+    pub const N_CLAMP: u32 = 81;
 }
 
 /// Words of a literal string: UTF-8, null terminated, padded to whole words.
@@ -456,6 +465,11 @@ impl Module {
         }
     }
 
+    /// Declares tessellation stages (an evaluation shader)
+    pub fn enable_tessellation(&mut self) {
+        instruction(&mut self.capabilities, op::CAPABILITY, &[value::CAPABILITY_TESSELLATION]);
+    }
+
     /// Declares the quad group operations (SPIR-V 1.3).
     pub fn enable_quad_operations(&mut self) {
         if self.version_1_3 {
@@ -486,6 +500,13 @@ impl Module {
     pub fn global(&mut self, pointer: Id, storage: u32) -> Id {
         let id = self.id();
         instruction(&mut self.globals, op::VARIABLE, &[pointer, id, storage]);
+        id
+    }
+
+    /// A global variable of pointer type `pointer` in `storage` starting as `initializer`
+    pub fn global_with(&mut self, pointer: Id, storage: u32, initializer: Id) -> Id {
+        let id = self.id();
+        instruction(&mut self.globals, op::VARIABLE, &[pointer, id, storage, initializer]);
         id
     }
 

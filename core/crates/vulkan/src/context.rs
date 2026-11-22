@@ -369,6 +369,28 @@ impl Context {
         self.image_levels_mapped(width, height, format, usage, aspect, levels, vk::ComponentMapping::default())
     }
 
+    /// A 2D multisampled image (1 mip level), for hardware MSAA color and depth targets.
+    pub fn image_msaa(
+        &self,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        aspect: vk::ImageAspectFlags,
+        samples: vk::SampleCountFlags,
+    ) -> Result<Image, vk::Result> {
+        self.image_2d(
+            width,
+            height,
+            format,
+            usage,
+            aspect,
+            1,
+            samples,
+            vk::ComponentMapping::default(),
+        )
+    }
+
     /// `image_levels` whose view maps its components (`components`: the fetch swizzle of a
     /// native compressed texture)
     #[allow(clippy::too_many_arguments)]
@@ -380,6 +402,30 @@ impl Context {
         usage: vk::ImageUsageFlags,
         aspect: vk::ImageAspectFlags,
         levels: u32,
+        components: vk::ComponentMapping,
+    ) -> Result<Image, vk::Result> {
+        self.image_2d(
+            width,
+            height,
+            format,
+            usage,
+            aspect,
+            levels,
+            vk::SampleCountFlags::TYPE_1,
+            components,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn image_2d(
+        &self,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        aspect: vk::ImageAspectFlags,
+        levels: u32,
+        samples: vk::SampleCountFlags,
         components: vk::ComponentMapping,
     ) -> Result<Image, vk::Result> {
         // SAFETY: object creation with valid infos; the memory is bound once
@@ -396,7 +442,7 @@ impl Context {
                     })
                     .mip_levels(levels)
                     .array_layers(1)
-                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .samples(samples)
                     .tiling(vk::ImageTiling::OPTIMAL)
                     .usage(usage)
                     .initial_layout(vk::ImageLayout::UNDEFINED),

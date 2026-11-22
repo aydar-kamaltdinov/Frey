@@ -9,10 +9,14 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::Instant;
 
-/// A pause of the picture this long is a freeze (milliseconds)
-pub const FREEZE_MS: f64 = 50.0;
+/// The frame time of a 30 fps title (milliseconds), the slowest pace titles keep
+const TITLE_FRAME_MS: f64 = 1000.0 / 30.0;
+/// A pause of the picture this long is a hitch: a 30 fps frame shown late, held a display
+/// refresh longer (milliseconds; at 50 ms only pauses of four refreshes and more were kept,
+/// and the 50 ms hitches of a walk through a town were not in the report at all)
+pub const FREEZE_MS: f64 = TITLE_FRAME_MS * 1.2;
 /// Freezes and events kept (the last ones)
-const FREEZES_KEPT: usize = 96;
+const FREEZES_KEPT: usize = 512;
 const EVENTS_KEPT: usize = 4096;
 /// Events listed under one freeze
 const EVENTS_LISTED: usize = 24;

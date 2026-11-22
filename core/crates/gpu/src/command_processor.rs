@@ -426,6 +426,8 @@ impl CommandProcessor {
 
     fn publish_read_pointer(&mut self, bus: &mut dyn GpuBus) {
         let pointer = self.read_pointer;
+        // The guest may read the pointer (register or writeback) and reuse what the CP passed
+        crate::bus::guest_sync_point();
         bus.registers().set(CP_RB_RPTR, pointer);
         if let Some(address) = self.read_pointer_writeback {
             bus.write_physical(address, pointer);
@@ -665,6 +667,7 @@ impl CommandProcessor {
         self.statistics.register_writes += 1;
         bus.registers().set(register, value);
         if let Some(address) = bus.registers().scratch_mirror(register) {
+            crate::bus::guest_sync_point();
             bus.write_physical(address, value);
         }
         if register == CP_INT_ACK {
@@ -687,10 +690,29 @@ impl CommandProcessor {
         let p = |index: usize, payload: &Vec<u32>| payload.get(index).copied().unwrap_or(0);
         let payload = std::mem::take(&mut self.payload);
         let mut proceed = true;
+        // Packets the guest cannot observe leave the synchronization count (`GUEST_SYNC`):
+        // state, constants, shaders, draws, plain NOPs, bin masks, the events that write
+        // nothing (EVENT_WRITE, EVENT_WRITE_CFL) or always the same words (EVENT_WRITE_EXT's
+        // whole-surface extents say nothing of how far the GPU got), and EVENT_WRITE_ZPD, which
+        // counts below only where it writes at once (no renderer). Every other packet may tell
+        // the guest the GPU went past earlier work or waits for the guest's writes
+        let unobserved = matches!(
+            opcode,
+            EVENT_WRITE | EVENT_WRITE_CFL | EVENT_WRITE_EXT | EVENT_WRITE_ZPD | VIZ_QUERY
+                | INVALIDATE_STATE | SET_SHADER_BASES | CONTEXT_UPDATE | SET_STATE
+                | INDIRECT_BUFFER | INDIRECT_BUFFER_PFD | SET_CONSTANT | SET_CONSTANT2
+                | SET_SHADER_CONSTANTS | SET_BIN_MASK | SET_BIN_SELECT | SET_BIN_MASK_LO
+                | SET_BIN_MASK_HI | SET_BIN_SELECT_LO | SET_BIN_SELECT_HI | IM_LOAD
+                | IM_LOAD_IMMEDIATE | DRAW_INDX | DRAW_INDX_2 | DRAW_INDX_BIN | DRAW_INDX_2_BIN
+        ) || (opcode == NOP && !payload.starts_with(&crate::pm4::SWAP_MARKER));
+        if !unobserved {
+            crate::bus::guest_sync_point();
+        }
         match opcode {
             NOP if payload.starts_with(&crate::pm4::SWAP_MARKER) => {
                 self.objects.frame_end(self.frames);
                 self.frames += 1;
+                frame_gaps::swap();
                 crate::shader_early::frame(bus, self.frames as u64);
                 self.last_front_buffer = p(2, &payload);
                 if let Some(renderer) = self.renderer.as_mut() {
@@ -798,6 +820,8 @@ impl CommandProcessor {
                         return proceed;
                     }
                 }
+                // Written now: the guest sees the GPU got here
+                crate::bus::guest_sync_point();
                 self.warn("pm4: occlusion query counts draws, not samples (approximation)");
                 let counter = (self.statistics.draws as u32).wrapping_mul(SAMPLES_PER_DRAW);
                 for entry in 0..SAMPLE_COUNT_ENTRIES {
@@ -1493,5 +1517,45 @@ impl ObjectLog {
             eprintln!("  new: {}", describe(key, seen));
         }
         self.before = std::mem::take(&mut self.now);
+    }
+}
+
+/// Time between frames as the command processor reaches each frame's swap: the frame pace
+/// of a title locked to 30 fps (late frames show as gaps over `LATE_GAP_MS`). Read and reset
+/// by `take` (frey-run prints it every second).
+pub mod frame_gaps {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    /// A frame of a 30 fps title shown a refresh late or worse
+    pub const LATE_GAP_MS: u64 = 40;
+    static START: OnceLock<Instant> = OnceLock::new();
+    static LAST_NANOS: AtomicU64 = AtomicU64::new(0);
+    static MAX_NANOS: AtomicU64 = AtomicU64::new(0);
+    static LATE: AtomicU64 = AtomicU64::new(0);
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn swap() {
+        let now = START.get_or_init(Instant::now).elapsed().as_nanos() as u64;
+        let last = LAST_NANOS.swap(now, Ordering::Relaxed);
+        if last == 0 {
+            return;
+        }
+        let gap = now - last;
+        MAX_NANOS.fetch_max(gap, Ordering::Relaxed);
+        COUNT.fetch_add(1, Ordering::Relaxed);
+        if gap > LATE_GAP_MS * 1_000_000 {
+            LATE.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// (frames, longest gap in ms, gaps over `LATE_GAP_MS`) since the last call
+    pub fn take() -> (u64, f64, u64) {
+        (
+            COUNT.swap(0, Ordering::Relaxed),
+            MAX_NANOS.swap(0, Ordering::Relaxed) as f64 / 1e6,
+            LATE.swap(0, Ordering::Relaxed),
+        )
     }
 }

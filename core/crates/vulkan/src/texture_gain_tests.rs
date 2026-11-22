@@ -214,6 +214,7 @@ fn target_pixels(renderer: &mut VulkanRenderer) -> Vec<u8> {
         base: 0,
         pitch: WIDTH,
         format: 0,
+        samples: 1,
     }];
     renderer
         .context

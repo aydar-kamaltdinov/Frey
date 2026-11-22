@@ -19,6 +19,7 @@ use crate::system_data::SystemData;
 
 pub(crate) mod fast_calls;
 mod journal;
+pub mod display_sync;
 pub mod parallel;
 pub(crate) mod spin_trace;
 mod wake;
@@ -717,14 +718,24 @@ impl System {
                 .pending
                 .push_back((graphics::SOURCE_VBLANK, processor));
             graphics.vblanks += 1;
-            let period = match graphics.vblank_ticks {
-                0 => graphics::VBLANK_TICKS,
-                ticks => ticks,
-            };
-            // The next vblank after now in the same phase: one interrupt for the vblanks a late
-            // turn missed (deadline = now fired a second one on the next turn)
-            let missed = (now - graphics.next_vblank) / period + 1;
-            graphics.next_vblank += missed * period;
+            // On the app's vsync when the app feeds them (`display_sync`); else the next
+            // vblank after now in the same phase, one interrupt for the vblanks a late turn
+            // missed (deadline = now fired a second one on the next turn), the period the
+            // panel's measured refresh when display times come, else 60 Hz
+            let on_vsync = display_sync::next_vblank(std::time::Instant::now())
+                .map(|at| self.kernel.clock.system_time_at(at))
+                .filter(|&at| at > now);
+            match on_vsync {
+                Some(at) => graphics.next_vblank = at,
+                None => {
+                    let period = match graphics.vblank_ticks {
+                        0 => display_sync::vblank_period_ticks().unwrap_or(graphics::VBLANK_TICKS),
+                        ticks => ticks,
+                    };
+                    let missed = (now - graphics.next_vblank) / period + 1;
+                    graphics.next_vblank += missed * period;
+                }
+            }
         }
         if !graphics.pending.is_empty() && graphics.interrupt_event != 0 {
             objects::set_signal_state(&mut self.memory, graphics.interrupt_event, 1)?;

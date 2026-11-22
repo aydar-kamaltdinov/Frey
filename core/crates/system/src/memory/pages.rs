@@ -404,11 +404,32 @@ impl PageState {
     /// the range's copy is taken as current. Called before the copy is read, so a write
     /// during or after the read shows up at the next `take_dirty`
     pub fn watch(&self, start: usize, end: usize) {
-        let pages: Vec<usize> = (start >> PAGE_SHIFT..=(end - 1) >> PAGE_SHIFT)
-            .filter(|&page| self.flags(page) & PAGE_GPU == 0)
-            .collect();
-        if !pages.is_empty() {
-            self.set_flags_pages(&pages, PAGE_GPU);
+        let first_page = start >> PAGE_SHIFT;
+        let last_page = (end - 1) >> PAGE_SHIFT;
+        // Fast path: avoid heap allocation when every page is already watched (common case)
+        // or when <= 64 pages need PAGE_GPU set.
+        let mut stack = [0usize; 64];
+        let mut stack_len = 0usize;
+        let mut overflow: Option<Vec<usize>> = None;
+        for page in first_page..=last_page {
+            if self.flags(page) & PAGE_GPU == 0 {
+                if let Some(vec) = &mut overflow {
+                    vec.push(page);
+                } else if stack_len < stack.len() {
+                    stack[stack_len] = page;
+                    stack_len += 1;
+                } else {
+                    let mut vec = Vec::with_capacity(last_page - page + stack_len + 1);
+                    vec.extend_from_slice(&stack);
+                    vec.push(page);
+                    overflow = Some(vec);
+                }
+            }
+        }
+        if let Some(pages) = &overflow {
+            self.set_flags_pages(pages, PAGE_GPU);
+        } else if stack_len > 0 {
+            self.set_flags_pages(&stack[..stack_len], PAGE_GPU);
         }
         let version = self.range_version(start, end);
         self.seen

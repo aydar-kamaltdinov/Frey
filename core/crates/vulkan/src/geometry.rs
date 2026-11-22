@@ -41,6 +41,19 @@ pub(crate) fn indices(
     dbg: IndexDebug<'_>,
 ) -> Result<(vk::PrimitiveTopology, Option<u32>), String> {
     let count = draw.count();
+    read_indices(bus, draw, words, source)?;
+    indices_from_source(bus, draw, words, source, dbg, count)
+}
+
+/// The draw's raw indices into `source` (`words`: scratch): 0..count, the packet's or the
+/// guest buffer's with its endian swap
+pub(crate) fn read_indices(
+    bus: &mut dyn GpuBus,
+    draw: &Draw,
+    words: &mut Vec<u32>,
+    source: &mut Vec<u32>,
+) -> Result<(), String> {
+    let count = draw.count();
     source.clear();
     match draw.source_select() {
         SOURCE_AUTO => source.extend(0..count),
@@ -89,6 +102,18 @@ pub(crate) fn indices(
         }
         other => return Err(format!("index source {other}")),
     }
+    Ok(())
+}
+
+/// `indices` past reading: the list for Vulkan made from the raw indices in `source`
+fn indices_from_source(
+    bus: &mut dyn GpuBus,
+    draw: &Draw,
+    words: &mut Vec<u32>,
+    source: &mut Vec<u32>,
+    dbg: IndexDebug<'_>,
+    count: u32,
+) -> Result<(vk::PrimitiveTopology, Option<u32>), String> {
     if dbg.log_draw_state {
         let r = bus.registers();
         eprintln!(
@@ -173,7 +198,11 @@ pub(crate) fn indices(
         };
         return Ok((topology, maximum));
     }
-    if offset != 0 {
+    let adaptive_quad_patch = draw.primitive() == QUAD_PATCH
+        && bus.registers().get(VGT_HOS_CNTL) & TESS_MODE_MASK == TESS_MODE_ADAPTIVE;
+    // Adaptive QUAD_PATCH buffers hold IEEE-754 f32 edge tessellation factors, not vertex
+    // indices — adding VGT_INDX_OFFSET would corrupt their float bits.
+    if offset != 0 && !adaptive_quad_patch {
         for index in source.iter_mut() {
             *index = index.wrapping_add(offset);
         }
@@ -223,69 +252,9 @@ pub(crate) fn indices(
                     draw.pixel_hash
                 );
             }
-            // Adaptive mode reads a factor per edge (not applied: each patch is one quad),
-            // the other modes take the level from VGT_HOS_MAX_TESS_LEVEL
-            let r = bus.registers();
-            let adaptive = r.get(VGT_HOS_CNTL) & TESS_MODE_MASK == TESS_MODE_ADAPTIVE;
-            let (min_level, max_level) = (
-                f32::from_bits(r.get(VGT_HOS_MIN_TESS_LEVEL)),
-                f32::from_bits(r.get(VGT_HOS_MAX_TESS_LEVEL)),
-            );
-            let patches = if adaptive {
-                source.len() as u32 / QUAD_PATCH_EDGES
-            } else {
-                source.len() as u32
-            };
+            let patches = patch_cells(bus, source);
             let quad = dbg.patch.unwrap_or(shader::PATCH_QUAD) & shader::PATCH_QUAD != 0;
-            // The patch number is the index with VGT_INDX_OFFSET (Xenos' grouper reads it
-            // as VGT_GRP_INDEX_32, "with index offset and clamp": Fable II's colour terrain
-            // sets VGT_GROUP_VECT_0_FMT_CNTL so, a patch a draw, the offset choosing the
-            // quarter of the cell; rebuilt from 0, every draw took the first quarter).
-            // Adaptive draws' values are factors: their patches count from 0
-            // Per patch: its number and segments a side. Adaptive mode: the largest of its
-            // edges' factors, clamped to VGT_HOS_MIN/MAX_TESS_LEVEL (R6xx reference)
-            let patches: Vec<(u32, u32)> = if adaptive {
-                source
-                    .chunks_exact(QUAD_PATCH_EDGES as usize)
-                    .enumerate()
-                    .map(|(p, edges)| {
-                        let level = edges
-                            .iter()
-                            .map(|&f| f32::from_bits(f))
-                            .fold(min_level, f32::max)
-                            .min(max_level);
-                        (p as u32, patch_segments(level))
-                    })
-                    .collect()
-            } else {
-                let segments = patch_segments(max_level);
-                source[..patches as usize]
-                    .iter()
-                    .map(|&p| (p, segments))
-                    .collect()
-            };
-            source.clear();
-            if quad {
-                // Each grid square as two triangles: (0,0) (1,0) (1,1) and (0,0) (1,1)
-                // (0,1), the corner order of an untessellated patch
-                for &(p, segments) in &patches {
-                    let vertex = |j, i| shader::quad_patch_vertex(p, segments, j, i);
-                    for j in 0..segments {
-                        for i in 0..segments {
-                            let (a, b) = (vertex(j, i), vertex(j, i + 1));
-                            let (c, d) = (vertex(j + 1, i + 1), vertex(j + 1, i));
-                            source.extend([a, b, c, a, c, d]);
-                        }
-                    }
-                }
-            } else {
-                let numbers: Vec<u32> = patches.iter().map(|&(p, _)| p).collect();
-                source.extend(
-                    numbers
-                        .iter()
-                        .flat_map(|&p| (0..3).map(move |k| p.wrapping_mul(3).wrapping_add(k))),
-                );
-            }
+            patch_grid(&patches, quad, source);
             vk::PrimitiveTopology::TRIANGLE_LIST
         }
         other => {
@@ -464,4 +433,56 @@ pub(crate) fn expand_rectangles(
         data[slot] = words;
     }
     Ok(out)
+}
+
+/// Each quad patch of a draw as (its number, segments a side), from the raw indices (with
+/// VGT_INDX_OFFSET added, except adaptive draws': their values are edge factors).
+/// Adaptive mode reads a factor per edge: the largest of a patch's edges, clamped to
+/// VGT_HOS_MIN/MAX_TESS_LEVEL, sets its segments (R6xx reference; one level a patch, the
+/// edges are not cut apart); the other modes take the level from VGT_HOS_MAX_TESS_LEVEL.
+/// The patch number is the index with VGT_INDX_OFFSET (Xenos' grouper reads it as
+/// VGT_GRP_INDEX_32, "with index offset and clamp": Fable II's colour terrain sets
+/// VGT_GROUP_VECT_0_FMT_CNTL so, a patch a draw, the offset choosing the quarter of the cell;
+/// rebuilt from 0, every draw took the first quarter). Adaptive draws' patches count from 0
+pub(crate) fn patch_cells(bus: &mut dyn GpuBus, source: &[u32]) -> Vec<(u32, u32)> {
+    let r = bus.registers();
+    let adaptive = r.get(VGT_HOS_CNTL) & TESS_MODE_MASK == TESS_MODE_ADAPTIVE;
+    let (min_level, max_level) = (
+        f32::from_bits(r.get(VGT_HOS_MIN_TESS_LEVEL)),
+        f32::from_bits(r.get(VGT_HOS_MAX_TESS_LEVEL)),
+    );
+    if adaptive {
+        source
+            .chunks_exact(QUAD_PATCH_EDGES as usize)
+            .enumerate()
+            .map(|(p, edges)| {
+                let level = edges.iter().map(|&f| f32::from_bits(f)).fold(min_level, f32::max).min(max_level);
+                (p as u32, patch_segments(level))
+            })
+            .collect()
+    } else {
+        let segments = patch_segments(max_level);
+        source.iter().map(|&p| (p, segments)).collect()
+    }
+}
+
+/// The index list of quad patches `patches` into `source`: with `quad`, each grid square as
+/// two triangles, (0,0) (1,0) (1,1) and (0,0) (1,1) (0,1), the corner order of an
+/// untessellated patch (`shader::quad_patch_vertex`); else three corners a patch
+pub(crate) fn patch_grid(patches: &[(u32, u32)], quad: bool, source: &mut Vec<u32>) {
+    source.clear();
+    if quad {
+        for &(p, segments) in patches {
+            let vertex = |j, i| shader::quad_patch_vertex(p, segments, j, i);
+            for j in 0..segments {
+                for i in 0..segments {
+                    let (a, b) = (vertex(j, i), vertex(j, i + 1));
+                    let (c, d) = (vertex(j + 1, i + 1), vertex(j + 1, i));
+                    source.extend([a, b, c, a, c, d]);
+                }
+            }
+        }
+    } else {
+        source.extend(patches.iter().flat_map(|&(p, _)| (0..3).map(move |k| p.wrapping_mul(3).wrapping_add(k))));
+    }
 }

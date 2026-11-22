@@ -8,10 +8,10 @@
 
 use std::collections::VecDeque;
 
-/// A frame longer than this is described (milliseconds; two display refreshes at 60 Hz is 33)
-pub(crate) const LONG_FRAME_MS: f64 = 45.0;
+/// A frame longer than this is described: the freeze journal's hitch (`FREEZE_MS`)
+pub(crate) const LONG_FRAME_MS: f64 = frey_gpu::freeze_journal::FREEZE_MS;
 /// Long frames described at most (the latest)
-const KEPT: usize = 40;
+const KEPT: usize = 64;
 
 /// Nanoseconds on a monotonic clock, cheap enough to read around every draw: on ARM64 the
 /// processor's counter (CNTVCT_EL0, user-readable on Linux, Android and macOS)
@@ -62,6 +62,11 @@ pub(crate) struct Counters {
     pub draws: u64,
     /// The recording thread's busy time
     pub recording: u64,
+    /// The GPU thread's waits for the GPU at submissions (inside `busy`), the recording
+    /// thread's waits for pipelines being made, GPU work that finished (timestamps; nanoseconds)
+    pub gpu_waits: u64,
+    pub pipeline_waits: u64,
+    pub gpu_work: u64,
 }
 
 #[derive(Default)]
@@ -90,8 +95,10 @@ impl FrameCosts {
         self.long_frames += 1;
         let ms = |nanos: u64| nanos as f64 / 1e6;
         let line = format!(
-            "frame {frame}: {interval:.0} ms; renderer {:.1} ms, shaders {} ({:.1} ms), pipelines {} ({:.1} ms), texture uploads {} ({:.1} ms), resolve outputs made {}, submissions {}, draws {}, recording thread {:.1} ms",
+            "frame {frame}: {interval:.0} ms; outside the renderer (commands, waiting for the title) {:.1} ms; renderer {:.1} ms (of it waiting for the GPU {:.1} ms), shaders {} ({:.1} ms), pipelines {} ({:.1} ms), texture uploads {} ({:.1} ms), resolve outputs made {}, submissions {}, draws {}, recording thread {:.1} ms (of it waiting for pipelines {:.1} ms), GPU work finished {:.1} ms",
+            (interval - ms(now.busy - before.busy)).max(0.0),
             ms(now.busy - before.busy),
+            ms(now.gpu_waits - before.gpu_waits),
             now.shaders - before.shaders,
             ms(now.shader_nanos - before.shader_nanos),
             now.pipelines - before.pipelines,
@@ -102,8 +109,15 @@ impl FrameCosts {
             now.submissions - before.submissions,
             now.draws - before.draws,
             ms(now.recording - before.recording),
+            ms(now.pipeline_waits - before.pipeline_waits),
+            ms(now.gpu_work - before.gpu_work),
         );
         let end = frey_gpu::freeze_journal::seconds();
+        // Debugging (env FREY_LONG_FRAME_LOG=1): every long frame printed as it ends (frey-run
+        // has no freeze journal)
+        if std::env::var_os("FREY_LONG_FRAME_LOG").is_some() {
+            eprintln!("long frame at {end:.2} s: {line}");
+        }
         if !presenting {
             frey_gpu::freeze_journal::freeze(end - interval / 1e3, end);
         }

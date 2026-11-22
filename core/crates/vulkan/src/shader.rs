@@ -31,6 +31,7 @@ use frey_gpu::shader::disasm::{slots, Stage};
 use frey_gpu::shader::ucode::*;
 
 use crate::spirv::{glsl, op, value, Id, Module};
+use frey_gpu::fast_hash::FastMap;
 
 pub const BINDING_CONSTANTS: u32 = 0;
 pub const BINDING_VERTICES: u32 = 1;
@@ -46,16 +47,9 @@ pub const TRACE_RECORD_WORDS: u32 = 6;
 pub const TRACE_EXPORT: u32 = 0x80;
 /// Words of the trace buffer (records stop before its end)
 pub const TRACE_WORDS: u32 = 1 << 20;
-/// A push-constant slot base with this bit reads the vertex cache (bits 0..27 are the word
-/// offset there), without it or `SLOT_IN_HOST_RAM` it reads the upload buffer.
+/// A push-constant slot base with this bit reads the vertex cache (the rest is its word
+/// offset there), without it the upload buffer
 pub const SLOT_IN_CACHE: u32 = 1 << 31;
-/// A push-constant slot base with this bit reads directly from host-imported guest physical
-/// RAM (`BINDING_HOST_RAM`, bits 0..27 = word offset, bits 28..29 = Xenos endian mode).
-pub const SLOT_IN_HOST_RAM: u32 = 1 << 30;
-pub const SLOT_ENDIAN_SHIFT: u32 = 28;
-pub const SLOT_OFFSET_MASK: u32 = (1 << 28) - 1;
-/// Set 0, binding 6: host-imported guest physical RAM (`VK_EXT_external_memory_host`).
-pub const BINDING_HOST_RAM: u32 = 6;
 pub const BINDING_FIRST_TEXTURE: u32 = 2;
 /// Descriptor sets: 0 holds the constants and vertices, 1 the textures (bound separately:
 /// textures change less often than the constant block's offset)
@@ -252,6 +246,8 @@ pub struct Translated {
     pub constant_runs: Vec<(u32, u32)>,
     /// VS: exports to memory (`MEMEXPORT_SLOT`)
     pub memexport: bool,
+    /// VS: a hardware tessellated patch's evaluation stage (`PATCH_HARDWARE`)
+    pub tessellated: bool,
     /// What the translation leaves out or approximates (instructions, instruction fields), for
     /// the renderer's report
     pub notes: Vec<&'static str>,
@@ -312,6 +308,11 @@ pub const PATCH_R1_ZERO: u32 = 2;
 /// a vertex index is `quad_patch_vertex` (patch, S, j, i): (u, v) = (i, j) / S in R0.y, R0.z;
 /// the renderer draws two triangles a grid square
 pub const PATCH_QUAD: u32 = 8;
+/// With `PATCH_QUAD`: the shader is the tessellation evaluation stage of a hardware
+/// tessellated patch (`crate::tessellation`): R0 = (patch number, u, v, 0) from the patch's
+/// cell (number << 5 | segments - 1, a per-patch input at location 0) and the tessellation
+/// coordinate; no point size, no vertex index (memory exports are not tessellated so)
+pub const PATCH_HARDWARE: u32 = 1 << 8;
 /// Bits of the grid column, row and S - 1 in a quad patch vertex index (S at most 32)
 const PATCH_GRID_BITS: u32 = 6;
 const PATCH_SEGMENT_BITS: u32 = 5;
@@ -509,9 +510,11 @@ fn unrolled_size(cfs: &[Cf], start: usize, end: usize, control: &ControlConstant
 
 /// Loops are unrolled up to this many iterations
 pub(crate) const MAX_UNROLLED_ITERATIONS: u32 = 64;
-/// Loops with at least this many iterations (and no relative register destinations or early
-/// jumps) are emitted as real SPIR-V OpLoopMerge loops instead of unrolled
+/// Loops with at least this many iterations (or >= 2 iterations with a large body of
+/// >= SPIRV_LOOP_MIN_BODY instructions) are emitted as real SPIR-V OpLoopMerge loops
+/// instead of unrolled, shrinking cold-start SPIR-V size and driver compile time.
 const SPIRV_LOOP_MIN_ITERATIONS: u32 = 4;
+const SPIRV_LOOP_MIN_BODY: u64 = 16;
 
 /// Whether clauses `start..end` can be emitted as a structured SPIR-V OpLoopMerge loop.
 fn loop_can_use_spirv(cfs: &[Cf], slots: &[Slot], start: usize, end: usize) -> bool {
@@ -552,6 +555,17 @@ pub(crate) const MAX_EMITTED_INSTRUCTIONS: u32 = 16384;
 /// `skip` once an EXEC_END ran: every clause after is skipped
 const SKIP_ALL: i32 = i32::MAX;
 
+/// The `skip` value(s) translation can prove at a point of the code: its stores are constants,
+/// so it is exactly one value until a jump is taken in some lanes only (a predicated jump or
+/// end), after which it is one of several, none above a known clause
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SkipKnown {
+    /// Every lane holds this value
+    Exactly(i32),
+    /// Lanes may differ; no lane holds more than this
+    AtMost(i32),
+}
+
 /// `volumes` / `cubes` have bit n set when texture fetch constant n is a 3D / cube texture:
 /// the fetch instruction does not say, the constant does, so a shader is translated per kind
 /// of texture it is drawn with (2D otherwise).
@@ -565,7 +579,7 @@ pub fn translate(
 ) -> Result<Translated, String> {
     let slots = slots(words);
     let cfs = control_flow(&slots);
-    let mut builder = Builder::new(stage, interpolants);
+    let mut builder = Builder::new(stage, interpolants, control.patch);
     builder.volumes = volumes;
     builder.cubes = cubes;
     builder.jumps = cfs
@@ -692,10 +706,11 @@ fn emit_clauses(
                 if count > MAX_UNROLLED_ITERATIONS {
                     return Err(format!("loop of {count} iterations"));
                 }
-                if count >= SPIRV_LOOP_MIN_ITERATIONS
+                let body_size = unrolled_size(cfs, index + 1, close, control);
+                if (count >= SPIRV_LOOP_MIN_ITERATIONS
+                    || (count >= 2 && body_size >= SPIRV_LOOP_MIN_BODY))
                     && loop_can_use_spirv(cfs, slots, index + 1, close)
                 {
-                    let body_size = unrolled_size(cfs, index + 1, close, control);
                     if u64::from(builder.emitted_instructions) + body_size
                         > u64::from(MAX_EMITTED_INSTRUCTIONS)
                     {
@@ -801,6 +816,20 @@ struct Builder {
     /// has jumps
     skip: Id,
     jumps: bool,
+    /// What translation knows of `skip` where code is being emitted (`SkipKnown`): clauses
+    /// no jump can have skipped are emitted without the runtime check and its lane mask
+    skip_known: SkipKnown,
+    /// Structured selections being emitted (`branch_merging`): a jump inside one is taken
+    /// in some lanes only, as under a lane mask
+    branch_depth: u32,
+    /// Swizzles and channel reads made in the block being emitted, by value and channels: the
+    /// same operand swizzle read again (both sources of a DP3 of one register) is that value.
+    /// Emptied at every label: a value from another block may not dominate the use
+    shuffles: FastMap<(Id, [u32; 4]), Id>,
+    components: FastMap<(Id, u32), Id>,
+    /// Top-level sizes of the sampled images as float vectors, by image and component count,
+    /// queried once in `entry` (`texture_size`)
+    texture_sizes: FastMap<(Id, u32), Id>,
     /// Where the instructions being emitted take effect (predicates and jumps
     /// as a lane mask, `when_active`), None: everywhere. Branches would leave lanes of a quad
     /// behind, and implicit-LOD samples need all four (Vulkan leaves derivatives undefined
@@ -822,6 +851,8 @@ struct Builder {
     cubes: u32,
     raw_position: Id,
     raw_point_size: Id,
+    /// The vertex shader writes its point size export (63, oPts)
+    writes_point_size: bool,
     /// Debugging (`FREY_PS_SHOW_AT`): the shown register as it was after that instruction
     show_snapshot: Id,
     show_snapshot_taken: bool,
@@ -831,8 +862,6 @@ struct Builder {
     vertices: Id,
     /// The vertex cache buffer (`BINDING_VERTEX_CACHE`)
     vertex_cache: Id,
-    /// Host-imported guest physical RAM (`BINDING_HOST_RAM`)
-    host_ram: Id,
     /// Debugging (`FREY_PS_TRACE`, `FREY_VS_TRACE`): what is traced (`declare_trace`)
     trace: Option<Trace>,
     /// eA (a Private vec4; 0 until a memory export is seen)
@@ -843,13 +872,16 @@ struct Builder {
     /// The PointSize output (vertex shaders)
     point_size: Id,
     vertex_index: Id,
+    /// Hardware tessellated patches (`PATCH_HARDWARE`): the tessellation coordinate (vec3
+    /// input) and the patch's cell (uint per-patch input); 0 otherwise
+    tess_coord: Id,
+    patch_cell: Id,
     /// Outputs by location: VS interpolants, PS colors
     outputs: Vec<Id>,
     position: Id,
     /// PS inputs: (location, variable)
     inputs: Vec<(u32, Id)>,
     interface: Vec<Id>,
-    /// Texture fetch constant → (binding index, variable, sampled image type)
     /// (texture constant, global variable, sampled image type, entry-loaded sampled image)
     samplers: Vec<(u32, Id, Id, Id)>,
     vertex_slots: Vec<u32>,
@@ -899,7 +931,7 @@ struct Builder {
 }
 
 impl Builder {
-    fn new(stage: Stage, interpolants: u32) -> Self {
+    fn new(stage: Stage, interpolants: u32, patch: u32) -> Self {
         let mut m = Module::new();
         let void = m.void();
         let boolean = m.boolean();
@@ -951,6 +983,11 @@ impl Builder {
             address,
             skip,
             jumps: false,
+            skip_known: SkipKnown::Exactly(0),
+            branch_depth: 0,
+            shuffles: FastMap::default(),
+            components: FastMap::default(),
+            texture_sizes: FastMap::default(),
             active: None,
             float10_targets: 0,
             unorm_targets: 0,
@@ -962,16 +999,18 @@ impl Builder {
             cubes: 0,
             raw_position,
             raw_point_size,
+            writes_point_size: false,
             show_snapshot,
             show_snapshot_taken: false,
             frag_depth: None,
             constants,
             vertices: 0,
             vertex_cache: 0,
-            host_ram: 0,
             push: 0,
             point_size: 0,
             vertex_index: 0,
+            tess_coord: 0,
+            patch_cell: 0,
             outputs: Vec::new(),
             position: 0,
             inputs: Vec::new(),
@@ -1011,6 +1050,7 @@ impl Builder {
             written_in_loop: 0,
             loop_counters: Vec::new(),
         };
+        builder.patch = patch;
         builder.declare_interface(interpolants);
         builder
     }
@@ -1046,14 +1086,6 @@ impl Builder {
             value::DECORATION_BINDING,
             &[BINDING_VERTEX_CACHE],
         );
-        self.host_ram = self.m.global(pointer, value::STORAGE_UNIFORM);
-        self.m
-            .decorate(self.host_ram, value::DECORATION_DESCRIPTOR_SET, &[0]);
-        self.m.decorate(
-            self.host_ram,
-            value::DECORATION_BINDING,
-            &[BINDING_HOST_RAM],
-        );
         // Push constants
         let uvec4 = self.m.vector(self.uint, 4);
         let slots = self.m.array(uvec4, 2);
@@ -1069,6 +1101,13 @@ impl Builder {
         let pointer = self.m.pointer(value::STORAGE_PUSH_CONSTANT, push);
         self.push = self.m.global(pointer, value::STORAGE_PUSH_CONSTANT);
                 }
+
+    /// The vertex shader is a hardware tessellated patch's evaluation stage
+    fn tessellated(&self) -> bool {
+        self.stage == Stage::Vertex
+            && self.patch & PATCH_QUAD != 0
+            && self.patch & PATCH_HARDWARE != 0
+    }
 
     fn declare_interface(&mut self, interpolants: u32) {
         let vec4 = self.vec4;
@@ -1087,15 +1126,23 @@ impl Builder {
                 self.m
                     .decorate(self.position, value::DECORATION_INVARIANT, &[]);
                 self.interface.push(self.position);
-                // Points are as large as PA_SU_POINT_SIZE says (the push constant's last vec4)
-                let float_output = self.m.pointer(value::STORAGE_OUTPUT, self.float);
-                self.point_size = self.m.global(float_output, value::STORAGE_OUTPUT);
-                self.m.decorate(
-                    self.point_size,
-                    value::DECORATION_BUILT_IN,
-                    &[value::BUILT_IN_POINT_SIZE],
-                );
-                self.interface.push(self.point_size);
+                let tessellated = self.tessellated();
+                if tessellated {
+                    // Triangles only: the point size goes to a private variable (an output
+                    // would need shaderTessellationAndGeometryPointSize)
+                    let float_private = self.m.pointer(value::STORAGE_PRIVATE, self.float);
+                    self.point_size = self.m.global(float_private, value::STORAGE_PRIVATE);
+                } else {
+                    // Points are as large as PA_SU_POINT_SIZE says (the push constant's last vec4)
+                    let float_output = self.m.pointer(value::STORAGE_OUTPUT, self.float);
+                    self.point_size = self.m.global(float_output, value::STORAGE_OUTPUT);
+                    self.m.decorate(
+                        self.point_size,
+                        value::DECORATION_BUILT_IN,
+                        &[value::BUILT_IN_POINT_SIZE],
+                    );
+                    self.interface.push(self.point_size);
+                }
                 for location in 0..INTERPOLANTS {
                     let variable = self.m.global(output, value::STORAGE_OUTPUT);
                     self.m
@@ -1103,14 +1150,33 @@ impl Builder {
                     self.outputs.push(variable);
                     self.interface.push(variable);
                 }
-                let input_int = self.m.pointer(value::STORAGE_INPUT, self.int);
-                self.vertex_index = self.m.global(input_int, value::STORAGE_INPUT);
-                self.m.decorate(
-                    self.vertex_index,
-                    value::DECORATION_BUILT_IN,
-                    &[value::BUILT_IN_VERTEX_INDEX],
-                );
-                self.interface.push(self.vertex_index);
+                if tessellated {
+                    // No vertex index in an evaluation shader: readers of it (debugging,
+                    // memory exports) see 0
+                    let private_int = self.m.pointer(value::STORAGE_PRIVATE, self.int);
+                    let zero = self.m.int_constant(0);
+                    self.vertex_index = self.m.global_with(private_int, value::STORAGE_PRIVATE, zero);
+                    let vec3 = self.m.vector(self.float, 3);
+                    let input_vec3 = self.m.pointer(value::STORAGE_INPUT, vec3);
+                    self.tess_coord = self.m.global(input_vec3, value::STORAGE_INPUT);
+                    self.m.decorate(self.tess_coord, value::DECORATION_BUILT_IN, &[value::BUILT_IN_TESS_COORD]);
+                    self.interface.push(self.tess_coord);
+                    let uint = self.uint;
+                    let input_uint = self.m.pointer(value::STORAGE_INPUT, uint);
+                    self.patch_cell = self.m.global(input_uint, value::STORAGE_INPUT);
+                    self.m.decorate(self.patch_cell, value::DECORATION_LOCATION, &[0]);
+                    self.m.decorate(self.patch_cell, value::DECORATION_PATCH, &[]);
+                    self.interface.push(self.patch_cell);
+                } else {
+                    let input_int = self.m.pointer(value::STORAGE_INPUT, self.int);
+                    self.vertex_index = self.m.global(input_int, value::STORAGE_INPUT);
+                    self.m.decorate(
+                        self.vertex_index,
+                        value::DECORATION_BUILT_IN,
+                        &[value::BUILT_IN_VERTEX_INDEX],
+                    );
+                    self.interface.push(self.vertex_index);
+                }
                 self.declare_vertex_buffers_and_push();
             }
             Stage::Pixel => {
@@ -1162,6 +1228,14 @@ impl Builder {
     fn label(&mut self, id: Id) {
         self.code(op::LABEL, &[id]);
         self.block = id;
+        self.forget_block_values();
+    }
+
+    /// Forgets the values `shuffles` and `components` hold: code is emitted where they may not
+    /// dominate (a new block, or the prologue before the body)
+    fn forget_block_values(&mut self) {
+        self.shuffles.clear();
+        self.components.clear();
     }
 
     /// Runs `body` where `condition` holds, in a structured selection; registers it changed
@@ -1177,7 +1251,10 @@ impl Builder {
         self.code(op::SELECTION_MERGE, &[merge, value::SELECTION_CONTROL_NONE]);
         self.code(op::BRANCH_CONDITIONAL, &[condition, then, merge]);
         self.label(then);
-        body(self)?;
+        self.branch_depth += 1;
+        let result = body(self);
+        self.branch_depth -= 1;
+        result?;
         let then_end = self.block;
         self.code(op::BRANCH, &[merge]);
         self.label(merge);
@@ -1220,8 +1297,13 @@ impl Builder {
     }
 
     fn component(&mut self, vector: Id, index: u32) -> Id {
+        if let Some(&value) = self.components.get(&(vector, index)) {
+            return value;
+        }
         let float = self.float;
-        self.compute(op::COMPOSITE_EXTRACT, float, &[vector, index])
+        let value = self.compute(op::COMPOSITE_EXTRACT, float, &[vector, index]);
+        self.components.insert((vector, index), value);
+        value
     }
 
     fn binary(&mut self, opcode: u16, a: Id, b: Id) -> Id {
@@ -1280,23 +1362,47 @@ impl Builder {
     /// The alpha test on color 0's alpha: the function's bits pass when alpha is less (1),
     /// equal (2) or greater (4) than the reference (adreno_compare_func: LEQUAL 3, NOTEQUAL
     /// 5, GEQUAL 6, ALWAYS 7, NEVER 0); a failing pixel is discarded.
-    /// Clamps the colours bound for 2:10:10:10 float targets to what such a target stores
+    /// Clamps colour outputs dynamically based on `PIXEL_ALPHA_TEST_VECTOR.zw`
+    /// (`z` = 2:10:10:10 float target bitmask, `w` = 2:10:10:10 unorm target bitmask), so
+    /// pixel shaders never need to recompile when bound to different render-target formats.
     fn clamp_float10_outputs(&mut self) {
         const FLOAT10_MAX: f32 = 31.875;
+        if self.colors_written == 0 {
+            return;
+        }
+        let (vec4, uint, boolean) = (self.vec4, self.uint, self.boolean);
+        let pointer = self.m.pointer(value::STORAGE_UNIFORM, vec4);
+        let (zero_i, index) = (
+            self.m.int_constant(0),
+            self.m.int_constant(PIXEL_ALPHA_TEST_VECTOR as i32),
+        );
+        let constants = self.constants;
+        let element = self.compute(op::ACCESS_CHAIN, pointer, &[constants, zero_i, index]);
+        let test = self.compute(op::LOAD, vec4, &[element]);
+        let float10_f = self.component(test, 2);
+        let unorm_f = self.component(test, 3);
+        let float10_mask = self.compute(op::CONVERT_F_TO_U, uint, &[float10_f]);
+        let unorm_mask = self.compute(op::CONVERT_F_TO_U, uint, &[unorm_f]);
+        let uint_zero = self.m.uint_constant(0);
+        let low = self.vconst([0.0; 4]);
+        let high_float10 = self.vconst([FLOAT10_MAX, FLOAT10_MAX, FLOAT10_MAX, 1.0]);
+        let high_unorm = self.vconst([1.0; 4]);
         for target in 0..COLOR_TARGETS {
-            let float10 = self.float10_targets & (1 << target) != 0;
-            let unorm = self.unorm_targets & (1 << target) != 0;
-            if self.colors_written & (1 << target) == 0 || !(float10 || unorm) {
+            if self.colors_written & (1 << target) == 0 {
                 continue;
             }
             let output = self.outputs[target as usize];
-            let vec4 = self.vec4;
             let color = self.compute(op::LOAD, vec4, &[output]);
-            let low = self.vconst([0.0; 4]);
-            let top = if float10 { FLOAT10_MAX } else { 1.0 };
-            let high = self.vconst([top, top, top, 1.0]);
+            let bit = self.m.uint_constant(1u32 << target);
+            let f10_bits = self.compute(op::BITWISE_AND, uint, &[float10_mask, bit]);
+            let is_float10 = self.compute(op::I_NOT_EQUAL, boolean, &[f10_bits, uint_zero]);
+            let unorm_bits = self.compute(op::BITWISE_AND, uint, &[unorm_mask, bit]);
+            let is_unorm = self.compute(op::I_NOT_EQUAL, boolean, &[unorm_bits, uint_zero]);
+            let needs_clamp = self.compute(op::LOGICAL_OR, boolean, &[is_float10, is_unorm]);
+            let high = self.select(vec4, is_float10, high_float10, high_unorm);
             let clamped = self.glsl(vec4, glsl::F_CLAMP, &[color, low, high]);
-            self.store(output, vec4, clamped);
+            let final_color = self.select(vec4, needs_clamp, clamped, color);
+            self.store(output, vec4, final_color);
         }
     }
 
@@ -1529,10 +1635,15 @@ impl Builder {
         if channels == [0, 1, 2, 3] {
             return vector;
         }
+        if let Some(&value) = self.shuffles.get(&(vector, channels)) {
+            return value;
+        }
         let vec4 = self.vec4;
         let mut operands = vec![vector, vector];
         operands.extend_from_slice(&channels);
-        self.compute(op::VECTOR_SHUFFLE, vec4, &operands)
+        let value = self.compute(op::VECTOR_SHUFFLE, vec4, &operands);
+        self.shuffles.insert((vector, channels), value);
+        value
     }
 
     fn source(&mut self, alu: Alu, number: u32) -> Result<Id, String> {
@@ -1702,7 +1813,10 @@ impl Builder {
     fn export_target(&mut self, index: u32) -> Result<Id, String> {
         match (self.stage, index) {
             (Stage::Vertex, EXPORT_POSITION) => Ok(self.raw_position),
-            (Stage::Vertex, EXPORT_POINT_SIZE) => Ok(self.raw_point_size),
+            (Stage::Vertex, EXPORT_POINT_SIZE) => {
+                self.writes_point_size = true;
+                Ok(self.raw_point_size)
+            }
             (Stage::Vertex, n) if n < INTERPOLANTS => {
                 self.interpolants_written |= 1 << n;
                 Ok(self.outputs[n as usize])
@@ -1750,6 +1864,16 @@ impl Builder {
         if !self.jumps {
             return body(self);
         }
+        let clause = index as i32;
+        match self.skip_known {
+            // Skipped in every lane: nothing it does takes effect
+            SkipKnown::Exactly(skip) if skip > clause => return Ok(()),
+            // No lane can be skipped here: no check, no lane mask
+            SkipKnown::Exactly(skip) | SkipKnown::AtMost(skip) if skip <= clause => {
+                return body(self);
+            }
+            SkipKnown::Exactly(_) | SkipKnown::AtMost(_) => {}
+        }
         let (int, boolean) = (self.int, self.boolean);
         let skip = self.compute(op::LOAD, int, &[self.skip]);
         let here = self.m.int_constant(index as i32);
@@ -1761,6 +1885,17 @@ impl Builder {
     }
 
     fn set_skip(&mut self, clause: i32) {
+        // A store in every lane makes the value exact; one under a lane mask or inside a
+        // selection adds a possible value
+        self.skip_known = if self.active.is_none() && self.branch_depth == 0 {
+            SkipKnown::Exactly(clause)
+        } else {
+            match self.skip_known {
+                SkipKnown::Exactly(skip) | SkipKnown::AtMost(skip) => {
+                    SkipKnown::AtMost(skip.max(clause))
+                }
+            }
+        };
         let value = self.m.int_constant(clause);
         let (skip, int) = (self.skip, self.int);
         self.store(skip, int, value);
@@ -1819,7 +1954,9 @@ impl Builder {
         let vector_active = alu.vector_write_mask() != 0
             || matches!(vector_opcode, 24..=27)
             || (PREDICATE_PUSH_FIRST..=PREDICATE_PUSH_LAST).contains(&vector_opcode);
-        let scalar_active = scalar_opcode != SCALAR_NONE;
+        // RETAIN_PREV writing no channel does nothing: PS keeps its value, its operand unread
+        let scalar_active = scalar_opcode != SCALAR_NONE
+            && !(scalar_opcode == RETAIN_PREVIOUS && alu.scalar_write_mask() == 0);
         // Read every source first: vector and scalar results are written together
         let src1 = if vector_active && source_count >= 1 {
             Some(self.source(alu, 1)?)
@@ -2237,9 +2374,27 @@ impl Builder {
             12 => self.glsl(float, glsl::TRUNC, &[a]),
             13 => self.glsl(float, glsl::FLOOR, &[a]),
             14 => self.glsl(float, glsl::EXP2, &[a]),
-            15 | 16 => self.glsl(float, glsl::LOG2, &[a]),
-            17..=19 => self.compute(op::F_DIV, float, &[one, a]),
-            20..=22 => self.glsl(float, glsl::INVERSE_SQRT, &[a]),
+            15 => {
+                // LOG_CLAMP: clamp -Inf (log2(0)) to -FLT_MAX (AMD R600 ISA)
+                let val = self.glsl(float, glsl::LOG2, &[a]);
+                let (lo, hi) = (self.fconst(-f32::MAX), self.fconst(f32::MAX));
+                self.glsl(float, glsl::F_CLAMP, &[val, lo, hi])
+            }
+            16 => self.glsl(float, glsl::LOG2, &[a]),
+            17 => {
+                // RECIP_CLAMP: clamp ±Inf (1/0) to ±FLT_MAX (AMD R600 ISA)
+                let val = self.compute(op::F_DIV, float, &[one, a]);
+                let (lo, hi) = (self.fconst(-f32::MAX), self.fconst(f32::MAX));
+                self.glsl(float, glsl::F_CLAMP, &[val, lo, hi])
+            }
+            18 | 19 => self.compute(op::F_DIV, float, &[one, a]),
+            20 => {
+                // RECIPSQ_CLAMP: clamp +Inf (rsqrt(0)) to +FLT_MAX (AMD R600 ISA)
+                let val = self.glsl(float, glsl::INVERSE_SQRT, &[a]);
+                let (lo, hi) = (self.fconst(-f32::MAX), self.fconst(f32::MAX));
+                self.glsl(float, glsl::F_CLAMP, &[val, lo, hi])
+            }
+            21 | 22 => self.glsl(float, glsl::INVERSE_SQRT, &[a]),
             // The operand from W minus the one from X: Beyond Good & Evil HD's linear fog
             // takes 1 / (end - start) from `SUBs C4.xxyy` with C4 = (start 0, end 5000); X - W
             // gave a negative factor and every surface came out the fog colour
@@ -2372,77 +2527,18 @@ impl Builder {
         let push = self.push;
         let base_pointer = self.compute(op::ACCESS_CHAIN, pointer, &[push, member, row, column]);
         let base = self.compute(op::LOAD, uint, &[base_pointer]);
-        // Bit 31 selects vertex_cache, bit 30 selects host_ram (with bits 28..29 = endian mode);
-        // bits 0..27 hold the word offset in the selected buffer.
+        // The cache bit picks the buffer; both loads stay in bounds (the other reads word 0)
+        let cache_bit = self.m.uint_constant(SLOT_IN_CACHE);
+        let flag = self.compute(op::BITWISE_AND, uint, &[base, cache_bit]);
         let zero_word = self.m.uint_constant(0);
         let boolean = self.boolean;
-        let cache_bit = self.m.uint_constant(SLOT_IN_CACHE);
-        let cache_flag = self.compute(op::BITWISE_AND, uint, &[base, cache_bit]);
-        let in_cache = self.compute(op::I_NOT_EQUAL, boolean, &[cache_flag, zero_word]);
-        let host_bit = self.m.uint_constant(SLOT_IN_HOST_RAM);
-        let host_flag = self.compute(op::BITWISE_AND, uint, &[base, host_bit]);
-        let in_host_ram = self.compute(op::I_NOT_EQUAL, boolean, &[host_flag, zero_word]);
-        let endian_shift = self.m.uint_constant(SLOT_ENDIAN_SHIFT);
-        let three = self.m.uint_constant(3);
-        let shifted_endian = self.compute(op::SHIFT_RIGHT_LOGICAL, uint, &[base, endian_shift]);
-        let endian = self.compute(op::BITWISE_AND, uint, &[shifted_endian, three]);
-        let one_u = self.m.uint_constant(1);
-        let two_u = self.m.uint_constant(2);
-        let is_e1 = self.compute(op::I_EQUAL, boolean, &[endian, one_u]);
-        let is_e2 = self.compute(op::I_EQUAL, boolean, &[endian, two_u]);
-        let swap_bytes = self.compute(op::LOGICAL_OR, boolean, &[is_e1, is_e2]);
-        let hi_bit = self.compute(op::BITWISE_AND, uint, &[endian, two_u]);
-        let swap_halves = self.compute(op::I_NOT_EQUAL, boolean, &[hi_bit, zero_word]);
-        let offset_mask = self.m.uint_constant(SLOT_OFFSET_MASK);
-        let base = self.compute(op::BITWISE_AND, uint, &[base, offset_mask]);
+        let in_cache = self.compute(op::I_NOT_EQUAL, boolean, &[flag, zero_word]);
+        let base = self.compute(op::BITWISE_XOR, uint, &[base, flag]);
         let stride = self.m.uint_constant(stride);
         let scaled = self.compute(op::I_MUL, uint, &[index, stride]);
         let offset = self.m.uint_constant(fetch.vertex_offset());
         let first = self.compute(op::I_ADD, uint, &[base, scaled]);
         let first = self.compute(op::I_ADD, uint, &[first, offset]);
-        let word = |builder: &mut Builder, k: u32| -> Id {
-            let k = builder.m.uint_constant(k);
-            let address = builder.compute(op::I_ADD, uint, &[first, k]);
-            let pointer = builder.m.pointer(value::STORAGE_UNIFORM, uint);
-            let zero = builder.m.int_constant(0);
-            let (vertices, cache, host_ram) = (builder.vertices, builder.vertex_cache, builder.host_ram);
-            let uint = builder.uint;
-            // Uniform per-draw branch: avoids reading host_ram when inactive and avoids
-            // reading upload/vertex_cache when reading directly from guest RAM.
-            let (host_label, copy_label, merge_label) =
-                (builder.m.id(), builder.m.id(), builder.m.id());
-            builder.code(op::SELECTION_MERGE, &[merge_label, value::SELECTION_CONTROL_NONE]);
-            builder.code(op::BRANCH_CONDITIONAL, &[in_host_ram, host_label, copy_label]);
-            builder.label(host_label);
-            let element = builder.compute(op::ACCESS_CHAIN, pointer, &[host_ram, zero, address]);
-            let raw = builder.compute(op::LOAD, uint, &[element]);
-            let mask_00ff = builder.m.uint_constant(0x00FF_00FF);
-            let eight = builder.m.uint_constant(8);
-            let sixteen = builder.m.uint_constant(16);
-            let lo = builder.compute(op::BITWISE_AND, uint, &[raw, mask_00ff]);
-            let lo_sh = builder.compute(op::SHIFT_LEFT_LOGICAL, uint, &[lo, eight]);
-            let hi_sh = builder.compute(op::SHIFT_RIGHT_LOGICAL, uint, &[raw, eight]);
-            let hi = builder.compute(op::BITWISE_AND, uint, &[hi_sh, mask_00ff]);
-            let swapped_b = builder.compute(op::BITWISE_OR, uint, &[lo_sh, hi]);
-            let v1 = builder.compute(op::SELECT, uint, &[swap_bytes, swapped_b, raw]);
-            let r_lo = builder.compute(op::SHIFT_LEFT_LOGICAL, uint, &[v1, sixteen]);
-            let r_hi = builder.compute(op::SHIFT_RIGHT_LOGICAL, uint, &[v1, sixteen]);
-            let swapped_h = builder.compute(op::BITWISE_OR, uint, &[r_lo, r_hi]);
-            let host_word = builder.compute(op::SELECT, uint, &[swap_halves, swapped_h, v1]);
-            builder.code(op::BRANCH, &[merge_label]);
-            builder.label(copy_label);
-            let upload_index = builder.compute(op::SELECT, uint, &[in_cache, zero_word, address]);
-            let cache_index = builder.compute(op::SELECT, uint, &[in_cache, address, zero_word]);
-            let element =
-                builder.compute(op::ACCESS_CHAIN, pointer, &[vertices, zero, upload_index]);
-            let uploaded = builder.compute(op::LOAD, uint, &[element]);
-            let element = builder.compute(op::ACCESS_CHAIN, pointer, &[cache, zero, cache_index]);
-            let cached = builder.compute(op::LOAD, uint, &[element]);
-            let copy_word = builder.compute(op::SELECT, uint, &[in_cache, cached, uploaded]);
-            builder.code(op::BRANCH, &[merge_label]);
-            builder.label(merge_label);
-            builder.compute(op::PHI, uint, &[host_word, host_label, copy_word, copy_label])
-        };
         let format_words = match fetch.vertex_format() {
             format::K_32_32_FLOAT => 2,
             format::K_32_32_32_FLOAT => 3,
@@ -2464,6 +2560,47 @@ impl Builder {
             || self.index_written;
         let used = if computed { WHOLE_BUFFER } else { used };
         self.vertex_words[slot] = self.vertex_words[slot].max(used);
+        // Coherent uniform branch on `in_cache`: loads `0..format_words` from only the active
+        // SSBO (`vertex_cache` or `vertices`), halving vertex memory bandwidth vs dual loads.
+        let pointer = self.m.pointer(value::STORAGE_UNIFORM, uint);
+        let zero = self.m.int_constant(0);
+        let (vertices, cache) = (self.vertices, self.vertex_cache);
+        let word_count = (format_words as usize).min(4);
+        let mut addresses = [zero_word; 4];
+        for k in 0..word_count {
+            addresses[k] = if k == 0 {
+                first
+            } else {
+                let k_const = self.m.uint_constant(k as u32);
+                self.compute(op::I_ADD, uint, &[first, k_const])
+            };
+        }
+        let (cache_label, upload_label, merge_label) = (self.m.id(), self.m.id(), self.m.id());
+        self.code(op::SELECTION_MERGE, &[merge_label, value::SELECTION_CONTROL_NONE]);
+        self.code(op::BRANCH_CONDITIONAL, &[in_cache, cache_label, upload_label]);
+        self.label(cache_label);
+        let mut cached_words = [zero_word; 4];
+        for k in 0..word_count {
+            let element = self.compute(op::ACCESS_CHAIN, pointer, &[cache, zero, addresses[k]]);
+            cached_words[k] = self.compute(op::LOAD, uint, &[element]);
+        }
+        self.code(op::BRANCH, &[merge_label]);
+        self.label(upload_label);
+        let mut uploaded_words = [zero_word; 4];
+        for k in 0..word_count {
+            let element = self.compute(op::ACCESS_CHAIN, pointer, &[vertices, zero, addresses[k]]);
+            uploaded_words[k] = self.compute(op::LOAD, uint, &[element]);
+        }
+        self.code(op::BRANCH, &[merge_label]);
+        self.label(merge_label);
+        let mut fetched_words = [zero_word; 4];
+        for k in 0..word_count {
+            fetched_words[k] = self.compute(
+                op::PHI,
+                uint,
+                &[cached_words[k], cache_label, uploaded_words[k], upload_label],
+            );
+        }
         let components: Vec<Id> = match fetch.vertex_format() {
             format::K_32_FLOAT
             | format::K_32_32_FLOAT
@@ -2477,7 +2614,7 @@ impl Builder {
                 };
                 (0..count)
                     .map(|k| {
-                        let bits = word(self, k);
+                        let bits = fetched_words[k as usize];
                         self.compute(op::BITCAST, float, &[bits])
                     })
                     .collect()
@@ -2489,13 +2626,11 @@ impl Builder {
                 let signed = fetch.vertex_signed();
                 let integer = fetch.vertex_integer();
                 let vec2 = self.m.vector(float, 2);
-                let mut loaded_words: [Option<Id>; 4] = [None; 4];
                 let mut unpacked_halves: [Option<Id>; 2] = [None; 2];
                 fields
                     .iter()
                     .map(|&(index, offset, bits)| {
-                        let raw = *loaded_words[index as usize]
-                            .get_or_insert_with(|| word(self, index));
+                        let raw = fetched_words[index as usize];
                         if half {
                             // Two half floats per word, component 0 in the low half
                             let pair = *unpacked_halves[index as usize]
@@ -2659,15 +2794,8 @@ impl Builder {
             } else {
                 2
             };
-            self.m.enable_image_query();
-            let image_type = self.m.image_of(sampled_type);
-            let plain = self.compute(op::IMAGE, image_type, &[image]);
-            let (int, float) = (self.int, self.float);
-            let ivec = self.m.vector(int, count);
-            let fvec = self.m.vector(float, count);
-            let lod = self.m.int_constant(0);
-            let size = self.compute(op::IMAGE_QUERY_SIZE_LOD, ivec, &[plain, lod]);
-            let size = self.compute(op::CONVERT_S_TO_F, fvec, &[size]);
+            let fvec = self.m.vector(self.float, count);
+            let size = self.texture_size(sampled_type, image, count);
             let parts: Vec<Id> = offsets[..count as usize]
                 .iter()
                 .map(|&o| self.fconst(o as f32 / 2.0))
@@ -2694,15 +2822,8 @@ impl Builder {
             } else {
                 2
             };
-            self.m.enable_image_query();
-            let image_type = self.m.image_of(sampled_type);
-            let plain = self.compute(op::IMAGE, image_type, &[image]);
-            let (int, float) = (self.int, self.float);
-            let ivec = self.m.vector(int, count);
-            let fvec = self.m.vector(float, count);
-            let lod = self.m.int_constant(0);
-            let size = self.compute(op::IMAGE_QUERY_SIZE_LOD, ivec, &[plain, lod]);
-            let size = self.compute(op::CONVERT_S_TO_F, fvec, &[size]);
+            let fvec = self.m.vector(self.float, count);
+            let size = self.texture_size(sampled_type, image, count);
             let texels = self.compute(op::F_MUL, fvec, &[coordinates, size]);
             let floor = self.glsl(fvec, glsl::FLOOR, &[texels]);
             let halves: Vec<Id> = (0..count).map(|_| self.fconst(0.5)).collect();
@@ -2722,15 +2843,8 @@ impl Builder {
             } else {
                 2
             };
-            self.m.enable_image_query();
-            let image_type = self.m.image_of(sampled_type);
-            let plain = self.compute(op::IMAGE, image_type, &[image]);
-            let (int, float) = (self.int, self.float);
-            let ivec = self.m.vector(int, count);
-            let fvec = self.m.vector(float, count);
-            let lod = self.m.int_constant(0);
-            let size = self.compute(op::IMAGE_QUERY_SIZE_LOD, ivec, &[plain, lod]);
-            let size = self.compute(op::CONVERT_S_TO_F, fvec, &[size]);
+            let fvec = self.m.vector(self.float, count);
+            let size = self.texture_size(sampled_type, image, count);
             let texels = self.compute(op::F_MUL, fvec, &[coordinates, size]);
             let halves: Vec<Id> = (0..count).map(|_| self.fconst(0.5)).collect();
             let half = self.compute(op::COMPOSITE_CONSTRUCT, fvec, &halves);
@@ -2814,6 +2928,28 @@ impl Builder {
         self.write(fetch.dest_register(), mask, false, vector)
     }
 
+    /// The top level's size of the sampled image `image` (entry-loaded, of type `sampled_type`)
+    /// in its first `count` components as floats: queried once in `entry`, which dominates
+    /// every fetch (a shadow filter's 24 offset fetches of one map queried it 24 times)
+    fn texture_size(&mut self, sampled_type: Id, image: Id, count: u32) -> Id {
+        if let Some(&size) = self.texture_sizes.get(&(image, count)) {
+            return size;
+        }
+        self.m.enable_image_query();
+        let body = std::mem::replace(&mut self.body, std::mem::take(&mut self.entry));
+        let image_type = self.m.image_of(sampled_type);
+        let plain = self.compute(op::IMAGE, image_type, &[image]);
+        let (int, float) = (self.int, self.float);
+        let ivec = self.m.vector(int, count);
+        let fvec = self.m.vector(float, count);
+        let lod = self.m.int_constant(0);
+        let size = self.compute(op::IMAGE_QUERY_SIZE_LOD, ivec, &[plain, lod]);
+        let size = self.compute(op::CONVERT_S_TO_F, fvec, &[size]);
+        self.entry = std::mem::replace(&mut self.body, body);
+        self.texture_sizes.insert((image, count), size);
+        size
+    }
+
     /// The direction a cube fetch's (s, t, face) stands for. After CUBEv, shaders scale the
     /// face coordinates by 1 / |2 * major axis| and add 1.5 (NFS MW ps 55b8a730), so s and t
     /// lie in [1, 2]; faces follow CUBEv's ids with the usual cube map orientation (+X: sc =
@@ -2856,6 +2992,7 @@ impl Builder {
     // Assembly
 
     fn finish(mut self) -> Translated {
+        let tessellated = self.tessellated();
         let (void, vec4, float) = (self.void, self.vec4, self.float);
         let function_type = self.m.function_type(void);
         let register_array = self.m.array(vec4, REGISTERS);
@@ -2865,6 +3002,7 @@ impl Builder {
         let boolean = self.boolean;
         let bool_pointer = self.m.pointer(value::STORAGE_FUNCTION, boolean);
         let model = match self.stage {
+            Stage::Vertex if self.tessellated() => value::EXECUTION_MODEL_TESSELLATION_EVALUATION,
             Stage::Vertex => value::EXECUTION_MODEL_VERTEX,
             Stage::Pixel => value::EXECUTION_MODEL_FRAGMENT,
         };
@@ -2874,6 +3012,21 @@ impl Builder {
         }
         let interface = self.interface.clone();
         self.m.entry_point(model, main, "main", &interface);
+        if self.tessellated() {
+            // Quads cut into equal segments. The corner order of `geometry::patch_grid`'s
+            // (0,0) (1,0) (1,1) is counter-clockwise with v up, but Vulkan's tessellation
+            // domain origin is the upper left by default (v down: VK_TESSELLATION_DOMAIN_
+            // ORIGIN_UPPER_LEFT), which mirrors the winding: clockwise here gives the grid's
+            // facing. Counter-clockwise culled Fable II's terrain as back faces (ground gone)
+            self.m.enable_tessellation();
+            for mode in [
+                value::EXECUTION_MODE_QUADS,
+                value::EXECUTION_MODE_SPACING_EQUAL,
+                value::EXECUTION_MODE_VERTEX_ORDER_CW,
+            ] {
+                self.m.execution_mode(main, mode);
+            }
+        }
         if self.stage == Stage::Pixel {
             self.m
                 .execution_mode(main, value::EXECUTION_MODE_ORIGIN_UPPER_LEFT);
@@ -2887,6 +3040,7 @@ impl Builder {
         let one = self.m.float_constant(1.0);
         let zero = zero4[0];
         let body = std::mem::take(&mut self.body);
+        self.forget_block_values();
         // Emit epilogue before prologue so `self.initial` also records any debug register
         // reads (FREY_PS_SHOW / FREY_VS_CAPTURE) before prologue prunes unused register zeros.
         self.epilogue();
@@ -2906,46 +3060,33 @@ impl Builder {
         let show_snapshot = self.show_snapshot;
         let entry = std::mem::take(&mut self.entry);
         let entry_label = self.entry_label;
-        let (bvec4, uint) = (self.bvec4, self.uint);
+        let bvec4 = self.bvec4;
         let (legacy_mul_vec4_fn, legacy_mul_scalar_fn) = (
             self.legacy_mul_vec4_fn,
             self.legacy_mul_scalar_fn,
         );
         let loop_counters = std::mem::take(&mut self.loop_counters);
         let mut m = self.m;
-        // Emit shared 0-rule multiply helpers before `main` (keeps the Turnip fmadz bitmask
-        // workaround while cutting per-multiply SPIR-V size from 39 words to 6 words)
+        // Shared 0-rule multiply helpers before `main` (one 6-word call per multiply):
+        // `min(|a|, |b|) == 0 ? 0 : a * b`, the form Mesa lowers its own fmulz to on Adreno
+        // (`lower_fmulz_with_abs_min`: the absolute values are free source modifiers of min),
+        // four operations a component instead of six with the masked product; NIR may fuse it
+        // with an add (ffmaz, lowered the same way since Mesa 8dc4e8094ee: AK-Turnip 1.17
+        // without that lowering aborted on fmadz, which the masked product had avoided)
+        let glsl_import = m.glsl();
         let emit_legacy_mul = |m: &mut Module, func_id: Id, vector: bool| {
             let kind = if vector { vec4 } else { float };
             let cond_kind = if vector { bvec4 } else { boolean };
-            let bits_kind = if vector { m.vector(uint, 4) } else { uint };
             let zero = if vector {
                 let z = m.float_constant(0.0);
                 m.constant_composite(vec4, &[z; 4])
             } else {
                 m.float_constant(0.0)
             };
-            let (none, all) = if vector {
-                let (n, a) = (m.uint_constant(0), m.uint_constant(u32::MAX));
-                (
-                    m.constant_composite(bits_kind, &[n; 4]),
-                    m.constant_composite(bits_kind, &[a; 4]),
-                )
-            } else {
-                (m.uint_constant(0), m.uint_constant(u32::MAX))
-            };
             let fn_type = m.function_type_with(kind, &[kind, kind]);
             let (a, b, label) = (m.id(), m.id(), m.id());
-            let (product, a_zero, b_zero, either, mask, bits, masked, result) = (
-                m.id(),
-                m.id(),
-                m.id(),
-                m.id(),
-                m.id(),
-                m.id(),
-                m.id(),
-                m.id(),
-            );
+            let (product, a_abs, b_abs, smaller, either, result) =
+                (m.id(), m.id(), m.id(), m.id(), m.id(), m.id());
             m.code(
                 op::FUNCTION,
                 &[kind, func_id, value::FUNCTION_CONTROL_NONE, fn_type],
@@ -2954,13 +3095,11 @@ impl Builder {
             m.code(op::FUNCTION_PARAMETER, &[kind, b]);
             m.code(op::LABEL, &[label]);
             m.code(op::F_MUL, &[kind, product, a, b]);
-            m.code(op::F_ORD_EQUAL, &[cond_kind, a_zero, a, zero]);
-            m.code(op::F_ORD_EQUAL, &[cond_kind, b_zero, b, zero]);
-            m.code(op::LOGICAL_OR, &[cond_kind, either, a_zero, b_zero]);
-            m.code(op::SELECT, &[bits_kind, mask, either, none, all]);
-            m.code(op::BITCAST, &[bits_kind, bits, product]);
-            m.code(op::BITWISE_AND, &[bits_kind, masked, bits, mask]);
-            m.code(op::BITCAST, &[kind, result, masked]);
+            m.code(op::EXT_INST, &[kind, a_abs, glsl_import, glsl::F_ABS, a]);
+            m.code(op::EXT_INST, &[kind, b_abs, glsl_import, glsl::F_ABS, b]);
+            m.code(op::EXT_INST, &[kind, smaller, glsl_import, glsl::N_MIN, a_abs, b_abs]);
+            m.code(op::F_ORD_EQUAL, &[cond_kind, either, smaller, zero]);
+            m.code(op::SELECT, &[kind, result, either, zero, product]);
             m.code(op::RETURN_VALUE, &[result]);
             m.code(op::FUNCTION_END, &[]);
         };
@@ -3037,6 +3176,7 @@ impl Builder {
             textures: self.samplers.iter().map(|s| s.0).collect(),
             texture_mask,
             memexport: self.memexport,
+            tessellated,
             interpolants: self.interpolants_written,
             colors: self.colors_written,
             constants: self.constants_read,
@@ -3086,7 +3226,25 @@ impl Builder {
                 let int = self.int;
                 let float = self.float;
                 let index = self.compute(op::LOAD, int, &[self.vertex_index]);
-                if self.patch & PATCH_QUAD != 0 {
+                if self.tessellated() {
+                    // R0 = (patch number, u, v, 0): the cell's number and the tessellation
+                    // coordinate (`crate::tessellation`)
+                    let uint = self.uint;
+                    let cell = self.compute(op::LOAD, uint, &[self.patch_cell]);
+                    let shift = self.m.uint_constant(crate::tessellation::CELL_SEGMENT_BITS);
+                    let patch = self.compute(op::SHIFT_RIGHT_LOGICAL, uint, &[cell, shift]);
+                    let patch = self.compute(op::CONVERT_U_TO_F, float, &[patch]);
+                    let vec3 = self.m.vector(float, 3);
+                    let coord = self.compute(op::LOAD, vec3, &[self.tess_coord]);
+                    let u = self.component(coord, 0);
+                    let v = self.component(coord, 1);
+                    let r0 = self.compute(op::COMPOSITE_CONSTRUCT, vec4, &[patch, u, v, zero]);
+                    let pointer = self.register_pointer(0);
+                    self.code(op::STORE, &[pointer, r0]);
+                    let r1 = self.compute(op::COMPOSITE_CONSTRUCT, vec4, &[zero, zero, zero, zero]);
+                    let pointer = self.register_pointer(1);
+                    self.code(op::STORE, &[pointer, r1]);
+                } else if self.patch & PATCH_QUAD != 0 {
                     // `quad_patch_vertex`: (u, v) = (i, j) / S
                     let field = |builder: &mut Self, shift: u32, bits: u32| {
                         let shift = builder.m.int_constant(shift as i32);
@@ -3612,9 +3770,26 @@ impl Builder {
         if CAPTURE_THIS.with(|capture| capture.get()) {
             self.capture_position(raw, position);
         }
+        // Point size (push constant's last vec4: register size, -, min, max): the register's
+        // (PA_SU_POINT_SIZE) unless the shader exports its own (oPts, export 63) and the
+        // export mode is a sprite one (the renderer then sends max > 0); the export clamped to
+        // PA_SU_POINT_MINMAX as diameters. Fable II's occlusion points, drawn at the register's
+        // 64 pixels each, took 10 ms of GPU a frame (23 draws of 4096 points).
         let point_pointer = self.compute(op::ACCESS_CHAIN, pointer, &[push, member3]);
         let point = self.compute(op::LOAD, vec4, &[point_pointer]);
-        let size = self.component(point, 0);
+        // A sprite mode with no size exported (Fable II's occlusion points: ALLOC Position
+        // SIZE 0) clamps a zero size: the smallest point PA_SU_POINT_MINMAX allows
+        let register_size = self.component(point, 0);
+        let (min, max) = (self.component(point, 2), self.component(point, 3));
+        let exported = if self.writes_point_size {
+            let raw = self.compute(op::LOAD, vec4, &[self.raw_point_size]);
+            self.component(raw, 0)
+        } else {
+            zero
+        };
+        let clamped = self.glsl(float, glsl::F_CLAMP, &[exported, min, max]);
+        let sprite = self.compute(op::F_ORD_GREATER_THAN, boolean, &[max, zero]);
+        let size = self.compute(op::SELECT, float, &[sprite, clamped, register_size]);
         self.code(op::STORE, &[self.point_size, size]);
     }
 }
@@ -3741,6 +3916,18 @@ mod tests {
         assert_eq!(translated.vertex_slots, vec![0]);
         assert_eq!(translated.interpolants, 1);
         validate(&translated.spirv);
+    }
+
+    #[test]
+    fn hardware_patch_vertex_shader_is_a_valid_evaluation_stage() {
+        let control = ControlConstants { patch: PATCH_ON | PATCH_QUAD | PATCH_HARDWARE, ..ControlConstants::default() };
+        let translated = translate(&VERTEX, Stage::Vertex, 0, 0, 0, &control).unwrap();
+        assert!(translated.tessellated);
+        // OpEntryPoint TessellationEvaluation
+        assert!(translated.spirv.windows(2).any(|w| (w[0] & 0xFFFF) == 15 && w[1] == value::EXECUTION_MODEL_TESSELLATION_EVALUATION));
+        validate(&translated.spirv);
+        let grid = ControlConstants { patch: PATCH_ON | PATCH_QUAD, ..ControlConstants::default() };
+        assert!(!translate(&VERTEX, Stage::Vertex, 0, 0, 0, &grid).unwrap().tessellated);
     }
 
     #[test]

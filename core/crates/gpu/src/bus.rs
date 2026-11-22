@@ -91,3 +91,24 @@ pub trait GpuBus {
         }
     }
 }
+
+/// Guest-visible synchronization points of the command processors in this process: what can
+/// tell the guest the GPU went past earlier draws (fences, the ring read pointer, scratch
+/// mirrors, memory writes, interrupts, query results written at once) or waits for its writes.
+/// Between two equal readings the guest had no sign that the GPU passed a draw of the current
+/// submission, so memory such a draw read was not (legitimately) rewritten since: a copy of
+/// guest memory made for an earlier draw of the span may serve a later one. Results the
+/// renderer writes when a submission's fence signals (occlusion counts, exports, resolves)
+/// concern earlier submissions only and are not counted. Process-wide: several processors
+/// (tests) only bump it more often, which lets fewer copies serve again.
+pub static GUEST_SYNC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// One more synchronization point (see `GUEST_SYNC`)
+pub fn guest_sync_point() {
+    GUEST_SYNC.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The current count of synchronization points
+pub fn guest_sync() -> u64 {
+    GUEST_SYNC.load(std::sync::atomic::Ordering::Relaxed)
+}

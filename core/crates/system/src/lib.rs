@@ -4,6 +4,7 @@
 //! the interpreter, dispatching import calls to the HLE kernel. Threads, scheduling and the GPU
 //! come in later stages (Obsidian "Frey/03 План этапов").
 
+pub mod device_heat;
 pub mod address_map;
 pub mod gpu_thread;
 pub mod hle;

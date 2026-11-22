@@ -175,7 +175,6 @@ impl Statistics {
         self.enabled
     }
 
-    #[cfg(test)]
     pub(crate) fn completed(&self) -> (u64, f64, f64, u64, u64) {
         (
             self.count,

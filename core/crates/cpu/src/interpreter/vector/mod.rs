@@ -410,14 +410,14 @@ pub fn vspltisw<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
 }
 
 pub fn vcfsx<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
-    immediate_unary(core, db(word), |b, _| {
-        float::from_signed(b, uimm5(word) as i32)
+    immediate_unary(core, db(word), |b, context| {
+        float::from_signed(b, uimm5(word) as i32, context)
     })
 }
 
 pub fn vcfux<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
-    immediate_unary(core, db(word), |b, _| {
-        float::from_unsigned(b, uimm5(word) as i32)
+    immediate_unary(core, db(word), |b, context| {
+        float::from_unsigned(b, uimm5(word) as i32, context)
     })
 }
 
@@ -522,7 +522,7 @@ pub fn mfvscr<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
 }
 
 pub fn mtvscr<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
-    core.state.vscr = core.state.vr[rb(word)] as u32;
+    core.state.vscr = (core.state.vr[rb(word)] as u32) & (VSCR_NON_JAVA | VSCR_SATURATED);
     Ok(Flow::Next)
 }
 
@@ -701,12 +701,14 @@ pub fn vspltisw128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
 /// the games' signed conversions, a sensible 2^-31 and a senseless "-1". As signed, Forza
 /// Horizon 2's camera (fixed point, 829BD6FC, field 17) was 2^32 times too far from its car.
 pub fn vcsxwfp128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
-    immediate_unary(core, db128(word), |b, _| float::from_signed(b, uimm5(word) as i32))
+    immediate_unary(core, db128(word), |b, context| {
+        float::from_signed(b, uimm5(word) as i32, context)
+    })
 }
 
 pub fn vcuxwfp128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
-    immediate_unary(core, db128(word), |b, _| {
-        float::from_unsigned(b, uimm5(word) as i32)
+    immediate_unary(core, db128(word), |b, context| {
+        float::from_unsigned(b, uimm5(word) as i32, context)
     })
 }
 
@@ -883,19 +885,19 @@ pub fn vpkd3d128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let (d, b) = db128(word);
     let (kind, pack, shift) = (field(word, 18, 3), field(word, 16, 2), field(word, 6, 2));
     let [x, y, z, w] = lanes::words(core.state.vr[b]);
-    let packed: Vec<u32> = match kind {
+    let (packed, len): ([u32; 2], usize) = match kind {
         VPKD3D_D3DCOLOR => {
             let byte = |word| biased_field(word, 0, u8::MAX as i32);
-            vec![byte(w) << 24 | byte(x) << 16 | byte(y) << 8 | byte(z)]
+            ([byte(w) << 24 | byte(x) << 16 | byte(y) << 8 | byte(z), 0], 1)
         }
-        VPKD3D_NORMSHORT2 => vec![short_pair(x, y)],
+        VPKD3D_NORMSHORT2 => ([short_pair(x, y), 0], 1),
         VPKD3D_NORMPACKED32 => {
             let ten = |word| biased_field(word, -511, 511) & 0x3FF;
-            vec![biased_field(w, 0, 3) << 30 | ten(z) << 20 | ten(y) << 10 | ten(x)]
+            ([biased_field(w, 0, 3) << 30 | ten(z) << 20 | ten(y) << 10 | ten(x), 0], 1)
         }
-        VPKD3D_FLOAT16_2 => vec![half_pair(x, y)],
-        VPKD3D_NORMSHORT4 => vec![short_pair(x, y), short_pair(z, w)],
-        VPKD3D_FLOAT16_4 => vec![half_pair(x, y), half_pair(z, w)],
+        VPKD3D_FLOAT16_2 => ([half_pair(x, y), 0], 1),
+        VPKD3D_NORMSHORT4 => ([short_pair(x, y), short_pair(z, w)], 2),
+        VPKD3D_FLOAT16_4 => ([half_pair(x, y), half_pair(z, w)], 2),
         _ => {
             return Err(crate::interpreter::Exit::Unimplemented {
                 mnemonic: &VPKD3D_TYPE_NAMES[kind as usize],
@@ -903,16 +905,16 @@ pub fn vpkd3d128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
             })
         }
     };
-    if pack as usize != packed.len() {
+    if pack as usize != len {
         return Err(crate::interpreter::Exit::Unimplemented {
             mnemonic: &"vpkd3d128 pack size other than the type's",
             word,
         });
     }
     let mut value = lanes::words(core.state.vr[d]);
-    let start = 4 - packed.len();
-    for (index, packed) in packed.iter().enumerate() {
-        value[(start + index + 4 - shift as usize) % 4] = *packed;
+    let start = 4 - len;
+    for (index, &packed_word) in packed[..len].iter().enumerate() {
+        value[(start + index + 4 - shift as usize) % 4] = packed_word;
     }
     core.finish_vector(d, lanes::from_words(value), Context::default())
 }

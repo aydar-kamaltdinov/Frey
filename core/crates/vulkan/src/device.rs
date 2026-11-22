@@ -40,6 +40,9 @@ pub struct Device {
     pub entry: ash::Entry,
     /// Surfaces of the platform's windows and a swapchain on them can be made (`present`)
     pub presentable: bool,
+    /// `VK_GOOGLE_display_timing` (Android's swapchain): the panel's refresh period and when
+    /// each presented frame reached the screen (`present::Presenter`, `set_displayed_listener`)
+    pub display_timing: bool,
     pub instance: ash::Instance,
     pub physical: vk::PhysicalDevice,
     pub device: ash::Device,
@@ -62,6 +65,10 @@ pub struct Device {
     pub precise_occlusion: bool,
     /// Depth clamping instead of clipping (draws with Xenos clipping disabled)
     pub depth_clamp: bool,
+    /// Tessellation shaders (the device's feature; env FREY_HW_TESSELLATION=0 off): quad
+    /// patches tessellated by the GPU's tessellator (`tessellation`) instead of grid index
+    /// lists made on the CPU
+    pub tessellation: bool,
     /// Graphics pipeline libraries with fast linking are on (`pipeline_library`)
     pub pipeline_library: bool,
     /// Active `VK_EXT_extended_dynamic_state3` capabilities (blend/mask, alpha-to-coverage,
@@ -73,18 +80,22 @@ pub struct Device {
     /// Minimum alignment required for `VK_EXT_map_memory_placed` addresses and sizes
     /// (`VkPhysicalDeviceMapMemoryPlacedPropertiesEXT::minPlacedMemoryMapAlignment`).
     pub min_placed_memory_map_alignment: u64,
-    /// `VK_EXT_external_memory_host` device loader when enabled (e.g. Turnip with
-    /// `TU_DEBUG=host-import`). Opt-out via `FREY_NO_HOST_IMPORT=1`.
-    pub external_memory_host: Option<ash::ext::external_memory_host::Device>,
-    /// Minimum alignment required for `VK_EXT_external_memory_host` pointers and sizes
-    /// (`VkPhysicalDeviceExternalMemoryHostPropertiesEXT::minImportedHostPointerAlignment`).
-    pub min_imported_host_pointer_alignment: u64,
     /// Upload buffer sub-allocation alignment satisfying UBO, SSBO, and buffer-to-image copy
     /// offset alignment limits of this device.
     pub upload_alignment: u64,
     /// Quad group operations work in fragment shaders (pixel programs' quad shuffles run
     /// as them).
     pub quad_operations: bool,
+    /// `VK_KHR_pipeline_executable_properties`: the driver's statistics of each compiled
+    /// shader part (instruction counts, registers), for the report (`pipeline_library`)
+    pub executable_statistics: Option<ash::khr::pipeline_executable_properties::Device>,
+    /// `VK_KHR_push_descriptor`: a draw's textures written into the command buffer at the
+    /// draw, no descriptor set made, looked up or kept (`recorder`)
+    pub push_descriptor: Option<ash::khr::push_descriptor::Device>,
+    /// Sample counts supported for both color and depth attachments (1x/2x/4x MSAA).
+    pub supported_samples: vk::SampleCountFlags,
+    /// `VK_KHR_load_store_op_none` or `VK_EXT_load_store_op_none` enabled (`LOAD_OP_NONE`).
+    pub load_op_none: bool,
 }
 
 fn load_entry() -> Result<ash::Entry, DeviceError> {
@@ -196,6 +207,27 @@ impl Device {
                 has_extension(&device_extensions, ash::khr::push_descriptor::NAME),
                 has_extension(&device_extensions, ash::ext::custom_border_color::NAME),
             );
+            let has_load_store_op_none_khr =
+                has_extension(&device_extensions, c"VK_KHR_load_store_op_none");
+            let has_load_store_op_none_ext =
+                has_extension(&device_extensions, c"VK_EXT_load_store_op_none");
+            eprintln!(
+                "device extensions (tile/msaa): load_store_op_none_khr={} load_store_op_none_ext={} feedback_loop={} local_read={} unused_attachments={} host_image_copy={} descriptor_buffer={} msaa_to_single={} custom_resolve={} qcom_shader_resolve={} qcom_tile_memory_heap={} qcom_tile_shading={} qcom_render_pass_transform={} present_wait={}",
+                has_load_store_op_none_khr,
+                has_load_store_op_none_ext,
+                has_extension(&device_extensions, c"VK_EXT_attachment_feedback_loop_layout"),
+                has_extension(&device_extensions, c"VK_KHR_dynamic_rendering_local_read"),
+                has_extension(&device_extensions, c"VK_EXT_dynamic_rendering_unused_attachments"),
+                has_extension(&device_extensions, c"VK_EXT_host_image_copy"),
+                has_extension(&device_extensions, c"VK_EXT_descriptor_buffer"),
+                has_extension(&device_extensions, c"VK_EXT_multisampled_render_to_single_sampled"),
+                has_extension(&device_extensions, c"VK_EXT_custom_resolve"),
+                has_extension(&device_extensions, c"VK_QCOM_render_pass_shader_resolve"),
+                has_extension(&device_extensions, c"VK_QCOM_tile_memory_heap"),
+                has_extension(&device_extensions, c"VK_QCOM_tile_shading"),
+                has_extension(&device_extensions, c"VK_QCOM_render_pass_transform"),
+                has_extension(&device_extensions, c"VK_KHR_present_wait"),
+            );
             let mut device_extension_names: Vec<*const c_char> = Vec::new();
             // A portability driver must have its subset enabled
             if has_extension(&device_extensions, PORTABILITY_SUBSET) {
@@ -301,19 +333,6 @@ impl Device {
             } else {
                 4096
             };
-            // VK_EXT_external_memory_host (e.g. Turnip with TU_DEBUG=host-import): zero-copy
-            // import of Fastmem's physical RAM pointer into Vulkan. Opt-out via FREY_NO_HOST_IMPORT=1.
-            let host_import = std::env::var_os("FREY_NO_HOST_IMPORT").is_none()
-                && has_extension(&device_extensions, ash::ext::external_memory_host::NAME);
-            let min_imported_host_pointer_alignment = if host_import {
-                device_extension_names.push(ash::ext::external_memory_host::NAME.as_ptr());
-                let mut host_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
-                let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut host_props);
-                instance.get_physical_device_properties2(physical, &mut props2);
-                host_props.min_imported_host_pointer_alignment.max(4096)
-            } else {
-                4096
-            };
             let upload_alignment = properties
                 .limits
                 .min_uniform_buffer_offset_alignment
@@ -321,18 +340,67 @@ impl Device {
                 .max(properties.limits.optimal_buffer_copy_offset_alignment)
                 .max(16);
             eprintln!(
-                "placed memory maps: {} (align={}); host memory import: {} (align={}); upload alignment: {}",
+                "placed memory maps: {} (align={}); upload alignment: {}",
                 if placed_maps.is_some() { "on" } else { "off" },
                 min_placed_memory_map_alignment,
-                if host_import { "on" } else { "off" },
-                min_imported_host_pointer_alignment,
                 upload_alignment,
             );
+            // VK_KHR_pipeline_executable_properties: what the driver's compiler made of each
+            // shader (measuring shader cost on the device itself). Opt-in via
+            // FREY_EXECUTABLE_STATISTICS=1 so CAPTURE_STATISTICS_KHR does not add compile
+            // overhead or inhibit driver fast paths during normal play.
+            let executable_statistics = std::env::var("FREY_EXECUTABLE_STATISTICS").is_ok_and(|v| v == "1")
+                && has_extension(&device_extensions, ash::khr::pipeline_executable_properties::NAME)
+                && {
+                    let mut executable = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default();
+                    let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut executable);
+                    instance.get_physical_device_features2(physical, &mut features2);
+                    executable.pipeline_executable_info == vk::TRUE
+                };
+            if executable_statistics {
+                device_extension_names.push(ash::khr::pipeline_executable_properties::NAME.as_ptr());
+            }
+            eprintln!("pipeline executable statistics: {}", if executable_statistics { "on" } else { "off" });
+            // VK_KHR_push_descriptor: opt-in via FREY_PUSH_DESCRIPTORS=1. Pushing all 16
+            // texture slots on every texture change slowed Turnip's recording thread by ~2x
+            // on heavy Fable II frames compared to binding cached descriptor sets.
+            let push_descriptor = std::env::var("FREY_PUSH_DESCRIPTORS").is_ok_and(|v| v == "1")
+                && has_extension(&device_extensions, ash::khr::push_descriptor::NAME)
+                && {
+                    let mut push = vk::PhysicalDevicePushDescriptorPropertiesKHR::default();
+                    let mut properties2 = vk::PhysicalDeviceProperties2::default().push_next(&mut push);
+                    instance.get_physical_device_properties2(physical, &mut properties2);
+                    push.max_push_descriptors >= crate::renderer::TEXTURE_SLOTS
+                };
+            if push_descriptor {
+                device_extension_names.push(ash::khr::push_descriptor::NAME.as_ptr());
+            }
+            eprintln!("push descriptors: {}", if push_descriptor { "on" } else { "off" });
+            // VK_KHR_load_store_op_none / VK_EXT_load_store_op_none: allows `LOAD_OP_NONE` on
+            // unused depth/stencil attachments so tiled GPUs skip DDR->GMEM loads completely.
+            let load_op_none = std::env::var_os("FREY_NO_LOAD_OP_NONE").is_none()
+                && (has_load_store_op_none_khr || has_load_store_op_none_ext);
+            if load_op_none {
+                if has_load_store_op_none_khr {
+                    device_extension_names.push(c"VK_KHR_load_store_op_none".as_ptr());
+                } else {
+                    device_extension_names.push(c"VK_EXT_load_store_op_none".as_ptr());
+                }
+            }
+            eprintln!("load_op_none: {}", if load_op_none { "on" } else { "off" });
             let presentable =
                 surfaces && has_extension(&device_extensions, ash::khr::swapchain::NAME);
             if presentable {
                 device_extension_names.push(ash::khr::swapchain::NAME.as_ptr());
             }
+            // Default on when the platform has it; FREY_NO_DISPLAY_TIMING=1 turns it off
+            let display_timing = presentable
+                && std::env::var_os("FREY_NO_DISPLAY_TIMING").is_none()
+                && has_extension(&device_extensions, ash::google::display_timing::NAME);
+            if display_timing {
+                device_extension_names.push(ash::google::display_timing::NAME.as_ptr());
+            }
+            eprintln!("display timing: {}", if display_timing { "on" } else if presentable { "off" } else { "off (no presenting)" });
             let priorities = [1.0];
             let queues = [vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(queue_family)
@@ -340,8 +408,17 @@ impl Device {
             let mut vulkan13 = vk::PhysicalDeviceVulkan13Features::default()
                 .dynamic_rendering(true)
                 .synchronization2(true);
+            // On wherever the driver has tessellation shaders (checked here, at start);
+            // FREY_HW_TESSELLATION=0 keeps the CPU's grid index lists
+            let tessellation_off = std::env::var("FREY_HW_TESSELLATION").as_deref() == Ok("0");
+            let tessellation = !tessellation_off && supported.tessellation_shader != 0;
+            eprintln!(
+                "hardware tessellation: {}",
+                if tessellation { "on" } else if tessellation_off { "off (FREY_HW_TESSELLATION=0)" } else { "off (not supported)" }
+            );
             // Pixel shader stores: probes (debugging) write their logs with them
             let features = vk::PhysicalDeviceFeatures::default()
+                .tessellation_shader(tessellation)
                 .fragment_stores_and_atomics(supported.fragment_stores_and_atomics != 0)
                 .vertex_pipeline_stores_and_atomics(
                     supported.vertex_pipeline_stores_and_atomics != 0,
@@ -369,6 +446,8 @@ impl Device {
                 .robust_image_access2(robust_image2);
             let mut placed_features = vk::PhysicalDeviceMapMemoryPlacedFeaturesEXT::default()
                 .memory_map_placed(true);
+            let mut executable_features =
+                vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default().pipeline_executable_info(true);
             let mut device_info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queues)
                 .enabled_extension_names(&device_extension_names)
@@ -386,6 +465,9 @@ impl Device {
             if placed_maps.is_some() {
                 device_info = device_info.push_next(&mut placed_features);
             }
+            if executable_statistics {
+                device_info = device_info.push_next(&mut executable_features);
+            }
             let device = instance.create_device(physical, &device_info, None)?;
             let map_memory2 = placed_maps.and_then(|map2_extension| {
                 let name: &CStr = if map2_extension {
@@ -396,8 +478,10 @@ impl Device {
                 let function = (instance.fp_v1_0().get_device_proc_addr)(device.handle(), name.as_ptr())?;
                 Some(std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkMapMemory2KHR>(function))
             });
-            let external_memory_host = host_import
-                .then(|| ash::ext::external_memory_host::Device::new(&instance, &device));
+            let executable_statistics = executable_statistics
+                .then(|| ash::khr::pipeline_executable_properties::Device::new(&instance, &device));
+            let push_descriptor =
+                push_descriptor.then(|| ash::khr::push_descriptor::Device::new(&instance, &device));
             let queue = device.get_device_queue(queue_family, 0);
             let timestamp_valid_bits = instance
                 .get_physical_device_queue_family_properties(physical)[queue_family as usize]
@@ -405,9 +489,17 @@ impl Device {
             let timestamp_period =
                 (timestamp_valid_bits > 0).then_some(properties.limits.timestamp_period);
             let memory_properties = instance.get_physical_device_memory_properties(physical);
+            let supported_samples = if std::env::var("FREY_MSAA").is_ok_and(|v| v == "1") {
+                properties.limits.framebuffer_color_sample_counts
+                    & properties.limits.framebuffer_depth_sample_counts
+            } else {
+                vk::SampleCountFlags::TYPE_1
+            };
+            eprintln!("hardware MSAA samples: {:?}", supported_samples);
             Ok(Self {
                 entry,
                 presentable,
+                display_timing,
                 instance,
                 physical,
                 device,
@@ -423,16 +515,39 @@ impl Device {
                 timestamp_valid_bits,
                 precise_occlusion,
                 depth_clamp,
+                tessellation,
                 quad_operations,
                 pipeline_library,
                 eds3: eds3_caps,
                 map_memory2,
                 min_placed_memory_map_alignment,
-                external_memory_host,
-                min_imported_host_pointer_alignment,
                 upload_alignment,
+                executable_statistics,
+                push_descriptor,
+                supported_samples,
+                load_op_none,
             })
         }
+    }
+
+    /// Maps a Xenos `RB_SURFACE_INFO` MSAA mode (`0` = 1x, `1` = 2x, `2` = 4x) to the
+    /// highest supported hardware sample count (`1`, `2`, or `4`).
+    pub fn sample_count(&self, msaa_mode: u32) -> u32 {
+        let requested = match msaa_mode & 3 {
+            1 => 2,
+            2 => 4,
+            _ => 1,
+        };
+        for candidate in [4u32, 2, 1] {
+            if candidate <= requested
+                && self
+                    .supported_samples
+                    .contains(vk::SampleCountFlags::from_raw(candidate))
+            {
+                return candidate;
+            }
+        }
+        1
     }
 
     /// A memory type allowed by `type_bits` with all of `flags`.

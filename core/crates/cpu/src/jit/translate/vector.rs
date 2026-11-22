@@ -816,7 +816,8 @@ impl Emitter<'_> {
         index: usize,
     ) {
         use host::*;
-        self.order_store(ra(word));
+        // 16-byte vector stores are bulk data writes, never lock releases; a later
+        // 32/64-bit store still orders them.
         if !self.fast {
             self.fallback_handler(handler, word, pc, index);
             return;
@@ -915,9 +916,8 @@ impl Emitter<'_> {
         index: usize,
     ) {
         use host::*;
-        if store {
-            self.order_store(ra(word));
-        }
+        // Vector element/unaligned stores are bulk data writes, never lock releases.
+        let _ = store;
         if !self.fast {
             self.fallback_handler(handler, word, pc, index);
             return;

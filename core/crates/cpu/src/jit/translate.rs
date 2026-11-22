@@ -2263,7 +2263,8 @@ impl Emitter<'_> {
     /// a page); pages with code and unmapped ones go to the interpreter's handler.
     fn zero_block(&mut self, handler: u64, bytes: u32, word: u32, pc: u32, index: usize) {
         use host::*;
-        self.order_store(ra(word));
+        // Bulk cache-line zeroing is never a lock/pointer publication; skip DMB ISHST
+        // (subsequent 32/64-bit stores still emit a barrier ordering this zeroing first).
         if !self.fast {
             self.fallback_handler(handler, word, pc, index);
             return;
@@ -2438,7 +2439,11 @@ impl Emitter<'_> {
     fn memory_access(&mut self, access: Access, word: u32, pc: u32, index: usize) {
         use host::*;
         let started = self.asm.code.len();
-        if access.store {
+        // Only 32/64-bit stores (stw/std/stfs/stfd) publish pointers or release locks on
+        // PowerPC; skipping DMB ISHST on 1/2-byte stores (stb/sth) avoids stalling the
+        // ARM64 store buffer inside byte decompression loops (e.g. Fable II's t16 loader)
+        // while any subsequent 32/64-bit store still orders all prior byte writes.
+        if access.store && access.bytes >= 4 {
             self.order_store(ra(word));
         }
         self.effective_address(access.form, word);

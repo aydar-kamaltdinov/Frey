@@ -41,6 +41,12 @@ object NativeCore {
     /** The display's refresh rate in Hz: polls for a video frame keep to it. */
     external fun setDisplayRefreshRate(hz: Int)
 
+    /** An app vsync (Choreographer frame time [frameNanos]), [nowNanos] = System.nanoTime() in the same callback, the system's vsync period [periodNanos] (0: unknown) */
+    external fun onVsync(frameNanos: Long, nowNanos: Long, periodNanos: Long)
+
+    /** No more vsyncs come (app paused) */
+    external fun onVsyncStopped()
+
     /**
      * Whether frames go straight into the window through a Vulkan swapchain (false: the
      * app copies each frame into the window). Takes effect at the renderer's next frame.

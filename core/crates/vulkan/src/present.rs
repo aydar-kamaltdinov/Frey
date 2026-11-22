@@ -14,11 +14,24 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use ash::vk;
 
 use crate::device::Device;
+
+/// Told the swapchain's nominal refresh duration (nanoseconds, 0: presenting stopped) and when
+/// each presented frame reached the screen (`VK_GOOGLE_display_timing`; Android's times are
+/// CLOCK_MONOTONIC, taken here as Instant)
+pub type NominalListener = fn(nanos: u64);
+pub type DisplayedListener = fn(displayed: Instant);
+static LISTENERS: OnceLock<(NominalListener, DisplayedListener)> = OnceLock::new();
+
+/// The host's listeners for the refresh and frames reaching the screen (set once)
+pub fn set_display_listeners(nominal: NominalListener, displayed: DisplayedListener) {
+    let _ = LISTENERS.set((nominal, displayed));
+}
 
 /// The window to present into (`ANativeWindow*` as an address; None: no window) and a count
 /// of changes, so the renderer sees a new one
@@ -97,6 +110,10 @@ pub(crate) struct Presenter {
     /// it suboptimal on every frame, which making it again would not change (it did, every
     /// frame, with the queue idle each time: 5 % of the GPU thread in an NFS race)
     rotated: bool,
+    /// `VK_GOOGLE_display_timing` when the device has it
+    timing: Option<ash::google::display_timing::Device>,
+    /// Next present id (display timing reports frames by it)
+    present_id: u32,
 }
 
 impl Presenter {
@@ -141,6 +158,10 @@ impl Presenter {
             presented: 0,
             remakes: 0,
             rotated: false,
+            timing: device
+                .display_timing
+                .then(|| ash::google::display_timing::Device::new(&device.instance, &device.device)),
+            present_id: 1,
             dropped: 0,
         };
         presenter
@@ -243,6 +264,13 @@ impl Presenter {
                 self.swapchains.destroy_swapchain(old, None);
             }
             self.swapchain = swapchain;
+            if let Some(timing) = &self.timing {
+                let nominal = timing.get_refresh_cycle_duration(swapchain).map_or(0, |cycle| cycle.refresh_duration);
+                eprintln!("display refresh: nominal {:.3} Hz", 1e9 / nominal.max(1) as f64);
+                if let Some((on_nominal, _)) = LISTENERS.get() {
+                    on_nominal(nominal);
+                }
+            }
             self.images = self
                 .swapchains
                 .get_swapchain_images(swapchain)
@@ -306,22 +334,46 @@ impl Presenter {
     /// Presents the image whose blit signals `pending.rendered`.
     pub fn present(&mut self, device: &Device, pending: &Pending) {
         let (swapchains, indices, waits) = ([self.swapchain], [pending.index], [pending.rendered]);
+        let times = [vk::PresentTimeGOOGLE { present_id: self.present_id, desired_present_time: 0 }];
+        let mut times_info = vk::PresentTimesInfoGOOGLE::default().times(&times);
+        let mut info = vk::PresentInfoKHR::default()
+            .wait_semaphores(&waits)
+            .swapchains(&swapchains)
+            .image_indices(&indices);
+        if self.timing.is_some() {
+            info = info.push_next(&mut times_info);
+        }
         // SAFETY: an image acquired from our swapchain, its blit submitted with the semaphore
-        let result = unsafe {
-            self.swapchains.queue_present(
-                device.queue,
-                &vk::PresentInfoKHR::default()
-                    .wait_semaphores(&waits)
-                    .swapchains(&swapchains)
-                    .image_indices(&indices),
-            )
-        };
+        let result = unsafe { self.swapchains.queue_present(device.queue, &info) };
+        if self.timing.is_some() {
+            self.present_id = self.present_id.wrapping_add(1);
+            self.report_displayed();
+        }
         match result {
             Ok(suboptimal) => {
                 self.stale |= suboptimal && !self.rotated;
                 self.presented += 1;
             }
             Err(_) => self.stale = true,
+        }
+    }
+
+    /// Frames that reached the screen since the last call, to the listener (their display
+    /// time, CLOCK_MONOTONIC nanoseconds, as Instant)
+    fn report_displayed(&mut self) {
+        let (Some(timing), Some((_, on_displayed))) = (&self.timing, LISTENERS.get()) else { return };
+        // SAFETY: our swapchain; the call only reads timings already collected
+        let Ok(past) = (unsafe { timing.get_past_presentation_timing(self.swapchain) }) else { return };
+        if past.is_empty() {
+            return;
+        }
+        let Some(now_monotonic) = monotonic_nanos() else { return };
+        let now = Instant::now();
+        for frame in past {
+            let age = Duration::from_nanos(now_monotonic.saturating_sub(frame.actual_present_time));
+            if let Some(displayed) = now.checked_sub(age) {
+                on_displayed(displayed);
+            }
         }
     }
 
@@ -332,6 +384,9 @@ impl Presenter {
 
     /// Destroys the swapchain, the surface and the semaphores (the queue idle first).
     pub fn destroy(&mut self, device: &Device) {
+        if let (Some(_), Some((on_nominal, _))) = (&self.timing, LISTENERS.get()) {
+            on_nominal(0);
+        }
         // SAFETY: after the queue is idle nothing uses them
         unsafe {
             let _ = device.device.queue_wait_idle(device.queue);
@@ -352,4 +407,18 @@ impl Presenter {
 pub(crate) fn set_active(changes: u64, active: bool) {
     ACTIVE.store(active, Ordering::Release);
     TRIED.store(changes, Ordering::Release);
+}
+
+/// CLOCK_MONOTONIC now (the clock of display timing's times), Android only
+#[cfg(target_os = "android")]
+fn monotonic_nanos() -> Option<u64> {
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: a valid timespec to fill
+    (unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) } == 0)
+        .then(|| time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64)
+}
+
+#[cfg(not(target_os = "android"))]
+fn monotonic_nanos() -> Option<u64> {
+    None
 }

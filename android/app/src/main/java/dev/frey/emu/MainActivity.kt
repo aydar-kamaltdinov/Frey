@@ -59,6 +59,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        dev.frey.emu.core.VsyncFeed.start()
+    }
+
+    override fun onPause() {
+        dev.frey.emu.core.VsyncFeed.stop()
+        super.onPause()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // ... --es driver "<installed id>" or --es driver_zip "<path of a zip the app can read>"

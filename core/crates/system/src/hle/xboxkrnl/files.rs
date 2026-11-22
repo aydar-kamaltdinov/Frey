@@ -321,20 +321,29 @@ pub fn prepare_read_file(
     } else {
         None
     };
-    // The calling code (file log: who reads, Forza Horizon 2's streaming)
-    const LOGGED_FRAMES: usize = 8;
-    let callers: Vec<String> = call
-        .backtrace(LOGGED_FRAMES)
-        .iter()
-        .map(|a| format!("{a:08X}"))
-        .collect();
-    let kthread = call.current_thread();
-    let thread = call
-        .kernel
-        .scheduler
-        .by_kthread(kthread)
-        .map_or(0, |thread| thread.block.id);
-    let seconds = call.kernel.clock.elapsed_nanos() as f64 / 1e9;
+    let log_reads = {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("FREY_LOG_FILE_READS").is_some_and(|v| v == "1"))
+    };
+    let (callers, thread, seconds) = if log_reads {
+        // The calling code (file log: who reads, Forza Horizon 2's streaming)
+        const LOGGED_FRAMES: usize = 8;
+        let callers: Vec<String> = call
+            .backtrace(LOGGED_FRAMES)
+            .iter()
+            .map(|a| format!("{a:08X}"))
+            .collect();
+        let kthread = call.current_thread();
+        let thread = call
+            .kernel
+            .scheduler
+            .by_kthread(kthread)
+            .map_or(0, |thread| thread.block.id);
+        let seconds = call.kernel.clock.elapsed_nanos() as f64 / 1e9;
+        (callers, thread, seconds)
+    } else {
+        (Vec::new(), 0, 0.0)
+    };
     let Some(file) = open_file(call, handle) else {
         return Ok(Err(Outcome::Return(status::INVALID_HANDLE as u64)));
     };
@@ -347,13 +356,15 @@ pub fn prepare_read_file(
     let available = storage.len().saturating_sub(position);
     let count = (length as u64).min(available) as usize;
     file.position = position + count as u64;
-    let note = format!(
-        "read {:?} at {position:#x} length {length:#x} -> {count:#x} (thread {thread}, event {event:08X}, calls {}) at {:.2} s",
-        file.path,
-        callers.join(" "),
-        seconds
-    );
-    call.kernel.files.log.push(note);
+    if log_reads {
+        let note = format!(
+            "read {:?} at {position:#x} length {length:#x} -> {count:#x} (thread {thread}, event {event:08X}, calls {}) at {:.2} s",
+            file.path,
+            callers.join(" "),
+            seconds
+        );
+        call.kernel.files.log.push(note);
+    }
     if count == 0 && length > 0 {
         call.write_io_status(io_status, status::END_OF_FILE, 0)?;
         return Ok(Err(Outcome::Return(status::END_OF_FILE as u64)));

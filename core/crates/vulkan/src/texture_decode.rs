@@ -116,16 +116,8 @@ impl TextureDecoder {
         Some(set)
     }
 
-    /// What the recording thread needs to record `pass` over `buffer`: the decode, then its
-    /// texels made visible to the copy into the image
-    pub(crate) fn prepare(
-        &mut self,
-        device: &ash::Device,
-        buffer: vk::Buffer,
-        pass: Pass,
-    ) -> Option<impl FnOnce(&ash::Device, vk::CommandBuffer) + Send + 'static> {
-        let set = self.set(device, buffer)?;
-        let (pipeline, layout) = (self.pipeline, self.layout);
+    /// Encodes a Pass into its 15-word (60-byte) push-constant payload on the stack.
+    fn push_bytes(pass: Pass) -> [u8; PUSH_BYTES as usize] {
         // In blocks_only mode (`decode.comp` p.mode == 1), the shader only distinguishes
         // 8-byte blocks (p.format == FORMAT_DXT1) from 16-byte blocks (all other formats).
         let shader_format = if pass.blocks_only && pass.format == FORMAT_DXT5A {
@@ -150,9 +142,26 @@ impl TextureDecoder {
             pass.words,
             pass.blocks_only as u32,
         ];
+        let mut bytes = [0u8; PUSH_BYTES as usize];
+        for (dst, word) in bytes.chunks_exact_mut(4).zip(push) {
+            dst.copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// What the recording thread needs to record `pass` over `buffer`: the decode, then its
+    /// texels made visible to the copy into the image
+    pub(crate) fn prepare(
+        &mut self,
+        device: &ash::Device,
+        buffer: vk::Buffer,
+        pass: Pass,
+    ) -> Option<impl FnOnce(&ash::Device, vk::CommandBuffer) + Send + 'static> {
+        let set = self.set(device, buffer)?;
+        let (pipeline, layout) = (self.pipeline, self.layout);
+        let bytes = Self::push_bytes(pass);
         let groups = (pass.blocks_x * pass.blocks_y).div_ceil(GROUP);
         Some(move |device: &ash::Device, command: vk::CommandBuffer| {
-            let bytes: Vec<u8> = push.iter().flat_map(|w| w.to_le_bytes()).collect();
             let barrier = vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
@@ -163,6 +172,47 @@ impl TextureDecoder {
                 device.cmd_bind_descriptor_sets(command, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
                 device.cmd_push_constants(command, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
                 device.cmd_dispatch(command, groups, 1, 1);
+                device.cmd_pipeline_barrier(
+                    command,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[barrier],
+                    &[],
+                    &[],
+                );
+            }
+        })
+    }
+
+    /// Batches multiple decode passes over the same `buffer` with a single pipeline/descriptor
+    /// bind and a single COMPUTE_SHADER → TRANSFER barrier at the end.
+    pub(crate) fn prepare_batch(
+        &mut self,
+        device: &ash::Device,
+        buffer: vk::Buffer,
+        passes: Vec<Pass>,
+    ) -> Option<impl FnOnce(&ash::Device, vk::CommandBuffer) + Send + 'static> {
+        if passes.is_empty() {
+            return None;
+        }
+        let set = self.set(device, buffer)?;
+        let (pipeline, layout) = (self.pipeline, self.layout);
+        Some(move |device: &ash::Device, command: vk::CommandBuffer| {
+            let barrier = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+            // SAFETY: outside any rendering pass; the buffer lives until the submission ends;
+            // each pass writes to a disjoint target region in `buffer`
+            unsafe {
+                device.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, pipeline);
+                device.cmd_bind_descriptor_sets(command, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+                for pass in passes {
+                    let bytes = Self::push_bytes(pass);
+                    let groups = (pass.blocks_x * pass.blocks_y).div_ceil(GROUP);
+                    device.cmd_push_constants(command, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+                    device.cmd_dispatch(command, groups, 1, 1);
+                }
                 device.cmd_pipeline_barrier(
                     command,
                     vk::PipelineStageFlags::COMPUTE_SHADER,

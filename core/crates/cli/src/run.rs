@@ -557,7 +557,9 @@ fn run_limited(system: &mut System, steps: u64) -> Stop {
     let mut last_frame = (0u64, Instant::now());
     if let Some(script) = script {
         let mut remaining = steps;
+        let mut seconds = SecondLines::new(system);
         loop {
+            seconds.tick(system);
             if let Some(limit) = stall_limit {
                 let frame = system.kernel.graphics.frames();
                 if frame != last_frame.0 {
@@ -1042,6 +1044,9 @@ fn run(arguments: &[String]) -> Result<()> {
     );
     if let Some(renderer) = &processor.renderer {
         println!("  {}", renderer.report());
+    } else {
+        // The GPU thread holds the renderer: its report as last published (every few frames)
+        println!("  renderer report as last published: {}", frey_vulkan::stall::published_report());
     }
     if let Some(thread) = &system.kernel.graphics.gpu_thread {
         for line in thread.time_report() {
@@ -1350,4 +1355,48 @@ fn run(arguments: &[String]) -> Result<()> {
         println!("  {count:>8}  {name}");
     }
     Ok(())
+}
+
+/// One stderr line a second while a scripted run goes: presented frames per second, the
+/// GPU thread's busy share and the device heat (`frey_system::device_heat`). The same numbers
+/// as the app report's history, so headless phone runs can be compared with app runs.
+struct SecondLines {
+    heat: frey_system::device_heat::DeviceHeat,
+    started: Instant,
+    /// Time, presented frames and GPU thread busy nanoseconds at the previous line
+    last: (Instant, u64, u64),
+}
+
+impl SecondLines {
+    fn new(system: &System) -> Self {
+        let now = Instant::now();
+        Self {
+            heat: frey_system::device_heat::DeviceHeat::find(),
+            started: now,
+            last: (now, system.kernel.graphics.frames(), system.graphics_busy_nanos()),
+        }
+    }
+
+    fn tick(&mut self, system: &System) {
+        let window = self.last.0.elapsed().as_secs_f64();
+        if window < 1.0 {
+            return;
+        }
+        let (frames, busy) = (system.kernel.graphics.frames(), system.graphics_busy_nanos());
+        let (paced, longest, late) = frey_gpu::command_processor::frame_gaps::take();
+        let frame_count = (frames - self.last.1).max(1) as f64;
+        eprintln!(
+            "second {:>6.1} s: {:>5.1} frames/s; longest frame {:.1} ms, {} of {} over {} ms; GPU thread {:.1} ms a frame ({:.0}%); {}",
+            self.started.elapsed().as_secs_f64(),
+            (frames - self.last.1) as f64 / window,
+            longest,
+            late,
+            paced,
+            frey_gpu::command_processor::frame_gaps::LATE_GAP_MS,
+            busy.saturating_sub(self.last.2) as f64 / 1e6 / frame_count,
+            busy.saturating_sub(self.last.2) as f64 / 1e9 / window * 100.0,
+            self.heat.sample()
+        );
+        self.last = (Instant::now(), frames, busy);
+    }
 }

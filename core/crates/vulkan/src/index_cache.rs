@@ -36,6 +36,12 @@ pub struct Key {
     pub offset: u32,
     /// The primitive restart index when restart is on
     pub reset: Option<u32>,
+    /// Quad patches: VGT_HOS_CNTL's tessellation mode and the VGT_HOS_MIN/MAX_TESS_LEVEL
+    /// words, which set each patch's grid (`geometry::indices`); zero for other primitives
+    pub tessellation: [u32; 3],
+    /// Quad patches read from guest memory: a hash of each patch's (number, segments), which
+    /// alone shape the list (`geometry::patch_cells`); zero otherwise
+    pub grid: u64,
 }
 
 impl Key {
@@ -148,6 +154,8 @@ mod tests {
             state: Key::state(false, 1, 4),
             offset: 0,
             reset: None,
+            tessellation: [0; 3],
+            grid: 0,
         }
     }
 

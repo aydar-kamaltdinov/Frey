@@ -243,7 +243,7 @@ pub fn vd_swap(call: &mut Call) -> Result<Outcome, Failure> {
     let buffer = call.argument_u32(0);
     let payload = SWAP_PACKET_WORDS - 1;
     call.memory.write_u32(buffer, nop_header(payload))?;
-    let mut words = vec![0u32; payload as usize];
+    let mut words = [0u32; (SWAP_PACKET_WORDS - 1) as usize];
     words[..2].copy_from_slice(&SWAP_MARKER);
     for index in 1..8 {
         words[1 + index] = call.argument_u32(index);
@@ -353,27 +353,47 @@ pub fn vd_set_display_mode(_call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(0))
 }
 
-/// VdGetCurrentDisplayInformation(info*). Fields NFS reads (825A85A0), with their meaning taken
-/// from the defaults it writes on another path (825A827C-825A8294): +0x48 frame width,
-/// +0x4A frame height, +0x56 output width (compared with the frame width to decide scaling),
-/// +0x04 a byte whose default comes from the title's presentation parameters (meaning unknown, 0).
-/// The structure size is unknown; the region NFS reads (up to +0x58) is zeroed first.
+/// VdGetCurrentDisplayInformation(PDISPLAY_INFO): layout from xkelib
+/// `kernel/kePrivateStructs.h` (`DISPLAY_INFO`, `sizeof == 0x58` / 88 bytes).
 const DISPLAY_INFORMATION_SPAN: u32 = 0x58;
-const DISPLAY_INFORMATION_FRAME_WIDTH: u32 = 0x48;
-const DISPLAY_INFORMATION_FRAME_HEIGHT: u32 = 0x4A;
-const DISPLAY_INFORMATION_OUTPUT_WIDTH: u32 = 0x56;
+const DISPLAY_INFORMATION_FRONT_WIDTH: u32 = 0x00;
+const DISPLAY_INFORMATION_FRONT_HEIGHT: u32 = 0x02;
+const DISPLAY_INFORMATION_SCALER_X2: u32 = 0x10;
+const DISPLAY_INFORMATION_SCALER_Y2: u32 = 0x14;
+const DISPLAY_INFORMATION_SCALED_WIDTH: u32 = 0x18;
+const DISPLAY_INFORMATION_SCALED_HEIGHT: u32 = 0x1C;
+const DISPLAY_INFORMATION_DISPLAY_WIDTH: u32 = 0x48;
+const DISPLAY_INFORMATION_DISPLAY_HEIGHT: u32 = 0x4A;
+const DISPLAY_INFORMATION_REFRESH_RATE: u32 = 0x4C;
+const DISPLAY_INFORMATION_INTERLACED: u32 = 0x50;
+const DISPLAY_INFORMATION_ACTUAL_WIDTH: u32 = 0x56;
+
+fn write_display_information(
+    memory: &mut impl Memory,
+    info: u32,
+) -> Result<(), frey_cpu::memory::MemoryFault> {
+    use crate::kernel::video::{HEIGHT, INTERLACED, REFRESH_RATE, WIDTH};
+    memory.write(info, &[0; DISPLAY_INFORMATION_SPAN as usize])?;
+    memory.write_u16(info + DISPLAY_INFORMATION_FRONT_WIDTH, WIDTH as u16)?;
+    memory.write_u16(info + DISPLAY_INFORMATION_FRONT_HEIGHT, HEIGHT as u16)?;
+    memory.write_u32(info + DISPLAY_INFORMATION_SCALER_X2, WIDTH)?;
+    memory.write_u32(info + DISPLAY_INFORMATION_SCALER_Y2, HEIGHT)?;
+    memory.write_u32(info + DISPLAY_INFORMATION_SCALED_WIDTH, WIDTH)?;
+    memory.write_u32(info + DISPLAY_INFORMATION_SCALED_HEIGHT, HEIGHT)?;
+    memory.write_u16(info + DISPLAY_INFORMATION_DISPLAY_WIDTH, WIDTH as u16)?;
+    memory.write_u16(info + DISPLAY_INFORMATION_DISPLAY_HEIGHT, HEIGHT as u16)?;
+    memory.write_u32(
+        info + DISPLAY_INFORMATION_REFRESH_RATE,
+        REFRESH_RATE.to_bits(),
+    )?;
+    memory.write_u32(info + DISPLAY_INFORMATION_INTERLACED, INTERLACED as u32)?;
+    memory.write_u16(info + DISPLAY_INFORMATION_ACTUAL_WIDTH, WIDTH as u16)?;
+    Ok(())
+}
 
 pub fn vd_get_current_display_information(call: &mut Call) -> Result<Outcome, Failure> {
-    use crate::kernel::video::{HEIGHT, WIDTH};
     let info = call.argument_u32(0);
-    call.memory
-        .write_bytes(info, &[0; DISPLAY_INFORMATION_SPAN as usize])?;
-    call.memory
-        .write_u16(info + DISPLAY_INFORMATION_FRAME_WIDTH, WIDTH as u16)?;
-    call.memory
-        .write_u16(info + DISPLAY_INFORMATION_FRAME_HEIGHT, HEIGHT as u16)?;
-    call.memory
-        .write_u16(info + DISPLAY_INFORMATION_OUTPUT_WIDTH, WIDTH as u16)?;
+    write_display_information(call.memory, info)?;
     Ok(Outcome::Return(0))
 }
 
@@ -407,5 +427,24 @@ mod tests {
 
         // Optional outputs need not be mapped.
         write_inactive_system_buffer(&mut memory, 0, 0).unwrap();
+    }
+
+    #[test]
+    fn display_information_matches_xkelib_layout() {
+        use crate::kernel::video::{HEIGHT, REFRESH_RATE, WIDTH};
+        let mut memory = FlatMemory::new(0x1000, 0x80);
+        memory.bytes.fill(0x5A);
+        write_display_information(&mut memory, 0x1000).unwrap();
+        assert_eq!(memory.read_u16(0x1000).unwrap(), WIDTH as u16);
+        assert_eq!(memory.read_u16(0x1002).unwrap(), HEIGHT as u16);
+        assert_eq!(memory.read_u32(0x1010).unwrap(), WIDTH);
+        assert_eq!(memory.read_u32(0x1014).unwrap(), HEIGHT);
+        assert_eq!(memory.read_u32(0x1018).unwrap(), WIDTH);
+        assert_eq!(memory.read_u32(0x101C).unwrap(), HEIGHT);
+        assert_eq!(memory.read_u16(0x1048).unwrap(), WIDTH as u16);
+        assert_eq!(memory.read_u16(0x104A).unwrap(), HEIGHT as u16);
+        assert_eq!(memory.read_u32(0x104C).unwrap(), REFRESH_RATE.to_bits());
+        assert_eq!(memory.read_u16(0x1056).unwrap(), WIDTH as u16);
+        assert!(memory.bytes[0x58..].iter().all(|&byte| byte == 0x5A));
     }
 }

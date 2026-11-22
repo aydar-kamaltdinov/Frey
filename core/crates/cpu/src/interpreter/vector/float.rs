@@ -78,23 +78,28 @@ pub fn multiply(a: u128, b: u128, context: &mut Context) -> u128 {
     map2(a, b, context, |x, y| x * y)
 }
 
-/// The PEM's max/min: NaN operands propagate
+/// The PEM's max/min: NaN operands propagate (handled by `map2`) and signed zeros obey
+/// vmaxfp(+0.0, -0.0) = +0.0, vminfp(+0.0, -0.0) = -0.0 (AltiVec PEM Rev. 3, chapter 6).
 pub fn maximum(a: u128, b: u128, context: &mut Context) -> u128 {
     map2(a, b, context, |x, y| {
-        if x.is_nan() || y.is_nan() {
-            x + y
+        if x == 0.0 && y == 0.0 {
+            f32::from_bits(x.to_bits() & y.to_bits())
+        } else if x > y {
+            x
         } else {
-            x.max(y)
+            y
         }
     })
 }
 
 pub fn minimum(a: u128, b: u128, context: &mut Context) -> u128 {
     map2(a, b, context, |x, y| {
-        if x.is_nan() || y.is_nan() {
-            x + y
+        if x == 0.0 && y == 0.0 {
+            f32::from_bits(x.to_bits() | y.to_bits())
+        } else if x < y {
+            x
         } else {
-            x.min(y)
+            y
         }
     })
 }
@@ -160,17 +165,18 @@ pub fn round_negative(b: u128, context: &mut Context) -> u128 {
 }
 
 /// Integer words to floats, divided by 2^scale (vcfsx/vcfux and the VMX128 forms)
-pub fn from_signed(b: u128, scale: i32) -> u128 {
-    from_floats(words(b).map(|w| (w as i32 as f64 / 2f64.powi(scale)) as f32))
+pub fn from_signed(b: u128, scale: i32, context: &Context) -> u128 {
+    from_floats(words(b).map(|w| context.flush((w as i32 as f64 / 2f64.powi(scale)) as f32)))
 }
 
-pub fn from_unsigned(b: u128, scale: i32) -> u128 {
-    from_floats(words(b).map(|w| (w as f64 / 2f64.powi(scale)) as f32))
+pub fn from_unsigned(b: u128, scale: i32, context: &Context) -> u128 {
+    from_floats(words(b).map(|w| context.flush((w as f64 / 2f64.powi(scale)) as f32)))
 }
 
 /// Floats times 2^scale to integer words, truncating and saturating (vctsxs/vctuxs)
 pub fn to_signed(b: u128, scale: i32, context: &mut Context) -> u128 {
     from_words(floats(b).map(|f| {
+        let f = context.flush(f);
         let value = (f as f64 * 2f64.powi(scale)).trunc();
         if f.is_nan() {
             context.saturated = true;
@@ -186,6 +192,7 @@ pub fn to_signed(b: u128, scale: i32, context: &mut Context) -> u128 {
 
 pub fn to_unsigned(b: u128, scale: i32, context: &mut Context) -> u128 {
     from_words(floats(b).map(|f| {
+        let f = context.flush(f);
         let value = (f as f64 * 2f64.powi(scale)).trunc();
         if f.is_nan() {
             context.saturated = true;

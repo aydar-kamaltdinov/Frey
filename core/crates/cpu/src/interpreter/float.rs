@@ -338,28 +338,29 @@ fn single_rounded(value: f64, mode: u32) -> f64 {
 }
 
 macro_rules! fused {
-    ($($name:ident => |$a:ident, $c:ident, $b:ident| $body:expr;)*) => {
+    ($($name:ident => |$core:ident, $a:ident, $c:ident, $b:ident| $body:expr;)*) => {
         $(
-            pub fn $name<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
-                let $a = core.fpr(ra(word));
-                let $c = core.fpr(rc(word));
-                let $b = core.fpr(rb(word));
-                core.finish_float(word, $body)
+            pub fn $name<M: Memory>($core: &mut Core<M>, word: u32) -> ExecResult {
+                let $a = $core.fpr(ra(word));
+                let $c = $core.fpr(rc(word));
+                let $b = $core.fpr(rb(word));
+                let value = $body;
+                $core.finish_float(word, value)
             }
         )*
     };
 }
 
 fused! {
-    fmadd => |a, c, b| propagate(&[a, b, c], || a.mul_add(c, b));
-    fmsub => |a, c, b| propagate(&[a, b, c], || a.mul_add(c, -b));
-    fnmadd => |a, c, b| negate_unless_nan(propagate(&[a, b, c], || a.mul_add(c, b)));
-    fnmsub => |a, c, b| negate_unless_nan(propagate(&[a, b, c], || a.mul_add(c, -b)));
-    fmadds => |a, c, b| single(propagate(&[a, b, c], || a.mul_add(c, b)));
-    fmsubs => |a, c, b| single(propagate(&[a, b, c], || a.mul_add(c, -b)));
-    fnmadds => |a, c, b| single(negate_unless_nan(propagate(&[a, b, c], || a.mul_add(c, b))));
-    fnmsubs => |a, c, b| single(negate_unless_nan(propagate(&[a, b, c], || a.mul_add(c, -b))));
-    fsel => |a, c, b| if a >= 0.0 { c } else { b };
+    fmadd => |_core, a, c, b| propagate(&[a, b, c], || a.mul_add(c, b));
+    fmsub => |_core, a, c, b| propagate(&[a, b, c], || a.mul_add(c, -b));
+    fnmadd => |_core, a, c, b| negate_unless_nan(propagate(&[a, b, c], || a.mul_add(c, b)));
+    fnmsub => |_core, a, c, b| negate_unless_nan(propagate(&[a, b, c], || a.mul_add(c, -b)));
+    fmadds => |core, a, c, b| single_rounded(propagate(&[a, b, c], || a.mul_add(c, b)), core.rounding_mode());
+    fmsubs => |core, a, c, b| single_rounded(propagate(&[a, b, c], || a.mul_add(c, -b)), core.rounding_mode());
+    fnmadds => |core, a, c, b| single_rounded(negate_unless_nan(propagate(&[a, b, c], || a.mul_add(c, b))), core.rounding_mode());
+    fnmsubs => |core, a, c, b| single_rounded(negate_unless_nan(propagate(&[a, b, c], || a.mul_add(c, -b))), core.rounding_mode());
+    fsel => |_core, a, c, b| if a >= 0.0 { c } else { b };
 }
 
 macro_rules! unary {

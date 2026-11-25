@@ -75,6 +75,8 @@ pub(crate) struct DrawOp {
     /// Culling, depth, stencil and topology set at the draw (`dynamic_state`; None: kept in
     /// the pipeline)
     pub raster: Option<crate::dynamic_state::Raster>,
+    /// Transform feedback of the draw's positions for the screen extents (`extents`)
+    pub capture: Option<crate::extents::CaptureOp>,
     /// Color blend enable, equations, and write mask set dynamically via
     /// VK_EXT_extended_dynamic_state3 (None: kept in the pipeline)
     pub blend: Option<crate::dynamic_state::Blend>,
@@ -154,6 +156,8 @@ struct Shared {
     submission_waits: AtomicU64,
     submission_wait_nanos: AtomicU64,
     error: Mutex<Option<String>>,
+    /// Lock-free mirror of `error.is_some()` for `wait_submitted` (avoids nested lock)
+    has_error: AtomicBool,
     /// A swapchain exists to present into
     presenting: AtomicBool,
     presented: AtomicU64,
@@ -192,6 +196,7 @@ impl Shared {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get_or_insert(what);
+        self.has_error.store(true, Ordering::Release);
         // A GPU thread waiting for a submission sees the error
         self.submitted_changed.notify_all();
     }
@@ -348,7 +353,7 @@ impl Recorder {
             return;
         }
         let began = Instant::now();
-        while *submitted <= number && s.error.lock().unwrap_or_else(|p| p.into_inner()).is_none() {
+        while *submitted <= number && !s.has_error.load(Ordering::Acquire) {
             submitted = s
                 .submitted_changed
                 .wait(submitted)
@@ -490,6 +495,11 @@ struct Bound {
     alpha_to_coverage: Option<bool>,
     depth_clamp: Option<bool>,
     index_buffer: vk::Buffer,
+    /// The push constants last pushed with the draws' layout: they stay valid across draws
+    /// and pipeline binds of that layout (Vulkan: compatible push constant ranges), so a draw
+    /// with the same bytes pushes nothing. Other commands (copies, depth packing) push with
+    /// their own layouts inside `Op::Commands`, which resets `Bound`
+    push: Option<[u8; PUSH_BYTES]>,
 }
 
 fn viewport_bits(v: &vk::Viewport) -> [u32; 6] {
@@ -727,13 +737,18 @@ impl Side {
             } else {
                 skipped += 1;
             }
-            device.cmd_push_constants(
-                command,
-                op.layout,
-                shader_stages(&self.device),
-                0,
-                &op.push,
-            );
+            if self.bound.push != Some(op.push) {
+                device.cmd_push_constants(
+                    command,
+                    op.layout,
+                    shader_stages(&self.device),
+                    0,
+                    &op.push,
+                );
+                self.bound.push = Some(op.push);
+            } else {
+                skipped += 1;
+            }
             let viewport = viewport_bits(&op.viewport);
             if self.bound.viewport != viewport {
                 device.cmd_set_viewport(command, 0, &[op.viewport]);
@@ -787,7 +802,19 @@ impl Side {
                 device.cmd_bind_index_buffer(command, op.index_buffer, 0, vk::IndexType::UINT32);
                 self.bound.index_buffer = op.index_buffer;
             }
-            device.cmd_draw_indexed(command, op.index_count, 1, op.first_index, 0, 0);
+            match (op.capture, self.device.transform_feedback_commands.as_ref()) {
+                // Positions captured for the screen extents (`extents`): the buffer range
+                // bound, the draw, and the bytes written ended into its counter
+                (Some(capture), Some(xfb)) => {
+                    let fp = xfb.fp();
+                    (fp.cmd_bind_transform_feedback_buffers_ext)(command, 0, 1, &capture.buffer, &capture.offset, &capture.size);
+                    // No counter to resume from: the range is written from its start
+                    (fp.cmd_begin_transform_feedback_ext)(command, 0, 0, std::ptr::null(), std::ptr::null());
+                    device.cmd_draw_indexed(command, op.index_count, 1, op.first_index, 0, 0);
+                    (fp.cmd_end_transform_feedback_ext)(command, 0, 1, &capture.counters, &capture.counter_offset);
+                }
+                _ => device.cmd_draw_indexed(command, op.index_count, 1, op.first_index, 0, 0),
+            }
         }
         self.shared.draws.fetch_add(1, Ordering::Relaxed);
         self.shared
@@ -813,16 +840,18 @@ impl Side {
             early.and_then(|()| device.end_command_buffer(self.command)).and_then(|()| {
                 let both = [self.early, self.command];
                 let commands = if early_open { &both[..] } else { &both[1..] };
-                let waits: Vec<vk::Semaphore> = pending.iter().map(|p| p.acquired).collect();
+                let (waits_buf, signals_buf, sem_count) = match &pending {
+                    Some(p) => ([p.acquired], [p.rendered], 1),
+                    None => ([vk::Semaphore::null()], [vk::Semaphore::null()], 0),
+                };
                 let stages = [vk::PipelineStageFlags::TRANSFER];
-                let signals: Vec<vk::Semaphore> = pending.iter().map(|p| p.rendered).collect();
                 device.queue_submit(
                     self.device.queue,
                     &[vk::SubmitInfo::default()
                         .command_buffers(commands)
-                        .wait_semaphores(&waits)
-                        .wait_dst_stage_mask(&stages[..waits.len()])
-                        .signal_semaphores(&signals)],
+                        .wait_semaphores(&waits_buf[..sem_count])
+                        .wait_dst_stage_mask(&stages[..sem_count])
+                        .signal_semaphores(&signals_buf[..sem_count])],
                     fence,
                 )
             })
@@ -924,14 +953,24 @@ impl Side {
         };
         let (target, extent) = (presenter.images[pending.index as usize], presenter.extent);
         let (device, command) = (&self.device.device, self.command);
-        image_barrier(
-            device,
-            command,
-            target,
-            vk::ImageAspectFlags::COLOR,
-            vk::ImageLayout::UNDEFINED,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-        );
+        // The swapchain image is ours after the acquire semaphore, which the submission waits
+        // for at the transfer stage (`submit_inner`): the transition must come after that wait,
+        // so its first scope is that stage (Vulkan: a semaphore wait orders only the stages in
+        // its dstStageMask; a barrier from NONE could transition while the presentation engine
+        // still reads the image)
+        let acquired = [vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+            .src_access_mask(vk::AccessFlags2::NONE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .image(target)
+            .subresource_range(crate::context::range(vk::ImageAspectFlags::COLOR))];
+        // SAFETY: recording into the command buffer being recorded
+        unsafe {
+            device.cmd_pipeline_barrier2(command, &vk::DependencyInfo::default().image_memory_barriers(&acquired))
+        };
         let corner = |x: u32, y: u32| vk::Offset3D {
             x: x as i32,
             y: y as i32,
@@ -976,10 +1015,11 @@ impl Side {
             .store(self.presenter.is_some(), Ordering::Release);
         if let Some(presenter) = &self.presenter {
             let line = format!(
-                "presenting through a swapchain of {} images, {}x{}",
+                "presenting through a swapchain of {} images, {}x{}, {}",
                 presenter.images.len(),
                 presenter.extent.width,
-                presenter.extent.height
+                presenter.extent.height,
+                crate::present::present_mode_name(presenter.mode)
             );
             // In the app's log too (the renderer's notes reach only the desktop tools)
             eprintln!("{line}");

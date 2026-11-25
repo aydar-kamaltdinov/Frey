@@ -164,29 +164,6 @@ pub extern "system" fn Java_dev_frey_emu_core_NativeCore_setDisplayRefreshRate(
     );
 }
 
-/// An app vsync: Choreographer's frame time `frame_nanos` (System.nanoTime's clock) with
-/// `now_nanos` read in the same callback, and the system's vsync period (0: unknown). Main
-/// thread, every vsync while the app is in front (`frey_system::system::display_sync`).
-#[no_mangle]
-pub extern "system" fn Java_dev_frey_emu_core_NativeCore_onVsync(
-    _env: JNIEnv,
-    _class: JClass,
-    frame_nanos: jni::sys::jlong,
-    now_nanos: jni::sys::jlong,
-    period_nanos: jni::sys::jlong,
-) {
-    let age = std::time::Duration::from_nanos(now_nanos.saturating_sub(frame_nanos).max(0) as u64);
-    if let Some(vsync) = std::time::Instant::now().checked_sub(age) {
-        frey_system::system::display_sync::note_vsync(vsync, period_nanos.max(0) as u64);
-    }
-}
-
-/// No more app vsyncs come (the app paused)
-#[no_mangle]
-pub extern "system" fn Java_dev_frey_emu_core_NativeCore_onVsyncStopped(_env: JNIEnv, _class: JClass) {
-    frey_system::system::display_sync::vsync_stopped();
-}
-
 /// The directory sessions opened from now on keep the Vulkan pipeline cache in (the app's
 /// cache directory): pipelines compiled once load from it on the next run.
 #[no_mangle]

@@ -11,6 +11,7 @@
 //! no pipeline is being made when the renderer destroys the pipelines and the cache.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
@@ -34,6 +35,8 @@ fn thread_count() -> usize {
 /// A pipeline being made
 #[derive(Default)]
 pub(crate) struct Pending {
+    /// Lock-free readiness flag so polling `try_get` avoids locking while still compiling
+    ready: AtomicBool,
     result: Mutex<Option<Result<vk::Pipeline, String>>>,
     made: Condvar,
 }
@@ -41,6 +44,9 @@ pub(crate) struct Pending {
 impl Pending {
     /// The result if the pipeline is made
     pub(crate) fn try_get(&self) -> Option<Result<vk::Pipeline, String>> {
+        if !self.ready.load(Ordering::Acquire) {
+            return None;
+        }
         self.result
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -58,8 +64,9 @@ impl Pending {
         }
     }
 
-    fn set(&self, done: Result<vk::Pipeline, String>) {
+    pub(crate) fn set(&self, done: Result<vk::Pipeline, String>) {
         *self.result.lock().unwrap_or_else(|p| p.into_inner()) = Some(done);
+        self.ready.store(true, Ordering::Release);
         self.made.notify_all();
     }
 }
@@ -106,13 +113,32 @@ struct Jobs {
     added: Condvar,
 }
 
+#[derive(Default)]
+struct Counters {
+    made: AtomicU64,
+    nanos: AtomicU64,
+}
+
+#[derive(Clone)]
+pub(crate) struct PoolStats {
+    statistics: Arc<Mutex<Statistics>>,
+    counters: Arc<Counters>,
+}
+
+impl PoolStats {
+    pub(crate) fn record(&self, nanos: u64, describe: String) {
+        record_stats(&self.statistics, &self.counters, nanos, describe);
+    }
+}
+
 pub(crate) struct PipelinePool {
     jobs: Arc<Jobs>,
     threads: Vec<JoinHandle<()>>,
     statistics: Arc<Mutex<Statistics>>,
+    counters: Arc<Counters>,
 }
 
-fn serve(jobs: &Jobs, statistics: &Mutex<Statistics>) {
+fn serve(jobs: &Jobs, statistics: &Mutex<Statistics>, counters: &Counters) {
     loop {
         // The next job; asleep on the condition variable while there is none
         let job = {
@@ -130,39 +156,45 @@ fn serve(jobs: &Jobs, statistics: &Mutex<Statistics>) {
         let began = std::time::Instant::now();
         let result = (job.make)();
         let nanos = began.elapsed().as_nanos() as u64;
-        if nanos >= crate::recorder::JOURNAL_NANOS {
-            let end = frey_gpu::freeze_journal::seconds();
-            let what = &job.describe;
-            frey_gpu::freeze_journal::note(end - nanos as f64 / 1e9, end, || {
-                format!("pipeline thread made {what}")
-            });
-        }
-        {
-            let mut statistics = statistics.lock().unwrap_or_else(|p| p.into_inner());
-            statistics.made += 1;
-            statistics.nanos += nanos;
-            statistics.longest = statistics.longest.max(nanos);
-            statistics.all.push((frey_gpu::freeze_journal::seconds() - nanos as f64 / 1e9, nanos, job.describe.clone()));
-            statistics.slowest.push((nanos, job.describe));
-            statistics
-                .slowest
-                .sort_by_key(|entry| std::cmp::Reverse(entry.0));
-            statistics.slowest.truncate(SLOWEST_KEPT);
-        }
+        // Publish the compiled pipeline immediately so any waiting draw thread resumes without
+        // waiting on statistics bookkeeping or lock contention.
         job.pending.set(result);
+        record_stats(statistics, counters, nanos, job.describe);
     }
+}
+
+fn record_stats(statistics: &Mutex<Statistics>, counters: &Counters, nanos: u64, describe: String) {
+    counters.made.fetch_add(1, Ordering::Relaxed);
+    counters.nanos.fetch_add(nanos, Ordering::Relaxed);
+    if nanos >= crate::recorder::JOURNAL_NANOS {
+        let end = frey_gpu::freeze_journal::seconds();
+        frey_gpu::freeze_journal::note(end - nanos as f64 / 1e9, end, || {
+            format!("pipeline thread made {describe}")
+        });
+    }
+    let mut statistics = statistics.lock().unwrap_or_else(|p| p.into_inner());
+    statistics.made += 1;
+    statistics.nanos += nanos;
+    statistics.longest = statistics.longest.max(nanos);
+    statistics.all.push((frey_gpu::freeze_journal::seconds() - nanos as f64 / 1e9, nanos, describe.clone()));
+    statistics.slowest.push((nanos, describe));
+    statistics
+        .slowest
+        .sort_by_key(|entry| std::cmp::Reverse(entry.0));
+    statistics.slowest.truncate(SLOWEST_KEPT);
 }
 
 impl PipelinePool {
     pub(crate) fn new() -> Self {
         let jobs = Arc::new(Jobs::default());
         let statistics = Arc::new(Mutex::new(Statistics::default()));
+        let counters = Arc::new(Counters::default());
         let threads = (0..thread_count())
             .map(|index| {
-                let (jobs, statistics) = (jobs.clone(), statistics.clone());
+                let (jobs, statistics, counters) = (jobs.clone(), statistics.clone(), counters.clone());
                 std::thread::Builder::new()
                     .name(format!("frey-pipelines-{index}"))
-                    .spawn(move || serve(&jobs, &statistics))
+                    .spawn(move || serve(&jobs, &statistics, &counters))
                     .expect("pipeline thread")
             })
             .collect();
@@ -170,6 +202,7 @@ impl PipelinePool {
             jobs,
             threads,
             statistics,
+            counters,
         }
     }
 
@@ -190,6 +223,21 @@ impl PipelinePool {
         drop(queue);
         self.jobs.added.notify_one();
         pending
+    }
+
+    pub(crate) fn stats_handle(&self) -> PoolStats {
+        PoolStats {
+            statistics: self.statistics.clone(),
+            counters: self.counters.clone(),
+        }
+    }
+
+    /// Lock-free `(made, nanos)` snapshot for per-frame accounting without cloning `Statistics`.
+    pub(crate) fn counters(&self) -> (u64, u64) {
+        (
+            self.counters.made.load(Ordering::Relaxed),
+            self.counters.nanos.load(Ordering::Relaxed),
+        )
     }
 
     pub(crate) fn statistics(&self) -> Statistics {

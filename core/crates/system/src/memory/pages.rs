@@ -150,13 +150,38 @@ impl PageState {
     /// buffer or texture spans many pages and four views each: page by page, these calls
     /// were ~3 % of the GPU thread in Fable II
     fn set_flags_pages(&self, pages: &[usize], bits: u8) {
-        let _views = self.lock_views();
-        let newly: Vec<usize> = pages
-            .iter()
-            .copied()
-            .filter(|&page| self.flags[page].fetch_or(bits, Ordering::AcqRel) == 0)
-            .collect();
-        let Some(fastmem) = &self.fastmem else { return };
+        let Some(fastmem) = &self.fastmem else {
+            for &page in pages {
+                self.flags[page].fetch_or(bits, Ordering::AcqRel);
+            }
+            return;
+        };
+        let _views = self.views.lock().unwrap_or_else(|p| p.into_inner());
+        let mut stack = [0usize; 64];
+        let mut stack_len = 0usize;
+        let mut overflow: Option<Vec<usize>> = None;
+        for &page in pages {
+            if self.flags[page].fetch_or(bits, Ordering::AcqRel) == 0 {
+                if let Some(vec) = &mut overflow {
+                    vec.push(page);
+                } else if stack_len < stack.len() {
+                    stack[stack_len] = page;
+                    stack_len += 1;
+                } else {
+                    let mut vec = Vec::with_capacity(pages.len());
+                    vec.extend_from_slice(&stack);
+                    vec.push(page);
+                    overflow = Some(vec);
+                }
+            }
+        }
+        let newly: &[usize] = match &overflow {
+            Some(vec) => vec.as_slice(),
+            None => &stack[..stack_len],
+        };
+        if newly.is_empty() {
+            return;
+        }
         let size = PAGE_SIZE as usize;
         let views: [&dyn Fn(usize) -> Option<u32>; 4] = [
             &|page| Some(PHYSICAL_64K_BASE | ((page << PAGE_SHIFT) as u32)),
@@ -172,7 +197,7 @@ impl PageState {
         for view in views {
             // (start, bytes) of the current run of consecutive addresses
             let mut run: Option<(u32, usize)> = None;
-            for &page in &newly {
+            for &page in newly {
                 let Some(address) = view(page) else { continue };
                 run = match run {
                     Some((start, bytes)) if start as usize + bytes == address as usize => {

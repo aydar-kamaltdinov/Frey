@@ -131,6 +131,10 @@ pub mod value {
     pub const CAPABILITY_SHADER: u32 = 1;
     pub const CAPABILITY_TESSELLATION: u32 = 3;
     pub const CAPABILITY_IMAGE_QUERY: u32 = 50;
+    pub const CAPABILITY_TRANSFORM_FEEDBACK: u32 = 53;
+    pub const EXECUTION_MODE_XFB: u32 = 11;
+    pub const DECORATION_XFB_BUFFER: u32 = 36;
+    pub const DECORATION_XFB_STRIDE: u32 = 37;
     pub const CAPABILITY_GROUP_NON_UNIFORM: u32 = 61;
     pub const CAPABILITY_GROUP_NON_UNIFORM_QUAD: u32 = 68;
     pub const SCOPE_SUBGROUP: u32 = 3;
@@ -241,6 +245,12 @@ pub struct Module {
     globals: Vec<u32>,
     functions: Vec<u32>,
     types: HashMap<Vec<u32>, Id>,
+    /// Cached primitive type IDs (avoid HashMap lookup + Vec key allocation per constant/op).
+    void_ty: Option<Id>,
+    bool_ty: Option<Id>,
+    float_ty: Option<Id>,
+    int_ty: Option<Id>,
+    uint_ty: Option<Id>,
     constants: HashMap<(Id, u32), Id>,
     composite_constants: HashMap<(Id, Vec<Id>), Id>,
     glsl: Option<Id>,
@@ -252,6 +262,7 @@ pub struct Module {
     images: HashMap<Id, Id>,
 }
 
+#[inline]
 fn instruction(section: &mut Vec<u32>, opcode: u16, operands: &[u32]) {
     let count = 1 + operands.len() as u32;
     section.push((count << 16) | u32::from(opcode));
@@ -262,6 +273,9 @@ impl Module {
     pub fn new() -> Self {
         let mut module = Self {
             next_id: 1,
+            annotations: Vec::with_capacity(64),
+            globals: Vec::with_capacity(128),
+            functions: Vec::with_capacity(512),
             ..Self::default()
         };
         instruction(
@@ -277,6 +291,7 @@ impl Module {
         module
     }
 
+    #[inline]
     pub fn id(&mut self) -> Id {
         let id = self.next_id;
         self.next_id += 1;
@@ -285,39 +300,51 @@ impl Module {
 
     /// A type made of `opcode` and `operands`, made once.
     fn type_of(&mut self, opcode: u16, operands: &[u32]) -> Id {
-        let mut key = vec![u32::from(opcode)];
+        let mut key = Vec::with_capacity(1 + operands.len());
+        key.push(u32::from(opcode));
         key.extend_from_slice(operands);
         if let Some(&id) = self.types.get(&key) {
             return id;
         }
         let id = self.id();
-        let mut words = vec![id];
-        words.extend_from_slice(operands);
-        instruction(&mut self.globals, opcode, &words);
+        let count = 2 + operands.len() as u32;
+        self.globals.push((count << 16) | u32::from(opcode));
+        self.globals.push(id);
+        self.globals.extend_from_slice(operands);
         self.types.insert(key, id);
         id
     }
 
+    #[inline]
     pub fn void(&mut self) -> Id {
-        self.type_of(op::TYPE_VOID, &[])
-    }
-
-    pub fn float(&mut self) -> Id {
-        self.type_of(op::TYPE_FLOAT, &[32])
-    }
-
-    pub fn boolean(&mut self) -> Id {
-        self.type_of(op::TYPE_BOOL, &[])
-    }
-
-    /// A boolean specialization constant (false unless the pipeline sets it), by its id.
-    pub fn bool_spec_constant(&mut self, spec_id: u32) -> Id {
-        let boolean = self.boolean();
-        let id = self.id();
-        instruction(&mut self.globals, op::SPEC_CONSTANT_FALSE, &[boolean, id]);
-        self.decorate(id, value::DECORATION_SPEC_ID, &[spec_id]);
+        if let Some(id) = self.void_ty {
+            return id;
+        }
+        let id = self.type_of(op::TYPE_VOID, &[]);
+        self.void_ty = Some(id);
         id
     }
+
+    #[inline]
+    pub fn float(&mut self) -> Id {
+        if let Some(id) = self.float_ty {
+            return id;
+        }
+        let id = self.type_of(op::TYPE_FLOAT, &[32]);
+        self.float_ty = Some(id);
+        id
+    }
+
+    #[inline]
+    pub fn boolean(&mut self) -> Id {
+        if let Some(id) = self.bool_ty {
+            return id;
+        }
+        let id = self.type_of(op::TYPE_BOOL, &[]);
+        self.bool_ty = Some(id);
+        id
+    }
+
 
     /// The constant true or false, made once each.
     pub fn bool_constant(&mut self, value: bool) -> Id {
@@ -337,12 +364,24 @@ impl Module {
         id
     }
 
+    #[inline]
     pub fn int(&mut self) -> Id {
-        self.type_of(op::TYPE_INT, &[32, 1])
+        if let Some(id) = self.int_ty {
+            return id;
+        }
+        let id = self.type_of(op::TYPE_INT, &[32, 1]);
+        self.int_ty = Some(id);
+        id
     }
 
+    #[inline]
     pub fn uint(&mut self) -> Id {
-        self.type_of(op::TYPE_INT, &[32, 0])
+        if let Some(id) = self.uint_ty {
+            return id;
+        }
+        let id = self.type_of(op::TYPE_INT, &[32, 0]);
+        self.uint_ty = Some(id);
+        id
     }
 
     pub fn vector(&mut self, component: Id, count: u32) -> Id {
@@ -383,9 +422,10 @@ impl Module {
     /// A struct (not shared: blocks carry their own decorations).
     pub fn structure(&mut self, members: &[Id]) -> Id {
         let id = self.id();
-        let mut words = vec![id];
-        words.extend_from_slice(members);
-        instruction(&mut self.globals, op::TYPE_STRUCT, &words);
+        let count = 2 + members.len() as u32;
+        self.globals.push((count << 16) | u32::from(op::TYPE_STRUCT));
+        self.globals.push(id);
+        self.globals.extend_from_slice(members);
         id
     }
 
@@ -444,11 +484,11 @@ impl Module {
             return id;
         }
         let id = self.id();
-        let mut words = Vec::with_capacity(2 + constituents.len());
-        words.push(type_id);
-        words.push(id);
-        words.extend_from_slice(constituents);
-        instruction(&mut self.globals, op::CONSTANT_COMPOSITE, &words);
+        let count = 3 + constituents.len() as u32;
+        self.globals.push((count << 16) | u32::from(op::CONSTANT_COMPOSITE));
+        self.globals.push(type_id);
+        self.globals.push(id);
+        self.globals.extend_from_slice(constituents);
         self.composite_constants.insert(key, id);
         id
     }
@@ -463,6 +503,11 @@ impl Module {
                 &[value::CAPABILITY_IMAGE_QUERY],
             );
         }
+    }
+
+    /// Declares transform feedback (positions captured for `EVENT_WRITE_EXT`, `extents`)
+    pub fn enable_transform_feedback(&mut self) {
+        instruction(&mut self.capabilities, op::CAPABILITY, &[value::CAPABILITY_TRANSFORM_FEEDBACK]);
     }
 
     /// Declares tessellation stages (an evaluation shader)
@@ -484,16 +529,23 @@ impl Module {
         }
     }
 
+    #[inline]
     pub fn decorate(&mut self, target: Id, decoration: u32, operands: &[u32]) {
-        let mut words = vec![target, decoration];
-        words.extend_from_slice(operands);
-        instruction(&mut self.annotations, op::DECORATE, &words);
+        let count = 3 + operands.len() as u32;
+        self.annotations.push((count << 16) | u32::from(op::DECORATE));
+        self.annotations.push(target);
+        self.annotations.push(decoration);
+        self.annotations.extend_from_slice(operands);
     }
 
+    #[inline]
     pub fn member_decorate(&mut self, target: Id, member: u32, decoration: u32, operands: &[u32]) {
-        let mut words = vec![target, member, decoration];
-        words.extend_from_slice(operands);
-        instruction(&mut self.annotations, op::MEMBER_DECORATE, &words);
+        let count = 4 + operands.len() as u32;
+        self.annotations.push((count << 16) | u32::from(op::MEMBER_DECORATE));
+        self.annotations.push(target);
+        self.annotations.push(member);
+        self.annotations.push(decoration);
+        self.annotations.extend_from_slice(operands);
     }
 
     /// A global variable of pointer type `pointer` in `storage`.
@@ -516,18 +568,23 @@ impl Module {
             return id;
         }
         let id = self.id();
-        let mut words = vec![id];
-        words.extend(string_words("GLSL.std.450"));
-        instruction(&mut self.imports, op::EXT_INST_IMPORT, &words);
+        let name = string_words("GLSL.std.450");
+        let count = 2 + name.len() as u32;
+        self.imports.push((count << 16) | u32::from(op::EXT_INST_IMPORT));
+        self.imports.push(id);
+        self.imports.extend_from_slice(&name);
         self.glsl = Some(id);
         id
     }
 
     pub fn entry_point(&mut self, model: u32, function: Id, name: &str, interface: &[Id]) {
-        let mut words = vec![model, function];
-        words.extend(string_words(name));
-        words.extend_from_slice(interface);
-        instruction(&mut self.entry_points, op::ENTRY_POINT, &words);
+        let name = string_words(name);
+        let count = 3 + (name.len() + interface.len()) as u32;
+        self.entry_points.push((count << 16) | u32::from(op::ENTRY_POINT));
+        self.entry_points.push(model);
+        self.entry_points.push(function);
+        self.entry_points.extend_from_slice(&name);
+        self.entry_points.extend_from_slice(interface);
     }
 
     pub fn execution_mode(&mut self, function: Id, mode: u32) {
@@ -539,33 +596,43 @@ impl Module {
     }
 
     /// An instruction in the current function.
+    #[inline]
     pub fn code(&mut self, opcode: u16, operands: &[u32]) {
         instruction(&mut self.functions, opcode, operands);
     }
 
     /// An instruction with a result of type `result_type`; returns the result.
+    #[inline]
     pub fn compute(&mut self, opcode: u16, result_type: Id, operands: &[u32]) -> Id {
         let id = self.id();
-        let mut words = vec![result_type, id];
-        words.extend_from_slice(operands);
-        instruction(&mut self.functions, opcode, &words);
+        let count = 3 + operands.len() as u32;
+        self.functions.push((count << 16) | u32::from(opcode));
+        self.functions.push(result_type);
+        self.functions.push(id);
+        self.functions.extend_from_slice(operands);
         id
     }
 
     /// A GLSL.std.450 instruction with a result of type `result_type`.
+    #[inline]
     pub fn glsl_typed(&mut self, result_type: Id, instruction: u32, operands: &[Id]) -> Id {
         let glsl = self.glsl();
-        let mut words = vec![glsl, instruction];
-        words.extend_from_slice(operands);
-        self.compute(op::EXT_INST, result_type, &words)
+        let id = self.id();
+        let count = 5 + operands.len() as u32;
+        self.functions.push((count << 16) | u32::from(op::EXT_INST));
+        self.functions.push(result_type);
+        self.functions.push(id);
+        self.functions.push(glsl);
+        self.functions.push(instruction);
+        self.functions.extend_from_slice(operands);
+        id
     }
 
     /// A GLSL.std.450 instruction on floats.
+    #[inline]
     pub fn glsl_float(&mut self, instruction: u32, operands: &[Id]) -> Id {
-        let (float, glsl) = (self.float(), self.glsl());
-        let mut words = vec![glsl, instruction];
-        words.extend_from_slice(operands);
-        self.compute(op::EXT_INST, float, &words)
+        let float = self.float();
+        self.glsl_typed(float, instruction, operands)
     }
 
     /// The module's words.
@@ -575,7 +642,17 @@ impl Module {
         } else {
             VERSION_1_0
         };
-        let mut words = vec![MAGIC, version, 0, self.next_id, 0];
+        let total = 5
+            + self.capabilities.len()
+            + self.imports.len()
+            + self.memory_model.len()
+            + self.entry_points.len()
+            + self.execution_modes.len()
+            + self.annotations.len()
+            + self.globals.len()
+            + self.functions.len();
+        let mut words = Vec::with_capacity(total);
+        words.extend_from_slice(&[MAGIC, version, 0, self.next_id, 0]);
         for section in [
             self.capabilities,
             self.imports,
@@ -586,7 +663,7 @@ impl Module {
             self.globals,
             self.functions,
         ] {
-            words.extend(section);
+            words.extend_from_slice(&section);
         }
         words
     }

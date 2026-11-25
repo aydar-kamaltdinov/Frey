@@ -76,7 +76,12 @@ pub(crate) struct FrameCosts {
     long_frames: u64,
     frames: u64,
     described: VecDeque<String>,
+    /// The current second's start: time, counters, frames (`second_summary`)
+    second: Option<(std::time::Instant, Counters, u64)>,
 }
+
+/// Length of a summary window (`second_summary`)
+const SUMMARY_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl FrameCosts {
     /// A frame ended with the counters `now`
@@ -88,6 +93,7 @@ impl FrameCosts {
             return;
         };
         self.frames += 1;
+        self.second_summary(time, now);
         let interval = time.duration_since(last).as_secs_f64() * 1e3;
         if interval < LONG_FRAME_MS {
             return;
@@ -126,6 +132,33 @@ impl FrameCosts {
             self.described.pop_front();
         }
         self.described.push_back(line);
+    }
+
+    /// Every second: where the GPU thread's time went a frame, and the GPU work the frames'
+    /// submissions took by their own timestamps (not other processes' GPU work, which the
+    /// driver's busy figure includes), for the report's history (`freeze_journal::set_second`)
+    fn second_summary(&mut self, time: std::time::Instant, now: Counters) {
+        let Some((start, before, frames)) = self.second else {
+            self.second = Some((time, now, self.frames));
+            return;
+        };
+        let elapsed = time.duration_since(start);
+        if elapsed < SUMMARY_WINDOW {
+            return;
+        }
+        self.second = Some((time, now, self.frames));
+        let count = (self.frames - frames).max(1) as f64;
+        let per_frame = |nanos: u64| nanos as f64 / 1e6 / count;
+        let interval = elapsed.as_secs_f64() * 1e3 / count;
+        let renderer = per_frame(now.busy - before.busy);
+        let waiting = per_frame(now.gpu_waits - before.gpu_waits);
+        frey_gpu::freeze_journal::set_second(format!(
+            "GPU thread a frame: commands and waiting for the title {:.1} ms, renderer {:.1} ms (of it waiting for the GPU {waiting:.1} ms); recording thread {:.1} ms; own GPU work {:.1} ms",
+            (interval - renderer).max(0.0),
+            renderer,
+            per_frame(now.recording - before.recording),
+            per_frame(now.gpu_work - before.gpu_work),
+        ));
     }
 
     pub(crate) fn report(&self) -> String {

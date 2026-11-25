@@ -314,6 +314,22 @@ impl Renderer for RecordingRenderer {
         self.inner.results_pending()
     }
 
+    fn captures_extents(&self) -> bool {
+        self.inner.captures_extents()
+    }
+
+    fn capture_extents_of_next_draw(&mut self) {
+        self.inner.capture_extents_of_next_draw()
+    }
+
+    fn extents_event(&mut self, bus: &mut dyn GpuBus, address: u32) {
+        self.inner.extents_event(bus, address)
+    }
+
+    fn write_extents(&mut self, bus: &mut dyn GpuBus) {
+        self.inner.write_extents(bus)
+    }
+
     fn sample_count(&mut self, bus: &mut dyn GpuBus, address: u32) -> bool {
         self.recorded(
             bus,

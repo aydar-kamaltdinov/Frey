@@ -15,17 +15,16 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
 
 use ash::vk;
 
 use crate::device::Device;
 
-/// Told the swapchain's nominal refresh duration (nanoseconds, 0: presenting stopped) and when
-/// each presented frame reached the screen (`VK_GOOGLE_display_timing`; Android's times are
-/// CLOCK_MONOTONIC, taken here as Instant)
+/// Told the swapchain's nominal refresh duration (nanoseconds, 0: presenting stopped) and the
+/// `VK_GOOGLE_display_timing` `actualPresentTime` (CLOCK_MONOTONIC nanoseconds) of each
+/// presented frame that reached the screen.
 pub type NominalListener = fn(nanos: u64);
-pub type DisplayedListener = fn(displayed: Instant);
+pub type DisplayedListener = fn(displayed_nanos: u64);
 static LISTENERS: OnceLock<(NominalListener, DisplayedListener)> = OnceLock::new();
 
 /// The host's listeners for the refresh and frames reaching the screen (set once)
@@ -110,7 +109,12 @@ pub(crate) struct Presenter {
     /// it suboptimal on every frame, which making it again would not change (it did, every
     /// frame, with the queue idle each time: 5 % of the GPU thread in an NFS race)
     rotated: bool,
-    /// `VK_GOOGLE_display_timing` when the device has it
+    /// `MAILBOX` when the surface has it, else `FIFO` (`present_mode_name`)
+    pub mode: vk::PresentModeKHR,
+    /// `VK_GOOGLE_display_timing` when the device has it. Used to read the panel's refresh
+    /// and `actualPresentTime` for the guest vblank. Presents are not scheduled: a future
+    /// `desiredPresentTime` is "not before", and Android's loader writes that timestamp
+    /// only when it is non-zero, after which it sticks (`SetSwapchainFrameTimestamp`).
     timing: Option<ash::google::display_timing::Device>,
     /// Next present id (display timing reports frames by it)
     present_id: u32,
@@ -158,6 +162,7 @@ impl Presenter {
             presented: 0,
             remakes: 0,
             rotated: false,
+            mode: vk::PresentModeKHR::FIFO,
             timing: device
                 .display_timing
                 .then(|| ash::google::display_timing::Device::new(&device.instance, &device.device)),
@@ -200,8 +205,12 @@ impl Presenter {
                 .surfaces
                 .get_physical_device_surface_present_modes(device.physical, self.surface)
                 .unwrap_or_default();
-            // Never blocking the GPU thread on the display: mailbox (latest frame), else
-            // FIFO with the acquire not waiting
+            // The panel latches on vblank either way. Android's loader rejects IMMEDIATE
+            // and FIFO_RELAXED, and maps MAILBOX to setSwapInterval(0), FIFO to
+            // setSwapInterval(1) (swapchain.cpp). Interval 1 holds every queued image for
+            // its own vblank, so a frame that is already late keeps the newer one behind
+            // it. Interval 0 keeps a single pending image and a newer present replaces it.
+            // FIFO remains the fallback the spec requires every surface to support.
             let mode = if modes.contains(&vk::PresentModeKHR::MAILBOX) {
                 vk::PresentModeKHR::MAILBOX
             } else {
@@ -215,7 +224,8 @@ impl Presenter {
             if extent.width == 0 || extent.height == 0 {
                 return false;
             }
-            let mut count = capabilities.min_image_count + 1;
+            // Triple buffering keeps input latency low while giving FIFO a free image.
+            let mut count = capabilities.min_image_count.max(3);
             if capabilities.max_image_count > 0 {
                 count = count.min(capabilities.max_image_count);
             }
@@ -264,6 +274,7 @@ impl Presenter {
                 self.swapchains.destroy_swapchain(old, None);
             }
             self.swapchain = swapchain;
+            self.mode = mode;
             if let Some(timing) = &self.timing {
                 let nominal = timing.get_refresh_cycle_duration(swapchain).map_or(0, |cycle| cycle.refresh_duration);
                 eprintln!("display refresh: nominal {:.3} Hz", 1e9 / nominal.max(1) as f64);
@@ -334,7 +345,12 @@ impl Presenter {
     /// Presents the image whose blit signals `pending.rendered`.
     pub fn present(&mut self, device: &Device, pending: &Pending) {
         let (swapchains, indices, waits) = ([self.swapchain], [pending.index], [pending.rendered]);
-        let times = [vk::PresentTimeGOOGLE { present_id: self.present_id, desired_present_time: 0 }];
+        // Zero keeps the window on an automatic timestamp. A future time would hold the
+        // image, and Android does not clear a timestamp that was set earlier.
+        let times = [vk::PresentTimeGOOGLE {
+            present_id: self.present_id,
+            desired_present_time: 0,
+        }];
         let mut times_info = vk::PresentTimesInfoGOOGLE::default().times(&times);
         let mut info = vk::PresentInfoKHR::default()
             .wait_semaphores(&waits)
@@ -358,21 +374,18 @@ impl Presenter {
         }
     }
 
-    /// Frames that reached the screen since the last call, to the listener (their display
-    /// time, CLOCK_MONOTONIC nanoseconds, as Instant)
+    /// Frames that reached the screen since the last call, to the listener (raw
+    /// `actualPresentTime` in CLOCK_MONOTONIC nanoseconds, skipping unavailable 0 entries).
     fn report_displayed(&mut self) {
-        let (Some(timing), Some((_, on_displayed))) = (&self.timing, LISTENERS.get()) else { return };
+        let Some(timing) = &self.timing else { return };
         // SAFETY: our swapchain; the call only reads timings already collected
         let Ok(past) = (unsafe { timing.get_past_presentation_timing(self.swapchain) }) else { return };
-        if past.is_empty() {
-            return;
-        }
-        let Some(now_monotonic) = monotonic_nanos() else { return };
-        let now = Instant::now();
+        let listener = LISTENERS.get().map(|(_, on_displayed)| *on_displayed);
         for frame in past {
-            let age = Duration::from_nanos(now_monotonic.saturating_sub(frame.actual_present_time));
-            if let Some(displayed) = now.checked_sub(age) {
-                on_displayed(displayed);
+            if frame.actual_present_time > 0 {
+                if let Some(on_displayed) = listener {
+                    on_displayed(frame.actual_present_time);
+                }
             }
         }
     }
@@ -402,6 +415,15 @@ impl Presenter {
     }
 }
 
+/// Short name of the swapchain's present mode, for the log line
+pub(crate) fn present_mode_name(mode: vk::PresentModeKHR) -> &'static str {
+    match mode {
+        vk::PresentModeKHR::MAILBOX => "mailbox",
+        vk::PresentModeKHR::FIFO => "fifo",
+        _ => "other",
+    }
+}
+
 /// Records that the renderer tried window change `changes` and whether it presents there
 /// now (the host's copying path stays off while it does).
 pub(crate) fn set_active(changes: u64, active: bool) {
@@ -409,16 +431,3 @@ pub(crate) fn set_active(changes: u64, active: bool) {
     TRIED.store(changes, Ordering::Release);
 }
 
-/// CLOCK_MONOTONIC now (the clock of display timing's times), Android only
-#[cfg(target_os = "android")]
-fn monotonic_nanos() -> Option<u64> {
-    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: a valid timespec to fill
-    (unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) } == 0)
-        .then(|| time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64)
-}
-
-#[cfg(not(target_os = "android"))]
-fn monotonic_nanos() -> Option<u64> {
-    None
-}

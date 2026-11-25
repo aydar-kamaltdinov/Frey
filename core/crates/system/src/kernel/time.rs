@@ -85,11 +85,6 @@ impl Clock {
         self.start_filetime + self.elapsed.load(Ordering::Relaxed) / 100
     }
 
-    /// The system time at host instant `at` (the title's start for an instant before it)
-    pub fn system_time_at(&self, at: Instant) -> u64 {
-        self.start_filetime + at.saturating_duration_since(self.started).as_nanos() as u64 / 100
-    }
-
     /// 100 ns intervals since the title started (KeTimeStampBundle.InterruptTime)
     pub fn interrupt_time(&self) -> u64 {
         self.elapsed.load(Ordering::Relaxed) / 100

@@ -35,11 +35,27 @@ pub(crate) struct Eds3Caps {
     pub alpha_to_coverage: bool,
     /// Dynamic `depthClampEnable` (avoids duplicate vertex shaders and pipelines).
     pub depth_clamp: bool,
+    /// `VK_EXT_dynamic_rendering_unused_attachments` (a rendering capability, carried with
+    /// these because the same code makes pipelines and records their state): every pipeline
+    /// and pass has `MAX_TARGETS` colour slots, a pipeline's slots past its own targets
+    /// `VK_FORMAT_UNDEFINED` (writes to them discarded), so a draw writing some of an open
+    /// pass's targets stays in that pass instead of ending it (`color_slots`)
+    pub unused_attachments: bool,
 }
 
 impl Eds3Caps {
     pub(crate) fn any(self) -> bool {
         self.blend || self.alpha_to_coverage || self.depth_clamp
+    }
+
+    /// Colour attachment slots of a pipeline or pass with `targets` targets: all
+    /// `MAX_TARGETS` with unused attachments, else exactly its targets
+    pub(crate) fn color_slots(self, targets: u32) -> usize {
+        if self.unused_attachments {
+            MAX_TARGETS
+        } else {
+            targets as usize
+        }
     }
 }
 

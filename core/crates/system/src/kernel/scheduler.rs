@@ -80,13 +80,15 @@ impl GuestThread {
         if self.quantum_end_count < SPIN_WINDOW {
             return false;
         }
-        let mut distinct: Vec<u32> = Vec::with_capacity(SPIN_WINDOW);
+        let mut distinct = [0u32; SPIN_DISTINCT_ENDS];
+        let mut count = 0usize;
         for &end in &self.quantum_ends {
-            if !distinct.contains(&end) {
-                distinct.push(end);
-                if distinct.len() > SPIN_DISTINCT_ENDS {
+            if !distinct[..count].contains(&end) {
+                if count == SPIN_DISTINCT_ENDS {
                     return false;
                 }
+                distinct[count] = end;
+                count += 1;
             }
         }
         true

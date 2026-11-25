@@ -28,11 +28,13 @@ extern "C" {
 #[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
 fn clear_instruction_cache(start: *const u8, bytes: usize) {
     use std::arch::asm;
-    let ctr: u64;
-    // SAFETY: reading CTR_EL0 is allowed at EL0 on Linux/Android
-    unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr) };
-    let data_line = 4usize << ((ctr >> 16) & 0xf);
-    let instruction_line = 4usize << (ctr & 0xf);
+    static LINE_SIZES: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    let &(data_line, instruction_line) = LINE_SIZES.get_or_init(|| {
+        let ctr: u64;
+        // SAFETY: reading CTR_EL0 is allowed at EL0 on Linux/Android
+        unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr) };
+        (4usize << ((ctr >> 16) & 0xf), 4usize << (ctr & 0xf))
+    });
     let (begin, end) = (start as usize, start as usize + bytes);
     // SAFETY: cache maintenance by address on our own mapped code
     unsafe {

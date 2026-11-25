@@ -51,6 +51,9 @@ pub struct Device {
     pub memory_properties: vk::PhysicalDeviceMemoryProperties,
     /// The device's name, for logs.
     pub name: String,
+    /// Mesa Turnip (`VK_DRIVER_ID_MESA_TURNIP`). Image copies stay draws on other drivers:
+    /// the proprietary Adreno driver mapped fresh GPU memory for every `vkCmdCopyImage`.
+    pub turnip: bool,
     /// What a saved pipeline cache must match (`pipeline_cache`): the driver's cache UUID
     /// and version, the vendor and device
     pub pipeline_cache_uuid: [u8; 16],
@@ -71,6 +74,11 @@ pub struct Device {
     pub tessellation: bool,
     /// Graphics pipeline libraries with fast linking are on (`pipeline_library`)
     pub pipeline_library: bool,
+    /// `VK_EXT_transform_feedback` (`transformFeedback`): vertex positions captured for the
+    /// screen extents `EVENT_WRITE_EXT` reports (`extents`). Opt-in via FREY_EXTENTS_CAPTURE=1:
+    /// on Turnip (Odin 3, 2026-11-24) it doubled device time a frame (16 -> 34 ms) and the wait
+    /// at the interrupt took the CPU/GPU overlap (30 -> 20 fps); off, the whole surface is reported
+    pub transform_feedback: bool,
     /// Active `VK_EXT_extended_dynamic_state3` capabilities (blend/mask, alpha-to-coverage,
     /// depth clamp). Collapses pipeline variants and duplicate shader parts on Turnip.
     pub(crate) eds3: crate::dynamic_state::Eds3Caps,
@@ -92,6 +100,8 @@ pub struct Device {
     /// `VK_KHR_push_descriptor`: a draw's textures written into the command buffer at the
     /// draw, no descriptor set made, looked up or kept (`recorder`)
     pub push_descriptor: Option<ash::khr::push_descriptor::Device>,
+    /// `VK_EXT_transform_feedback` commands when `transform_feedback` (`extents`)
+    pub transform_feedback_commands: Option<ash::ext::transform_feedback::Device>,
     /// Sample counts supported for both color and depth attachments (1x/2x/4x MSAA).
     pub supported_samples: vk::SampleCountFlags,
     /// `VK_KHR_load_store_op_none` or `VK_EXT_load_store_op_none` enabled (`LOAD_OP_NONE`).
@@ -194,6 +204,13 @@ impl Device {
                 .device_name_as_c_str()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
+            let mut driver_props = vk::PhysicalDeviceDriverProperties::default();
+            instance.get_physical_device_properties2(
+                physical,
+                &mut vk::PhysicalDeviceProperties2::default().push_next(&mut driver_props),
+            );
+            let turnip = driver_props.driver_id == vk::DriverId::MESA_TURNIP;
+            eprintln!("driver id: {:?} (turnip={turnip})", driver_props.driver_id);
             let device_extensions = instance.enumerate_device_extension_properties(physical)?;
             // Capabilities worth knowing for later work, logged once
             eprintln!(
@@ -258,7 +275,7 @@ impl Device {
             // VK_EXT_extended_dynamic_state3 (Turnip): dynamic blend/write-mask, alpha-to-coverage,
             // and depth clamp. Opt-out via FREY_NO_DYNAMIC_EDS3=1 (all) or FREY_NO_DYNAMIC_BLEND=1
             // (blend/mask only), or FREY_STATIC_RASTER=1.
-            let eds3_caps = if std::env::var_os("FREY_NO_DYNAMIC_EDS3").is_none()
+            let mut eds3_caps = if std::env::var_os("FREY_NO_DYNAMIC_EDS3").is_none()
                 && crate::dynamic_state::enabled()
                 && has_extension(&device_extensions, ash::ext::extended_dynamic_state3::NAME)
             {
@@ -273,13 +290,48 @@ impl Device {
                     eds3.extended_dynamic_state3_alpha_to_coverage_enable == vk::TRUE;
                 let depth_clamp = supported.depth_clamp != 0
                     && eds3.extended_dynamic_state3_depth_clamp_enable == vk::TRUE;
-                crate::dynamic_state::Eds3Caps { blend, alpha_to_coverage, depth_clamp }
+                crate::dynamic_state::Eds3Caps { blend, alpha_to_coverage, depth_clamp, unused_attachments: false }
             } else {
                 crate::dynamic_state::Eds3Caps::default()
             };
             if eds3_caps.any() {
                 device_extension_names.push(ash::ext::extended_dynamic_state3::NAME.as_ptr());
             }
+            // VK_EXT_dynamic_rendering_unused_attachments (Turnip): a pass keeps going for draws
+            // writing some of its targets (`Eds3Caps::unused_attachments`). Opt-out via
+            // FREY_NO_UNUSED_ATTACHMENTS=1
+            eds3_caps.unused_attachments = std::env::var_os("FREY_NO_UNUSED_ATTACHMENTS").is_none()
+                && has_extension(&device_extensions, ash::ext::dynamic_rendering_unused_attachments::NAME)
+                && {
+                    let mut unused = vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT::default();
+                    let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut unused);
+                    instance.get_physical_device_features2(physical, &mut features2);
+                    unused.dynamic_rendering_unused_attachments == vk::TRUE
+                };
+            if eds3_caps.unused_attachments {
+                device_extension_names.push(ash::ext::dynamic_rendering_unused_attachments::NAME.as_ptr());
+            }
+            let transform_feedback = std::env::var("FREY_EXTENTS_CAPTURE").is_ok_and(|v| v == "1")
+                && has_extension(&device_extensions, ash::ext::transform_feedback::NAME)
+                && {
+                    let mut xfb = vk::PhysicalDeviceTransformFeedbackFeaturesEXT::default();
+                    let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut xfb);
+                    instance.get_physical_device_features2(physical, &mut features2);
+                    let mut xfb_props = vk::PhysicalDeviceTransformFeedbackPropertiesEXT::default();
+                    let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut xfb_props);
+                    instance.get_physical_device_properties2(physical, &mut props2);
+                    xfb.transform_feedback == vk::TRUE
+                        && xfb_props.max_transform_feedback_buffers >= 1
+                        && xfb_props.max_transform_feedback_buffer_data_stride
+                            >= crate::shader::POSITION_CAPTURE_STRIDE
+                        && xfb_props.max_transform_feedback_buffer_size
+                            >= crate::extents::POSITION_BYTES
+                };
+            if transform_feedback {
+                device_extension_names.push(ash::ext::transform_feedback::NAME.as_ptr());
+            }
+            eprintln!("transform feedback: {}", if transform_feedback { "on" } else { "off" });
+            eprintln!("unused attachments: {}", if eds3_caps.unused_attachments { "on" } else { "off" });
             eprintln!(
                 "extended dynamic state 3: blend={} alpha_to_coverage={} depth_clamp={}",
                 eds3_caps.blend, eds3_caps.alpha_to_coverage, eds3_caps.depth_clamp
@@ -468,6 +520,17 @@ impl Device {
             if executable_statistics {
                 device_info = device_info.push_next(&mut executable_features);
             }
+            let mut unused_attachment_features =
+                vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT::default()
+                    .dynamic_rendering_unused_attachments(true);
+            if eds3_caps.unused_attachments {
+                device_info = device_info.push_next(&mut unused_attachment_features);
+            }
+            let mut transform_feedback_features =
+                vk::PhysicalDeviceTransformFeedbackFeaturesEXT::default().transform_feedback(true);
+            if transform_feedback {
+                device_info = device_info.push_next(&mut transform_feedback_features);
+            }
             let device = instance.create_device(physical, &device_info, None)?;
             let map_memory2 = placed_maps.and_then(|map2_extension| {
                 let name: &CStr = if map2_extension {
@@ -482,6 +545,8 @@ impl Device {
                 .then(|| ash::khr::pipeline_executable_properties::Device::new(&instance, &device));
             let push_descriptor =
                 push_descriptor.then(|| ash::khr::push_descriptor::Device::new(&instance, &device));
+            let transform_feedback_commands =
+                transform_feedback.then(|| ash::ext::transform_feedback::Device::new(&instance, &device));
             let queue = device.get_device_queue(queue_family, 0);
             let timestamp_valid_bits = instance
                 .get_physical_device_queue_family_properties(physical)[queue_family as usize]
@@ -507,6 +572,7 @@ impl Device {
                 queue_family,
                 memory_properties,
                 name,
+                turnip,
                 pipeline_cache_uuid: properties.pipeline_cache_uuid,
                 driver_version: properties.driver_version,
                 vendor_id: properties.vendor_id,
@@ -518,6 +584,8 @@ impl Device {
                 tessellation,
                 quad_operations,
                 pipeline_library,
+                transform_feedback,
+                transform_feedback_commands,
                 eds3: eds3_caps,
                 map_memory2,
                 min_placed_memory_map_alignment,

@@ -12,9 +12,10 @@ use ash::vk;
 
 /// Set 0: the interpreter's programs, { uint words[] }
 pub const BINDING_PROGRAMS: u32 = 4;
-/// Push constants of interpreter pipelines: the translator's `shader::PUSH_BYTES`, then a
-/// uvec4 (vertex program entry, pixel program entry, -, -)
-pub const PUSH_BYTES: u32 = crate::shader::PUSH_BYTES + 16;
+/// Push constants of graphics pipelines: the translator's `shader::PUSH_BYTES` (80), a
+/// uvec4 (vertex program entry, pixel program entry, PA_SU_VTX_CNTL.ROUND_MODE, -), and
+/// two vec4s (`vport`, `su_vtx`) for pre-window-offset subpixel quantization (128 bytes total)
+pub const PUSH_BYTES: u32 = crate::shader::PUSH_BYTES + 48;
 
 const VERTEX_SPIRV: &[u8] = include_bytes!("interpreter/vertex.spv");
 const PIXEL_SPIRV: &[u8] = include_bytes!("interpreter/pixel.spv");

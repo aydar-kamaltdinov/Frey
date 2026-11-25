@@ -217,9 +217,49 @@ const PA_SU_POINT_MINMAX: u32 = 0x2281;
 const VS_EXPORT_SPRITE: u32 = 2;
 const VS_EXPORT_SPRITE_KILL: u32 = 5;
 
-/// PA_SU_VTX_CNTL (a2xx rnndb) and its PIX_CENTER bit (1: OpenGL's half-pixel centres)
+/// PA_SU_VTX_CNTL (a2xx rnndb; AMD Radeon R6xx 3D Register Reference Guide, p. 51):
+/// PIX_CENTER bit 0 (1: OpenGL +0.5 pixel centres), ROUND_MODE bits 2:1 (0: truncate,
+/// 1: round, 2: round to even, 3: round to odd), QUANT_MODE bits 5:3 (0: 1/16, 1: 1/8,
+/// 2: 1/4, 3: 1/2, 4: 1, 5: 1/256).
 const PA_SU_VTX_CNTL: u32 = 0x2302;
 const PIX_CENTER_OPENGL: u32 = 1;
+const SU_VTX_ROUND_SHIFT: u32 = 1;
+const SU_VTX_ROUND_MASK: u32 = 0x3;
+const SU_VTX_QUANT_SHIFT: u32 = 3;
+const SU_VTX_QUANT_MASK: u32 = 0x7;
+
+/// Subpixel steps per console pixel for `PA_SU_VTX_CNTL.QUANT_MODE` (AMD R6xx p. 51).
+fn su_vtx_quant_steps(su_vtx_cntl: u32) -> f32 {
+    match (su_vtx_cntl >> SU_VTX_QUANT_SHIFT) & SU_VTX_QUANT_MASK {
+        0 => 16.0,
+        1 => 8.0,
+        2 => 4.0,
+        3 => 2.0,
+        4 => 1.0,
+        5 => 256.0,
+        _ => 16.0,
+    }
+}
+
+/// Quantizes a pre-window-offset coordinate `win` (in host pixels at `scale`) according to
+/// `PA_SU_VTX_CNTL` (`ROUND_MODE` bits 2:1, `QUANT_MODE` bits 5:3), matching `shader.rs`.
+#[cfg(test)]
+fn quantize_su_vtx_coord(win: f32, su_vtx_cntl: u32, scale: f32) -> f32 {
+    let quant_scale = su_vtx_quant_steps(su_vtx_cntl) / scale;
+    let inv_quant = 1.0 / quant_scale;
+    let sub = win * quant_scale;
+    let q = match (su_vtx_cntl >> SU_VTX_ROUND_SHIFT) & SU_VTX_ROUND_MASK {
+        0 => sub.floor(),
+        1 => (sub + 0.5).floor(),
+        2 => sub.round_ties_even(),
+        _ => {
+            let even = sub.round_ties_even();
+            let diff = sub - even;
+            if diff.abs() == 0.5 { sub + diff } else { even }
+        }
+    };
+    q * inv_quant
+}
 /// SQ_PROGRAM_CNTL PARAM_GEN and SQ_CONTEXT_MISC (its PARAM_GEN_POS, bits 8-15) (a2xx rnndb)
 const PARAM_GEN: u32 = 1 << 18;
 const SQ_CONTEXT_MISC: u32 = 0x2181;
@@ -281,12 +321,12 @@ thread_local! {
     /// Volatile vertex copies serve later draws of their synchronization span
     /// (`upload_vertex_words_looked_up`); off with FREY_VOLATILE_REUSE=0
     static VOLATILE_REUSE: bool = std::env::var("FREY_VOLATILE_REUSE").as_deref() != Ok("0");
-    /// Early submissions while the GPU idles (`draw_color`); off with FREY_NO_EARLY_SUBMIT=1
     /// Stage times of every draw (`DrawStages`, report "draw stages"); FREY_DRAW_STAGES=1
     static DRAW_STAGES: bool = std::env::var("FREY_DRAW_STAGES").is_ok_and(|v| v == "1");
     /// Index lists found unchanged at the current memory epoch skip their version check
     /// (`IndexCache::lookup_unchanged`); off with FREY_NO_INDEX_EPOCH_CHECK=1
     static INDEX_EPOCH_CHECK: bool = std::env::var("FREY_NO_INDEX_EPOCH_CHECK").is_err();
+    /// Early submissions while the GPU idles (`draw_color`); off with FREY_NO_EARLY_SUBMIT=1
     static EARLY_SUBMISSIONS: bool = std::env::var("FREY_NO_EARLY_SUBMIT").is_err();
     /// Draws take the previous draw's textures when nothing they depend on changed
     /// (`LastTextures`); off with FREY_NO_DRAW_TEXTURE_MEMO=1
@@ -295,6 +335,13 @@ thread_local! {
     /// FREY_NO_AUTO_INDEX_LISTS=1
     static AUTO_INDEX_LISTS: bool = std::env::var("FREY_NO_AUTO_INDEX_LISTS").is_err();
 }
+/// Draws recorded since the last submission before an idle GPU gets them early (`draw_color`).
+/// Xenos runs commands as the title writes them, and Fable II's render thread waits for
+/// occlusion results inside the frame: the host GPU must get the frame's work in portions,
+/// each worth its submission's cost. Phone, Fable II merchant scene (GPU 20 ms, renderer 16 ms
+/// a frame): 128 draws gave 0.03-0.05 freezes over 45 ms a second, 512 draws plus no early
+/// submission after depth-as-colour passes or texture uploads 0.16-0.21, none at all 1-1.5
+const EARLY_SUBMIT_DRAWS: u64 = 128;
 /// Endian swap modes of fetch constants and copies
 const ENDIAN_NONE: u32 = 0;
 const ENDIAN_8_IN_16: u32 = 1;
@@ -521,6 +568,11 @@ struct TargetKey {
 struct Target {
     image: Image,
     layout: vk::ImageLayout,
+    /// Lowest row written since the target was created or cleared (rows below are already 0)
+    drawn_height: u32,
+    /// True when this EDRAM target currently holds 2:10:10:10_FLOAT (7e3) HDR values
+    /// (written via RB_COLOR_INFO format 3/12 or restored from a float10-aliased resolve).
+    has_float10: bool,
 }
 
 /// A resolve's output, by destination (physical) address
@@ -530,6 +582,9 @@ struct Resolved {
     /// Changes with every write of its contents (`VulkanRenderer::resolved_writes`): what was
     /// copied from it is current while this is
     version: u64,
+    /// True when a 7e3 float EDRAM target was resolved via FORMAT_2_10_10_10 as a bit-exact
+    /// 32-bit save (kept in R16G16B16A16_SFLOAT so HDR values > 1.0 survive save/restore).
+    float10_alias: bool,
 }
 
 /// A resolve output's top-left part at a texture's size (`cropped_texture`)
@@ -917,15 +972,18 @@ const SLOT_USES_KEPT: u32 = 256;
 /// until an image view is destroyed or the pool fills).
 const TEXTURE_SET_POOL_SIZE: usize = 16384;
 
-/// Frames between publications of the renderer's report (`stall::publish_report`)
-const REPORT_PUBLISH_FRAMES: u64 = 60;
+/// Frames between stall-fallback publications of the renderer's report (`stall::publish_report`).
+/// Only read when the GPU thread is hung inside the renderer, so formatting the full report
+/// every ~30-60 s avoids periodic multi-millisecond spikes on the GPU thread.
+const REPORT_PUBLISH_FRAMES: u64 = 1800;
 
 /// A fence is waited for this long at a time (`retire`), the recording thread's errors
 /// looked at between
 const FENCE_WAIT_SLICE_NANOS: u64 = 500_000_000;
 
-/// Occlusion queries per submission (ZPASS_DONE events between them; more flush)
-const SAMPLE_QUERIES: u32 = 1024;
+/// Occlusion queries per submission (ZPASS_DONE events and depth-fail queries between them;
+/// 4096 = 32 KiB/pool, preventing mid-pass flushes on occlusion-heavy frames like Fable II)
+const SAMPLE_QUERIES: u32 = 4096;
 
 /// Submissions in flight at most: recording the next one waits for the oldest beyond this
 /// (8 covers a full heavy frame's 6-7 submissions without stalling mid-frame on slot reuse)
@@ -973,6 +1031,15 @@ impl PendingClear {
         let bottom = self.rect.offset.y as u32 + self.rect.extent.height;
         right <= area.0 && bottom <= area.1
     }
+
+    fn covers(&self, area: vk::Rect2D) -> bool {
+        self.rect.offset.x <= area.offset.x
+            && self.rect.offset.y <= area.offset.y
+            && self.rect.offset.x as i64 + self.rect.extent.width as i64
+                >= area.offset.x as i64 + area.extent.width as i64
+            && self.rect.offset.y as i64 + self.rect.extent.height as i64
+                >= area.offset.y as i64 + area.extent.height as i64
+    }
 }
 
 /// A depth and stencil clear of a resolve not recorded yet
@@ -1012,6 +1079,24 @@ impl PendingDepthClear {
         let bottom = self.rect.offset.y as u32 + self.rect.extent.height;
         right <= area.0 && bottom <= area.1
     }
+
+    fn covers(&self, area: vk::Rect2D) -> bool {
+        self.rect.offset.x <= area.offset.x
+            && self.rect.offset.y <= area.offset.y
+            && self.rect.offset.x as i64 + self.rect.extent.width as i64
+                >= area.offset.x as i64 + area.extent.width as i64
+            && self.rect.offset.y as i64 + self.rect.extent.height as i64
+                >= area.offset.y as i64 + area.extent.height as i64
+    }
+}
+
+struct PendingDepthAsColor {
+    key: TargetKey,
+    depth_key: (u32, u32, u32),
+    render_area: vk::Rect2D,
+    areas: Vec<vk::Rect2D>,
+    stencil: crate::depth_color::Stencil,
+    floating: bool,
 }
 
 /// What a submission needs while it is recorded and executed; reused once it finished
@@ -1049,6 +1134,9 @@ struct Slot {
     fails_ended: u32,
     /// Each depth-fail query's samples per pixel on the console (as `query_scales`)
     fail_scales: Vec<u32>,
+    /// The pools were never reset (a new slot): the next recording resets them whole; later
+    /// ones reset only the queries the previous recording used (`begin`)
+    queries_fresh: bool,
     /// Two device timestamps, read only when this slot's existing fence signals.
     gpu_timing: crate::gpu_timing::Submission,
     /// Device time per pass (FREY_PASS_TIMING)
@@ -1112,7 +1200,7 @@ enum Capture {
 
 /// Why an open rendering pass was ended (`end_pass`, report): on a tiler each end writes the
 /// pass's tiles out to memory and the next pass loads them again
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum PassEnd {
     /// The submission was flushed
     Submission,
@@ -1152,10 +1240,18 @@ enum PassEnd {
     ClearDepth,
     /// The front buffer presented or copied for the window
     Present,
+    /// The next draw's tessellation differs from the open pass's (`FREY_TESS_PASS=1`).
+    ///
+    /// Turnip renders a pass in system memory once any draw in it uses tessellation shaders
+    /// (`tu_cmd_buffer.cc` `use_sysmem_rendering`, "Uses tessellation shaders"). Splitting
+    /// keeps ordinary draws in GMEM only when patches come in a run. Fable II's merchant
+    /// scene (app-0.0.115-5920491) interleaved them: 29677 breaks, 24035 resumed on the same
+    /// targets, about 7 a frame, and own GPU work stayed ~20 ms. Off unless `FREY_TESS_PASS=1`.
+    Tessellation,
 }
 
 /// `PassEnd` names in its order, for the report
-const PASS_END_NAMES: [&str; 19] = [
+const PASS_END_NAMES: [&str; 20] = [
     "submission",
     "new image cleared",
     "depth target layout",
@@ -1175,7 +1271,11 @@ const PASS_END_NAMES: [&str; 19] = [
     "colour clear",
     "depth clear",
     "present",
+    "tessellation",
 ];
+
+/// `PASS_END_NAMES` is indexed by `PassEnd`'s discriminant
+const _: () = assert!(PASS_END_NAMES.len() == PassEnd::Tessellation as usize + 1);
 
 pub struct VulkanRenderer {
     context: Context,
@@ -1222,6 +1322,10 @@ pub struct VulkanRenderer {
     wait_by_reason: HashMap<&'static str, u64>,
     /// Host time translating shaders and making their modules: total and longest (report)
     shader_nanos: (u64, u64),
+    /// Translations by why they were new: (words never translated, same words with other state
+    /// baked in: control constants, interpolants, 3D/cube textures), and the words seen
+    shader_translations: (u64, u64),
+    shader_words_seen: frey_gpu::fast_hash::FastSet<u64>,
     /// Host time uploading textures, host time inside the renderer's calls (nanoseconds), and
     /// where long frames' time went (`frame_costs`)
     texture_upload_nanos: u64,
@@ -1278,6 +1382,9 @@ pub struct VulkanRenderer {
     pipeline_pool: crate::pipeline_pool::PipelinePool,
     /// Graphics pipeline libraries (`pipeline_library`), where the device has them (Turnip)
     libraries: Option<std::sync::Arc<crate::pipeline_library::Libraries>>,
+    /// Screen extents for EVENT_WRITE_EXT from captured positions (`extents`); None without
+    /// `VK_EXT_transform_feedback` (the whole surface is reported)
+    extents: Option<crate::extents::Extents>,
     /// Hardware tessellation's fixed stages (`crate::tessellation`), when the device has it on
     patch_stages: Option<crate::tessellation::PatchStages>,
     /// Pipelines made as the pool counted at the last frame end (the disk cache's count)
@@ -1306,12 +1413,15 @@ pub struct VulkanRenderer {
     /// (target, depth base): tiled GPUs load and store attachments per pass
     /// The open rendering pass: render targets (the first always bound) and depth base
     pass: Option<([Option<TargetKey>; MAX_TARGETS], u32)>,
+    /// The open pass's draws use hardware tessellation shaders (`PassEnd::Tessellation`)
+    pass_tessellated: bool,
     /// The open pass's render area height
     pass_height: u32,
-    /// Per pass (targets and depth base): the lowest row its draws' scissors have reached,
-    /// the render area's height (rows below are never drawn: Fable II's scene fills 576 of
-    /// the 2048 an EDRAM target spans, and a tiled GPU loads and stores every row of the area)
-    pass_heights: HashMap<([Option<TargetKey>; MAX_TARGETS], u32), u32>,
+    /// Per pass (targets and depth base, window offset, the first draw's scissor bottom): the
+    /// lowest row its draws' scissors have reached, the render area's height (rows below are
+    /// never drawn: Fable II's scene fills 576 of the 2048 an EDRAM target spans, and a tiled
+    /// GPU loads and stores every row of the area)
+    pass_heights: HashMap<(([Option<TargetKey>; MAX_TARGETS], u32), u32, u32), u32>,
 
     /// Passes begun by render area height (report)
     area_heights: std::collections::BTreeMap<u32, u64>,
@@ -1346,9 +1456,12 @@ pub struct VulkanRenderer {
     /// level). Any other use of the depth target clears first (`depth_target`,
     /// `flush_depth_clears`)
     pending_depth_clears: Vec<PendingDepthClear>,
+    pending_depth_as_color: Option<PendingDepthAsColor>,
     spare_fences: Vec<vk::Fence>,
     /// Host-visible transfer buffers of finished submissions (depth resolves, write-backs)
     buffer_pool: Vec<Buffer>,
+    /// Total bytes currently held in `buffer_pool` (maintained incrementally)
+    buffer_pool_bytes: u64,
     /// Transfer buffers reused from the pool and made new
     buffer_pool_uses: [u64; 2],
     /// The same by size class in bytes (report)
@@ -1544,6 +1657,8 @@ pub struct VulkanRenderer {
     /// every frame
     outputs_made: [u64; 2],
     pub resolves: u64,
+    /// Resolves copied with `vkCmdCopyImage` (Turnip, scale 1, same format). The rest are draws.
+    transfer_copies: u64,
     /// Writes of resolve outputs, numbering their versions (`Resolved::version`)
     resolved_writes: u64,
     /// Changes when a resolve output leaves the shader-read layout (drawn into, copied from
@@ -1566,6 +1681,10 @@ pub struct VulkanRenderer {
     whole_clears_deferred: u64,
     /// Whole colour targets cleared inside the open pass they are attached to (`clear_whole`)
     whole_clears_in_pass: u64,
+    /// Whole clears of targets nothing was written to since they were made or cleared
+    whole_clears_skipped: u64,
+    /// Draws writing some of the open pass's targets that stayed in it (unused attachments)
+    passes_kept_for_fewer_targets: u64,
     /// New textures uploaded in the early command buffer, the open pass going on
     early_uploads: u64,
     /// Passes begun for depth and colour clears (each of their own)
@@ -1766,6 +1885,8 @@ impl VulkanRenderer {
                 previous_frame_submission: None,
                 wait_by_reason: HashMap::default(),
                 shader_nanos: (0, 0),
+                shader_translations: (0, 0),
+                shader_words_seen: Default::default(),
                 texture_upload_nanos: 0,
                 texture_phases: [0; 4],
                 texture_rgba_bytes: 0,
@@ -1814,6 +1935,7 @@ impl VulkanRenderer {
                 interpreter_draws: 0,
                 interpreter_refusals: HashMap::default(),
                 pipeline_pool: crate::pipeline_pool::PipelinePool::new(),
+                extents: None,
                 libraries: None,
                 patch_stages,
                 pipelines_seen: 0,
@@ -1828,6 +1950,7 @@ impl VulkanRenderer {
                 watched_version: None,
                 depth_targets: HashMap::default(),
                 pass: None,
+                pass_tessellated: false,
                 pass_height: 0,
                 pass_heights: HashMap::default(),
                 area_heights: std::collections::BTreeMap::new(),
@@ -1851,8 +1974,10 @@ impl VulkanRenderer {
                 texture_sets_generation: 0,
                 pending_clears: Vec::new(),
                 pending_depth_clears: Vec::new(),
+                pending_depth_as_color: None,
                 spare_fences: Vec::new(),
                 buffer_pool: Vec::new(),
+                buffer_pool_bytes: 0,
                 buffer_pool_uses: [0; 2],
                 buffer_class_uses: Default::default(),
                 samplers: HashMap::default(),
@@ -1934,6 +2059,7 @@ impl VulkanRenderer {
                 index_words: Vec::new(),
                 outputs_made: [0; 2],
                 resolves: 0,
+                transfer_copies: 0,
                 resolved_writes: 0,
                 resolved_states: 0,
                 overwritten_outputs: 0,
@@ -1943,6 +2069,8 @@ impl VulkanRenderer {
                 passes_resumed: [0; PASS_END_NAMES.len()],
                 whole_clears_deferred: 0,
                 whole_clears_in_pass: 0,
+                whole_clears_skipped: 0,
+                passes_kept_for_fewer_targets: 0,
                 early_uploads: 0,
                 clear_passes: [0; 2],
                 passes_reopened: 0,
@@ -1974,6 +2102,9 @@ impl VulkanRenderer {
                     renderer.context.device.executable_statistics.clone(),
                     renderer.patch_stages,
                 )));
+            }
+            if renderer.context.device.transform_feedback {
+                renderer.extents = crate::extents::Extents::new(&renderer.context).ok();
             }
             renderer.begin()?;
             for blank in [renderer.blank.image, renderer.blank_cube.image] {
@@ -2018,11 +2149,24 @@ impl VulkanRenderer {
         // the recording thread
         self.rec.begin(self.slot.command, self.slot.early);
         let (query_pool, fail_pool, timing) = (self.slot.query_pool, self.slot.fail_pool, self.slot.gpu_timing);
+        // Only the queries the slot's previous recording used: the others are still reset.
+        // Resetting the whole pools every submission (2 x 4096 queries) cost the recording
+        // thread ~40 % more per draw (run 0.0.115-86ae046 against 91ed3b2)
+        let (queries, fails) = if self.slot.queries_fresh {
+            (SAMPLE_QUERIES, SAMPLE_QUERIES)
+        } else {
+            (self.slot.queries_ended, self.slot.fails_ended)
+        };
+        self.slot.queries_fresh = false;
         self.rec.commands(move |device, command| {
             // SAFETY: the queries of this recording's slot, whose last use retired
             unsafe {
-                device.cmd_reset_query_pool(command, query_pool, 0, SAMPLE_QUERIES);
-                device.cmd_reset_query_pool(command, fail_pool, 0, SAMPLE_QUERIES);
+                if queries > 0 {
+                    device.cmd_reset_query_pool(command, query_pool, 0, queries);
+                }
+                if fails > 0 {
+                    device.cmd_reset_query_pool(command, fail_pool, 0, fails);
+                }
                 timing.begin(device, command);
             }
         });
@@ -2122,7 +2266,8 @@ impl VulkanRenderer {
             // SAFETY: a pass begun by draw_color on this command buffer
             self.rec
                 .commands(|device, command| unsafe { device.cmd_end_rendering(command) });
-            self.mark(|| crate::pass_timing::BETWEEN_PASSES.into());
+            // The work after it until the next pass, by why the pass ended (FREY_PASS_TIMING)
+            self.mark(|| format!("{} after {reason:?}", crate::pass_timing::BETWEEN_PASSES));
             // A pass recorded whole goes to the recording thread (`recorder`: batches end at
             // passes and submissions)
             self.rec.hand_over();
@@ -2228,6 +2373,7 @@ impl VulkanRenderer {
             fail_pool,
             fails_ended: 0,
             fail_scales: Vec::new(),
+            queries_fresh: true,
             gpu_timing: crate::gpu_timing::Submission::new(&context.device, gpu_timing_enabled),
             pass_marks: crate::pass_timing::SlotMarks::new(&context.device, crate::pass_timing::enabled_from_env()),
             queries_ended: 0,
@@ -2242,6 +2388,7 @@ impl VulkanRenderer {
     /// `FRAMES_IN_FLIGHT` submissions are out.
     #[track_caller]
     fn flush(&mut self) -> Result<(), String> {
+        self.flush_depth_as_color()?;
         self.flush_clears(None)?;
         self.flush_depth_clears(None)?;
         self.end_pass(PassEnd::Submission);
@@ -2442,13 +2589,12 @@ impl VulkanRenderer {
             // SAFETY: this submission and all earlier submissions have retired on the GPU
             unsafe { self.context.vk().destroy_descriptor_pool(pool, None) };
         }
-        let mut spare: u64 = self.buffer_pool.iter().map(|buffer| buffer.size).sum();
         for buffer in flight.garbage.buffers {
             if self.buffer_pool.len() < BUFFER_POOL_LIMIT
-                && spare + buffer.size <= BUFFER_POOL_BYTES
+                && self.buffer_pool_bytes + buffer.size <= BUFFER_POOL_BYTES
                 && buffer.mapped.is_some()
             {
-                spare += buffer.size;
+                self.buffer_pool_bytes += buffer.size;
                 self.buffer_pool.push(buffer);
             } else {
                 self.context.destroy_buffer(&buffer);
@@ -2697,7 +2843,9 @@ impl VulkanRenderer {
         if let Some(index) = spare {
             self.buffer_pool_uses[0] += 1;
             uses[0] += 1;
-            return Ok(self.buffer_pool.swap_remove(index));
+            let buffer = self.buffer_pool.swap_remove(index);
+            self.buffer_pool_bytes = self.buffer_pool_bytes.saturating_sub(buffer.size);
+            return Ok(buffer);
         }
         self.buffer_pool_uses[1] += 1;
         uses[1] += 1;
@@ -2883,8 +3031,13 @@ impl VulkanRenderer {
         if stage == Stage::Pixel {
             control_key ^= (control.param_gen as u64) << 20;
             control.patch = 0;
+            control.capture_position = false;
         } else {
             control_key ^= (control.patch as u64) << 40;
+            // The captured variant is its own shader (and pipeline): a position written to
+            // transform feedback costs every draw of it Turnip's position-only binning shader
+            // (the whole shader runs in the binning pass), so only captured draws have it
+            control_key ^= (control.capture_position as u64) << 62;
             control.param_gen = 0;
         }
         let mut key = words_hash
@@ -2901,7 +3054,7 @@ impl VulkanRenderer {
                 .map(|index| control.bools[(*index / 32) as usize % 8] >> (index % 32) & 1),
         );
         values.extend(loops.iter().map(|id| control.loops[*id as usize % 32]));
-        let flags = [control.patch, 0, 0, control.param_gen];
+        let flags = [control.patch, control.capture_position as u32, 0, control.param_gen];
         loop {
             match self.shader_identity.get(&key) {
                 Some(identity)
@@ -3003,24 +3156,21 @@ impl VulkanRenderer {
             }
             let nanos = began.elapsed().as_nanos() as u64;
             self.shader_nanos = (self.shader_nanos.0 + nanos, self.shader_nanos.1.max(nanos));
+            if self.shader_words_seen.insert(words_hash) {
+                self.shader_translations.0 += 1;
+            } else {
+                self.shader_translations.1 += 1;
+            }
             // With pipeline libraries the shader's part is built now, on a pipeline thread, long
             // before a draw pairs it (`pipeline_library`)
             if let (Some(libraries), Ok(shader)) = (&self.libraries, &result) {
-                let (libraries, module, tessellated) = (libraries.clone(), shader.module, shader.translated.tessellated);
-                let describe = format!("{} part {key:016x}", if stage == Stage::Pixel { "pixel" } else { "vertex" });
-                let pixel = stage == Stage::Pixel;
-                let samples = self.current_samples.max(1);
-                let _ = self.pipeline_pool.make(
-                    move || {
-                        if pixel {
-                            libraries.fragment_shader(key, module, false, samples)
-                        } else {
-                            libraries.vertex_shader(key, module, false, tessellated)
-                        }
-                        .map_err(|e| e.to_string())
-                    },
-                    describe,
-                );
+                let (module, tessellated) = (shader.module, shader.translated.tessellated);
+                if stage == Stage::Pixel {
+                    let samples = self.current_samples.max(1);
+                    let _ = libraries.prebuild_fragment_shader(&self.pipeline_pool, key, module, false, samples);
+                } else {
+                    let _ = libraries.prebuild_vertex_shader(&self.pipeline_pool, key, module, false, tessellated);
+                }
             }
             self.shaders.insert(key, result);
         }
@@ -3141,7 +3291,7 @@ impl VulkanRenderer {
                 self.clear_new_image(image.image);
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL
             };
-            self.targets.insert(key, Target { image, layout });
+            self.targets.insert(key, Target { image, layout, drawn_height: 0, has_float10: false });
         }
         Ok(self.targets.get_mut(&key).expect("inserted"))
     }
@@ -3201,6 +3351,8 @@ impl VulkanRenderer {
                 Target {
                     image,
                     layout: vk::ImageLayout::UNDEFINED,
+                    drawn_height: 0,
+                    has_float10: false,
                 },
             );
             let (depth, stencil) = env_once!("FREY_NEW_DEPTH_VALUE")
@@ -3232,6 +3384,14 @@ impl VulkanRenderer {
 
     /// The existing depth target `key` put into `layout`; its view
     fn depth_layout(&mut self, key: (u32, u32, u32), layout: vk::ImageLayout) -> vk::ImageView {
+        if layout != DEPTH_LAYOUT
+            && self
+                .pending_depth_as_color
+                .as_ref()
+                .is_some_and(|pending| pending.depth_key == key)
+        {
+            let _ = self.flush_depth_as_color();
+        }
         if self.depth_targets[&key].layout != layout {
             self.end_pass(PassEnd::DepthLayout);
         }
@@ -3246,6 +3406,13 @@ impl VulkanRenderer {
     }
 
     fn transition(&mut self, key: TargetKey, layout: vk::ImageLayout) -> Result<(), String> {
+        if self
+            .pending_depth_as_color
+            .as_ref()
+            .is_some_and(|pending| pending.key == key)
+        {
+            self.flush_depth_as_color()?;
+        }
         if layout != vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL {
             self.flush_clears(Some(key))?;
         }
@@ -3347,22 +3514,6 @@ impl VulkanRenderer {
         } else {
             "depth-only draw over its colour target: depth and stencil packed into colour"
         });
-        self.end_pass(PassEnd::DepthAsColor);
-        self.depth_target(bus, key.pitch, key.samples, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
-        let [depth, stencil] = self.depth_views(depth_key)?;
-        self.flush_clears(Some(key))?;
-        self.transition(key, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)?;
-        let set = match self.slot.copy_sets.get(&depth) {
-            Some(&set) => set,
-            None => {
-                let set = self
-                    .depth_color
-                    .set(self.context.vk(), self.slot.descriptor_pool, depth, stencil)
-                    .map_err(|e| e.to_string())?;
-                self.slot.copy_sets.insert(depth, set);
-                set
-            }
-        };
         // The rectangle the draw covered: the window scissor moved by the window offset, at the
         // target's scale (rows below it keep their colour: Beyond Good & Evil HD's glow buffer)
         let (top_left, bottom_right) = (
@@ -3370,17 +3521,20 @@ impl VulkanRenderer {
             scissor_point(bus.registers().get(PA_SC_WINDOW_SCISSOR_BR)),
         );
         let (wx, wy) = window_offset(bus.registers().get(PA_SC_WINDOW_OFFSET));
-        let image = &self.targets[&key].image;
+        let (image_width, image_height) = {
+            let image = &self.targets[&key].image;
+            (image.width, image.height)
+        };
         let edge = |value: u32, offset: i32, limit: u32| {
             ((value as i32 + offset).max(0) as u32 * scale).min(limit)
         };
         let (left, top) = (
-            edge(top_left.0, wx, image.width),
-            edge(top_left.1, wy, image.height),
+            edge(top_left.0, wx, image_width),
+            edge(top_left.1, wy, image_height),
         );
         let (right, bottom) = (
-            edge(bottom_right.0, wx, image.width),
-            edge(bottom_right.1, wy, image.height),
+            edge(bottom_right.0, wx, image_width),
+            edge(bottom_right.1, wy, image_height),
         );
         if right <= left || bottom <= top {
             return Ok(true);
@@ -3395,6 +3549,10 @@ impl VulkanRenderer {
                 height: bottom - top,
             },
         };
+        // Rows this packing writes: a later whole clear must cover them (`clear_whole`)
+        if let Some(target) = self.targets.get_mut(&key) {
+            target.drawn_height = target.drawn_height.max(bottom);
+        }
         let stencil = Self::written_stencil(bus);
         // Debugging (env FREY_LOG_DEPTH_COLOR): each packing of depth into colour
         if env_once!("FREY_LOG_DEPTH_COLOR").is_some() {
@@ -3435,22 +3593,88 @@ impl VulkanRenderer {
                 vec![area]
             }
         };
-        let (pipeline, view, floating) =
-            (self.depth_color, image.view, depth_info & DEPTH_FLOAT != 0);
+        let floating = depth_info & DEPTH_FLOAT != 0;
         if let Some(reason) = undecoded {
             self.ignored_note(&format!(
                 "depth-only rectangles packed over the whole scissor ({reason})"
             ));
         }
-        self.rec.commands(move |device, command| {
-            for area in areas {
-                pipeline.record(device, command, set, view, area, stencil, floating, [0, 0]);
+        if let Some(pending) = &mut self.pending_depth_as_color {
+            if pending.key == key
+                && pending.depth_key == depth_key
+                && pending.stencil == stencil
+                && pending.floating == floating
+            {
+                let left = pending.render_area.offset.x.min(area.offset.x);
+                let top = pending.render_area.offset.y.min(area.offset.y);
+                let right = (pending.render_area.offset.x
+                    + pending.render_area.extent.width as i32)
+                    .max(area.offset.x + area.extent.width as i32);
+                let bottom = (pending.render_area.offset.y
+                    + pending.render_area.extent.height as i32)
+                    .max(area.offset.y + area.extent.height as i32);
+                pending.render_area = vk::Rect2D {
+                    offset: vk::Offset2D { x: left, y: top },
+                    extent: vk::Extent2D {
+                        width: (right - left) as u32,
+                        height: (bottom - top) as u32,
+                    },
+                };
+                pending.areas.extend(areas);
+                return Ok(true);
             }
+        }
+        self.flush_depth_as_color()?;
+        self.pending_depth_as_color = Some(PendingDepthAsColor {
+            key,
+            depth_key,
+            render_area: area,
+            areas,
+            stencil,
+            floating,
+        });
+        Ok(true)
+    }
+
+    fn flush_depth_as_color(&mut self) -> Result<(), String> {
+        let Some(pending) = self.pending_depth_as_color.take() else {
+            return Ok(());
+        };
+        self.end_pass(PassEnd::DepthAsColor);
+        self.depth_layout(pending.depth_key, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let [depth, stencil] = self.depth_views(pending.depth_key)?;
+        self.flush_clears(Some(pending.key))?;
+        self.transition(pending.key, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)?;
+        let set = match self.slot.copy_sets.get(&depth) {
+            Some(&set) => set,
+            None => {
+                let set = self
+                    .depth_color
+                    .set(self.context.vk(), self.slot.descriptor_pool, depth, stencil)
+                    .map_err(|e| e.to_string())?;
+                self.slot.copy_sets.insert(depth, set);
+                set
+            }
+        };
+        let view = self.targets[&pending.key].image.view;
+        let pipeline = self.depth_color;
+        self.rec.commands(move |device, command| {
+            pipeline.record_many(
+                device,
+                command,
+                set,
+                view,
+                pending.render_area,
+                &pending.areas,
+                pending.stencil,
+                pending.floating,
+                [0, 0],
+            );
         });
         // Its own pipeline layout and set were bound: draws bind theirs again
         self.last_binding = None;
         self.last_textures = None;
-        Ok(true)
+        Ok(())
     }
 
     /// What the draw left in the stencil byte (the colour's low byte at that place): nothing
@@ -3506,20 +3730,39 @@ impl VulkanRenderer {
     }
 
     fn clear_whole(&mut self, key: TargetKey) -> Result<(), String> {
+        if self
+            .pending_depth_as_color
+            .as_ref()
+            .is_some_and(|pending| pending.key == key)
+        {
+            self.flush_depth_as_color()?;
+        }
+        // Nothing written since its creation or last clear: already all zero (a new target is
+        // cleared when made, then the title's own clear came before any draw: two clears in a
+        // row with no barrier between them). Not with FREY_NEW_IMAGE_VALUE (new images are
+        // not zero then)
+        if self.targets.get(&key).is_some_and(|target| target.drawn_height == 0)
+            && env_once!("FREY_NEW_IMAGE_VALUE").is_none()
+        {
+            self.whole_clears_skipped += 1;
+            return Ok(());
+        }
         // While a pass is open on other targets (the wide twin of a 4x MSAA surface at the same
         // EDRAM place: Fable II clears its 280- and 560-wide ones while drawing into the other):
         // pending like a resolve's clear, done before the target's next use (a pass on it
         // takes it inside, a layout change or the submission flushes it), not ending this pass
         if let (Some((bound, _)), Some(target)) = (self.pass, self.targets.get(&key)) {
-            let (width, height) = (target.image.width, target.image.height);
-            // An attachment of the open pass whose area covers it whole: cleared inside it
+            let (width, height, drawn_height) = (target.image.width, target.image.height, target.drawn_height);
+            // An attachment of the open pass whose area covers every row ever drawn to it
+            // (rows below `drawn_height` are still 0 from creation/clear): cleared inside it
             let area_width = bound.iter().flatten().map(|target| target.pitch).min().unwrap_or(0);
             let attachment = bound.iter().flatten().position(|attached| *attached == key);
             if let Some(attachment) = attachment {
-                if area_width >= width && self.pass_height >= height {
+                let clear_height = self.pass_height.min(height);
+                if area_width >= width && clear_height >= drawn_height {
                     let clear = PendingClear {
                         key,
-                        rect: vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width, height } },
+                        rect: vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width, height: clear_height } },
                         color: [0.0; 4],
                     };
                     let (attachment, rectangle) = (clear.attachment(attachment as u32), clear.area());
@@ -3527,6 +3770,10 @@ impl VulkanRenderer {
                     self.rec.commands(move |device, command| unsafe {
                         device.cmd_clear_attachments(command, &[attachment], &[rectangle])
                     });
+                    if let Some(target) = self.targets.get_mut(&key) {
+                        target.drawn_height = 0;
+                        target.has_float10 = false;
+                    }
                     self.whole_clears_in_pass += 1;
                     return Ok(());
                 }
@@ -3557,6 +3804,10 @@ impl VulkanRenderer {
         self.end_pass(PassEnd::ClearWhole);
         self.transition(key, vk::ImageLayout::TRANSFER_DST_OPTIMAL)?;
         let image = self.targets[&key].image.image;
+        if let Some(target) = self.targets.get_mut(&key) {
+            target.drawn_height = 0;
+            target.has_float10 = false;
+        }
         // SAFETY: the single-sampled image is in TRANSFER_DST layout
         self.rec.commands(move |device, command| unsafe {
             device.cmd_clear_color_image(
@@ -3788,6 +4039,8 @@ impl VulkanRenderer {
                 Target {
                     image,
                     layout: vk::ImageLayout::UNDEFINED,
+                    drawn_height: 0,
+                    has_float10: false,
                 },
             );
         }
@@ -3866,6 +4119,8 @@ impl VulkanRenderer {
                 Target {
                     image,
                     layout: vk::ImageLayout::UNDEFINED,
+                    drawn_height: 0,
+                    has_float10: false,
                 },
             );
         }
@@ -3991,15 +4246,24 @@ impl VulkanRenderer {
         }
         // Linked from the shaders' parts with pipeline libraries, else compiled whole
         let pending = match &self.libraries {
-            Some(libraries) => {
-                let libraries = libraries.clone();
-                self.pipeline_pool.make(move || libraries.link(&key, topology, vertex, pixel, tessellated), format!("link {describe}"))
-            }
+            Some(libraries) => libraries.link_async(
+                &self.pipeline_pool,
+                key,
+                topology,
+                vertex,
+                pixel,
+                tessellated,
+                format!("link {describe}"),
+            ),
             None => {
                 let make = move || build_pipeline(&device, cache, layout, key, topology, vertex, pixel, depth_clamp, eds3);
                 self.pipeline_pool.make(make, describe)
             }
         };
+        if let Some(Ok(pipeline)) = pending.try_get() {
+            self.pipelines.insert(key, PipelineRef::Ready(pipeline));
+            return Ok(PipelineRef::Ready(pipeline));
+        }
         self.pipelines
             .insert(key, PipelineRef::Pending(pending.clone()));
         Ok(PipelineRef::Pending(pending))
@@ -4297,26 +4561,35 @@ impl VulkanRenderer {
         height: f32,
         scale: f32,
         hardware_samples: u32,
-    ) -> ([f32; 8], vk::Viewport) {
+    ) -> ([f32; 8], vk::Viewport, [f32; 8], u32) {
         let folded = Self::folded_transform(bus, width / scale, height / scale, hardware_samples);
         let whole = vk::Viewport::default()
             .width(width)
             .height(height)
             .max_depth(1.0);
+        let r = bus.registers();
+        let su_vtx_cntl = r.get(PA_SU_VTX_CNTL);
+        let round_mode = (su_vtx_cntl >> SU_VTX_ROUND_SHIFT) & SU_VTX_ROUND_MASK;
         // Only projected positions with the x and y viewport scale and offset on, clipping on:
         // window-space positions (VTX_XY_FMT) or a disabled viewport have no window to map, and
         // with clipping off the title draws past the viewport (Xenos clips against its guard
         // band, not the viewport; the whole target is closer to that)
-        let r = bus.registers();
         let vte = r.get(reg::PA_CL_VTE_CNTL);
         const XY_VIEWPORT: u32 = 0xF;
         if vte & XY_VIEWPORT != XY_VIEWPORT
             || (vte >> 8) & 1 != 0
             || r.get(PA_CL_CLIP_CNTL) & CLIP_DISABLE != 0
         {
-            return (folded.0, whole);
+            return (folded.0, whole, [0.0; 8], round_mode);
         }
-        let (sx, ox, sy, oy) = (folded.1, folded.2, folded.3, folded.4);
+        let (sx, ox, sy, oy, ox_unshifted, oy_unshifted) = (
+            folded.1,
+            folded.2,
+            folded.3,
+            folded.4,
+            folded.5,
+            folded.6,
+        );
         let mut transform = folded.0;
         // Vulkan's guaranteed limits: viewport dimensions 4096, bounds [-8192, 8191]
         const MAX_DIMENSION: f32 = 4096.0;
@@ -4332,7 +4605,7 @@ impl VulkanRenderer {
             && vy.min(vy + vh) >= BOUNDS.0
             && vy.max(vy + vh) <= BOUNDS.1;
         if !fits {
-            return (transform, whole);
+            return (transform, whole, [0.0; 8], round_mode);
         }
         transform[0] = sx.signum();
         transform[1] = 0.0;
@@ -4344,18 +4617,35 @@ impl VulkanRenderer {
             .width(vw)
             .height(vh)
             .max_depth(1.0);
-        (transform, viewport)
+        let (sx_full, ox_full, sy_full, oy_full) = (
+            sx * scale,
+            ox_unshifted * scale,
+            sy * scale,
+            oy_unshifted * scale,
+        );
+        let quant_scale = su_vtx_quant_steps(su_vtx_cntl) / scale;
+        let vport_snap = [
+            sx_full,
+            ox_full,
+            sy_full,
+            oy_full,
+            quant_scale,
+            1.0 / quant_scale,
+            1.0 / sx_full.abs(),
+            1.0 / sy_full,
+        ];
+        (transform, viewport, vport_snap, round_mode)
     }
 
     /// The transform with the Xenos viewport folded in for a whole target of `width`×`height`
-    /// (unscaled), and the window-space scale and offset it folded: (sx, ox, sy, oy), offsets
-    /// with the window offset and pixel centre.
+    /// (unscaled), the window-space scale and offset with window offset (`sx, ox, sy, oy`), and
+    /// the pre-window-offset viewport centres (`ox_unshifted, oy_unshifted`).
     fn folded_transform(
         bus: &mut dyn GpuBus,
         width: f32,
         height: f32,
         hardware_samples: u32,
-    ) -> ([f32; 8], f32, f32, f32, f32) {
+    ) -> ([f32; 8], f32, f32, f32, f32, f32, f32) {
         let r = bus.registers();
         let vte = r.get(reg::PA_CL_VTE_CNTL);
         let value = |register: u32, enabled: bool, default: f32| {
@@ -4412,10 +4702,8 @@ impl VulkanRenderer {
                 eprintln!("warning: 4x MSAA viewport offset ({ox}, {oy}) off whole pixels: its depth sample may not lie at the centre (MSAA_2X_SAMPLE)")
             });
         }
-        let (x_offset, y_offset) = (
-            ox + wx as f32 + center - sample_x,
-            oy + wy as f32 + center - sample_y,
-        );
+        let (ox_unshifted, oy_unshifted) = (ox + center - sample_x, oy + center - sample_y);
+        let (x_offset, y_offset) = (ox_unshifted + wx as f32, oy_unshifted + wy as f32);
         (
             [
                 2.0 * sx / width,
@@ -4431,6 +4719,8 @@ impl VulkanRenderer {
             x_offset,
             sy,
             y_offset,
+            ox_unshifted,
+            oy_unshifted,
         )
     }
 
@@ -4503,10 +4793,14 @@ impl VulkanRenderer {
         let once = self.vertex_addresses.values().filter(|&&n| n == 1).count();
         let mut busiest: Vec<(u32, u32)> =
             self.vertex_addresses.iter().map(|(&a, &n)| (a, n)).collect();
+        const TOP_ADDRESSES: usize = 8;
+        if busiest.len() > TOP_ADDRESSES {
+            busiest.select_nth_unstable_by_key(TOP_ADDRESSES, |&(_, n)| std::cmp::Reverse(n));
+            busiest.truncate(TOP_ADDRESSES);
+        }
         busiest.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
         let top: Vec<String> = busiest
             .iter()
-            .take(8)
             .map(|(a, n)| format!("{a:08X} x{n}"))
             .collect();
         format!(
@@ -4843,15 +5137,22 @@ impl VulkanRenderer {
         }
         // Watched before the copy: a write during or after it shows up at the next check
         self.watch_texture(bus, &key, address, bytes);
-        let mut source = vec![0u8; bytes as usize];
+        let mut source = std::mem::take(&mut self.source_scratch);
+        source.resize(bytes as usize, 0);
         bus.read_bytes(address, &mut source);
         frey_gpu::compressed::swap_endian(&mut source, fetch.endian);
         let select: [u32; 4] = std::array::from_fn(|i| (swizzle_key >> (3 * i)) & 7);
         let texels = linear_volume_texels(&source, [width, height, depth], pitch, select);
-        // Uploading records copies and barriers: outside any pass
-        self.end_pass(PassEnd::TextureUpload);
+        self.source_scratch = source;
+        let fresh = !cached;
+        if fresh {
+            self.early_uploads += 1;
+        } else {
+            // Uploading records copies and barriers: outside any pass
+            self.end_pass(PassEnd::TextureUpload);
+        }
         let offset = self.upload(&texels)?;
-        if !cached {
+        if fresh {
             self.texture_generation += 1;
             let replaced = self.textures.remove(&key).map(|old| {
                 let bytes = old.bytes;
@@ -4868,12 +5169,6 @@ impl VulkanRenderer {
                     vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
                 )
                 .map_err(|e| e.to_string())?;
-            self.rec.barrier(
-                image.image,
-                image.aspect,
-                vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            );
             self.texture_generation += 1;
             self.textures.insert(
                 key,
@@ -4889,12 +5184,17 @@ impl VulkanRenderer {
             self.texture_cache_log.put(key, bytes, replaced.map(|old| (crate::texture_cache_log::Replaced::Changed, old)), content);
         }
         let texture = &self.textures[&key];
-        self.rec.barrier(
+        let (buffer, image, aspect, view) = (
+            self.slot.upload.buffer,
             texture.image.image,
             texture.image.aspect,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            texture.image.view,
         );
+        let initial_layout = if fresh {
+            vk::ImageLayout::UNDEFINED
+        } else {
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        };
         let region = vk::BufferImageCopy::default()
             .buffer_offset(offset)
             .image_subresource(layers(vk::ImageAspectFlags::COLOR))
@@ -4904,25 +5204,17 @@ impl VulkanRenderer {
                 depth,
             });
         // SAFETY: recording a copy from our upload buffer into the texture
-        {
-            let (arg0, arg1) = (self.slot.upload.buffer, texture.image.image);
-            self.rec.commands(move |device, command| unsafe {
-                device.cmd_copy_buffer_to_image(
-                    command,
-                    arg0,
-                    arg1,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &[region],
-                )
-            });
+        let upload = move |device: &ash::Device, command: vk::CommandBuffer| unsafe {
+            image_barrier(device, command, image, aspect, initial_layout, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            device.cmd_copy_buffer_to_image(command, buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
+            image_barrier(device, command, image, aspect, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        };
+        if fresh {
+            self.rec.early_commands(upload);
+        } else {
+            self.rec.commands(upload);
         }
-        self.rec.barrier(
-            texture.image.image,
-            texture.image.aspect,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-        );
-        Ok(texture.image.view)
+        Ok(view)
     }
 
     /// A linear one-channel (FMT_8) texture uploaded as R8: rows copied, the fetch swizzle
@@ -5048,6 +5340,123 @@ impl VulkanRenderer {
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         );
         Ok(texture.image.view)
+    }
+
+    /// Copies `area` of the colour target into the resolve output at `address` with
+    /// `vkCmdCopyImage` when that is the same texels the draw would write. False leaves the
+    /// draw path to do it. Turnip only (`FREY_NO_COPY_IMAGE=1` keeps the draw): the proprietary
+    /// Adreno driver mapped fresh GPU memory for every such copy.
+    fn transfer_copy(
+        &mut self,
+        source_key: TargetKey,
+        address: u32,
+        area: vk::Rect2D,
+        delta: [i32; 2],
+        scale: f32,
+    ) -> Result<bool, String> {
+        if !self.context.device.turnip
+            || scale != 1.0
+            || source_key.samples > 1
+            || env_once!("FREY_NO_COPY_IMAGE").is_some()
+        {
+            return Ok(false);
+        }
+        let source = self.target(source_key)?;
+        let (src_image, src_format, src_width, src_height) = (
+            source.image.image,
+            source.image.format,
+            source.image.width,
+            source.image.height,
+        );
+        let src_x = area.offset.x + delta[0];
+        let src_y = area.offset.y + delta[1];
+        if src_x < 0
+            || src_y < 0
+            || src_x as u32 + area.extent.width > src_width
+            || src_y as u32 + area.extent.height > src_height
+        {
+            return Ok(false);
+        }
+        let Some(dest) = self.resolved.get(&address) else {
+            return Ok(false);
+        };
+        if dest.image.format != src_format {
+            return Ok(false);
+        }
+        let (dst_image, dst_aspect, dst_layout) =
+            (dest.image.image, dest.image.aspect, dest.layout);
+        self.transition(source_key, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
+        // Even when the destination is already in the transfer layout (a new image just
+        // cleared, or the previous band): the clear or the earlier copy must finish first.
+        self.rec.barrier(
+            dst_image,
+            dst_aspect,
+            dst_layout,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        );
+        // The same bookkeeping as a copy by drawing (`copy_by_drawing`): a new version of the
+        // output, and its leaving the shader-read layout counted, so a draw that kept its
+        // textures (`previous_draw_textures`, the texture stamps) looks the output up again
+        // and moves it back to SHADER_READ_ONLY before sampling it. Without it draws sampled
+        // the output still in TRANSFER_DST (Fable II's glowing trail drawn through houses)
+        self.resolved_writes += 1;
+        let resolved = self.resolved.get_mut(&address).expect("made");
+        resolved.version = self.resolved_writes;
+        if dst_layout != vk::ImageLayout::TRANSFER_DST_OPTIMAL {
+            resolved.layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+            self.resolved_states += 1;
+        }
+        let src_offset = vk::Offset3D { x: src_x, y: src_y, z: 0 };
+        let dst_offset = vk::Offset3D {
+            x: area.offset.x,
+            y: area.offset.y,
+            z: 0,
+        };
+        let extent = vk::Extent3D {
+            width: area.extent.width,
+            height: area.extent.height,
+            depth: 1,
+        };
+        self.rec.commands(move |device, command| {
+            let layer = vk::ImageSubresourceLayers::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .mip_level(0)
+                .base_array_layer(0)
+                .layer_count(1);
+            let region = vk::ImageCopy::default()
+                .src_subresource(layer)
+                .src_offset(src_offset)
+                .dst_subresource(layer)
+                .dst_offset(dst_offset)
+                .extent(extent);
+            // SAFETY: both images are in the transfer layouts, the region inside each
+            unsafe {
+                device.cmd_copy_image(
+                    command,
+                    src_image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    dst_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[region],
+                )
+            }
+        });
+        // The draw path publishes the same two facts (`copy_by_drawing`). A crop and a cube
+        // of resolve outputs are copied again only when `version` changes, and a sample
+        // reads the output in the shader-read layout. Without this, Fable II kept the
+        // previous crop: a light path stayed visible through a house (app-0.0.115-648fb48).
+        self.resolved_writes += 1;
+        let resolved = self.resolved.get_mut(&address).expect("made");
+        resolved.version = self.resolved_writes;
+        self.rec.barrier(
+            resolved.image.image,
+            resolved.image.aspect,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        );
+        resolved.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        self.transfer_copies += 1;
+        Ok(true)
     }
 
     /// Copies from `source` (a view in SHADER_READ_ONLY_OPTIMAL) into the resolve output at
@@ -5515,7 +5924,7 @@ impl VulkanRenderer {
         let base = reg::FETCH_CONSTANTS + 6 * constant;
         let words: [u32; 6] = std::array::from_fn(|i| bus.registers().get(base + i as u32));
         let Some(epoch) = bus.texture_epoch() else {
-            return self.texture_uncached(bus, constant);
+            return self.texture_uncached(bus, words);
         };
         // Cubes made of resolve outputs go the long way (copied again when a face's version
         // changed, which no stamp here follows). Resolve outputs are memoized: the stamp
@@ -5526,7 +5935,7 @@ impl VulkanRenderer {
         // generation in the stamp catches a face becoming a resolve output
         if !self.texture_memoizable(&words) {
             self.texture_memo_misses[0] += 1;
-            return self.texture_uncached(bus, constant);
+            return self.texture_uncached(bus, words);
         }
         let memo_key = texture_memo_key(words);
         let stamp = self.texture_stamp(bus);
@@ -5539,7 +5948,7 @@ impl VulkanRenderer {
         } else {
             self.texture_memo_misses[4] += 1;
         }
-        let view = self.texture_uncached(bus, constant)?;
+        let view = self.texture_uncached(bus, words)?;
         // Stored with the stamp from before the call: a write during it leaves it stale
         if self.texture_memoizable(&words) {
             if self.texture_memo.len() >= TEXTURE_MEMO_ENTRIES {
@@ -5550,9 +5959,7 @@ impl VulkanRenderer {
         Ok(view)
     }
 
-    fn texture_uncached(&mut self, bus: &mut dyn GpuBus, constant: u32) -> Result<vk::ImageView, String> {
-        let base = reg::FETCH_CONSTANTS + 6 * constant;
-        let words: [u32; 6] = std::array::from_fn(|i| bus.registers().get(base + i as u32));
+    fn texture_uncached(&mut self, bus: &mut dyn GpuBus, words: [u32; 6]) -> Result<vk::ImageView, String> {
         let fetch = FetchConstant::decode(&words);
         let address = frey_gpu::bus::physical_address(fetch.base);
         if debug().null_texture_zero
@@ -5929,8 +6336,12 @@ impl VulkanRenderer {
                 ))
                 .or_default() += 1;
         }
+        let fresh = !cached;
+        if fresh {
+            self.early_uploads += 1;
+        }
         let offset = if on_gpu {
-            self.decode_on_gpu(source, &fetch, (tail_x, tail_y), (pitch_blocks, blocks_x, blocks_y), (face_stride, faces), (width, height, swizzle), &words)?
+            self.decode_on_gpu(source, &fetch, (tail_x, tail_y), (pitch_blocks, blocks_x, blocks_y), (face_stride, faces), (width, height, swizzle), &words, fresh)?
         } else {
         let face_texels = (width * height * 4) as usize;
         // One buffer kept across uploads: a new one each texture went back to the system when
@@ -6022,8 +6433,10 @@ impl VulkanRenderer {
                 ));
             }
         }
-        // Uploading records copies and barriers: outside any pass
-        self.end_pass(PassEnd::TextureUpload);
+        if !fresh {
+            // Uploading records copies and barriers: outside any pass
+            self.end_pass(PassEnd::TextureUpload);
+        }
         let upload_began = crate::frame_costs::now_nanos();
         self.texture_phases[1] += upload_began - swizzle_began;
         self.texture_rgba_bytes += texels.len() as u64;
@@ -6066,12 +6479,6 @@ impl VulkanRenderer {
                 )
             }
             .map_err(|e| e.to_string())?;
-            self.rec.barrier(
-                image.image,
-                image.aspect,
-                vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            );
             self.texture_generation += 1;
             self.textures.insert(
                 key,
@@ -6087,13 +6494,20 @@ impl VulkanRenderer {
             self.texture_cache_log.put(key, bytes, replaced.map(|old| (crate::texture_cache_log::Replaced::Changed, old)), content);
         }
         let texture = &self.textures[&key];
-        self.rec.barrier(
+        let (buffer, image, aspect, view, levels) = (
+            self.slot.upload.buffer,
             texture.image.image,
             texture.image.aspect,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            texture.image.view,
+            texture.image.levels,
         );
+        let chain = (levels > 1).then(|| crate::context::MipChain::of(&texture.image));
         self.texture_phases[3] += crate::frame_costs::now_nanos() - image_began;
+        let initial_layout = if fresh {
+            vk::ImageLayout::UNDEFINED
+        } else {
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        };
         let region = vk::BufferImageCopy::default()
             .buffer_offset(offset)
             .image_subresource(layers(vk::ImageAspectFlags::COLOR).layer_count(faces))
@@ -6103,34 +6517,21 @@ impl VulkanRenderer {
                 depth: 1,
             });
         // SAFETY: recording a copy from our upload buffer into the texture
-        {
-            let (arg0, arg1) = (self.slot.upload.buffer, texture.image.image);
-            self.rec.commands(move |device, command| unsafe {
-                device.cmd_copy_buffer_to_image(
-                    command,
-                    arg0,
-                    arg1,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &[region],
-                )
-            });
-        }
-        if texture.image.levels > 1 {
-            // Levels made from the base level on the GPU (Xenos's own mip chain, packed tail
-            // included, is not read yet)
-            let chain = crate::context::MipChain::of(&texture.image);
-            self.rec.commands(move |device, command| {
-                crate::context::generate_mips_of(device, command, chain)
-            });
+        let upload = move |device: &ash::Device, command: vk::CommandBuffer| unsafe {
+            image_barrier(device, command, image, aspect, initial_layout, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            device.cmd_copy_buffer_to_image(command, buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
+            if let Some(chain) = chain {
+                crate::context::generate_mips_of(device, command, chain);
+            } else {
+                image_barrier(device, command, image, aspect, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+            }
+        };
+        if fresh {
+            self.rec.early_commands(upload);
         } else {
-            self.rec.barrier(
-                texture.image.image,
-                texture.image.aspect,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            );
+            self.rec.commands(upload);
         }
-        Ok(texture.image.view)
+        Ok(view)
     }
 
     /// A DXT texture's level decoded on the GPU (`texture_decode`): its bytes copied as they are
@@ -6146,6 +6547,7 @@ impl VulkanRenderer {
         (face_stride, faces): (u32, u32),
         (width, height, swizzle): (u32, u32, u32),
         words: &[u32; 6],
+        fresh: bool,
     ) -> Result<u64, String> {
         let began = crate::frame_costs::now_nanos();
         let face_texels = (width * height * 4) as u64;
@@ -6157,8 +6559,10 @@ impl VulkanRenderer {
             entry[3] += face_texels * u64::from(faces);
         }
         self.texture_rgba_bytes += face_texels * u64::from(faces);
-        // Uploading records copies and barriers: outside any pass
-        self.end_pass(PassEnd::TextureUpload);
+        if !fresh {
+            // Uploading records copies and barriers: outside any pass
+            self.end_pass(PassEnd::TextureUpload);
+        }
         // One reservation for both: a flush between them would split them over two buffers
         let source_room = (source.len() as u64).next_multiple_of(256);
         let reserved = self.reserve(source_room + face_texels * u64::from(faces));
@@ -6195,7 +6599,11 @@ impl VulkanRenderer {
             };
             let decoder = self.texture_decoder.as_mut().expect("decoding on the GPU");
             let commands = decoder.prepare(&device, buffer, pass).ok_or("texture decode: no descriptor set")?;
-            self.rec.commands(commands);
+            if fresh {
+                self.rec.early_commands(commands);
+            } else {
+                self.rec.commands(commands);
+            }
         }
         self.texture_phases[2] += crate::frame_costs::now_nanos() - began;
         Ok(target)
@@ -6477,7 +6885,7 @@ impl VulkanRenderer {
         }
         if EARLY_SUBMISSIONS.with(|on| *on)
             && self.pass.is_none()
-            && self.draws.saturating_sub(self.draws_at_submit) >= 128
+            && self.draws.saturating_sub(self.draws_at_submit) >= EARLY_SUBMIT_DRAWS
             && self.gpu_idle()
         {
             self.early_submissions += 1;
@@ -6535,6 +6943,9 @@ impl VulkanRenderer {
         }
         // A draw's uploads must land in one submission (their offsets are recorded); so must
         // the query its pass may open
+        if !self.depth_only {
+            self.flush_depth_as_color()?;
+        }
         if self.upload_used > UPLOAD_BYTES / 2
             || (self.counting_samples && self.slot.queries_ended + 1 >= SAMPLE_QUERIES)
         {
@@ -6561,31 +6972,59 @@ impl VulkanRenderer {
                 .filter(|&i| formats.contains(&((r.get(COLOR_INFO_REGISTERS[i]) >> 16) & 0xF)))
                 .fold(0, |mask, i| mask | 1 << i)
         };
-        let (float10_targets, unorm_targets) = (targets_of(&[3, 12]), targets_of(&[2, 10]));
+        let (mut float10_targets, mut unorm_targets) = (
+            targets_of(&[COLOR_2_10_10_10_FLOAT, COLOR_2_10_10_10_FLOAT_AS_16_16_16_16]),
+            targets_of(&[COLOR_2_10_10_10, COLOR_2_10_10_10_AS_16_16_16_16]),
+        );
+        // Restoring a 7e3 float EDRAM surface saved via FORMAT_2_10_10_10 (UE3 / Gears of War
+        // saves 2:10:10:10_FLOAT EDRAM as 2:10:10:10 UNORM and draws it back into format 2): on
+        // hardware the raw 10-10-10-2 bits round-trip untouched, so keep the 7e3 float range
+        // instead of clamping to [0, 1].
+        if unorm_targets != 0 {
+            let restoring_float10 = (0..TEXTURE_SLOTS).any(|slot| {
+                let base = reg::FETCH_CONSTANTS + slot * 6;
+                let word1 = r.get(base + 1);
+                let fmt = word1 & 0x3F;
+                if fmt != FORMAT_2_10_10_10 && fmt != FORMAT_2_10_10_10_AS_16_16_16_16 {
+                    return false;
+                }
+                let address = frey_gpu::bus::physical_address(word1 & !0xFFF);
+                self.resolved.get(&address).is_some_and(|res| res.float10_alias)
+            });
+            if restoring_float10 {
+                float10_targets |= unorm_targets;
+                unorm_targets = 0;
+            }
+        }
+        let patch = if draw.primitive() == primitive::QUAD_PATCH {
+            // Quad patches by default (Fable II's terrain shader takes a whole grid cell
+            // from each patch index, its two triangles from R1.x: 0 and 2 mirror (u, v);
+            // drawn as triangles the cells came out half missing)
+            // Hardware tessellation (`crate::tessellation`): quad patches only, translated
+            // shaders only (not the interpreter, not a debugging convention)
+            let hardware = if self.patch_stages.is_some()
+                && debug().patch.is_none()
+                && interpreter_mode() == InterpreterMode::Off
+            {
+                shader::PATCH_HARDWARE
+            } else {
+                0
+            };
+            shader::PATCH_ON | debug().patch.unwrap_or(shader::PATCH_QUAD) | hardware
+        } else {
+            0
+        };
         self.control = shader::ControlConstants {
+            // Hardware-tessellated patches emit up to 1536 vertices per patch index, which
+            // cannot be bounded by `3 * indices`; leave their extents as whole surface.
+            capture_position: patch & shader::PATCH_HARDWARE == 0
+                && self.extents.as_ref().is_some_and(|extents| extents.armed()),
             bools: std::array::from_fn(|i| r.get(BOOL_CONSTANTS + i as u32)),
             loops: std::array::from_fn(|i| r.get(LOOP_CONSTANTS + i as u32)),
             float10_targets,
             unorm_targets,
             // Debugging (env FREY_PATCH=<bits>, `shader::PATCH_*`) while the convention is settled
-            patch: if draw.primitive() == primitive::QUAD_PATCH {
-                // Quad patches by default (Fable II's terrain shader takes a whole grid cell
-                // from each patch index, its two triangles from R1.x: 0 and 2 mirror (u, v);
-                // drawn as triangles the cells came out half missing)
-                // Hardware tessellation (`crate::tessellation`): quad patches only, translated
-                // shaders only (not the interpreter, not a debugging convention)
-                let hardware = if self.patch_stages.is_some()
-                    && debug().patch.is_none()
-                    && interpreter_mode() == InterpreterMode::Off
-                {
-                    shader::PATCH_HARDWARE
-                } else {
-                    0
-                };
-                shader::PATCH_ON | debug().patch.unwrap_or(shader::PATCH_QUAD) | hardware
-            } else {
-                0
-            },
+            patch,
             // SQ_PROGRAM_CNTL PARAM_GEN (bit 18): the pixel's position loaded into register
             // SQ_CONTEXT_MISC PARAM_GEN_POS (bits 8-15) of the pixel shader (a2xx rnndb)
             param_gen: if r.get(frey_gpu::registers::SQ_PROGRAM_CNTL) & PARAM_GEN != 0 {
@@ -7026,7 +7465,13 @@ impl VulkanRenderer {
         // Culling, depth, stencil and the exact topology are set at the draw (`dynamic_state`):
         // the pipelines leave them out of their key
         let raster = crate::dynamic_state::Raster { cull: key.cull, depth: key.depth, topology: topology.as_raw() };
-        let blend_state = crate::dynamic_state::Blend { blend: key.blend, color_mask: key.color_mask, targets: key.targets };
+        // Slots past the targets (unused attachments) neither blend nor write: masks 0
+        let own = key.targets as usize;
+        let blend_state = crate::dynamic_state::Blend {
+            blend: std::array::from_fn(|target| if target < own { key.blend[target] } else { 0 }),
+            color_mask: key.color_mask & (((1u64 << (4 * own)) - 1) as u32),
+            targets: self.context.device.eds3.color_slots(key.targets) as u32,
+        };
         let alpha_to_coverage = key.alpha_to_coverage;
         let depth_clamp_draw = key.clip_disabled && self.context.device.depth_clamp;
         let eds3 = self.context.device.eds3;
@@ -7725,7 +8170,8 @@ impl VulkanRenderer {
         }
         stages.mark(14);
         let (width, height) = (target_key.pitch as f32, TARGET_HEIGHT as f32);
-        let (transform, viewport) = Self::transform(bus, width, height, scale as f32, target_key.samples);
+        let (transform, viewport, vport_snap, round_mode) =
+            Self::transform(bus, width, height, scale as f32, target_key.samples);
         let scissor = {
             let r = bus.registers();
             let (tl, br) = (
@@ -7834,10 +8280,63 @@ impl VulkanRenderer {
             [RB_STENCILREFMASK, RB_STENCILREFMASK_BF].map(|register| bus.registers().get(register));
         // Reuse the same scaled and deduplicated keys used to build the pipeline.
         stages.mark(15);
-        let bound = keys;
-        let pass_key = (bound, bus.registers().get(reg::RB_DEPTH_INFO) & 0xFFF);
+        let mut bound = keys;
+        let mut pass_key = (bound, bus.registers().get(reg::RB_DEPTH_INFO) & 0xFFF);
+        // Before the unused-attachment merge, so a patch pass keeps this draw's own targets
+        // (`PassEnd::Tessellation`)
+        if self.pass.is_some()
+            && self.pass_tessellated != tessellated
+            && env_once!("FREY_TESS_PASS").is_some()
+        {
+            self.end_pass(PassEnd::Tessellation);
+        }
+        // With unused attachments, a draw writing the first targets of the open pass (the
+        // same targets in the same attachment places, the same depth) draws in it: its
+        // pipeline leaves the pass's other attachments alone (formats undefined past its own)
+        if self.context.device.eds3.unused_attachments {
+            if let Some(open) = self.pass.filter(|open| open.1 == pass_key.1 && open.0 != bound) {
+                let mut theirs = open.0.iter().flatten();
+                let mut mine_count = 0usize;
+                let mut prefix_matches = true;
+                for mine_target in bound.iter().flatten() {
+                    mine_count += 1;
+                    if theirs.next() != Some(mine_target) {
+                        prefix_matches = false;
+                        break;
+                    }
+                }
+                // At least the first target shared: the same pitch and samples, so the same
+                // depth buffer (a draw without colour targets keeps its own pass)
+                if mine_count > 0 && prefix_matches {
+                    bound = open.0;
+                    pass_key = open;
+                    self.passes_kept_for_fewer_targets += 1;
+                }
+            }
+        }
         let depth_key = (pass_key.1, target_key.pitch, target_key.samples.max(1));
-        let bottom = (scissor.offset.y.max(0) as u32 + scissor.extent.height).min(TARGET_HEIGHT);
+        let mut bottom = (scissor.offset.y.max(0) as u32 + scissor.extent.height).min(TARGET_HEIGHT);
+        // When both window and screen scissors are left wide open (e.g. 0x2000 -> TARGET_HEIGHT = 2048)
+        // on a screen-space rectangle draw (clear / post-process), bound the pass height by the
+        // rectangles' actual pixel bottom instead of loading/storing 2048 rows of EDRAM tiles.
+        if bottom >= TARGET_HEIGHT {
+            let r = bus.registers();
+            let vtx_wy = if r.get(reg::PA_SU_SC_MODE_CNTL) & VTX_WINDOW_OFFSET_ENABLE != 0 {
+                window_offset(r.get(PA_SC_WINDOW_OFFSET)).1
+            } else {
+                0
+            };
+            if let Ok(rects) = crate::resolve_rect::rectangles(bus, draw) {
+                if let Some(rect_bottom) = rects
+                    .iter()
+                    .map(|rect| ((rect[3] + vtx_wy).max(0) as u32).saturating_mul(scale))
+                    .max()
+                    .filter(|&b| b > 0 && b < TARGET_HEIGHT)
+                {
+                    bottom = rect_bottom;
+                }
+            }
+        }
         // Fast path (~95% of draws): the pass is already open on the exact same targets and
         // depth buffer (already in attachment layouts), the draw's scissor fits inside the
         // open pass height, and there are no pending clears to settle.
@@ -7876,9 +8375,20 @@ impl VulkanRenderer {
             // own scissor (a title writing past the next base)
             let layout = Self::edram_rows(bus, &bound, pass_key.1, scale);
             area_height = {
-                let reached = self.pass_heights.entry(pass_key).or_insert(0);
-                *reached = (*reached).max(bottom);
-                (*reached).min(layout).max(bottom)
+                // Per window offset and first scissor bottom: a predicated tiling band reaches
+                // only its own rows, not those other passes on the same targets reach. Fable
+                // II's lower band (offset -576, rows 0-144) opened 576-720 rows and its upper
+                // band (rows 0-576) 720, after the depth pass's 720-row scissor
+                let window = bus.registers().get(PA_SC_WINDOW_OFFSET);
+                let reached = self.pass_heights.entry((pass_key, window, bottom)).or_insert(0);
+                // Never latch an unbounded scissor (TARGET_HEIGHT = 2048) into `pass_heights`:
+                // one unbounded draw would permanently inflate every subsequent bounded pass on the
+                // same targets to 2048 rows.
+                if bottom < TARGET_HEIGHT {
+                    *reached = (*reached).max(bottom);
+                }
+                let effective = if *reached > 0 { (*reached).min(layout) } else { layout };
+                effective.max(bottom).min(TARGET_HEIGHT)
             };
             let pass_stays_open = self.pass == Some(pass_key) && area_height <= self.pass_height;
             if !self.pending_clears.is_empty() {
@@ -7922,9 +8432,16 @@ impl VulkanRenderer {
         };
 
         let mut push = [0u8; crate::interpreter::PUSH_BYTES as usize];
-        // The interpreter's program entries after the translator's push constants
+        // The interpreter's program entries and PA_SU_VTX_CNTL.ROUND_MODE after `shader::PUSH_BYTES`
         push[shader::PUSH_BYTES as usize..][..4].copy_from_slice(&programs[0].to_le_bytes());
         push[shader::PUSH_BYTES as usize + 4..][..4].copy_from_slice(&programs[1].to_le_bytes());
+        push[shader::PUSH_BYTES as usize + 8..][..4].copy_from_slice(&round_mode.to_le_bytes());
+        for (chunk, value) in push[shader::VPORT_PUSH_OFFSET..]
+            .chunks_exact_mut(4)
+            .zip(vport_snap.iter().map(|v| v.to_le_bytes()))
+        {
+            chunk.copy_from_slice(&value);
+        }
         for (chunk, value) in push.chunks_exact_mut(4).zip(
             transform
                 .iter()
@@ -7942,7 +8459,7 @@ impl VulkanRenderer {
                 // SAFETY: the pass begun before on this command buffer
                 self.rec
                     .commands(|device, command| unsafe { device.cmd_end_rendering(command) });
-                self.mark(|| crate::pass_timing::BETWEEN_PASSES.into());
+                self.mark(|| format!("{} after OtherTargets", crate::pass_timing::BETWEEN_PASSES));
             }
             // Debugging (env FREY_TALL_PASS_LOG=<count>): the first passes taller than 1440 rows
             // with what bounded them (scissors, viewport), to see why a pass covers the whole
@@ -7978,11 +8495,21 @@ impl VulkanRenderer {
             // Clears waiting for this pass go inside it (their rectangles within its area,
             // checked above)
             let mut clears = Vec::new();
+            let mut color_clears = [None; MAX_TARGETS];
+            let mut depth_clear = None;
             for (attachment, target) in bound.iter().flatten().enumerate() {
                 self.pending_clears.retain(|clear| {
                     let mine = clear.key == *target;
                     if mine {
-                        clears.push((clear.attachment(attachment as u32), clear.area()));
+                        if clear.covers(area) {
+                            clears.retain(|(c, _): &(vk::ClearAttachment, vk::ClearRect)| {
+                                c.aspect_mask != vk::ImageAspectFlags::COLOR
+                                    || c.color_attachment != attachment as u32
+                            });
+                            color_clears[attachment] = Some(clear.attachment(attachment as u32).clear_value);
+                        } else {
+                            clears.push((clear.attachment(attachment as u32), clear.area()));
+                        }
                     }
                     !mine
                 });
@@ -7990,11 +8517,20 @@ impl VulkanRenderer {
             self.pending_depth_clears.retain(|clear| {
                 let mine = clear.key == depth_key;
                 if mine {
-                    clears.push((clear.attachment(), clear.area()));
+                    if clear.covers(area) {
+                        clears.retain(|(c, _): &(vk::ClearAttachment, vk::ClearRect)| {
+                            c.aspect_mask != DEPTH_STENCIL
+                        });
+                        depth_clear = Some(clear.attachment().clear_value);
+                    } else {
+                        clears.push((clear.attachment(), clear.area()));
+                    }
                 }
                 !mine
             });
-            let (colors, count) = (color_views, attachment_count);
+            // All slots with unused attachments (null views past the targets), so every
+            // pipeline fits every pass (`Eds3Caps::color_slots`)
+            let (colors, count) = (color_views, self.context.device.eds3.color_slots(attachment_count as u32));
             self.mark(|| {
                 format!(
                     "draw pass {}x{} targets {:?} depth {}",
@@ -8005,7 +8541,15 @@ impl VulkanRenderer {
                 )
             });
             self.rec.commands(move |device, command| {
-                begin_target_pass(device, command, area, &colors[..count], depth_view);
+                begin_target_pass(
+                    device,
+                    command,
+                    area,
+                    &colors[..count],
+                    &color_clears[..count],
+                    depth_view,
+                    depth_clear,
+                );
                 for (attachment, rectangle) in clears {
                     // SAFETY: inside the pass just begun, the rectangle within its area
                     unsafe { device.cmd_clear_attachments(command, &[attachment], &[rectangle]) };
@@ -8018,10 +8562,32 @@ impl VulkanRenderer {
                     self.passes_resumed[reason as usize] += 1;
                 }
             }
+            for target in bound.iter().flatten() {
+                if let Some(entry) = self.targets.get_mut(target) {
+                    entry.drawn_height = entry.drawn_height.max(area_height);
+                }
+            }
             self.pass = Some(pass_key);
+            self.pass_tessellated = tessellated;
             self.pass_height = area_height;
             *self.area_heights.entry(area_height).or_default() += 1;
             self.passes_begun[0] += 1;
+        }
+        if !self.depth_only {
+            let write_mask = bus.registers().get(reg::RB_COLOR_MASK);
+            for (i, target) in bound.iter().enumerate() {
+                if let Some(target_key) = target {
+                    if (write_mask >> (4 * i)) & 0xF != 0 {
+                        if let Some(entry) = self.targets.get_mut(target_key) {
+                            if (self.control.float10_targets >> i) & 1 != 0 {
+                                entry.has_float10 = true;
+                            } else if (self.control.unorm_targets >> i) & 1 != 0 {
+                                entry.has_float10 = false;
+                            }
+                        }
+                    }
+                }
+            }
         }
         if self.counting_samples && !self.slot.query_open {
             self.open_query();
@@ -8046,6 +8612,27 @@ impl VulkanRenderer {
             && blend_state.color_mask != 0
             && mode != MODE_DEPTH_ONLY
             && index_count > 6;
+        // An EVENT_WRITE_EXT follows: its positions captured for the screen extents
+        // (`extents`), with the window the vertex shader moved them by and the target's scale
+        let capture = match self.extents.as_mut() {
+            Some(extents) if tessellated => {
+                extents.mark_whole();
+                None
+            }
+            Some(extents) => {
+                let r = bus.registers();
+                let window = if r.get(reg::PA_SU_SC_MODE_CNTL) & VTX_WINDOW_OFFSET_ENABLE != 0 {
+                    window_offset(r.get(PA_SC_WINDOW_OFFSET))
+                } else {
+                    (0, 0)
+                };
+                extents.capture(index_count, viewport, window, scale)
+            }
+            None => None,
+        };
+        // A captured draw is drawn, never left out while its pipeline compiles: its positions
+        // are the extents
+        let allow_async = allow_async && capture.is_none();
         self.rec.draw(crate::recorder::DrawOp {
             pipeline,
             layout: self.pipeline_layout,
@@ -8070,9 +8657,13 @@ impl VulkanRenderer {
             index_buffer,
             first_index: (index_offset / 4) as u32,
             index_count,
+            capture,
         });
         if self.counting_samples
             && self.slot.query_open
+            // FREY_OCCLUSION_DEPTH_FAILS=0: no depth-fail draws (the counters as before: all
+            // samples passed), to measure what they cost the GPU
+            && env_once!("FREY_OCCLUSION_DEPTH_FAILS").is_none_or(|v| v != "0")
             && crate::dynamic_state::enabled()
             && blend_state.color_mask == 0
             && raster.depth & (DEPTH_ENABLE | DEPTH_WRITE | STENCIL_ENABLE) == DEPTH_ENABLE
@@ -8591,6 +9182,7 @@ impl VulkanRenderer {
 
     /// EDRAM → memory copy and clears (RB_MODECONTROL = 6).
     fn resolve(&mut self, bus: &mut dyn GpuBus, draw: &Draw) -> Result<(), String> {
+        self.flush_depth_as_color()?;
         // A resolve reads EDRAM, not memory: pending exports are sent ahead (written first
         // while it is not known where exports write)
         if self.export_ranges.is_empty() {
@@ -8640,10 +9232,6 @@ impl VulkanRenderer {
         if copy_rect.extent.width == 0 || copy_rect.extent.height == 0 {
             return Ok(());
         }
-        self.end_pass(PassEnd::Resolve);
-        if source == COPY_SOURCE_DEPTH {
-            self.resolve_depth(bus, copy_rect, crop)?;
-        }
         let dest_base = bus.registers().get(reg::RB_COPY_DEST_BASE) & !0xFFF;
         let pitch_register = bus.registers().get(reg::RB_COPY_DEST_PITCH);
         let (dest_width, dest_height) = (pitch_register & 0x3FFF, (pitch_register >> 16) & 0x3FFF);
@@ -8651,6 +9239,14 @@ impl VulkanRenderer {
         let dest_format = (info >> 7) & 0x3F;
         let clear_color = control & (1 << 8) != 0;
         let copy = control & (1 << 20) != 0;
+        let will_copy_color =
+            copy && source != COPY_SOURCE_DEPTH && dest_base != 0 && dest_width > 0 && dest_height > 0;
+        if source == COPY_SOURCE_DEPTH || will_copy_color {
+            self.end_pass(PassEnd::Resolve);
+            if source == COPY_SOURCE_DEPTH {
+                self.resolve_depth(bus, copy_rect, crop)?;
+            }
+        }
         if debug().log_resolves && self.log.len() < 4000 {
             let mut r = |register: u32| bus.registers().get(register);
             self.log.push(format!(
@@ -8674,7 +9270,16 @@ impl VulkanRenderer {
             && dest_width > 0
             && dest_height > 0
         {
-            let Some(output_format) = resolve_format(dest_format) else {
+            // When a 7e3 float EDRAM target is resolved as FORMAT_2_10_10_10, hardware copies the
+            // raw 32-bit 7e3 float bits without clamping; keep R16G16B16A16_SFLOAT so HDR values
+            // above 1.0 survive the save/restore round-trip.
+            let float10_alias = dest_format == FORMAT_2_10_10_10
+                && self.targets.get(&target_key).is_some_and(|t| t.has_float10);
+            let Some(output_format) = (if float10_alias {
+                Some(vk::Format::R16G16B16A16_SFLOAT)
+            } else {
+                resolve_format(dest_format)
+            }) else {
                 return Err(format!("resolve format {dest_format}"));
             };
             let address = frey_gpu::bus::physical_address(dest_base);
@@ -8800,15 +9405,13 @@ impl VulkanRenderer {
                         image,
                         layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                         version: self.resolved_writes,
+                        float10_alias,
                     },
                 );
             }
-            let source = if target_key.samples > 1 {
-                self.resolve_msaa_color(target_key, copy_rect)?
-            } else {
-                self.transition(target_key, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
-                self.targets[&target_key].image.view
-            };
+            if let Some(resolved) = self.resolved.get_mut(&address) {
+                resolved.float10_alias = float10_alias;
+            }
             let (dest_width_left, dest_height_left) = {
                 let resolved = &self.resolved[&address];
                 (
@@ -8833,7 +9436,18 @@ impl VulkanRenderer {
                 source_x as i32 - dest_x as i32,
                 source_y as i32 - dest_y as i32,
             ];
-            self.copy_by_drawing(source, address, None, area, delta, resolve_scale(info))?;
+            let scale = resolve_scale(info);
+            // Same format and no exponent bias: a transfer, not a pass. The draw remains where
+            // the destination format differs (2:10:10:10 is stored as 16-bit float) or RGB is scaled.
+            if !self.transfer_copy(target_key, address, area, delta, scale)? {
+                let source = if target_key.samples > 1 {
+                    self.resolve_msaa_color(target_key, copy_rect)?
+                } else {
+                    self.transition(target_key, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
+                    self.targets[&target_key].image.view
+                };
+                self.copy_by_drawing(source, address, None, area, delta, scale)?;
+            }
             self.resolves += 1;
             self.note_resolve_memory(bus, address, texel_bytes);
             // Debugging (env FREY_WRITEBACK_MAX=<texels>): a larger limit, to see whether the
@@ -8958,6 +9572,14 @@ impl VulkanRenderer {
             let value = bus.registers().get(reg::RB_COLOR_CLEAR);
             let [a, r, g, b] = value.to_be_bytes();
             let color = [r, g, b, a].map(|c| c as f32 / 255.0);
+            // A clear to a colour other than zero writes the target: a later whole clear must
+            // cover those rows (`clear_whole`)
+            if value != 0 {
+                let bottom = (rect.offset.y.max(0) as u32).saturating_add(rect.extent.height);
+                if let Some(target) = self.targets.get_mut(&target_key) {
+                    target.drawn_height = target.drawn_height.max(bottom);
+                }
+            }
             // Most resolves go on drawing to the target: the clear waits for that pass
             self.pending_clears.push(PendingClear {
                 key: target_key,
@@ -9010,13 +9632,19 @@ impl VulkanRenderer {
     fn clear_depth_now(&mut self, clear: PendingDepthClear) {
         self.end_pass(PassEnd::ClearDepth);
         let view = self.depth_layout(clear.key, DEPTH_LAYOUT);
+        let image = &self.depth_targets[&clear.key].image;
+        let whole = clear.rect.offset.x == 0
+            && clear.rect.offset.y == 0
+            && clear.rect.extent.width >= image.width
+            && clear.rect.extent.height >= image.height;
         self.clear_passes[0] += 1;
         let (rect, attachment, area) = (clear.rect, clear.attachment(), clear.area());
         self.rec.commands(move |device, command| {
             let depth = vk::RenderingAttachmentInfo::default()
                 .image_view(view)
                 .image_layout(DEPTH_LAYOUT)
-                .load_op(vk::AttachmentLoadOp::LOAD)
+                .load_op(if whole { vk::AttachmentLoadOp::CLEAR } else { vk::AttachmentLoadOp::LOAD })
+                .clear_value(attachment.clear_value)
                 .store_op(vk::AttachmentStoreOp::STORE);
             // SAFETY: a rendering pass of its own around the clear, the image in that layout
             unsafe {
@@ -9028,7 +9656,9 @@ impl VulkanRenderer {
                         .depth_attachment(&depth)
                         .stencil_attachment(&depth),
                 );
-                device.cmd_clear_attachments(command, &[attachment], &[area]);
+                if !whole {
+                    device.cmd_clear_attachments(command, &[attachment], &[area]);
+                }
                 device.cmd_end_rendering(command);
             }
         });
@@ -9036,6 +9666,13 @@ impl VulkanRenderer {
 
     /// Clears now what is pending for depth target `key` (all: None), in the order asked for
     fn flush_depth_clears(&mut self, key: Option<(u32, u32, u32)>) -> Result<(), String> {
+        if self
+            .pending_depth_as_color
+            .as_ref()
+            .is_some_and(|pending| key.is_none_or(|k| pending.depth_key == k))
+        {
+            self.flush_depth_as_color()?;
+        }
         let mut index = 0;
         while index < self.pending_depth_clears.len() {
             if key.is_some_and(|key| self.pending_depth_clears[index].key != key) {
@@ -9156,17 +9793,13 @@ impl VulkanRenderer {
                 .into_iter()
                 .map(|(a, c, f)| (frames, a, c, f)),
         );
-        let mut ready = Vec::new();
+        let previous = occlusion_results() == OcclusionResults::Previous;
         while self
             .delayed_samples
             .front()
             .is_some_and(|&(frame, _, _, _)| frame + delay <= frames)
         {
             let (_, address, count, fail) = self.delayed_samples.pop_front().expect("checked");
-            ready.push((address, count, fail));
-        }
-        let previous = occlusion_results() == OcclusionResults::Previous;
-        for (address, count, fail) in ready {
             if previous {
                 // Answered at the event already: kept for the address's next query
                 self.previous_samples.insert(address, (count, fail));
@@ -9346,6 +9979,7 @@ impl VulkanRenderer {
                     image,
                     layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     version: self.resolved_writes,
+                    float10_alias: false,
                 },
             );
         }
@@ -9464,6 +10098,7 @@ impl VulkanRenderer {
                     image,
                     layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     version: output_version,
+                    float10_alias: false,
                 },
             );
         }
@@ -9939,15 +10574,23 @@ fn build_pipeline_from(
     pixel_spec: Option<[u32; 5]>,
     tessellation: Option<crate::tessellation::PatchStages>,
 ) -> Result<vk::Pipeline, String> {
-    let spec_entries: Vec<vk::SpecializationMapEntry> =
-        (0..5).map(|i| vk::SpecializationMapEntry::default().constant_id(i).offset(4 * i).size(4)).collect();
-    let spec_data: Vec<u8> = pixel_spec.unwrap_or([0, 0, u32::MAX, u32::MAX, 0.0625f32.to_bits()]).iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut spec_entries: Vec<vk::SpecializationMapEntry> = Vec::new();
+    let mut spec_words: Vec<u32> = Vec::new();
+    if let Some(ps) = pixel_spec {
+        for (i, &val) in ps.iter().enumerate() {
+            spec_entries.push(
+                vk::SpecializationMapEntry::default()
+                    .constant_id(i as u32)
+                    .offset(4 * spec_words.len() as u32)
+                    .size(4),
+            );
+            spec_words.push(val);
+        }
+    }
+    let spec_data: Vec<u8> = spec_words.iter().flat_map(|v| v.to_le_bytes()).collect();
     let spec_info = vk::SpecializationInfo::default().map_entries(&spec_entries).data(&spec_data);
     let stage = |stage, module| vk::PipelineShaderStageCreateInfo::default().stage(stage).module(module).name(c"main");
-    let mut pixel_stage = stage(vk::ShaderStageFlags::FRAGMENT, pixel);
-    if pixel_spec.is_some() {
-        pixel_stage = pixel_stage.specialization_info(&spec_info);
-    }
+    let pixel_stage = stage(vk::ShaderStageFlags::FRAGMENT, pixel).specialization_info(&spec_info);
     // Tessellated patches: the fixed vertex and control stages, the title's vertex shader as
     // the evaluation stage (`crate::tessellation`)
     let stages: Vec<vk::PipelineShaderStageCreateInfo> = match tessellation {
@@ -9961,10 +10604,7 @@ fn build_pipeline_from(
     };
     let tessellation_state =
         vk::PipelineTessellationStateCreateInfo::default().patch_control_points(crate::tessellation::CONTROL_POINTS);
-    let formats: Vec<vk::Format> = key.formats[..key.targets as usize]
-        .iter()
-        .map(|&format| color_format(format).unwrap_or(vk::Format::R8G8B8A8_UNORM))
-        .collect();
+    let formats = color_formats(&key, eds3.color_slots(key.targets));
     let mut rendering = vk::PipelineRenderingCreateInfo::default()
         .color_attachment_formats(&formats)
         .depth_attachment_format(DEPTH_FORMAT)
@@ -10005,7 +10645,7 @@ fn build_pipeline_from(
     let multisample = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::from_raw(key.samples.max(1)))
         .alpha_to_coverage_enable(key.alpha_to_coverage);
-    let attachments = color_attachments(&key)?;
+    let attachments = color_attachments(&key, eds3.color_slots(key.targets))?;
     let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
     let mut dynamic_states = vec![
         vk::DynamicState::VIEWPORT,
@@ -10061,8 +10701,10 @@ fn build_pipeline_from(
 }
 
 /// The colour targets' blending and write masks of `key` (RB_BLENDCONTROL0-3, RB_COLOR_MASK)
-pub(crate) fn color_attachments(key: &PipelineKey) -> Result<Vec<vk::PipelineColorBlendAttachmentState>, String> {
-    let mut attachments = Vec::with_capacity(key.targets as usize);
+/// The pipeline's colour blend attachments: its targets', then (`slots` past them, unused
+/// attachments) none written
+pub(crate) fn color_attachments(key: &PipelineKey, slots: usize) -> Result<Vec<vk::PipelineColorBlendAttachmentState>, String> {
+    let mut attachments = Vec::with_capacity(slots.max(key.targets as usize));
     for target in 0..key.targets as usize {
         let mut attachment = vk::PipelineColorBlendAttachmentState::default().color_write_mask(
             vk::ColorComponentFlags::from_raw((key.color_mask >> (4 * target)) & 0xF),
@@ -10082,7 +10724,19 @@ pub(crate) fn color_attachments(key: &PipelineKey) -> Result<Vec<vk::PipelineCol
         }
         attachments.push(attachment);
     }
+    attachments.resize(slots.max(key.targets as usize), vk::PipelineColorBlendAttachmentState::default());
     Ok(attachments)
+}
+
+/// The pipeline's colour formats: its targets', then (`slots` past them, unused attachments)
+/// `VK_FORMAT_UNDEFINED`
+pub(crate) fn color_formats(key: &PipelineKey, slots: usize) -> Vec<vk::Format> {
+    let mut formats: Vec<vk::Format> = key.formats[..key.targets as usize]
+        .iter()
+        .map(|&format| color_format(format).unwrap_or(vk::Format::R8G8B8A8_UNORM))
+        .collect();
+    formats.resize(slots.max(key.targets as usize), vk::Format::UNDEFINED);
+    formats
 }
 
 /// Begins a rendering pass over `area` on colour targets `colors` (COLOR_ATTACHMENT_OPTIMAL)
@@ -10092,20 +10746,27 @@ fn begin_target_pass(
     command: vk::CommandBuffer,
     area: vk::Rect2D,
     colors: &[vk::ImageView],
+    color_clears: &[Option<vk::ClearValue>],
     depth: vk::ImageView,
+    depth_clear: Option<vk::ClearValue>,
 ) {
-    let attachment = |view, layout| {
-        vk::RenderingAttachmentInfo::default()
+    let attachment = |view, layout, clear: Option<vk::ClearValue>| {
+        let mut info = vk::RenderingAttachmentInfo::default()
             .image_view(view)
             .image_layout(layout)
-            .load_op(vk::AttachmentLoadOp::LOAD)
-            .store_op(vk::AttachmentStoreOp::STORE)
+            .store_op(vk::AttachmentStoreOp::STORE);
+        if let Some(value) = clear {
+            info = info.load_op(vk::AttachmentLoadOp::CLEAR).clear_value(value);
+        } else {
+            info = info.load_op(vk::AttachmentLoadOp::LOAD);
+        }
+        info
     };
     let mut attachments = [vk::RenderingAttachmentInfo::default(); MAX_TARGETS];
-    for (slot, &view) in attachments.iter_mut().zip(colors) {
-        *slot = attachment(view, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+    for ((slot, &view), &clear) in attachments.iter_mut().zip(colors).zip(color_clears) {
+        *slot = attachment(view, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, clear);
     }
-    let depth_attachment = attachment(depth, DEPTH_LAYOUT);
+    let depth_attachment = attachment(depth, DEPTH_LAYOUT, depth_clear);
     // SAFETY: recording into the command buffer being recorded, outside any pass; the images
     // in the layouts named (the GPU thread's barriers before)
     unsafe {
@@ -10389,6 +11050,54 @@ pub(crate) fn blend_operation(bits: u32) -> Result<vk::BlendOp, String> {
 }
 
 impl Renderer for VulkanRenderer {
+    fn captures_extents(&self) -> bool {
+        self.extents.is_some()
+    }
+
+    fn capture_extents_of_next_draw(&mut self) {
+        if let Some(extents) = self.extents.as_mut() {
+            extents.capture_next_draw();
+        }
+    }
+
+    fn extents_event(&mut self, _bus: &mut dyn GpuBus, address: u32) {
+        if let Some(extents) = self.extents.as_mut() {
+            extents.event(address);
+        }
+    }
+
+    fn write_extents(&mut self, bus: &mut dyn GpuBus) {
+        if !self.extents.as_ref().is_some_and(|extents| extents.has_events()) {
+            return;
+        }
+        // The captured positions and counters made visible to the host, then everything
+        // submitted finished (the console's GPU waits here too, for the title's handler)
+        self.end_pass(PassEnd::Submission);
+        self.rec.commands(|device, command| {
+            let barrier = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TRANSFORM_FEEDBACK_EXT)
+                .src_access_mask(
+                    vk::AccessFlags2::TRANSFORM_FEEDBACK_WRITE_EXT
+                        | vk::AccessFlags2::TRANSFORM_FEEDBACK_COUNTER_WRITE_EXT,
+                )
+                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+            // SAFETY: outside any rendering pass, recording into the command buffer
+            unsafe { device.cmd_pipeline_barrier2(command, &vk::DependencyInfo::default().memory_barriers(&barrier)) };
+        });
+        if let Err(error) = self.finish_for("extents") {
+            self.log.push(format!("extents: {error}"));
+            if let Some(extents) = self.extents.as_mut() {
+                extents.reset();
+            }
+            return;
+        }
+        let dump = frey_gpu::renderer::extents_dump(self.frames).then_some(self.frames);
+        if let Some(extents) = self.extents.as_mut() {
+            extents.write(bus, dump);
+        }
+    }
+
     fn idle(&mut self, bus: &mut dyn GpuBus) {
         // Exported memory goes to the GPU and into memory as soon as it is done, without
         // waiting here (`publish_exports`)
@@ -10481,26 +11190,39 @@ impl Renderer for VulkanRenderer {
     fn draw(&mut self, bus: &mut dyn GpuBus, draw: &Draw) -> Result<(), String> {
         let began = crate::frame_costs::now_nanos();
         let result = self.draw_any(bus, draw);
+        // A capture asked for belongs to this draw only: one that did not reach it (another
+        // path, an error) leaves its event the whole surface, never the next draw captured
+        if let Some(extents) = self.extents.as_mut() {
+            extents.disarm();
+        }
         self.busy_nanos += crate::frame_costs::now_nanos() - began;
         result
     }
 
     fn frame_end(&mut self, bus: &mut dyn GpuBus, front_buffer: u32) {
         let began = crate::frame_costs::now_nanos();
+        // Captures no interrupt read this frame: finish in-flight GPU writes before reusing
+        // the single-buffered positions/counters from offset 0 on the next frame.
+        if self.extents.as_ref().is_some_and(|extents| extents.has_captures()) {
+            let _ = self.finish_for("extents");
+        }
+        if let Some(extents) = self.extents.as_mut() {
+            extents.reset();
+        }
         self.end_frame(bus, front_buffer);
         self.busy_nanos += crate::frame_costs::now_nanos() - began;
         // Pipelines the threads made since: the disk cache has them to save
-        let pipeline_statistics = self.pipeline_pool.statistics();
-        for _ in self.pipelines_seen..pipeline_statistics.made {
+        let (pipelines_made, pipeline_nanos) = self.pipeline_pool.counters();
+        for _ in self.pipelines_seen..pipelines_made {
             self.pipeline_cache.note_created();
         }
-        self.pipelines_seen = pipeline_statistics.made;
+        self.pipelines_seen = pipelines_made;
         let counters = crate::frame_costs::Counters {
             busy: self.busy_nanos,
             shader_nanos: self.shader_nanos.0,
             shaders: self.shaders.len() as u64,
-            pipeline_nanos: pipeline_statistics.nanos,
-            pipelines: pipeline_statistics.made,
+            pipeline_nanos,
+            pipelines: pipelines_made,
             texture_nanos: self.texture_upload_nanos,
             textures: self.upload_reasons.iter().sum(),
             outputs: self.outputs_made[0] + self.outputs_made[1],
@@ -10517,8 +11239,17 @@ impl Renderer for VulkanRenderer {
         if self.frames % REPORT_PUBLISH_FRAMES == 0 {
             let began = std::time::Instant::now();
             crate::stall::publish_report(self.report());
-            if std::env::var_os("FREY_LONG_FRAME_LOG").is_some() {
+            if env_once!("FREY_LONG_FRAME_LOG").is_some() {
                 eprintln!("report published at frame {}: {:.2} ms", self.frames, began.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        // Screen extents so far, with the pass timing's window (the CLI prints no final report)
+        if self.frames % crate::pass_timing::WINDOW_FRAMES == 0 {
+            if let Some(e) = self.extents.as_ref() {
+                eprintln!(
+                    "screen extents at frame {}: draws captured {}, events written {}, of them whole surface {}; draws without room {}, captured without vertices {}",
+                    self.frames, e.captured, e.written, e.whole, e.overflows, e.uncaptured
+                );
             }
         }
         // FREY_PASS_TIMING: the device time by pass of the last window, then counted afresh
@@ -10685,8 +11416,8 @@ impl Renderer for VulkanRenderer {
                 pipeline_statistics.all.iter().map(|(start, nanos, what)| format!("{start:.2} {:.0} {what}", *nanos as f64 / 1e6)).collect::<Vec<_>>().join("; ")
             )
         } + &format!(
-            "\n  rendering passes begun: {} for draws, {} for copies by drawing; {} sample count events (occlusion results: {:?}); render area heights {:?}",
-            self.passes_begun[0], self.passes_begun[1], self.sample_events, occlusion_results(), self.area_heights
+            "\n  rendering passes begun: {} for draws, {} for copies by drawing, {} image copies (vkCmdCopyImage); {} sample count events (occlusion results: {:?}); render area heights {:?}",
+            self.passes_begun[0], self.passes_begun[1], self.transfer_copies, self.sample_events, occlusion_results(), self.area_heights
         ) + &{
             let mut ends: Vec<(&str, u64, u64)> = PASS_END_NAMES
                 .iter()
@@ -10700,16 +11431,24 @@ impl Renderer for VulkanRenderer {
                 .map(|(name, count, resumed)| format!("{name} {count} ({resumed} resumed)"))
                 .collect();
             format!(
-                "\n  rendering passes ended: {} ({} resumed: the next draw pass on the same targets), by reason: {}; whole targets cleared later, not ending a pass on other targets: {}, inside their own open pass: {}; new textures uploaded before the submission's draws: {}",
+                "\n  rendering passes ended: {} ({} resumed: the next draw pass on the same targets), by reason: {}; whole targets cleared later, not ending a pass on other targets: {}, inside their own open pass: {}, skipped (nothing written since the last clear): {}; draws that stayed in a pass of more targets (unused attachments): {}; new textures uploaded before the submission's draws: {}",
                 self.passes_ended.iter().sum::<u64>(),
                 self.passes_resumed.iter().sum::<u64>(),
                 list.join(", "),
                 self.whole_clears_deferred,
                 self.whole_clears_in_pass,
+                self.whole_clears_skipped,
+                self.passes_kept_for_fewer_targets,
                 self.early_uploads
             )
+        } + &match self.extents.as_ref() {
+            Some(e) => format!(
+                "\n  screen extents (EVENT_WRITE_EXT, transform feedback): draws captured {}, events written {}, of them whole surface {}; draws without room {}, captured without vertices {}",
+                e.captured, e.written, e.whole, e.overflows, e.uncaptured
+            ),
+            None => "\n  screen extents (EVENT_WRITE_EXT): whole surface (no transform feedback)".to_string(),
         } + &format!(
-            "\n  draws left out while their pipeline was made: {} (of {} pipelines); pipelines made on the pipeline threads: {} in {:.1} ms (longest {:.2} ms); pipeline cache loaded {} KiB; shaders translated in {:.1} ms (longest {:.2} ms)",
+            "\n  draws left out while their pipeline was made: {} (of {} pipelines); pipelines made on the pipeline threads: {} in {:.1} ms (longest {:.2} ms); pipeline cache loaded {} KiB; shaders translated in {:.1} ms (longest {:.2} ms): {} new programs, {} programs again with other state baked in",
             self.draws_not_ready,
             self.pipelines_not_ready.len(),
             pipeline_statistics.made,
@@ -10717,7 +11456,9 @@ impl Renderer for VulkanRenderer {
             pipeline_statistics.longest as f64 / 1e6,
             self.pipeline_cache.loaded_bytes / 1024,
             self.shader_nanos.0 as f64 / 1e6,
-            self.shader_nanos.1 as f64 / 1e6
+            self.shader_nanos.1 as f64 / 1e6,
+            self.shader_translations.0,
+            self.shader_translations.1
         ) + &format!(
             "\n  submissions made early (GPU idle): {}; draws with the previous draw's textures: {}, slots with their previous texture: {}, vertex constants with their previous answer: {}; textures answered from the memo: {} (missed: cube over resolve outputs {}, cube/3D {}, memory written {}, cache changed {}, new {}); descriptor sets made: {}; slots' lists forgotten: {} (images destroyed: by line {:?}), {} (too long), {} (slot used often)\n  GPU wait at submissions: {:.1} ms total, {:.1} ms longest; waits for memory exports: {} (draws that went on without waiting: {}); by reason: {}",
             self.early_submissions,
@@ -11284,6 +12025,7 @@ impl Drop for VulkanRenderer {
                     fail_pool: vk::QueryPool::null(),
                     fails_ended: 0,
                     fail_scales: Vec::new(),
+                    queries_fresh: true,
                     gpu_timing: Default::default(),
                     pass_marks: Default::default(),
                     queries_ended: 0,
@@ -11332,6 +12074,9 @@ impl Drop for VulkanRenderer {
         self.context.destroy_buffer(&self.index_cache_buffer);
         self.context.destroy_buffer(&self.trace_buffer);
         self.context.destroy_buffer(&self.programs);
+        if let Some(extents) = self.extents.take() {
+            extents.destroy(&self.context);
+        }
         if let Some(interpreter) = &self.interpreter {
             interpreter.destroy(self.context.vk());
         }
@@ -12121,6 +12866,7 @@ mod audit_frey_vulkan {
                 image: color,
                 layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 version: renderer.resolved_writes,
+                float10_alias: false,
             },
         );
         fetch(&mut bus, FORMAT_8_8_8_8);
@@ -12690,6 +13436,65 @@ mod texture_key_tests {
         assert_eq!(normal.g, vk::ComponentSwizzle::G);
         assert_eq!(normal.b, vk::ComponentSwizzle::ZERO);
         assert_eq!(normal.a, vk::ComponentSwizzle::ONE);
+    }
+}
+
+#[cfg(test)]
+mod su_vtx_quantization_tests {
+    use super::{quantize_su_vtx_coord, su_vtx_quant_steps};
+
+    #[test]
+    fn su_vtx_cntl_quant_and_round_modes_follow_r6xx_spec() {
+        assert_eq!(su_vtx_quant_steps(0 << 3), 16.0);
+        assert_eq!(su_vtx_quant_steps(1 << 3), 8.0);
+        assert_eq!(su_vtx_quant_steps(2 << 3), 4.0);
+        assert_eq!(su_vtx_quant_steps(3 << 3), 2.0);
+        assert_eq!(su_vtx_quant_steps(4 << 3), 1.0);
+        assert_eq!(su_vtx_quant_steps(5 << 3), 256.0);
+
+        // QUANT_MODE = 4 (1 px step) exercises all four ROUND_MODE ties cleanly:
+        // 0 = Truncate (floor), 1 = Round (floor(x + 0.5)), 2 = RoundEven, 3 = RoundOdd
+        let mode = |round: u32| (4 << 3) | (round << 1);
+        assert_eq!(quantize_su_vtx_coord(2.5, mode(0), 1.0), 2.0);
+        assert_eq!(quantize_su_vtx_coord(2.5, mode(1), 1.0), 3.0);
+        assert_eq!(quantize_su_vtx_coord(2.5, mode(2), 1.0), 2.0);
+        assert_eq!(quantize_su_vtx_coord(3.5, mode(2), 1.0), 4.0);
+        assert_eq!(quantize_su_vtx_coord(2.5, mode(3), 1.0), 3.0);
+        assert_eq!(quantize_su_vtx_coord(3.5, mode(3), 1.0), 3.0);
+        assert_eq!(quantize_su_vtx_coord(-2.5, mode(3), 1.0), -3.0);
+    }
+
+    #[test]
+    fn pre_window_offset_quantization_keeps_band_subpixels_identical() {
+        // Exact Gears of War 1 Band 2 vs Full-Screen subpixel tie (`armor2.rec` frame 44):
+        // raw y/w maps to 524.9355469 in unshifted window space (134383.5 / 256).
+        // Without pre-window-offset quantization, adding wy = -512 in float32 produces
+        // 12.9355164 (3311.4922 / 256 -> 3311), 1/256 px below full-screen (134384 - 512*256 = 3312).
+        let sy_full = -360.0f32;
+        let oy_full = 360.25f32;
+        let inv_sy = 1.0f32 / sy_full;
+        let w = 2.660602f32;
+        let raw_y = -1.2171186f32;
+        let su_vtx_d3d_1_256 = (5 << 3) | (2 << 1); // QUANT_MODE=1/256, ROUND_MODE=RoundEven
+
+        let win_y = (raw_y / w) * sy_full + oy_full;
+        let win_y_q = quantize_su_vtx_coord(win_y, su_vtx_d3d_1_256, 1.0);
+        let ndc_y_q = (win_y_q - oy_full) * inv_sy;
+        let clip_y_q = ndc_y_q * w;
+
+        let raster_subpixel_in_global_space = |wy: i32| -> i32 {
+            let vy = (oy_full + wy as f32) - sy_full;
+            let vh = 2.0f32 * sy_full;
+            let y_target = (clip_y_q / w + 1.0f32) * (0.5f32 * vh) + vy;
+            let s14_8 = (y_target * 256.0f32).round_ties_even() as i32;
+            s14_8 - wy * 256
+        };
+
+        let band0 = raster_subpixel_in_global_space(0);
+        let band1 = raster_subpixel_in_global_space(-256);
+        let band2 = raster_subpixel_in_global_space(-512);
+        assert_eq!(band0, band1);
+        assert_eq!(band0, band2);
     }
 }
 

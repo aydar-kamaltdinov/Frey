@@ -396,13 +396,14 @@ impl CommandProcessor {
             // early read stale words and carried the read pointer past the write pointer, after
             // which the processor replayed the whole old ring over and over
             let header = bus.read_physical(stream.address(self.read_pointer));
-            let words = 1 + Packet::decode(header).payload_words();
+            let packet = Packet::decode(header);
+            let words = 1 + packet.payload_words();
             let available = (write_pointer + size - self.read_pointer) % size;
             if words > available {
                 self.publish_read_pointer(bus);
                 return Progress::Idle;
             }
-            match self.execute(bus, stream, self.read_pointer, 0) {
+            match self.execute_packet(bus, stream, self.read_pointer, 0, packet) {
                 Some(next) => {
                     self.statistics.ring_consumed += (next - self.read_pointer) as u64;
                     self.read_pointer = next % ring.size_dwords;
@@ -500,6 +501,18 @@ impl CommandProcessor {
     ) -> Option<u32> {
         let header = bus.read_physical(stream.address(index));
         let packet = Packet::decode(header);
+        self.execute_packet(bus, stream, index, depth, packet)
+    }
+
+    /// Executes an already-decoded packet at `index`; returns the index after it, or `None` if it must wait.
+    fn execute_packet(
+        &mut self,
+        bus: &mut dyn GpuBus,
+        stream: Stream,
+        index: u32,
+        depth: u32,
+        packet: Packet,
+    ) -> Option<u32> {
         let words = packet.payload_words();
         self.payload.clear();
         // The payload in one piece when it does not wrap around the ring
@@ -609,6 +622,45 @@ impl CommandProcessor {
                         );
                     }
                     return Some(index + 1 + words);
+                }
+                // A draw followed by EVENT_WRITE_EXT before the next draw: its extents will be
+                // asked for (`extents_follow`)
+                let dump = crate::renderer::extents_dump(self.frames);
+                if matches!(opcode, DRAW_INDX | DRAW_INDX_2 | DRAW_INDX_BIN | DRAW_INDX_2_BIN) {
+                    let capturing = self.renderer.as_ref().is_some_and(|r| r.captures_extents());
+                    let captured = if capturing || dump {
+                        extents_follow(bus, &stream, index + 1 + words, self.bin_mask.0, self.bin_select.0)
+                    } else {
+                        false
+                    };
+                    if captured && capturing {
+                        if let Some(renderer) = self.renderer.as_mut() {
+                            renderer.capture_extents_of_next_draw();
+                        }
+                    }
+                    if dump {
+                        eprintln!(
+                            "extents dump {} draw {:08X} initiator {:08X} mask {:016X} select {:016X} captured {captured}",
+                            self.frames,
+                            stream.address(index),
+                            self.payload.get(1).copied().unwrap_or(0),
+                            self.bin_mask.0,
+                            self.bin_select.0
+                        );
+                    }
+                } else if dump
+                    && matches!(
+                        opcode,
+                        SET_BIN_MASK | SET_BIN_SELECT | SET_BIN_MASK_LO | SET_BIN_MASK_HI | SET_BIN_SELECT_LO
+                            | SET_BIN_SELECT_HI | EVENT_WRITE_EXT | XE_INTERRUPT
+                    )
+                {
+                    eprintln!(
+                        "extents dump {} op {opcode:#04x} at {:08X} payload {:08X?}",
+                        self.frames,
+                        stream.address(index),
+                        &self.payload[..self.payload.len().min(3)]
+                    );
                 }
                 self.trace_packet = stream.address(index);
                 if !self.execute_type3(bus, opcode, depth) {
@@ -789,11 +841,18 @@ impl CommandProcessor {
                 // min z, max z (the order Beyond Good & Evil HD's masks come out right with).
                 // Approximation: the whole surface, so a draw runs in every band and the
                 // band's scissor keeps it there; exact extents would only skip work.
-                self.warn("pm4: EVENT_WRITE_EXT reports whole-surface extents (approximation)");
+                if !self.renderer.as_ref().is_some_and(|r| r.captures_extents()) {
+                    self.warn("pm4: EVENT_WRITE_EXT reports whole-surface extents (approximation)");
+                }
                 let address = p(1, &payload) & ADDRESS_MASK;
                 for (index, pair) in WHOLE_SURFACE_EXTENTS.chunks(2).enumerate() {
                     let word = (pair[0] as u32) << 16 | pair[1] as u32;
                     bus.write_physical(address + 4 * index as u32, word);
+                }
+                // The renderer replaces them with the captured draws' extents before the title
+                // reads them (`write_extents` at the interrupt)
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.extents_event(bus, address);
                 }
             }
             EVENT_WRITE_CFL => {
@@ -897,23 +956,9 @@ impl CommandProcessor {
                     None => self.warn(format!("pm4: SET_SHADER_CONSTANTS type {kind}")),
                 }
             }
-            SET_BIN_MASK => {
-                self.bin_mask = BinRegister(p(0, &payload) as u64 | (p(1, &payload) as u64) << 32)
-            }
-            SET_BIN_SELECT => {
-                self.bin_select = BinRegister(p(0, &payload) as u64 | (p(1, &payload) as u64) << 32)
-            }
-            SET_BIN_MASK_LO => {
-                self.bin_mask.0 = (self.bin_mask.0 & !LOW_WORD) | p(0, &payload) as u64
-            }
-            SET_BIN_MASK_HI => {
-                self.bin_mask.0 = (self.bin_mask.0 & LOW_WORD) | (p(0, &payload) as u64) << 32
-            }
-            SET_BIN_SELECT_LO => {
-                self.bin_select.0 = (self.bin_select.0 & !LOW_WORD) | p(0, &payload) as u64
-            }
-            SET_BIN_SELECT_HI => {
-                self.bin_select.0 = (self.bin_select.0 & LOW_WORD) | (p(0, &payload) as u64) << 32
+            SET_BIN_MASK | SET_BIN_SELECT | SET_BIN_MASK_LO | SET_BIN_MASK_HI | SET_BIN_SELECT_LO
+            | SET_BIN_SELECT_HI => {
+                write_bin_register(opcode, &payload, &mut self.bin_mask.0, &mut self.bin_select.0);
             }
             IM_LOAD => {
                 // Xenos: two words, address | type and start << 16 | size (NFS: 1837C001
@@ -972,6 +1017,11 @@ impl CommandProcessor {
                 self.render(bus, opcode, &payload);
             }
             INTERRUPT | XE_INTERRUPT => {
+                // The title's interrupt handler reads the extents EVENT_WRITE_EXT reported
+                // (predicated tiling: its bin masks): they are written first
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.write_extents(bus);
+                }
                 let status = bus.registers().get(CP_INT_STATUS) | p(0, &payload);
                 bus.registers().set(CP_INT_STATUS, status);
                 self.interrupts.push(p(0, &payload));
@@ -1253,6 +1303,98 @@ mod tests {
         bus.memory[0x300 / 4] = 1;
         assert_eq!(cp.process(&mut bus), Progress::Idle);
         assert_eq!(bus.memory[0x304 / 4], 5);
+    }
+
+    /// What the extents hooks were called with, in order
+    struct ExtentsLog(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+    impl crate::renderer::Renderer for ExtentsLog {
+        fn draw(&mut self, _: &mut dyn GpuBus, _: &crate::renderer::Draw) -> Result<(), String> {
+            Ok(())
+        }
+        fn captures_extents(&self) -> bool {
+            true
+        }
+        fn capture_extents_of_next_draw(&mut self) {
+            self.0.lock().unwrap().push("capture".into());
+        }
+        fn extents_event(&mut self, _: &mut dyn GpuBus, address: u32) {
+            self.0.lock().unwrap().push(format!("event {address:#x}"));
+        }
+        fn write_extents(&mut self, bus: &mut dyn GpuBus) {
+            self.0.lock().unwrap().push("write".into());
+            bus.write_physical(0x600, 0x0010_0020);
+        }
+    }
+
+    /// Predicated tiling's depth pass (an indirect buffer): a draw followed by
+    /// EVENT_WRITE_EXT is captured, the event names its record, and the extents are written
+    /// before the interrupt the title's handler reads them at; a draw without an event after it
+    /// is not captured
+    #[test]
+    fn extents_are_captured_and_written_before_the_interrupt() {
+        let draw = || type3(DRAW_INDX_2, &[0, 0]);
+        let mut indirect = draw();
+        indirect.extend(type3(EVENT_WRITE_EXT, &[26, 0x600 | 1]));
+        indirect.extend(draw());
+        let mut ring = type3(INDIRECT_BUFFER, &[0x800, indirect.len() as u32]);
+        ring.extend(type3(XE_INTERRUPT, &[0x20]));
+        let (mut bus, mut cp) = bus_with(&ring);
+        for (index, word) in indirect.iter().enumerate() {
+            bus.memory[0x800 / 4 + index] = *word;
+        }
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        cp.renderer = Some(Box::new(ExtentsLog(log.clone())));
+        cp.process(&mut bus);
+        assert_eq!(*log.lock().unwrap(), ["capture", "event 0x600", "write"]);
+        assert_eq!(bus.memory[0x600 / 4], 0x0010_0020, "the renderer's extents, not the whole surface");
+        assert_eq!(bus.registers.get(CP_INT_STATUS) & 0x20, 0x20);
+    }
+
+    /// The band passes replay the depth pass's buffer with its EVENT_WRITE_EXT predicated off
+    /// (bin mask and select share no bit): those draws are not captured
+    #[test]
+    fn predicated_off_extents_events_capture_nothing() {
+        let mut indirect = type3(SET_BIN_MASK, &[1, 0]);
+        indirect.extend(type3(SET_BIN_SELECT, &[2, 0]));
+        indirect.extend(type3(DRAW_INDX_2, &[0, 0]));
+        let mut event = type3(EVENT_WRITE_EXT, &[26, 0x600 | 1]);
+        event[0] |= crate::pm4::opcodes::TYPE3_PREDICATE;
+        indirect.extend(event);
+        let ring = type3(INDIRECT_BUFFER, &[0x800, indirect.len() as u32]);
+        let (mut bus, mut cp) = bus_with(&ring);
+        for (index, word) in indirect.iter().enumerate() {
+            bus.memory[0x800 / 4 + index] = *word;
+        }
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        cp.renderer = Some(Box::new(ExtentsLog(log.clone())));
+        cp.process(&mut bus);
+        assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
+    }
+
+    /// Fable II's depth pass as traced: the draw, SET_BIN_MASK_LO 80000000, then the
+    /// predicated EVENT_WRITE_EXT. Captured in the depth pass (select 80000001), not when a
+    /// band replays it (select 00000001)
+    #[test]
+    fn a_bin_mask_set_before_the_event_is_followed() {
+        for (select, captured) in [(0x8000_0001u32, true), (0x0000_0001, false)] {
+            let mut indirect = type3(SET_BIN_MASK, &[u32::MAX, 0]);
+            indirect.extend(type3(SET_BIN_SELECT, &[select, 0]));
+            indirect.extend(type3(DRAW_INDX_2, &[0, 0]));
+            indirect.extend(type3(SET_BIN_MASK_LO, &[0x8000_0000]));
+            let mut event = type3(EVENT_WRITE_EXT, &[26, 0x600 | 1]);
+            event[0] |= crate::pm4::opcodes::TYPE3_PREDICATE;
+            indirect.extend(event);
+            let ring = type3(INDIRECT_BUFFER, &[0x800, indirect.len() as u32]);
+            let (mut bus, mut cp) = bus_with(&ring);
+            for (index, word) in indirect.iter().enumerate() {
+                bus.memory[0x800 / 4 + index] = *word;
+            }
+            let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            cp.renderer = Some(Box::new(ExtentsLog(log.clone())));
+            cp.process(&mut bus);
+            let expected: &[&str] = if captured { &["capture", "event 0x600"] } else { &[] };
+            assert_eq!(*log.lock().unwrap(), expected, "select {select:08X}");
+        }
     }
 
     #[test]
@@ -1558,4 +1700,64 @@ pub mod frame_gaps {
             LATE.swap(0, Ordering::Relaxed),
         )
     }
+}
+
+/// A SET_BIN_* packet's write into the bin mask or select (64-bit PFP registers)
+fn write_bin_register(opcode: u8, payload: &[u32], mask: &mut u64, select: &mut u64) {
+    let word = |index: usize| payload.get(index).copied().unwrap_or(0) as u64;
+    match opcode {
+        SET_BIN_MASK => *mask = word(0) | word(1) << 32,
+        SET_BIN_SELECT => *select = word(0) | word(1) << 32,
+        SET_BIN_MASK_LO => *mask = (*mask & !LOW_WORD) | word(0),
+        SET_BIN_MASK_HI => *mask = (*mask & LOW_WORD) | word(0) << 32,
+        SET_BIN_SELECT_LO => *select = (*select & !LOW_WORD) | word(0),
+        SET_BIN_SELECT_HI => *select = (*select & LOW_WORD) | word(0) << 32,
+        _ => {}
+    }
+}
+
+/// Packets looked at after a draw for an `EVENT_WRITE_EXT` before the next draw
+const EXTENTS_LOOKAHEAD: u32 = 16;
+
+/// Whether an `EVENT_WRITE_EXT` that will run comes in `stream` from `index` before the next
+/// draw (within `EXTENTS_LOOKAHEAD` packets of an indirect buffer; the ring is not looked into:
+/// the title may not have written it yet). Predicated packets run when the bin mask and
+/// select share a bit: the bin registers written on the way are followed (D3D sets the mask
+/// between the depth pass draw and its event), and predicated tiling replays the depth pass's
+/// buffer in every band with its events predicated off: those draws are not captured
+fn extents_follow(bus: &mut dyn GpuBus, stream: &Stream, mut index: u32, mut mask: u64, mut select: u64) -> bool {
+    if stream.wrap {
+        return false;
+    }
+    for _ in 0..EXTENTS_LOOKAHEAD {
+        if index >= stream.size {
+            return false;
+        }
+        let packet = Packet::decode(bus.read_physical(stream.address(index)));
+        let words = packet.payload_words();
+        if index + 1 + words > stream.size {
+            return false;
+        }
+        if let Packet::Type3 { opcode, predicated, .. } = packet {
+            let runs = !predicated || mask & select != 0;
+            match opcode {
+                EVENT_WRITE_EXT => return runs,
+                DRAW_INDX | DRAW_INDX_2 | DRAW_INDX_BIN | DRAW_INDX_2_BIN => return false,
+                SET_BIN_MASK | SET_BIN_SELECT | SET_BIN_MASK_LO | SET_BIN_MASK_HI | SET_BIN_SELECT_LO
+                | SET_BIN_SELECT_HI
+                    if runs =>
+                {
+                    let mut payload = [0u32; 2];
+                    let len = (words as usize).min(payload.len());
+                    for i in 0..len {
+                        payload[i] = bus.read_physical(stream.address(index + 1 + i as u32));
+                    }
+                    write_bin_register(opcode, &payload[..len], &mut mask, &mut select);
+                }
+                _ => {}
+            }
+        }
+        index += 1 + words;
+    }
+    false
 }

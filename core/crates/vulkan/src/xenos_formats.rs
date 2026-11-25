@@ -39,9 +39,15 @@ pub(crate) const VTX_WINDOW_OFFSET_ENABLE: u32 = 1 << 16;
 
 /// Texture format 16:16:16:16 float
 pub(crate) const FORMAT_16_16_16_16_FLOAT: u32 = 32;
-/// Texture formats 2:10:10:10 and 16:16
+/// Texture formats 2:10:10:10 (and its _AS_16_16_16_16 view, 0x36) and 16:16
 pub(crate) const FORMAT_2_10_10_10: u32 = 7;
+pub(crate) const FORMAT_2_10_10_10_AS_16_16_16_16: u32 = 54;
 pub(crate) const FORMAT_16_16: u32 = 25;
+/// RB_COLOR_INFO EDRAM 32-bit 2:10:10:10 UNORM and 7e3 float formats (a2xx_colorformatx)
+pub(crate) const COLOR_2_10_10_10: u32 = 2;
+pub(crate) const COLOR_2_10_10_10_FLOAT: u32 = 3;
+pub(crate) const COLOR_2_10_10_10_AS_16_16_16_16: u32 = 10;
+pub(crate) const COLOR_2_10_10_10_FLOAT_AS_16_16_16_16: u32 = 12;
 /// 16:16:16:16 fixed: Forza Horizon 2 resolves its 320×180 float bloom targets into it
 pub(crate) const FORMAT_16_16_16_16: u32 = 26;
 /// Texture format 32 float

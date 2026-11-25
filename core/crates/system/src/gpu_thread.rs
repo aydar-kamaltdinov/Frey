@@ -141,11 +141,12 @@ impl GpuThread {
                         let waiting_on =
                             processor.waiting_on.map(|wait| (wait.memory, wait.address));
                         let raised = processor.take_interrupts();
+                        let mut should_wake = false;
                         // Packets done: fences and read pointers moved, a polling CPU thread
                         // has something new to see
                         if processor.statistics.ring_consumed != consumed {
                             consumed = processor.statistics.ring_consumed;
-                            wake_cpu(&published, &cpu);
+                            should_wake = true;
                         }
                         published.frames.store(processor.frames, Ordering::Release);
                         // FREY_GPU_TIME_FROM=<frame>: the time report covers frames from there on
@@ -169,6 +170,9 @@ impl GpuThread {
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .extend(raised);
+                            should_wake = true;
+                        }
+                        if should_wake {
                             wake_cpu(&published, &cpu);
                         }
                         if published.want_frame.swap(false, Ordering::AcqRel) {

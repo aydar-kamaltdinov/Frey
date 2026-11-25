@@ -16,8 +16,8 @@ use std::collections::BTreeMap;
 /// Looked up for every vertex buffer of every draw: the fast hasher (`frey_gpu::fast_hash`)
 type HashMap<K, V> = frey_gpu::fast_hash::FastMap<K, V>;
 
-/// Words of the cache buffer (128 MiB)
-pub const WORDS: u32 = 32 << 20;
+/// Words of the cache buffer (256 MiB: avoids LRU thrashing on large open-world levels)
+pub const WORDS: u32 = 64 << 20;
 /// Places start at multiples of this many words
 const ALIGN_WORDS: u32 = 64;
 

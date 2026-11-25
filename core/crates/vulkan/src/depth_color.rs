@@ -38,7 +38,7 @@ pub(crate) fn clear_depth(bits: u32, floating: bool) -> f32 {
 }
 
 /// The stencil byte of the packed colour
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stencil {
     /// The draw wrote none: the colour's low byte (blue) is left as it is
     Kept,
@@ -239,6 +239,36 @@ impl DepthColorPipeline {
         floating_depth: bool,
         delta: [i32; 2],
     ) {
+        self.record_many(
+            device,
+            command,
+            set,
+            target,
+            area,
+            &[area],
+            stencil,
+            floating_depth,
+            delta,
+        );
+    }
+
+    /// Records the conversion for all `areas` inside a single rendering pass covering
+    /// `render_area`.
+    pub fn record_many(
+        &self,
+        device: &ash::Device,
+        command: vk::CommandBuffer,
+        set: vk::DescriptorSet,
+        target: vk::ImageView,
+        render_area: vk::Rect2D,
+        areas: &[vk::Rect2D],
+        stencil: Stencil,
+        floating_depth: bool,
+        delta: [i32; 2],
+    ) {
+        if areas.is_empty() {
+            return;
+        }
         let (pipeline, use_constant, constant) = match stencil {
             Stencil::Kept => (self.pipelines[1], 0, 0),
             Stencil::Constant(value) => (self.pipelines[0], 1, value),
@@ -262,7 +292,7 @@ impl DepthColorPipeline {
             device.cmd_begin_rendering(
                 command,
                 &vk::RenderingInfo::default()
-                    .render_area(area)
+                    .render_area(render_area)
                     .layer_count(1)
                     .color_attachments(&attachments),
             );
@@ -282,18 +312,20 @@ impl DepthColorPipeline {
                 0,
                 &push,
             );
-            device.cmd_set_viewport(
-                command,
-                0,
-                &[vk::Viewport::default()
-                    .x(area.offset.x as f32)
-                    .y(area.offset.y as f32)
-                    .width(area.extent.width as f32)
-                    .height(area.extent.height as f32)
-                    .max_depth(1.0)],
-            );
-            device.cmd_set_scissor(command, 0, &[area]);
-            device.cmd_draw(command, VERTICES, 1, 0, 0);
+            for &area in areas {
+                device.cmd_set_viewport(
+                    command,
+                    0,
+                    &[vk::Viewport::default()
+                        .x(area.offset.x as f32)
+                        .y(area.offset.y as f32)
+                        .width(area.extent.width as f32)
+                        .height(area.extent.height as f32)
+                        .max_depth(1.0)],
+                );
+                device.cmd_set_scissor(command, 0, &[area]);
+                device.cmd_draw(command, VERTICES, 1, 0, 0);
+            }
             device.cmd_end_rendering(command);
         }
     }

@@ -18,6 +18,15 @@ pub struct Draw<'a> {
     pub pixel_hash: u64,
 }
 
+/// Debugging (env FREY_EXTENTS_DUMP=<frame>): `EVENT_WRITE_EXT` and predicated tiling logged
+/// for that frame and the next (the command processor's and the renderer's frame counts may
+/// differ by one): draws, bin registers, events, and the extents written
+pub fn extents_dump(frame: u64) -> bool {
+    static FROM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    FROM.get_or_init(|| std::env::var("FREY_EXTENTS_DUMP").ok().and_then(|v| v.parse().ok()))
+        .is_some_and(|from| (from..=from + 1).contains(&frame))
+}
+
 /// The hash of shader words that names shaders (dumps, debugging switches) and keys caches
 pub fn shader_hash(words: &[u32]) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -62,6 +71,26 @@ pub trait Renderer: Send {
     fn sample_count(&mut self, _bus: &mut dyn GpuBus, _address: u32) -> bool {
         false
     }
+
+    /// Whether this renderer captures screen extents for `EVENT_WRITE_EXT`. When false, the
+    /// command processor skips the per-draw lookahead scan.
+    fn captures_extents(&self) -> bool {
+        false
+    }
+
+    /// The next draw's screen extents will be asked for (an `EVENT_WRITE_EXT` follows it
+    /// before the next draw): the renderer captures what it needs to compute them
+    /// (`extents_event`). Renderers that cannot leave the whole-surface answer standing.
+    fn capture_extents_of_next_draw(&mut self) {}
+
+    /// `EVENT_WRITE_EXT`: the extents of the draws captured since the last event belong at
+    /// `address` (the command processor has written the whole surface there meanwhile)
+    fn extents_event(&mut self, _bus: &mut dyn GpuBus, _address: u32) {}
+
+    /// The title is about to read the extents (an interrupt follows: D3D's predicated tiling
+    /// turns them into bin masks on the CPU while the GPU waits): the renderer finishes the
+    /// captured draws and writes their extents where `extents_event` named
+    fn write_extents(&mut self, _bus: &mut dyn GpuBus) {}
 
     /// The command processor has nothing more to do for now: results the title may poll for
     /// (`sample_count`) are completed and written.

@@ -11,6 +11,10 @@
 //! (`shader::PATCH_HARDWARE`) — the same grid points and (u, v) as the CPU's lists.
 //! Sources: Vulkan spec "Tessellation" (quads, equal spacing, the upper-left domain origin
 //! that makes the grid's counter-clockwise corners clockwise, `shader.rs`).
+//!
+//! Turnip renders any pass that contains these stages in system memory. `FREY_TESS_PASS=1`
+//! puts these draws in their own pass (`PassEnd::Tessellation` in `renderer`). Fable II
+//! interleaves them with ordinary draws, and that split did not shorten the frame.
 
 use ash::vk;
 

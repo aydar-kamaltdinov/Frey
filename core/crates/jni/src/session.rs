@@ -77,9 +77,11 @@ const BLACK_FRAMES_LISTED: usize = 32;
 const BLACK_GRID: usize = 16;
 const BLACK_LEVEL: u8 = 8;
 
-/// Window lines kept in the report (about two minutes at one report a second)
-/// 20 minutes of one-second lines: a whole run, so heat and throttling over time stay visible
+/// Window lines kept in the report (20 minutes of one-second lines: a whole run, so heat and
+/// throttling over time stay visible)
 const HISTORY_LINES: usize = 1200;
+/// Interval between lightweight per-second history samples recorded during `Session::run`.
+const HISTORY_INTERVAL: Duration = Duration::from_secs(1);
 
 fn load(path: &Path) -> Result<(Xex, Option<Arc<dyn Volume>>), String> {
     let error = |e: frey_formats::Error| e.to_string();
@@ -216,7 +218,75 @@ impl Session {
             }
         }
         self.running_time += started.elapsed();
+        self.record_history_if_due();
         self.stop.is_none()
+    }
+
+    /// Records a lightweight 1-second history snapshot without locking the command processor or
+    /// formatting the full Vulkan renderer report.
+    fn record_history_if_due(&mut self) {
+        let due = match &self.last_report {
+            None => true,
+            Some((_, time, _, _)) => self.running_time.saturating_sub(*time) >= HISTORY_INTERVAL,
+        };
+        if !due {
+            return;
+        }
+        let graphics = &self.system.kernel.graphics;
+        let threads: frey_gpu::fast_hash::FastMap<u32, u64> = self
+            .system
+            .thread_time
+            .iter()
+            .map(|(&thread, &(_, _, nanos))| (thread, nanos))
+            .collect();
+        if let Some((frames, time, previous, graphics_before)) = &self.last_report {
+            let window = self
+                .running_time
+                .saturating_sub(*time)
+                .as_secs_f64()
+                .max(1e-9);
+            let mut shares: Vec<(u32, f64)> = threads
+                .iter()
+                .map(|(&thread, &nanos)| {
+                    let before = previous.get(&thread).copied().unwrap_or(0);
+                    (thread, nanos.saturating_sub(before) as f64 / 1e9 / window)
+                })
+                .filter(|(_, share)| *share > 0.01)
+                .collect();
+            shares.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let listed: Vec<String> = shares
+                .iter()
+                .take(6)
+                .map(|(thread, share)| format!("t{thread} {:.0}%", share * 100.0))
+                .collect();
+            if self.history.len() == HISTORY_LINES {
+                self.history.pop_front();
+            }
+            let graphics_share = self
+                .system
+                .graphics_busy_nanos()
+                .saturating_sub(*graphics_before) as f64
+                / 1e9
+                / window;
+            // What the CPU thread did not spend running guest threads: idle waits, scheduling
+            let guest: f64 = shares.iter().map(|(_, share)| share).sum();
+            self.history.push_back(format!(
+                "{:>6.1} s: {:>5.1} frames/s; GPU commands+renderer {:.0}%; {}; CPU thread not in guest code {:.0}%; host time by guest thread (incl. renderer): {}; {}",
+                self.running_time.as_secs_f64(),
+                (graphics.frames() - frames) as f64 / window,
+                graphics_share * 100.0,
+                frey_gpu::freeze_journal::second(),
+                (1.0 - guest).max(0.0) * 100.0,
+                listed.join(", "),
+                self.heat.sample()
+            ));
+        }
+        self.last_report = Some((
+            graphics.frames(),
+            self.running_time,
+            threads,
+            self.system.graphics_busy_nanos(),
+        ));
     }
 
     fn show_new_frame(&mut self) {
@@ -474,54 +544,7 @@ impl Session {
                 )
             },
         ];
-        // Since the previous report: frames per second and where host time went by thread
-        let threads: frey_gpu::fast_hash::FastMap<u32, u64> = self
-            .system
-            .thread_time
-            .iter()
-            .map(|(&thread, &(_, _, nanos))| (thread, nanos))
-            .collect();
-        if let Some((frames, time, previous, graphics_before)) = &self.last_report {
-            let window = self
-                .running_time
-                .saturating_sub(*time)
-                .as_secs_f64()
-                .max(1e-9);
-            let mut shares: Vec<(u32, f64)> = threads
-                .iter()
-                .map(|(&thread, &nanos)| {
-                    let before = previous.get(&thread).copied().unwrap_or(0);
-                    (thread, nanos.saturating_sub(before) as f64 / 1e9 / window)
-                })
-                .filter(|(_, share)| *share > 0.01)
-                .collect();
-            shares.sort_by(|a, b| b.1.total_cmp(&a.1));
-            let listed: Vec<String> = shares
-                .iter()
-                .take(6)
-                .map(|(thread, share)| format!("t{thread} {:.0}%", share * 100.0))
-                .collect();
-            if self.history.len() == HISTORY_LINES {
-                self.history.pop_front();
-            }
-            let graphics_share = self
-                .system
-                .graphics_busy_nanos()
-                .saturating_sub(*graphics_before) as f64
-                / 1e9
-                / window;
-            // What the CPU thread did not spend running guest threads: idle waits, scheduling
-            let guest: f64 = shares.iter().map(|(_, share)| share).sum();
-            self.history.push_back(format!(
-                "{:>6.1} s: {:>5.1} frames/s; GPU commands+renderer {:.0}%; CPU thread not in guest code {:.0}%; host time by guest thread (incl. renderer): {}; {}",
-                self.running_time.as_secs_f64(),
-                (graphics.frames() - frames) as f64 / window,
-                graphics_share * 100.0,
-                (1.0 - guest).max(0.0) * 100.0,
-                listed.join(", "),
-                self.heat.sample()
-            ));
-        }
+        // Refresh the 1-second history window if due without duplicating work done in `run`
         let workers = &self.system.worker_time;
         let seconds = |counter: &std::sync::atomic::AtomicU64| {
             counter.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9
@@ -586,12 +609,7 @@ impl Session {
                 lines.push(frey_vulkan::stall::published_report());
             }
         }
-        self.last_report = Some((
-            graphics.frames(),
-            self.running_time,
-            threads,
-            self.system.graphics_busy_nanos(),
-        ));
+        self.record_history_if_due();
         lines.push("history (running time: frames/s, host time by guest thread):".into());
         lines.extend(self.history.iter().cloned());
         lines.extend(self.state_lines());

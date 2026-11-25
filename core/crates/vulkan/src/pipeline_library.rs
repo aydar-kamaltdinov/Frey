@@ -16,15 +16,98 @@
 //! Parts are built on whichever thread first needs them (a pipeline thread right after the
 //! translation, or the GPU thread at a link): others needing the same part wait for that build.
 
-use std::collections::HashMap;
+use frey_gpu::fast_hash::FastMap as HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use ash::vk;
 
-use crate::renderer::{color_attachments, color_format, PipelineKey, DEPTH_FORMAT};
+use crate::pipeline_pool::{Pending, PipelinePool, PoolStats};
+use crate::renderer::{color_attachments, PipelineKey, DEPTH_FORMAT};
 
-/// A part being built or built: the first thread to need it builds it, the others wait
+/// A fast-built non-shader part (vertex input or fragment output)
 type Part = Arc<OnceLock<Result<vk::Pipeline, vk::Result>>>;
+
+enum ShaderPartState {
+    Pending(Vec<Box<dyn FnOnce() + Send>>),
+    Ready(Result<vk::Pipeline, vk::Result>),
+}
+
+/// A shader library part with non-blocking completion waiters so linking never blocks
+/// a `frey-pipelines` worker thread while another thread compiles the vertex/pixel shader.
+pub(crate) struct ShaderPart {
+    started: AtomicBool,
+    state: Mutex<ShaderPartState>,
+}
+
+impl Default for ShaderPart {
+    fn default() -> Self {
+        Self {
+            started: AtomicBool::new(false),
+            state: Mutex::new(ShaderPartState::Pending(Vec::new())),
+        }
+    }
+}
+
+impl ShaderPart {
+    fn ensure_built(
+        self: &Arc<Self>,
+        pool: &PipelinePool,
+        build: impl FnOnce() -> Result<vk::Pipeline, vk::Result> + Send + 'static,
+        describe: String,
+    ) {
+        if self
+            .started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let part = self.clone();
+        let _ = pool.make(
+            move || {
+                let result = build();
+                part.finish(result);
+                result.map_err(|e| e.to_string())
+            },
+            describe,
+        );
+    }
+
+    fn finish(&self, result: Result<vk::Pipeline, vk::Result>) {
+        let waiters = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let prev = std::mem::replace(&mut *state, ShaderPartState::Ready(result));
+            match prev {
+                ShaderPartState::Pending(waiters) => waiters,
+                ShaderPartState::Ready(_) => Vec::new(),
+            }
+        };
+        for waiter in waiters {
+            waiter();
+        }
+    }
+
+    /// Registers `waiter` to run when the part finishes, or returns `true` if already ready.
+    fn register_waiter(&self, waiter: impl FnOnce() + Send + 'static) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        match &mut *state {
+            ShaderPartState::Ready(_) => true,
+            ShaderPartState::Pending(waiters) => {
+                waiters.push(Box::new(waiter));
+                false
+            }
+        }
+    }
+
+    fn get_ready(&self) -> Option<Result<vk::Pipeline, vk::Result>> {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        match &*state {
+            ShaderPartState::Ready(result) => Some(*result),
+            ShaderPartState::Pending(_) => None,
+        }
+    }
+}
 
 /// The dynamic states each part declares (each those of its own stage); together the same as
 /// a whole pipeline's (`build_pipeline_from`)
@@ -61,12 +144,12 @@ pub(crate) struct Libraries {
     eds3: crate::dynamic_state::Eds3Caps,
     vertex_inputs: Mutex<HashMap<i32, Part>>,
     /// By vertex shader key and depth clamping
-    vertex_shaders: Mutex<HashMap<(u64, bool), Part>>,
+    vertex_shaders: Mutex<HashMap<(u64, bool), Arc<ShaderPart>>>,
     /// Hardware tessellation's fixed stages: the pre-rasterization part of a tessellated
     /// patch shader holds them with the title's shader as evaluation stage (`crate::tessellation`)
     patch_stages: Option<crate::tessellation::PatchStages>,
-    /// By pixel shader key, alpha-to-coverage, and MSAA sample count
-    fragment_shaders: Mutex<HashMap<(u64, bool, u32), Part>>,
+    /// By pixel shader key, alpha-to-coverage, MSAA sample count
+    fragment_shaders: Mutex<HashMap<(u64, bool, u32), Arc<ShaderPart>>>,
     outputs: Mutex<HashMap<OutputKey, Part>>,
     /// Links made and their time; parts a link found ready or had to build or wait for
     stats: Mutex<LinkStats>,
@@ -116,9 +199,11 @@ struct LinkStats {
 /// A part a link got in less than this was ready; longer, it was built or waited for
 const READY_NANOS: u64 = 200_000;
 
-/// Flags of every part: a library, keeping what an optimized link would need
+/// Flags of every part: a library. Not RETAIN_LINK_TIME_OPTIMIZATION_INFO: nothing links
+/// optimized (fast links only), and keeping it cost the driver 4% of every part's build
+/// (Turnip, 138 Fable II parts on the phone)
 fn part_flags() -> vk::PipelineCreateFlags {
-    vk::PipelineCreateFlags::LIBRARY_KHR | vk::PipelineCreateFlags::RETAIN_LINK_TIME_OPTIMIZATION_INFO_EXT
+    vk::PipelineCreateFlags::LIBRARY_KHR
 }
 
 impl Libraries {
@@ -248,47 +333,86 @@ impl Libraries {
     /// `tessellated`: the module is a patch shader's evaluation stage (`crate::tessellation`),
     /// the part holds the fixed vertex and control stages too (shader keys of tessellated and
     /// plain variants differ: their control constants do)
-    pub(crate) fn vertex_shader(&self, key: u64, module: vk::ShaderModule, clip_disabled: bool, tessellated: bool) -> Result<vk::Pipeline, vk::Result> {
-        let clamp = !self.eds3.depth_clamp && clip_disabled && self.depth_clamp;
-        Self::part(&self.vertex_shaders, (key, clamp), || {
-            let stage_info = |stage, module| vk::PipelineShaderStageCreateInfo::default().stage(stage).module(module).name(c"main");
-            let patch_stages = self.patch_stages.filter(|_| tessellated);
-            let stage: Vec<vk::PipelineShaderStageCreateInfo> = match patch_stages {
-                Some(fixed) => vec![
+    fn build_vertex_shader(&self, key: u64, module: vk::ShaderModule, clamp: bool, tessellated: bool) -> Result<vk::Pipeline, vk::Result> {
+        let stage_info = |stage, module| vk::PipelineShaderStageCreateInfo::default().stage(stage).module(module).name(c"main");
+        let patch_stages = self.patch_stages.filter(|_| tessellated);
+        let (stage_buf, stage_len) = match patch_stages {
+            Some(fixed) => (
+                [
                     stage_info(vk::ShaderStageFlags::VERTEX, fixed.vertex),
                     stage_info(vk::ShaderStageFlags::TESSELLATION_CONTROL, fixed.control),
                     stage_info(vk::ShaderStageFlags::TESSELLATION_EVALUATION, module),
                 ],
-                None => vec![stage_info(vk::ShaderStageFlags::VERTEX, module)],
-            };
-            let tessellation_state =
-                vk::PipelineTessellationStateCreateInfo::default().patch_control_points(crate::tessellation::CONTROL_POINTS);
-            let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
-            let raster = vk::PipelineRasterizationStateCreateInfo::default()
-                .polygon_mode(vk::PolygonMode::FILL)
-                .depth_clamp_enable(clamp)
-                .depth_bias_enable(true)
-                .line_width(1.0);
-            let mut states = PRE_RASTER_DYNAMIC.to_vec();
-            if self.eds3.depth_clamp {
-                states.push(vk::DynamicState::DEPTH_CLAMP_ENABLE_EXT);
-            }
-            let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
-            let mut rendering = vk::PipelineRenderingCreateInfo::default();
-            let mut library = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
-                .flags(vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS);
-            let info = vk::GraphicsPipelineCreateInfo::default()
-                .flags(part_flags())
-                .stages(&stage)
-                .viewport_state(&viewport)
-                .rasterization_state(&raster)
-                .dynamic_state(&dynamic)
-                .layout(self.layout)
-                .push_next(&mut rendering)
-                .push_next(&mut library);
-            let info = if patch_stages.is_some() { info.tessellation_state(&tessellation_state) } else { info };
-            self.create_shader_part(info, false, key)
-        })
+                3,
+            ),
+            None => (
+                [
+                    stage_info(vk::ShaderStageFlags::VERTEX, module),
+                    vk::PipelineShaderStageCreateInfo::default(),
+                    vk::PipelineShaderStageCreateInfo::default(),
+                ],
+                1,
+            ),
+        };
+        let stage = &stage_buf[..stage_len];
+        let tessellation_state =
+            vk::PipelineTessellationStateCreateInfo::default().patch_control_points(crate::tessellation::CONTROL_POINTS);
+        let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+        let raster = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .depth_clamp_enable(clamp)
+            .depth_bias_enable(true)
+            .line_width(1.0);
+        let mut states_buf = [vk::DynamicState::VIEWPORT; PRE_RASTER_DYNAMIC.len() + 1];
+        states_buf[..PRE_RASTER_DYNAMIC.len()].copy_from_slice(&PRE_RASTER_DYNAMIC);
+        let mut states_len = PRE_RASTER_DYNAMIC.len();
+        if self.eds3.depth_clamp {
+            states_buf[states_len] = vk::DynamicState::DEPTH_CLAMP_ENABLE_EXT;
+            states_len += 1;
+        }
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states_buf[..states_len]);
+        let mut rendering = vk::PipelineRenderingCreateInfo::default();
+        let mut library = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
+            .flags(vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS);
+        let info = vk::GraphicsPipelineCreateInfo::default()
+            .flags(part_flags())
+            .stages(&stage)
+            .viewport_state(&viewport)
+            .rasterization_state(&raster)
+            .dynamic_state(&dynamic)
+            .layout(self.layout)
+            .push_next(&mut rendering)
+            .push_next(&mut library);
+        let info = if patch_stages.is_some() { info.tessellation_state(&tessellation_state) } else { info };
+        self.create_shader_part(info, false, key)
+    }
+
+    fn vertex_part_slot(&self, key: u64, clamp: bool) -> Arc<ShaderPart> {
+        self.vertex_shaders
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry((key, clamp))
+            .or_default()
+            .clone()
+    }
+
+    pub(crate) fn prebuild_vertex_shader(
+        self: &Arc<Self>,
+        pool: &PipelinePool,
+        key: u64,
+        module: vk::ShaderModule,
+        clip_disabled: bool,
+        tessellated: bool,
+    ) -> Arc<ShaderPart> {
+        let clamp = !self.eds3.depth_clamp && clip_disabled && self.depth_clamp;
+        let slot = self.vertex_part_slot(key, clamp);
+        let libs = self.clone();
+        slot.ensure_built(
+            pool,
+            move || libs.build_vertex_shader(key, module, clamp, tessellated),
+            format!("vertex part {key:016x}"),
+        );
+        slot
     }
 
     fn multisample(alpha_to_coverage: bool, samples: u32) -> vk::PipelineMultisampleStateCreateInfo<'static> {
@@ -297,53 +421,89 @@ impl Libraries {
             .alpha_to_coverage_enable(alpha_to_coverage)
     }
 
-    /// The pixel shader's part (`module` must live through the call)
-    pub(crate) fn fragment_shader(&self, key: u64, module: vk::ShaderModule, alpha_to_coverage: bool, samples: u32) -> Result<vk::Pipeline, vk::Result> {
+    fn build_fragment_shader(
+        &self,
+        key: u64,
+        module: vk::ShaderModule,
+        a2c: bool,
+        samples: u32,
+    ) -> Result<vk::Pipeline, vk::Result> {
+        let stage = [vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(module)
+            .name(c"main")];
+        let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default();
+        let multisample = Self::multisample(a2c, samples);
+        let mut states_buf = [vk::DynamicState::DEPTH_TEST_ENABLE; FRAGMENT_DYNAMIC.len() + 1];
+        states_buf[..FRAGMENT_DYNAMIC.len()].copy_from_slice(&FRAGMENT_DYNAMIC);
+        let mut states_len = FRAGMENT_DYNAMIC.len();
+        if self.eds3.alpha_to_coverage {
+            states_buf[states_len] = vk::DynamicState::ALPHA_TO_COVERAGE_ENABLE_EXT;
+            states_len += 1;
+        }
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states_buf[..states_len]);
+        let mut rendering = vk::PipelineRenderingCreateInfo::default();
+        let mut library = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
+            .flags(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_SHADER);
+        self.create_shader_part(
+            vk::GraphicsPipelineCreateInfo::default()
+                .flags(part_flags())
+                .stages(&stage)
+                .depth_stencil_state(&depth_stencil)
+                .multisample_state(&multisample)
+                .dynamic_state(&dynamic)
+                .layout(self.layout)
+                .push_next(&mut rendering)
+                .push_next(&mut library),
+            true,
+            key,
+        )
+    }
+
+    fn fragment_part_slot(&self, key: u64, a2c: bool, samples: u32) -> Arc<ShaderPart> {
+        self.fragment_shaders
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry((key, a2c, samples))
+            .or_default()
+            .clone()
+    }
+
+    pub(crate) fn prebuild_fragment_shader(
+        self: &Arc<Self>,
+        pool: &PipelinePool,
+        key: u64,
+        module: vk::ShaderModule,
+        alpha_to_coverage: bool,
+        samples: u32,
+    ) -> Arc<ShaderPart> {
         let a2c = !self.eds3.alpha_to_coverage && alpha_to_coverage;
         let samples = samples.max(1);
-        Self::part(&self.fragment_shaders, (key, a2c, samples), || {
-            let stage = [vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::FRAGMENT)
-                .module(module)
-                .name(c"main")];
-            let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default();
-            let multisample = Self::multisample(a2c, samples);
-            let mut states = FRAGMENT_DYNAMIC.to_vec();
-            if self.eds3.alpha_to_coverage {
-                states.push(vk::DynamicState::ALPHA_TO_COVERAGE_ENABLE_EXT);
-            }
-            let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
-            let mut rendering = vk::PipelineRenderingCreateInfo::default();
-            let mut library = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
-                .flags(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_SHADER);
-            self.create_shader_part(
-                vk::GraphicsPipelineCreateInfo::default()
-                    .flags(part_flags())
-                    .stages(&stage)
-                    .depth_stencil_state(&depth_stencil)
-                    .multisample_state(&multisample)
-                    .dynamic_state(&dynamic)
-                    .layout(self.layout)
-                    .push_next(&mut rendering)
-                    .push_next(&mut library),
-                true,
-                key,
-            )
-        })
+        let slot = self.fragment_part_slot(key, a2c, samples);
+        let libs = self.clone();
+        slot.ensure_built(
+            pool,
+            move || libs.build_fragment_shader(key, module, a2c, samples),
+            format!("pixel part {key:016x}"),
+        );
+        slot
     }
 
     fn output(&self, key: &PipelineKey) -> Result<vk::Pipeline, String> {
         let a2c = !self.eds3.alpha_to_coverage && key.alpha_to_coverage;
         let samples = key.samples.max(1);
         let map_key = (key.blend, key.color_mask, key.targets, key.formats, a2c, samples);
-        let attachments = color_attachments(key)?;
+        // Fast path: avoid computing and allocating color_attachments on cache hits.
+        if let Some(existing) = self.outputs.lock().unwrap_or_else(|p| p.into_inner()).get(&map_key).cloned() {
+            if let Some(&result) = existing.get() {
+                return result.map_err(|e| e.to_string());
+            }
+        }
+        let attachments = color_attachments(key, self.eds3.color_slots(key.targets))?;
         Self::part(&self.outputs, map_key, || {
             let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
             let multisample = Self::multisample(a2c, samples);
-            let formats: Vec<vk::Format> = key.formats[..key.targets as usize]
-                .iter()
-                .map(|&format| color_format(format).unwrap_or(vk::Format::R8G8B8A8_UNORM))
-                .collect();
+            let formats = crate::renderer::color_formats(key, self.eds3.color_slots(key.targets));
             let mut rendering = vk::PipelineRenderingCreateInfo::default()
                 .color_attachment_formats(&formats)
                 .depth_attachment_format(DEPTH_FORMAT)
@@ -373,40 +533,125 @@ impl Libraries {
         .map_err(|e| e.to_string())
     }
 
-    /// The draw's pipeline linked from its parts (built first where missing): the fast link a
-    /// draw can wait for
-    pub(crate) fn link(
+    /// Links a pipeline once both `vertex_part` and `pixel_part` are ready.
+    fn link_ready(
         &self,
         key: &PipelineKey,
+        topology: vk::PrimitiveTopology,
+        vertex_part: &ShaderPart,
+        pixel_part: &ShaderPart,
+        waited_nanos: u64,
+        had_wait: bool,
+    ) -> (Result<vk::Pipeline, String>, u64) {
+        let began = std::time::Instant::now();
+        let result = (|| -> Result<vk::Pipeline, String> {
+            let vertex_input = self.vertex_input(topology).map_err(|e| e.to_string())?;
+            let v = vertex_part
+                .get_ready()
+                .expect("vertex part ready")
+                .map_err(|e| e.to_string())?;
+            let p = pixel_part
+                .get_ready()
+                .expect("pixel part ready")
+                .map_err(|e| e.to_string())?;
+            let output = self.output(key)?;
+            let libraries = [vertex_input, v, p, output];
+            let mut library_info = vk::PipelineLibraryCreateInfoKHR::default().libraries(&libraries);
+            self.create(
+                vk::GraphicsPipelineCreateInfo::default()
+                    .layout(self.layout)
+                    .push_next(&mut library_info),
+            )
+            .map_err(|e| e.to_string())
+        })();
+        let link_nanos = began.elapsed().as_nanos() as u64;
+        let mut stats = self.stats.lock().unwrap_or_else(|p| p.into_inner());
+        stats.links += 1;
+        stats.link_nanos += link_nanos;
+        stats.longest_link = stats.longest_link.max(link_nanos);
+        if !had_wait || waited_nanos < READY_NANOS {
+            stats.shader_parts_ready += 1;
+        } else {
+            stats.shader_parts_missed += 1;
+            stats.missed_nanos += waited_nanos;
+        }
+        (result, link_nanos)
+    }
+
+    /// Non-blocking dependency-driven link: ensures both shader parts are compiling on `pool`,
+    /// and runs the fast link immediately when the last unready part completes (or inline if
+    /// both parts are already ready), so no `frey-pipelines` worker thread ever blocks waiting
+    /// on another shader part.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn link_async(
+        self: &Arc<Self>,
+        pool: &PipelinePool,
+        key: PipelineKey,
         topology: vk::PrimitiveTopology,
         vertex: vk::ShaderModule,
         pixel: vk::ShaderModule,
         tessellated: bool,
-    ) -> Result<vk::Pipeline, String> {
-        let began = std::time::Instant::now();
-        let vertex_input = self.vertex_input(topology).map_err(|e| e.to_string())?;
-        let shaders_began = std::time::Instant::now();
-        let vertex_part = self.vertex_shader(key.vertex, vertex, key.clip_disabled, tessellated).map_err(|e| e.to_string())?;
-        let pixel_part = self.fragment_shader(key.pixel, pixel, key.alpha_to_coverage, key.samples).map_err(|e| e.to_string())?;
-        let shader_nanos = shaders_began.elapsed().as_nanos() as u64;
-        let output = self.output(key)?;
-        let libraries = [vertex_input, vertex_part, pixel_part, output];
-        let mut library_info = vk::PipelineLibraryCreateInfoKHR::default().libraries(&libraries);
-        let linked = self
-            .create(vk::GraphicsPipelineCreateInfo::default().layout(self.layout).push_next(&mut library_info))
-            .map_err(|e| e.to_string());
-        let nanos = began.elapsed().as_nanos() as u64;
-        let mut stats = self.stats.lock().unwrap_or_else(|p| p.into_inner());
-        stats.links += 1;
-        stats.link_nanos += nanos;
-        stats.longest_link = stats.longest_link.max(nanos);
-        if shader_nanos < READY_NANOS {
-            stats.shader_parts_ready += 1;
-        } else {
-            stats.shader_parts_missed += 1;
-            stats.missed_nanos += shader_nanos;
+        describe: String,
+    ) -> Arc<Pending> {
+        let requested_at = std::time::Instant::now();
+        let v_part = self.prebuild_vertex_shader(pool, key.vertex, vertex, key.clip_disabled, tessellated);
+        let p_part = self.prebuild_fragment_shader(pool, key.pixel, pixel, key.alpha_to_coverage, key.samples);
+        let pending = Arc::new(Pending::default());
+        struct LinkTask {
+            remaining: AtomicUsize,
+            had_wait: AtomicBool,
+            libraries: Arc<Libraries>,
+            key: PipelineKey,
+            topology: vk::PrimitiveTopology,
+            v_part: Arc<ShaderPart>,
+            p_part: Arc<ShaderPart>,
+            pending: Arc<Pending>,
+            pool_stats: PoolStats,
+            describe: String,
+            requested_at: std::time::Instant,
         }
-        linked
+        impl LinkTask {
+            fn release(&self) {
+                if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let waited_nanos = self.requested_at.elapsed().as_nanos() as u64;
+                    let had_wait = self.had_wait.load(Ordering::Acquire);
+                    let (result, link_nanos) = self.libraries.link_ready(
+                        &self.key,
+                        self.topology,
+                        &self.v_part,
+                        &self.p_part,
+                        waited_nanos,
+                        had_wait,
+                    );
+                    self.pending.set(result);
+                    self.pool_stats.record(link_nanos, self.describe.clone());
+                }
+            }
+        }
+        let task = Arc::new(LinkTask {
+            remaining: AtomicUsize::new(1),
+            had_wait: AtomicBool::new(false),
+            libraries: self.clone(),
+            key,
+            topology,
+            v_part: v_part.clone(),
+            p_part: p_part.clone(),
+            pending: pending.clone(),
+            pool_stats: pool.stats_handle(),
+            describe,
+            requested_at,
+        });
+        for part in [&v_part, &p_part] {
+            task.remaining.fetch_add(1, Ordering::Relaxed);
+            let t = task.clone();
+            if part.register_waiter(move || t.release()) {
+                task.remaining.fetch_sub(1, Ordering::AcqRel);
+            } else {
+                task.had_wait.store(true, Ordering::Release);
+            }
+        }
+        task.release();
+        pending
     }
 
     /// Links and their parts, for the report
@@ -488,13 +733,20 @@ impl Libraries {
     pub(crate) fn destroy(&self) {
         let mut parts: Vec<Part> = Vec::new();
         parts.extend(self.vertex_inputs.lock().unwrap_or_else(|p| p.into_inner()).drain().map(|(_, p)| p));
-        parts.extend(self.vertex_shaders.lock().unwrap_or_else(|p| p.into_inner()).drain().map(|(_, p)| p));
-        parts.extend(self.fragment_shaders.lock().unwrap_or_else(|p| p.into_inner()).drain().map(|(_, p)| p));
         parts.extend(self.outputs.lock().unwrap_or_else(|p| p.into_inner()).drain().map(|(_, p)| p));
         for part in parts {
             if let Some(Ok(pipeline)) = part.get() {
                 // SAFETY: nothing uses the parts any more; linked pipelines do not need them
                 unsafe { self.device.destroy_pipeline(*pipeline, None) };
+            }
+        }
+        let mut shader_parts: Vec<Arc<ShaderPart>> = Vec::new();
+        shader_parts.extend(self.vertex_shaders.lock().unwrap_or_else(|p| p.into_inner()).drain().map(|(_, p)| p));
+        shader_parts.extend(self.fragment_shaders.lock().unwrap_or_else(|p| p.into_inner()).drain().map(|(_, p)| p));
+        for part in shader_parts {
+            if let Some(Ok(pipeline)) = part.get_ready() {
+                // SAFETY: nothing uses the parts any more; linked pipelines do not need them
+                unsafe { self.device.destroy_pipeline(pipeline, None) };
             }
         }
     }

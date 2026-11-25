@@ -74,8 +74,11 @@ import kotlinx.coroutines.withContext
 /** Real time per NativeCore.runSession: leaving the screen waits at most this long. */
 private const val RUN_MILLIS = 250L
 
-/** Runs between refreshes of the overlay and report file. */
-private const val REPORT_REFRESH_RUNS = 4
+/** Runs between refreshes of the on-screen report overlay when visible (~1 s). */
+private const val REPORT_OVERLAY_RUNS = 4
+
+/** Runs between background checkpoints of report.txt to disk when the overlay is hidden (~30 s). */
+private const val REPORT_SAVE_RUNS = 120
 
 /** The console's screen: 1280x720. */
 private const val SCREEN_ASPECT_RATIO = 16f / 9f
@@ -85,6 +88,10 @@ private const val FPS_WINDOW_NANOS = 1_000_000_000L
 
 /** Translucency of what lies over the game frame. */
 private const val OVERLAY_ALPHA = 0.6f
+
+/** The swapchain buffer size: the Xbox 360's 720p scanout, scaled to the screen by the compositor */
+private const val SCANOUT_WIDTH = 1280
+private const val SCANOUT_HEIGHT = 720
 
 /** The session's report, in the app's external files directory (reachable by `adb pull`). */
 private const val REPORT_FILE = "report.txt"
@@ -131,6 +138,7 @@ fun RunScreen(path: String, onBack: () -> Unit) {
     val settings = remember { AppSettings(context.applicationContext) }
     val showFps = remember { settings.showFps }
     var showLog by remember { mutableStateOf(settings.showReport) }
+    val showLogAtomic = remember { java.util.concurrent.atomic.AtomicBoolean(settings.showReport) }
     val controller = remember { ControllerState() }
     var showTouchControls by remember { mutableStateOf(!GamepadInput.hasGamepad()) }
     val focus = remember { FocusRequester() }
@@ -170,17 +178,33 @@ fun RunScreen(path: String, onBack: () -> Unit) {
             try {
                 withContext(Dispatchers.Main) { session = handle }
                 var runs = 0
-                while (coroutineContext.isActive) {
-                    val running = NativeCore.runSession(handle, RUN_MILLIS)
-                    runs++
-                    if (running && runs % REPORT_REFRESH_RUNS != 0) continue
-                    val text = NativeCore.sessionReport(handle)
-                    runCatching { reportFile.writeText(text) }
-                    withContext(Dispatchers.Main) {
-                        report = text
-                        if (!running) failed = true
+                val reportWriter = Executors.newSingleThreadExecutor { Thread(it, "frey-report-io") }
+                try {
+                    while (coroutineContext.isActive) {
+                        val running = NativeCore.runSession(handle, RUN_MILLIS)
+                        runs++
+                        val overlayVisible = showLogAtomic.get()
+                        val needOverlay = overlayVisible && runs % REPORT_OVERLAY_RUNS == 0
+                        val needCheckpoint = runs % REPORT_SAVE_RUNS == 0
+                        if (running && !needOverlay && !needCheckpoint) continue
+                        val text = NativeCore.sessionReport(handle)
+                        if (!running) {
+                            runCatching { reportFile.writeText(text) }
+                            withContext(Dispatchers.Main) {
+                                report = text
+                                failed = true
+                            }
+                            break
+                        }
+                        if (needCheckpoint) {
+                            reportWriter.execute { runCatching { reportFile.writeText(text) } }
+                        }
+                        if (needOverlay) {
+                            withContext(Dispatchers.Main) { report = text }
+                        }
                     }
-                    if (!running) break
+                } finally {
+                    reportWriter.shutdown()
                 }
             } finally {
                 withContext(Dispatchers.Main + kotlinx.coroutines.NonCancellable) { session = 0L }
@@ -282,6 +306,10 @@ fun RunScreen(path: String, onBack: () -> Unit) {
                 modifier = Modifier.aspectRatio(SCREEN_ASPECT_RATIO),
                 factory = { viewContext ->
                     SurfaceView(viewContext).apply {
+                        // The console's 1280x720 output size: the display hardware scales the
+                        // buffer to the view, so the GPU no longer stretches every frame to
+                        // 1920x1080 in its blit
+                        holder.setFixedSize(SCANOUT_WIDTH, SCANOUT_HEIGHT)
                         holder.addCallback(object : SurfaceHolder.Callback {
                             override fun surfaceCreated(holder: SurfaceHolder) {
                                 surface = holder.surface
@@ -341,7 +369,11 @@ fun RunScreen(path: String, onBack: () -> Unit) {
         RunMenu(
             onBack = { confirmClose = true },
             onToggleControls = { showTouchControls = !showTouchControls },
-            onToggleLog = { showLog = !showLog },
+            onToggleLog = {
+                val next = !showLog
+                showLog = next
+                showLogAtomic.set(next)
+            },
             modifier = Modifier.align(Alignment.TopEnd).padding(8.dp),
         )
     }

@@ -51,6 +51,20 @@ pub fn reset() {
 }
 
 /// Seconds on the journal's clock (from `reset` or its first use)
+/// The renderer's summary of the last second (where its thread's time went a frame, its own
+/// GPU work), read into the session report's history line
+static SECOND: Mutex<String> = Mutex::new(String::new());
+
+/// Sets the renderer's summary of the last second
+pub fn set_second(line: String) {
+    *SECOND.lock().unwrap_or_else(|p| p.into_inner()) = line;
+}
+
+/// The renderer's summary of the last second (empty before the first)
+pub fn second() -> String {
+    SECOND.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
 pub fn seconds() -> f64 {
     let mut journal = journal();
     let epoch = *journal.epoch.get_or_insert_with(Instant::now);

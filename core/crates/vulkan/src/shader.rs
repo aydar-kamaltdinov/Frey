@@ -648,6 +648,12 @@ fn emit_clauses(
 ) -> Result<(), String> {
     let mut index = start;
     while index < end {
+        // A jump back to this clause from a later one (inside this range) closes a loop
+        if let Some(back) = backward_jump_to(cfs, index, end) {
+            emit_jump_loop(builder, cfs, slots, index, back, control)?;
+            index = back + 1;
+            continue;
+        }
         let clause = cfs[index];
         let opcode = clause.opcode();
         let notes = &mut builder.notes;
@@ -765,9 +771,11 @@ fn emit_clauses(
             CfOpcode::CondJmp => {
                 let target = clause.jump_address() as usize;
                 // The target alone tells a backward jump: the direction bit is set on forward
-                // jumps too (Mesa's a2xx compiler sets it when the target lies ahead)
+                // jumps too (Mesa's a2xx compiler sets it when the target lies ahead). Backward
+                // jumps are loops (`emit_jump_loop`); one reaching here crosses another loop's
+                // bounds or jumps to itself
                 if target <= index {
-                    return Err(format!("jump {index} -> {target} (backward)"));
+                    return Err(format!("jump {index} -> {target} (backward, not a nested loop)"));
                 }
                 builder.unless_skipped(index, |builder| {
                     if clause.force_call() {
@@ -881,6 +889,127 @@ fn emit_clauses(
             other => return Err(format!("control flow {other:?}")),
         }
         index += 1;
+    }
+    Ok(())
+}
+
+/// The last clause in `start + 1..end` that jumps back to clause `start`: the end of the loop
+/// `start..=back` (the outermost one when several jump there)
+fn backward_jump_to(cfs: &[Cf], start: usize, end: usize) -> Option<usize> {
+    (start + 1..end).rev().find(|&index| {
+        cfs[index].opcode() == CfOpcode::CondJmp && cfs[index].jump_address() as usize == start
+    })
+}
+
+/// A loop made of a jump back: clauses `start..back` are its body and clause `back` jumps to
+/// `start` while its condition holds. Fallout: New Vegas's lighting shaders loop over the
+/// lights so: a forward jump past the loop when there is none, then the body, which counts
+/// the lights in a register, and a predicated jump back (`PRED_SETE` of "more lights" against
+/// the count, jump where the predicate is false). Emitted as a SPIR-V loop.
+///
+/// Each lane keeps a flag "this lane goes round again" and the body runs under it as a lane
+/// mask (`when_active`): a lane done with the loop writes nothing more. In a pixel shader the
+/// loop goes round while any lane of the 2×2 quad wants to, so the four lanes always run it
+/// together, as the console's quads do: the body samples textures at implicit LODs, whose
+/// derivatives Vulkan leaves undefined where lanes of a quad part ways. Per lane, the same
+/// replayed frame came out different every time (Fallout's lighting pass on a face showed the
+/// back of the head through it, see-through trousers). The quad's "any" comes from fine
+/// derivatives of the 0/1 flag, taken where all four lanes are: the body has no branches (its
+/// predicates and jumps are lane masks too).
+///
+/// `skip` carries the rest, as for forward jumps: a lane that jumped past the loop's end skips
+/// every clause of the body and the jump back, so it leaves the loop; a lane that jumped into
+/// the body starts there; taking the jump back resumes at `start` (a forward jump inside the
+/// body would otherwise go on skipping the clauses before its target).
+fn emit_jump_loop(
+    builder: &mut Builder,
+    cfs: &[Cf],
+    slots: &[Slot],
+    start: usize,
+    back: usize,
+    control: &ControlConstants,
+) -> Result<(), String> {
+    if builder.active.is_some() || builder.branch_depth > 0 {
+        return Err(format!("jump loop {start}..={back} inside a selection"));
+    }
+    if predicate_branches() {
+        return Err(format!("jump loop {start}..={back} with FREY_PREDICATE_BRANCHES"));
+    }
+    let jump = cfs[back];
+    if builder.loop_depth == 0 {
+        builder.flush_registers_to_array();
+        builder.written_in_loop = 0;
+    }
+    builder.loop_depth += 1;
+    // Lanes come in with any `skip` and leave with any: no clause of the body or after it is
+    // known to run without the check
+    builder.skip_known = SkipKnown::AtMost(SKIP_ALL);
+    let boolean = builder.boolean;
+    let lane = builder.m.id();
+    builder.jump_loop_lanes.push(lane);
+    let all = builder.m.bool_constant(true);
+    builder.code(op::STORE, &[lane, all]);
+    let (header, body, cont, merge) =
+        (builder.m.id(), builder.m.id(), builder.m.id(), builder.m.id());
+    builder.code(op::BRANCH, &[header]);
+    builder.label(header);
+    builder.code(op::LOOP_MERGE, &[merge, cont, value::LOOP_CONTROL_DONT_UNROLL]);
+    builder.code(op::BRANCH, &[body]);
+    builder.label(body);
+    let running = builder.compute(op::LOAD, boolean, &[lane]);
+    builder.when_active(running, |builder| {
+        emit_clauses(builder, cfs, slots, start, back, control)
+    })?;
+    builder.skip_known = SkipKnown::AtMost(SKIP_ALL);
+    // The jump back, per lane: where the lane still runs, clause `back` is not skipped and
+    // its condition holds
+    let skip = builder.load_skip();
+    let here = builder.m.int_constant(back as i32);
+    let reached = builder.compute(op::S_LESS_THAN_EQUAL, boolean, &[skip, here]);
+    let reached = builder.compute(op::LOGICAL_AND, boolean, &[reached, running]);
+    let again = if jump.force_call() {
+        reached
+    } else if jump.predicated_jump() {
+        let predicate = builder.load_predicate();
+        let wanted = if jump.condition() {
+            predicate
+        } else {
+            builder.compute(op::LOGICAL_NOT, boolean, &[predicate])
+        };
+        builder.compute(op::LOGICAL_AND, boolean, &[reached, wanted])
+    } else if control.bool(jump.bool_address()) == jump.condition() {
+        reached
+    } else {
+        builder.m.bool_constant(false)
+    };
+    let int = builder.int;
+    let resume = builder.m.int_constant(start as i32);
+    let next_skip = builder.compute(op::SELECT, int, &[again, resume, skip]);
+    builder.store_skip(next_skip);
+    builder.code(op::STORE, &[lane, again]);
+    // Round again while any lane of the quad does (pixel shaders), or this lane does
+    let repeat = if builder.stage == Stage::Pixel {
+        builder.m.enable_derivative_control();
+        let float = builder.float;
+        let (one, zero) = (builder.fconst(1.0), builder.fconst(0.0));
+        let flag = builder.compute(op::SELECT, float, &[again, one, zero]);
+        let across = builder.compute(op::DPDX_FINE, float, &[flag]);
+        let across = builder.glsl(float, glsl::F_ABS, &[across]);
+        let row = builder.compute(op::F_ADD, float, &[flag, across]);
+        let down = builder.compute(op::DPDY_FINE, float, &[row]);
+        let down = builder.glsl(float, glsl::F_ABS, &[down]);
+        let quad = builder.compute(op::F_ADD, float, &[row, down]);
+        builder.compute(op::F_ORD_GREATER_THAN, boolean, &[quad, zero])
+    } else {
+        again
+    };
+    builder.code(op::BRANCH, &[cont]);
+    builder.label(cont);
+    builder.code(op::BRANCH_CONDITIONAL, &[repeat, header, merge]);
+    builder.label(merge);
+    builder.loop_depth -= 1;
+    if builder.loop_depth == 0 {
+        builder.reload_written_registers();
     }
     Ok(())
 }
@@ -1034,6 +1163,10 @@ struct Builder {
     written_in_loop: u64,
     /// Function-scope `int` loop counter variables declared at the top of `main`
     loop_counters: Vec<Id>,
+    /// Per-lane "goes round again" flags of the loops made of jumps back (`emit_jump_loop`),
+    /// function variables declared at the top of `main`; with any, the state registers live in
+    /// variables, as with `loop_counters`
+    jump_loop_lanes: Vec<Id>,
     /// SSA values of the 5 scalar state registers when `loop_depth == 0`
     predicate_val: Id,
     previous_val: Id,
@@ -1171,6 +1304,7 @@ impl Builder {
             loop_depth: 0,
             written_in_loop: 0,
             loop_counters: Vec::new(),
+            jump_loop_lanes: Vec::new(),
             predicate_val,
             previous_val,
             address_val,
@@ -3659,7 +3793,8 @@ impl Builder {
         let entry = std::mem::take(&mut self.entry);
         let entry_label = self.entry_label;
         let loop_counters = std::mem::take(&mut self.loop_counters);
-        let has_loops = !loop_counters.is_empty();
+        let jump_loop_lanes = std::mem::take(&mut self.jump_loop_lanes);
+        let has_loops = !loop_counters.is_empty() || !jump_loop_lanes.is_empty();
         let needs_raw_position = self.stage == Stage::Vertex;
         let needs_raw_point_size = self.writes_point_size || self.frag_depth.is_some();
         let needs_show_snapshot = self.show_snapshot_taken;
@@ -3716,6 +3851,9 @@ impl Builder {
                 &[int_pointer, counter, value::STORAGE_FUNCTION],
             );
         }
+        for lane in jump_loop_lanes {
+            m.code(op::VARIABLE, &[bool_pointer, lane, value::STORAGE_FUNCTION]);
+        }
         let mut function = prologue;
         function.extend(entry);
         function.extend(body);
@@ -3760,7 +3898,7 @@ impl Builder {
 
     /// Registers start at 0; VS R0.x = vertex index, PS R(n) = interpolant n; position (0,0,0,1).
     fn prologue(&mut self, zero: Id, one: Id) {
-        let has_loops = !self.loop_counters.is_empty();
+        let has_loops = !self.loop_counters.is_empty() || !self.jump_loop_lanes.is_empty();
         if has_loops {
             let false_value = self.m.bool_constant(false);
             self.code(op::STORE, &[self.predicate, false_value]);
@@ -4686,7 +4824,7 @@ mod tests {
             } else {
                 Stage::Vertex
             };
-            match translate(&words, stage, 0xFFFF, 0, 0, &ControlConstants::default()) {
+            match translate(&words, stage, 0, 0, 0, &ControlConstants::default()) {
                 Ok(translated) => {
                     validate(&translated.spirv);
                     eprintln!(
@@ -4703,6 +4841,57 @@ mod tests {
         for failure in &failures {
             eprintln!("{failure}");
         }
+    }
+
+    /// Fallout: New Vegas's lighting pixel shader (ps 4ab4214e): a loop over the lights made
+    /// of jumps — clause 5 jumps past it to 10, clause 9 back to 6 while the predicate is false
+    const NEW_VEGAS_LIGHT_LOOP: [u32; 210] = [
+        0x00096009, 0x600f1200, 0x12000000, 0x00003015, 0x60181000, 0x56000000, 0x0000501e,
+        0x400a1000, 0xb0000000, 0x00006023, 0x60291200, 0x12000000, 0x0000402f, 0x40061000,
+        0xb0000000, 0x00011033, 0x00001200, 0xc4000000, 0x00006034, 0x603a1200, 0x10000000,
+        0x00001040, 0x40111200, 0xb0000000, 0x00002041, 0x20431200, 0x22000000, 0x10187001,
+        0x1f1fffc8, 0x00004000, 0xc80f000d, 0x046c6c00, 0xa580fe00, 0xc8080000, 0x00bebe00,
+        0xf0030300, 0xc8080001, 0x00bebe00, 0xf0010100, 0xc8060009, 0x00bc1bb1, 0x8b07fefe,
+        0x58840100, 0x00bebe1b, 0xf0020281, 0x58470008, 0x001bc0c6, 0xa1011680, 0x5887000e,
+        0x00c6c01b, 0xa1001680, 0xa847070c, 0x001bc0c3, 0xc1010116, 0xa827070b, 0x00c6c083,
+        0xc1000216, 0xc8040000, 0x00c5c56c, 0xd10909fe, 0xa8180701, 0x04c6c643, 0x8000fe16,
+        0xa0840900, 0x001bc61b, 0xe0010081, 0x5817090a, 0x001bc0c6, 0xe1000380, 0x74070009,
+        0x00651c6c, 0xc1090914, 0xc8010001, 0x18bebe00, 0xf0080100, 0xc8020001, 0x18bebe00,
+        0xf00e0200, 0xc8040001, 0x18bebe00, 0xf0070300, 0xc8040000, 0x18bebe00, 0xf0090100,
+        0xc8040000, 0x18c66c00, 0xa200fe00, 0x14870d0d, 0x18c6c0c6, 0x810015fe, 0x00400000,
+        0x00000061, 0xc2000014, 0xc8040000, 0x00c66c00, 0xa300ff00, 0x30400000, 0x000000c6,
+        0xe2000000, 0xc8080000, 0x00c61b00, 0xe5000d00, 0x70000000, 0x0000001b, 0xe2000000,
+        0x00800000, 0x0000001b, 0xe200000d, 0x5c08000d, 0x001bc61b, 0xa00dfe00, 0xc8070001,
+        0xa4c0c000, 0xa0041600, 0xc8080000, 0x00bebe00, 0xf0010100, 0xc8010002, 0x00bebe00,
+        0xf00a0100, 0xc8020002, 0x00bebe00, 0xf00b0100, 0x4c140102, 0xa0bebe1b, 0xd00c0116,
+        0xa0820001, 0x00b4b41b, 0xf0020280, 0xc9080000, 0x006c1b00, 0xe1010000, 0xc8080000,
+        0x041b1bc6, 0xcb0000fe, 0x58210101, 0x00c61bb1, 0xe5000d81, 0xc80e0001, 0x0076b100,
+        0xe1020100, 0xc9020001, 0x00bec300, 0xf0090100, 0xc8080000, 0x00b11b00, 0xe1010000,
+        0x6c080000, 0x001b6c6c, 0xa200fe01, 0xc807000d, 0xa01bc0c0, 0xab00150d, 0x10080001,
+        0x1f1ff4c8, 0x00004000, 0xc8080006, 0x00c66c00, 0x25fe0300, 0xc8070001, 0x00c0c000,
+        0xa00d0000, 0xc80b0000, 0x00b8b400, 0xe1000600, 0xc80b0000, 0x00696200, 0xe1000100,
+        0xc8070001, 0x04b81bb8, 0xeb000500, 0xc8070006, 0x04b8c600, 0xa000fe00, 0xc8070002,
+        0x04106200, 0xe0000500, 0xc8070006, 0x00c01bb8, 0xeb060500, 0xc80b0000, 0x00c01b10,
+        0xeb020500, 0xc8070001, 0x02b41000, 0xe0010000, 0xc80b0000, 0x00c0c610, 0xab010300,
+        0x70070006, 0x02b4101b, 0xe0060006, 0xc80b0000, 0x00621b63, 0xab060300, 0xb8100600,
+        0x01000082, 0xc2000003, 0xc8000000, 0x006c6c00, 0x79fe0600, 0xa8400000, 0x00000042,
+        0xc2000003, 0xc80f8000, 0x00d0d000, 0xe2000000, 0x00000000, 0x00000000, 0x00000000,
+    ];
+
+    #[test]
+    fn a_jump_back_becomes_a_loop() {
+        let translated = translate(
+            &NEW_VEGAS_LIGHT_LOOP,
+            Stage::Pixel,
+            0,
+            0,
+            0,
+            &ControlConstants::default(),
+        )
+        .unwrap();
+        validate(&translated.spirv);
+        const LOOP_MERGE: u32 = 4 << 16 | op::LOOP_MERGE as u32;
+        assert!(translated.spirv.contains(&LOOP_MERGE));
     }
 }
 
@@ -4846,4 +5035,5 @@ fn remove_unused(function: Vec<(u16, Vec<u32>)>) -> Vec<(u16, Vec<u32>)> {
         .zip(keep)
         .filter_map(|(instruction, kept)| kept.then_some(instruction))
         .collect()
+
 }

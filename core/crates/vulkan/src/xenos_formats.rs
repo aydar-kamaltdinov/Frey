@@ -64,6 +64,11 @@ pub(crate) const FORMAT_16: u32 = 24;
 pub(crate) const FORMAT_8_8: u32 = 10;
 /// Texture format 1:5:5:5 (Fable II's in-level textures)
 pub(crate) const FORMAT_1_5_5_5: u32 = 3;
+/// Texture formats 8:8:8:8_A and 5:6:5 (a2xx_sq_surfaceformat)
+pub(crate) const FORMAT_8_8_8_8_A: u32 = 14;
+pub(crate) const FORMAT_5_6_5: u32 = 4;
+/// Texture format 4:4:4:4 (FMT_4_4_4_4, a2xx_sq_surfaceformat; Fallout: New Vegas's menu font)
+pub(crate) const FORMAT_4_4_4_4: u32 = 15;
 /// Texture format 16:16:16:16 "expand": taken as four half floats (assumption; Fable II's
 /// 64×1 tables)
 pub(crate) const FORMAT_16_16_16_16_EXPAND: u32 = 29;
@@ -80,18 +85,57 @@ const TEXTURE_SWIZZLE_BITS: u32 = 3;
 /// Runtime texture gains as uniform words. All signed-six-bit powers of two (-32..31)
 /// are exact normal f32 values. Descriptor-injected zero/one retain their value; real
 /// components, including alpha, receive the exponent adjustment.
+#[cfg(test)]
 pub(crate) fn texture_gain_bits(word3: u32) -> [u32; 4] {
+    fetch_gain_bits(0, 0, word3)
+}
+
+/// SQ_TEX_3 NUM_FORMAT (bit 0, `sq_tex_num_format`): 1 = integer, the components' stored
+/// values rather than fractions of their range
+const TEXTURE_NUM_FORMAT_INTEGER: u32 = 1;
+/// SQ_TEX_0 SIGN_X..W: 2 bits a component from bit 2 (0 = unsigned)
+const TEXTURE_SIGN_SHIFT: u32 = 2;
+
+/// The largest stored value of each component (X, Y, Z, W) of an unsigned fixed-point texture
+/// format: what an integer fetch returns for the full range (`fetch_gain_bits`); None for the
+/// formats this does not apply to (floats, compressed, depth)
+fn integer_range(format: u32) -> Option<[f32; 4]> {
+    Some(match format {
+        FORMAT_8 | FORMAT_8_8 | FORMAT_8_8_8_8 | FORMAT_8_8_8_8_A => [255.0; 4],
+        FORMAT_4_4_4_4 => [15.0; 4],
+        FORMAT_1_5_5_5 => [31.0, 31.0, 31.0, 1.0],
+        FORMAT_5_6_5 => [31.0, 63.0, 31.0, 1.0],
+        FORMAT_2_10_10_10 => [1023.0, 1023.0, 1023.0, 3.0],
+        FORMAT_16 | FORMAT_16_16 | FORMAT_16_16_16_16 => [65535.0; 4],
+        _ => return None,
+    })
+}
+
+/// `texture_gain_bits` for a whole fetch constant (words 0, 1 and 3): with NUM_FORMAT integer
+/// an unsigned fixed-point component reads as its stored value, its range times the fraction
+/// the image returns. Fallout: New Vegas copies its resolved depth bits into a colour target
+/// with an integer 8:8:8:8 fetch times 1/255 (as fractions the bits came out 255 times too
+/// small, the restored depth was all but zero). Signed components keep the fraction (their
+/// integer reading is not known here).
+pub(crate) fn fetch_gain_bits(word0: u32, word1: u32, word3: u32) -> [u32; 4] {
     let raw = (word3 >> TEXTURE_EXPONENT_SHIFT) & ((1 << TEXTURE_EXPONENT_BITS) - 1);
     let exponent = ((raw << (32 - TEXTURE_EXPONENT_BITS)) as i32) >> (32 - TEXTURE_EXPONENT_BITS);
-    let gain = ((127 + exponent) as u32) << 23;
+    let gain = f32::from_bits(((127 + exponent) as u32) << 23);
+    let range = (word3 & TEXTURE_NUM_FORMAT_INTEGER != 0)
+        .then(|| integer_range(word1 & 0x3F))
+        .flatten();
     std::array::from_fn(|component| {
         let select = (word3 >> (TEXTURE_SWIZZLE_SHIFT + component as u32 * TEXTURE_SWIZZLE_BITS))
             & ((1 << TEXTURE_SWIZZLE_BITS) - 1);
-        if select < 4 {
-            gain
-        } else {
-            1.0f32.to_bits()
+        if select >= 4 {
+            return 1.0f32.to_bits();
         }
+        let unsigned = (word0 >> (TEXTURE_SIGN_SHIFT + 2 * select)) & 3 == 0;
+        let scale = match range {
+            Some(range) if unsigned => range[select as usize],
+            _ => 1.0,
+        };
+        (gain * scale).to_bits()
     })
 }
 

@@ -200,6 +200,7 @@ fn open(
                     position: 0,
                     asynchronous: options & FILE_SYNCHRONOUS_IO == 0,
                     enumeration: 0,
+                    enumeration_mask: None,
                 },
             );
             let handle = call.kernel.handles.insert(object);
@@ -361,8 +362,12 @@ pub fn prepare_read_file(
     file.position = position + count as u64;
     if log_reads {
         let note = format!(
-            "read {:?} at {position:#x} length {length:#x} -> {count:#x} (thread {thread}, event {event:08X}, calls {}) at {:.2} s",
+            "read {:?} at {position:#x} length {length:#x} -> {count:#x} into {} (thread {thread}, event {event:08X}, calls {}) at {:.2} s",
             file.path,
+            match target {
+                ReadTarget::Buffer(buffer) => format!("{buffer:08X}"),
+                ReadTarget::Segments(array) => format!("segments {array:08X}"),
+            },
             callers.join(" "),
             seconds
         );
@@ -755,7 +760,13 @@ fn matches_mask(name: &[u8], mask: &[u8]) -> bool {
 
 /// NtQueryDirectoryFile(handle, event, apc, apc context, io status, buffer, length, ANSI_STRING*
 /// mask, restart [stack]): the next entry of the directory matching the mask, one a call;
-/// STATUS_NO_MORE_FILES after the last (STATUS_NO_SUCH_FILE when none ever matched)
+/// STATUS_NO_MORE_FILES after the last (STATUS_NO_SUCH_FILE when none ever matched).
+///
+/// The mask is taken from the first call on the handle and kept for the calls after it, which
+/// leave it out (NtQueryDirectoryFile's documentation: the file name is used only on the first
+/// call; FindNextFile passes none). A restart with a mask takes the new one. Reading a later
+/// call's missing mask as `*` listed every file after the first match: Fallout: New Vegas
+/// looks for `*.ini` in the disc's root and parsed the next file, `nxeart`, as one.
 pub fn nt_query_directory_file(call: &mut Call) -> Result<Outcome, Failure> {
     let (handle, io_status, out, length, mask_at) = (
         call.argument_u32(0),
@@ -765,18 +776,24 @@ pub fn nt_query_directory_file(call: &mut Call) -> Result<Outcome, Failure> {
         call.argument_u32(7),
     );
     let restart = call.stack_argument(8)? != 0;
-    let mask = if mask_at != 0 {
-        strings::read_ansi(call, mask_at)?
+    let given = if mask_at != 0 {
+        Some(strings::read_ansi(call, mask_at)?).filter(|mask| !mask.is_empty())
     } else {
-        b"*".to_vec()
+        None
     };
-    let mask = if mask.is_empty() { b"*".to_vec() } else { mask };
     let Some(file) = open_file(call, handle) else {
         return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
     };
     if restart {
         file.enumeration = 0;
+        if given.is_some() {
+            file.enumeration_mask = None;
+        }
     }
+    let mask = file
+        .enumeration_mask
+        .get_or_insert_with(|| given.unwrap_or_else(|| b"*".to_vec()))
+        .clone();
     let entries = file.volume.read_dir(&file.path).unwrap_or_default();
     let first = file.enumeration == 0;
     let found = entries

@@ -346,6 +346,222 @@ impl DepthColorPipeline {
     }
 }
 
+const COLOR_DEPTH_SPIRV: &[u8] = include_bytes!("copy/color_depth.frag.spv");
+
+/// The reverse of `DepthColorPipeline`: 8:8:8:8 colour read as depth by drawing
+/// (`copy/color_depth.frag`). EDRAM is one memory, so colour drawn at the place of a depth
+/// buffer is that buffer's D24S8 bits. Fallout: New Vegas restores its scene depth this way:
+/// after drawing the scene with MSAA it resolves the depth, then a full-screen pass copies the
+/// resolved bits (an integer 8:8:8:8 fetch times 1/255) into an 8:8:8:8 target at the depth
+/// buffer's place, and the lighting passes test against it. Writes depth only: the stencil
+/// byte (blue) would need shader stencil export, so the depth buffer's stencil is kept.
+#[derive(Clone, Copy)]
+pub struct ColorDepthPipeline {
+    set_layout: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    sampler: vk::Sampler,
+}
+
+/// Its push constants: the depth number format
+const COLOR_DEPTH_PUSH_BYTES: u32 = 4;
+
+impl ColorDepthPipeline {
+    pub fn new(device: &ash::Device, depth_format: vk::Format) -> Result<Self, vk::Result> {
+        // SAFETY: object creation with valid infos; destroyed in `destroy`
+        unsafe {
+            let bindings = [vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+            let set_layout = device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )?;
+            let set_layouts = [set_layout];
+            let ranges = [vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+                .size(COLOR_DEPTH_PUSH_BYTES)];
+            let layout = device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&set_layouts)
+                    .push_constant_ranges(&ranges),
+                None,
+            )?;
+            let (vertex_words, fragment_words) = (words(VERTEX_SPIRV), words(COLOR_DEPTH_SPIRV));
+            let vertex = device.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(&vertex_words),
+                None,
+            )?;
+            let fragment = device.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(&fragment_words),
+                None,
+            )?;
+            let stages = [
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::VERTEX)
+                    .module(vertex)
+                    .name(c"main"),
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::FRAGMENT)
+                    .module(fragment)
+                    .name(c"main"),
+            ];
+            let mut rendering = vk::PipelineRenderingCreateInfo::default()
+                .depth_attachment_format(depth_format)
+                .stencil_attachment_format(depth_format);
+            let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+            let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+                .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            let viewport = vk::PipelineViewportStateCreateInfo::default()
+                .viewport_count(1)
+                .scissor_count(1);
+            let raster = vk::PipelineRasterizationStateCreateInfo::default()
+                .polygon_mode(vk::PolygonMode::FILL)
+                .cull_mode(vk::CullModeFlags::NONE)
+                .line_width(1.0);
+            let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+                .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+            let dynamic =
+                vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+            let depth = vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(true)
+                .depth_write_enable(true)
+                .depth_compare_op(vk::CompareOp::ALWAYS);
+            let blend = vk::PipelineColorBlendStateCreateInfo::default();
+            let info = vk::GraphicsPipelineCreateInfo::default()
+                .stages(&stages)
+                .vertex_input_state(&vertex_input)
+                .input_assembly_state(&assembly)
+                .viewport_state(&viewport)
+                .rasterization_state(&raster)
+                .multisample_state(&multisample)
+                .color_blend_state(&blend)
+                .depth_stencil_state(&depth)
+                .dynamic_state(&dynamic)
+                .layout(layout)
+                .push_next(&mut rendering);
+            let pipeline = device
+                .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+                .map_err(|(_, e)| e)?[0];
+            device.destroy_shader_module(vertex, None);
+            device.destroy_shader_module(fragment, None);
+            let sampler = device.create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::NEAREST)
+                    .min_filter(vk::Filter::NEAREST)
+                    .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
+                None,
+            )?;
+            Ok(Self { set_layout, layout, pipeline, sampler })
+        }
+    }
+
+    /// Whether colour of `format` can be read as depth
+    pub fn reads(format: vk::Format) -> bool {
+        format == TARGET_FORMAT
+    }
+
+    /// A descriptor set for reading `color` (in SHADER_READ_ONLY_OPTIMAL), from `pool`
+    pub fn set(
+        &self,
+        device: &ash::Device,
+        pool: vk::DescriptorPool,
+        color: vk::ImageView,
+    ) -> Result<vk::DescriptorSet, vk::Result> {
+        let layouts = [self.set_layout];
+        // SAFETY: allocation from a pool of the caller's, then a valid write into the new set
+        unsafe {
+            let set = device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(pool)
+                    .set_layouts(&layouts),
+            )?[0];
+            let image = [vk::DescriptorImageInfo::default()
+                .sampler(self.sampler)
+                .image_view(color)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let write = vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&image);
+            device.update_descriptor_sets(&[write], &[]);
+            Ok(set)
+        }
+    }
+
+    /// Records the conversion into `depth` (a view of both aspects of a depth image in
+    /// `depth_layout`) over `area`, outside any rendering pass
+    #[allow(clippy::too_many_arguments)]
+    pub fn record(
+        &self,
+        device: &ash::Device,
+        command: vk::CommandBuffer,
+        set: vk::DescriptorSet,
+        depth: vk::ImageView,
+        depth_layout: vk::ImageLayout,
+        area: vk::Rect2D,
+        floating_depth: bool,
+    ) {
+        let push = (floating_depth as u32).to_le_bytes();
+        let attachment = vk::RenderingAttachmentInfo::default()
+            .image_view(depth)
+            .image_layout(depth_layout)
+            .load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::STORE);
+        // SAFETY: recording into a command buffer being recorded, outside rendering
+        unsafe {
+            device.cmd_begin_rendering(
+                command,
+                &vk::RenderingInfo::default()
+                    .render_area(area)
+                    .layer_count(1)
+                    .depth_attachment(&attachment)
+                    .stencil_attachment(&attachment),
+            );
+            device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
+            device.cmd_bind_descriptor_sets(
+                command,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.layout,
+                0,
+                &[set],
+                &[],
+            );
+            device.cmd_push_constants(command, self.layout, vk::ShaderStageFlags::FRAGMENT, 0, &push);
+            device.cmd_set_viewport(
+                command,
+                0,
+                &[vk::Viewport::default()
+                    .x(area.offset.x as f32)
+                    .y(area.offset.y as f32)
+                    .width(area.extent.width as f32)
+                    .height(area.extent.height as f32)
+                    .max_depth(1.0)],
+            );
+            device.cmd_set_scissor(command, 0, &[area]);
+            device.cmd_draw(command, VERTICES, 1, 0, 0);
+            device.cmd_end_rendering(command);
+        }
+    }
+
+    pub fn destroy(&self, device: &ash::Device) {
+        // SAFETY: the GPU is idle (the renderer's drop waited)
+        unsafe {
+            device.destroy_sampler(self.sampler, None);
+            device.destroy_pipeline(self.pipeline, None);
+            device.destroy_pipeline_layout(self.layout, None);
+            device.destroy_descriptor_set_layout(self.set_layout, None);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

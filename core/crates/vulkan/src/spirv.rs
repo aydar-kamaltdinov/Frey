@@ -125,6 +125,9 @@ pub mod op {
     /// Screen-space derivatives (fragment shaders)
     pub const DPDX: u16 = 207;
     pub const DPDY: u16 = 208;
+    /// Derivatives within a quad's row and column alone (`DerivativeControl`)
+    pub const DPDX_FINE: u16 = 210;
+    pub const DPDY_FINE: u16 = 211;
     pub const RETURN: u16 = 253;
     pub const RETURN_VALUE: u16 = 254;
 }
@@ -134,6 +137,7 @@ pub mod value {
     pub const CAPABILITY_SHADER: u32 = 1;
     pub const CAPABILITY_TESSELLATION: u32 = 3;
     pub const CAPABILITY_IMAGE_QUERY: u32 = 50;
+    pub const CAPABILITY_DERIVATIVE_CONTROL: u32 = 51;
     pub const CAPABILITY_TRANSFORM_FEEDBACK: u32 = 53;
     pub const EXECUTION_MODE_XFB: u32 = 11;
     pub const DECORATION_XFB_BUFFER: u32 = 36;
@@ -262,6 +266,8 @@ pub struct Module {
     version_1_3: bool,
     /// The ImageQuery capability is declared
     image_query: bool,
+    /// The DerivativeControl capability is declared
+    derivative_control: bool,
     /// The image type of each sampled image type made.
     images: HashMap<Id, Id>,
 }
@@ -505,6 +511,19 @@ impl Module {
                 &mut self.capabilities,
                 op::CAPABILITY,
                 &[value::CAPABILITY_IMAGE_QUERY],
+            );
+        }
+    }
+
+    /// Declares the fine derivatives (`DPDX_FINE`, `DPDY_FINE`), once; Vulkan requires the
+    /// capability of every implementation
+    pub fn enable_derivative_control(&mut self) {
+        if !self.derivative_control {
+            self.derivative_control = true;
+            instruction(
+                &mut self.capabilities,
+                op::CAPABILITY,
+                &[value::CAPABILITY_DERIVATIVE_CONTROL],
             );
         }
     }

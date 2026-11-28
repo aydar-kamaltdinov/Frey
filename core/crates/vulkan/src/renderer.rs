@@ -1265,6 +1265,8 @@ enum PassEnd {
     ClearDepth,
     /// The front buffer presented or copied for the window
     Present,
+    /// Colour drawn at a depth buffer's place taken into that depth buffer (`colour_as_depth`)
+    ColourAsDepth,
     /// The next draw's tessellation differs from the open pass's (`FREY_TESS_PASS=1`).
     ///
     /// Turnip renders a pass in system memory once any draw in it uses tessellation shaders
@@ -1276,7 +1278,7 @@ enum PassEnd {
 }
 
 /// `PassEnd` names in its order, for the report
-const PASS_END_NAMES: [&str; 20] = [
+const PASS_END_NAMES: [&str; 21] = [
     "submission",
     "new image cleared",
     "depth target layout",
@@ -1296,6 +1298,7 @@ const PASS_END_NAMES: [&str; 20] = [
     "colour clear",
     "depth clear",
     "present",
+    "colour taken as depth",
     "tessellation",
 ];
 
@@ -1322,6 +1325,12 @@ pub struct VulkanRenderer {
     graded: Option<Image>,
     /// Depth and stencil written over an 8:8:8:8 colour target, read as its colour
     depth_color: crate::depth_color::DepthColorPipeline,
+    /// Colour read as depth (`colour_as_depth`)
+    color_depth: crate::depth_color::ColorDepthPipeline,
+    /// Depth buffers (base, pitch, samples) whose EDRAM place an 8:8:8:8 colour target was
+    /// drawn into since, with that target and the area drawn: taken into the depth buffer
+    /// before it is next used (`colour_as_depth`)
+    colour_over_depth: HashMap<(u32, u32, u32), (TargetKey, vk::Rect2D)>,
     /// Per depth target: views of its depth and of its stencil alone (sampled by `depth_color`)
     depth_views: HashMap<(u32, u32, u32), [vk::ImageView; 2]>,
     /// Single-sampled resolve scratch images for MSAA color targets (`resolve_msaa_color`)
@@ -1749,6 +1758,8 @@ impl VulkanRenderer {
             .map_err(|e| format!("gamma pipeline: {e:?}"))?;
         let depth_color = crate::depth_color::DepthColorPipeline::new(device)
             .map_err(|e| format!("depth colour pipeline: {e:?}"))?;
+        let color_depth = crate::depth_color::ColorDepthPipeline::new(device, DEPTH_FORMAT)
+            .map_err(|e| format!("colour depth pipeline: {e:?}"))?;
         let patch_stages = if context.device.tessellation {
             Some(crate::tessellation::PatchStages::new(device).map_err(|e| format!("tessellation stages: {e:?}"))?)
         } else {
@@ -1937,6 +1948,8 @@ impl VulkanRenderer {
                 ramp_image: None,
                 graded: None,
                 depth_color,
+                color_depth,
+                colour_over_depth: HashMap::default(),
                 depth_views: HashMap::default(),
                 msaa_color_resolved: HashMap::default(),
                 msaa_depth_resolved: HashMap::default(),
@@ -3331,6 +3344,7 @@ impl VulkanRenderer {
     ) -> Result<vk::ImageView, String> {
         let base = bus.registers().get(reg::RB_DEPTH_INFO) & 0xFFF;
         let samples = samples.max(1);
+        self.colour_as_depth(bus, (base, pitch, samples))?;
         // Whatever reads or writes it next sees the clears asked for before
         self.flush_depth_clears(Some((base, pitch, samples)))?;
         self.depth_target_with_pending_clears(bus, pitch, samples, layout)
@@ -3671,6 +3685,104 @@ impl VulkanRenderer {
             floating,
         });
         Ok(true)
+    }
+
+    /// Notes the draw's 8:8:8:8 colour targets that lie at the EDRAM place of a depth buffer
+    /// other than its own (`colour_as_depth`): the area its window scissor covers
+    fn note_colour_over_depth(
+        &mut self,
+        bus: &mut dyn GpuBus,
+        keys: &[Option<TargetKey>; MAX_TARGETS],
+        targets: u32,
+        color_mask: u32,
+    ) {
+        if self.depth_targets.is_empty() {
+            return;
+        }
+        let own_depth = bus.registers().get(reg::RB_DEPTH_INFO) & 0xFFF;
+        for (index, key) in keys.iter().enumerate().take(targets as usize) {
+            let Some(key) = *key else { continue };
+            // 8:8:8:8 and its gamma form, one sample: the bytes the depth buffer holds
+            if !matches!(key.format, 0 | 1) || key.samples > 1 || (color_mask >> (4 * index)) & 0xF == 0 {
+                continue;
+            }
+            let depth_key = (key.base, key.pitch, 1);
+            if key.base == own_depth || !self.depth_targets.contains_key(&depth_key) {
+                continue;
+            }
+            let (top_left, bottom_right) = (
+                scissor_point(bus.registers().get(PA_SC_WINDOW_SCISSOR_TL)),
+                scissor_point(bus.registers().get(PA_SC_WINDOW_SCISSOR_BR)),
+            );
+            let (wx, wy) = window_offset(bus.registers().get(PA_SC_WINDOW_OFFSET));
+            let edge = |value: u32, offset: i32, limit: u32| ((value as i32 + offset).max(0) as u32).min(limit);
+            let (left, top) = (edge(top_left.0, wx, key.pitch), edge(top_left.1, wy, TARGET_HEIGHT));
+            let (right, bottom) = (edge(bottom_right.0, wx, key.pitch), edge(bottom_right.1, wy, TARGET_HEIGHT));
+            if right <= left || bottom <= top {
+                continue;
+            }
+            let area = vk::Rect2D {
+                offset: vk::Offset2D { x: left as i32, y: top as i32 },
+                extent: vk::Extent2D { width: right - left, height: bottom - top },
+            };
+            let area = match self.colour_over_depth.get(&depth_key) {
+                Some(&(earlier, before)) if earlier == key => {
+                    let l = before.offset.x.min(area.offset.x);
+                    let t = before.offset.y.min(area.offset.y);
+                    let r = (before.offset.x + before.extent.width as i32).max(area.offset.x + area.extent.width as i32);
+                    let b = (before.offset.y + before.extent.height as i32).max(area.offset.y + area.extent.height as i32);
+                    vk::Rect2D {
+                        offset: vk::Offset2D { x: l, y: t },
+                        extent: vk::Extent2D { width: (r - l) as u32, height: (b - t) as u32 },
+                    }
+                }
+                _ => area,
+            };
+            self.colour_over_depth.insert(depth_key, (key, area));
+        }
+    }
+
+    /// Takes the colour drawn at depth buffer `depth_key`'s place since (`note_colour_over_depth`)
+    /// into that buffer, before something uses it: EDRAM is one memory, and the colour's
+    /// bytes are the buffer's D24S8 bits (`depth_color::ColorDepthPipeline`). The depth's
+    /// number format is RB_DEPTH_INFO's now (the user's).
+    fn colour_as_depth(&mut self, bus: &mut dyn GpuBus, depth_key: (u32, u32, u32)) -> Result<(), String> {
+        let Some((color_key, area)) = self.colour_over_depth.remove(&depth_key) else {
+            return Ok(());
+        };
+        let readable = self.depth_targets.contains_key(&depth_key)
+            && self
+                .targets
+                .get(&color_key)
+                .is_some_and(|target| crate::depth_color::ColorDepthPipeline::reads(target.image.format));
+        // Debugging (env FREY_NO_COLOUR_DEPTH): the depth buffer left as it was, as before
+        if !readable || env_once!("FREY_NO_COLOUR_DEPTH").is_some() {
+            return Ok(());
+        }
+        self.ignored_note("colour drawn at a depth buffer's place: its bytes taken as depth (stencil kept)");
+        let floating = bus.registers().get(reg::RB_DEPTH_INFO) & DEPTH_FLOAT != 0;
+        self.end_pass(PassEnd::ColourAsDepth);
+        self.flush_clears(Some(color_key))?;
+        self.flush_depth_clears(Some(depth_key))?;
+        self.transition(color_key, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
+        let depth = self.depth_layout(depth_key, DEPTH_LAYOUT);
+        let color = self.targets[&color_key].image.view;
+        let set = self
+            .color_depth
+            .set(self.context.vk(), self.slot.descriptor_pool, color)
+            .map_err(|e| e.to_string())?;
+        let pipeline = self.color_depth;
+        // Debugging (env FREY_LOG_COLOUR_DEPTH): each colour taken as depth
+        if env_once!("FREY_LOG_COLOUR_DEPTH").is_some() {
+            eprintln!(
+                "draw {}: colour {:X} pitch {} taken as depth {depth_key:X?} area {area:?} float {floating}",
+                self.draws, color_key.base, color_key.pitch
+            );
+        }
+        self.rec.commands(move |device, command| {
+            pipeline.record(device, command, set, depth, DEPTH_LAYOUT, area, floating);
+        });
+        Ok(())
     }
 
     fn flush_depth_as_color(&mut self) -> Result<(), String> {
@@ -6077,6 +6189,7 @@ impl VulkanRenderer {
             FORMAT_24_8 => (1, 4),
             FORMAT_32_FLOAT => (1, 4),
             FORMAT_1_5_5_5 => (1, 2),
+            FORMAT_4_4_4_4 => (1, 2),
             FORMAT_2_10_10_10 => (1, 4),
             FORMAT_16 => (1, 2),
             FORMAT_8_8 => (1, 2),
@@ -7461,6 +7574,7 @@ impl VulkanRenderer {
             keys[index] = Some(key);
         }
         let color_mask = color_mask & ((1u32 << (4 * targets)) - 1);
+        self.note_colour_over_depth(bus, &keys, targets, color_mask);
         let mut formats = [0u32; MAX_TARGETS];
         for (format, key) in formats.iter_mut().zip(keys.iter()).take(targets as usize) {
             *format = key.map_or(0, |key| key.format);
@@ -7689,7 +7803,9 @@ impl VulkanRenderer {
                 while m != 0 {
                     let c = m.trailing_zeros() as usize;
                     m &= m - 1;
-                    let bits = texture_gain_bits(
+                    let bits = fetch_gain_bits(
+                        registers.get(reg::FETCH_CONSTANTS + c as u32 * 6),
+                        registers.get(reg::FETCH_CONSTANTS + c as u32 * 6 + 1),
                         registers.get(reg::FETCH_CONSTANTS + c as u32 * 6 + 3),
                     );
                     self.write_upload(
@@ -7730,7 +7846,9 @@ impl VulkanRenderer {
                     while m != 0 {
                         let c = m.trailing_zeros() as usize;
                         m &= m - 1;
-                        let bits = texture_gain_bits(
+                        let bits = fetch_gain_bits(
+                            registers.get(reg::FETCH_CONSTANTS + c as u32 * 6),
+                            registers.get(reg::FETCH_CONSTANTS + c as u32 * 6 + 1),
                             registers.get(reg::FETCH_CONSTANTS + c as u32 * 6 + 3),
                         );
                         if last.vertex_texture_gains[c] != bits {
@@ -7764,7 +7882,9 @@ impl VulkanRenderer {
                     while m != 0 {
                         let c = m.trailing_zeros() as usize;
                         m &= m - 1;
-                        last.vertex_texture_gains[c] = texture_gain_bits(
+                        last.vertex_texture_gains[c] = fetch_gain_bits(
+                            registers.get(reg::FETCH_CONSTANTS + c as u32 * 6),
+                            registers.get(reg::FETCH_CONSTANTS + c as u32 * 6 + 1),
                             registers.get(reg::FETCH_CONSTANTS + c as u32 * 6 + 3),
                         );
                     }
@@ -7782,7 +7902,9 @@ impl VulkanRenderer {
                     while m != 0 {
                         let c = m.trailing_zeros() as usize;
                         m &= m - 1;
-                        let bits = texture_gain_bits(
+                        let bits = fetch_gain_bits(
+                            registers.get(reg::FETCH_CONSTANTS + c as u32 * 6),
+                            registers.get(reg::FETCH_CONSTANTS + c as u32 * 6 + 1),
                             registers.get(reg::FETCH_CONSTANTS + c as u32 * 6 + 3),
                         );
                         if last.pixel_texture_gains[c] != bits {
@@ -7816,7 +7938,9 @@ impl VulkanRenderer {
                     while m != 0 {
                         let c = m.trailing_zeros() as usize;
                         m &= m - 1;
-                        last.pixel_texture_gains[c] = texture_gain_bits(
+                        last.pixel_texture_gains[c] = fetch_gain_bits(
+                            registers.get(reg::FETCH_CONSTANTS + c as u32 * 6),
+                            registers.get(reg::FETCH_CONSTANTS + c as u32 * 6 + 1),
                             registers.get(reg::FETCH_CONSTANTS + c as u32 * 6 + 3),
                         );
                     }
@@ -8388,6 +8512,7 @@ impl VulkanRenderer {
             }
         }
         let depth_key = (pass_key.1, target_key.pitch, target_key.samples.max(1));
+        self.colour_as_depth(bus, depth_key)?;
         let mut bottom = (scissor.offset.y.max(0) as u32 + scissor.extent.height).min(TARGET_HEIGHT);
         // When both window and screen scissors are left wide open (e.g. 0x2000 -> TARGET_HEIGHT = 2048)
         // on a screen-space rectangle draw (clear / post-process), bound the pass height by the
@@ -9634,6 +9759,8 @@ impl VulkanRenderer {
             if !self.depth_targets.contains_key(&key) {
                 self.depth_target_with_pending_clears(bus, target_key.pitch, samples, DEPTH_LAYOUT)?;
             }
+            // The clear comes after colour drawn there: the colour is no longer the bits
+            self.colour_over_depth.remove(&key);
             self.pending_depth_clears.push(PendingDepthClear {
                 key,
                 rect,
@@ -12035,6 +12162,15 @@ impl Band {
                         ]);
                         continue;
                     }
+                    if fetch_format == FORMAT_4_4_4_4 {
+                        // X in the low four bits, then Y and Z, W the top four: the channel order
+                        // of 1:5:5:5 (Mesa's fd2_util.c gives both formats in component order)
+                        let value = u16::from_le_bytes([data[0], data[1]]) as u32;
+                        let four = |shift: u32| (((value >> shift) & 15) * 17) as u8;
+                        let at = (((by - first) * width + bx) * 4) as usize;
+                        texels[at..at + 4].copy_from_slice(&[four(0), four(4), four(8), four(12)]);
+                        continue;
+                    }
                     if fetch_format == FORMAT_2_10_10_10 {
                         // X in the low ten bits (component 0 lowest, as the vertex format), W the
                         // top two; kept to 8 bits a channel like every memory texture here
@@ -12241,6 +12377,7 @@ impl Drop for VulkanRenderer {
             self.context.destroy_image(&image);
         }
         self.depth_color.destroy(self.context.vk());
+        self.color_depth.destroy(self.context.vk());
         for views in self.depth_views.values() {
             for &view in views {
                 // SAFETY: the GPU is idle

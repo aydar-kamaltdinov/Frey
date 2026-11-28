@@ -44,6 +44,8 @@ pub struct OpenFile {
     pub asynchronous: bool,
     /// Next entry index of a directory enumeration
     pub enumeration: usize,
+    /// The name mask of the directory enumeration, from its first NtQueryDirectoryFile
+    pub enumeration_mask: Option<Vec<u8>>,
 }
 
 #[derive(Default)]

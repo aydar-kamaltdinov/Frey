@@ -984,7 +984,7 @@ impl System {
             ));
         }
         // The long waits with when they ended (seconds since start), for the long frames' times
-        let started = self.kernel.clock.system_time() - self.kernel.clock.interrupt_time();
+        let started = self.kernel.clock.system_time() - self.kernel.clock.elapsed_nanos() / 100;
         lines.push(
             "guest waits of 100 ms to 1 s, last ones (thread call caller: ms, status, ended at s):"
                 .into(),

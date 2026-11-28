@@ -50,21 +50,18 @@ const MAX_FRAMES_BEHIND: u64 = 8;
 /// clock, which its movie player follows, ran slow).
 pub fn wait_for_frame(call: &mut Call) -> Result<Outcome, Failure> {
     dump_xma_contexts(call)?;
-    // The workers decode before they take the kernel's lock (`decode_frame_ahead`): FFmpeg's
-    // work for every playing voice held it 0.3 ms, 187 times a second
-    if !std::mem::take(&mut call.kernel.xma_decoded_ahead) {
-        let decoder = call.kernel.xma_decoder.clone();
-        decoder
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .run(call.memory)?;
-    }
     let now = call.kernel.clock.system_time();
     let client = call.state.gpr[CLIENT_REGISTER] as u32;
     let previous = call.kernel.audio.frame_deadlines.get(&client).copied();
     let mut deadline = previous.map_or(now, |due| due + FRAME_TICKS);
+    if deadline < now {
+        let audio = &mut call.kernel.audio;
+        audio.frames_late += 1;
+        audio.latest_frame_ticks = audio.latest_frame_ticks.max(now - deadline);
+    }
     if deadline + MAX_FRAMES_BEHIND * FRAME_TICKS < now {
         deadline = now;
+        call.kernel.audio.schedule_restarts += 1;
     }
     call.kernel.audio.frame_deadlines.insert(client, deadline);
     call.kernel.audio.frames_called += 1;
@@ -73,12 +70,6 @@ pub fn wait_for_frame(call: &mut Call) -> Result<Outcome, Failure> {
         kind: WaitKind::Delay,
         deadline: Some(deadline),
     }))
-}
-
-/// Whether `function` is the audio driver's frame call (`wait_for_frame`): its decoding may
-/// be done ahead, outside the kernel's lock
-pub fn is_frame_call(function: crate::hle::Function) -> bool {
-    function as usize == wait_for_frame as crate::hle::Function as usize
 }
 
 /// XAudioRegisterRenderDriverClient(XAUDIO_CALLBACK*, PVOID* driver)

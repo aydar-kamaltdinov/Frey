@@ -8,6 +8,12 @@ set -e
 source_dir=${1:?ffmpeg source dir}
 out=${2:?out dir}
 target=${3:?host or android}
+# Our change to the XMA decoder (tools/patches; FFmpeg is LGPL, the change is published with
+# the code): applied once, to a source tree that does not have it yet
+patch_file=${0:A:h}/patches/ffmpeg-xma-frame-by-frame.patch
+if ! grep -q "Frey: a single stream" $source_dir/libavcodec/wmaprodec.c; then
+  patch -d $source_dir -p1 < $patch_file
+fi
 build=$out/build
 mkdir -p $build
 out=${out:A}

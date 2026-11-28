@@ -123,6 +123,42 @@ pub(crate) fn format_class(format: u32) -> u32 {
     }
 }
 
+/// Decodes a 10-bit unsigned 7e3 float (3-bit exponent with bias 3, 7-bit mantissa; range
+/// 0..31.875) used by Xenos EDRAM `COLOR_2_10_10_10_FLOAT`.
+pub(crate) fn decode_float7e3(bits: u32) -> f32 {
+    let exp = (bits >> 7) & 0x7;
+    let mant = bits & 0x7F;
+    if exp == 0 {
+        (mant as f32) / 512.0
+    } else {
+        ((128 + mant) as f32) * 2.0_f32.powi(exp as i32 - 10)
+    }
+}
+
+/// Decodes `RB_COLOR_CLEAR` (raw 32-bit EDRAM pixel word) according to `RB_COLOR_INFO`'s
+/// `a2xx_colorformatx` format.
+pub(crate) fn clear_color_for_format(format: u32, value: u32) -> [f32; 4] {
+    match format {
+        COLOR_2_10_10_10 | COLOR_2_10_10_10_AS_16_16_16_16 => [
+            (value & 0x3FF) as f32 / 1023.0,
+            ((value >> 10) & 0x3FF) as f32 / 1023.0,
+            ((value >> 20) & 0x3FF) as f32 / 1023.0,
+            ((value >> 30) & 0x3) as f32 / 3.0,
+        ],
+        COLOR_2_10_10_10_FLOAT | COLOR_2_10_10_10_FLOAT_AS_16_16_16_16 => [
+            decode_float7e3(value & 0x3FF),
+            decode_float7e3((value >> 10) & 0x3FF),
+            decode_float7e3((value >> 20) & 0x3FF),
+            ((value >> 30) & 0x3) as f32 / 3.0,
+        ],
+        14 => [f32::from_bits(value), 0.0, 0.0, 1.0],
+        _ => {
+            let [a, r, g, b] = value.to_be_bytes();
+            [r, g, b, a].map(|c| c as f32 / 255.0)
+        }
+    }
+}
+
 /// The stencil state of front and back faces from RB_DEPTHCONTROL (`STENCIL_FIELDS`):
 /// without BACKFACE_ENABLE the back faces take the front's; reference and masks are dynamic
 pub(crate) fn stencil_states(control: u32) -> (vk::StencilOpState, vk::StencilOpState) {
@@ -373,6 +409,49 @@ mod linear_volume_tests {
         assert_eq!(
             linear_volume_texels(&[1, 2, 3, 4], [1, 1, 1], 1, [0, 1, 2, 3]),
             [1, 2, 3, 4]
+        );
+    }
+}
+
+#[cfg(test)]
+mod clear_color_tests {
+    use super::*;
+
+    #[test]
+    fn float7e3_decodes_subnormals_one_and_max() {
+        assert_eq!(decode_float7e3(0), 0.0);
+        assert_eq!(decode_float7e3(0x00C), 12.0 / 512.0);
+        assert_eq!(decode_float7e3(0x180), 1.0);
+        assert_eq!(decode_float7e3(0x380), 16.0);
+        assert_eq!(decode_float7e3(0x3FF), 31.875);
+    }
+
+    #[test]
+    fn clear_color_decodes_2_10_10_10_float_and_standard_formats() {
+        // Forza Horizon 2 main HDR target clear word (7e3 dark neutral gray, alpha 1.0)
+        assert_eq!(
+            clear_color_for_format(COLOR_2_10_10_10_FLOAT, 0xC0C0_300C),
+            [12.0 / 512.0, 12.0 / 512.0, 12.0 / 512.0, 1.0]
+        );
+        // Forza Horizon 2 dynamic cubemap clear word (7e3 warm gray, alpha 0.0)
+        assert_eq!(
+            clear_color_for_format(COLOR_2_10_10_10_FLOAT, 0x0260_D43B),
+            [59.0 / 512.0, 53.0 / 512.0, 38.0 / 512.0, 0.0]
+        );
+        // UNORM 2_10_10_10
+        assert_eq!(
+            clear_color_for_format(COLOR_2_10_10_10, 0xFFFF_FFFF),
+            [1.0, 1.0, 1.0, 1.0]
+        );
+        // ARGB8888 fallback (raw format 0)
+        assert_eq!(
+            clear_color_for_format(0, 0x80FF_8000),
+            [1.0, 128.0 / 255.0, 0.0, 128.0 / 255.0]
+        );
+        // 32-bit float single channel
+        assert_eq!(
+            clear_color_for_format(14, 1.5_f32.to_bits()),
+            [1.5, 0.0, 0.0, 1.0]
         );
     }
 }

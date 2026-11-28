@@ -745,8 +745,8 @@ const ONE_BITS: u32 = 0x3F80_0000;
 /// vupkd3d128 immediate 20: FLOAT16_4, the four halves of words 2 and 3 (high half first) to
 /// (x, y, z, w) as floats — the inverse of vpkd3d128 type 5 pack 2 (20 = 5 << 2). Fable II
 /// 82AAE89C unpacks a splatted half and reads word 1 back with lfs as a float; 82AAE894 loads
-/// the four halves into words 2-3 (vsldoi by 8) before unpacking. Unconfirmed: infinities and
-/// NaNs (taken as IEEE halves have them).
+/// the four halves into words 2-3 (vsldoi by 8) before unpacking. Halves have no
+/// infinities or NaNs (`half_to_float`).
 const VUPKD3D_FLOAT16_4: u32 = 20;
 /// vupkd3d128 immediate 12: FLOAT16_2, the two halves of word 3 (high half first) to x and y
 /// (12 = 3 << 2, the inverse of vpkd3d128 type 3). Fable II 82A1BD08 rotates one half into
@@ -803,8 +803,8 @@ fn normshort2(word: u32) -> [u32; 4] {
 /// - 0 (D3DCOLOR): 826E7CE8 feeds `3.0 + c * 255 * 2^-22` (0xB87F0000), an 8-bit field the
 ///   same way; byte order 0xAARRGGBB from (R, G, B, A) as vupkd3d128 unpacks it (unconfirmed);
 /// - 3 (FLOAT16_2) and 5 (FLOAT16_4): 82592358 / 8263480C feed plain floats (a float read
-///   from memory, no bias) and read 16-bit halves back, so a field is the float as IEEE half
-///   (unconfirmed: whether Xenos halves keep infinities and NaNs);
+///   from memory, no bias) and read 16-bit halves back, so a field is the float as a half
+///   without infinities and NaNs (`half_to_float`);
 /// - 1 (NORMSHORT2): by analogy with 4, not seen yet;
 /// - 2 (NORMPACKED32): Forza Horizon 2 82F05058 feeds `3.0 + n * 2^-22` with scales
 ///   (-511, -511, -511, -3) (constant 82249410), so x, y and z are signed 10-bit fields and w
@@ -833,7 +833,11 @@ fn half_pair(first: u32, second: u32) -> u32 {
     (float_to_half(first) as u32) << 16 | float_to_half(second) as u32
 }
 
-/// IEEE half to IEEE single (exact).
+/// A FLOAT16 half to IEEE single (exact). The top exponent (31) is an ordinary one, not
+/// infinities and NaNs: 0x7FFF is the largest half, 131008.0. Measured on Forza Horizon 2: the
+/// sea plane (bounds beyond +-196 km) keeps its extents as halves saturated to 0x7FFF; read as
+/// NaN (0x7FFFE000 stood in the model's records) every visibility compare failed and no water
+/// was ever drawn. XNA Math's own conversions (xnamathconvert.inl) treat the exponent the same.
 fn half_to_float(half: u16) -> u32 {
     let sign = ((half & 0x8000) as u32) << 16;
     let exponent = ((half >> 10) & 0x1F) as u32;
@@ -845,26 +849,30 @@ fn half_to_float(half: u16) -> u32 {
             let shift = mantissa.leading_zeros() - 21;
             sign | (113 - shift) << 23 | ((mantissa << shift) & 0x3FF) << 13
         }
-        0x1F => sign | 0x7F80_0000 | mantissa << 13,
         _ => sign | (exponent + 112) << 23 | mantissa << 13,
     }
 }
 
-/// IEEE single to IEEE half, rounding to nearest even.
+/// Largest magnitude of a FLOAT16 half (131008.0): what anything beyond it packs to
+const HALF_MAX: u16 = 0x7FFF;
+
+/// IEEE single to a FLOAT16 half, rounding to nearest even; values past the largest half
+/// (infinities and NaNs with them) saturate to it, as the format has no specials
+/// (`half_to_float`).
 fn float_to_half(bits: u32) -> u16 {
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exponent = ((bits >> 23) & 0xFF) as i32;
     let mantissa = bits & 0x7F_FFFF;
     if exponent == 0xFF {
-        return sign | 0x7C00 | if mantissa != 0 { 0x200 } else { 0 };
+        return sign | HALF_MAX;
     }
     let round = |value: u32, shift: u32| {
         let (kept, rest, halfway) = (value >> shift, value & ((1 << shift) - 1), 1 << (shift - 1));
         kept + (rest > halfway || (rest == halfway && kept & 1 == 1)) as u32
     };
     let biased = exponent - 127 + 15;
-    if biased >= 0x1F {
-        return sign | 0x7C00;
+    if biased > 0x1F {
+        return sign | HALF_MAX;
     }
     if biased <= 0 {
         // A subnormal half: units of 2^-24
@@ -873,8 +881,8 @@ fn float_to_half(bits: u32) -> u16 {
         }
         return sign | round(mantissa | 0x80_0000, (14 - biased) as u32) as u16;
     }
-    // A carry out of the mantissa steps the exponent (up to infinity), as it should
-    sign | round((biased as u32) << 23 | mantissa, 13) as u16
+    // A carry out of the mantissa steps the exponent; past the top one it saturates
+    sign | round((biased as u32) << 23 | mantissa, 13).min(HALF_MAX as u32) as u16
 }
 
 /// vpkd3d128 vD,vB,type,pack,shift: packs vB into `pack` words (1: 32 bits, 2: 64 bits), put
@@ -987,13 +995,20 @@ mod tests {
         assert_eq!(f32::from_bits(half_to_float(0x3C00)), 1.0);
         assert_eq!(f32::from_bits(half_to_float(0xC100)), -2.5);
         assert_eq!(f32::from_bits(half_to_float(0x0001)), 2f32.powi(-24));
-        assert_eq!(half_to_float(0x7C00), f32::INFINITY.to_bits());
-        // Every finite half survives the round trip
+        // The top exponent is an ordinary one: no infinities or NaNs
+        assert_eq!(f32::from_bits(half_to_float(0x7C00)), 65536.0);
+        assert_eq!(f32::from_bits(half_to_float(0x7FFF)), 131008.0);
+        assert_eq!(f32::from_bits(half_to_float(0xFFFF)), -131008.0);
+        // Every half survives the round trip
         for half in 0..=u16::MAX {
-            if half & 0x7C00 != 0x7C00 {
-                assert_eq!(float_to_half(half_to_float(half)), half, "{half:#06x}");
-            }
+            assert_eq!(float_to_half(half_to_float(half)), half, "{half:#06x}");
         }
+        // Beyond the largest half, infinities and NaNs: saturated
+        assert_eq!(float_to_half(200_000f32.to_bits()), 0x7FFF);
+        assert_eq!(float_to_half((-200_000f32).to_bits()), 0xFFFF);
+        assert_eq!(float_to_half(131_072f32.to_bits()), 0x7FFF);
+        assert_eq!(float_to_half(f32::INFINITY.to_bits()), 0x7FFF);
+        assert_eq!(float_to_half(f32::NAN.to_bits()) & 0x7FFF, 0x7FFF);
     }
 
     #[test]

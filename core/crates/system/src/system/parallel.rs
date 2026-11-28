@@ -1037,26 +1037,9 @@ fn handle_exit(
             return after;
         }
     }
-    // The audio driver's frame call: its decoding first, without the lock
-    let decoded_ahead = match exit {
-        Exit::SystemCall { .. } => {
-            match run.fast.decode_frame_ahead(state.pc.wrapping_sub(4), view) {
-                Ok(decoded) => decoded,
-                Err(fault) => {
-                    return AfterExit::Stop(Stop::Cpu {
-                        exit: Exit::MemoryFault(fault),
-                        pc: state.pc,
-                        thread: 0,
-                    })
-                }
-            }
-        }
-        _ => false,
-    };
     let mut guard = run.lock();
     doing(worker, 5);
     let system = &mut *guard.system;
-    system.kernel.xma_decoded_ahead = decoded_ahead;
     if exit
         == (Exit::Trap {
             word: DEBUG_PRINT_TRAP,

@@ -528,19 +528,34 @@ impl Session {
                 self.system.retired_instructions as f64 / seconds / 1e6
             ),
             format!(
-                "audio frames: {} called, {} submitted",
-                audio.frames_called, audio.frames_submitted
+                "audio frames: {} called, {} submitted; {} came after their time (latest by {:.1} ms), schedule restarted {} times",
+                audio.frames_called, audio.frames_submitted, audio.frames_late,
+                audio.latest_frame_ticks as f64 / 1e4, audio.schedule_restarts
             ),
             format!(
                 "audio PCM16 samples (both channels): {} produced, {} consumed, {} requested; silence_empty {}, silence_lock {}, overflow_discarded {}",
                 pcm.produced, pcm.consumed, pcm.requested,
                 pcm.silence_empty, pcm.silence_lock, pcm.overflow_discarded
             ),
+            format!(
+                "audio output after the first samples: {} host requests, {} met a short queue (gaps), {} refused by the lock; queued at a request: mean {:.0}, least {} samples",
+                pcm.requests, pcm.gaps, pcm.lock_gaps,
+                pcm.queued_sum as f64 / pcm.requests.max(1) as f64, pcm.queued_least
+            ),
             {
-                let xma = self.system.kernel.xma_decoder.lock().unwrap_or_else(|p| p.into_inner());
+                let xma = self.system.memory.xma_decoder();
                 format!(
                     "xma: {} packets decoded, {} failed; {} stream ends drained ({} samples of last frames recovered, {} of silence completing a block)",
                     xma.counts.packets, xma.errors, xma.counts.drains, xma.counts.drained_samples, xma.counts.padded_samples
+                )
+            },
+            {
+                let xma = self.system.memory.xma_decoder();
+                let counts = xma.counts;
+                format!(
+                    "xma streams: {} begun ({} ask for loops: not applied; {} start inside a packet; {} without a decoder), most contexts at once {}; {} frames decoded, the largest {} samples; cut by reset or release with samples left: {} ({} samples), of them after their input ended {} ({} samples) and with nothing delivered {}; contexts enabled that the decoder left alone (disabled again or locked): {}; output rings filled: {}",
+                    counts.streams, counts.looping_streams, counts.mid_packet_starts, counts.decoder_failures, counts.most_active, counts.frames, counts.largest_frame,
+                    counts.cut_streams, counts.cut_samples, counts.cut_after_input_end, counts.cut_after_input_end_samples, counts.cut_unheard, counts.left_alone, counts.rings_filled
                 )
             },
         ];
@@ -602,6 +617,21 @@ impl Session {
                 }
                 for (warning, count) in processor.warning_list() {
                     lines.push(format!("missing {count} x {warning}"));
+                }
+                if processor.statistics.predicated_skipped > 0 {
+                    let ops: Vec<String> = processor
+                        .statistics
+                        .predicated_skipped_by_opcode
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, &c)| c > 0)
+                        .map(|(op, c)| format!("{op:#04x}:{c}"))
+                        .collect();
+                    lines.push(format!(
+                        "pm4 predicated skipped: {} ({})",
+                        processor.statistics.predicated_skipped,
+                        ops.join(", ")
+                    ));
                 }
             }
             None => {

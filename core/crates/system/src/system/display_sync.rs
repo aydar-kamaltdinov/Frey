@@ -278,7 +278,7 @@ mod tests {
     fn pause_gap_does_not_corrupt_refresh_count() {
         let mut s = state(60.0);
         let real = 1e9 / 59.846;
-        let mut t = 1_000_000_000.0;
+        let mut t: f64 = 1_000_000_000.0;
         for _ in 0..50 {
             s.note_displayed(t.round() as u64);
             t += 2.0 * real;

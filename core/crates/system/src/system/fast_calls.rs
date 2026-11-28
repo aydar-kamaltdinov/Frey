@@ -133,17 +133,12 @@ pub(super) struct FastCalls {
     xuids: [Option<u64>; USERS],
     /// Whether any listener had a notification when the run began; posted later: next run
     notifications_pending: bool,
-    /// Call sites of the audio driver's frame call, and the XMA decoder its decoding is done
-    /// with before the kernel's lock is taken (`decode_frame_ahead`)
-    audio_frame_sites: Vec<u32>,
-    xma_decoder: std::sync::Arc<std::sync::Mutex<crate::kernel::xma_decoder::XmaDecoder>>,
     /// The handle table when the run began and the closes counted then: good while no handle
     /// was closed (`crate::kernel::handles::closes`); a newer handle goes through the kernel
     handles: AddressMap<u32>,
     handle_closes: u64,
     /// Change-detection watermarks so `refresh` rebuilds tables only when kernel state changed
     modules_loaded: usize,
-    internal_calls_len: usize,
     handles_generation: u64,
     tracing_imports: bool,
     /// Objects with waiters and the lock of mutant state (`crate::kernel::scheduler::Contended`)
@@ -162,12 +157,9 @@ impl FastCalls {
             exports: HashMap::default(),
             xuids: [None; USERS],
             notifications_pending: false,
-            audio_frame_sites: Vec::new(),
-            xma_decoder: system.kernel.xma_decoder.clone(),
             handles: AddressMap::default(),
             handle_closes: 0,
             modules_loaded: usize::MAX,
-            internal_calls_len: usize::MAX,
             handles_generation: u64::MAX,
             tracing_imports: !system.trace_import.is_some(),
             contended: system.kernel.scheduler.contended.clone(),
@@ -209,59 +201,6 @@ impl FastCalls {
                 .collect();
             self.modules_loaded = modules_loaded;
         }
-        let internal_calls_len = system.kernel.internal_calls.len();
-        if self.internal_calls_len != internal_calls_len {
-            self.audio_frame_sites = system
-                .kernel
-                .internal_calls
-                .iter()
-                .filter(|(_, &function)| crate::hle::xboxkrnl::xaudio::is_frame_call(function))
-                .map(|(&site, _)| site)
-                .collect();
-            self.internal_calls_len = internal_calls_len;
-        }
-        let handles_generation = system.kernel.handles.generation();
-        if self.handles_generation != handles_generation {
-            self.handle_closes = crate::kernel::handles::closes();
-            self.handles = if FAST_MUTANTS.with(|on| *on) {
-                system.kernel.handles.iter().collect()
-            } else {
-                AddressMap::default()
-            };
-            self.handles_generation = handles_generation;
-        }
-        self.xuids = std::array::from_fn(|user| {
-            system
-                .kernel
-                .profiles
-                .user(user as u32)
-                .map(|profile| profile.xuid)
-        });
-        self.notifications_pending = system
-            .kernel
-            .notifications
-            .listeners
-            .values()
-            .any(|listener| !listener.queue.is_empty());
-    }
-
-    /// For the audio driver's frame call at `call_site`: decodes this frame's XMA without the
-    /// kernel's lock (the decoder has its own; it reads and writes guest memory and the XMA
-    /// registers only). True when it did: the call then skips it
-    /// (`Kernel::xma_decoded_ahead`). False for any other call
-    pub(super) fn decode_frame_ahead(
-        &self,
-        call_site: u32,
-        memory: &mut GuestMemory,
-    ) -> Result<bool, MemoryFault> {
-        if !self.audio_frame_sites.contains(&call_site) {
-            return Ok(false);
-        }
-        self.xma_decoder
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .run(memory)?;
-        Ok(true)
     }
 
     /// Whether the call at `call_site` has a fast form
@@ -581,12 +520,9 @@ mod tests {
             exports: HashMap::default(),
             xuids: [None; USERS],
             notifications_pending: false,
-            audio_frame_sites: Vec::new(),
-            xma_decoder: Default::default(),
             handles: Default::default(),
             handle_closes: crate::kernel::handles::closes(),
             modules_loaded: 0,
-            internal_calls_len: 0,
             handles_generation: 0,
             tracing_imports: false,
             contended: Default::default(),
@@ -643,12 +579,9 @@ mod tests {
             exports: HashMap::default(),
             xuids: [None; USERS],
             notifications_pending: false,
-            audio_frame_sites: Vec::new(),
-            xma_decoder: Default::default(),
             handles: Default::default(),
             handle_closes: crate::kernel::handles::closes(),
             modules_loaded: 0,
-            internal_calls_len: 0,
             handles_generation: 0,
             tracing_imports: false,
             contended: Default::default(),
@@ -701,12 +634,9 @@ mod tests {
             exports: HashMap::default(),
             xuids: [None; USERS],
             notifications_pending: false,
-            audio_frame_sites: Vec::new(),
-            xma_decoder: Default::default(),
             handles: Default::default(),
             handle_closes: crate::kernel::handles::closes(),
             modules_loaded: 0,
-            internal_calls_len: 0,
             handles_generation: 0,
             tracing_imports: false,
             contended: Default::default(),
@@ -756,12 +686,9 @@ mod tests {
             exports: HashMap::default(),
             xuids: [None; USERS],
             notifications_pending: false,
-            audio_frame_sites: Vec::new(),
-            xma_decoder: Default::default(),
             handles: Default::default(),
             handle_closes: crate::kernel::handles::closes(),
             modules_loaded: 0,
-            internal_calls_len: 0,
             handles_generation: 0,
             tracing_imports: false,
             contended: Default::default(),

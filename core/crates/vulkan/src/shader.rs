@@ -28,6 +28,7 @@
 //! What is not translated yet fails with a reason (the draw is dropped and reported once).
 
 use frey_gpu::shader::disasm::{slots, Stage};
+use frey_gpu::shader::questions;
 use frey_gpu::shader::ucode::*;
 
 use crate::spirv::{glsl, op, value, Id, Module};
@@ -202,6 +203,11 @@ const PREDICATE_PUSH_LAST: u32 = 23;
 const RELATIVE_FIRST_CONSTANT: u32 = 63;
 const RELATIVE_SECOND_CONSTANT: u32 = 62;
 
+/// A fetch instruction's filter field that leaves the fetch constant's filter in force
+/// (`instr_tex_filter_t` TEX_FILTER_USE_FETCH_CONST), and the same for its anisotropy
+/// (`instr_aniso_filter_t` ANISO_FILTER_USE_FETCH_CONST)
+const FILTER_FROM_CONSTANT: u32 = 3;
+const ANISOTROPY_FROM_CONSTANT: u32 = 7;
 /// Fetch destination selects
 const SELECT_ZERO: u32 = 4;
 const SELECT_ONE: u32 = 5;
@@ -376,7 +382,10 @@ pub fn control_constants_used(words: &[u32]) -> (Vec<u32>, Vec<u32>) {
     let (mut bools, mut loops) = (Vec::new(), Vec::new());
     for clause in control_flow(&slots) {
         match clause.opcode() {
-            CfOpcode::CondExec | CfOpcode::CondExecEnd => bools.push(clause.bool_address()),
+            CfOpcode::CondExec
+            | CfOpcode::CondExecEnd
+            | CfOpcode::CondExecPredClean
+            | CfOpcode::CondExecPredCleanEnd => bools.push(clause.bool_address()),
             CfOpcode::CondJmp if !clause.force_call() && !clause.predicated_jump() => {
                 bools.push(clause.bool_address())
             }
@@ -400,12 +409,11 @@ pub fn texture_constants_used(words: &[u32]) -> Vec<(u32, Option<(u32, bool)>)> 
             CfOpcode::Exec
             | CfOpcode::ExecEnd
             | CfOpcode::CondPredExec
-            | CfOpcode::CondPredExecEnd
+            | CfOpcode::CondPredExecEnd => None,
+            CfOpcode::CondExec
+            | CfOpcode::CondExecEnd
             | CfOpcode::CondExecPredClean
-            | CfOpcode::CondExecPredCleanEnd => None,
-            CfOpcode::CondExec | CfOpcode::CondExecEnd => {
-                Some((clause.bool_address(), clause.condition()))
-            }
+            | CfOpcode::CondExecPredCleanEnd => Some((clause.bool_address(), clause.condition())),
             _ => continue,
         };
         let mut sequence = clause.exec_sequence();
@@ -639,6 +647,8 @@ fn emit_clauses(
     while index < end {
         let clause = cfs[index];
         let opcode = clause.opcode();
+        let notes = &mut builder.notes;
+        questions::control_flow(clause, |question| note_once(notes, question));
         match opcode {
             CfOpcode::Nop | CfOpcode::Alloc | CfOpcode::MarkVsFetchDone => {}
             CfOpcode::Exec
@@ -730,8 +740,12 @@ fn emit_clauses(
                 builder.unless_skipped(index, |builder| {
                     match opcode {
                         CfOpcode::Exec | CfOpcode::ExecEnd => run(builder)?,
-                        // Bool-conditioned: run where the constant equals the condition
-                        CfOpcode::CondExec | CfOpcode::CondExecEnd => {
+                        // Bool-conditioned: run where the constant equals the condition.
+                        // COND_EXEC_PRED_CLEAN is bool-conditioned too (see `CfOpcode`)
+                        CfOpcode::CondExec
+                        | CfOpcode::CondExecEnd
+                        | CfOpcode::CondExecPredClean
+                        | CfOpcode::CondExecPredCleanEnd => {
                             if control.bool(clause.bool_address()) == clause.condition() {
                                 run(builder)?;
                             }
@@ -747,7 +761,9 @@ fn emit_clauses(
             }
             CfOpcode::CondJmp => {
                 let target = clause.jump_address() as usize;
-                if clause.jump_direction() || target <= index {
+                // The target alone tells a backward jump: the direction bit is set on forward
+                // jumps too (Mesa's a2xx compiler sets it when the target lies ahead)
+                if target <= index {
                     return Err(format!("jump {index} -> {target} (backward)"));
                 }
                 builder.unless_skipped(index, |builder| {
@@ -2262,6 +2278,9 @@ impl Builder {
     // ALU
 
     fn alu(&mut self, alu: Alu) -> Result<(), String> {
+        let source_count = VECTOR_OPCODES[alu.vector_opcode() as usize].1;
+        let notes = &mut self.notes;
+        questions::alu(alu, source_count, |question| note_once(notes, question));
         if alu.predicate_select() & 2 != 0 {
             let wanted = alu.predicate_select() & 1 != 0;
             return self.when_predicate(wanted, |builder| builder.alu_body(alu));
@@ -2617,9 +2636,6 @@ impl Builder {
                 (maximum, true)
             }
             24..=27 => {
-                if self.stage != Stage::Pixel {
-                    return Err("vector kill outside a pixel shader".into());
-                }
                 let compare = [
                     op::F_ORD_EQUAL,
                     op::F_ORD_GREATER_THAN,
@@ -2629,7 +2645,9 @@ impl Builder {
                 let condition = self.compare(compare, a, b, true);
                 let boolean = self.boolean;
                 let any = self.compute(op::ANY, boolean, &[condition]);
-                if !no_kill() {
+                // Only pixel shaders kill; other stages just take the comparison's result
+                // (AMD R600 ISA, KILL: "ignored in other program types")
+                if !no_kill() && self.stage == Stage::Pixel {
                     self.kill_if(any);
                 }
                 (self.select_one(condition, true), false)
@@ -2644,6 +2662,18 @@ impl Builder {
         Ok(Some(result))
     }
 
+    /// RECIP_FF and RECIPSQ_FF: an infinite result (a zero operand) is 0, not the largest float
+    /// of the _CLAMP variants (AMD R600 ISA, RECIP_FF / RECIPSQRT_FF: "+-INFINITY becomes
+    /// +-ZERO"). `value` is the clamped result of the other variants, taken unless `applies`.
+    fn fixed_function_zero(&mut self, applies: bool, operand: Id, value: Id) -> Id {
+        if !applies {
+            return value;
+        }
+        let (float, zero) = (self.float, self.fconst(0.0));
+        let divides_by_zero = self.compare(op::F_ORD_EQUAL, operand, zero, false);
+        self.compute(op::SELECT, float, &[divides_by_zero, zero, value])
+    }
+
     /// MUL/ADD/SUB_CONST_0/1: a constant channel with a register channel, decoded by
     /// `Alu::constant_scalar_operands`. Read this way the game's shaders make sense: R7 =
     /// C5.yxz * R1.y next to R10 = C6.yxz * R1.y (vs 0fa57320), pow() as exp(C12.x * log x),
@@ -2653,6 +2683,14 @@ impl Builder {
     /// constant: in Fable II, 1 - fog in its terrain's alpha (ps 57738d98, no negate; register -
     /// constant left the ground black), C78.y - depth and, negated, depth - C78.z for depth of
     /// field's near and far ranges (ps 40c30db0; -C - R left its fog out).
+    /// ADD takes the same rule, -(constant + register): Forza Horizon 2's far shadow cascades
+    /// (ps 793cd355, 6fd21975) size their filter by `0.25 * (next row's depth + ADD_CONST)`
+    /// with the negated ADD_CONST of 0.5 and this row's depth, a depth slope minus 0.5 only
+    /// when the sum is negated; -C + R gave depth sums, always the widest filter, and washed
+    /// the far shadows out. The compiler's choice of forms agrees: of that title's 2500 such
+    /// operations no MUL is negated (the sign folds into the constant), 413 SUBs are (register -
+    /// constant: its alpha tests are `SUB_CONST -C255.x, alpha` then KILLGT 0 > result) and only
+    /// 4 ADDs, the one form no other spelling gives; -C + R or C - R would be SUBs.
     fn constant_scalar(&mut self, alu: Alu, opcode: u32) -> Id {
         let float = self.float;
         let operands = alu.constant_scalar_operands();
@@ -2667,13 +2705,17 @@ impl Builder {
                 true => self.compute(op::F_SUB, float, &[b, a]),
             };
         }
+        if opcode - CONSTANT_SCALAR_FIRST >= 2 {
+            let sum = self.compute(op::F_ADD, float, &[a, b]);
+            return match operands.negate {
+                false => sum,
+                true => self.compute(op::F_NEGATE, float, &[sum]),
+            };
+        }
         if operands.negate {
             a = self.compute(op::F_NEGATE, float, &[a]);
         }
-        match opcode - CONSTANT_SCALAR_FIRST {
-            0 | 1 => self.legacy_mul(a, b, false),
-            _ => self.compute(op::F_ADD, float, &[a, b]),
-        }
+        self.legacy_mul(a, b, false)
     }
 
     /// CUBEv: cube map face coordinates of a direction, as AMD's R600 ISA defines CUBE (the
@@ -2779,12 +2821,14 @@ impl Builder {
                 self.compute(op::SELECT, float, &[condition, zero, one])
             }
             MOVE_ADDRESS | MOVE_ADDRESS_FLOOR => {
-                let rounding = if opcode == MOVE_ADDRESS {
-                    glsl::ROUND_EVEN
+                // MOVA rounds as floor(x + 0.5) (AMD R600 ISA, MOVA), MOVA_FLOOR as floor(x)
+                let operand = if opcode == MOVE_ADDRESS {
+                    let half = self.fconst(0.5);
+                    self.compute(op::F_ADD, float, &[a, half])
                 } else {
-                    glsl::FLOOR
+                    a
                 };
-                let rounded = self.glsl(float, rounding, &[a]);
+                let rounded = self.glsl(float, glsl::FLOOR, &[operand]);
                 let int = self.int;
                 let whole = self.compute(op::CONVERT_F_TO_S, int, &[rounded]);
                 let (low, high) = (
@@ -2841,13 +2885,15 @@ impl Builder {
                 // Clamp ±Inf (1/0) and NaN to ±FLT_MAX (AMD R600 RECIP_CLAMP).
                 let val = self.compute(op::F_DIV, float, &[one, a]);
                 let (lo, hi) = (self.fconst(-f32::MAX), self.fconst(f32::MAX));
-                self.glsl(float, glsl::N_CLAMP, &[val, lo, hi])
+                let clamped = self.glsl(float, glsl::N_CLAMP, &[val, lo, hi]);
+                self.fixed_function_zero(opcode == 18, a, clamped)
             }
             20 | 21 | 22 => {
                 // Clamp +Inf (rsqrt(0)) and NaN to [0, FLT_MAX] (AMD R600 RECIPSQ_CLAMP).
                 let val = self.glsl(float, glsl::INVERSE_SQRT, &[a]);
                 let hi = self.fconst(f32::MAX);
-                self.glsl(float, glsl::N_CLAMP, &[val, zero, hi])
+                let clamped = self.glsl(float, glsl::N_CLAMP, &[val, zero, hi]);
+                self.fixed_function_zero(opcode == 21, a, clamped)
             }
             // The operand from W minus the one from X: Beyond Good & Evil HD's linear fog
             // takes 1 / (end - start) from `SUBs C4.xxyy` with C4 = (start 0, end 5000); X - W
@@ -2855,9 +2901,6 @@ impl Builder {
             25 => self.compute(op::F_SUB, float, &[w, z]),
             26 => self.compute(op::F_SUB, float, &[a, previous]),
             35..=39 => {
-                if self.stage != Stage::Pixel {
-                    return Err("scalar kill outside a pixel shader".into());
-                }
                 let (compare, reference) = match opcode {
                     35 => (op::F_ORD_EQUAL, zero),
                     36 => (op::F_ORD_GREATER_THAN, zero),
@@ -2866,7 +2909,9 @@ impl Builder {
                     _ => (op::F_ORD_EQUAL, one),
                 };
                 let condition = self.compare(compare, a, reference, false);
-                self.kill_if(condition);
+                if self.stage == Stage::Pixel {
+                    self.kill_if(condition);
+                }
                 self.select_one(condition, false)
             }
             40 => {
@@ -2980,6 +3025,10 @@ impl Builder {
     /// Emits one or more consecutive vertex fetches sharing the same vertex slot under a
     /// single coherent `in_cache` branch, deduplicating index calculation and cutting CFG blocks.
     fn vertex_fetch_batch(&mut self, fetches: &[Fetch]) -> Result<(), String> {
+        for &fetch in fetches {
+            let notes = &mut self.notes;
+            questions::vertex_fetch(fetch, |question| note_once(notes, question));
+        }
         if self.stage != Stage::Vertex {
             return Err("vertex fetch in a pixel shader".into());
         }
@@ -3229,13 +3278,24 @@ impl Builder {
     }
 
     fn texture_fetch(&mut self, fetch: Fetch, weights: bool) -> Result<(), String> {
+        let notes = &mut self.notes;
+        questions::texture_fetch(fetch, |question| note_once(notes, question));
         let vertex = self.stage == Stage::Vertex;
         let constant = fetch.texture_constant();
         if fetch.texture_register_gradients() {
             self.note("texture fetch with USE_REG_GRADIENTS: the set gradients ignored");
         }
-        if fetch.texture_lod_bias() != 0 {
-            self.note("texture fetch LOD_BIAS ignored");
+        // Per-instruction overrides of the fetch constant's sampler state that have no
+        // per-fetch equivalent here (one sampler per texture binding)
+        let [_, _, mip_filter] = fetch.texture_filters();
+        if mip_filter != FILTER_FROM_CONSTANT {
+            self.note("texture fetch MIP filter override ignored (the fetch constant's used)");
+        }
+        if fetch.texture_anisotropy() != ANISOTROPY_FROM_CONSTANT {
+            self.note("texture fetch anisotropy override ignored (the fetch constant's used)");
+        }
+        if fetch.texture_volume_filters() != [FILTER_FROM_CONSTANT; 2] {
+            self.note("texture fetch volume filter override ignored (the fetch constant's used)");
         }
         if vertex && (self.cubes | self.volumes) & (1 << constant) != 0 {
             return Err("cube or 3D texture fetch in a vertex shader".into());
@@ -3372,29 +3432,48 @@ impl Builder {
                 .collect();
             return self.write_fetched(fetch, &components);
         }
-        // Vertex shaders have no derivatives: the top level (Fable II's vertex textures)
-        let texel = if fetch.texture_register_lod() && !ignore_register_lod() {
-            // The LOD TEX_SET_TEX_LOD set (`set_texture_lod`)
-            let lod = self.load_texture_lod();
-            self.compute(
-                op::IMAGE_SAMPLE_EXPLICIT_LOD,
-                vec4,
-                &[image, coordinates, value::IMAGE_OPERANDS_LOD, lod],
-            )
-        } else if vertex {
-            let lod = self.fconst(0.0);
-            self.compute(
-                op::IMAGE_SAMPLE_EXPLICIT_LOD,
-                vec4,
-                &[image, coordinates, value::IMAGE_OPERANDS_LOD, lod],
-            )
-        } else {
+        // The LOD is the sum of its enabled parts (`instr_fetch_tex_t`): the one computed from
+        // the coordinates' derivatives (USE_COMP_LOD; pixel shaders only, vertex shaders have
+        // no derivatives: Fable II's vertex textures read the top level), the register's
+        // (USE_REG_LOD, set by TEX_SET_TEX_LOD) and the instruction's LOD_BIAS. The shader
+        // compiler's output shows the sum: Forza Horizon 2 samples with both the computed and
+        // the register LOD where the register holds a literal constant (ps 1920a01a: a
+        // tex2Dbias), and with the register alone for explicit levels (ps 0b2292ca).
+        let register = fetch.texture_register_lod() && !ignore_register_lod();
+        let computed = fetch.texture_computed_lod() && !vertex;
+        let float = self.float;
+        let mut added = register.then(|| self.load_texture_lod());
+        if fetch.texture_lod_bias() != 0 {
+            // Units assumed: 4 fraction bits, as D3D9's sampler bias range of +-4 would fit
+            // 7 signed bits; the references name the field without its radix
+            self.note("texture fetch LOD_BIAS: 1/16 level units assumed");
+            let bias = self.fconst(fetch.texture_lod_bias() as f32 / 16.0);
+            added = Some(match added {
+                Some(lod) => self.compute(op::F_ADD, float, &[lod, bias]),
+                None => bias,
+            });
+        }
+        let texel = if computed {
             // Under a predicate or jump: all lanes still sample (`when_active`), so the
             // derivatives are defined (with FREY_PREDICATE_BRANCHES they are not)
             if self.active.is_some() {
                 self.note("implicit-LOD sample under a predicate: taken by every lane (lane mask)");
             }
-            self.compute(op::IMAGE_SAMPLE_IMPLICIT_LOD, vec4, &[image, coordinates])
+            match added {
+                Some(bias) => self.compute(
+                    op::IMAGE_SAMPLE_IMPLICIT_LOD,
+                    vec4,
+                    &[image, coordinates, value::IMAGE_OPERANDS_BIAS, bias],
+                ),
+                None => self.compute(op::IMAGE_SAMPLE_IMPLICIT_LOD, vec4, &[image, coordinates]),
+            }
+        } else {
+            let lod = added.unwrap_or_else(|| self.fconst(0.0));
+            self.compute(
+                op::IMAGE_SAMPLE_EXPLICIT_LOD,
+                vec4,
+                &[image, coordinates, value::IMAGE_OPERANDS_LOD, lod],
+            )
         };
         // SQ_TEX_3 EXP_ADJUST applies to sampled values, in both stages, before this
         // instruction's destination selects. Descriptor-injected 0 and 1 have identity
@@ -3673,9 +3752,7 @@ impl Builder {
 
     /// Notes something the translation leaves out (`Translated::notes`), once a shader
     fn note(&mut self, what: &'static str) {
-        if !self.notes.contains(&what) {
-            self.notes.push(what);
-        }
+        note_once(&mut self.notes, what);
     }
 
     /// Registers start at 0; VS R0.x = vertex index, PS R(n) = interpolant n; position (0,0,0,1).
@@ -4613,6 +4690,9 @@ mod tests {
                         "ok   {name}: textures {:?} vertex slots {:?}",
                         translated.textures, translated.vertex_slots
                     );
+                    for note in &translated.notes {
+                        eprintln!("note {name}: {note}");
+                    }
                 }
                 Err(reason) => failures.push(format!("fail {name}: {reason}")),
             }
@@ -4620,6 +4700,13 @@ mod tests {
         for failure in &failures {
             eprintln!("{failure}");
         }
+    }
+}
+
+/// Adds `what` to a shader's notes unless it is there already
+fn note_once(notes: &mut Vec<&'static str>, what: &'static str) {
+    if !notes.contains(&what) {
+        notes.push(what);
     }
 }
 

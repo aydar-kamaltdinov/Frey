@@ -42,6 +42,12 @@ pub enum CfOpcode {
     Return,
     CondJmp,
     Alloc,
+    /// Conditioned by a bool constant like `CondExec`, not by the predicate (the name says the
+    /// clause leaves the predicate as it was). Measured on Forza Horizon 2's shaders: of 72
+    /// that use it without `CondPredExec`, 70 never set a predicate at all, and their clauses
+    /// carry bool addresses (0xE4, 0x82..., pixel shader bools) in if/else pairs. Run by the
+    /// never-set predicate, the "else" side always ran: the sea took no light and came out
+    /// black.
     CondExecPredClean,
     CondExecPredCleanEnd,
     MarkVsFetchDone,
@@ -512,9 +518,29 @@ impl Fetch {
     pub fn texture_register_gradients(self) -> bool {
         self.0.bit(64)
     }
-    /// LOD_BIAS: 7 bits added to the LOD (0: none)
-    pub fn texture_lod_bias(self) -> u32 {
-        self.0.bits(64 + 2, 7)
+    /// LOD_BIAS: added to the LOD, 7 bits signed (`instr_fetch_tex_t` lod_bias)
+    pub fn texture_lod_bias(self) -> i32 {
+        ((self.0.bits(64 + 2, 7) << 25) as i32) >> 25
+    }
+    /// USE_COMP_LOD: the LOD computed from the coordinates' derivatives takes part
+    pub fn texture_computed_lod(self) -> bool {
+        self.0.bit(32 + 28)
+    }
+    /// The instruction's anisotropy (`instr_aniso_filter_t`; 7 the fetch constant's)
+    pub fn texture_anisotropy(self) -> u32 {
+        self.0.bits(32 + 18, 3)
+    }
+    /// ARBITRARY_FILTER (`instr_arbitrary_filter_t`; 7 the fetch constant's)
+    pub fn texture_arbitrary_filter(self) -> u32 {
+        self.0.bits(32 + 21, 3)
+    }
+    /// The instruction's filters between a 3D texture's slices: mag, min (3 the constant's)
+    pub fn texture_volume_filters(self) -> [u32; 2] {
+        [self.0.bits(32 + 24, 2), self.0.bits(32 + 26, 2)]
+    }
+    /// FETCH_VALID_ONLY
+    pub fn texture_valid_only(self) -> bool {
+        self.0.bit(19)
     }
     /// Texel offsets x, y, z added to the coordinates: 5-bit signed, in half texels
     pub fn texture_offsets(self) -> [i32; 3] {

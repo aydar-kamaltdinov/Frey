@@ -260,8 +260,7 @@ fn indices_from_source(
         other => {
             // Debugging aid: the first few draws of an unknown type, with their indices
             static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if dbg.log_unknown_primitives
-                && SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8
+            if SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8
             {
                 let r = bus.registers();
                 eprintln!(

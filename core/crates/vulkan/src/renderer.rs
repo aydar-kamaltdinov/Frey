@@ -243,6 +243,28 @@ fn su_vtx_quant_steps(su_vtx_cntl: u32) -> f32 {
 
 /// Quantizes a pre-window-offset coordinate `win` (in host pixels at `scale`) according to
 /// `PA_SU_VTX_CNTL` (`ROUND_MODE` bits 2:1, `QUANT_MODE` bits 5:3), matching `shader.rs`.
+/// SQ_TEX_4 LOD_BIAS (bits 12-21; a2xx rnndb: signed fixed point, 5 fraction bits), in levels
+fn sampler_lod_bias(word4: u32) -> f32 {
+    let raw = (((word4 >> 12) & 0x3FF) << 22) as i32 >> 22;
+    raw as f32 / 32.0
+}
+
+/// SQ_TEX_4 MIP_MIN_LEVEL (bits 2-5): the most detailed level sampling may use
+fn sampler_min_level(word4: u32) -> f32 {
+    ((word4 >> 2) & 0xF) as f32
+}
+
+/// The largest anisotropy a sampler asks for: SQ_TEX_3 ANISO_FILTER (bits 25-27; a2xx rnndb,
+/// sq_tex_aniso_filter: 0 disabled, 1..5 = 1:1, 2:1, 4:1, 8:1, 16:1). 6 is not named there and
+/// 7 takes the value from the fetch instruction, which is not read here: both filter without
+/// anisotropy.
+fn sampler_anisotropy(word3: u32) -> f32 {
+    match (word3 >> 25) & 7 {
+        level @ 2..=5 => (1 << (level - 1)) as f32,
+        _ => 1.0,
+    }
+}
+
 #[cfg(test)]
 fn quantize_su_vtx_coord(win: f32, su_vtx_cntl: u32, scale: f32) -> f32 {
     let quant_scale = su_vtx_quant_steps(su_vtx_cntl) / scale;
@@ -1467,7 +1489,7 @@ pub struct VulkanRenderer {
     /// The same by size class in bytes (report)
     buffer_class_uses: std::collections::BTreeMap<u64, [u64; 2]>,
     /// Samplers by fetch constant addressing, filters and border (`sampler`)
-    samplers: HashMap<u32, vk::Sampler>,
+    samplers: HashMap<u64, vk::Sampler>,
     /// Debugging (env FREY_SKIP_SHADER, comma-separated hash prefixes as in shader dump
     /// names): draws using one of these vertex or pixel shaders are skipped
     skip_shaders: Vec<String>,
@@ -3466,6 +3488,18 @@ impl VulkanRenderer {
                     draw.vertex_hash >> 32
                 );
                 self.ignored_note(&note);
+                // Debugging (env FREY_LOG_SUSPICIOUS_VERTICES=1): where the buffer is and the
+                // words of the vertices around the first bad one (stderr)
+                if env_once!("FREY_LOG_SUSPICIOUS_VERTICES").is_some() {
+                    let base = reg::FETCH_CONSTANTS + 2 * constant;
+                    let (first, second) = (bus.registers().get(base), bus.registers().get(base + 1));
+                    eprintln!("{note}: buffer {:08X}, {} words, fetch words {first:08X} {second:08X}", first & !3, (second >> 2) & 0xFF_FFFF);
+                    for near in vertex.saturating_sub(2)..(vertex + 3).min(count) {
+                        let at = (near * stride) as usize;
+                        let row: Vec<String> = words.get(at..at + stride as usize).unwrap_or(&[]).iter().map(|w| format!("{w:08X}")).collect();
+                        eprintln!("  vertex {near}: {}", row.join(" "));
+                    }
+                }
                 break;
             }
         }
@@ -3947,8 +3981,9 @@ impl VulkanRenderer {
     /// PA_SU_POLY_OFFSET_FRONT/BACK_OFFSET, a2xx rnndb; the title sets it, e.g. 0.0001 on Fable
     /// II's occlusion boxes and points).
     /// Returns `(constant_depth_offset, slope_scale)`. The constant offset is in D3D9 depth
-    /// units (added in the vertex shader), while the slope scale is passed to Vulkan's
-    /// dynamic `vkCmdSetDepthBias` (`depthBiasSlopeFactor`).
+    /// units (added in the vertex shader), while `PA_SU_POLY_OFFSET_*_SCALE` is stored in 1/16
+    /// subpixel units (16x D3D9 `SLOPESCALEDEPTHBIAS`) and divided by 16 before being passed
+    /// to Vulkan's dynamic `vkCmdSetDepthBias` (`depthBiasSlopeFactor`).
     fn polygon_offset(&mut self, bus: &mut dyn GpuBus) -> (f32, f32) {
         let r = bus.registers();
         let mode = r.get(reg::PA_SU_SC_MODE_CNTL);
@@ -3984,7 +4019,10 @@ impl VulkanRenderer {
                 .and_then(|t| t.parse().ok())
                 .unwrap_or(1.0)
         });
-        (f32::from_bits(offset) * factor, f32::from_bits(scale) * factor)
+        (
+            f32::from_bits(offset) * factor,
+            (f32::from_bits(scale) / 16.0) * factor,
+        )
     }
 
     fn surface_samples(&self, bus: &mut dyn GpuBus) -> u32 {
@@ -6811,9 +6849,15 @@ impl VulkanRenderer {
     }
 
     /// The sampler of fetch constant `words`: addressing (SQ_TEX_0 CLAMP_X/Y/Z), filters
-    /// (SQ_TEX_3 XY_MAG/MIN, MIP), border color (SQ_TEX_5); made once per combination.
+    /// (SQ_TEX_3 XY_MAG/MIN, MIP), anisotropy (SQ_TEX_3 ANISO_FILTER), the most detailed level
+    /// allowed and the LOD bias (SQ_TEX_4 MIP_MIN_LEVEL, LOD_BIAS), border color (SQ_TEX_5);
+    /// made once per combination.
     fn sampler(&mut self, words: &[u32; 6]) -> Result<vk::Sampler, String> {
-        let key = (words[0] >> 10) & 0x1FF | ((words[3] >> 19) & 0x3F) << 9 | (words[5] & 3) << 15;
+        let key = ((words[0] >> 10) & 0x1FF) as u64
+            | (((words[3] >> 19) & 0x1FF) as u64) << 9
+            | ((words[5] & 3) as u64) << 18
+            | (((words[4] >> 2) & 0xF) as u64) << 20
+            | (((words[4] >> 12) & 0x3FF) as u64) << 24;
         if let Some(&sampler) = self.samplers.get(&key) {
             return Ok(sampler);
         }
@@ -6839,6 +6883,7 @@ impl VulkanRenderer {
             2 => vk::BorderColor::FLOAT_OPAQUE_BLACK,
             _ => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
         };
+        let limit = self.context.device.max_lod_bias;
         // SAMPLER: mip 0 point, 1 linear, 2 base map only
         let info = vk::SamplerCreateInfo::default()
             .mag_filter(filter(mag))
@@ -6852,7 +6897,14 @@ impl VulkanRenderer {
             .address_mode_v(address((words[0] >> 13) & 7))
             .address_mode_w(address((words[0] >> 16) & 7))
             .border_color(border)
+            .min_lod(if mip == 2 { 0.0 } else { sampler_min_level(words[4]) })
+            .mip_lod_bias(sampler_lod_bias(words[4]).clamp(-limit, limit))
             .max_lod(if mip == 2 { 0.0 } else { vk::LOD_CLAMP_NONE });
+        let anisotropy = sampler_anisotropy(words[3]).min(self.context.device.max_anisotropy);
+        let info = match anisotropy > 1.0 {
+            true => info.anisotropy_enable(true).max_anisotropy(anisotropy),
+            false => info,
+        };
         // SAFETY: object creation with a valid info; destroyed in Drop
         let sampler =
             unsafe { self.context.vk().create_sampler(&info, None) }.map_err(|e| e.to_string())?;
@@ -7410,16 +7462,34 @@ impl VulkanRenderer {
         for (format, key) in formats.iter_mut().zip(keys.iter()).take(targets as usize) {
             *format = key.map_or(0, |key| key.format);
         }
+        let clip_cntl = bus.registers().get(PA_CL_CLIP_CNTL);
+        if clip_cntl & 0x3F != 0 {
+            self.ignored_note("PA_CL_CLIP_CNTL user clip planes enabled (ignored)");
+        }
+        if clip_cntl & ((1 << 26) | (1 << 27)) != 0 {
+            self.ignored_note("PA_CL_CLIP_CNTL ZCLIP_NEAR/FAR_DISABLE (ignored)");
+        }
+        if clip_cntl & CLIP_DISABLE == 0 && clip_cntl & (1 << 19) == 0 {
+            self.ignored_note("PA_CL_CLIP_CNTL OpenGL [-1,1] clip space (DX_CLIP_SPACE_DEF=0)");
+        }
+        let vs_const_base = bus.registers().get(SQ_VS_CONST) & 0x1FF;
+        let ps_const_base = bus.registers().get(SQ_PS_CONST) & 0x1FF;
+        if vs_const_base != 0 || (ps_const_base != 0 && ps_const_base != shader::STAGE_CONSTANTS) {
+            self.ignored_note("SQ_VS_CONST / SQ_PS_CONST non-default constant window base");
+        }
+        if !self.depth_only && target_key.samples == 1 && colorcontrol & ALPHA_TO_MASK_ENABLE != 0 {
+            self.ignored_note("RB_COLORCONTROL ALPHA_TO_MASK_ENABLE on 1x MSAA fallback");
+        }
         let key = PipelineKey {
             formats,
-            clip_disabled: bus.registers().get(PA_CL_CLIP_CNTL) & CLIP_DISABLE != 0,
+            clip_disabled: clip_cntl & CLIP_DISABLE != 0,
             samples: target_key.samples.max(1),
             vertex,
             pixel,
             blend,
             targets,
             color_mask,
-            alpha_to_coverage: colorcontrol & ALPHA_TO_MASK_ENABLE != 0,
+            alpha_to_coverage: !self.depth_only && colorcontrol & ALPHA_TO_MASK_ENABLE != 0,
             // Rectangles have no facing to cull
             cull: if rectangles {
                 0
@@ -7582,7 +7652,7 @@ impl VulkanRenderer {
             let registers = bus.registers();
             // The alpha test (shader::PIXEL_ALPHA_TEST_VECTOR / ALPHA_TEST_VECTOR)
             let control = registers.get(reg::RB_COLORCONTROL);
-            let function = if control & ALPHA_TEST_ENABLE != 0 {
+            let function = if !self.depth_only && control & ALPHA_TEST_ENABLE != 0 {
                 control & ALPHA_FUNCTION_MASK
             } else {
                 ALPHA_FUNCTION_ALWAYS
@@ -9570,8 +9640,15 @@ impl VulkanRenderer {
         }
         if clear_color {
             let value = bus.registers().get(reg::RB_COLOR_CLEAR);
-            let [a, r, g, b] = value.to_be_bytes();
-            let color = [r, g, b, a].map(|c| c as f32 / 255.0);
+            let source = (bus.registers().get(reg::RB_COPY_CONTROL) & 3) as usize;
+            let raw_format = (bus.registers().get(COLOR_INFO_REGISTERS[source]) >> 16) & 0xF;
+            let color = clear_color_for_format(raw_format, value);
+            if debug().log_resolves && self.log.len() < 4000 {
+                self.log.push(format!(
+                    "  color clear fmt {raw_format} ({value:08X}) -> {color:?} of ({:03X}, {}) rect {rect:?}",
+                    target_key.base, target_key.pitch
+                ));
+            }
             // A clear to a colour other than zero writes the target: a later whole clear must
             // cover those rows (`clear_whole`)
             if value != 0 {
@@ -11552,7 +11629,7 @@ impl VulkanRenderer {
         if debug().frame_draws == Some(self.frames) {
             let r = bus.registers();
             eprintln!(
-                "frame draw {} vs {:08x} ps {:08x} prim {} count {} source {} major {} vgt {:08X?} ib {:08X} surface {:08X} color {:08X} depth {:08X} blend {:08X} mode {:08X} depthcontrol {:08X} mask {:08X} window {:08X} t0 {:08X} vport {:?} vte {:08X} clip {:08X} sc_mode {:08X} poly_offset {:?} stencil {:08X} {:08X} depth_clear {:08X} fetch {:08X?} const windows {:08X} {:08X} ps c0-5 {:?} window scissor {:08X}-{:08X} screen scissor {:08X}-{:08X}",
+                "frame draw {} vs {:08x} ps {:08x} prim {} count {} source {} major {} vgt {:08X?} ib {:08X} surface {:08X} color {:08X} depth {:08X} blend {:08X} colorcontrol {:08X} alpharef {} mode {:08X} depthcontrol {:08X} mask {:08X} window {:08X} t0 {:08X} vport {:?} vte {:08X} clip {:08X} sc_mode {:08X} poly_offset {:?} stencil {:08X} {:08X} depth_clear {:08X} fetch {:08X?} const windows {:08X} {:08X} ps c0-5 {:?} window scissor {:08X}-{:08X} screen scissor {:08X}-{:08X} bools {:08X?}",
                 self.draws,
                 draw.vertex_hash >> 32,
                 draw.pixel_hash >> 32,
@@ -11568,6 +11645,8 @@ impl VulkanRenderer {
                 r.get(0x2001),
                 r.get(reg::RB_DEPTH_INFO),
                 r.get(0x2201),
+                r.get(reg::RB_COLORCONTROL),
+                f32::from_bits(r.get(RB_ALPHA_REF)),
                 r.get(reg::RB_MODECONTROL),
                 r.get(0x2200),
                 r.get(0x2104),
@@ -11590,6 +11669,7 @@ impl VulkanRenderer {
                 r.get(reg::PA_SC_WINDOW_SCISSOR_BR),
                 r.get(0x200E),
                 r.get(0x200F),
+                (0..8).map(|i| r.get(BOOL_CONSTANTS + i)).collect::<Vec<_>>(),
             );
         }
         match bus.registers().get(reg::RB_MODECONTROL) & 7 {

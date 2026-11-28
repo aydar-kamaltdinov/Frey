@@ -179,6 +179,7 @@ pub mod value {
     pub const DIM_2D: u32 = 1;
     pub const DIM_3D: u32 = 2;
     pub const DIM_CUBE: u32 = 3;
+    pub const IMAGE_OPERANDS_BIAS: u32 = 0x1;
     pub const IMAGE_OPERANDS_LOD: u32 = 0x2;
     pub const FUNCTION_CONTROL_NONE: u32 = 0;
     pub const SELECTION_CONTROL_NONE: u32 = 0;

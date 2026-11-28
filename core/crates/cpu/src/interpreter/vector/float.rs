@@ -217,7 +217,7 @@ fn dot(a: u128, b: u128, count: usize, context: &Context) -> u128 {
     let (a, b) = (floats(a), floats(b));
     let product = |i: usize| {
         let (x, y) = (context.flush(a[i]), context.flush(b[i]));
-        ordered(x, y, || x * y)
+        ordered(x, y, || overflow_as_nan(x, y, x * y))
     };
     let mut sum = product(0);
     for i in 1..count {
@@ -225,6 +225,21 @@ fn dot(a: u128, b: u128, count: usize, context: &Context) -> u128 {
         sum = ordered(sum, term, || sum + term);
     }
     from_floats([context.flush(sum); 4])
+}
+
+/// A product of the dot products: finite factors whose product overflows give a NaN, not an
+/// infinity. Derived from Forza Horizon 2's closest-points search (82ECD9E8): it starts with
+/// the closest point at -FLT_MAX in every element and the last squared distance at FLT_MAX,
+/// then stops when `epsilon * last >= last - vmsum3fp128(point, point)`. With an infinite dot
+/// product that is true at once (`last - inf = -inf`) and no body ever touches another; the
+/// search only runs on if the comparison is unordered, a NaN. Unconfirmed on hardware: what
+/// infinite factors and a sum of finite products that overflows give (IEEE here).
+fn overflow_as_nan(x: f32, y: f32, product: f32) -> f32 {
+    if product.is_infinite() && x.is_finite() && y.is_finite() {
+        f32::from_bits(DEFAULT_NAN)
+    } else {
+        product
+    }
 }
 
 /// vmsum4fp128: dot product of all four elements, in every element
@@ -258,6 +273,18 @@ mod tests {
         let a = from_floats([1.0, 2.0, 3.0, 4.0]);
         assert_eq!(floats(dot3(a, a, &mut context)), [14.0; 4]);
         assert_eq!(floats(dot4(a, a, &mut context)), [30.0; 4]);
+    }
+
+    #[test]
+    fn dot_product_overflow_is_unordered() {
+        let mut context = Context::default();
+        let far = from_floats([-f32::MAX; 4]);
+        assert!(floats(dot3(far, far, &mut context))[0].is_nan());
+        // Infinite factors and ordinary values keep their IEEE results
+        let infinite = from_floats([f32::INFINITY, 1.0, 1.0, 1.0]);
+        assert_eq!(floats(dot3(infinite, infinite, &mut context))[0], f32::INFINITY);
+        let big = from_floats([1e19, 0.0, 0.0, 0.0]);
+        assert_eq!(floats(dot3(big, big, &mut context))[0], 1e19f32 * 1e19f32);
     }
 
     #[test]

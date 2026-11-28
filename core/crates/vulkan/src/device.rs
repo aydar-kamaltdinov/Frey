@@ -68,6 +68,10 @@ pub struct Device {
     pub precise_occlusion: bool,
     /// Depth clamping instead of clipping (draws with Xenos clipping disabled)
     pub depth_clamp: bool,
+    /// The largest anisotropy of a sampler (the device's limit), 0 without the feature
+    pub max_anisotropy: f32,
+    /// The largest absolute LOD bias of a sampler (the device's limit)
+    pub max_lod_bias: f32,
     /// Tessellation shaders (the device's feature; env FREY_HW_TESSELLATION=0 off): quad
     /// patches tessellated by the GPU's tessellator (`tessellation`) instead of grid index
     /// lists made on the CPU
@@ -481,9 +485,15 @@ impl Device {
                 // Sample counts of ZPASS_DONE queries (HDR exposure measures brightness so)
                 .occlusion_query_precise(supported.occlusion_query_precise != 0)
                 .depth_clamp(supported.depth_clamp != 0)
+                // Anisotropic filtering where the title's samplers ask for it (SQ_TEX_3)
+                .sampler_anisotropy(supported.sampler_anisotropy != 0)
                 // Native BC1-BC5 compressed textures (`texture_native`)
                 .texture_compression_bc(supported.texture_compression_bc != 0);
             let depth_clamp = supported.depth_clamp != 0;
+            let max_anisotropy = match supported.sampler_anisotropy != 0 {
+                true => properties.limits.max_sampler_anisotropy,
+                false => 0.0,
+            };
             let precise_occlusion = supported.occlusion_query_precise != 0;
             let mut library_features =
                 vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default().graphics_pipeline_library(true);
@@ -581,6 +591,8 @@ impl Device {
                 timestamp_valid_bits,
                 precise_occlusion,
                 depth_clamp,
+                max_anisotropy,
+                max_lod_bias: properties.limits.max_sampler_lod_bias,
                 tessellation,
                 quad_operations,
                 pipeline_library,

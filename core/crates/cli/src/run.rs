@@ -790,6 +790,19 @@ fn run(arguments: &[String]) -> Result<()> {
         elapsed.as_secs_f64(),
         retired as f64 / elapsed.as_secs_f64().max(1e-9) / 1e6
     );
+    for (pc, hits) in frey_cpu::jit::trace::hit_counts() {
+        println!("traced pc {pc:08X}: ran {hits} times");
+    }
+    // FREY_WATCH_RANGE: the code sites that stored into the range (the live view lists them too)
+    for (pc, site) in frey_system::memory::watched::sites() {
+        println!(
+            "watched range: pc {pc:08X} (lr {:08X}) stored {} times, last {:#x} ({} bytes) at {:08X}",
+            site.lr, site.count, site.value, site.bytes, site.address
+        );
+    }
+    for (pc, value, lr, count) in frey_cpu::jit::trace::distinct_values() {
+        println!("traced distinct {pc:08X}: value {value:08X} lr {lr:08X} x {count}");
+    }
     println!(
         "decode cache flushes: {}",
         system.interpreter().decode_cache_flushes()
@@ -1139,10 +1152,27 @@ fn run(arguments: &[String]) -> Result<()> {
         }
     }
     if !system.kernel.audio.render_clients.is_empty() {
+        let audio = &system.kernel.audio;
         println!(
-            "audio: {} frames called back, {} submitted",
-            system.kernel.audio.frames_called, system.kernel.audio.frames_submitted
+            "audio: {} frames called back, {} submitted; {} came after their time (latest by {:.1} ms), schedule restarted {} times",
+            audio.frames_called,
+            audio.frames_submitted,
+            audio.frames_late,
+            audio.latest_frame_ticks as f64 / 1e4,
+            audio.schedule_restarts
         );
+        let xma = system.memory.xma_decoder();
+        let counts = xma.counts;
+        println!(
+            "xma: {} packets decoded, {} failed; {} stream ends drained",
+            counts.packets, xma.errors, counts.drains
+        );
+        println!(
+            "xma streams: {} begun ({} ask for loops: not applied; {} start inside a packet; {} without a decoder), most contexts at once {}; {} frames decoded, the largest {} samples; cut by reset or release with samples left: {} ({} samples), of them after their input ended {} ({} samples) and with nothing delivered {}; contexts enabled that the decoder left alone (disabled again or locked): {}; output rings filled: {}",
+            counts.streams, counts.looping_streams, counts.mid_packet_starts, counts.decoder_failures, counts.most_active, counts.frames, counts.largest_frame,
+            counts.cut_streams, counts.cut_samples, counts.cut_after_input_end, counts.cut_after_input_end_samples, counts.cut_unheard, counts.left_alone, counts.rings_filled
+        );
+        drop(xma);
     }
     if !system.kernel.audio.contexts.is_empty() {
         println!("xma contexts:");

@@ -238,14 +238,124 @@ pub mod trace {
         *count > each
     }
 
-    pub(super) fn note(pc: u32, state: &crate::state::ThreadState) {
+    /// How often each traced address ran, whatever FREY_TRACE_PC_EACH and _FROM left out of
+    /// the records: "did this code run at all, and how much" in one run
+    fn hits() -> &'static [std::sync::atomic::AtomicU64] {
+        static HITS: std::sync::OnceLock<Vec<std::sync::atomic::AtomicU64>> = std::sync::OnceLock::new();
+        HITS.get_or_init(|| addresses().iter().map(|_| Default::default()).collect())
+    }
+
+    /// (traced address, times it ran) in FREY_TRACE_PC order
+    pub fn hit_counts() -> Vec<(u32, u64)> {
+        let counts = hits().iter().map(|count| count.load(std::sync::atomic::Ordering::Relaxed));
+        addresses().iter().copied().zip(counts).collect()
+    }
+
+    /// FREY_TRACE_PC_DISTINCT=<register>: every distinct (traced address, that register, link
+    /// register) with how often it came, whatever _EACH left out of the records: "which
+    /// objects reach this function, and from where" in one run
+    type Distinct = std::collections::HashMap<(u32, u32, u32), u64>;
+    static DISTINCT: std::sync::Mutex<Option<Distinct>> = std::sync::Mutex::new(None);
+
+    fn distinct_register() -> Option<usize> {
+        static REGISTER: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        *REGISTER.get_or_init(|| {
+            std::env::var("FREY_TRACE_PC_DISTINCT").ok().and_then(|text| text.parse().ok()).filter(|&r| r < 32)
+        })
+    }
+
+    /// (traced address, register value, link register, count), most frequent first
+    pub fn distinct_values() -> Vec<(u32, u32, u32, u64)> {
+        let map = DISTINCT.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut list: Vec<_> = map.iter().flatten().map(|(&(pc, value, lr), &count)| (pc, value, lr, count)).collect();
+        list.sort_by_key(|&(pc, value, lr, count)| (pc, std::cmp::Reverse(count), value, lr));
+        list
+    }
+
+    /// FREY_TRACE_PC_IF=<register>:<hex low>-<hex high>: traced instructions count and are
+    /// noted only while that register's low word is in the range (a hot function, one case)
+    fn condition() -> Option<(usize, u32, u32)> {
+        static CONDITION: std::sync::OnceLock<Option<(usize, u32, u32)>> = std::sync::OnceLock::new();
+        *CONDITION.get_or_init(|| {
+            let text = std::env::var("FREY_TRACE_PC_IF").ok()?;
+            let (register, range) = text.split_once(':')?;
+            let (low, high) = range.split_once('-')?;
+            let register: usize = register.parse().ok().filter(|&r| r < 32)?;
+            Some((register, u32::from_str_radix(low, 16).ok()?, u32::from_str_radix(high, 16).ok()?))
+        })
+    }
+
+    /// Notes the traced instruction; false when FREY_TRACE_PC_EACH / _FROM / _IF left it out
+    pub(super) fn note(pc: u32, state: &crate::state::ThreadState) -> bool {
+        if let Some((register, low, high)) = condition() {
+            let value = state.gpr[register] as u32;
+            if value < low || value > high {
+                return false;
+            }
+        }
+        if let Some(index) = addresses().iter().position(|&address| address == pc) {
+            hits()[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(register) = distinct_register() {
+            let key = (pc, state.gpr[register] as u32, state.lr as u32);
+            let mut map = DISTINCT.lock().unwrap_or_else(|poison| poison.into_inner());
+            *map.get_or_insert_with(Default::default).entry(key).or_default() += 1;
+        }
         if over_limit(pc) {
-            return;
+            return false;
         }
         let registers = REGISTERS.map(|register| state.gpr[register] as u32);
         let nanos = now_nanos();
         let lr = state.lr as u32;
+        // FREY_TRACE_PC_PRINT=1: the record at once on stderr, whatever mode runs the threads
+        // (the parallel run keeps records in its journal only); bound it with _EACH
+        static PRINT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *PRINT.get_or_init(|| std::env::var_os("FREY_TRACE_PC_PRINT").is_some()) {
+            // FREY_TRACE_PC_VR=<n>[,<n>...]: those vector registers too, as four floats each
+            static VECTORS: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+            let vectors = VECTORS.get_or_init(|| {
+                std::env::var("FREY_TRACE_PC_VR")
+                    .map(|text| text.split(',').filter_map(|part| part.trim().parse().ok()).filter(|&n| n < 128).collect())
+                    .unwrap_or_default()
+            });
+            let vectors: Vec<String> = vectors
+                .iter()
+                .map(|&n| {
+                    let value = state.vr[n];
+                    let floats: [f32; 4] = std::array::from_fn(|i| f32::from_bits((value >> (96 - 32 * i)) as u32));
+                    format!(" v{n} {floats:?}")
+                })
+                .collect();
+            eprintln!(
+                "trace pc {pc:08X}: registers {registers:08X?} lr {lr:08X} cr {:08X}{} at {:.2} s",
+                state.cr,
+                vectors.concat(),
+                nanos as f64 / 1e9
+            );
+        }
         RECORDS.with(|records| records.borrow_mut().push(Record { nanos, pc, registers, lr }));
+        true
+    }
+
+    /// FREY_TRACE_PC_ALL=1 (with _PRINT): every general register of a noted instruction, and
+    /// the four words each one points at when it holds a mapped address (`read`)
+    pub(super) fn print_all(pc: u32, state: &crate::state::ThreadState, mut read: impl FnMut(u32) -> Option<u32>) {
+        static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ALL.get_or_init(|| std::env::var_os("FREY_TRACE_PC_ALL").is_some()) {
+            return;
+        }
+        let mut text = format!("trace pc {pc:08X} all:");
+        for (register, value) in state.gpr.iter().enumerate() {
+            let value = *value as u32;
+            text.push_str(&format!(" r{register}={value:08X}"));
+            if value >= 0x1000_0000 && value & 3 == 0 {
+                let words: Vec<String> = (0..4).map_while(|i| read(value.wrapping_add(4 * i))).map(|w| format!("{w:08X}")).collect();
+                if !words.is_empty() {
+                    text.push_str(&format!("[{}]", words.join(" ")));
+                }
+            }
+        }
+        eprintln!("{text}");
     }
 
     /// The records this host thread noted since the last call
@@ -306,8 +416,8 @@ extern "C" fn fallback<M: Memory>(
         let mut profile = FALLBACK_PROFILE.lock().unwrap_or_else(|poison| poison.into_inner());
         *profile.get_or_insert_with(Default::default).entry(word as u32).or_default() += 1;
     }
-    if trace::traced(pc) {
-        trace::note(pc, state);
+    if trace::traced(pc) && trace::note(pc, state) {
+        trace::print_all(pc, state, |address| memory.read_u32(address).ok());
     }
     // A kernel call the run's hook makes here: no exit from guest code, no return through the
     // run loop and back into the block (~2.8 million calls a second in Fable II)

@@ -96,6 +96,48 @@ int frey_xma_drain(FreyXma *xma, float *out, int capacity) {
     return written;
 }
 
+// Frame by frame: frey_xma_send hands the decoder one packet, frey_xma_receive takes the next
+// frame out of it (512 samples a channel), decoding it then and no earlier, so a caller that
+// stops receiving has consumed the stream only up to the frames it took.
+//
+// Sends one 2048-byte packet. 0, or a negative FFmpeg error (AVERROR(EAGAIN): the last
+// packet still has frames to receive).
+int frey_xma_send(FreyXma *xma, const uint8_t *data, int size) {
+    uint8_t *copy = av_malloc(size + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (!copy) return -1;
+    memcpy(copy, data, size);
+    memset(copy + size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+    av_packet_unref(xma->packet);
+    if (av_packet_from_data(xma->packet, copy, size) < 0) {
+        av_free(copy);
+        return -1;
+    }
+    return avcodec_send_packet(xma->context, xma->packet);
+}
+
+// The next decoded frame, interleaved, up to `capacity` floats. The floats written; 0 when the
+// decoder needs another packet first; a negative FFmpeg error otherwise.
+int frey_xma_receive(FreyXma *xma, float *out, int capacity) {
+    int result = avcodec_receive_frame(xma->context, xma->frame);
+    if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) return 0;
+    if (result < 0) return result;
+    int channels = xma->frame->ch_layout.nb_channels;
+    int written = 0;
+    for (int i = 0; i < xma->frame->nb_samples; i++) {
+        for (int c = 0; c < channels; c++) {
+            if (written < capacity)
+                out[written++] = ((const float *)xma->frame->extended_data[c])[i];
+        }
+    }
+    av_frame_unref(xma->frame);
+    return written;
+}
+
+// Forgets the stream so far (a title moved the read position): the next packet starts anew.
+void frey_xma_flush(FreyXma *xma) {
+    avcodec_flush_buffers(xma->context);
+}
+
 void frey_xma_close(FreyXma *xma) {
     if (!xma) return;
     avcodec_free_context(&xma->context);

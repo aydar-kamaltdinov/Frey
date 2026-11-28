@@ -369,8 +369,9 @@ void alu(bool pixel, bool live) {
             float rb = r[reg][swizzle & 3u];
             if (scalarOpcode >= 46u) scalar = negate ? rb - ca : ca - rb;
             else {
-                if (negate) ca = -ca;
+                // The negate bit negates the result (`constant_scalar`)
                 scalar = scalarOpcode <= 43u ? lmul1(ca, rb) : ca + rb;
+                if (negate) scalar = -scalar;
             }
         } else {
             switch (scalarOpcode) {
@@ -389,10 +390,13 @@ void alu(bool pixel, bool live) {
             case 13u: scalar = floor(sa); break;
             case 14u: scalar = exp2(sa); break;
             case 15u: case 16u: scalar = log2(sa); break;
-            case 17u: case 18u: case 19u: scalar = 1.0 / sa; break;
-            case 20u: case 21u: case 22u: scalar = inversesqrt(sa); break;
+            // _FF: a zero operand gives 0 (`fixed_function_zero`)
+            case 17u: case 19u: scalar = 1.0 / sa; break;
+            case 18u: scalar = sa == 0.0 ? 0.0 : 1.0 / sa; break;
+            case 20u: case 22u: scalar = inversesqrt(sa); break;
+            case 21u: scalar = sa == 0.0 ? 0.0 : inversesqrt(sa); break;
             case 23u: case 24u: {
-                float rounded = scalarOpcode == 23u ? roundEven(sa) : floor(sa);
+                float rounded = scalarOpcode == 23u ? floor(sa + 0.5) : floor(sa);
                 int value = clamp(int(rounded), -256, 255);
                 if (live) address = value;
                 scalar = float(value);

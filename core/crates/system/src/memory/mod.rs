@@ -8,6 +8,8 @@
 pub mod map;
 mod pages;
 pub mod xma;
+pub mod xma_decoder;
+mod xma_frames;
 
 pub use pages::GpuView;
 use pages::PageState;
@@ -130,6 +132,8 @@ pub struct GuestMemory {
     pages_state: Arc<PageState>,
     /// The XMA register window and context array (`map::XMA_REGISTERS_BASE`), shared by views
     xma: Arc<Mutex<xma::XmaHardware>>,
+    /// The XMA decoder those registers start (`xma_decoder`), shared by views
+    xma_decoder: Arc<Mutex<xma_decoder::XmaDecoder>>,
 }
 
 impl Default for GuestMemory {
@@ -170,6 +174,7 @@ impl GuestMemory {
             })),
             pages_state,
             xma: Default::default(),
+            xma_decoder: Default::default(),
         };
         // The physical windows translate arithmetically; their page table entries serve only
         // generated code, which looks up every address the same way (`fast_tables`)
@@ -198,6 +203,7 @@ impl GuestMemory {
             pool: self.pool.clone(),
             pages_state: self.pages_state.clone(),
             xma: self.xma.clone(),
+            xma_decoder: self.xma_decoder.clone(),
         }
     }
 
@@ -689,11 +695,36 @@ pub mod watched {
         }
     }
 
+    /// FREY_WATCH_RANGE_PHYSICAL=1: the range is physical (its low 29 bits are compared), so a
+    /// store through any of the physical mirrors (0xA.., 0xC.., 0xE..) counts.
+    /// FREY_WATCH_RANGE_VALUE=<hex word>: only stores that carry that 32-bit word.
+    fn filters() -> (bool, Option<u32>) {
+        static FILTERS: std::sync::OnceLock<(bool, Option<u32>)> = std::sync::OnceLock::new();
+        *FILTERS.get_or_init(|| {
+            (
+                std::env::var_os("FREY_WATCH_RANGE_PHYSICAL").is_some(),
+                std::env::var("FREY_WATCH_RANGE_VALUE").ok().and_then(|text| u32::from_str_radix(text.trim(), 16).ok()),
+            )
+        })
+    }
+
     #[inline(always)]
     pub(super) fn note(address: u32, data: &[u8], (pc, lr): (u32, u32)) {
         let Some((start, end)) = range() else { return };
-        if address < start || address >= end {
+        let (physical, wanted) = filters();
+        const PHYSICAL_BITS: u32 = 0x1FFF_FFFF;
+        let (compared, start, end) = if physical {
+            (address & PHYSICAL_BITS, start & PHYSICAL_BITS, end & PHYSICAL_BITS)
+        } else {
+            (address, start, end)
+        };
+        if compared < start || compared >= end {
             return;
+        }
+        if let Some(wanted) = wanted {
+            if !data.chunks_exact(4).any(|word| word == wanted.to_be_bytes()) {
+                return;
+            }
         }
         note_last(address, pc);
         if end.wrapping_sub(start) > SITES_LIMIT {
@@ -765,14 +796,28 @@ impl GuestMemory {
         let offset = address - XMA_REGISTERS_BASE;
         let shared = self.xma.clone();
         let mut xma = shared.lock().unwrap_or_else(|poison| poison.into_inner());
-        if write {
-            let value = u32::from_le_bytes((&*buffer).try_into().unwrap());
-            xma.write(offset, value);
-        } else {
+        if !write {
             let value = xma.read(offset, || self.allocate_xma_array());
             buffer.copy_from_slice(&value.to_le_bytes());
+            return Ok(());
         }
-        Ok(())
+        let value = u32::from_le_bytes((&*buffer).try_into().unwrap());
+        let enabled = xma.write(offset, value);
+        drop(xma);
+        if enabled.is_empty() {
+            return Ok(());
+        }
+        // The decoder answers an enable at once, on the thread that wrote it: by the time
+        // the write returns the contexts hold what the console's decoder would have put in
+        // them within its next fraction of a millisecond
+        let decoder = self.xma_decoder.clone();
+        let mut decoder = decoder.lock().unwrap_or_else(|poison| poison.into_inner());
+        decoder.run(self, &enabled)
+    }
+
+    /// The XMA decoder (its counters, for reports)
+    pub fn xma_decoder(&self) -> MutexGuard<'_, xma_decoder::XmaDecoder> {
+        self.xma_decoder.lock().unwrap_or_else(|poison| poison.into_inner())
     }
 
     /// The XMA context array's physical address, allocated when first needed

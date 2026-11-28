@@ -255,7 +255,10 @@ impl Lowering<'_> {
                 _ if opcode.is_exec() => {
                     let predicate = match opcode {
                         CfOpcode::Exec | CfOpcode::ExecEnd => None,
-                        CfOpcode::CondExec | CfOpcode::CondExecEnd => {
+                        CfOpcode::CondExec
+                        | CfOpcode::CondExecEnd
+                        | CfOpcode::CondExecPredClean
+                        | CfOpcode::CondExecPredCleanEnd => {
                             if self.control.bool(clause.bool_address()) != clause.condition() {
                                 if opcode.is_end() {
                                     self.push(self.guard(index, None) | KIND_END_CLAUSE, [0; 3], [0; 4])?;
@@ -285,7 +288,7 @@ impl Lowering<'_> {
                 }
                 CfOpcode::CondJmp => {
                     let target = clause.jump_address();
-                    if clause.jump_direction() || target as usize <= index {
+                    if target as usize <= index {
                         return Err(format!("jump {index} -> {target} (backward)"));
                     }
                     let predicate = if clause.force_call() {

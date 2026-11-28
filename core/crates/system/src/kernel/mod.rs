@@ -24,8 +24,6 @@ pub mod variables;
 pub mod video;
 pub mod virtual_memory;
 pub mod xconfig;
-pub mod xma_decoder;
-
 #[derive(Default)]
 pub struct Kernel {
     pub virtual_memory: virtual_memory::VirtualMemory,
@@ -54,13 +52,6 @@ pub struct Kernel {
     pub critical_section_stub: u32,
     /// Threads (KTHREAD) waiting for each critical section
     pub section_waiters: HashMap<u32, frey_gpu::fast_hash::FastSet<u32>>,
-    /// The XMA decoder hardware, for titles that drive it directly (`memory::xma`)
-    /// Behind a lock of its own: the workers decode before they take the kernel's lock for
-    /// the audio driver's frame call (`System::run_parallel`)
-    pub xma_decoder: std::sync::Arc<std::sync::Mutex<xma_decoder::XmaDecoder>>,
-    /// This frame's decoding was done by the caller before the audio driver's frame call
-    /// (`hle::xboxkrnl::xaudio::wait_for_frame` takes it)
-    pub xma_decoded_ahead: bool,
     pub input: input::Input,
     pub graphics: graphics::Graphics,
     /// Guest block holding the graphics interrupt callback for the interrupt thread

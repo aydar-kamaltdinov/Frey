@@ -135,6 +135,10 @@ fn alu(text: &mut String, alu: Alu, stage: Stage, serialize: bool) {
             alu.scalar_dest()
         };
         destination(text, scalar_dest, alu.scalar_write_mask(), alu.export());
+        // The field itself, where it names another export (`questions::alu`)
+        if alu.export() && alu.scalar_write_mask() != 0 && alu.scalar_dest() != alu.vector_dest() {
+            let _ = write!(text, " [scalar_dest {}]", alu.scalar_dest());
+        }
         text.push_str(" = ");
         if (CONSTANT_SCALAR_FIRST..=CONSTANT_SCALAR_LAST).contains(&alu.scalar_opcode()) {
             let operands = alu.constant_scalar_operands();
@@ -250,6 +254,33 @@ fn fetch(text: &mut String, fetch: Fetch, serialize: bool) {
             }
             if fetch.texture_offsets() != [0; 3] {
                 let _ = write!(text, " OFFSETS({:?})", fetch.texture_offsets());
+            }
+            if fetch.texture_anisotropy() != 7 {
+                let _ = write!(text, " ANISO({})", fetch.texture_anisotropy());
+            }
+            if fetch.texture_arbitrary_filter() != 7 {
+                let _ = write!(text, " ARBITRARY({})", fetch.texture_arbitrary_filter());
+            }
+            if fetch.texture_volume_filters() != [3; 2] {
+                let _ = write!(text, " VOLUME({:?})", fetch.texture_volume_filters());
+            }
+            if !fetch.texture_computed_lod() {
+                text.push_str(" NO_COMPUTED_LOD");
+            }
+            if fetch.texture_register_lod() {
+                text.push_str(" REGISTER_LOD");
+            }
+            if fetch.texture_register_gradients() {
+                text.push_str(" REGISTER_GRADIENTS");
+            }
+            if fetch.texture_lod_bias() != 0 {
+                let _ = write!(text, " LOD_BIAS({})", fetch.texture_lod_bias());
+            }
+            if fetch.texture_unnormalized() {
+                text.push_str(" UNNORMALIZED");
+            }
+            if !fetch.texture_valid_only() {
+                text.push_str(" FETCH_ALL");
             }
         }
         // The other texture-unit operations (instr_fetch_opc_t) share SAMPLE's register fields

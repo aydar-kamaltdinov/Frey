@@ -106,6 +106,15 @@ struct OutputCounters {
     silence_empty: AtomicU64,
     silence_lock: AtomicU64,
     overflow_discarded: AtomicU64,
+    /// Host requests that got some silence after the guest's first samples (each one a
+    /// possible click), and those refused whole by the lock
+    gaps: AtomicU64,
+    lock_gaps: AtomicU64,
+    /// Samples queued when the host asked, after the guest's first samples: the sum (for the
+    /// mean), the least, and the requests counted
+    queued_sum: AtomicU64,
+    queued_least: AtomicU64,
+    requests: AtomicU64,
 }
 
 /// Session totals in individual PCM16 samples (both stereo channels counted).
@@ -120,6 +129,11 @@ pub struct AudioOutputStats {
     pub silence_empty: u64,
     pub silence_lock: u64,
     pub overflow_discarded: u64,
+    pub gaps: u64,
+    pub lock_gaps: u64,
+    pub queued_sum: u64,
+    pub queued_least: u64,
+    pub requests: u64,
 }
 
 /// Samples kept at most (both channels): 200 ms; older ones are dropped, so a stalled host
@@ -135,6 +149,11 @@ impl AudioOutput {
             silence_empty: self.counters.silence_empty.load(Ordering::Relaxed),
             silence_lock: self.counters.silence_lock.load(Ordering::Relaxed),
             overflow_discarded: self.counters.overflow_discarded.load(Ordering::Relaxed),
+            gaps: self.counters.gaps.load(Ordering::Relaxed),
+            lock_gaps: self.counters.lock_gaps.load(Ordering::Relaxed),
+            queued_sum: self.counters.queued_sum.load(Ordering::Relaxed),
+            queued_least: self.counters.queued_least.load(Ordering::Relaxed),
+            requests: self.counters.requests.load(Ordering::Relaxed),
         }
     }
 
@@ -179,6 +198,24 @@ impl AudioOutput {
             .fetch_add(dropped as u64, Ordering::Relaxed);
     }
 
+    /// Counts a host request for `asked` samples that found `queued`, once the guest has
+    /// produced any: before that the silence is the title starting up, not a gap
+    fn note_request(&self, queued: usize, asked: usize) {
+        if self.counters.produced.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let first = self.counters.requests.fetch_add(1, Ordering::Relaxed) == 0;
+        self.counters.queued_sum.fetch_add(queued as u64, Ordering::Relaxed);
+        if first {
+            self.counters.queued_least.store(queued as u64, Ordering::Relaxed);
+        } else {
+            self.counters.queued_least.fetch_min(queued as u64, Ordering::Relaxed);
+        }
+        if queued < asked {
+            self.counters.gaps.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Host side: fills `out` with the oldest samples, the rest with silence; returns how
     /// many there were.
     pub fn pull(&self, out: &mut [i16]) -> usize {
@@ -195,9 +232,11 @@ impl AudioOutput {
                 self.counters
                     .silence_lock
                     .fetch_add(out.len() as u64, Ordering::Relaxed);
+                self.counters.lock_gaps.fetch_add(1, Ordering::Relaxed);
                 return 0;
             }
         };
+        self.note_request(queue.len(), out.len());
         let count = out.len().min(queue.len());
         for (slot, sample) in out.iter_mut().zip(queue.drain(..count)) {
             *slot = sample;
@@ -235,6 +274,12 @@ mod output_tests {
                 consumed: 4,
                 requested: 12,
                 silence_empty: 8,
+                // The first pull came before any sample (the title starting up: not a gap); the
+                // second found 4 of the 6 asked
+                gaps: 1,
+                queued_sum: 4,
+                queued_least: 4,
+                requests: 1,
                 ..Default::default()
             }
         );
@@ -256,6 +301,7 @@ mod output_tests {
                 produced: 2,
                 requested: 4,
                 silence_lock: 4,
+                lock_gaps: 1,
                 ..Default::default()
             }
         );
@@ -270,6 +316,12 @@ mod output_tests {
                 requested: 8,
                 silence_empty: 2,
                 silence_lock: 4,
+                lock_gaps: 1,
+                // The second request found 2 of the 4 asked
+                gaps: 1,
+                queued_sum: 2,
+                queued_least: 2,
+                requests: 1,
                 ..Default::default()
             }
         );
@@ -293,6 +345,10 @@ mod output_tests {
                 consumed: KEPT_SAMPLES as u64,
                 requested: KEPT_SAMPLES as u64,
                 overflow_discarded: 6,
+                // One request after the first samples, met in full
+                queued_sum: KEPT_SAMPLES as u64,
+                queued_least: KEPT_SAMPLES as u64,
+                requests: 1,
                 ..Default::default()
             }
         );
@@ -312,4 +368,10 @@ pub struct Audio {
     pub frames_called: u64,
     /// Frames the title submitted (XAudioSubmitRenderDriverFrame)
     pub frames_submitted: u64,
+    /// Frames the title came back for after they were already due (it had mixed the previous
+    /// one for longer than a frame lasts), the longest such delay in FILETIME ticks, and the
+    /// times the schedule fell so far behind that it restarted from now
+    pub frames_late: u64,
+    pub latest_frame_ticks: u64,
+    pub schedule_restarts: u64,
 }

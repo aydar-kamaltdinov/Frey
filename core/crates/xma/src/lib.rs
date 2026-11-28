@@ -12,6 +12,9 @@ extern "C" {
     fn frey_xma_open(channels: i32, sample_rate: i32) -> *mut c_void;
     fn frey_xma_decode(xma: *mut c_void, data: *const u8, size: i32, out: *mut f32, capacity: i32) -> i32;
     fn frey_xma_drain(xma: *mut c_void, out: *mut f32, capacity: i32) -> i32;
+    fn frey_xma_send(xma: *mut c_void, data: *const u8, size: i32) -> i32;
+    fn frey_xma_receive(xma: *mut c_void, out: *mut f32, capacity: i32) -> i32;
+    fn frey_xma_flush(xma: *mut c_void);
     fn frey_xma_close(xma: *mut c_void);
 }
 
@@ -69,6 +72,46 @@ impl Decoder {
         }
         let count = (written as usize).min(self.output.len());
         Ok(&self.output[..count])
+    }
+}
+
+/// Frame by frame decoding: a packet is sent once, its frames are received one at a time and
+/// each is decoded only then, so the stream is consumed exactly up to the frames taken (the
+/// console's decoder stops when its output ring is full).
+impl Decoder {
+    /// Hands the decoder the next packet; an error code if it cannot take it
+    pub fn send(&mut self, packet: &[u8]) -> Result<(), i32> {
+        // SAFETY: the packet slice is valid for its length
+        let result = unsafe { frey_xma_send(self.handle, packet.as_ptr(), packet.len() as i32) };
+        if result < 0 {
+            return Err(result);
+        }
+        Ok(())
+    }
+
+    /// The next frame's interleaved samples (512 a channel); empty when another packet is
+    /// needed first
+    pub fn receive(&mut self) -> Result<&[f32], i32> {
+        // SAFETY: the output slice is valid for its length
+        let written =
+            unsafe { frey_xma_receive(self.handle, self.output.as_mut_ptr(), self.output.len() as i32) };
+        if written < 0 {
+            return Err(written);
+        }
+        let count = (written as usize).min(self.output.len());
+        Ok(&self.output[..count])
+    }
+
+    /// The first `count` samples of the frame `receive` last gave (its return borrows the
+    /// decoder; a caller that needs the decoder's owner in between asks again by length)
+    pub fn last_frame(&self, count: usize) -> &[f32] {
+        &self.output[..count.min(self.output.len())]
+    }
+
+    /// Forgets the stream decoded so far: the next packet starts a new one
+    pub fn flush(&mut self) {
+        // SAFETY: the handle is valid while self lives
+        unsafe { frey_xma_flush(self.handle) };
     }
 }
 

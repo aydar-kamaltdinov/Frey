@@ -436,6 +436,21 @@ impl Emitter<'_> {
                     self.flush(SECOND);
                     // Products with VMX NaN order (interpreter `ordered`), kept in THIRD
                     self.emit(arm64::simd3(simd::FMUL, 0, RESULT, TABLE, SECOND));
+                    // A product that overflowed from finite factors is a NaN (interpreter
+                    // `overflow_as_nan`). x - x is a NaN exactly for an infinite or NaN x:
+                    // THIRD = lanes whose product is not finite while both factors are
+                    self.emit(arm64::simd3(simd::FSUB, 0, THIRD, RESULT, RESULT));
+                    self.emit(arm64::simd3(simd::FCMEQ, 0, THIRD, THIRD, THIRD));
+                    self.emit(arm64::simd2(simd::NOT, 0, THIRD, THIRD));
+                    for factor in [TABLE, SECOND] {
+                        self.emit(arm64::simd3(simd::FSUB, 0, TEMP, factor, factor));
+                        self.emit(arm64::simd3(simd::FCMEQ, 0, TEMP, TEMP, TEMP));
+                        self.emit(arm64::simd3(simd::AND, 0, THIRD, THIRD, TEMP));
+                    }
+                    self.asm.load_constant(false, host::A, 0x7FC0_0000);
+                    self.emit(arm64::dup_general(2, WRAPPED, host::A));
+                    self.emit(arm64::simd3(simd::BSL, 0, THIRD, WRAPPED, RESULT));
+                    self.emit(arm64::simd3(simd::ORR, 0, RESULT, THIRD, THIRD));
                     self.nan_override(SECOND);
                     self.nan_override(TABLE);
                     self.emit(arm64::simd3(simd::ORR, 0, THIRD, RESULT, RESULT));

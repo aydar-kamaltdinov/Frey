@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! A device comes up, a pipeline built from our SPIR-V builder draws into an image, and the
 //! pixels come back: the base the renderer stands on (MoltenVK on macOS).
 

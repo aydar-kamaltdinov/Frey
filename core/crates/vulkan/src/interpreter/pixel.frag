@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 #version 450
 // Xenos pixel shader interpreter (see common.glsl). Inputs: interpolant n in register n;
 // exports 0-3 colours, 61 depth (`shader.rs`). The render targets' formats come in as

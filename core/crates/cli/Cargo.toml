@@ -2,6 +2,8 @@
 name = "frey-cli"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+authors.workspace = true
 description = "Command-line tools of the Frey core: inspect game dumps, disassemble executables"
 
 [[bin]]

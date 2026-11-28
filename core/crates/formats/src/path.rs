@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Paths inside a volume.
 //!
 //! Guest code names files like `game:\NFS\ZDIR.BIN` or `\Movies\intro.wmv`; dumps on Android

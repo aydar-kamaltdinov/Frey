@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Guest memory as the CPU sees it: 32-bit effective addresses, big-endian data.
 //!
 //! The system layer implements this over the console's address space (and later a fastmem

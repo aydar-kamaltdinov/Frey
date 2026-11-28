@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! SVOD (Games on Demand data files) layout. Source: Free60 "STFS"/"SVOD" notes, checked on the
 //! Forza Horizon 2 dump (GDFX descriptor found at 0x12000 of Data0000 = logical 0x10000).
 

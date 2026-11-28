@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Value search of the live view: find where in guest memory a value the screen shows lives
 //! (a slider's 60, a speed), then narrow the candidates as it changes.
 //!

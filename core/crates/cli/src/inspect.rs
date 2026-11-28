@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! `frey-inspect`: what is this dump, and what is inside it.
 //!
 //! ```text

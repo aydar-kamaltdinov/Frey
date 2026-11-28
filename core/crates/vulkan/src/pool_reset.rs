@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Resets finished slots' command and descriptor pools on a thread of its own. Adreno's
 //! vkResetCommandPool frees kernel objects per pass recorded: 10 % of the GPU thread in Forza
 //! Horizon 2's level, work the emulated frame does not need to wait for.

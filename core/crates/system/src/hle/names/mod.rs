@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Export names of the system libraries, by ordinal (see each table's header for its source).
 
 mod xam;

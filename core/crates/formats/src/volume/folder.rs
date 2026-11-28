@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! An extracted game: a directory holding `default.xex` and the game's files (NFS Most Wanted).
 //!
 //! Two sources share one implementation:

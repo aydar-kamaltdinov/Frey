@@ -1,10 +1,13 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Random-access byte sources.
 //!
 //! `ReadAt` reads at an absolute offset with no shared cursor, so one source can serve several
 //! guest threads and read workers at once. On Android a source is a descriptor from the Storage
 //! Access Framework; on the desktop it is a plain file.
 //!
-//! Lesson from Loki (freeze C1/C2): reads from SD/FUSE take tens of milliseconds, so callers in
+//! Reads from SD/FUSE take tens of milliseconds, so callers in
 //! the emulator must not issue them under the big kernel lock. This module only provides the
 //! reads; scheduling them off the lock is the job of the system layer.
 

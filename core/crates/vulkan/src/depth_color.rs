@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Depth and stencil read as colour by drawing: EDRAM is one memory, so a depth-only draw at
 //! the place of an 8:8:8:8 colour target overwrites its pixels with the D24S8 bits (depth in
 //! the top 24, stencil in the low 8). Gears of War clears its shadow mask to white this way

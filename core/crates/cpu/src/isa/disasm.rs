@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Text form of a decoded instruction, in the documents' operand order.
 //! `d(ra)` operands are printed together; branch displacements become absolute targets.
 

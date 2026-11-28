@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Fixed-point loads and stores (PowerPC Book I v2.02, 3.3.2-3.3.7) and the reservation pair
 //! lwarx/stwcx. (Book II 3.3.2).
 //!

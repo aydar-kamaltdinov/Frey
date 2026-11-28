@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Memory helpers of xboxkrnl.exe (RtlFillMemoryUlong, RtlZeroMemory, RtlCompareMemory, ...).
 //! Signatures: Windows NT RTL.
 

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 // Xenos shader interpreter: the part shared by the vertex and pixel stages.
 //
 // Runs a program the renderer prepared from a shader's microcode (`interpreter.rs`): one

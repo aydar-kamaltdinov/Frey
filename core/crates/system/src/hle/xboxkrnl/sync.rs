@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Waits, events, semaphores and mutants of xboxkrnl.exe (see `kernel::objects` and
 //! `kernel::scheduler`). Ke* functions take object pointers, Nt* functions take handles.
 //! Signatures: NT (DDK); KeWaitForSingleObject, KeSetEvent, KeDelayExecutionThread also in

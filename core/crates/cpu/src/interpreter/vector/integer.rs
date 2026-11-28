@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Vector integer and logical operations as pure functions of register values
 //! (AltiVec PEM Rev. 3, chapter 6). Shared by the classic VMX and the VMX128 encodings.
 

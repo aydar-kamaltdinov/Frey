@@ -1,5 +1,7 @@
-//! Graphics pipeline libraries (`VK_EXT_graphics_pipeline_library` with fast linking), as in
-//! Loki's renderer (`pipeline_library.rs` there), fitted to Frey's pipelines.
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Graphics pipeline libraries (`VK_EXT_graphics_pipeline_library` with fast linking).
 //!
 //! A pipeline is linked from four parts instead of compiled whole:
 //! - vertex input: no vertex buffers (shaders read the vertices themselves), the topology class;

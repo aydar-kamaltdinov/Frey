@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! XEX2 executables: `default.xex` of every game.
 //!
 //! [`Xex::parse`] reads the headers; [`Xex::decode_image`] produces the PE image (decryption

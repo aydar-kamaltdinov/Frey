@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Special registers, cache, synchronization and privileged instructions.
 //! Sources: Book I (mfspr/mtspr/mfcr/mtcrf), Book II (cache, sync, mftb), Book III (MSR, SLB,
 //! TLB, rfid). Games run in user mode; privileged rows are listed so code scans recognise them.

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! A Vulkan driver the user chose in the app instead of the system's (Android).
 //!
 //! Drivers come as zip packages (`meta.json` and the library, e.g. Turnip's
@@ -6,7 +9,7 @@
 //! module: it exports `HMI` (a `hw_module_t`), whose `open("vk0")` gives a `hwvulkan_device_t`
 //! with the driver's `vkGetInstanceProcAddr`.
 //!
-//! Two routes, as in Loki: first through Android's own Vulkan loader with libadrenotools
+//! Two routes: first through Android's own Vulkan loader with libadrenotools
 //! (`open_through_loader`), which alone gives a window surface and swapchain (the loader makes
 //! them on the driver's `VK_ANDROID_native_buffer`); if that fails, the driver called directly
 //! (`load_direct`: no layers, frames go to the window through memory).

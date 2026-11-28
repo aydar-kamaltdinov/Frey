@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! A minimal PNG writer for frames and captures: 8-bit RGBA, no compression (zlib "stored"
 //! blocks), so it needs no dependencies. Files are large but exact.
 

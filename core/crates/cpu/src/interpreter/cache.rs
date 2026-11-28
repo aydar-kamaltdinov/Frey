@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Predecoded instructions (decision F8): the handler and word of every executed instruction,
 //! by guest page, so a step skips the fetch through the page table and the decode.
 //!

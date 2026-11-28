@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Interlocked singly linked lists (SLIST): a header {next entry, depth (16 bits), sequence
 //! (16 bits)} and entries whose first word links to the next. Kernel calls run one at a time,
 //! so each operation is atomic for the guest.

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The Xenos register file: 0x8000 dword registers, byte offset = number × 4 in the MMIO window.
 //! Numbers from freedreno rnndb (`adreno-common.xml`, `adreno-a2xx.xml`).
 

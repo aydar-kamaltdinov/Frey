@@ -2,6 +2,8 @@
 name = "frey-cpu"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+authors.workspace = true
 description = "Xenon CPU (PowerPC 64 + VMX128) for the Frey core: instruction set table, decoder, disassembler"
 
 [dependencies]

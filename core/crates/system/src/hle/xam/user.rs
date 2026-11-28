@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Signed-in users of xam.xex (see `kernel::profiles`). Signatures from xkelib
 //! `xam/_xamext.h`. XUSER_SIGNIN_INFO (XDK, assumed layout): XUID, info flags, signin state,
 //! guest number, sponsor index, name[16] — 0x28 bytes.

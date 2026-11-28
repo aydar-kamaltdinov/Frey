@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The audio render driver (XAudioRegisterRenderDriverClient and friends) — silent for now.
 //!
 //! A title registers a callback `{function, context}`; the console's driver calls it once per

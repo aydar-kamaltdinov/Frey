@@ -1,4 +1,7 @@
 #!/bin/zsh
+# Copyright (C) 2026 Aydar Kamaltdinov
+# SPDX-License-Identifier: GPL-3.0-only
+
 # Builds FFmpeg's XMA decoders (xma1, xma2) as static libavcodec + libavutil for Frey's audio
 # (core/crates/xma). Nothing else of FFmpeg is built.
 #

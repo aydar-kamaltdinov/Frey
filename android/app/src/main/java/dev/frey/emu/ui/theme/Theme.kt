@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 package dev.frey.emu.ui.theme
 
 import androidx.compose.material3.MaterialTheme
@@ -6,7 +9,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
 /**
- * Loki's neutral surfaces with a restrained golden-autumn accent (Obsidian "Frey/07 Интерфейс").
+ * Neutral surfaces with a restrained golden-autumn accent (Obsidian "Frey/07 Интерфейс").
  */
 object FreyColors {
     val Background = Color(0xFF11151B)

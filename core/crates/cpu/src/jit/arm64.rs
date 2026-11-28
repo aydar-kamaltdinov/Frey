@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! A small AArch64 assembler for the JIT: each function returns the encoding of one host
 //! instruction (ARM ARM C6), and [`Assembler`] collects them with labels that may be bound
 //! before or after the branches to them. Only what the translator emits is here.

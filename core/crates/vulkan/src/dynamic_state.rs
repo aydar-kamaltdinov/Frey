@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Rasterizer state set by commands at each draw instead of being part of the pipeline:
 //! culling, front face, the exact topology (the pipeline keeps its class), depth test / write /
 //! compare and stencil test / operations (Vulkan 1.3 core dynamic state), plus dynamic color

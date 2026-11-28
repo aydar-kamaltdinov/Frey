@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! MmQueryStatistics: memory usage as the title sees it.
 //!
 //! MM_STATISTICS from xkelib `kernel/kePrivateStructs.h`: 26 DWORDs (0x68 bytes), the caller

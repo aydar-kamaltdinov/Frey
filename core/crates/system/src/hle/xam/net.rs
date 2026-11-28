@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The network library of xam.xex (NetDll_*), as a console with no network connection.
 //!
 //! WSA events are plain manual-reset events (the Windows sockets contract).

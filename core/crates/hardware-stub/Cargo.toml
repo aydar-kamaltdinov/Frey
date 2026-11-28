@@ -2,6 +2,8 @@
 name = "frey-hardware-stub"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+authors.workspace = true
 description = "libhardware.so for user-chosen Vulkan drivers: Mesa's Android build links it for hw_get_module, which an app may not load from the system"
 
 [lib]

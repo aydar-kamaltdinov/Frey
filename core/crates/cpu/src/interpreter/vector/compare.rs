@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Vector compares (AltiVec PEM Rev. 3, 6.x): each element becomes all ones or all zeros.
 //! Record forms set CR6: 0b1000 when every element compared true, 0b0010 when none did.
 

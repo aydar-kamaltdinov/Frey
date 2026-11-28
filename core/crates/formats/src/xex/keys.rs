@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! XEX2 key-encryption keys.
 //!
 //! The per-file AES key in the security info is itself encrypted with one of two well-known

@@ -2,6 +2,8 @@
 name = "frey-formats"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+authors.workspace = true
 description = "Xbox 360 game dump formats for the Frey core: GDFX, SVOD, STFS, XContent, XEX2, XDBF"
 
 [dependencies]

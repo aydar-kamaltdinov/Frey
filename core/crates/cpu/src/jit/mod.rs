@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The JIT: guest blocks translated to AArch64 code once, then run directly (Obsidian
 //! "Frey/13 JIT"; how instructions are translated: `translate`).
 //!

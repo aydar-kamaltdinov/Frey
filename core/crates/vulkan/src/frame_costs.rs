@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Where a long frame's time went on the GPU thread, for finding stutters: at each frame end the
 //! renderer compares its counters with the previous frame end, and a frame that took longer
 //! than `LONG_FRAME_MS` is described in the report (the last `KEPT` of them).

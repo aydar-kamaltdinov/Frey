@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 // Depth and stencil read as 8:8:8:8 colour (crates/vulkan/src/depth_color.rs): the 32 bits a
 // D24S8 pixel holds in EDRAM, depth in the top 24 and stencil in the low 8, as the colour
 // target at the same place reads them (byte order as RB_COLOR_CLEAR: A R G B from the top).

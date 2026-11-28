@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Decodes a file of XMA packets (2048 bytes each) to a 16-bit WAV, for checking the decoder.
 //! Usage: decode <packets file> <channels> <sample rate> <out.wav>
 fn main() {

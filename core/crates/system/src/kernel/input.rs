@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Controllers as titles see them. The host (Android touch/gamepad, desktop keyboard) writes the
 //! state here; XAM input functions read it. For now one pad is connected at user 0, idle.
 //! Layouts: Microsoft XInput (public documentation): XINPUT_GAMEPAD buttons, triggers, sticks.

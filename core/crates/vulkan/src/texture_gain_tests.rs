@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Synthetic EXP_ADJUST regressions. These programs are constructed from the repository's
 //! documented instruction fields and the gpu-005 homebrew float2 position fixture; they
 //! contain no game microcode or data. Tests exercise the renderer's normal uniform cache,

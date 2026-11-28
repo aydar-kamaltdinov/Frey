@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Turning the XEX2 payload into the PE image the loader maps: decrypt, then decompress.
 //!
 //! - Encryption: the payload after `pe_data_offset` is one AES-128-CBC stream (IV = 0) under

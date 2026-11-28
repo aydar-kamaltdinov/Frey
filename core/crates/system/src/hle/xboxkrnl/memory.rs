@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Virtual memory functions of xboxkrnl.exe.
 //!
 //! Calling convention seen in NFS: `NtAllocateVirtualMemory(PVOID* base, SIZE_T* size,

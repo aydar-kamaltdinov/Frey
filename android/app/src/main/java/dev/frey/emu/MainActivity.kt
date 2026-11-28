@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 package dev.frey.emu
 
 import android.content.Intent
@@ -35,7 +38,7 @@ const val EXTRA_DRIVER_ZIP = "driver_zip"
 /** Intent extra: Turnip flags (`TU_DEBUG`) for this launch in place of the settings' ("" for none). */
 const val EXTRA_TU_DEBUG = "tu_debug"
 
-/** Options of this launch given by intent extras (scripted runs), over the settings; as Loki's. */
+/** Options of this launch given by intent extras (scripted runs), over the settings. */
 object LaunchOptions {
     /** See [EXTRA_DRIVER]; null: the settings decide. */
     var driver: String? = null
@@ -55,7 +58,7 @@ class MainActivity : ComponentActivity() {
         }.onSuccess {
             library.select(uri.toString())
         }.onFailure {
-            Toast.makeText(this, "Не удалось сохранить доступ к каталогу", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Could not keep access to the folder", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -98,14 +101,14 @@ class MainActivity : ComponentActivity() {
      */
     private fun launchPath(game: Game): String? {
         if (!Environment.isExternalStorageManager()) {
-            Toast.makeText(this, "Нужен доступ ко всем файлам: игры читаются по путям", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Access to all files is needed: games are read by path", Toast.LENGTH_LONG).show()
             startActivity(
                 Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")),
             )
             return null
         }
         return dumpPath(game.uri) ?: run {
-            Toast.makeText(this, "Не удалось найти путь к игре", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Could not find the game's path", Toast.LENGTH_LONG).show()
             null
         }
     }

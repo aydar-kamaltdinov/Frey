@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Fixed-point loads and stores, byte-reversed, multiple and string forms, and the atomic
 //! reservation pair. Sources: PowerPC Book I v2.02 chapter 3.3; lwarx/stwcx. family from
 //! Book II chapter 3.

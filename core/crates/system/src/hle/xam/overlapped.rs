@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! XOVERLAPPED completion for asynchronous XAM calls (layout: XDK public documentation; all
 //! fields are 32-bit on the console). Frey completes every request at once.
 

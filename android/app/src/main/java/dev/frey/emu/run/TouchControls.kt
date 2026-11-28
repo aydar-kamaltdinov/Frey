@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 package dev.frey.emu.run
 
 import androidx.compose.foundation.background
@@ -35,7 +38,7 @@ private const val IDLE_ALPHA = 0.35f
 private const val PRESSED_ALPHA = 0.7f
 
 /**
- * On-screen Xbox 360 pad drawn over the frame (layout and look from Loki): triggers, bumpers
+ * On-screen Xbox 360 pad drawn over the frame: triggers, bumpers
  * and d-pad on the left, face buttons on the right, BACK/START in between. Buttons are translucent so the frame shows
  * through; each is its own touch target, so several can be held at once.
  */

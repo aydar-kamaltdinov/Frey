@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 package dev.frey.emu.core
 
 import java.util.concurrent.atomic.AtomicInteger
@@ -24,7 +27,7 @@ object XboxButton {
 }
 
 /**
- * The controller as the user holds it right now (as in Loki). Written from the UI thread (keys,
+ * The controller as the user holds it right now. Written from the UI thread (keys,
  * touches, joystick motion), passed to the core by the frame loop once per display frame,
  * hence atomics. A quick tap can begin and end between two passes, so every press is also
  * latched until the next pass has carried it to the core.

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! VMX → Advanced SIMD (NEON).
 //!
 //! A guest vector register is a u128 holding its 16 bytes big-endian (`ThreadState::vr`); on

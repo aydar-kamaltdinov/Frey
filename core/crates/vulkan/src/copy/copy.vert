@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 // Image copy by drawing (crates/vulkan/src/copy.rs): one triangle over the whole viewport.
 #version 450
 

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The command processor: executes PM4 packets from the ring buffer and indirect buffers.
 //!
 //! Ring buffer (homebrew drivers libxenon, gpu-005): physical base, size, a read pointer the GPU

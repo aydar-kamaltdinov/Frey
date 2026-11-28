@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The Xbox 360 system around the CPU: guest memory, the XEX loader and the HLE kernel.
 //!
 //! [`System`] owns one title: it loads the executable, prepares the main thread and runs it on

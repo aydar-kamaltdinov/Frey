@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Where the frames of an XMA packet begin, so the decoder can say how far into its input it
 //! has read after each frame (`xma_decoder`): the console's decoder stops when its output ring
 //! is full, and titles read the input offset back to know what it has used.

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! xboxkrnl.exe: the kernel's exports, one module per subsystem.
 
 pub(crate) mod critical_section;

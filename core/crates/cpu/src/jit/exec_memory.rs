@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Memory for generated code: written by the JIT, then executed, never writable and
 //! executable at the same address at once.
 //! - macOS on Apple silicon: one `MAP_JIT` mapping; the calling thread switches it between

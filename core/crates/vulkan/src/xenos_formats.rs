@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Pure Xenos format, surface, stencil, resolve, linear-volume, and window/scissor helpers
 //! extracted from `renderer.rs` so format and coordinate math stay self-contained and unit-tested.
 

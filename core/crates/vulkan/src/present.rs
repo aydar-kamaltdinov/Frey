@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Frames straight into the app's window through a Vulkan swapchain: the front buffer image is
 //! blitted into the next swapchain image on the GPU and presented, with no readback and no
 //! copy through the CPU (the window path copied each frame twice: into a host buffer, then

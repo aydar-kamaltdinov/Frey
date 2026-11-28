@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! What every renderer part creates objects with: the device, a command pool, and helpers for
 //! buffers, images and one-time command buffers.
 

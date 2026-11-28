@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Xenos tiled memory layout (textures, resolve destinations, the front buffer).
 //!
 //! - 32-bit texels: gpu-005 `screenshot.c` (Free60 homebrew) reads the console's tiled front

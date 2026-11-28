@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Index preparation regressions using synthetic packets and memory only. The emitted
 //! lists are explicit fixtures for the renderer's existing restart/winding convention;
 //! maximum metadata must describe those final lists, after offsets and dropped runs.

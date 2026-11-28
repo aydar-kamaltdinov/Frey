@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 package dev.frey.emu.library
 
 import android.app.Application
@@ -43,7 +46,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         if (busy || repository.root.isBlank()) return
         busy = true
         val token = AtomicBoolean(false).also { cancel = it }
-        status = "Сканирование каталога…"
+        status = "Scanning the folder…"
         warnings = emptyList()
         worker.execute {
             val result = runCatching {
@@ -58,13 +61,13 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                     .onSuccess {
                         games = it.games
                         warnings = it.warnings
-                        status = "Найдено игр: ${it.games.size}"
+                        status = "Games found: ${it.games.size}"
                     }
                     .onFailure {
                         status = if (it is CancellationException || token.get()) {
-                            "Сканирование отменено"
+                            "Scan cancelled"
                         } else {
-                            "Не удалось обновить: ${it.message}"
+                            "Could not refresh: ${it.message}"
                         }
                     }
             }

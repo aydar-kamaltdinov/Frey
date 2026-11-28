@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! VMX128: Xenon's vector extension with 128 registers (primary opcodes 4, 5, 6).
 //! Source: S. Biallas, binutils patch "Support VMX128 Instruction for PowerPC", 2007-03-08
 //! (`references/cache/binutils-2007-vmx128-patch.eml`); rows keep the patch's order, extended

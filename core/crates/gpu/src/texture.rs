@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Texture fetch constants: six words describing a texture (freedreno rnndb `A2XX_SQ_TEX`):
 //! word 0 pitch (bits 22-30, in 32-texel units) and tiled flag (bit 31), word 1 format
 //! (bits 0-5) and base address (bits 12-31), word 2 width - 1 (bits 0-12) and height - 1

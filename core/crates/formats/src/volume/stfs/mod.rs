@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! STFS: the file system inside CON/LIVE/PIRS packages (XBLA games, title updates, DLC).
 //!
 //! Data blocks of 4 KiB are interleaved with hash tables: one level-0 table per 0xAA blocks,

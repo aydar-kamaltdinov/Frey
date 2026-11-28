@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The audio decoder's (XMA) register window and context array, as titles' own XMA drivers
 //! use them (Obsidian "Frey/16 Звук XMA"). Registers are little-endian words (the drivers
 //! read them with `lwbrx`, write masks with `stwbrx`):

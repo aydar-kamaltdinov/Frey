@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Whether an HLE call may ready waiting threads. The default is conservative: only the
 //! explicit queries below, checked against their current HLE implementations, skip the
 //! scheduler notification. Query output stores still go through GuestMemory normally.

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The instruction table, one file per family. Every row names its source document.
 //!
 //! The table is the union of what the documents describe; whether Xenon implements every

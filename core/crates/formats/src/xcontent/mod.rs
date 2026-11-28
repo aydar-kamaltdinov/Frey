@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! XContent package header (CON / LIVE / PIRS): what a package is, which title it belongs to,
 //! its names and thumbnails, and where its file system is.
 //!

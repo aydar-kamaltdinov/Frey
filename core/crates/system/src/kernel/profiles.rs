@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Player profiles and who is signed in.
 //!
 //! One local profile, "Frey", signed in at user index 0 from the start (decision of

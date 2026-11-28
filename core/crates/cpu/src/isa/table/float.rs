@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Floating point: loads/stores, arithmetic (double: primary 63, single: primary 59),
 //! conversions and FPSCR. Source: PowerPC Book I v2.02, chapter 4.
 

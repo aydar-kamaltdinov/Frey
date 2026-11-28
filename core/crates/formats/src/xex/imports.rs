@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Import libraries of an XEX2 executable.
 //!
 //! The header lists each library (`xboxkrnl.exe`, `xam.xex`, ...) with the guest addresses of

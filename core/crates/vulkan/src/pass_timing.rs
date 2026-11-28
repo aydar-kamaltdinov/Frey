@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Device time of every rendering pass and of the work between passes (debugging, env
 //! `FREY_PASS_TIMING=1`): where the GPU's time of a frame goes.
 //!

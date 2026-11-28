@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Kernel pool blocks (`hle::xboxkrnl::pool`).
 
 use frey_gpu::fast_hash::FastMap as HashMap;

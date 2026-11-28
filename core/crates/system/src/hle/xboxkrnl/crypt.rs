@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! XeCrypt hashes (SHA-1, SHA-256). The state lives in the title's XECRYPT_SHA_STATE /
 //! XECRYPT_SHA256_STATE (xkelib: byte count, the state words, 64-byte block buffer; big-endian
 //! words), so it survives between calls; the compression functions are the `sha1` and `sha2`

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Debugging (env FREY_CHECK_MIPS=1, with FREY_CPU_TEXTURE_DECODE=1): checks where a DXT
 //! texture's mip levels lie in guest memory before the renderer reads them for native BC
 //! textures. Level n is read at SQ_TEX_5 MIP_ADDRESS (level 1) plus the sizes of the levels

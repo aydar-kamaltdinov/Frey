@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Critical sections (RtlInitializeCriticalSection, RtlEnterCriticalSection, ...).
 //!
 //! The structure lives in guest memory and guest code may read it, so its layout must match the

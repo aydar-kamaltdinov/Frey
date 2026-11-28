@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! frey-replay: runs a recording of the renderer's inputs (`FREY_RECORD` in frey-run) through a
 //! fresh Vulkan renderer, without the CPU, kernel or the game's way to the scene.
 //!

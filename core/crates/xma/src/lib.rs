@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! XMA decoding: FFmpeg's XMA2 decoder (WMA Pro inside) behind a small C shim
 //! (`shim/xma_shim.c`), one decoder per XMA stream of 1 or 2 channels.
 

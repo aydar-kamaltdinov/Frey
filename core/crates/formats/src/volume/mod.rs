@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! One file-tree interface over every dump format.
 //!
 //! The emulator never needs to know whether a game came as an extracted folder, a disc image

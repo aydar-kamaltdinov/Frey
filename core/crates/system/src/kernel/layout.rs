@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Guest-visible kernel structures. Offsets from xkelib's `kernel/kePrivateStructs.h`
 //! (homebrew kernel headers, `references/cache/xkelib`), each confirmed when a title touches it.
 //! Only the fields we fill are listed; everything else stays zero.

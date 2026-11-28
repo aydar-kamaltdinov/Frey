@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The export table of a module (DLL) image: the security info points at it inside the image.
 //! Layout (big-endian words): magic[3] (`48000000 00485645 48000000`), module number[2],
 //! version[3], image base >> 16, count, first ordinal, then one offset per ordinal from the

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Branches and condition register logic. Source: PowerPC Book I v2.02, chapter 2.
 
 use super::row;

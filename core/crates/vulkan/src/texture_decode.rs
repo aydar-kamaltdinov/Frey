@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Compressed textures (DXT1, DXT2_3, DXT4_5) decoded on the GPU by a compute pass instead of on
 //! the GPU thread's CPU: the CPU copies the texture's bytes as the guest holds them (8 times
 //! fewer than the RGBA texels); the pass swaps their endianness, untiles and decodes them into

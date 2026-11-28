@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Write-backs of resolve outputs into guest memory in the guest's texel format
 
 use super::*;

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Synthetic timestamp lifecycle regression, using ordinary renderer submissions and
 //! their existing fences. No title data or shaders are needed: color clears exercise
 //! GPU work and exact readback while in-flight slots and their query pools recycle.

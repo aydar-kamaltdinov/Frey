@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Reservations and commits of the 4 KiB and 64 KiB virtual ranges (NtAllocateVirtualMemory,
 //! NtFreeVirtualMemory). Windows NT semantics (public NtAllocateVirtualMemory documentation):
 //! a reservation claims an address range without memory; a commit maps memory (zeroed) inside

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Recording what the renderer is given, to replay it without the rest of the console
 //! (`frey-replay`): rendering fixes are then checked in seconds on a fixed frame instead of
 //! running the game to the scene each time.

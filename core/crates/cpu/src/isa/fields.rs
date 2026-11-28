@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Instruction fields, shared by the operand table, the interpreter and (later) the JIT.
 //!
 //! Shifts count from the least significant bit; the doc comments give IBM's bit numbers.

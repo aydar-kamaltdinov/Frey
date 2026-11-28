@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The host threads guest code runs on (`parallel`), kept for the whole session.
 //!
 //! The workers stop every few milliseconds for the host's turn. Starting six new host threads

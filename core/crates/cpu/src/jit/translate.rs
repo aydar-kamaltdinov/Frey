@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Guest block → host code (AArch64).
 //!
 //! A block is the guest instructions from its start up to a branch, `sc`,

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Aydar Kamaltdinov
+# SPDX-License-Identifier: GPL-3.0-only
+
 """Reference shots: one input scenario played in a reference emulator on the device and in
 Frey, with screenshots of the same key frames, then compared side by side.
 

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! System call, special registers, cache control, synchronization and the MSR.
 //! Sources: PowerPC Book I (mfspr/mtspr/mfcr/mtcrf), Book II (cache, sync, time base),
 //! Book III (MSR).

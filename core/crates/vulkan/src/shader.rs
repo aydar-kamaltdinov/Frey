@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Xenos shader microcode → SPIR-V (Obsidian "Frey/10 GPU Xenos").
 //!
 //! Semantics, by source:

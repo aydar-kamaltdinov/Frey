@@ -1,6 +1,9 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The Vulkan renderer of Xenos draws (Obsidian "Frey/10 GPU Xenos").
 //!
-//! Everything stays on the GPU (decision F8, and the lesson of frey_old's readback): a resolve
+//! Everything stays on the GPU: a resolve
 //! copies the render target into an image kept by its destination address, and textures at
 //! that address sample it directly; textures from guest memory are uploaded once and again
 //! only when the CPU wrote their pages (`GpuBus::watch` / `take_dirty`). One submission per

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Resources embedded in the XEX2 image (key 0x2FF): named address ranges. The resource named
 //! after the title id (8 hex digits) is the title's XDBF database (name, icon, achievements).
 

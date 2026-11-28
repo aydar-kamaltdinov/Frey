@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Thread-local storage.
 //!
 //! The XEX TLS header (XEX_TLS_DATA in xkelib `kernel/keXexInfo.h`: slot count, raw data address,

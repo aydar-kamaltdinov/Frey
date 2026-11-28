@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Fixed-point arithmetic, compare, logical and trap instructions (PowerPC Book I v2.02,
 //! 3.3.8-3.3.13). Mode-dependent results (CA, OV, CR0) go through `arithmetic`.
 //!

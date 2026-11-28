@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Differential tests: every natively translated instruction against the interpreter, on
 //! random register values and on addresses at page edges, in unmapped pages and in pages
 //! holding code — the whole thread state and the data memory must match.

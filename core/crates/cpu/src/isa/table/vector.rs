@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Classic VMX (AltiVec): 32 vector registers, primary opcode 4, loads/stores under primary 31.
 //! Source: AltiVec Technology Programming Environments Manual Rev. 3, chapter 6; lvlx/lvrx
 //! family from the Cell Broadband Engine Programming Handbook.

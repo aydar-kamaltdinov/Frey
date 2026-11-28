@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The display controller's colour lookup table: the gamma ramp scanout puts every front-buffer
 //! pixel through (games set brightness with it: Forza Horizon 2's brightness slider).
 //!

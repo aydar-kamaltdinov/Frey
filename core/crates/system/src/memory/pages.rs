@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! What the CPU and the GPU share about physical pages: which hold decoded code or GPU
 //! resources, which GPU resources were written, and the code epoch. Atomics, so a command
 //! processor on its own thread (`GpuView`) and the CPU can both mark and read them.

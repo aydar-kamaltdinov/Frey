@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Device temperatures and GPU clock, sampled once per history line of the report
 //! (`session.rs`), so a run shows how hot the phone got and whether it throttled.
 //!

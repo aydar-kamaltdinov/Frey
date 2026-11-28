@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Image copies by drawing: a triangle over the destination rectangle whose pixels fetch the
 //! source texels (`copy/copy.vert`, `copy/copy.frag`, compiled with
 //! `glslangValidator -V --target-env vulkan1.1 <file> -o <file>.spv`).

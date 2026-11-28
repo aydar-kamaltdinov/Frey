@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The kernel's LZX decompression interface (LDI, as in the Cabinet SDK):
 //! LDICreateDecompression(UINT* block max, LZXCONFIGURATION*, alloc, free, UINT* source min,
 //! HANDLE*, ...), LDIDecompress(handle, source, source size, destination, UINT* result size),

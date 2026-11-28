@@ -1,4 +1,7 @@
-//! The guest's sound through an AAudio output stream (from Loki): the stream's own (high
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The guest's sound through an AAudio output stream: the stream's own (high
 //! priority) thread takes interleaved stereo PCM16 from the kernel's [`AudioOutput`]
 //! whenever it needs more, and plays silence for what the guest has not produced yet. The
 //! emulation never waits for it.

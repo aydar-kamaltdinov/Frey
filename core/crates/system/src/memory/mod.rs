@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Guest memory: 512 MiB of physical RAM and a page table that maps the 4 GiB effective address
 //! space onto it (see `map`).
 //!

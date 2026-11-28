@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Measurement: how early the game's memory holds the shaders it draws with.
 //!
 //! Run once with FREY_SHADER_LOG=<file>: each shader's first IM_LOAD is written there as

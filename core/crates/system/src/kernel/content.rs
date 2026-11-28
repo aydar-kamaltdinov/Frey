@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Content packages (saves) titles create with XamContentCreate, kept in memory.
 //!
 //! A title creates or opens a package by its XCONTENT_DATA (content type, file name) and mounts

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Vulkan command recording, submission and presentation on a thread of their own
 //! (`frey-record`), beside the GPU thread that interprets the title's command stream.
 //!

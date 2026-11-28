@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Word → table row.
 //!
 //! Rows that can match the same word are nested (a test checks it), so the row with the most

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Thread-local storage functions of xboxkrnl.exe: slot values live in the calling thread's TLS
 //! block in guest memory (see `kernel::tls`), where titles also access them inline.
 

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The pixel rectangle submitted for an EDRAM copy draw.
 //!
 //! Source: gpu-005 `Xe_ResolveInto`: RECTLIST has three float2 vertices, fetched by a

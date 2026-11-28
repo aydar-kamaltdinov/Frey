@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Watch items of the live view: what a text like `f:82B71360` names and how it is read.
 //!
 //! Syntax (hex numbers, optional `label=` in front):

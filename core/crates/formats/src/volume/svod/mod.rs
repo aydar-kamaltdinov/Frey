@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! SVOD: the data files of a Games on Demand package, reassembled into one logical GDFX image.
 //!
 //! Each `DataNNNN` file interleaves hash blocks with data blocks:

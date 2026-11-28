@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Branches and condition register logic (PowerPC Book I v2.02, 2.4).
 //!
 //! BO bits (IBM 6-10, here as a 5-bit value): 0b10000 ignore the condition, 0b01000 the

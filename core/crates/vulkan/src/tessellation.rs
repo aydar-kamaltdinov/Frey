@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Quad patches on the GPU's tessellator where the driver has tessellation shaders
 //! (`Device::tessellation`; env FREY_HW_TESSELLATION=0 keeps the CPU's grids).
 //!

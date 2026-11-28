@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 package dev.frey.emu.settings
 
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -27,7 +30,7 @@ import androidx.compose.ui.unit.dp
 
 /**
  * The Vulkan driver for games: the system's or one installed from a zip (`meta.json` and the
- * library, as Turnip builds come); a new zip is installed from here. The same dialog as Loki's.
+ * library, as Turnip builds come); a new zip is installed from here.
  */
 @Composable
 fun DriverDialog(selected: String, onSelect: (String) -> Unit, onDismiss: () -> Unit) {
@@ -40,18 +43,18 @@ fun DriverDialog(selected: String, onSelect: (String) -> Unit, onDismiss: () -> 
             is DriverResult.Ok -> {
                 drivers = Drivers.installed(context)
                 onSelect(result.driver.id)
-                message = "Установлен ${result.driver.name}"
+                message = "Installed ${result.driver.name}"
             }
             is DriverResult.Error -> message = result.message
         }
     }
     AlertDialog(
         onDismissRequest = onDismiss,
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Готово") } },
-        title = { Text("Драйвер GPU") },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } },
+        title = { Text("GPU driver") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
-                DriverRow(name = "Системный", detail = "Собственный драйвер Vulkan телефона", chosen = selected.isEmpty(), onClick = { onSelect("") })
+                DriverRow(name = "System", detail = "The device's own Vulkan driver", chosen = selected.isEmpty(), onClick = { onSelect("") })
                 for (driver in drivers) {
                     DriverRow(
                         name = driver.name,
@@ -67,7 +70,7 @@ fun DriverDialog(selected: String, onSelect: (String) -> Unit, onDismiss: () -> 
                 }
                 message?.let { Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 8.dp)) }
                 TextButton(onClick = { picker.launch(arrayOf("application/zip", "application/octet-stream")) }, modifier = Modifier.padding(top = 8.dp)) {
-                    Text("Установить из zip")
+                    Text("Install from zip")
                 }
             }
         },
@@ -91,12 +94,12 @@ private fun DriverRow(name: String, detail: String, chosen: Boolean, onClick: ()
             }
         }
         if (onRemove != null) {
-            TextButton(onClick = onRemove) { Text("Удалить") }
+            TextButton(onClick = onRemove) { Text("Remove") }
         }
     }
 }
 
-/** Turnip's flags (`TU_DEBUG`, comma separated), as in Loki. */
+/** Turnip's flags (`TU_DEBUG`, comma separated). */
 @Composable
 fun TuDebugDialog(current: String, onSave: (String) -> Unit, onDismiss: () -> Unit) {
     var text by remember { mutableStateOf(current) }
@@ -106,9 +109,9 @@ fun TuDebugDialog(current: String, onSave: (String) -> Unit, onDismiss: () -> Un
             TextButton(onClick = {
                 onSave(text.split(',').map { it.trim() }.filter { it.isNotEmpty() }.joinToString(","))
                 onDismiss()
-            }) { Text("Сохранить") }
+            }) { Text("Save") }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Отмена") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
         title = { Text("TU_DEBUG") },
         text = {
             OutlinedTextField(

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 package dev.frey.emu.library
 
 import android.content.Context
@@ -53,12 +56,12 @@ class LibraryRepository(private val context: Context) {
         check(selected.isNotBlank()) { "No games directory selected" }
         val tree = Uri.parse(selected)
         val warnings = mutableListOf<String>()
-        val candidates = GameScanner(context.contentResolver).scan(tree, cancelled) { progress("Папка: $it") }
+        val candidates = GameScanner(context.contentResolver).scan(tree, cancelled) { progress("Folder: $it") }
 
         val games = mutableListOf<Game>()
         for (candidate in candidates) {
             if (cancelled()) throw CancellationException()
-            progress("Чтение: ${candidate.fallbackName}")
+            progress("Reading: ${candidate.fallbackName}")
             try {
                 read(candidate)?.let { games += it }
             } catch (e: CancellationException) {
@@ -70,7 +73,7 @@ class LibraryRepository(private val context: Context) {
 
         val withCovers = games.distinctBy { it.uri }.sortedBy { it.title.lowercase(Locale.ROOT) }.map { game ->
             if (cancelled()) throw CancellationException()
-            progress("Обложка: ${game.title}")
+            progress("Cover: ${game.title}")
             val cover = covers.cover(game.titleId, cancelled) { warnings += "${game.title}: $it" }
             if (cover != null) game.copy(cover = cover.absolutePath) else game
         }

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Graphics functions of xboxkrnl.exe (Vd*), see `kernel::graphics` and `frey_gpu`.
 //! Signatures from NFS call sites: VdInitializeEngines(flags, PVOID init callback, ...)
 //! (825A860C: the callback writes GPU registers), VdSetGraphicsInterruptCallback(callback,

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The Vulkan instance, physical device, logical device and graphics queue, without any
 //! window: frames go back to the core as pixels for now.
 //!

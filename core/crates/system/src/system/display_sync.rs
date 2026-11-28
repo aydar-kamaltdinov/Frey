@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Pacing the guest's 60 Hz vblank to the host panel's real refresh rate.
 //!
 //! Source: `VK_GOOGLE_display_timing` (`vkGetRefreshCycleDurationGOOGLE` for the nominal

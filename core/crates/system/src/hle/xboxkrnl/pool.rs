@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Kernel pool (ExAllocatePool*, ExFreePool, ExQueryPoolBlockSize), from system data. Blocks
 //! are rounded to 16 bytes; freed blocks are reused for later requests of the same rounded
 //! size. Signatures: ExAllocatePool(size), ExAllocatePoolWithTag(size, tag),

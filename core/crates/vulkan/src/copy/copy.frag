@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 // Image copy by drawing (crates/vulkan/src/copy.rs): each destination pixel fetches the source
 // texel at its own position moved by `delta` (source origin minus destination origin) and
 // scales its colour by `scale` (a resolve's exponent bias)

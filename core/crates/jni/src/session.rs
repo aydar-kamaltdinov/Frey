@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! One game running in the core for the app: loaded from a dump path, run in slices of real
 //! time on the caller's thread, its frames shown in a window.
 //!

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The title loader's launch data: what a launching title passed to this one. Frey starts
 //! titles directly, so there is none (the Win32 error ERROR_NOT_FOUND, as when a title is
 //! started from the dashboard).

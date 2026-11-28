@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Vector loads and stores (AltiVec PEM Rev. 3, 6.x; lvlx/lvrx family: Cell Broadband Engine
 //! Programming Handbook). Addresses are `(RA|0) + RB`; full-vector accesses ignore the low four
 //! bits. Shared by the classic and VMX128 encodings, which differ only in the register field.

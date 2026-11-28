@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! XAM application messages (XMsgStartIORequest, XMsgInProcessCall, XMsgSendMessage): requests
 //! to system "applications" by id. Of those applications only one music player query is
 //! answered; every other request answers E_NOTIMPL — titles handle that as "service

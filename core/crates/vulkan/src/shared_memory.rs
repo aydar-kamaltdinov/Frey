@@ -1,5 +1,8 @@
-//! Placed Vulkan memory (`VK_EXT_map_memory_placed` + `vkMapMemory2`), adapted from Loki's
-//! shared guest memory path for Turnip on Adreno.
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Placed Vulkan memory (`VK_EXT_map_memory_placed` + `vkMapMemory2`):
+//! guest memory shared with Turnip on Adreno.
 //!
 //! Allocates `HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` `VkDeviceMemory` and maps it at a
 //! caller-chosen host address with `VK_MEMORY_MAP_PLACED_BIT_EXT`. Every page is touched right

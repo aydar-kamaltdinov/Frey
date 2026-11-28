@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Xbox 360 game dump formats for the Frey core.
 //!
 //! Layers, from the bottom up:

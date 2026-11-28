@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! A fast hasher for the renderer's and command processor's maps, looked up on every draw:
 //! keys come from the title (addresses, register words, Vulkan handles), not from an
 //! attacker, so SipHash's flooding resistance buys nothing there and cost ~3 % of a race's

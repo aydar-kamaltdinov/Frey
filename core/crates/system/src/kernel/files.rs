@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The guest file system: device paths onto volumes, and the table of open files.
 //!
 //! Titles name files by NT object paths: `\Device\Cdrom0\NFS\ZDIR.BIN`, the drive aliases
@@ -5,7 +8,7 @@
 //! (any format, `frey_formats::volume`) is mounted as the disc. Symbolic links created by the
 //! title (ObCreateSymbolicLink) add aliases.
 //!
-//! Lesson from Loki (freeze C1/C2): reads from SD storage can take tens of milliseconds; once
+//! Reads from SD storage can take tens of milliseconds; once
 //! guest threads run on host threads, reads must leave the kernel lock. With the single-threaded
 //! scheduler of stage 5 they are synchronous.
 

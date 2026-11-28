@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Loading a title: map and copy the decoded XEX image, then bind its imports.
 //!
 //! Imports (XEX import libraries): each function import has a 16-byte thunk in the image whose

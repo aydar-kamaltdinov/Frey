@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The XMA decoder hardware for titles with their own XMA code (`xma`: its registers): the
 //! contexts a title enables are decoded then and there, their output rings filled with PCM.
 //!

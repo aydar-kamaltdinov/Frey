@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! XAM tasks (XamTaskSchedule): work the title hands to the system to run on its own thread.
 
 use frey_cpu::memory::Memory;

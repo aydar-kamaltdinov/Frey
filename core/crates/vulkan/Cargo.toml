@@ -2,11 +2,13 @@
 name = "frey-vulkan"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+authors.workspace = true
 description = "Frey's Vulkan renderer: Xenos draws on the host GPU (MoltenVK on macOS, the system driver on Android)"
 
 [dependencies]
 frey-gpu = { path = "../gpu" }
-# Vulkan bindings; the loader is found at run time (as in Loki)
+# Vulkan bindings; the loader is found at run time
 ash = "0.38"
 
 [target.'cfg(target_os = "android")'.dependencies]

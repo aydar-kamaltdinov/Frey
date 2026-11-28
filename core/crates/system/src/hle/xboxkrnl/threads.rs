@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Thread functions of xboxkrnl.exe. Signatures: ExCreateThread, KeResumeThread, KeSuspendThread,
 //! ExTerminateThread from xkelib `kernel/_kernelext.h`; the rest are the NT ones (DDK),
 //! confirmed by arguments at the title's call sites.

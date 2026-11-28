@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Graphics state of the kernel: the GPU command processor, the title's interrupt callback and
 //! the queue of interrupt sources delivered to it.
 //!

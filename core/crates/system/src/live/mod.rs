@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Live view (env `FREY_LIVE=<port>`; on Android always, through `adb forward`): a small HTTP
 //! server on 127.0.0.1 showing chosen guest values as they change while the game runs.
 //!

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! `frey-run`: run a game's main thread on the interpreter until it stops.
 //!
 //! ```text

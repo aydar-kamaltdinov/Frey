@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! NTSTATUS values returned by kernel functions (Windows NT ntstatus.h, public).
 
 pub const SUCCESS: u32 = 0x0000_0000;

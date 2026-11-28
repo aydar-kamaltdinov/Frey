@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! GDFX (XGD disc file system) layout. Source: Free60 "GDFX", checked on the Fable II dump.
 
 /// Every GDFX structure is addressed in 2 KiB sectors.

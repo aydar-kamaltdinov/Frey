@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The PE image inside an XEX2 file: just enough to find its sections (which ones hold code).
 //! Source: Microsoft PE/COFF specification (DOS header `e_lfanew`, COFF header, section table).
 

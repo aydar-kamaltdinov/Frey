@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 // A thin layer over FFmpeg's XMA2 decoder for Frey: one decoder per XMA stream (one hardware
 // context: 1 or 2 channels). Rust sees only these functions, not FFmpeg's structures.
 #include <stdint.h>

@@ -1,4 +1,7 @@
 #!/bin/sh
+# Copyright (C) 2026 Aydar Kamaltdinov
+# SPDX-License-Identifier: GPL-3.0-only
+
 # Compiles the fixed stages of hardware-tessellated quad patches to the SPIR-V modules
 # `tessellation.rs` embeds. Run after changing a shader here; the .spv files are committed.
 set -e

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Arithmetic shared by the families: adds with carry and overflow, CR0 and the rotate masks.
 //! Mode-dependent rules from PowerPC Book I v2.02, 3.3.8 and 2.3.1 (32-bit mode: CA, OV and
 //! CR0 look at the low 32 bits).

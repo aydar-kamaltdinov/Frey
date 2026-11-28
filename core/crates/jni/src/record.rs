@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The metadata record handed to Kotlin, read there with `DataInputStream`
 //! (`library/MetadataRecord.kt` mirrors this layout; change both together).
 //!

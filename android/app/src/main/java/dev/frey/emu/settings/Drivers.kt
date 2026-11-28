@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 package dev.frey.emu.settings
 
 import android.content.Context
@@ -7,8 +10,8 @@ import java.io.File
 import java.io.InputStream
 import java.util.zip.ZipInputStream
 
-/** A Vulkan driver installed from a zip (a Turnip build): its folder, name and library. The same
- * store as Loki's (`files/drivers/<id>/`: `meta.json` and the library). */
+/** A Vulkan driver installed from a zip (a Turnip build): its folder, name and library. Kept
+ * in the app's files (`files/drivers/<id>/`: `meta.json` and the library). */
 data class Driver(val id: String, val name: String, val version: String, val library: File)
 
 sealed interface DriverResult {
@@ -35,13 +38,13 @@ object Drivers {
         id.takeIf { it.isNotEmpty() }?.let { read(File(root(context), it)) }?.library
 
     fun installZip(context: Context, uri: Uri): DriverResult {
-        val input = context.contentResolver.openInputStream(uri) ?: return DriverResult.Error("Не удалось прочитать файл")
+        val input = context.contentResolver.openInputStream(uri) ?: return DriverResult.Error("Could not read the file")
         return install(context, input)
     }
 
     /** Installs from a zip file the app can read (scripted runs push one into its files). */
     fun installZip(context: Context, file: File): DriverResult =
-        if (file.isFile) install(context, file.inputStream()) else DriverResult.Error("Нет файла ${file.path}")
+        if (file.isFile) install(context, file.inputStream()) else DriverResult.Error("No file ${file.path}")
 
     fun remove(context: Context, id: String) {
         File(root(context), id).deleteRecursively()
@@ -63,13 +66,13 @@ object Drivers {
         }
         if (extracted.isFailure) {
             staging.deleteRecursively()
-            return DriverResult.Error("Это не zip-архив")
+            return DriverResult.Error("Not a zip archive")
         }
         val meta = runCatching { JSONObject(File(staging, META).readText()) }.getOrNull()
         val libraryName = meta?.optString("libraryName").orEmpty()
         if (meta == null || libraryName.isEmpty() || !File(staging, libraryName).isFile) {
             staging.deleteRecursively()
-            return DriverResult.Error("В архиве нет meta.json с именем библиотеки драйвера")
+            return DriverResult.Error("The archive has no meta.json naming the driver library")
         }
         val id = (meta.optString("name").ifEmpty { libraryName }).replace(Regex("[^A-Za-z0-9._-]+"), "-")
         val target = File(root(context), id)
@@ -77,9 +80,9 @@ object Drivers {
         target.parentFile?.mkdirs()
         if (!staging.renameTo(target)) {
             staging.deleteRecursively()
-            return DriverResult.Error("Не удалось сохранить драйвер")
+            return DriverResult.Error("Could not save the driver")
         }
-        return read(target)?.let { DriverResult.Ok(it) } ?: DriverResult.Error("Не удалось прочитать установленный драйвер")
+        return read(target)?.let { DriverResult.Ok(it) } ?: DriverResult.Error("Could not read the installed driver")
     }
 
     private fun read(folder: File): Driver? {

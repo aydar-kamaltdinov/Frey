@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! `frey-disasm`: instructions of a game's executable.
 //!
 //! ```text

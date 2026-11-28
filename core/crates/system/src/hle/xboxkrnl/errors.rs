@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! RtlNtStatusToDosError: NTSTATUS → Win32 error code (Windows documentation, "Mapping NT
 //! status error codes to Win32"). Only the codes this kernel returns are listed.
 

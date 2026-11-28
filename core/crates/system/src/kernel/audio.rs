@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! XMA decoder contexts (the Xbox 360 audio decoder hardware) — silent for now.
 //!
 //! A context is a 64-byte block in physical memory the hardware reads; titles drive it through
@@ -89,7 +92,7 @@ impl XmaContext {
 }
 
 /// The guest's sound on its way to the host: interleaved stereo PCM16 at 48 kHz, taken by
-/// the host's output stream when it needs more (as in Loki: the emulation never waits for
+/// the host's output stream when it needs more (the emulation never waits for
 /// it; the stream plays silence for what has not come yet).
 #[derive(Default)]
 pub struct AudioOutput {

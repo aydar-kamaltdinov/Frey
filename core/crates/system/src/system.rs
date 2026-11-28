@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! One running title: memory, kernel state and the guest threads, run by the scheduler.
 
 use std::time::Duration;

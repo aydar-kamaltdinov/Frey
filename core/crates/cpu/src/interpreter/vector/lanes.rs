@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Lane views of a vector register.
 //!
 //! A register is a u128 holding its 16 bytes big-endian (see `ThreadState::vr`), so element 0

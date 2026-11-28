@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 package dev.frey.emu.run
 
 import androidx.compose.foundation.layout.Column
@@ -23,7 +26,7 @@ private const val GAMERTAG_LENGTH = 15
 
 /**
  * The console's sign-in UI as the game asks for it: a new local profile's name, typed with the
- * system keyboard (as Loki's KeyboardDialog). Create signs the profile in; Cancel (or
+ * system keyboard. Create signs the profile in; Cancel (or
  * dismissing) leaves the game without a new profile, as closing the console's UI would.
  */
 @Composable
@@ -33,14 +36,14 @@ fun ProfileDialog(id: Long, onAnswer: (name: String?) -> Unit) {
     val accept = { if (name.isNotBlank()) onAnswer(name.trim()) }
     AlertDialog(
         onDismissRequest = { onAnswer(null) },
-        title = { Text("Новый профиль") },
+        title = { Text("New profile") },
         text = {
             Column {
-                Text("Игра просит войти в профиль. Введите имя игрока.")
+                Text("The game asks to sign in. Enter a player name.")
                 OutlinedTextField(
                     value = name,
                     onValueChange = { value -> name = value.take(GAMERTAG_LENGTH) },
-                    placeholder = { Text("Имя (до $GAMERTAG_LENGTH символов)") },
+                    placeholder = { Text("Name (up to $GAMERTAG_LENGTH characters)") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                     keyboardActions = KeyboardActions(onDone = { accept() }),
@@ -49,9 +52,9 @@ fun ProfileDialog(id: Long, onAnswer: (name: String?) -> Unit) {
             }
         },
         confirmButton = {
-            TextButton(onClick = accept, enabled = name.isNotBlank()) { Text("Создать") }
+            TextButton(onClick = accept, enabled = name.isNotBlank()) { Text("Create") }
         },
-        dismissButton = { TextButton(onClick = { onAnswer(null) }) { Text("Отмена") } },
+        dismissButton = { TextButton(onClick = { onAnswer(null) }) { Text("Cancel") } },
     )
     // The field takes the focus, which opens the system keyboard
     LaunchedEffect(id) { focus.requestFocus() }

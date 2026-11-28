@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The display configuration the system reports: a 720p HDMI output.
 //! One place, so every query (XGetVideoMode, the Vd* functions later) agrees.
 

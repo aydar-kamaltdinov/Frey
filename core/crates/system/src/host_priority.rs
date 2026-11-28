@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The host scheduler's priority of the threads a frame waits for: the GPU thread and the
 //! workers running guest code. Android starts every thread of an app at nice 0, the same as
 //! its background work, while its UI thread runs at -10; ours were moved from core to core

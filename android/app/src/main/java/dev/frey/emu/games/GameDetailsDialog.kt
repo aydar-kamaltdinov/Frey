@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 package dev.frey.emu.games
 
 import androidx.compose.foundation.layout.Arrangement
@@ -19,28 +22,28 @@ fun GameDetailsDialog(game: Game, onLaunch: () -> Unit, onDismiss: () -> Unit) {
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("${game.format} · ${game.titleId}")
-                if (game.discs > 1) Text("Диск ${game.disc} / ${game.discs}")
-                Text("Название: ${nameSource(game.nameSource)}", style = MaterialTheme.typography.bodySmall)
-                Text("Изображение: ${imageSource(game)}", style = MaterialTheme.typography.bodySmall)
+                if (game.discs > 1) Text("Disc ${game.disc} / ${game.discs}")
+                Text("Title from: ${nameSource(game.nameSource)}", style = MaterialTheme.typography.bodySmall)
+                Text("Image: ${imageSource(game)}", style = MaterialTheme.typography.bodySmall)
                 if (game.note.isNotBlank()) {
-                    Text("Метаданные прочитаны частично: ${game.note}", style = MaterialTheme.typography.bodySmall)
+                    Text("Metadata read in part: ${game.note}", style = MaterialTheme.typography.bodySmall)
                 }
-                Text("Эмулятор в разработке: запуск — для проверки.")
+                Text("The emulator is in development: games may not work.")
             }
         },
-        confirmButton = { TextButton(onClick = onLaunch) { Text("Запустить") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Закрыть") } },
+        confirmButton = { TextButton(onClick = onLaunch) { Text("Launch") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Close") } },
     )
 }
 
 private fun nameSource(source: NameSource) = when (source) {
-    NameSource.PackageHeader -> "заголовок пакета"
-    NameSource.TitleResource -> "ресурсы игры (XDBF)"
-    NameSource.FileName -> "имя файла / папки"
+    NameSource.PackageHeader -> "package header"
+    NameSource.TitleResource -> "game resources (XDBF)"
+    NameSource.FileName -> "file or folder name"
 }
 
 private fun imageSource(game: Game) = when {
-    game.cover.isNotBlank() -> "XboxUnity · обложка"
-    game.icon.isNotBlank() -> "встроенная иконка"
-    else -> "нет"
+    game.cover.isNotBlank() -> "XboxUnity cover"
+    game.icon.isNotBlank() -> "built-in icon"
+    else -> "none"
 }

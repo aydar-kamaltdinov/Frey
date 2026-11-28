@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! XDBF (title resource database, "SPA") layout. Source: Free60 "XDBF".
 
 pub const MAGIC: &[u8; 4] = b"XDBF";

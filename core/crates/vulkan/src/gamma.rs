@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The display gamma ramp at scanout, on the GPU: before the front buffer is blitted into the
 //! window, a full-viewport draw (`copy/gamma.frag`) puts each pixel through the display
 //! controller's lookup table (`frey_gpu::display::GammaLut`) into an 8:8:8:8 image.

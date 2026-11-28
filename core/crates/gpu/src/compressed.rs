@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Block-compressed textures (DXT1 / DXT2-3 / DXT4-5, S3TC as specified by Direct3D and the
 //! OpenGL EXT_texture_compression_s3tc extension) decoded to RGBA8 on the host: Adreno GPUs
 //! of Android phones generally lack BC sampling, and the decoded texture is cached.

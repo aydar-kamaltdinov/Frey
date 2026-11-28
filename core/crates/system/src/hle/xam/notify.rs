@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Notification functions of xam.xex (see `kernel::notifications`). Signatures inferred from
 //! call sites: XamNotifyCreateListener(ULONGLONG areas, ...) → HANDLE
 //! (NFS 825E30B8: r3 = 0x20, r4 = 0).

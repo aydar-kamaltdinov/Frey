@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! State the HLE kernel keeps between calls: virtual memory regions, objects and handles.
 //! One module per subsystem.
 

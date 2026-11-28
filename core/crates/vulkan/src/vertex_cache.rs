@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The vertex buffer cache: copies of guest vertex buffers kept in one GPU buffer across
 //! submissions and frames, so a draw binds the copy instead of copying its buffer again.
 //!

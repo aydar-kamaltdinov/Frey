@@ -16,5 +16,5 @@ memory of those books and confirmed by their use in game code), Cell Broadband E
 Handbook (lvlx/lvrx family).
 
 Export names (ordinal → name) of xboxkrnl.exe and xam.xex: `namegen.cpp` of emoose/idaxex
-(BSD-3-Clause), names only, approved by the user 2026-10-25; copied into
+(BSD-3-Clause), names only; copied into
 `core/crates/system/src/hle/names/`.

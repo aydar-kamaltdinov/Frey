@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Builds the C shim (shim/xma_shim.c) and links FFmpeg's static libavcodec and libavutil,
 //! built by tools/build_ffmpeg_xma.sh. Their place: env FREY_FFMPEG_DIR, else
 //! frey-private/third_party/ffmpeg-<host|android> next to the repository.

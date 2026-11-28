@@ -1,4 +1,7 @@
 #!/bin/sh
+# Copyright (C) 2026 Aydar Kamaltdinov
+# SPDX-License-Identifier: GPL-3.0-only
+
 # Compiles the Xenos shader interpreter (GLSL) to the SPIR-V modules `interpreter.rs` embeds.
 # Run after changing a .glsl/.vert/.frag here; the .spv files are committed.
 set -e

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Aydar Kamaltdinov
+# SPDX-License-Identifier: GPL-3.0-only
+
 """Self time by source line from a macOS `sample` report: python3 sample_lines.py report.txt [n]
 
 Each call-tree line is `<indent markers> <count> <function> (in <image>) + <offsets> [...] file:line`;

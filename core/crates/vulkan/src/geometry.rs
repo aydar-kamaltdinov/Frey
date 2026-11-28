@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Index buffer decoding, primitive restart expansion, quad/rectangle list expansion,
 //! and quad-patch tessellation grid generation for Xenos draw calls.
 

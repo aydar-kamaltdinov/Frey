@@ -1,10 +1,13 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Frey's Vulkan renderer (Obsidian "Frey/10 GPU Xenos"): Xenos draws on the host GPU.
 //!
-//! - `device`: instance, device and queue (from Loki; MoltenVK on macOS)
-//! - `spirv`: the SPIR-V module builder (from Loki)
+//! - `device`: instance, device and queue (MoltenVK on macOS)
+//! - `spirv`: the SPIR-V module builder
 //! - `context`: buffers, images, one-time submissions
 //! - `driver`: a Vulkan driver the user chose (Android: a HAL library loaded directly)
-//! - `renderdoc`: RenderDoc captures of a guest frame (from Loki)
+//! - `renderdoc`: RenderDoc captures of a guest frame
 
 pub mod context;
 pub mod copy;

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! XMA decoder functions of xboxkrnl.exe (see `kernel::audio`; silent until the audio stage).
 //! Signatures are inferred from call sites, each noted.
 

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The Xenon CPU of the Xbox 360: three PowerPC 64 cores, two hardware threads each, with the
 //! VMX128 vector extension (128 vector registers).
 //!

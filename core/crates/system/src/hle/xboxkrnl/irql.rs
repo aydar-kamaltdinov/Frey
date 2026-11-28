@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! IRQL and spin locks of xboxkrnl.exe.
 //!
 //! The IRQL is the byte KPCR.CurrentIrql (xkelib); titles raise it to DPC level around short

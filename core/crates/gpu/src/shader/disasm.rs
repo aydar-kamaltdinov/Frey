@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Text form of Xenos shader microcode, in the syntax of Mesa's `disasm-a2xx.c` so listings can
 //! be compared: CF clauses with their ALU/FETCH instructions indented under them.
 

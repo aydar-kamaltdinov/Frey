@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Guest memory the system itself owns: kernel variables, thread blocks, stacks. A simple bump
 //! allocator over `map::SYSTEM_DATA_BASE..SYSTEM_DATA_END`; blocks are never freed yet.
 //!

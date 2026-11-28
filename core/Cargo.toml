@@ -5,11 +5,12 @@ members = ["crates/formats", "crates/cpu", "crates/system", "crates/gpu", "crate
 [workspace.package]
 version = "0.0.1"
 edition = "2021"
+license = "GPL-3.0-only"
+authors = ["Aydar Kamaltdinov"]
 
 [profile.release]
 debug = 1
 panic = "abort"
-# Whole-program optimization: the interpreter's hot loop crosses crates (cpu <-> system memory),
-# as in Loki (decision F8)
+# Whole-program optimization: the interpreter's hot loop crosses crates (cpu <-> system memory)
 lto = "fat"
 codegen-units = 1

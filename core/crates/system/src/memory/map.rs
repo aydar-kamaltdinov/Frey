@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The Xbox 360 address space as games see it (Free60 "Memory map"; 32-bit effective addresses).
 //!
 //! | Range | Kind |

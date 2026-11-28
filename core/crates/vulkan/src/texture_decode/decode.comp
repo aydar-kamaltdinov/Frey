@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 #version 450
 // DXT1 / DXT2_3 / DXT4_5 blocks to RGBA8 on the GPU (`texture_decode.rs`), exactly as the CPU
 // path: endian swap (`frey_gpu::compressed::swap_endian`), tiling (`frey_gpu::tiling::tiled_offset`,

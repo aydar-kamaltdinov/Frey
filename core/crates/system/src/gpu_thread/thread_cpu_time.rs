@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! CPU time scheduled on the calling host thread (POSIX `CLOCK_THREAD_CPUTIME_ID`).
 //! Unlike the command round's wall timer, this excludes time blocked in the driver or
 //! parked. It does not measure hardware GPU execution. Unsupported clocks return None.

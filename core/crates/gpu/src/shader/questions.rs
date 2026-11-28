@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Open questions of the microcode: instruction bits and operand forms whose meaning the
 //! reference documents (Mesa's a2xx headers and compiler, AMD's R600 ISA) leave undefined or
 //! define differently from what the translation does. Each function looks at one instruction

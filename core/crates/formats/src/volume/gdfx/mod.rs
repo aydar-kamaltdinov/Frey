@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! GDFX: the file system of Xbox 360 discs (ISO dumps) and of the image inside GOD packages.
 //!
 //! A directory is a binary search tree of entries stored in consecutive sectors; each entry

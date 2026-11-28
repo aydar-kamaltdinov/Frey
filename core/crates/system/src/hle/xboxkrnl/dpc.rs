@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Deferred procedure calls of xboxkrnl.exe. The KDPC layout follows NT's (DDK `KDPC`):
 //! type (u16), number, importance, list entry (two words), routine, context, two system
 //! arguments. Approximation: the console's layout is taken as NT's, the fields used so far fit.

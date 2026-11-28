@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Synthetic coverage regression: alpha-to-mask affects coverage even when alpha writes
 //! are disabled. The guest programs contain only homebrew vertex fetch/export and a
 //! constructed ADDv color export; no game microcode or data is needed.

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Instruction operands: where each field sits and how it reads.
 //!
 //! Positions are given as (shift from the least significant bit, width). VMX128 register

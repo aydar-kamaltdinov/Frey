@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Timer functions of xboxkrnl.exe (see `kernel::timers`). NT signatures (DDK; NtSetTimerEx with
 //! the APC mode argument as in the Xbox kernels), confirmed by the title's arguments.
 //! Timer APC routines are not delivered yet: arming one with a routine stops with a reason.

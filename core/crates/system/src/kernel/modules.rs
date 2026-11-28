@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Modules (DLLs) the title loads at run time with XexLoadImage: their handles, exports and
 //! reference counts. The images stay mapped after XexUnloadImage (titles load them once).
 

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Rotate and shift instructions (PowerPC Book I v2.02, 3.3.12-3.3.13).
 //!
 //! The 32-bit rotates rotate the low word replicated in both halves, then mask with

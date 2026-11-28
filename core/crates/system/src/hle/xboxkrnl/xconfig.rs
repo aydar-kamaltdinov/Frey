@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! ExGetXConfigSetting(WORD category, WORD setting, PVOID buffer, WORD size, PWORD needed)
 //! (xkelib `kernel/_kernelext.h`) over `kernel::xconfig`.
 

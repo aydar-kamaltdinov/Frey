@@ -1,4 +1,7 @@
 #!/bin/sh
+# Copyright (C) 2026 Aydar Kamaltdinov
+# SPDX-License-Identifier: GPL-3.0-only
+
 # Launch test: runs a game on the Mac CLI along a button script; it must reach presented frame
 # <frame> within <seconds> (a picture is taken there and the run stops) and that picture must not
 # be black. Fails when frames stop coming (GoW 0.0.111: its menu stayed black). Run before

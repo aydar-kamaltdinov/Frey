@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Graphics pipelines made on threads of their own (`frey-pipelines`), off the GPU thread.
 //!
 //! The driver compiles a pipeline's shaders when it is made: 50–600 ms on Adreno for a title's

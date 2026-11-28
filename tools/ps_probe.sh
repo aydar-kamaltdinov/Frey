@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (C) 2026 Aydar Kamaltdinov
+# SPDX-License-Identifier: GPL-3.0-only
+
 # ps_probe.sh <recording> <ps hash prefix> <x> <y> <instruction address, hex> <reg.comp>...
 # Exact float of each register component of that pixel shader at target pixel (x, y) right
 # after that instruction, per draw that reached the pixel (frey-replay with FREY_PS_SHOW,

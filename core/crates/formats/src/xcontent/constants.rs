@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! XContent package header (CON / LIVE / PIRS). Source: Free60 "STFS" header tables, offsets
 //! checked on the Forza Horizon 2 / Gears of War 2 (GOD) and Beyond Good & Evil HD (XBLA) dumps.
 

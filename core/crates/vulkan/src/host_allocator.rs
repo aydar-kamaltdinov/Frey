@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Settings of the host's allocator (Android's Scudo) for the driver's allocations.
 //!
 //! Adreno's driver takes a block from the C allocator for every rendering pass and frees

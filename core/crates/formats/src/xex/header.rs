@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! XEX2 headers: the fixed file header, the optional header directory and the typed views over
 //! the optional headers the library and the loader need.
 

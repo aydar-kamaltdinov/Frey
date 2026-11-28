@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 package dev.frey.emu.run
 
 import android.app.Activity
@@ -11,6 +14,8 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
@@ -21,16 +26,13 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.SportsEsports
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -120,9 +122,9 @@ fun dumpPath(uri: String): String? {
 }
 
 /**
- * Runs a game and shows its frames (layout and controls as in Loki's RunScreen): full screen,
+ * Runs a game and shows its frames: full screen,
  * a physical controller through key and joystick events, on-screen controls over the frame, a
- * corner menu (back, on-screen controls, log) and the FPS counter. Back asks before closing.
+ * corner button and the back button for the game settings, and the FPS counter.
  * Leaving the screen stops the emulation (the loop checks for cancellation between runs).
  */
 @Composable
@@ -136,7 +138,7 @@ fun RunScreen(path: String, onBack: () -> Unit) {
     var fps by remember { mutableStateOf<Float?>(null) }
     var presented by remember { mutableStateOf(false) }
     val settings = remember { AppSettings(context.applicationContext) }
-    val showFps = remember { settings.showFps }
+    var showFps by remember { mutableStateOf(settings.showFps) }
     var showLog by remember { mutableStateOf(settings.showReport) }
     val showLogAtomic = remember { java.util.concurrent.atomic.AtomicBoolean(settings.showReport) }
     val controller = remember { ControllerState() }
@@ -169,7 +171,7 @@ fun RunScreen(path: String, onBack: () -> Unit) {
                 NativeCore.openSession(path)
             } catch (error: Exception) {
                 withContext(Dispatchers.Main) {
-                    report = "Не загрузилось: ${error.message}"
+                    report = "Failed to load: ${error.message}"
                     failed = true
                 }
                 return@withContext
@@ -244,33 +246,33 @@ fun RunScreen(path: String, onBack: () -> Unit) {
 
     // Full screen while running: the system bars come back with a swipe from the edge
     FullScreen()
-    var confirmClose by remember { mutableStateOf(false) }
-    // A RenderDoc capture of the next whole frame (works when the app was started from RenderDoc)
-    val captureFrame = {
-        if (session != 0L) NativeCore.captureFrame(session)
-        android.widget.Toast.makeText(context, "Снимок RenderDoc: следующий кадр", android.widget.Toast.LENGTH_SHORT).show()
-    }
-    // Back opens the menu: close the game, or a RenderDoc capture for finding drawing bugs
-    BackHandler { confirmClose = true }
-    if (confirmClose) {
-        AlertDialog(
-            onDismissRequest = { confirmClose = false },
-            title = { Text("Игра") },
-            text = { Text("Закрыть игру?") },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmClose = false
-                    onBack()
-                }) { Text("Закрыть") }
+    // Back and the corner button open the game settings: the FPS counter, on-screen controls,
+    // the report over the frame, closing the game
+    var showMenu by remember { mutableStateOf(false) }
+    BackHandler { showMenu = true }
+    if (showMenu) {
+        RunMenu(
+            fps = showFps,
+            onFps = {
+                showFps = it
+                // The same setting as in the library's settings: kept for the next games
+                settings.showFps = it
             },
-            dismissButton = {
-                Row {
-                    TextButton(onClick = {
-                        confirmClose = false
-                        captureFrame()
-                    }) { Text("Снимок RenderDoc") }
-                    TextButton(onClick = { confirmClose = false }) { Text("Продолжить") }
-                }
+            touchControls = showTouchControls,
+            onTouchControls = { showTouchControls = it },
+            log = showLog,
+            onLog = {
+                showLog = it
+                showLogAtomic.set(it)
+            },
+            onClose = {
+                showMenu = false
+                onBack()
+            },
+            onDismiss = {
+                showMenu = false
+                // The game takes the controller again
+                focus.requestFocus()
             },
         )
     }
@@ -366,54 +368,58 @@ fun RunScreen(path: String, onBack: () -> Unit) {
                     .padding(horizontal = 8.dp, vertical = 4.dp),
             )
         }
-        RunMenu(
-            onBack = { confirmClose = true },
-            onToggleControls = { showTouchControls = !showTouchControls },
-            onToggleLog = {
-                val next = !showLog
-                showLog = next
-                showLogAtomic.set(next)
-            },
-            modifier = Modifier.align(Alignment.TopEnd).padding(8.dp),
-        )
+        // Small and translucent in the corner, so the frame stays unobstructed
+        IconButton(
+            onClick = { showMenu = true },
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(8.dp)
+                .clip(RoundedCornerShape(50))
+                .background(Color.Black.copy(alpha = OVERLAY_ALPHA)),
+        ) {
+            Icon(Icons.Filled.MoreVert, contentDescription = "Game settings", tint = Color.White)
+        }
     }
 }
 
-/**
- * A small button in the corner that opens the run actions: back, on-screen controls, the log.
- * Kept closed so the frame is unobstructed (as in Loki).
- */
+/** The game settings: opened by the back button and by the button in the corner. */
 @Composable
 private fun RunMenu(
-    onBack: () -> Unit,
-    onToggleControls: () -> Unit,
-    onToggleLog: () -> Unit,
-    modifier: Modifier = Modifier,
+    fps: Boolean,
+    onFps: (Boolean) -> Unit,
+    touchControls: Boolean,
+    onTouchControls: (Boolean) -> Unit,
+    log: Boolean,
+    onLog: (Boolean) -> Unit,
+    onClose: () -> Unit,
+    onDismiss: () -> Unit,
 ) {
-    var open by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Game settings") },
+        text = {
+            Column {
+                MenuSwitch("Show FPS", fps, onFps)
+                MenuSwitch("On-screen controls", touchControls, onTouchControls)
+                MenuSwitch("Report over the game", log, onLog)
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Resume") } },
+        dismissButton = { TextButton(onClick = onClose) { Text("Close game") } },
+    )
+}
+
+@Composable
+private fun MenuSwitch(title: String, checked: Boolean, onChange: (Boolean) -> Unit) {
     Row(
-        modifier
-            .clip(RoundedCornerShape(50))
-            .background(Color.Black.copy(alpha = OVERLAY_ALPHA)),
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onChange(!checked) }
+            .padding(vertical = 4.dp),
     ) {
-        if (open) {
-            IconButton(onClick = onBack) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Назад", tint = Color.White)
-            }
-            IconButton(onClick = onToggleControls) {
-                Icon(Icons.Filled.SportsEsports, contentDescription = "Экранные кнопки", tint = Color.White)
-            }
-            IconButton(onClick = onToggleLog) {
-                Icon(Icons.Filled.Description, contentDescription = "Отчёт", tint = Color.White)
-            }
-        }
-        IconButton(onClick = { open = !open }) {
-            Icon(
-                if (open) Icons.Filled.Close else Icons.Filled.MoreVert,
-                contentDescription = "Меню",
-                tint = Color.White,
-            )
-        }
+        Text(title, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+        Switch(checked = checked, onCheckedChange = onChange)
     }
 }
 

@@ -1,8 +1,9 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Frames straight into an Android window (the app's SurfaceView): each presented frame is
 //! copied into the window's next buffer and posted from the thread that presents it, so the
 //! UI thread neither polls nor converts frames. The window scales the buffer to its size.
-//!
-//! Taken from Loki (core/crates/jni/src/window.rs).
 //!
 //! Bindings to the NDK's `ANativeWindow` (android/native_window.h, android/native_window_jni.h).
 

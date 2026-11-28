@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Floating point (PowerPC Book I v2.02, chapter 4) on host f64.
 //!
 //! Exact where the host gives the same IEEE result: add, subtract, multiply, divide, square root,

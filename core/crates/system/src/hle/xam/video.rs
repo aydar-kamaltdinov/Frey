@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Video queries of xam.xex.
 //!
 //! XVIDEO_MODE as NFS reads it (8244032C: width at +0x0 compared with 1280, widescreen flag at

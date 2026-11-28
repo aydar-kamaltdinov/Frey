@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 #version 450
 // Xenos vertex shader interpreter (see common.glsl). Exports: 62 position, 63 point size,
 // 0-15 interpolants (`shader.rs`); position goes through the same viewport transform.

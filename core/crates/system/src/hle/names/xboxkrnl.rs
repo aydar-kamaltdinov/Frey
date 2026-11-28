@@ -1,8 +1,8 @@
 //! Export names of xboxkrnl.exe by ordinal, for logs and for attaching HLE implementations.
 //!
 //! Facts only (ordinal → name), taken from the default (newest) table of `namegen.cpp` in
-//! emoose/idaxex (BSD-3-Clause), whose lineage is xorloser's `x360_imports.idc`. Approved by the
-//! user on 2026-10-25 as a source of names; no code from it is used. Sorted by ordinal.
+//! emoose/idaxex (BSD-3-Clause), whose lineage is xorloser's `x360_imports.idc`. Only the names are taken; no
+//! code from it is used. Sorted by ordinal.
 
 pub const XBOXKRNL: &[(u16, &str)] = &[
     (0x0001, "DbgBreakPoint"),

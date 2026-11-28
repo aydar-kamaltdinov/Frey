@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Vector instructions: classic VMX (32 registers) and VMX128 (128 registers).
 //!
 //! The operations are pure functions of register values (`integer`, `float`, `permute`,

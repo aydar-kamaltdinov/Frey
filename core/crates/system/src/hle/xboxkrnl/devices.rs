@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Kernel objects and devices a title touches through the I/O manager: symbolic links, object
 //! references, device objects, share access, STFS devices. Only symbolic links do something
 //! here (aliases in `kernel::files`); there are no driver devices or STFS packages to create,

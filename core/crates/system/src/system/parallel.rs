@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Guest threads on several host threads ("workers"), as the console runs them on its six
 //! hardware threads at once (Fable II mixes its audio on processor 5 while the game runs on
 //! the others: taking turns on one host thread, audio took a third of it).
@@ -6,7 +9,7 @@
 //! any lock; the kernel (calls, scheduling, timers, graphics interrupts) is the `System` behind
 //! one lock (a "big kernel lock"), taken to pick a thread, for each kernel call and to give
 //! the thread back. A thread with an affinity runs on its processor's worker, one without on
-//! any (`GuestThread::runs_on`). Design after Loki's `parallel.rs`.
+//! any (`GuestThread::runs_on`).
 //!
 //! Invariants: a thread's registers are out on at most one worker (`GuestThread::running`);
 //! they go back to the scheduler under the lock before another worker may pick it.

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! JNI entry points of `libfrey.so` for the Android app (`dev.frey.emu.core.NativeCore`).
 //!
 //! The app walks the games directory through the Storage Access Framework and hands us one

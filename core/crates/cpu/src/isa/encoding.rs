@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Instruction forms: fixed bits and allowed variable bits, as the table writes them.
 //!
 //! Each constructor takes the primary opcode and the extended opcode exactly as the documents

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The freeze journal: every pause of the picture over `FREEZE_MS` (time between two presents
 //! on screen), with what happened in it — the GPU thread's frames, waits of the render threads,
 //! long guest waits, long holds of the kernel's lock. Each source notes its events with start

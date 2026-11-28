@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Guest threads and a cooperative scheduler.
 //!
 //! Stage 5 design (Obsidian "Frey/09 Ядро HLE и запуск NFS"): all guest threads run on one host

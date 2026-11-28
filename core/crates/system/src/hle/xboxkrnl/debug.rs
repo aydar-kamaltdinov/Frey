@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The title's own stops and debug output: bug checks, the return to the dashboard, DbgPrint
 //! and DbgBreakPoint. A retail console shows nothing for the debug calls; here they go to the
 //! log, and a stop names its code and parameters instead of looking like a missing import.

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! What the render threads wait for, readable from any thread without locks, and a watchdog
 //! that reports a wait lasting longer than `STALL_SECONDS` to the system log (logcat on
 //! Android, stderr elsewhere).

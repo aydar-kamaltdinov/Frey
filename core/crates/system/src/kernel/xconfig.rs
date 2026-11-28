@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Console settings (XConfig) the system reports. Categories, keys and value sizes from xkelib
 //! `kernel/keXConfig.h`; values are this emulator's console profile. A setting not listed here
 //! stops the run with its category and key, so a title never silently reads a guess.

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 package dev.frey.emu.run
 
 import android.view.InputDevice
@@ -10,7 +13,7 @@ import kotlin.math.abs
 /**
  * Physical controllers (the Odin's built-in one, Bluetooth pads) mapped onto the Xbox 360 pad
  * by label: Android's BUTTON_A is A (the bottom button), as on an Xbox pad (Frey decision of
- * 2026-10-26). Structure as in Loki's GamepadInput.
+ * 2026-10-26).
  */
 object GamepadInput {
     /** The hat counts as pressed beyond this. */

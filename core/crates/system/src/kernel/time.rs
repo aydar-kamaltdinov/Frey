@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Time as the guest sees it: system time (NT FILETIME, 100 ns since 1601-01-01) and the CPU
 //! time base read by mftb.
 //!

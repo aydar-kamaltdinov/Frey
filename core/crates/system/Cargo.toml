@@ -2,6 +2,8 @@
 name = "frey-system"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+authors.workspace = true
 description = "The Xbox 360 system for the Frey core: guest memory, XEX loader, HLE kernel"
 
 [dependencies]

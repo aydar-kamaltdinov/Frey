@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 package dev.frey.emu.games
 
 import androidx.activity.compose.BackHandler
@@ -55,7 +58,7 @@ import dev.frey.emu.library.LibraryViewModel
 
 private const val MAX_WARNINGS_SHOWN = 10
 
-/** The main screen: the game library as a grid of covers (look of frey_old / Loki). */
+/** The main screen: the game library as a grid of covers. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GameListScreen(model: LibraryViewModel, onChooseFolder: () -> Unit, onLaunch: (Game) -> Unit) {
@@ -87,7 +90,7 @@ fun GameListScreen(model: LibraryViewModel, onChooseFolder: () -> Unit, onLaunch
                             value = query,
                             onValueChange = { query = it },
                             singleLine = true,
-                            placeholder = { Text("Поиск игр") },
+                            placeholder = { Text("Search games") },
                             modifier = Modifier.fillMaxWidth(),
                         )
                     } else {
@@ -99,10 +102,10 @@ fun GameListScreen(model: LibraryViewModel, onChooseFolder: () -> Unit, onLaunch
                         searching = !searching
                         if (!searching) query = ""
                     }) {
-                        Icon(if (searching) Icons.Outlined.Close else Icons.Outlined.Search, "Поиск")
+                        Icon(if (searching) Icons.Outlined.Close else Icons.Outlined.Search, "Search")
                     }
                     IconButton(enabled = !model.busy, onClick = onChooseFolder) {
-                        Icon(Icons.Outlined.CreateNewFolder, "Выбрать каталог игр")
+                        Icon(Icons.Outlined.CreateNewFolder, "Choose the games folder")
                     }
                     IconButton(
                         enabled = model.repository.root.isNotBlank(),
@@ -110,11 +113,11 @@ fun GameListScreen(model: LibraryViewModel, onChooseFolder: () -> Unit, onLaunch
                     ) {
                         Icon(
                             if (model.busy) Icons.Outlined.Close else Icons.Outlined.Refresh,
-                            if (model.busy) "Отменить сканирование" else "Обновить библиотеку",
+                            if (model.busy) "Cancel scan" else "Refresh library",
                         )
                     }
                     IconButton(onClick = { showSettings = true }) {
-                        Icon(Icons.Outlined.Settings, "Настройки")
+                        Icon(Icons.Outlined.Settings, "Settings")
                     }
                 },
             )
@@ -139,7 +142,7 @@ fun GameListScreen(model: LibraryViewModel, onChooseFolder: () -> Unit, onLaunch
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    items(shown, key = { it.uri }) { game -> GameCard(game) { selected = game } }
+                    items(shown, key = { it.uri }) { game -> GameCard(game, onClick = { onLaunch(game) }, onLongClick = { selected = game }) }
                 }
             }
         }
@@ -152,9 +155,9 @@ fun GameListScreen(model: LibraryViewModel, onChooseFolder: () -> Unit, onLaunch
     if (showWarnings) {
         AlertDialog(
             onDismissRequest = { showWarnings = false },
-            title = { Text("Замечания библиотеки") },
+            title = { Text("Library notes") },
             text = { Text(model.warnings.take(MAX_WARNINGS_SHOWN).joinToString("\n\n")) },
-            confirmButton = { TextButton(onClick = { showWarnings = false }) { Text("Закрыть") } },
+            confirmButton = { TextButton(onClick = { showWarnings = false }) { Text("Close") } },
         )
     }
 }
@@ -178,7 +181,7 @@ private fun StatusLine(status: String, warnings: Int, onShowWarnings: () -> Unit
                 .weight(1f)
                 .padding(vertical = 8.dp),
         )
-        if (warnings > 0) TextButton(onClick = onShowWarnings) { Text("Замечания: $warnings") }
+        if (warnings > 0) TextButton(onClick = onShowWarnings) { Text("Notes: $warnings") }
     }
 }
 
@@ -199,23 +202,23 @@ private fun EmptyLibrary(searching: Boolean, busy: Boolean, onChooseFolder: () -
             )
             Spacer(Modifier.height(20.dp))
             val title = when {
-                searching -> "Ничего не найдено"
-                busy -> "Ищем игры"
-                else -> "Ваша библиотека"
+                searching -> "Nothing found"
+                busy -> "Looking for games"
+                else -> "Your library"
             }
             Text(title, style = MaterialTheme.typography.headlineSmall)
             Spacer(Modifier.height(10.dp))
             Text(
                 if (searching) {
-                    "Попробуйте другое название или Title ID."
+                    "Try another title or Title ID."
                 } else {
-                    "Добавьте каталог с ISO, GOD, XBLA или распакованными играми Xbox 360."
+                    "Add a folder with ISO, GOD, XBLA or extracted Xbox 360 games."
                 },
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             if (!searching) {
                 Spacer(Modifier.height(20.dp))
-                Button(onClick = onChooseFolder, enabled = !busy) { Text("Выбрать каталог") }
+                Button(onClick = onChooseFolder, enabled = !busy) { Text("Choose folder") }
             }
         }
     }

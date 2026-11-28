@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The GPU command processor (and renderer) on its own host thread, beside the CPU (`wanted`:
 //! on in the Android app, `FREY_GPU_THREAD=1` on the desktop; otherwise the system loop runs
 //! it between CPU turns).

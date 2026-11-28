@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The index cache: index lists prepared for drawing (read from guest memory, widened to 32
 //! bits, strips with primitive restart and quads made triangle lists, the index offset added)
 //! kept in one GPU buffer across submissions and frames, as `vertex_cache` keeps vertex

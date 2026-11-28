@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! STFS (Secure Transacted File System) layout: XBLA games, title updates, DLC.
 //! Source: Free60 "STFS"; block numbering checked on the Beyond Good & Evil HD package.
 

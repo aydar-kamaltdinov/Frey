@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! What the command processor hands a renderer: every draw packet with the shaders loaded at
 //! the time; the registers and memory through the bus. Renderers live outside this crate
 //! (`frey-vulkan`); without one, draws are counted and dropped.

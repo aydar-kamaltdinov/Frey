@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! What the GPU sees of the console: physical memory (big-endian words) and its own registers.
 //! The system implements this over guest memory; tests use a flat fake.
 

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! XEX2 layout. Source: Free60 "XEX"; offsets checked on NFS Most Wanted's default.xex.
 
 pub const MAGIC: &[u8; 4] = b"XEX2";

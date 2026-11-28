@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The Vulkan pipeline cache kept on disk between runs: a pipeline the driver compiled once
 //! (seconds of stutter the first time a scene shows) is loaded from it next time.
 //!

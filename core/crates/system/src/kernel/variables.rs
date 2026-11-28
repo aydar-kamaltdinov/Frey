@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Initial contents of the kernel variables a title imports (the loader gives each a zeroed
 //! block; see `loader`). Only variables whose zero state is wrong are listed:
 //! - VdHSIOCalibrationLock: a critical section; zero would read as "held" (LockCount 0), NFS

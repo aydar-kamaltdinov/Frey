@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The workers' journal (`parallel`): each worker keeps a ring of its last events (threads
 //! picked and given back, kernel calls with their first arguments), no lock taken. When a run
 //! stops on a fault the rings are merged by time and printed with the threads' state and the

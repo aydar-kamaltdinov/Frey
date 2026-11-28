@@ -1,3 +1,8 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -11,11 +16,46 @@ val coreDirectory = rootProject.file("../core")
 // libadrenotools (BSD-2, github.com/bylaws/libadrenotools): loads a chosen Vulkan driver (a
 // Turnip build) through Android's own Vulkan loader, which alone gives a window swapchain. Not
 // part of the repository: fetched at these commits next to it (frey-target/deps) and built with
-// the NDK into its own jniLibs folder (as in Loki)
+// the NDK into its own jniLibs folder
 val adrenotoolsCommit = "8fae8ce254dfc1344527e05301e43f37dea2df80"
 val linkernsbypassCommit = "aa3975893d83ef1bc84c321ec60c65fbf1287887"
 val depsDirectory = rootProject.file("../../frey-target/deps")
 val adrenotoolsJniLibs = layout.buildDirectory.dir("adrenotoolsJniLibs")
+
+/** One line of `git` output for the About screen, or "unknown" outside a Git checkout */
+fun git(vararg arguments: String): String =
+    providers.exec {
+        commandLine("git", *arguments)
+        isIgnoreExitValue = true
+    }.standardOutput.asText.get().trim().ifEmpty { "unknown" }
+
+// The app's version is the latest Git tag ("major.minor.patch")
+val gitTag = git("describe", "--tags", "--abbrev=0")
+val versionParts = gitTag.split('.').map { it.toIntOrNull() }
+val taggedVersion = versionParts.size == 3 && versionParts.none { it == null }
+/** 0.1.0 is 100 and 1.0.0 is 1000: a later tag gives a larger code while the minor number stays
+ *  below 10 and the patch number below 100 */
+val VERSION_CODE_MAJOR = 1_000
+val VERSION_CODE_MINOR = 100
+val appVersionCode =
+    if (taggedVersion) {
+        versionParts[0]!! * VERSION_CODE_MAJOR + versionParts[1]!! * VERSION_CODE_MINOR + versionParts[2]!!
+    } else {
+        1
+    }
+
+// The release key is not part of the repository. Its description (storeFile, storePassword,
+// keyAlias, keyPassword) is a properties file named by FREY_SIGNING_PROPERTIES, or the one next
+// to the repository; without it a release build is signed with the debug key
+val signingPropertiesFile =
+    System.getenv("FREY_SIGNING_PROPERTIES")?.let(::File)
+        ?: rootProject.file("../../frey-private/signing/frey-release.properties")
+val signingProperties =
+    if (signingPropertiesFile.isFile) {
+        Properties().apply { signingPropertiesFile.inputStream().use(::load) }
+    } else {
+        null
+    }
 
 android {
     namespace = "dev.frey.emu"
@@ -26,15 +66,29 @@ android {
         applicationId = "dev.frey.emu"
         minSdk = 29
         targetSdk = 35
-        versionCode = 115
-        versionName = "0.0.115"
+        versionCode = appVersionCode
+        versionName = if (taggedVersion) gitTag else "0.0.0"
+        // The source the build was made from: the latest tag and the commit
+        buildConfigField("String", "GIT_TAG", "\"$gitTag\"")
+        buildConfigField("String", "GIT_COMMIT", "\"${git("rev-parse", "--short", "HEAD")}\"")
+    }
+
+    signingConfigs {
+        if (signingProperties != null) {
+            create("release") {
+                storeFile = signingPropertiesFile.resolveSibling(signingProperties.getProperty("storeFile"))
+                storePassword = signingProperties.getProperty("storePassword")
+                keyAlias = signingProperties.getProperty("keyAlias")
+                keyPassword = signingProperties.getProperty("keyPassword")
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
-            // RenderDoc injects its layer only into debuggable apps (as in Loki); the core is
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+            // RenderDoc injects its layer only into debuggable apps; the core is
             // native and built optimized either way
             isDebuggable = true
         }
@@ -51,6 +105,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     sourceSets["main"].jniLibs.srcDir(rustJniLibs)

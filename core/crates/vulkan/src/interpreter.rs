@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The Xenos shader interpreter: one vertex and one pixel shader that run any shader's
 //! microcode from a program buffer (`interpreter/common.glsl`), so a draw with a new shader
 //! pair can be drawn at once while its own pipeline is made (the driver takes 50–500 ms per

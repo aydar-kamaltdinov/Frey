@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Counted strings of xboxkrnl.exe (Rtl*AnsiString / Rtl*UnicodeString).
 //!
 //! ANSI_STRING and UNICODE_STRING (NT): `u16 Length` (bytes, without the terminator),

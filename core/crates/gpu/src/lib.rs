@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The Xenos GPU (Obsidian "Frey/10 GPU Xenos").
 //!
 //! - [`registers`]: the register file games reach through the MMIO window, named registers;

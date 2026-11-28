@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! A small SPIR-V module builder (SPIR-V 1.0, Khronos specification): just what the shader
 //! translator emits. Instructions are words; each section is kept apart and joined in the
 //! order the specification fixes. Types and constants are made once and shared.

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Scalar floating point → AArch64 FP (double registers).
 //!
 //! Semantics are the interpreter's (`interpreter::float`), checked by differential tests: host

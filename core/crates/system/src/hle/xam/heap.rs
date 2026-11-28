@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! XAM's heap (XamAlloc/XamFree), on whole pages of virtual memory: each block is its own
 //! reservation, released by XamFree. Wasteful for small blocks; no title has needed better.
 

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 // Display gamma ramp at scanout (crates/vulkan/src/gamma.rs): each pixel of the front buffer
 // through the display controller's lookup table, a 1024 x 1 image whose texel i holds the
 // output of 10-bit input i per channel (frey_gpu::display::GammaLut)

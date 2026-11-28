@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Content (saves, downloads) of xam.xex. Packages a title creates live in memory for the run
 //! (`kernel::content`); enumerations are still empty, so at boot titles take the "no save"
 //! path. XContentCreateEnumerator arguments (NFS 825B5910):

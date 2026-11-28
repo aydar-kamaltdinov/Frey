@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! XDBF: the title resource database inside an executable (title name, icon, achievements).
 //! The library only needs the title name (string 0x8000) and the title image (image 0x8000).
 

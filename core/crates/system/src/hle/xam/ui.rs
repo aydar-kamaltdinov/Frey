@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! System UI the title asks for (XamShow*UI). No UI is drawn: each answers at once as if the
 //! player chose the default.
 

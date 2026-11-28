@@ -1,10 +1,13 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The HLE kernel: imported system functions run as host code.
 //!
 //! The loader turns each import thunk into `sc; blr`. When the CPU stops on such an `sc`, the
 //! system looks the thunk up and calls the function registered for its name in [`FUNCTIONS`]
 //! with the guest's argument registers (r3-r10, PowerPC ABI); the result goes to r3. An import
 //! without an implementation stops the run and names itself with its arguments — the next
-//! thing to implement, as in Loki.
+//! thing to implement.
 
 pub mod names;
 pub mod status;

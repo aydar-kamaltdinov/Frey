@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Kernel calls workers make without the kernel's lock (`parallel`): those that touch only the
 //! calling thread's own PCR or one guest word with an atomic operation. Fable II makes ~2 of its
 //! 5 million calls a minute to these (IRQL changes, spin locks, yields), Forza Horizon 2

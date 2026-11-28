@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Recognising game dumps and reading their library metadata.
 //!
 //! Formats seen on the device (Obsidian "Frey/04 Форматы игр"):

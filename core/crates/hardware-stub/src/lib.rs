@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! `libhardware.so` for Vulkan drivers the user adds (`frey_vulkan::driver`).
 //!
 //! Mesa's Android build (Turnip's `libvulkan_freedreno.so`) lists libhardware.so as needed

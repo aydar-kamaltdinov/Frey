@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The handle table: handles name kernel objects (by their guest address) for Nt* functions.
 //! Handle values look like the console's (high, multiples of 4) so they never collide with
 //! small integers titles use as sentinels.

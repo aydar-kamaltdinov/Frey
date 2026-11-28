@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The Xenon interpreter.
 //!
 //! [`Interpreter::step`] fetches a word, decodes it with the instruction table and runs the

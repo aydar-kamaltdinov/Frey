@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Architectural state of one Xenon hardware thread.
 //!
 //! Registers follow PowerPC Book I v2.02 (GPR, FPR, CR, XER, LR, CTR, FPSCR) and the AltiVec PEM

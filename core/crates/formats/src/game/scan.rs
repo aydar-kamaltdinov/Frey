@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Walking a games directory (`ROMs/xbox360`) and collecting every dump in it.
 //!
 //! A damaged or unreadable dump becomes a warning, never the end of the scan. A folder that

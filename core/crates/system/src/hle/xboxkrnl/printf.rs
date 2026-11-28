@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The kernel's C runtime formatting (sprintf, _snprintf, vsprintf, _vsnprintf). Variadic
 //! arguments take one 8-byte slot each (64-bit registers): r3-r10, then the caller's stack
 //! (`Call::stack_argument`); a va_list points at such slots in memory. Floating-point values

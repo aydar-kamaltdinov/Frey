@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Kernel timers: objects that become signaled at a due time, optionally every `period`.
 //! A KTIMER is a dispatcher object in guest memory (`objects`); this list keeps when each armed
 //! timer fires. The scheduler fires due timers before it re-checks waits.

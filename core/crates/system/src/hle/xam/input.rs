@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Controller functions of xam.xex over `kernel::input`. XInput structures and errors from the
 //! public Microsoft XInput documentation; the XAM forms take an extra flags argument after the
 //! user index (NFS 8261CDA8: XamInputSetState(user 0, flags 0, XINPUT_VIBRATION*)).

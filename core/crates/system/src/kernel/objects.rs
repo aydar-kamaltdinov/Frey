@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Dispatcher objects (events, semaphores, mutants, timers, threads) as the console keeps them:
 //! in guest memory, behind a DISPATCHER_HEADER. Titles initialise many of them inline (a KEVENT
 //! inside their own structures) and pass pointers to Ke* functions, so the header in guest memory

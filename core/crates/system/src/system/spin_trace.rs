@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Debugging (env FREY_SPIN_TRACE=<hex address>): the history of one spin lock — takes,
 //! failed takes (runs of them collapsed), releases, and quanta that ended while their thread
 //! held it — printed to stderr when a quantum ran long (`dump`), so the lines before a freeze

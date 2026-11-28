@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! PM4 packet headers and type-3 opcodes (freedreno `adreno-pm4.xml`, A2XX variants).
 
 pub const TYPE_SHIFT: u32 = 30;

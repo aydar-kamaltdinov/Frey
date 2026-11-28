@@ -1,4 +1,7 @@
-//! RenderDoc's in-application API (from Loki): when RenderDoc injected its layer into the
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! RenderDoc's in-application API: when RenderDoc injected its layer into the
 //! process (it does so on Android for debuggable apps it launches), a capture request takes
 //! the next whole guest frame. RenderDoc counts frames by swapchain presents and
 //! the renderer has none (frames are read back and shown by the host), so captures are

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! File functions of xboxkrnl.exe over `kernel::files`. NT signatures (DDK) with the Xbox
 //! OBJECT_ATTRIBUTES (`HANDLE RootDirectory, PANSI_STRING ObjectName, ULONG Attributes`); the
 //! 9th argument of NtCreateFile is on the stack (NFS 8284DA24 `stw r11,0x54(r1)`).

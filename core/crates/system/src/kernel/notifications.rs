@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! XAM notification listeners (XamNotifyCreateListener / XNotifyGetNext).
 //!
 //! A listener is a waitable object (a notification event in guest memory) with a queue of

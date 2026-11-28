@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 #version 450
 // One patch a cell (`patch.vert`): every edge and the inside cut into the cell's segments,
 // equally spaced, so the tessellator makes the grid the CPU made before (`geometry::patch_grid`);

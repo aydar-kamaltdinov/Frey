@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Fastmem: the guest's 4 GiB effective address space as one host reservation, its mapped
 //! pages showing the guest's physical memory (a shared memory object), so generated code
 //! loads and stores with one host instruction at `base + address` instead of a page-table

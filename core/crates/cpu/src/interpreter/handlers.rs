@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Which function executes which table row, by mnemonic. Rows missing here stop the
 //! interpreter with `Exit::Unimplemented`; a test checks every name here exists in the table.
 

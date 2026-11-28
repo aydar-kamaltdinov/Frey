@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Screen extents for `EVENT_WRITE_EXT` (D3D's predicated tiling on Xenos).
 //!
 //! Xenos accumulates the screen rectangle (and depth range) of what it rasterizes, and

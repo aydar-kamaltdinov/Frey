@@ -15,3 +15,6 @@ local.properties
 # Reference documents stay local; only the README lists what was used
 references/*
 !references/README.md
+
+# Working rules for AI assistants: local only
+AGENTS.md

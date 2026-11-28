@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! What the texture cache takes in and lets go (`renderer` `textures`), for the report: every
 //! entry made, every one replaced under its own key (and why), and the same guest memory kept
 //! under another key (one texture stored twice: the cache grows and uploads repeat). The cache

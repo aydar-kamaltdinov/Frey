@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Regression tests for allocation-only changes. The reference below is the original
 //! b9069c7 packing algorithm; these tests preserve it, not prove Xenos format semantics.
 use super::*;

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! The Xenon instruction set as data (decision F6).
 //!
 //! Every instruction is one [`Opcode`] row in [`table`]: mnemonic, the fixed bits that identify

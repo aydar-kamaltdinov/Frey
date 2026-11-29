@@ -959,26 +959,46 @@ fn swizzle_mapping(swizzle: u32, replicate: bool) -> vk::ComponentMapping {
 const PACKED_MIPS: u32 = 1 << 11;
 
 /// Where a tiled texture's base level lies in its tile when it is part of the packed mip tail
-/// (texels): square bases of 16 and less with more levels stored (SQ_TEX_4 MIP_MAX_LEVEL)
-/// start the tail, at (16, 0); the smaller levels follow at (8, 0), (4, 0)... Seen on real
-/// data: Gears of War's 8×8 DXT1 mask that shows its Lancer's parts (read at the tile's
-/// corner, half the rifle was killed: see-through when aiming) and Beyond Good & Evil HD's
-/// 8×8 and 16×16 8:8:8:8 textures. Non-square bases are not known yet (`packed_tail_unknown`)
+/// (texels): 16 along the long side, (16, 0) for a square or tall base and (0, 16) for a wide
+/// one; the smaller levels follow nearer the corner. Seen on real data: Gears of War's 8×8 DXT1
+/// mask that shows its Lancer's parts (read at the tile's corner, half the rifle was killed:
+/// see-through when aiming), Beyond Good & Evil HD's 8×8 and 16×16 8:8:8:8 textures, and
+/// Fallout: New Vegas's HUD (DXT2/3): the 8×32 meter tick at (16, 0) with no levels stored
+/// (read at the corner, the HP/AP bars had no ticks), a 16×128 at (16, 0) and a 128×4 at
+/// (0, 16) with its levels 64×2, 32×1... above it. A base that would not fit its tile from
+/// there is not known (`packed_tail_unknown`)
 fn packed_base_offset(words: &[u32; 6], width: u32, height: u32) -> Option<(u32, u32)> {
-    const TAIL_BASE: (u32, u32) = (16, 0);
-    (in_packed_tail(words, width, height) && width == height && width > 1).then_some(TAIL_BASE)
+    const TAIL_OFFSET: u32 = 16;
+    if !in_packed_tail(words, width, height) || width.max(height) <= 1 {
+        return None;
+    }
+    let (x, y) = if width > height {
+        (0, TAIL_OFFSET)
+    } else {
+        (TAIL_OFFSET, 0)
+    };
+    // The tile in elements: 32×32 texels, or 32×32 blocks of 4×4 texels
+    let tile = if frey_gpu::compressed::block_bytes(words[1] & 0x3F).is_some() {
+        32 * 4
+    } else {
+        32
+    };
+    (x + width <= tile && y + height <= tile).then_some((x, y))
 }
 
-/// Whether a tiled texture's base level is part of its packed mip tail
+/// Whether a tiled texture's base level is part of its packed mip tail: PACKED_MIPS set and
+/// its smaller side 16 texels or less, as for the levels after it (`native_mip_levels`),
+/// whether or not levels are stored (New Vegas's 8×32 tick stores none)
 fn in_packed_tail(words: &[u32; 6], width: u32, height: u32) -> bool {
     let tiled = words[0] >> 31 != 0;
-    let stored_levels = (words[4] >> 6) & 0xF;
-    tiled && words[5] & PACKED_MIPS != 0 && stored_levels > 0 && width.max(height) <= 16
+    tiled && words[5] & PACKED_MIPS != 0 && width.min(height) <= 16
 }
 
 /// A base level in the packed mip tail whose place `packed_base_offset` does not know
 fn packed_tail_unknown(words: &[u32; 6], width: u32, height: u32) -> bool {
-    in_packed_tail(words, width, height) && packed_base_offset(words, width, height).is_none()
+    in_packed_tail(words, width, height)
+        && width.max(height) > 1
+        && packed_base_offset(words, width, height).is_none()
 }
 
 /// Transfer buffers kept for reuse at most
@@ -13550,7 +13570,10 @@ mod export_range_tests {
 
 #[cfg(test)]
 mod texture_key_tests {
-    use super::{native_compressed_format, swizzle_mapping, texture_key_word0, texture_memo_key, texture_mip_key};
+    use super::{
+        native_compressed_format, packed_base_offset, packed_tail_unknown, swizzle_mapping,
+        texture_key_word0, texture_memo_key, texture_mip_key, PACKED_MIPS,
+    };
 
     #[test]
     fn strips_sampler_bits_from_texture_key_word0() {
@@ -13583,6 +13606,28 @@ mod texture_key_tests {
     }
 
     #[test]
+    fn packed_tail_bases_lie_sixteen_texels_along_the_long_side() {
+        // Fallout: New Vegas HUD fetches (DXT2/3, tiled, PACKED_MIPS): the 8×32 meter tick
+        // with no levels stored, a 16×128 and a 128×4 with levels
+        let tick = [0x8100_4002, 0x06CF_E053, 0x0003_E007, 0x0128_0D10, 0x0000_0003, 0x0000_0A18];
+        assert_eq!(packed_base_offset(&tick, 8, 32), Some((16, 0)));
+        assert_eq!(packed_base_offset(&tick, 16, 128), Some((16, 0)));
+        assert_eq!(packed_base_offset(&tick, 128, 4), Some((0, 16)));
+        assert_eq!(packed_base_offset(&tick, 8, 8), Some((16, 0)));
+        // Smaller side over 16: not in the tail; without PACKED_MIPS or untiled: neither
+        assert_eq!(packed_base_offset(&tick, 32, 32), None);
+        let unpacked = [tick[0], tick[1], tick[2], tick[3], tick[4], tick[5] & !PACKED_MIPS];
+        assert_eq!(packed_base_offset(&unpacked, 8, 32), None);
+        let linear = [tick[0] & !(1 << 31), tick[1], tick[2], tick[3], tick[4], tick[5]];
+        assert_eq!(packed_base_offset(&linear, 8, 32), None);
+        // A base too long for its tile from there is not known; an 8:8:8:8 tile is 32 texels
+        assert!(packed_tail_unknown(&tick, 256, 16));
+        let colour = [tick[0], (tick[1] & !0x3F) | 6, tick[2], tick[3], tick[4], tick[5]];
+        assert_eq!(packed_base_offset(&colour, 16, 16), Some((16, 0)));
+        assert!(packed_tail_unknown(&colour, 8, 64));
+    }
+
+    #[test]
     fn mip_key_separates_fable2_single_level_and_mip_chain_fetches() {
         // Fable 2 1024x1024 texture at 0BE49052 sampled both without mips (clamp=0x4800)
         // and with a 6-level / 10-level packed mip chain at 0BEC9000
@@ -13609,9 +13654,10 @@ mod texture_key_tests {
         let base_only = [0x8800_0002, 0x0BE4_9052, 0x007F_E3FF, 0x0100_0D10, 0x0000_0183, 0x0BEC_9A18];
         assert_eq!(texture_mip_key(&base_only, 1024, 1024, true, true), 1 << 4);
 
-        // Packed mip tail base (8x8 tiled with PACKED_MIPS and stored_levels > 0) stays distinct
+        // Packed mip tail base (8x8 tiled with PACKED_MIPS) stays distinct from the same base
+        // without PACKED_MIPS (read at the tile's corner)
         let in_tail = [0x8040_0002, 0x0100_0012, 0x0000_E007, 0x0000_0D10, 0x0000_00C0, 0x0000_0A00];
-        let not_tail = [0x8040_0002, 0x0100_0012, 0x0000_E007, 0x0000_0D10, 0x0000_0000, 0x0000_0A00];
+        let not_tail = [0x8040_0002, 0x0100_0012, 0x0000_E007, 0x0000_0D10, 0x0000_00C0, 0x0000_0200];
         assert_ne!(
             texture_mip_key(&in_tail, 8, 8, true, true),
             texture_mip_key(&not_tail, 8, 8, true, true)

@@ -1066,23 +1066,24 @@ fn handle_exit(
     // Disk reads (NtReadFile / NtReadFileScatter) can take tens of milliseconds on mobile
     // storage: prepare file state under the kernel lock, then release the lock for storage I/O
     // and guest memory writes so the other 5 CPU workers do not stall.
-    let read_target = if system.trace_import.is_none() && call_site != system.kernel.thread_exit_stub {
-        system.import_by_site.get(&call_site).and_then(|&slot| {
-            match system.imports[slot].import.name {
-                Some("NtReadFile") => Some((
-                    slot,
-                    crate::hle::xboxkrnl::files::ReadTarget::Buffer(state.gpr[8] as u32),
-                )),
-                Some("NtReadFileScatter") => Some((
-                    slot,
-                    crate::hle::xboxkrnl::files::ReadTarget::Segments(state.gpr[8] as u32),
-                )),
-                _ => None,
-            }
-        })
-    } else {
-        None
-    };
+    let read_target =
+        if system.trace_import.is_none() && call_site != system.kernel.thread_exit_stub {
+            system.import_by_site.get(&call_site).and_then(|&slot| {
+                match system.imports[slot].import.name {
+                    Some("NtReadFile") => Some((
+                        slot,
+                        crate::hle::xboxkrnl::files::ReadTarget::Buffer(state.gpr[8] as u32),
+                    )),
+                    Some("NtReadFileScatter") => Some((
+                        slot,
+                        crate::hle::xboxkrnl::files::ReadTarget::Segments(state.gpr[8] as u32),
+                    )),
+                    _ => None,
+                }
+            })
+        } else {
+            None
+        };
     if let Some((slot, target)) = read_target {
         system.imports[slot].calls += 1;
         if matches!(target, crate::hle::xboxkrnl::files::ReadTarget::Segments(_)) {

@@ -229,7 +229,11 @@ pub fn inet_addr(call: &mut Call) -> Result<Outcome, Failure> {
 /// XNet calls that set something up (register a key, translate addresses, connect, QoS)
 /// → WSAENETDOWN
 pub fn xnet_refused(call: &mut Call) -> Result<Outcome, Failure> {
-    no_network(call, "NetDll_XNet (register, translate, connect, QoS)", WSAENETDOWN as u64)
+    no_network(
+        call,
+        "NetDll_XNet (register, translate, connect, QoS)",
+        WSAENETDOWN as u64,
+    )
 }
 
 /// XNet calls that undo something (unregister a key or an address) → 0: nothing to undo
@@ -239,7 +243,11 @@ pub fn xnet_undone(call: &mut Call) -> Result<Outcome, Failure> {
 
 /// NetDll_XNetGetConnectStatus(caller, address) → XNET_CONNECT_STATUS_LOST
 pub fn xnet_get_connect_status(call: &mut Call) -> Result<Outcome, Failure> {
-    no_network(call, "NetDll_XNetGetConnectStatus", XNET_CONNECT_STATUS_LOST)
+    no_network(
+        call,
+        "NetDll_XNetGetConnectStatus",
+        XNET_CONNECT_STATUS_LOST,
+    )
 }
 
 /// XamSessionRefObjByHandle(handle, object*): no sessions exist without the network →

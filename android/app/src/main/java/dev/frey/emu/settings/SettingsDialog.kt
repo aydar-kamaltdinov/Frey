@@ -63,6 +63,16 @@ fun SettingsDialog(settings: AppSettings, onDismiss: () -> Unit) {
             onDismiss = { editingTuDebug = false },
         )
     }
+    var profileName by remember { mutableStateOf(Profiles.name(context)) }
+    var editingProfile by remember { mutableStateOf(false) }
+    if (editingProfile) {
+        ProfileDialog(
+            context = context,
+            current = profileName,
+            onChanged = { profileName = it },
+            onDismiss = { editingProfile = false },
+        )
+    }
     var showAbout by remember { mutableStateOf(false) }
     if (showAbout) {
         AboutDialog(onDismiss = { showAbout = false })
@@ -85,6 +95,13 @@ fun SettingsDialog(settings: AppSettings, onDismiss: () -> Unit) {
         title = { Text("Settings") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
+                ChoiceRow(
+                    title = "Profile",
+                    summary = "The name games sign in with; its saves are kept with it. " +
+                        "Tap to create, rename or delete",
+                    choice = profileName ?: "Not created",
+                    onClick = { editingProfile = true },
+                )
                 ChoiceRow(
                     title = "GPU driver",
                     summary = "Tap to choose the system driver or an installed one (a Turnip zip)",

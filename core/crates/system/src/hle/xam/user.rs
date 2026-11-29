@@ -124,18 +124,50 @@ const SETTING_SIZE: u32 = 40;
 const SETTING_USER: u32 = 8;
 const SETTING_ID: u32 = 16;
 const SETTING_DATA_TYPE: u32 = 24;
-/// XUSER_PROFILE_SOURCE
+/// XUSER_PROFILE_SOURCE: no value, the default, written by a title
 const SOURCE_NO_VALUE: u32 = 0;
 const SOURCE_DEFAULT: u32 = 1;
-/// XUSER_DATA_TYPE_BINARY: title data blobs (saved settings)
+const SOURCE_TITLE: u32 = 2;
+/// XUSER_DATA_TYPE_UNICODE and _BINARY: values held behind a pointer ({bytes, pointer} at the
+/// union); the other types hold theirs in the union's 8 bytes
+const DATA_TYPE_UNICODE: u8 = 4;
 const DATA_TYPE_BINARY: u8 = 6;
+/// XUSER_DATA's value union in a setting, and a pointed value's pointer within it
+const SETTING_VALUE: u32 = 32;
+const SETTING_VALUE_POINTER: u32 = 36;
+/// Longest pointed value kept (title data blobs are at most 1000 bytes)
+const POINTED_VALUE_LIMIT: u32 = 0x1_0000;
+
+fn is_pointed(data_type: u8) -> bool {
+    matches!(data_type, DATA_TYPE_UNICODE | DATA_TYPE_BINARY)
+}
+
+/// The title the call is for: `title`, or the running one for 0
+fn title_or_running(call: &Call, title: u32) -> u32 {
+    if title == 0 {
+        call.image.title_id
+    } else {
+        title
+    }
+}
+
+/// The XUID of the profile a read names: the given one, or the one signed in at `user`
+fn reading_xuid(call: &Call, xuid: u64, user: u32) -> Option<u64> {
+    if xuid != 0 {
+        Some(xuid)
+    } else {
+        call.kernel.profiles.user(user).map(|profile| profile.xuid)
+    }
+}
 /// Setting ids carry their data type in bits 28-31
 const SETTING_TYPE_SHIFT: u32 = 28;
 /// XamUserReadProfileSettings(title id, user index, xuid count, XUID*, setting count,
-/// setting ids, results size*, results, XOVERLAPPED* [stack]). No profile is stored yet:
-/// plain settings read as their default (zero), title data blobs as "no value", so titles
-/// start from their own defaults; each setting id is logged once as an approximation.
+/// setting ids, results size*, results, XOVERLAPPED* [stack]). A setting the title wrote
+/// (`XamUserWriteProfileSettings`, kept with the profile) reads back as written, its pointed
+/// value (a blob, a string) placed after the settings; others read as their default (zero),
+/// title data blobs as "no value", so titles start from their own defaults.
 pub fn xam_user_read_profile_settings(call: &mut Call) -> Result<Outcome, Failure> {
+    let title = title_or_running(call, call.argument_u32(0));
     let user = call.argument_u32(1);
     let xuid_count = call.argument_u32(2);
     let xuids = call.argument_u32(3);
@@ -145,7 +177,29 @@ pub fn xam_user_read_profile_settings(call: &mut Call) -> Result<Outcome, Failur
     let results = call.argument_u32(7);
     let overlapped = call.stack_argument(8)?;
     let profiles_asked = xuid_count.max(1);
-    let needed = RESULT_HEADER_SIZE + SETTING_SIZE * count * profiles_asked;
+    // Each asked (profile, setting): its stored value, if any
+    let mut asked = Vec::with_capacity((count * profiles_asked) as usize);
+    for profile in 0..profiles_asked {
+        let xuid = if xuid_count == 0 {
+            0
+        } else {
+            call.memory.read_u64(xuids + 8 * profile)?
+        };
+        let owner = reading_xuid(call, xuid, user);
+        for index in 0..count {
+            let id = call.memory.read_u32(ids + 4 * index)?;
+            let stored = owner
+                .and_then(|owner| call.kernel.profile_settings(owner, title).get(&id).cloned());
+            asked.push((xuid, id, stored));
+        }
+    }
+    let pointed_bytes: u32 = asked
+        .iter()
+        .filter_map(|(_, _, stored)| stored.as_ref())
+        .filter(|value| is_pointed(value.data_type))
+        .map(|value| (value.bytes.len() as u32).next_multiple_of(8))
+        .sum();
+    let needed = RESULT_HEADER_SIZE + SETTING_SIZE * count * profiles_asked + pointed_bytes;
     let available = call.memory.read_u32(size_pointer)?;
     if results == 0 || available < needed {
         call.memory.write_u32(size_pointer, needed)?;
@@ -154,34 +208,45 @@ pub fn xam_user_read_profile_settings(call: &mut Call) -> Result<Outcome, Failur
     let settings = results + RESULT_HEADER_SIZE;
     call.memory.write_u32(results, count * profiles_asked)?;
     call.memory.write_u32(results + 4, settings)?;
-    for profile in 0..profiles_asked {
-        let xuid = if xuid_count == 0 {
-            0
+    let mut pointed = settings + SETTING_SIZE * count * profiles_asked;
+    for (slot, (xuid, id, stored)) in asked.into_iter().enumerate() {
+        let at = settings + SETTING_SIZE * slot as u32;
+        call.memory.write_bytes(at, &[0; SETTING_SIZE as usize])?;
+        if xuid_count == 0 {
+            call.memory.write_u32(at + SETTING_USER, user)?;
         } else {
-            call.memory.read_u64(xuids + 8 * profile)?
-        };
-        for index in 0..count {
-            let id = call.memory.read_u32(ids + 4 * index)?;
-            let data_type = (id >> SETTING_TYPE_SHIFT) as u8;
-            let at = settings + SETTING_SIZE * (profile * count + index);
-            call.memory.write_bytes(at, &[0; SETTING_SIZE as usize])?;
-            let source = if data_type == DATA_TYPE_BINARY {
-                SOURCE_NO_VALUE
-            } else {
-                SOURCE_DEFAULT
-            };
-            call.memory.write_u32(at, source)?;
-            if xuid_count == 0 {
-                call.memory.write_u32(at + SETTING_USER, user)?;
-            } else {
-                call.memory.write_u64(at + SETTING_USER, xuid)?;
+            call.memory.write_u64(at + SETTING_USER, xuid)?;
+        }
+        call.memory.write_u32(at + SETTING_ID, id)?;
+        match stored {
+            Some(value) => {
+                call.memory.write_u32(at, SOURCE_TITLE)?;
+                call.memory
+                    .write_u8(at + SETTING_DATA_TYPE, value.data_type)?;
+                if is_pointed(value.data_type) {
+                    call.memory.write_bytes(pointed, &value.bytes)?;
+                    call.memory
+                        .write_u32(at + SETTING_VALUE, value.bytes.len() as u32)?;
+                    call.memory.write_u32(at + SETTING_VALUE_POINTER, pointed)?;
+                    pointed += (value.bytes.len() as u32).next_multiple_of(8);
+                } else {
+                    call.memory.write_bytes(at + SETTING_VALUE, &value.bytes)?;
+                }
             }
-            call.memory.write_u32(at + SETTING_ID, id)?;
-            call.memory.write_u8(at + SETTING_DATA_TYPE, data_type)?;
-            call.kernel
-                .note_once_keyed(crate::kernel::NOTE_PROFILE_SETTING | id as u64, || {
-                    format!("profile setting {id:08X} read as its default (no profile stored)")
-                });
+            None => {
+                let data_type = (id >> SETTING_TYPE_SHIFT) as u8;
+                let source = if data_type == DATA_TYPE_BINARY {
+                    SOURCE_NO_VALUE
+                } else {
+                    SOURCE_DEFAULT
+                };
+                call.memory.write_u32(at, source)?;
+                call.memory.write_u8(at + SETTING_DATA_TYPE, data_type)?;
+                call.kernel
+                    .note_once_keyed(crate::kernel::NOTE_PROFILE_SETTING | id as u64, || {
+                        format!("profile setting {id:08X} read as its default (never written)")
+                    });
+            }
         }
     }
     if overlapped != 0 {
@@ -192,12 +257,46 @@ pub fn xam_user_read_profile_settings(call: &mut Call) -> Result<Outcome, Failur
 }
 
 /// XamUserWriteProfileSettings(title id, user index, setting count, settings, XOVERLAPPED*):
-/// profiles are not stored yet, so the write is accepted and forgotten (reads still give the
-/// defaults); completes at once, through the overlapped block when one is given
+/// each XUSER_PROFILE_SETTING's value is kept with the profile signed in at the user index (on
+/// the host when there is storage) for later reads; completes at once, through the overlapped
+/// block when one is given
 pub fn xam_user_write_profile_settings(call: &mut Call) -> Result<Outcome, Failure> {
+    let title = title_or_running(call, call.argument_u32(0));
+    let user = call.argument_u32(1);
+    let count = call.argument_u32(2);
+    let settings = call.argument_u32(3);
     let overlapped = call.argument_u32(4);
-    call.kernel
-        .note_once("XamUserWriteProfileSettings: accepted, profiles not stored");
+    let Some(xuid) = call.kernel.profiles.user(user).map(|profile| profile.xuid) else {
+        return Ok(Outcome::Return(ERROR_NOT_LOGGED_ON));
+    };
+    let mut written = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        let at = settings + SETTING_SIZE * index;
+        let id = call.memory.read_u32(at + SETTING_ID)?;
+        let data_type = call.memory.read_u8(at + SETTING_DATA_TYPE)?;
+        let bytes = if is_pointed(data_type) {
+            let length = call
+                .memory
+                .read_u32(at + SETTING_VALUE)?
+                .min(POINTED_VALUE_LIMIT);
+            let pointer = call.memory.read_u32(at + SETTING_VALUE_POINTER)?;
+            let mut bytes = vec![0; length as usize];
+            if pointer != 0 {
+                call.memory.read(pointer, &mut bytes)?;
+            }
+            bytes
+        } else {
+            let mut bytes = vec![0; 8];
+            call.memory.read(at + SETTING_VALUE, &mut bytes)?;
+            bytes
+        };
+        written.push((
+            id,
+            crate::kernel::user_storage::SettingValue { data_type, bytes },
+        ));
+    }
+    call.kernel.profile_settings(xuid, title).extend(written);
+    call.kernel.store_profile_settings(xuid, title);
     if overlapped != 0 {
         complete_overlapped(call, overlapped, ERROR_SUCCESS as u32, 0)?;
         return Ok(Outcome::Return(ERROR_IO_PENDING));

@@ -20,9 +20,9 @@ use crate::loader::{self, Import, LoadError, LoadedImage, BLR, SC};
 use crate::memory::GuestMemory;
 use crate::system_data::SystemData;
 
+pub mod display_sync;
 pub(crate) mod fast_calls;
 mod journal;
-pub mod display_sync;
 pub mod parallel;
 pub(crate) mod spin_trace;
 mod wake;
@@ -355,6 +355,7 @@ impl System {
             ..Kernel::default()
         };
         kernel.variables = crate::kernel::variables::initialize(&image, &mut memory)?;
+        kernel.attach_user_storage(crate::kernel::user_storage::from_host(), image.title_id);
         create_thread(
             &mut memory,
             &mut data,

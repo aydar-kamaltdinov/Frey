@@ -6,8 +6,8 @@
 //! One local profile, "Frey", signed in at user index 0 from the start (decision of
 //! 2026-10-25). When a title opens the sign-in UI (XamShowSigninUI) the host asks the player
 //! for a new profile's name ([`SigninExchange`]); the profile made from the answer replaces
-//! user 0's. Profiles live for the run only (saves are not stored either yet). This module is
-//! the only place that knows them, so the XAM functions do not change when they are stored.
+//! user 0's. With host storage (`user_storage`) that profile is kept and signs in at the next
+//! start in place of the default one; without it profiles live for the run only.
 
 use std::sync::{Arc, Mutex};
 

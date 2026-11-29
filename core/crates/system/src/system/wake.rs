@@ -40,7 +40,9 @@ pub(super) fn may_signal_waiters(import: &Import) -> bool {
 /// none creates or resumes a thread, queues an APC or completes I/O. A wake missed here would
 /// still come from the workers' periodic look at the waits.
 pub(super) fn signals_only(import: &Import) -> bool {
-    let Some(name) = import.name else { return false };
+    let Some(name) = import.name else {
+        return false;
+    };
     import.library.eq_ignore_ascii_case("xboxkrnl.exe")
         && matches!(
             name,
@@ -124,10 +126,19 @@ mod tests {
         }
         assert!(may_signal_waiters(&import("xboxkrnl.exe", None)));
         // Readying only through a signal: decided by the signal count after the call
-        for name in ["NtReleaseMutant", "NtWaitForSingleObjectEx", "NtAllocateVirtualMemory"] {
+        for name in [
+            "NtReleaseMutant",
+            "NtWaitForSingleObjectEx",
+            "NtAllocateVirtualMemory",
+        ] {
             assert!(signals_only(&import("xboxkrnl.exe", Some(name))), "{name}");
         }
-        for name in ["ExCreateThread", "NtResumeThread", "NtReadFile", "KeInsertQueueApc"] {
+        for name in [
+            "ExCreateThread",
+            "NtResumeThread",
+            "NtReadFile",
+            "KeInsertQueueApc",
+        ] {
             assert!(!signals_only(&import("xboxkrnl.exe", Some(name))), "{name}");
         }
         assert!(!signals_only(&import("xam.xex", Some("NtReleaseMutant"))));

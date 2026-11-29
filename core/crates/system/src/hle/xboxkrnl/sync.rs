@@ -225,7 +225,8 @@ pub fn nt_create_semaphore(call: &mut Call) -> Result<Outcome, Failure> {
         return Ok(Outcome::Return(status::INVALID_PARAMETER as u64));
     }
     let (object, handle) = create(call, SEMAPHORE_SIZE, ObjectType::Semaphore, initial)?;
-    call.memory.write_u32(object + SEMAPHORE_LIMIT, maximum as u32)?;
+    call.memory
+        .write_u32(object + SEMAPHORE_LIMIT, maximum as u32)?;
     call.memory.write_u32(handle_out, handle)?;
     Ok(Outcome::Return(status::SUCCESS as u64))
 }

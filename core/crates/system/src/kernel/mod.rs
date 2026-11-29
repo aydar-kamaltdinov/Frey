@@ -23,6 +23,7 @@ pub mod thread_block;
 pub mod time;
 pub mod timers;
 pub mod tls;
+pub mod user_storage;
 pub mod variables;
 pub mod video;
 pub mod virtual_memory;
@@ -60,6 +61,12 @@ pub struct Kernel {
     /// Guest block holding the graphics interrupt callback for the interrupt thread
     pub graphics_callback_block: Option<u32>,
     pub profiles: profiles::Profiles,
+    /// Where profiles, their settings and saves are kept between runs (None: for the run only)
+    pub user_storage: Option<user_storage::Storage>,
+    /// Profile settings titles wrote, by (XUID, title id): setting id → value (loaded from the
+    /// storage when first asked for)
+    pub profile_settings:
+        HashMap<(u64, u32), std::collections::BTreeMap<u32, user_storage::SettingValue>>,
     pub notifications: notifications::Notifications,
     pub files: files::FileSystem,
     pub modules: modules::Modules,
@@ -89,7 +96,6 @@ pub struct Kernel {
 pub const NOTE_XMA_SILENT: u64 = 1 << 32;
 pub const NOTE_CRITICAL_SECTION: u64 = 2 << 32;
 pub const NOTE_PROFILE_SETTING: u64 = 3 << 32;
-pub const NOTE_CONTENT: u64 = 4 << 32;
 pub const NOTE_LOGON_TITLE_ID: u64 = 5 << 32;
 pub const NOTE_APP_MESSAGE: u64 = 6 << 32;
 
@@ -142,12 +148,66 @@ impl Kernel {
             None => self.log.push("sign-in: cancelled".into()),
         }
         if let Some(profile) = created {
+            if let Some(storage) = &self.user_storage {
+                if let Err(error) = storage.sign_in(&profile) {
+                    self.log
+                        .push(format!("sign-in: profile not stored: {error}"));
+                }
+            }
             self.profiles.signed_in[0] = Some(profile);
             let mask = self.profiles.signed_in_mask();
             self.notifications
                 .post(memory, notifications::XN_SYS_SIGNINCHANGED, mask)?;
         }
         self.notifications.post(memory, notifications::XN_SYS_UI, 0)
+    }
+
+    /// Takes the host storage (`user_storage::from_host`) for the title `title`: user 0 signs in
+    /// with the profile stored at the last sign-in, and saves load from and go to it
+    pub fn attach_user_storage(&mut self, storage: Option<user_storage::Storage>, title: u32) {
+        self.files.content.storage = storage.clone();
+        self.files.content.title = title;
+        let stored = storage.as_ref().and_then(user_storage::Storage::signed_in);
+        if let (Some(profile), Some(_)) = (stored, &self.profiles.signed_in[0]) {
+            self.log.push(format!(
+                "profile {:?} ({:016X}) signed in from the host storage",
+                profile.gamertag, profile.xuid
+            ));
+            self.profiles.signed_in[0] = Some(profile);
+        }
+        self.user_storage = storage;
+    }
+
+    /// The settings `title` wrote for profile `xuid` (loaded from the storage the first time)
+    pub fn profile_settings(
+        &mut self,
+        xuid: u64,
+        title: u32,
+    ) -> &mut std::collections::BTreeMap<u32, user_storage::SettingValue> {
+        let storage = &self.user_storage;
+        self.profile_settings
+            .entry((xuid, title))
+            .or_insert_with(|| {
+                storage
+                    .as_ref()
+                    .map(|storage| storage.settings(xuid, title))
+                    .unwrap_or_default()
+            })
+    }
+
+    /// Writes the settings `title` keeps for profile `xuid` to the storage, if there is one
+    pub fn store_profile_settings(&mut self, xuid: u64, title: u32) {
+        let (Some(storage), Some(settings)) = (
+            &self.user_storage,
+            self.profile_settings.get(&(xuid, title)),
+        ) else {
+            return;
+        };
+        if let Err(error) = storage.save_settings(xuid, title, settings) {
+            self.log.push(format!(
+                "profile settings of {xuid:016X} not stored: {error}"
+            ));
+        }
     }
 
     /// Logs `note` the first time only.

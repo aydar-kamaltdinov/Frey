@@ -183,6 +183,105 @@ pub extern "system" fn Java_dev_frey_emu_core_NativeCore_setPipelineCacheDirecto
     frey_vulkan::pipeline_cache::set_directory(path.map(std::path::PathBuf::from));
 }
 
+/// The directory sessions opened from now on keep the player's profile, its settings and the
+/// games' saves in (the app's files directory); null: none (every run starts afresh).
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_setProfileDirectory(
+    mut env: JNIEnv,
+    _class: JClass,
+    path: JString,
+) {
+    let path = optional_string(&mut env, &path);
+    frey_system::kernel::user_storage::set_directory(path.map(std::path::PathBuf::from));
+}
+
+/// A Java string, None for null
+fn optional_string(env: &mut JNIEnv, text: &JString) -> Option<String> {
+    if text.is_null() {
+        None
+    } else {
+        env.get_string(text).ok().map(Into::into)
+    }
+}
+
+/// The profile storage in `directory`, None when the path cannot be read
+fn profile_storage(
+    env: &mut JNIEnv,
+    directory: &JString,
+) -> Option<frey_system::kernel::user_storage::Storage> {
+    optional_string(env, directory)
+        .map(|path| frey_system::kernel::user_storage::Storage::at(path.into()))
+}
+
+/// The name of the profile stored in `directory` (the one games sign in with), null when none
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_profileName<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass,
+    directory: JString,
+) -> JString<'local> {
+    let name = profile_storage(&mut env, &directory)
+        .and_then(|storage| storage.signed_in())
+        .map(|profile| profile.gamertag);
+    match name.and_then(|name| env.new_string(name).ok()) {
+        Some(text) => text,
+        None => JString::from(jni::objects::JObject::null()),
+    }
+}
+
+/// Makes the profile `name` in `directory` (replacing which one games sign in with); whether
+/// it was stored
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_createProfile(
+    mut env: JNIEnv,
+    _class: JClass,
+    directory: JString,
+    name: JString,
+) -> jboolean {
+    let name = optional_string(&mut env, &name).unwrap_or_default();
+    let created = profile_storage(&mut env, &directory)
+        .is_some_and(|storage| storage.create_profile(&name).is_ok());
+    if created {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+/// Renames the profile in `directory` (its saves stay); whether it was stored
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_renameProfile(
+    mut env: JNIEnv,
+    _class: JClass,
+    directory: JString,
+    name: JString,
+) -> jboolean {
+    let name = optional_string(&mut env, &name).unwrap_or_default();
+    let renamed = profile_storage(&mut env, &directory)
+        .is_some_and(|storage| storage.rename_profile(&name).is_ok());
+    if renamed {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+/// Removes the profile in `directory` with its settings and saves; whether it is gone
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_deleteProfile(
+    mut env: JNIEnv,
+    _class: JClass,
+    directory: JString,
+) -> jboolean {
+    let deleted = profile_storage(&mut env, &directory)
+        .is_some_and(|storage| storage.delete_profile().is_ok());
+    if deleted {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
 /// The kernel's log (stdout and stderr: warnings, unimplemented calls, the journal printed when
 /// the game stops on a fault — threads, registers, last kernel calls) goes to the file at `path`
 /// from now on, emptied first. An app's stdout and stderr go nowhere on Android: without this a

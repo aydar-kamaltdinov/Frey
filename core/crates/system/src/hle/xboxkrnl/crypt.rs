@@ -81,7 +81,10 @@ fn sha1_of(parts: &[&[u8]]) -> [u8; 20] {
 pub fn xe_crypt_sha(call: &mut Call) -> Result<Outcome, Failure> {
     let mut parts = Vec::new();
     for index in 0..3 {
-        let (address, length) = (call.argument_u32(2 * index), call.argument_u32(2 * index + 1));
+        let (address, length) = (
+            call.argument_u32(2 * index),
+            call.argument_u32(2 * index + 1),
+        );
         let mut bytes = vec![0u8; if address == 0 { 0 } else { length as usize }];
         for (offset, byte) in bytes.iter_mut().enumerate() {
             *byte = call.memory.read_u8(address + offset as u32)?;
@@ -330,7 +333,13 @@ mod tests {
         let message = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
         let (head, rest) = message.split_at(10);
         let (middle, tail) = rest.split_at(20);
-        assert_eq!(hex(sha1_of(&[head, middle, tail])), "84983e441c3bd26ebaae4aa1f95129e5e54670f1");
-        assert_eq!(hex(sha1_of(&[b"abc", b"", b""])), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(
+            hex(sha1_of(&[head, middle, tail])),
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+        );
+        assert_eq!(
+            hex(sha1_of(&[b"abc", b"", b""])),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
     }
 }

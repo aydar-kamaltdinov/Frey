@@ -5,11 +5,17 @@
 //!
 //! A title creates or opens a package by its XCONTENT_DATA (content type, file name) and mounts
 //! it under a root name of its choice (`save:`); then it writes and reads files there through
-//! the ordinary file calls. Packages live for the run only: every run starts with no saves,
-//! which keeps test scenarios repeatable (keeping them on the host is a later step).
+//! the ordinary file calls. Packages belong to the profile that made them (XUID 0: nobody
+//! signed in). With host storage (`user_storage`) a profile's stored packages are loaded when
+//! the title first asks for its content, and a changed package is written back when the title
+//! closes or flushes it (and when the session ends); without it they live for the run only,
+//! so scripted runs start with no saves.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+use super::user_storage::{Storage, StoredPackage};
 
 use frey_formats::storage::ReadAt;
 use frey_formats::volume::{Entry, EntryKind, Volume};
@@ -19,6 +25,8 @@ use frey_formats::{Error, Result};
 #[derive(Default)]
 pub struct ContentFile {
     pub data: Mutex<Vec<u8>>,
+    /// Written since the package was last stored
+    changed: AtomicBool,
 }
 
 impl ContentFile {
@@ -30,10 +38,19 @@ impl ContentFile {
             data.resize(end, 0);
         }
         data[offset as usize..end].copy_from_slice(bytes);
+        self.changed.store(true, Ordering::Relaxed);
     }
 
     pub fn set_len(&self, length: u64) {
         self.data.lock().unwrap().resize(length as usize, 0);
+        self.changed.store(true, Ordering::Relaxed);
+    }
+
+    fn with_data(data: Vec<u8>) -> Self {
+        Self {
+            data: Mutex::new(data),
+            changed: AtomicBool::new(false),
+        }
     }
 }
 
@@ -61,16 +78,20 @@ impl ReadAt for ContentFile {
 #[derive(Default)]
 pub struct ContentVolume {
     files: Mutex<BTreeMap<String, (String, Arc<ContentFile>)>>,
-    directories: Mutex<BTreeSet<String>>,
+    /// Lowercase path → the path as made
+    directories: Mutex<BTreeMap<String, String>>,
+    /// A file or directory made or removed since the package was last stored
+    changed: AtomicBool,
 }
 
 impl ContentVolume {
     /// The file at `path`, created empty when missing; `truncate` empties an existing one.
     pub fn create(&self, path: &str, truncate: bool) -> Arc<ContentFile> {
         let mut files = self.files.lock().unwrap();
-        let (_, file) = files
-            .entry(path.to_ascii_lowercase())
-            .or_insert_with(|| (path.to_string(), Arc::default()));
+        let (_, file) = files.entry(path.to_ascii_lowercase()).or_insert_with(|| {
+            self.changed.store(true, Ordering::Relaxed);
+            (path.to_string(), Arc::default())
+        });
         if truncate {
             file.set_len(0);
         }
@@ -81,7 +102,8 @@ impl ContentVolume {
         self.directories
             .lock()
             .unwrap()
-            .insert(path.to_ascii_lowercase());
+            .insert(path.to_ascii_lowercase(), path.to_string());
+        self.changed.store(true, Ordering::Relaxed);
     }
 
     /// The file at `path`, if any.
@@ -96,8 +118,12 @@ impl ContentVolume {
     /// Open handles keep the file's data
     pub fn remove(&self, path: &str) -> bool {
         let path = path.to_ascii_lowercase();
-        self.files.lock().unwrap().remove(&path).is_some()
-            || self.directories.lock().unwrap().remove(&path)
+        let removed = self.files.lock().unwrap().remove(&path).is_some()
+            || self.directories.lock().unwrap().remove(&path).is_some();
+        if removed {
+            self.changed.store(true, Ordering::Relaxed);
+        }
+        removed
     }
 
     pub fn is_empty(&self) -> bool {
@@ -106,7 +132,57 @@ impl ContentVolume {
 
     fn is_directory(&self, path: &str) -> bool {
         let path = path.to_ascii_lowercase();
-        path.is_empty() || self.directories.lock().unwrap().contains(&path)
+        path.is_empty() || self.directories.lock().unwrap().contains_key(&path)
+    }
+
+    /// The package made from a stored one (unchanged)
+    fn from_stored(stored: StoredPackage) -> Self {
+        let files = stored
+            .files
+            .into_iter()
+            .map(|(path, data)| {
+                let file = Arc::new(ContentFile::with_data(data));
+                (path.to_ascii_lowercase(), (path, file))
+            })
+            .collect();
+        let directories = stored
+            .directories
+            .into_iter()
+            .map(|path| (path.to_ascii_lowercase(), path))
+            .collect();
+        Self {
+            files: Mutex::new(files),
+            directories: Mutex::new(directories),
+            changed: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether anything changed since the last `take_changes`
+    fn is_changed(&self) -> bool {
+        self.changed.load(Ordering::Relaxed)
+            || self
+                .files
+                .lock()
+                .unwrap()
+                .values()
+                .any(|(_, file)| file.changed.load(Ordering::Relaxed))
+    }
+
+    /// The files (path as made, bytes) and directories, the changes marked stored
+    fn take_changes(&self) -> (Vec<(String, Vec<u8>)>, Vec<String>) {
+        self.changed.store(false, Ordering::Relaxed);
+        let files = self
+            .files
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(path, file)| {
+                file.changed.store(false, Ordering::Relaxed);
+                (path.clone(), file.data.lock().unwrap().clone())
+            })
+            .collect();
+        let directories = self.directories.lock().unwrap().values().cloned().collect();
+        (files, directories)
     }
 }
 
@@ -151,7 +227,7 @@ impl Volume for ContentVolume {
             };
             entries.insert(first.to_string(), entry);
         }
-        for key in self.directories.lock().unwrap().iter() {
+        for key in self.directories.lock().unwrap().keys() {
             if let Some((first, _)) = child(&directory, key) {
                 entries.entry(first.to_string()).or_insert(Entry {
                     name: first.to_string(),
@@ -171,51 +247,210 @@ impl Volume for ContentVolume {
     }
 }
 
-/// Every package of the run, by (content type, file name), and the roots they are mounted at.
+/// A package by owner (XUID; 0: nobody signed in), content type and lowercase file name
+type PackageKey = (u64, u32, String);
+
+/// A package and the names its XCONTENT_DATA gives it
+pub struct Package {
+    pub volume: Arc<ContentVolume>,
+    /// The file name as the title wrote it
+    pub file_name: String,
+    /// The display name (UTF-16 units, no terminator)
+    pub display_name: Vec<u16>,
+}
+
+/// Every package of the run and the roots they are mounted at.
 #[derive(Default)]
 pub struct Content {
-    packages: BTreeMap<(u32, String), Arc<ContentVolume>>,
+    packages: BTreeMap<PackageKey, Package>,
     /// Lowercase root (`save:`) → mounted package
     pub mounts: BTreeMap<String, Arc<ContentVolume>>,
+    /// Lowercase root → the key of the package mounted there (stored when it closes)
+    mounted: BTreeMap<String, PackageKey>,
     /// Lowercase root → a read-only package from the disc (XamContentOpenFile)
     pub read_only: BTreeMap<String, Arc<dyn Volume>>,
+    /// Where packages are kept between runs (None: for the run only)
+    pub storage: Option<Storage>,
+    /// The title the packages are the title's own (its id names the storage directory)
+    pub title: u32,
+    /// Owners whose stored packages are loaded
+    loaded: BTreeSet<u64>,
+    /// Failures to store or load, for the kernel's log (`take_problems`)
+    problems: Vec<String>,
+    /// Content enumerations by their object's address: the items not yet returned (content
+    /// type, file name, display name) and how many one XamEnumerate returns at most
+    pub enumerations: BTreeMap<u32, (Vec<(u32, String, Vec<u16>)>, u32)>,
 }
 
 impl Content {
-    pub fn package(&self, content_type: u32, name: &str) -> Option<Arc<ContentVolume>> {
+    /// Loads `owner`'s stored packages the first time they are asked for
+    fn load(&mut self, owner: u64) {
+        if !self.loaded.insert(owner) {
+            return;
+        }
+        let Some(storage) = &self.storage else {
+            return;
+        };
+        for stored in storage.packages(owner, self.title) {
+            let key = (
+                owner,
+                stored.content_type,
+                stored.file_name.to_ascii_lowercase(),
+            );
+            let file_name = stored.file_name.clone();
+            let display_name = stored.display_name.clone();
+            self.packages.entry(key).or_insert_with(|| Package {
+                volume: Arc::new(ContentVolume::from_stored(stored)),
+                file_name,
+                display_name,
+            });
+        }
+    }
+
+    pub fn package(
+        &mut self,
+        owner: u64,
+        content_type: u32,
+        name: &str,
+    ) -> Option<Arc<ContentVolume>> {
+        self.load(owner);
         self.packages
-            .get(&(content_type, name.to_ascii_lowercase()))
-            .cloned()
+            .get(&(owner, content_type, name.to_ascii_lowercase()))
+            .map(|package| package.volume.clone())
     }
 
     /// Creates the package, empty (replacing an existing one).
-    pub fn create(&mut self, content_type: u32, name: &str) -> Arc<ContentVolume> {
-        let package = Arc::new(ContentVolume::default());
-        self.packages
-            .insert((content_type, name.to_ascii_lowercase()), package.clone());
-        package
+    pub fn create(
+        &mut self,
+        owner: u64,
+        content_type: u32,
+        name: &str,
+        display_name: Vec<u16>,
+    ) -> Arc<ContentVolume> {
+        self.load(owner);
+        let volume = Arc::new(ContentVolume {
+            changed: AtomicBool::new(true),
+            ..ContentVolume::default()
+        });
+        self.packages.insert(
+            (owner, content_type, name.to_ascii_lowercase()),
+            Package {
+                volume: volume.clone(),
+                file_name: name.to_string(),
+                display_name,
+            },
+        );
+        volume
     }
 
-    pub fn mount(&mut self, root: &str, package: Arc<ContentVolume>) {
-        self.mounts.insert(mount_key(root), package);
+    /// Mounts `owner`'s package at `root`
+    pub fn mount(&mut self, root: &str, owner: u64, content_type: u32, name: &str) -> bool {
+        let key = (owner, content_type, name.to_ascii_lowercase());
+        let Some(package) = self.packages.get(&key) else {
+            return false;
+        };
+        let root = mount_key(root);
+        self.mounts.insert(root.clone(), package.volume.clone());
+        self.mounted.insert(root, key);
+        true
     }
 
-    /// Unmounts `root`; false when nothing was mounted there.
+    /// Unmounts `root`, storing its package when it changed; false when nothing was mounted
+    /// there.
     pub fn unmount(&mut self, root: &str) -> bool {
         let key = mount_key(root);
+        self.flush(root);
+        self.mounted.remove(&key);
         self.mounts.remove(&key).is_some() | self.read_only.remove(&key).is_some()
     }
 
-    /// (content type, file name) of every package, for enumerations.
-    /// Removes a package (a mounted one stays usable through its mount); whether it existed
-    pub fn delete(&mut self, content_type: u32, name: &str) -> bool {
-        self.packages
-            .remove(&(content_type, name.to_string()))
-            .is_some()
+    /// Stores the package mounted at `root` when it changed (XamContentFlush, close)
+    pub fn flush(&mut self, root: &str) {
+        if let Some(key) = self.mounted.get(&mount_key(root)).cloned() {
+            self.store(&key);
+        }
     }
 
-    pub fn list(&self) -> Vec<(u32, String)> {
-        self.packages.keys().cloned().collect()
+    /// Stores every changed package (the session ends)
+    pub fn flush_all(&mut self) {
+        let keys: Vec<PackageKey> = self.packages.keys().cloned().collect();
+        for key in keys {
+            self.store(&key);
+        }
+    }
+
+    fn store(&mut self, key: &PackageKey) {
+        let (Some(storage), Some(package)) = (&self.storage, self.packages.get(key)) else {
+            return;
+        };
+        if !package.volume.is_changed() {
+            return;
+        }
+        let (files, directories) = package.volume.take_changes();
+        let stored = StoredPackage {
+            content_type: key.1,
+            file_name: package.file_name.clone(),
+            display_name: package.display_name.clone(),
+            files,
+            directories,
+        };
+        if let Err(error) = storage.save_package(key.0, self.title, &stored) {
+            self.problems.push(format!(
+                "content: package {:?} of {:016X} not stored: {error}",
+                package.file_name, key.0
+            ));
+        }
+    }
+
+    /// Removes `owner`'s package (a mounted one stays usable through its mount) and its stored
+    /// copy; whether it existed
+    pub fn delete(&mut self, owner: u64, content_type: u32, name: &str) -> bool {
+        self.load(owner);
+        let key = (owner, content_type, name.to_ascii_lowercase());
+        let Some(package) = self.packages.remove(&key) else {
+            return false;
+        };
+        if let Some(storage) = &self.storage {
+            if let Err(error) =
+                storage.delete_package(owner, self.title, content_type, &package.file_name)
+            {
+                self.problems.push(format!(
+                    "content: stored package {:?} of {owner:016X} not removed: {error}",
+                    package.file_name
+                ));
+            }
+        }
+        true
+    }
+
+    /// `owner`'s packages of `content_type` (every type for 0), in name order: (content type,
+    /// file name, display name), for enumerations
+    pub fn list(&mut self, owner: u64, content_type: u32) -> Vec<(u32, String, Vec<u16>)> {
+        self.load(owner);
+        self.packages
+            .iter()
+            .filter(|((key_owner, key_type, _), _)| {
+                *key_owner == owner && (content_type == 0 || *key_type == content_type)
+            })
+            .map(|((_, key_type, _), package)| {
+                (
+                    *key_type,
+                    package.file_name.clone(),
+                    package.display_name.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// Failures to store packages since the last call
+    pub fn take_problems(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.problems)
+    }
+}
+
+impl Drop for Content {
+    fn drop(&mut self) {
+        self.flush_all();
     }
 }
 
@@ -256,5 +491,96 @@ mod tests {
         assert!(volume.entry("Data/Profile.bin").unwrap().is_some());
         volume.create("data/profile.bin", true);
         assert_eq!(volume.file("DATA/PROFILE.BIN").unwrap().len(), 0);
+    }
+
+    const TITLE: u32 = 0x4D53_0842;
+    const PLAYER: u64 = 0xE000_0000_0000_0042;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("frey-content-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        path
+    }
+
+    fn stored_content(root: &std::path::Path) -> Content {
+        let mut content = Content::default();
+        content.storage = Some(Storage::at(root.to_path_buf()));
+        content.title = TITLE;
+        content
+    }
+
+    #[test]
+    fn packages_belong_to_their_owner() {
+        let mut content = Content::default();
+        content.create(PLAYER, 1, "Save01", "Slot".encode_utf16().collect());
+        assert!(content.package(PLAYER, 1, "SAVE01").is_some());
+        assert!(content.package(0, 1, "Save01").is_none());
+        assert_eq!(content.list(PLAYER, 1).len(), 1);
+        assert_eq!(content.list(PLAYER, 0).len(), 1);
+        assert!(content.list(PLAYER, 2).is_empty());
+        assert!(content.list(0, 1).is_empty());
+        assert!(!content.delete(0, 1, "Save01"));
+        assert!(content.delete(PLAYER, 1, "save01"));
+        assert!(content.list(PLAYER, 1).is_empty());
+    }
+
+    #[test]
+    fn a_closed_package_comes_back_in_the_next_run() {
+        let root = scratch("next-run");
+        {
+            let mut content = stored_content(&root);
+            content.create(PLAYER, 1, "Save01", "Глава 1".encode_utf16().collect());
+            assert!(content.mount("save", PLAYER, 1, "Save01"));
+            let package = content.mounts["save:"].clone();
+            package.create_directory("Data");
+            package
+                .create("Data/Slot.sav", false)
+                .write_at(0, &[1, 2, 3]);
+            assert!(content.unmount("save:"));
+        }
+        let mut content = stored_content(&root);
+        let listed = content.list(PLAYER, 1);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].1, "Save01");
+        assert_eq!(String::from_utf16(&listed[0].2).unwrap(), "Глава 1");
+        let package = content.package(PLAYER, 1, "save01").unwrap();
+        let mut bytes = [0; 3];
+        package
+            .open("data/slot.sav")
+            .unwrap()
+            .read_at(0, &mut bytes)
+            .unwrap();
+        assert_eq!(bytes, [1, 2, 3]);
+        assert!(package.read_dir("Data").is_ok());
+        assert!(!package.is_changed());
+        // A delete removes the stored copy too
+        assert!(content.delete(PLAYER, 1, "Save01"));
+        drop(content);
+        assert!(stored_content(&root).list(PLAYER, 1).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_changed_packages_are_written() {
+        let root = scratch("changed");
+        let mut content = stored_content(&root);
+        content.create(PLAYER, 1, "Save01", Vec::new());
+        content.mount("save", PLAYER, 1, "Save01");
+        content.flush("save");
+        let directory = root.join(format!("{PLAYER:016X}/content/{TITLE:08X}/00000001/Save01"));
+        assert!(directory.exists());
+        std::fs::remove_dir_all(&directory).unwrap();
+        content.flush("save");
+        assert!(
+            !directory.exists(),
+            "an unchanged package is not written again"
+        );
+        content.mounts["save:"]
+            .create("a.bin", false)
+            .write_at(0, &[7]);
+        content.flush("save");
+        assert!(directory.join("files/a.bin").exists());
+        drop(content);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

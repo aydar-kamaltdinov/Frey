@@ -17,11 +17,21 @@ const GPU_CLOCK_FILE: &str = "/sys/class/kgsl/kgsl-3d0/gpuclk";
 const GPU_BUSY_FILE: &str = "/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage";
 /// Current clock of the first core of each CPU cluster (kHz)
 const CPU_CLOCK_FILES: [(&str, &str); 2] = [
-    ("small", "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq"),
-    ("big", "/sys/devices/system/cpu/cpu7/cpufreq/scaling_cur_freq"),
+    (
+        "small",
+        "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq",
+    ),
+    (
+        "big",
+        "/sys/devices/system/cpu/cpu7/cpufreq/scaling_cur_freq",
+    ),
 ];
 /// Zone groups by type-name prefix; the hottest zone of a group is shown
-const GROUPS: [(&str, &str); 3] = [("cpu small", "cpu-0-"), ("cpu big", "cpu-1-"), ("gpu", "gpuss-")];
+const GROUPS: [(&str, &str); 3] = [
+    ("cpu small", "cpu-0-"),
+    ("cpu big", "cpu-1-"),
+    ("gpu", "gpuss-"),
+];
 /// Single zones by exact type name
 const SINGLE: [(&str, &str); 2] = [("battery", "battery"), ("skin", "sys-therm-0")];
 /// Thermal zones report millidegrees Celsius
@@ -38,17 +48,27 @@ impl DeviceHeat {
         if let Ok(entries) = fs::read_dir(THERMAL_DIR) {
             for entry in entries.flatten() {
                 let dir = entry.path();
-                let Ok(kind) = fs::read_to_string(dir.join("type")) else { continue };
+                let Ok(kind) = fs::read_to_string(dir.join("type")) else {
+                    continue;
+                };
                 zones.push((kind.trim().to_string(), dir.join("temp")));
             }
         }
         let mut groups = Vec::new();
         for (label, prefix) in GROUPS {
-            let files = zones.iter().filter(|(k, _)| k.starts_with(prefix)).map(|(_, p)| p.clone()).collect();
+            let files = zones
+                .iter()
+                .filter(|(k, _)| k.starts_with(prefix))
+                .map(|(_, p)| p.clone())
+                .collect();
             groups.push((label, files));
         }
         for (label, name) in SINGLE {
-            let files = zones.iter().filter(|(k, _)| k == name).map(|(_, p)| p.clone()).collect();
+            let files = zones
+                .iter()
+                .filter(|(k, _)| k == name)
+                .map(|(_, p)| p.clone())
+                .collect();
             groups.push((label, files));
         }
         Self { groups }
@@ -75,7 +95,9 @@ impl DeviceHeat {
         }
         let cpu: Vec<String> = CPU_CLOCK_FILES
             .iter()
-            .filter_map(|(label, file)| read_number(&PathBuf::from(file)).map(|khz| format!("{label} {} MHz", khz / 1000)))
+            .filter_map(|(label, file)| {
+                read_number(&PathBuf::from(file)).map(|khz| format!("{label} {} MHz", khz / 1000))
+            })
             .collect();
         if !cpu.is_empty() {
             line += &format!("; CPU {}", cpu.join(", "));
@@ -87,6 +109,10 @@ impl DeviceHeat {
 /// The first integer in the file ("40 %" → 40); None when unreadable
 fn read_number(file: &PathBuf) -> Option<i64> {
     let text = fs::read_to_string(file).ok()?;
-    let digits: String = text.trim().chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect();
+    let digits: String = text
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
     digits.parse().ok()
 }

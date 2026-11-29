@@ -1,9 +1,9 @@
 // Copyright (C) 2026 Aydar Kamaltdinov
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Content (saves, downloads) of xam.xex. Packages a title creates live in memory for the run
-//! (`kernel::content`); enumerations are still empty, so at boot titles take the "no save"
-//! path. XContentCreateEnumerator arguments (NFS 825B5910):
+//! Content (saves, downloads) of xam.xex. Packages belong to the profile signed in at the
+//! user index a call names (`kernel::content`, kept on the host when there is storage);
+//! content enumerations list them. XContentCreateEnumerator arguments (NFS 825B5910):
 //! user, device id, content type, flags, item count, buffer size*, HANDLE* (XDK public docs).
 
 use frey_cpu::memory::Memory;
@@ -15,13 +15,36 @@ const ERROR_SUCCESS: u64 = 0;
 const ERROR_NO_MORE_FILES: u64 = 0x12;
 /// sizeof(XCONTENT_DATA): device id, content type, display name WCHAR[128], file name CHAR[42]
 const CONTENT_DATA_SIZE: u32 = 0x134;
-/// Bytes of the object an enumeration handle names (no state: every enumeration is empty)
+/// Bytes of the object an enumeration handle names (its items are kept by the kernel, by the
+/// object's address: `Content::enumerations`)
 const ENUMERATOR_OBJECT_SIZE: u32 = 16;
+/// XCONTENT_DATA: device id 0, content type 4, display name WCHAR[128] 8, file name 0x108
+const CONTENT_DATA_DISPLAY_NAME: u32 = 0x8;
+const DISPLAY_NAME_LENGTH: u32 = 128;
+
+/// The owner of the packages `user` reaches: the XUID signed in there, 0 for nobody
+fn owner(call: &Call, user: u32) -> u64 {
+    call.kernel
+        .profiles
+        .user(user)
+        .map_or(0, |profile| profile.xuid)
+}
+
+/// Moves failures of the host storage into the kernel's log
+fn log_content_problems(call: &mut Call) {
+    let problems = call.kernel.files.content.take_problems();
+    call.kernel.log.extend(problems);
+}
 /// Win32 ERROR_INVALID_HANDLE
 const ERROR_INVALID_HANDLE: u64 = 6;
 
-/// XamContentCreateEnumerator(user, device, type, flags, items, PDWORD buffer size, PHANDLE)
+/// XamContentCreateEnumerator(user, device, type, flags, items, PDWORD buffer size, PHANDLE):
+/// an enumeration of the packages of `type` (0: every type) the user's profile owns on the
+/// hard drive (the only device; device 0 means any)
 pub fn xam_content_create_enumerator(call: &mut Call) -> Result<Outcome, Failure> {
+    let user = call.argument_u32(0);
+    let device = call.argument_u32(1);
+    let content_type = call.argument_u32(2);
     let items = call.argument_u32(4);
     let size_out = call.argument_u32(5);
     let handle_out = call.argument_u32(6);
@@ -31,9 +54,21 @@ pub fn xam_content_create_enumerator(call: &mut Call) -> Result<Outcome, Failure
     let object = call.data.allocate(call.memory, ENUMERATOR_OBJECT_SIZE)?;
     let handle = call.kernel.handles.insert(object);
     call.memory.write_u32(handle_out, handle)?;
-    const NOTE: &str = "content: no saves or downloads stored (enumerations are empty)";
+    let owner = owner(call, user);
+    let listed = if device == 0 || device == HARD_DRIVE_DEVICE {
+        call.kernel.files.content.list(owner, content_type)
+    } else {
+        Vec::new()
+    };
+    call.kernel.files.log.push(format!(
+        "content enumerate user {user} type {content_type:08X}: {} packages",
+        listed.len()
+    ));
     call.kernel
-        .note_once_keyed(crate::kernel::NOTE_CONTENT, || NOTE.to_string());
+        .files
+        .content
+        .enumerations
+        .insert(object, (listed, items.max(1)));
     Ok(Outcome::Return(ERROR_SUCCESS))
 }
 
@@ -60,18 +95,64 @@ pub fn xam_user_create_achievement_enumerator(call: &mut Call) -> Result<Outcome
     Ok(Outcome::Return(ERROR_SUCCESS))
 }
 
-/// XamEnumerate(HANDLE, flags, buffer, size, PDWORD items returned, XOVERLAPPED*)
+/// XamEnumerate(HANDLE, flags, buffer, size, PDWORD items returned, XOVERLAPPED*): the next
+/// items of a content enumeration as XCONTENT_DATA, as many as the enumeration's item count
+/// and the buffer allow; ERROR_NO_MORE_FILES once none is left (other enumerations are empty)
 pub fn xam_enumerate(call: &mut Call) -> Result<Outcome, Failure> {
+    let handle = call.argument_u32(0);
+    let buffer = call.argument_u32(2);
+    let size = call.argument_u32(3);
     let returned = call.argument_u32(4);
     let overlapped = call.argument_u32(5);
-    if returned != 0 {
-        call.memory.write_u32(returned, 0)?;
+    let batch = call
+        .kernel
+        .handles
+        .object(handle)
+        .and_then(|object| call.kernel.files.content.enumerations.get_mut(&object))
+        .map(|(items, per_call)| {
+            let fit = (size / CONTENT_DATA_SIZE).min(*per_call) as usize;
+            let count = fit.min(items.len());
+            items.drain(..count).collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    for (index, (content_type, file_name, display_name)) in batch.iter().enumerate() {
+        let at = buffer + CONTENT_DATA_SIZE * index as u32;
+        call.memory
+            .write_bytes(at, &[0; CONTENT_DATA_SIZE as usize])?;
+        call.memory.write_u32(at, HARD_DRIVE_DEVICE)?;
+        call.memory
+            .write_u32(at + CONTENT_DATA_TYPE, *content_type)?;
+        for (unit_index, unit) in display_name
+            .iter()
+            .take(DISPLAY_NAME_LENGTH as usize - 1)
+            .enumerate()
+        {
+            call.memory.write_u16(
+                at + CONTENT_DATA_DISPLAY_NAME + 2 * unit_index as u32,
+                *unit,
+            )?;
+        }
+        let name: Vec<u8> = file_name
+            .bytes()
+            .take(CONTENT_FILE_NAME_LENGTH - 1)
+            .collect();
+        call.memory
+            .write_bytes(at + CONTENT_DATA_FILE_NAME, &name)?;
     }
+    let count = batch.len() as u32;
+    if returned != 0 {
+        call.memory.write_u32(returned, count)?;
+    }
+    let result = if count == 0 {
+        ERROR_NO_MORE_FILES
+    } else {
+        ERROR_SUCCESS
+    };
     if overlapped != 0 {
-        complete_overlapped(call, overlapped, ERROR_NO_MORE_FILES as u32, 0)?;
+        complete_overlapped(call, overlapped, result as u32, count)?;
         return Ok(Outcome::Return(ERROR_IO_PENDING));
     }
-    Ok(Outcome::Return(ERROR_NO_MORE_FILES))
+    Ok(Outcome::Return(result))
 }
 
 /// The storage device every content request goes to (one hard drive)
@@ -166,6 +247,21 @@ const DISPOSITION_OPENED: u32 = 2;
 const ERROR_FILE_NOT_FOUND: u64 = 2;
 const ERROR_ALREADY_EXISTS: u64 = 0xB7;
 
+/// The display name of an XCONTENT_DATA (UTF-16 units up to the terminator)
+fn read_display_name(call: &mut Call, data: u32) -> Result<Vec<u16>, Failure> {
+    let mut units = Vec::new();
+    for index in 0..DISPLAY_NAME_LENGTH {
+        match call
+            .memory
+            .read_u16(data + CONTENT_DATA_DISPLAY_NAME + 2 * index)?
+        {
+            0 => break,
+            unit => units.push(unit),
+        }
+    }
+    Ok(units)
+}
+
 fn root_name(call: &mut Call, address: u32) -> Result<String, Failure> {
     let bytes = call.memory.read_c_string(address, ROOT_NAME_LIMIT)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
@@ -189,6 +285,7 @@ pub fn xam_content_create_ex(call: &mut Call) -> Result<Outcome, Failure> {
 
 /// Both creates: the arguments they share, then the XOVERLAPPED* each finds in its place
 fn content_create(call: &mut Call, overlapped: u32) -> Result<Outcome, Failure> {
+    let owner = owner(call, call.argument_u32(0));
     let name_address = call.argument_u32(1);
     let data = call.argument_u32(2);
     let flags = call.argument_u32(3);
@@ -200,21 +297,22 @@ fn content_create(call: &mut Call, overlapped: u32) -> Result<Outcome, Failure> 
         .memory
         .read_c_string(data + CONTENT_DATA_FILE_NAME, CONTENT_FILE_NAME_LENGTH)?;
     let file_name = String::from_utf8_lossy(&file_name).into_owned();
+    let display_name = read_display_name(call, data)?;
     let content = &mut call.kernel.files.content;
-    let existing = content.package(content_type, &file_name);
+    let existing = content.package(owner, content_type, &file_name);
     let creation = flags & CREATION_MASK;
     let outcome = match (creation, existing) {
         (CREATE_NEW, Some(_)) => Err(ERROR_ALREADY_EXISTS),
         (OPEN_EXISTING | TRUNCATE_EXISTING, None) => Err(ERROR_FILE_NOT_FOUND),
-        (CREATE_ALWAYS | TRUNCATE_EXISTING, Some(_)) | (_, None) => Ok((
-            content.create(content_type, &file_name),
-            DISPOSITION_CREATED,
-        )),
-        (_, Some(package)) => Ok((package, DISPOSITION_OPENED)),
+        (CREATE_ALWAYS | TRUNCATE_EXISTING, Some(_)) | (_, None) => {
+            content.create(owner, content_type, &file_name, display_name);
+            Ok(DISPOSITION_CREATED)
+        }
+        (_, Some(_)) => Ok(DISPOSITION_OPENED),
     };
     let result = match outcome {
-        Ok((package, disposition)) => {
-            content.mount(&root, package);
+        Ok(disposition) => {
+            content.mount(&root, owner, content_type, &file_name);
             if disposition_out != 0 {
                 call.memory.write_u32(disposition_out, disposition)?;
             }
@@ -226,8 +324,9 @@ fn content_create(call: &mut Call, overlapped: u32) -> Result<Outcome, Failure> 
         Err(error) => error,
     };
     call.kernel.files.log.push(format!(
-        "content create {root:?} type {content_type:08X} {file_name:?} flags {flags:#x} -> {result:#x}"
+        "content create {root:?} owner {owner:016X} type {content_type:08X} {file_name:?} flags {flags:#x} -> {result:#x}"
     ));
+    log_content_problems(call);
     if overlapped != 0 {
         complete_overlapped(call, overlapped, result as u32, 0)?;
         return Ok(Outcome::Return(ERROR_IO_PENDING));
@@ -235,7 +334,8 @@ fn content_create(call: &mut Call, overlapped: u32) -> Result<Outcome, Failure> 
     Ok(Outcome::Return(result))
 }
 
-/// XamContentClose(root name, XOVERLAPPED*): unmounts the package (its files stay).
+/// XamContentClose(root name, XOVERLAPPED*): unmounts the package (its files stay; a changed
+/// package is written to the host storage).
 pub fn xam_content_close(call: &mut Call) -> Result<Outcome, Failure> {
     let name_address = call.argument_u32(0);
     let overlapped = call.argument_u32(1);
@@ -249,6 +349,7 @@ pub fn xam_content_close(call: &mut Call) -> Result<Outcome, Failure> {
         .files
         .log
         .push(format!("content close {root:?} -> {result:#x}"));
+    log_content_problems(call);
     if overlapped != 0 {
         complete_overlapped(call, overlapped, result as u32, 0)?;
         return Ok(Outcome::Return(ERROR_IO_PENDING));
@@ -316,10 +417,13 @@ fn read_text(call: &mut Call, at: u32) -> Result<String, Failure> {
     Ok(text)
 }
 
-/// XamContentFlush(root, XOVERLAPPED*): packages live in memory, written as titles go, so
-/// nothing waits
+/// XamContentFlush(root, XOVERLAPPED*): the package mounted at `root` is written to the host
+/// storage when it changed (at once: nothing waits)
 pub fn xam_content_flush(call: &mut Call) -> Result<Outcome, Failure> {
+    let root = root_name(call, call.argument_u32(0))?;
     let overlapped = call.argument_u32(1);
+    call.kernel.files.content.flush(&root);
+    log_content_problems(call);
     if overlapped != 0 {
         complete_overlapped(call, overlapped, ERROR_SUCCESS as u32, 0)?;
         return Ok(Outcome::Return(ERROR_IO_PENDING));
@@ -331,8 +435,8 @@ pub fn xam_content_flush(call: &mut Call) -> Result<Outcome, Failure> {
 const ERROR_NOT_LOGGED_ON: u64 = 0x4DF;
 
 /// XamContentGetCreator(user, XCONTENT_DATA*, BOOL* is creator, XUID* creator, XOVERLAPPED*):
-/// every package is made in this run by a signed-in profile, so the asking user is its creator
-/// (Forza Horizon 2 checks its save this way, 82DEB8B8)
+/// a user reaches only the packages of the profile signed in there, so the asking user is
+/// their creator (Forza Horizon 2 checks its save this way, 82DEB8B8)
 pub fn xam_content_get_creator(call: &mut Call) -> Result<Outcome, Failure> {
     let (user, is_creator, creator) = (
         call.argument_u32(0),
@@ -425,6 +529,7 @@ pub fn xam_get_private_enum_structure_from_handle(call: &mut Call) -> Result<Out
 /// XamContentDelete(user, XCONTENT_DATA*, XOVERLAPPED*) → ERROR_SUCCESS, or
 /// ERROR_FILE_NOT_FOUND when no such package exists
 pub fn xam_content_delete(call: &mut Call) -> Result<Outcome, Failure> {
+    let owner = owner(call, call.argument_u32(0));
     let data = call.argument_u32(1);
     let overlapped = call.argument_u32(2);
     let content_type = call.memory.read_u32(data + CONTENT_DATA_TYPE)?;
@@ -432,14 +537,20 @@ pub fn xam_content_delete(call: &mut Call) -> Result<Outcome, Failure> {
         .memory
         .read_c_string(data + CONTENT_DATA_FILE_NAME, CONTENT_FILE_NAME_LENGTH)?;
     let file_name = String::from_utf8_lossy(&file_name).into_owned();
-    let result = if call.kernel.files.content.delete(content_type, &file_name) {
+    let result = if call
+        .kernel
+        .files
+        .content
+        .delete(owner, content_type, &file_name)
+    {
         ERROR_SUCCESS
     } else {
         ERROR_FILE_NOT_FOUND
     };
     call.kernel.files.log.push(format!(
-        "content delete type {content_type:08X} {file_name:?} -> {result:#x}"
+        "content delete owner {owner:016X} type {content_type:08X} {file_name:?} -> {result:#x}"
     ));
+    log_content_problems(call);
     if overlapped != 0 {
         complete_overlapped(call, overlapped, result as u32, 0)?;
         return Ok(Outcome::Return(ERROR_IO_PENDING));

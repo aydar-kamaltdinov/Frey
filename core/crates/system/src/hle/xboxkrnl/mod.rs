@@ -3,12 +3,12 @@
 
 //! xboxkrnl.exe: the kernel's exports, one module per subsystem.
 
-pub(crate) mod critical_section;
 #[cfg(test)]
 mod batch_tests;
+pub(crate) mod critical_section;
+mod crypt;
 mod debug;
 mod devices;
-mod crypt;
 mod dpc;
 mod errors;
 mod executable;
@@ -121,7 +121,10 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ("RtlUpcaseUnicodeChar", strings::rtl_upcase_unicode_char),
     ("NtProtectVirtualMemory", memory::nt_protect_virtual_memory),
     ("NtQueueApcThread", threads::nt_queue_apc_thread),
-    ("RtlImageXexHeaderField", executable::rtl_image_xex_header_field),
+    (
+        "RtlImageXexHeaderField",
+        executable::rtl_image_xex_header_field,
+    ),
     ("XeCryptShaInit", crypt::xe_crypt_sha_init),
     ("XeCryptShaUpdate", crypt::xe_crypt_sha_update),
     ("XeCryptShaFinal", crypt::xe_crypt_sha_final),

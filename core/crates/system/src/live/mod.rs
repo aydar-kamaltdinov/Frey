@@ -22,9 +22,9 @@ pub mod scan;
 pub mod watch;
 
 use crate::memory::GuestMemory;
+use frey_gpu::fast_hash::FastMap as HashMap;
 use frey_gpu::registers::Registers;
 use std::collections::VecDeque;
-use frey_gpu::fast_hash::FastMap as HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};

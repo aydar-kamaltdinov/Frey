@@ -49,8 +49,9 @@ pub fn dbg_print(call: &mut Call) -> Result<Outcome, Failure> {
 /// caller)
 pub fn dbg_break_point(call: &mut Call) -> Result<Outcome, Failure> {
     let caller = call.state.lr as u32;
-    call.kernel
-        .note_once(&format!("DbgBreakPoint from {caller:08X}: no debugger, went on"));
+    call.kernel.note_once(&format!(
+        "DbgBreakPoint from {caller:08X}: no debugger, went on"
+    ));
     let _ = call.memory.read_u8(caller);
     Ok(Outcome::Return(0))
 }

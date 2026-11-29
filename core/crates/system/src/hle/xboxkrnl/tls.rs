@@ -22,9 +22,20 @@ pub fn ke_tls_alloc(call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(call.kernel.tls.allocate() as u64))
 }
 
+/// KeTlsFree(slot) → whether it was allocated; the slot's value is cleared in every thread
+/// (`Tls::free`). Fallout: New Vegas frees and reallocates slots while loading a save, then
+/// makes a per-thread object where its slot reads 0 (8229CED4): a stale pointer from the
+/// slot's last user crashed it.
 pub fn ke_tls_free(call: &mut Call) -> Result<Outcome, Failure> {
     let slot = call.argument_u32(0);
-    Ok(Outcome::Return(call.kernel.tls.free(slot) as u64))
+    let blocks = call
+        .kernel
+        .scheduler
+        .threads
+        .iter()
+        .map(|thread| thread.block.tls_data);
+    let freed = call.kernel.tls.free(slot, call.memory, blocks)?;
+    Ok(Outcome::Return(freed as u64))
 }
 
 pub fn ke_tls_get_value(call: &mut Call) -> Result<Outcome, Failure> {

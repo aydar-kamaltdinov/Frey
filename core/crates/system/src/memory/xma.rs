@@ -107,7 +107,10 @@ impl XmaHardware {
             self.plain_access(offset, Some(value));
             return Vec::new();
         };
-        let contexts: Vec<u32> = (0..32).filter(|bit| value & (1 << bit) != 0).map(|bit| first + bit).collect();
+        let contexts: Vec<u32> = (0..32)
+            .filter(|bit| value & (1 << bit) != 0)
+            .map(|bit| first + bit)
+            .collect();
         match block {
             ENABLE => {
                 self.enabled.extend(&contexts);

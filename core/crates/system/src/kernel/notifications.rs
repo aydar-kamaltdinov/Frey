@@ -10,8 +10,8 @@
 //!
 //! Ids (XDK): bits 25 and up give the area, whose XNOTIFY_* bit is 1 << area.
 
-use std::collections::VecDeque;
 use frey_gpu::fast_hash::FastMap as HashMap;
+use std::collections::VecDeque;
 
 use frey_cpu::memory::MemoryFault;
 

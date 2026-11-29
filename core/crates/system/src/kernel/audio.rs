@@ -208,11 +208,17 @@ impl AudioOutput {
             return;
         }
         let first = self.counters.requests.fetch_add(1, Ordering::Relaxed) == 0;
-        self.counters.queued_sum.fetch_add(queued as u64, Ordering::Relaxed);
+        self.counters
+            .queued_sum
+            .fetch_add(queued as u64, Ordering::Relaxed);
         if first {
-            self.counters.queued_least.store(queued as u64, Ordering::Relaxed);
+            self.counters
+                .queued_least
+                .store(queued as u64, Ordering::Relaxed);
         } else {
-            self.counters.queued_least.fetch_min(queued as u64, Ordering::Relaxed);
+            self.counters
+                .queued_least
+                .fetch_min(queued as u64, Ordering::Relaxed);
         }
         if queued < asked {
             self.counters.gaps.fetch_add(1, Ordering::Relaxed);

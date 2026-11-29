@@ -435,7 +435,10 @@ impl FastCalls {
 }
 
 fn is_mutant(memory: &mut GuestMemory, object: u32) -> Result<bool, MemoryFault> {
-    Ok(matches!(objects::object_type(memory, object)?, objects::ObjectType::Mutant))
+    Ok(matches!(
+        objects::object_type(memory, object)?,
+        objects::ObjectType::Mutant
+    ))
 }
 
 /// The calling thread's KTHREAD
@@ -667,11 +670,12 @@ mod tests {
         for index in 0..PCRS.len() {
             assert_eq!(read(&mut memory, PCRS[index], 0), VALUES[index] as u64);
         }
-        assert!(tls.free(0));
+        assert!(tls.free(0, &mut memory, []).unwrap());
         assert_eq!(read(&mut memory, 0xDEAD_0000, 0), 0);
         assert_eq!(read(&mut memory, 0xDEAD_0000, u32::MAX as u64), 0);
         assert_eq!(tls.allocate(), 0);
-        // Freeing a slot does not clear per-thread values in the HLE implementation.
+        // No thread blocks were given to `free` here (KeTlsFree clears the slot in every
+        // thread's block): the fast path reads whatever the block holds once reallocated.
         assert_eq!(read(&mut memory, PCRS[0], 0), VALUES[0] as u64);
     }
     #[test]
@@ -700,17 +704,24 @@ mod tests {
         let mut memory = GuestMemory::new();
         memory.map(0, 0x10000).unwrap();
         for index in 0..2 {
-            memory.write_u32(PCRS[index] + pcr::CURRENT_THREAD, THREADS[index]).unwrap();
+            memory
+                .write_u32(PCRS[index] + pcr::CURRENT_THREAD, THREADS[index])
+                .unwrap();
         }
         objects::initialize(&mut memory, MUTANT, objects::ObjectType::Mutant, 1).unwrap();
-        let call = |memory: &mut GuestMemory, which: FastCall, thread: usize, answers: &FastCalls| {
-            let mut state = ThreadState::default();
-            state.gpr[13] = PCRS[thread] as u64;
-            state.gpr[3] = HANDLE as u64;
-            state.gpr[4] = if matches!(which, FastCall::ReleaseMutant) { PREVIOUS_OUT as u64 } else { 0 };
-            let exit = run(which, 0, &mut state, memory, answers).unwrap();
-            exit.map(|_| state.gpr[3])
-        };
+        let call =
+            |memory: &mut GuestMemory, which: FastCall, thread: usize, answers: &FastCalls| {
+                let mut state = ThreadState::default();
+                state.gpr[13] = PCRS[thread] as u64;
+                state.gpr[3] = HANDLE as u64;
+                state.gpr[4] = if matches!(which, FastCall::ReleaseMutant) {
+                    PREVIOUS_OUT as u64
+                } else {
+                    0
+                };
+                let exit = run(which, 0, &mut state, memory, answers).unwrap();
+                exit.map(|_| state.gpr[3])
+            };
         let words = |memory: &mut GuestMemory| {
             (
                 memory.read_u32(MUTANT + header::SIGNAL_STATE).unwrap() as i32,
@@ -718,25 +729,55 @@ mod tests {
             )
         };
         // Free: taken; again by its owner (recursion); another thread goes to the kernel
-        assert_eq!(call(&mut memory, FastCall::WaitForMutant, 0, &answers), Some(0));
+        assert_eq!(
+            call(&mut memory, FastCall::WaitForMutant, 0, &answers),
+            Some(0)
+        );
         assert_eq!(words(&mut memory), (0, THREADS[0]));
-        assert_eq!(call(&mut memory, FastCall::WaitForMutant, 0, &answers), Some(0));
+        assert_eq!(
+            call(&mut memory, FastCall::WaitForMutant, 0, &answers),
+            Some(0)
+        );
         assert_eq!(words(&mut memory), (-1, THREADS[0]));
-        assert_eq!(call(&mut memory, FastCall::WaitForMutant, 1, &answers), None);
+        assert_eq!(
+            call(&mut memory, FastCall::WaitForMutant, 1, &answers),
+            None
+        );
         // Given back by another thread: through the kernel (MUTANT_NOT_OWNED there)
-        assert_eq!(call(&mut memory, FastCall::ReleaseMutant, 1, &answers), None);
+        assert_eq!(
+            call(&mut memory, FastCall::ReleaseMutant, 1, &answers),
+            None
+        );
         // By the owner: the previous count written, owned until the last release
-        assert_eq!(call(&mut memory, FastCall::ReleaseMutant, 0, &answers), Some(0));
+        assert_eq!(
+            call(&mut memory, FastCall::ReleaseMutant, 0, &answers),
+            Some(0)
+        );
         assert_eq!(words(&mut memory), (0, THREADS[0]));
         assert_eq!(memory.read_u32(PREVIOUS_OUT).unwrap() as i32, -1);
         // A waiter marked: the release goes through the kernel, which wakes it
         answers.contended.lock().unwrap().insert(MUTANT);
-        assert_eq!(call(&mut memory, FastCall::ReleaseMutant, 0, &answers), None);
+        assert_eq!(
+            call(&mut memory, FastCall::ReleaseMutant, 0, &answers),
+            None
+        );
         answers.contended.lock().unwrap().clear();
-        assert_eq!(call(&mut memory, FastCall::ReleaseMutant, 0, &answers), Some(0));
+        assert_eq!(
+            call(&mut memory, FastCall::ReleaseMutant, 0, &answers),
+            Some(0)
+        );
         assert_eq!(words(&mut memory), (1, 0));
         // Not a mutant: through the kernel
-        objects::initialize(&mut memory, MUTANT, objects::ObjectType::SynchronizationEvent, 1).unwrap();
-        assert_eq!(call(&mut memory, FastCall::WaitForMutant, 0, &answers), None);
+        objects::initialize(
+            &mut memory,
+            MUTANT,
+            objects::ObjectType::SynchronizationEvent,
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            call(&mut memory, FastCall::WaitForMutant, 0, &answers),
+            None
+        );
     }
 }

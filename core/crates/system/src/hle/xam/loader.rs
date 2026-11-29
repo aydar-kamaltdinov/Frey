@@ -38,7 +38,9 @@ pub fn xam_get_system_version(_call: &mut Call) -> Result<Outcome, Failure> {
 
 /// XamLoaderTerminateTitle(): back to the dashboard; the run stops with it
 pub fn xam_loader_terminate_title(_call: &mut Call) -> Result<Outcome, Failure> {
-    Err(Failure::TitleStopped("back to the dashboard (XamLoaderTerminateTitle)".into()))
+    Err(Failure::TitleStopped(
+        "back to the dashboard (XamLoaderTerminateTitle)".into(),
+    ))
 }
 
 /// XamLoaderLaunchTitle(path, flags) (xkelib _xamext.h): the title starts another executable;

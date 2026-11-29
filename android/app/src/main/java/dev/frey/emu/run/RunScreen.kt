@@ -62,6 +62,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import dev.frey.emu.core.ControllerState
 import dev.frey.emu.core.NativeCore
+import dev.frey.emu.settings.Profiles
 import dev.frey.emu.settings.AppSettings
 import dev.frey.emu.LaunchOptions
 import dev.frey.emu.settings.Drivers
@@ -147,6 +148,8 @@ fun RunScreen(path: String, onBack: () -> Unit) {
     val view = LocalView.current
     // The sign-in prompt the game waits on (0: none)
     var signinPrompt by remember { mutableStateOf(0L) }
+    // The game starts once a profile exists (asked for first when there is none)
+    var profileReady by remember { mutableStateOf(Profiles.name(context) != null) }
 
     // Joystick axes arrive as generic motion events on the view
     DisposableEffect(view) {
@@ -155,7 +158,8 @@ fun RunScreen(path: String, onBack: () -> Unit) {
     }
     LaunchedEffect(Unit) { focus.requestFocus() }
 
-    LaunchedEffect(path) {
+    LaunchedEffect(path, profileReady) {
+        if (!profileReady) return@LaunchedEffect
         withContext(emulation) {
             val handle = try {
                 // The driver and Turnip flags: this launch's (`LaunchOptions`, scripted runs), else the settings'
@@ -165,6 +169,7 @@ fun RunScreen(path: String, onBack: () -> Unit) {
                 NativeCore.setPipelineCacheDirectory(
                     java.io.File(context.cacheDir, "pipelines").absolutePath,
                 )
+                NativeCore.setProfileDirectory(Profiles.directory(context).absolutePath)
                 NativeCore.setDirectPresent(true)
                 // Next to the report: why a game stopped is in it (the report only names the stop)
                 NativeCore.setLogFile(File(context.getExternalFilesDir(null), LOG_FILE).absolutePath)
@@ -277,10 +282,16 @@ fun RunScreen(path: String, onBack: () -> Unit) {
         )
     }
 
+    if (!profileReady) {
+        FirstProfileDialog { name ->
+            if (name != null && Profiles.create(context, name)) profileReady = true else onBack()
+        }
+    }
+
     if (signinPrompt != 0L && session != 0L) {
         val handle = session
         val id = signinPrompt
-        ProfileDialog(id) { name ->
+        SigninDialog(id) { name ->
             NativeCore.answerSignin(handle, id, name)
             signinPrompt = 0L
             // The game takes the controller again

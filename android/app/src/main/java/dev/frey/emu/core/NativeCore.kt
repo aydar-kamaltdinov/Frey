@@ -41,6 +41,24 @@ object NativeCore {
      */
     external fun setPipelineCacheDirectory(path: String?)
 
+    /**
+     * The directory sessions opened from now on keep the player's profile, its settings and the
+     * games' saves in; null: none (every run starts without saves).
+     */
+    external fun setProfileDirectory(path: String?)
+
+    /** The name of the profile stored in [directory] (games sign in with it); null: none yet. */
+    external fun profileName(directory: String): String?
+
+    /** Makes the profile [name] in [directory]; whether it was stored. */
+    external fun createProfile(directory: String, name: String): Boolean
+
+    /** Renames the profile in [directory]; its saves stay. Whether it was stored. */
+    external fun renameProfile(directory: String, name: String): Boolean
+
+    /** Removes the profile in [directory] with its settings and saves; whether it is gone. */
+    external fun deleteProfile(directory: String): Boolean
+
     /** The display's refresh rate in Hz: polls for a video frame keep to it. */
     external fun setDisplayRefreshRate(hz: Int)
 

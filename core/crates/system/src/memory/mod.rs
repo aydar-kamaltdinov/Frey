@@ -364,7 +364,12 @@ impl GuestMemory {
         let origin = pool.next;
         for (begin, end) in [
             (origin, PHYSICAL_PAGE_COUNT),
-            (0, origin.saturating_add(count.saturating_sub(1)).min(PHYSICAL_PAGE_COUNT)),
+            (
+                0,
+                origin
+                    .saturating_add(count.saturating_sub(1))
+                    .min(PHYSICAL_PAGE_COUNT),
+            ),
         ] {
             let mut start = begin;
             while start + count <= end {
@@ -398,7 +403,10 @@ impl GuestMemory {
         let first = (low.div_ceil(PAGE_SIZE) as usize).next_multiple_of(step);
         let last = ((high as u64).min(PHYSICAL_SIZE as u64) / PAGE_SIZE as u64) as usize;
         let allocated = {
-            let mut pool = self.pool.lock().unwrap_or_else(|poison| poison.into_inner());
+            let mut pool = self
+                .pool
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
             let mut start = first;
             let mut found = None;
             while start + pages <= last {
@@ -653,14 +661,19 @@ pub mod watched {
         let (start, end) = range()?;
         let table = LAST.get_or_init(|| {
             let granules = (end.wrapping_sub(start) / GRANULE) as usize;
-            (start, (0..granules * 2).map(|_| Default::default()).collect())
+            (
+                start,
+                (0..granules * 2).map(|_| Default::default()).collect(),
+            )
         });
         (table.0 == start).then_some(table)
     }
 
     fn note_last(address: u32, pc: u32) {
         use std::sync::atomic::Ordering::Relaxed;
-        let Some((start, table)) = last_table() else { return };
+        let Some((start, table)) = last_table() else {
+            return;
+        };
         let index = (address.wrapping_sub(*start) / GRANULE) as usize * 2;
         if index + 1 < table.len() {
             let kthread = crate::system::parallel::current_kthread();
@@ -706,7 +719,9 @@ pub mod watched {
         *FILTERS.get_or_init(|| {
             (
                 std::env::var_os("FREY_WATCH_RANGE_PHYSICAL").is_some(),
-                std::env::var("FREY_WATCH_RANGE_VALUE").ok().and_then(|text| u32::from_str_radix(text.trim(), 16).ok()),
+                std::env::var("FREY_WATCH_RANGE_VALUE")
+                    .ok()
+                    .and_then(|text| u32::from_str_radix(text.trim(), 16).ok()),
             )
         })
     }
@@ -717,7 +732,11 @@ pub mod watched {
         let (physical, wanted) = filters();
         const PHYSICAL_BITS: u32 = 0x1FFF_FFFF;
         let (compared, start, end) = if physical {
-            (address & PHYSICAL_BITS, start & PHYSICAL_BITS, end & PHYSICAL_BITS)
+            (
+                address & PHYSICAL_BITS,
+                start & PHYSICAL_BITS,
+                end & PHYSICAL_BITS,
+            )
         } else {
             (address, start, end)
         };
@@ -725,7 +744,10 @@ pub mod watched {
             return;
         }
         if let Some(wanted) = wanted {
-            if !data.chunks_exact(4).any(|word| word == wanted.to_be_bytes()) {
+            if !data
+                .chunks_exact(4)
+                .any(|word| word == wanted.to_be_bytes())
+            {
                 return;
             }
         }
@@ -820,7 +842,9 @@ impl GuestMemory {
 
     /// The XMA decoder (its counters, for reports)
     pub fn xma_decoder(&self) -> MutexGuard<'_, xma_decoder::XmaDecoder> {
-        self.xma_decoder.lock().unwrap_or_else(|poison| poison.into_inner())
+        self.xma_decoder
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     /// The XMA context array's physical address, allocated when first needed
@@ -1384,7 +1408,9 @@ mod tests {
             .allocate_physical_range(0x1_0000, 0x1_0000, 0, u32::MAX)
             .unwrap();
         let used_after_alloc = memory.physical_pages_used();
-        memory.write_u32(PHYSICAL_64K_BASE | a, 0xDEAD_BEEF).unwrap();
+        memory
+            .write_u32(PHYSICAL_64K_BASE | a, 0xDEAD_BEEF)
+            .unwrap();
         memory.free_physical_range(a, 0x1_0000);
         assert_eq!(memory.physical_pages_used(), used_after_alloc - 16);
         let b = memory

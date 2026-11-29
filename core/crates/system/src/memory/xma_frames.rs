@@ -50,7 +50,12 @@ fn bits(data: &[u8], at: u32, count: u32) -> u32 {
 pub fn packet_frames(data: &[u8]) -> PacketFrames {
     let previous_frame_bits = bits(data, PREVIOUS_FRAME_BITS_AT, LENGTH_BITS);
     let skip_packets = bits(data, SKIP_PACKETS_AT, SKIP_PACKETS_BITS);
-    let mut frames = PacketFrames { previous_frame_bits, starts: Vec::new(), last_continues: false, skip_packets };
+    let mut frames = PacketFrames {
+        previous_frame_bits,
+        starts: Vec::new(),
+        last_continues: false,
+        skip_packets,
+    };
     let mut at = HEADER_BITS + previous_frame_bits;
     while at + LENGTH_BITS <= PACKET_BITS {
         let length = bits(data, at, LENGTH_BITS);

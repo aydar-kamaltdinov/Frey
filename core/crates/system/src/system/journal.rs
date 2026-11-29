@@ -297,6 +297,8 @@ impl System {
             .threads
             .iter()
             .find(|thread| thread.block.kthread == kthread)
-            .map_or(format!("KTHREAD {kthread:08X}"), |thread| thread.block.id.to_string())
+            .map_or(format!("KTHREAD {kthread:08X}"), |thread| {
+                thread.block.id.to_string()
+            })
     }
 }

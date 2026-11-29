@@ -86,7 +86,9 @@ impl PageState {
                 .map(|_| AtomicU32::new(0))
                 .collect(),
             gpu_epoch: AtomicU64::new(0),
-            texture_pages: (0..PHYSICAL_PAGE_COUNT).map(|_| AtomicBool::new(false)).collect(),
+            texture_pages: (0..PHYSICAL_PAGE_COUNT)
+                .map(|_| AtomicBool::new(false))
+                .collect(),
             texture_epoch: AtomicU64::new(0),
             seen: Default::default(),
             code_epoch: AtomicU64::new(0),
@@ -189,7 +191,12 @@ impl PageState {
         let views: [&dyn Fn(usize) -> Option<u32>; 4] = [
             &|page| Some(PHYSICAL_64K_BASE | ((page << PAGE_SHIFT) as u32)),
             &|page| Some(PHYSICAL_16M_BASE | ((page << PAGE_SHIFT) as u32)),
-            &|page| Some(physical_to_window((page << PAGE_SHIFT) as u32, PHYSICAL_4K_BASE)),
+            &|page| {
+                Some(physical_to_window(
+                    (page << PAGE_SHIFT) as u32,
+                    PHYSICAL_4K_BASE,
+                ))
+            },
             &|page| {
                 self.virtual_page[page]
                     .load(Ordering::Relaxed)

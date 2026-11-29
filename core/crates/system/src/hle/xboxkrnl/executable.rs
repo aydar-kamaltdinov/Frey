@@ -255,12 +255,19 @@ pub fn rtl_image_xex_header_field(call: &mut Call) -> Result<Outcome, Failure> {
         ));
         return Ok(Outcome::Return(0));
     }
-    let count = call.memory.read_u32(header + XEX_HEADER_COUNT)?.min(XEX_HEADER_LIMIT);
+    let count = call
+        .memory
+        .read_u32(header + XEX_HEADER_COUNT)?
+        .min(XEX_HEADER_LIMIT);
     for index in 0..count {
         let entry = header + XEX_HEADER_ENTRIES + 8 * index;
         if call.memory.read_u32(entry)? == key {
             let value = call.memory.read_u32(entry + 4)?;
-            let answer = if key & 0xFF <= 1 { value } else { header + value };
+            let answer = if key & 0xFF <= 1 {
+                value
+            } else {
+                header + value
+            };
             return Ok(Outcome::Return(answer as u64));
         }
     }

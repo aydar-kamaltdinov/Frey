@@ -28,8 +28,8 @@
 //! `XmaHardware::begin` and `end`, which a title's driver sees in the busy register and waits
 //! out, and only on enabled contexts, which the driver disables before it touches them.
 
-use std::collections::VecDeque;
 use frey_gpu::fast_hash::FastMap as HashMap;
+use std::collections::VecDeque;
 
 use frey_cpu::memory::{Memory, MemoryFault};
 
@@ -215,7 +215,10 @@ impl XmaDecoder {
             let stream = self.streams.remove(&number);
             self.note_cut(stream);
         }
-        self.counts.most_active = self.counts.most_active.max(memory.xma().enabled.len() as u64);
+        self.counts.most_active = self
+            .counts
+            .most_active
+            .max(memory.xma().enabled.len() as u64);
         for &number in contexts {
             if !memory.xma().begin(number) {
                 self.counts.left_alone += 1;
@@ -249,9 +252,17 @@ impl XmaDecoder {
         }
         let base = PHYSICAL_64K_BASE | (memory.xma().array + number * CONTEXT_BYTES);
         let words: Vec<String> = (0..10)
-            .map(|index| memory.read_u32(base + 4 * index).map_or("????????".into(), |w| format!("{w:08X}")))
+            .map(|index| {
+                memory
+                    .read_u32(base + 4 * index)
+                    .map_or("????????".into(), |w| format!("{w:08X}"))
+            })
             .collect();
-        eprintln!("xma trace {}: context {number}: {what}; words {}", self.trace_events, words.join(" "));
+        eprintln!(
+            "xma trace {}: context {number}: {what}; words {}",
+            self.trace_events,
+            words.join(" ")
+        );
     }
 
     /// Counts a stream that ends by the title's reset or release while holding samples
@@ -433,9 +444,16 @@ fn dump_block(number: u32, stream: &Stream, memory: &mut GuestMemory, at: u32, r
     if memory.read(at, &mut block).is_err() {
         return;
     }
-    let path = format!("{directory}/c{number}-{}-{}.pcm", stream.rate, stream.channels);
+    let path = format!(
+        "{directory}/c{number}-{}-{}.pcm",
+        stream.rate, stream.channels
+    );
     use std::io::Write;
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
         let _ = file.write_all(&(run as u32).to_le_bytes());
         let _ = file.write_all(&block);
     }
@@ -467,9 +485,11 @@ fn next_frame(
             let skipped = stream.frames.pop_front().is_some_and(|frame| frame.skipped);
             if !skipped {
                 let samples = stream.decoder.last_frame(received);
-                stream
-                    .pending
-                    .extend(samples.iter().map(|v| (v.clamp(-1.0, 1.0) * i16::MAX as f32) as i16));
+                stream.pending.extend(
+                    samples
+                        .iter()
+                        .map(|v| (v.clamp(-1.0, 1.0) * i16::MAX as f32) as i16),
+                );
             }
             show_read_offset(words, stream);
             if skipped {
@@ -514,15 +534,20 @@ fn send_packet(
             let found = packet_frames(&data);
             // The decoder asked for a packet, so it has given out every frame but one that
             // runs on into this packet; any other still listed was lost to an error
-            let continued = stream.frames.pop_back().filter(|_| found.previous_frame_bits != 0);
+            let continued = stream
+                .frames
+                .pop_back()
+                .filter(|_| found.previous_frame_bits != 0);
             stream.frames.clear();
             stream.frames.extend(continued);
             let start_bit = std::mem::replace(&mut stream.start_bit, PACKET_HEADER_BITS);
-            stream.frames.extend(found.starts.iter().map(|&at| SentFrame {
-                position: packet * PACKET_BITS + at,
-                buffer: current,
-                skipped: at < start_bit,
-            }));
+            stream
+                .frames
+                .extend(found.starts.iter().map(|&at| SentFrame {
+                    position: packet * PACKET_BITS + at,
+                    buffer: current,
+                    skipped: at < start_bit,
+                }));
             if stream.decoder.send(&data).is_err() {
                 *errors += 1;
                 stream.frames.clear();

@@ -63,7 +63,9 @@ impl Handles {
 
     /// Every handle with its object (`system::fast_calls` copies the mutants')
     pub fn iter(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
-        self.objects.iter().map(|(&handle, &object)| (handle, object))
+        self.objects
+            .iter()
+            .map(|(&handle, &object)| (handle, object))
     }
 }
 

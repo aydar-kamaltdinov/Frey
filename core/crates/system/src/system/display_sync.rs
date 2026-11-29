@@ -258,7 +258,11 @@ mod tests {
         for frame in 0..2000u64 {
             s.note_displayed(base + (frame as f64 * 2.0 * real).round() as u64);
         }
-        assert!((s.refresh() - real).abs() < 1.0, "measured {} ns, real {real}", s.refresh());
+        assert!(
+            (s.refresh() - real).abs() < 1.0,
+            "measured {} ns, real {real}",
+            s.refresh()
+        );
         assert!((s.vblank_nanos().unwrap() - real).abs() < 1.0);
     }
 
@@ -320,8 +324,14 @@ mod tests {
     /// 60 and 120 Hz panels give k = 1 and 2; 90 Hz (1.5 refreshes per 60 Hz period) returns None.
     #[test]
     fn whole_refreshes_only() {
-        assert_eq!(state(60.0).vblank_nanos().map(|p| (p / 1e3).round()), Some(16_667.0));
-        assert_eq!(state(120.0).vblank_nanos().map(|p| (p / 1e3).round()), Some(16_667.0));
+        assert_eq!(
+            state(60.0).vblank_nanos().map(|p| (p / 1e3).round()),
+            Some(16_667.0)
+        );
+        assert_eq!(
+            state(120.0).vblank_nanos().map(|p| (p / 1e3).round()),
+            Some(16_667.0)
+        );
         assert!(state(90.0).vblank_nanos().is_none());
     }
 

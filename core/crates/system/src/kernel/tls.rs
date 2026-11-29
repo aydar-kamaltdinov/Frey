@@ -116,12 +116,27 @@ impl Tls {
         }
     }
 
-    pub fn free(&mut self, slot: u32) -> bool {
-        self.used
+    /// Frees `slot`, clearing its value in every thread's TLS block (`tls_blocks`: their
+    /// `TlsData` pointers), as the NT kernel does: the next KeTlsAlloc may hand out the same
+    /// index, and its new user reads 0 for "not set yet", not the last user's pointer. Whether
+    /// the slot was allocated
+    pub fn free(
+        &mut self,
+        slot: u32,
+        memory: &mut GuestMemory,
+        tls_blocks: impl IntoIterator<Item = u32>,
+    ) -> Result<bool, MemoryFault> {
+        let freed = self
+            .used
             .0
             .get(slot as usize)
-            .map(|used| used.swap(false, Ordering::AcqRel))
-            .unwrap_or(false)
+            .is_some_and(|used| used.swap(false, Ordering::AcqRel));
+        if freed {
+            for tls_data in tls_blocks {
+                memory.write_u32(Self::slot_address(tls_data, slot), 0)?;
+            }
+        }
+        Ok(freed)
     }
 
     pub fn is_allocated(&self, slot: u32) -> bool {
@@ -167,7 +182,35 @@ mod tests {
         assert_eq!(tls.allocate(), 0);
         assert_eq!(tls.allocate(), 1);
         assert_eq!(tls.allocate(), OUT_OF_INDEXES);
-        assert!(tls.free(0));
+        let mut memory = GuestMemory::new();
+        assert!(tls.free(0, &mut memory, []).unwrap());
+        assert!(!tls.free(0, &mut memory, []).unwrap());
         assert_eq!(tls.allocate(), 0);
+    }
+
+    #[test]
+    fn a_freed_slot_reads_zero_in_every_thread_when_handed_out_again() {
+        let mut memory = GuestMemory::new();
+        let mut data = SystemData::default();
+        let mut tls = Tls::new(TlsLayout {
+            slot_count: 2,
+            ..TlsLayout::default()
+        });
+        let blocks = [
+            tls.layout.create_block(&mut memory, &mut data).unwrap(),
+            tls.layout.create_block(&mut memory, &mut data).unwrap(),
+        ];
+        let slot = tls.allocate();
+        let other = tls.allocate();
+        for (index, &block) in blocks.iter().enumerate() {
+            memory.write_u32(Tls::slot_address(block, slot), 0x4E1C_E524 + index as u32).unwrap();
+            memory.write_u32(Tls::slot_address(block, other), 7).unwrap();
+        }
+        assert!(tls.free(slot, &mut memory, blocks).unwrap());
+        assert_eq!(tls.allocate(), slot);
+        for block in blocks {
+            assert_eq!(memory.read_u32(Tls::slot_address(block, slot)).unwrap(), 0);
+            assert_eq!(memory.read_u32(Tls::slot_address(block, other)).unwrap(), 7);
+        }
     }
 }

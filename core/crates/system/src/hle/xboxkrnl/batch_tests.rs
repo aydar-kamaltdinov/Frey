@@ -64,16 +64,28 @@ fn read_wide(memory: &mut GuestMemory, at: u32) -> String {
 
 #[test]
 fn vswprintf_formats_wide_and_narrow_strings() {
-    let (buffer, format, list, wide, narrow) =
-        (MEMORY, MEMORY + 0x1000, MEMORY + 0x2000, MEMORY + 0x3000, MEMORY + 0x3100);
-    let (outcome, mut memory) = run(super::printf::vswprintf, &[buffer as u64, format as u64, list as u64], |m| {
-        write_wide(m, format, "%s/%hs=%d %c");
-        write_wide(m, wide, "Fable");
-        m.write_bytes(narrow, b"save\0").unwrap();
-        for (index, value) in [wide as u64, narrow as u64, 42, 'Z' as u64].iter().enumerate() {
-            m.write_u64(list + 8 * index as u32, *value).unwrap();
-        }
-    });
+    let (buffer, format, list, wide, narrow) = (
+        MEMORY,
+        MEMORY + 0x1000,
+        MEMORY + 0x2000,
+        MEMORY + 0x3000,
+        MEMORY + 0x3100,
+    );
+    let (outcome, mut memory) = run(
+        super::printf::vswprintf,
+        &[buffer as u64, format as u64, list as u64],
+        |m| {
+            write_wide(m, format, "%s/%hs=%d %c");
+            write_wide(m, wide, "Fable");
+            m.write_bytes(narrow, b"save\0").unwrap();
+            for (index, value) in [wide as u64, narrow as u64, 42, 'Z' as u64]
+                .iter()
+                .enumerate()
+            {
+                m.write_u64(list + 8 * index as u32, *value).unwrap();
+            }
+        },
+    );
     assert_eq!(returned(outcome), 15);
     assert_eq!(read_wide(&mut memory, buffer), "Fable/save=42 Z");
 }
@@ -84,7 +96,13 @@ fn rtl_compare_string_n_compares_bytes_then_lengths() {
     let compare = |first: &'static [u8], second: &'static [u8], insensitive: u64| {
         let (outcome, _) = run(
             super::strings::rtl_compare_string_n,
-            &[a as u64, first.len() as u64, b as u64, second.len() as u64, insensitive],
+            &[
+                a as u64,
+                first.len() as u64,
+                b as u64,
+                second.len() as u64,
+                insensitive,
+            ],
             |m| {
                 m.write_bytes(a, first).unwrap();
                 m.write_bytes(b, second).unwrap();
@@ -100,7 +118,8 @@ fn rtl_compare_string_n_compares_bytes_then_lengths() {
 
 #[test]
 fn rtl_upcase_unicode_char_maps_one_unit() {
-    let upper = |c: char| returned(run(super::strings::rtl_upcase_unicode_char, &[c as u64], |_| {}).0);
+    let upper =
+        |c: char| returned(run(super::strings::rtl_upcase_unicode_char, &[c as u64], |_| {}).0);
     assert_eq!(upper('a'), 'A' as u64);
     assert_eq!(upper('ж'), 'Ж' as u64);
     assert_eq!(upper('1'), '1' as u64);
@@ -130,15 +149,23 @@ fn rtl_image_xex_header_field_finds_values_and_data() {
     let header = MEMORY;
     let field = |key: u64| {
         returned(
-            run(super::executable::rtl_image_xex_header_field, &[header as u64, key], |m| {
-                m.write_u32(header, 0x5845_5832).unwrap();
-                m.write_u32(header + 0x14, 2).unwrap();
-                // A value field (low byte 1) and a data field at offset 0x200
-                for (index, (key, value)) in [(0x0001_0001u32, 0x1234u32), (0x0002_0104, 0x200)].iter().enumerate() {
-                    m.write_u32(header + 0x18 + 8 * index as u32, *key).unwrap();
-                    m.write_u32(header + 0x1C + 8 * index as u32, *value).unwrap();
-                }
-            })
+            run(
+                super::executable::rtl_image_xex_header_field,
+                &[header as u64, key],
+                |m| {
+                    m.write_u32(header, 0x5845_5832).unwrap();
+                    m.write_u32(header + 0x14, 2).unwrap();
+                    // A value field (low byte 1) and a data field at offset 0x200
+                    for (index, (key, value)) in [(0x0001_0001u32, 0x1234u32), (0x0002_0104, 0x200)]
+                        .iter()
+                        .enumerate()
+                    {
+                        m.write_u32(header + 0x18 + 8 * index as u32, *key).unwrap();
+                        m.write_u32(header + 0x1C + 8 * index as u32, *value)
+                            .unwrap();
+                    }
+                },
+            )
             .0,
         )
     };
@@ -152,7 +179,10 @@ fn a_bug_check_stops_the_title_with_its_code() {
     let (outcome, _) = run(super::debug::ke_bug_check_ex, &[0xF4, 1, 2, 3, 4], |_| {});
     match outcome {
         Err(Failure::TitleStopped(reason)) => {
-            assert!(reason.contains("000000F4") && reason.contains("00000004"), "{reason}");
+            assert!(
+                reason.contains("000000F4") && reason.contains("00000004"),
+                "{reason}"
+            );
         }
         other => panic!("{:?}", other.err()),
     }

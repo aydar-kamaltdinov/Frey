@@ -126,8 +126,12 @@ impl Session {
                     When::Seconds(seconds) => Duration::from_secs_f64(seconds),
                     _ => Duration::ZERO,
                 };
-                let recorder =
-                    frey_gpu::replay::RecordingRenderer::new(Box::new(renderer), &path, after, frames);
+                let recorder = frey_gpu::replay::RecordingRenderer::new(
+                    Box::new(renderer),
+                    &path,
+                    after,
+                    frames,
+                );
                 Box::new(match when {
                     When::File(trigger) => recorder.when_file(&trigger),
                     When::Frames(frame) => recorder.after_frames(frame),

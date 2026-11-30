@@ -135,7 +135,14 @@ const OUTPUT_DYNAMIC_BLEND: [vk::DynamicState; 3] = crate::dynamic_state::BLEND_
 
 /// Fragment output key: blending per target, write mask, targets and their formats,
 /// alpha-to-coverage, sample count
-type OutputKey = ([u32; crate::renderer::MAX_TARGETS], u32, u32, [u32; crate::renderer::MAX_TARGETS], bool, u32);
+type OutputKey = (
+    [u32; crate::renderer::MAX_TARGETS],
+    u32,
+    u32,
+    [u32; crate::renderer::MAX_TARGETS],
+    bool,
+    u32,
+);
 
 /// The parts, by what each depends on
 pub(crate) struct Libraries {
@@ -237,7 +244,12 @@ impl Libraries {
 
     /// A shader part made from `info` (one stage): with its creation time asked of the driver,
     /// and its statistics when the driver gives them, both kept for the report
-    fn create_shader_part(&self, info: vk::GraphicsPipelineCreateInfo, pixel: bool, key: u64) -> Result<vk::Pipeline, vk::Result> {
+    fn create_shader_part(
+        &self,
+        info: vk::GraphicsPipelineCreateInfo,
+        pixel: bool,
+        key: u64,
+    ) -> Result<vk::Pipeline, vk::Result> {
         let mut feedback = vk::PipelineCreationFeedback::default();
         let mut stage_feedback = [vk::PipelineCreationFeedback::default()];
         let mut feedback_info = vk::PipelineCreationFeedbackCreateInfo::default()
@@ -251,47 +263,73 @@ impl Libraries {
         let began = std::time::Instant::now();
         let part = self.create(info.flags(flags).push_next(&mut feedback_info))?;
         let host_nanos = began.elapsed().as_nanos() as u64;
-        let valid = feedback.flags.contains(vk::PipelineCreationFeedbackFlags::VALID);
-        let executables = self.executable_statistics.as_ref().map_or(Vec::new(), |loader| {
-            // SAFETY: the part was just made with CAPTURE_STATISTICS and is not destroyed
-            let properties = unsafe {
-                loader.get_pipeline_executable_properties(&vk::PipelineInfoKHR::default().pipeline(part))
-            }
-            .unwrap_or_default();
-            properties
-                .iter()
-                .enumerate()
-                .map(|(index, executable)| {
-                    let info = vk::PipelineExecutableInfoKHR::default().pipeline(part).executable_index(index as u32);
-                    // SAFETY: as above, `index` below the executable count
-                    let statistics = unsafe { loader.get_pipeline_executable_statistics(&info) }.unwrap_or_default();
-                    let name = executable.name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    let values = statistics
-                        .iter()
-                        .map(|s| {
-                            let name = s.name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                            (name, statistic_value(s))
-                        })
-                        .collect();
-                    (name, values)
-                })
-                .collect()
-        });
+        let valid = feedback
+            .flags
+            .contains(vk::PipelineCreationFeedbackFlags::VALID);
+        let executables = self
+            .executable_statistics
+            .as_ref()
+            .map_or(Vec::new(), |loader| {
+                // SAFETY: the part was just made with CAPTURE_STATISTICS and is not destroyed
+                let properties = unsafe {
+                    loader.get_pipeline_executable_properties(
+                        &vk::PipelineInfoKHR::default().pipeline(part),
+                    )
+                }
+                .unwrap_or_default();
+                properties
+                    .iter()
+                    .enumerate()
+                    .map(|(index, executable)| {
+                        let info = vk::PipelineExecutableInfoKHR::default()
+                            .pipeline(part)
+                            .executable_index(index as u32);
+                        // SAFETY: as above, `index` below the executable count
+                        let statistics =
+                            unsafe { loader.get_pipeline_executable_statistics(&info) }
+                                .unwrap_or_default();
+                        let name = executable
+                            .name_as_c_str()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let values = statistics
+                            .iter()
+                            .map(|s| {
+                                let name = s
+                                    .name_as_c_str()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
+                                (name, statistic_value(s))
+                            })
+                            .collect();
+                        (name, values)
+                    })
+                    .collect()
+            });
         // FREY_EXECUTABLE_STATISTICS: every part's statistics as it is made, to match the
         // pass timing's shader keys
         for (name, statistics) in executables.iter() {
             let statistics: &Vec<(String, f64)> = statistics;
             let list: Vec<String> = statistics.iter().map(|(n, v)| format!("{n}={v}")).collect();
-            eprintln!("shader part {} {key:016x} {name}: {}", if pixel { "pixel" } else { "vertex" }, list.join(", "));
+            eprintln!(
+                "shader part {} {key:016x} {name}: {}",
+                if pixel { "pixel" } else { "vertex" },
+                list.join(", ")
+            );
         }
-        self.shader_part_costs.lock().unwrap_or_else(|p| p.into_inner()).push(ShaderPartCost {
-            pixel,
-            key,
-            nanos: if valid { feedback.duration } else { host_nanos },
-            cache_hit: valid
-                && feedback.flags.contains(vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT),
-            executables,
-        });
+        self.shader_part_costs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(ShaderPartCost {
+                pixel,
+                key,
+                nanos: if valid { feedback.duration } else { host_nanos },
+                cache_hit: valid
+                    && feedback.flags.contains(
+                        vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT,
+                    ),
+                executables,
+            });
         Ok(part)
     }
 
@@ -301,22 +339,31 @@ impl Libraries {
         key: K,
         build: impl FnOnce() -> Result<vk::Pipeline, vk::Result>,
     ) -> Result<vk::Pipeline, vk::Result> {
-        let part = map.lock().unwrap_or_else(|p| p.into_inner()).entry(key).or_default().clone();
+        let part = map
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(key)
+            .or_default()
+            .clone();
         *part.get_or_init(build)
     }
 
     fn create(&self, info: vk::GraphicsPipelineCreateInfo) -> Result<vk::Pipeline, vk::Result> {
         // SAFETY: the info's pointers live through the call; the device outlives the parts
-        unsafe { self.device.create_graphics_pipelines(self.cache, &[info], None) }
-            .map(|pipelines| pipelines[0])
-            .map_err(|(_, error)| error)
+        unsafe {
+            self.device
+                .create_graphics_pipelines(self.cache, &[info], None)
+        }
+        .map(|pipelines| pipelines[0])
+        .map_err(|(_, error)| error)
     }
 
     fn vertex_input(&self, topology: vk::PrimitiveTopology) -> Result<vk::Pipeline, vk::Result> {
         Self::part(&self.vertex_inputs, topology.as_raw(), || {
             let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
             let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology);
-            let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&VERTEX_INPUT_DYNAMIC);
+            let dynamic =
+                vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&VERTEX_INPUT_DYNAMIC);
             let mut library = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
                 .flags(vk::GraphicsPipelineLibraryFlagsEXT::VERTEX_INPUT_INTERFACE);
             self.create(
@@ -335,8 +382,19 @@ impl Libraries {
     /// `tessellated`: the module is a patch shader's evaluation stage (`crate::tessellation`),
     /// the part holds the fixed vertex and control stages too (shader keys of tessellated and
     /// plain variants differ: their control constants do)
-    fn build_vertex_shader(&self, key: u64, module: vk::ShaderModule, clamp: bool, tessellated: bool) -> Result<vk::Pipeline, vk::Result> {
-        let stage_info = |stage, module| vk::PipelineShaderStageCreateInfo::default().stage(stage).module(module).name(c"main");
+    fn build_vertex_shader(
+        &self,
+        key: u64,
+        module: vk::ShaderModule,
+        clamp: bool,
+        tessellated: bool,
+    ) -> Result<vk::Pipeline, vk::Result> {
+        let stage_info = |stage, module| {
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(stage)
+                .module(module)
+                .name(c"main")
+        };
         let patch_stages = self.patch_stages.filter(|_| tessellated);
         let (stage_buf, stage_len) = match patch_stages {
             Some(fixed) => (
@@ -357,9 +415,11 @@ impl Libraries {
             ),
         };
         let stage = &stage_buf[..stage_len];
-        let tessellation_state =
-            vk::PipelineTessellationStateCreateInfo::default().patch_control_points(crate::tessellation::CONTROL_POINTS);
-        let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+        let tessellation_state = vk::PipelineTessellationStateCreateInfo::default()
+            .patch_control_points(crate::tessellation::CONTROL_POINTS);
+        let viewport = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
         let raster = vk::PipelineRasterizationStateCreateInfo::default()
             .polygon_mode(vk::PolygonMode::FILL)
             .depth_clamp_enable(clamp)
@@ -372,7 +432,8 @@ impl Libraries {
             states_buf[states_len] = vk::DynamicState::DEPTH_CLAMP_ENABLE_EXT;
             states_len += 1;
         }
-        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states_buf[..states_len]);
+        let dynamic =
+            vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states_buf[..states_len]);
         let mut rendering = vk::PipelineRenderingCreateInfo::default();
         let mut library = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
             .flags(vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS);
@@ -385,7 +446,11 @@ impl Libraries {
             .layout(self.layout)
             .push_next(&mut rendering)
             .push_next(&mut library);
-        let info = if patch_stages.is_some() { info.tessellation_state(&tessellation_state) } else { info };
+        let info = if patch_stages.is_some() {
+            info.tessellation_state(&tessellation_state)
+        } else {
+            info
+        };
         self.create_shader_part(info, false, key)
     }
 
@@ -417,7 +482,10 @@ impl Libraries {
         slot
     }
 
-    fn multisample(alpha_to_coverage: bool, samples: u32) -> vk::PipelineMultisampleStateCreateInfo<'static> {
+    fn multisample(
+        alpha_to_coverage: bool,
+        samples: u32,
+    ) -> vk::PipelineMultisampleStateCreateInfo<'static> {
         vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::from_raw(samples.max(1)))
             .alpha_to_coverage_enable(alpha_to_coverage)
@@ -443,7 +511,8 @@ impl Libraries {
             states_buf[states_len] = vk::DynamicState::ALPHA_TO_COVERAGE_ENABLE_EXT;
             states_len += 1;
         }
-        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states_buf[..states_len]);
+        let dynamic =
+            vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states_buf[..states_len]);
         let mut rendering = vk::PipelineRenderingCreateInfo::default();
         let mut library = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
             .flags(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_SHADER);
@@ -494,9 +563,22 @@ impl Libraries {
     fn output(&self, key: &PipelineKey) -> Result<vk::Pipeline, String> {
         let a2c = !self.eds3.alpha_to_coverage && key.alpha_to_coverage;
         let samples = key.samples.max(1);
-        let map_key = (key.blend, key.color_mask, key.targets, key.formats, a2c, samples);
+        let map_key = (
+            key.blend,
+            key.color_mask,
+            key.targets,
+            key.formats,
+            a2c,
+            samples,
+        );
         // Fast path: avoid computing and allocating color_attachments on cache hits.
-        if let Some(existing) = self.outputs.lock().unwrap_or_else(|p| p.into_inner()).get(&map_key).cloned() {
+        if let Some(existing) = self
+            .outputs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&map_key)
+            .cloned()
+        {
             if let Some(&result) = existing.get() {
                 return result.map_err(|e| e.to_string());
             }
@@ -558,7 +640,8 @@ impl Libraries {
                 .map_err(|e| e.to_string())?;
             let output = self.output(key)?;
             let libraries = [vertex_input, v, p, output];
-            let mut library_info = vk::PipelineLibraryCreateInfoKHR::default().libraries(&libraries);
+            let mut library_info =
+                vk::PipelineLibraryCreateInfoKHR::default().libraries(&libraries);
             self.create(
                 vk::GraphicsPipelineCreateInfo::default()
                     .layout(self.layout)
@@ -596,8 +679,15 @@ impl Libraries {
         describe: String,
     ) -> Arc<Pending> {
         let requested_at = std::time::Instant::now();
-        let v_part = self.prebuild_vertex_shader(pool, key.vertex, vertex, key.clip_disabled, tessellated);
-        let p_part = self.prebuild_fragment_shader(pool, key.pixel, pixel, key.alpha_to_coverage, key.samples);
+        let v_part =
+            self.prebuild_vertex_shader(pool, key.vertex, vertex, key.clip_disabled, tessellated);
+        let p_part = self.prebuild_fragment_shader(
+            pool,
+            key.pixel,
+            pixel,
+            key.alpha_to_coverage,
+            key.samples,
+        );
         let pending = Arc::new(Pending::default());
         struct LinkTask {
             remaining: AtomicUsize,
@@ -677,7 +767,10 @@ impl Libraries {
     /// The shader parts as the driver reported them: time per stage, cache hits, every
     /// statistic summed by its name and executable, the slowest parts with theirs
     fn shader_parts_report(&self) -> String {
-        let mut costs = self.shader_part_costs.lock().unwrap_or_else(|p| p.into_inner());
+        let mut costs = self
+            .shader_part_costs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         if costs.is_empty() {
             return String::new();
         }
@@ -703,15 +796,22 @@ impl Libraries {
             }
         }
         let list = |statistics: &[(String, f64)]| {
-            statistics.iter().map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>().join(", ")
+            statistics
+                .iter()
+                .map(|(n, v)| format!("{n}={v}"))
+                .collect::<Vec<_>>()
+                .join(", ")
         };
         costs.sort_by_key(|c| std::cmp::Reverse(c.nanos));
         let slowest: Vec<String> = costs
             .iter()
             .take(SHADER_PARTS_LISTED)
             .map(|c| {
-                let executables: Vec<String> =
-                    c.executables.iter().map(|(name, statistics)| format!("{name}: {}", list(statistics))).collect();
+                let executables: Vec<String> = c
+                    .executables
+                    .iter()
+                    .map(|(name, statistics)| format!("{name}: {}", list(statistics)))
+                    .collect();
                 format!(
                     "\n    {} {:016x} {:.1} ms{}: {}",
                     if c.pixel { "pixel" } else { "vertex" },
@@ -734,8 +834,20 @@ impl Libraries {
     /// Destroys every part; no build may be running (the pipeline threads finished)
     pub(crate) fn destroy(&self) {
         let mut parts: Vec<Part> = Vec::new();
-        parts.extend(self.vertex_inputs.lock().unwrap_or_else(|p| p.into_inner()).drain().map(|(_, p)| p));
-        parts.extend(self.outputs.lock().unwrap_or_else(|p| p.into_inner()).drain().map(|(_, p)| p));
+        parts.extend(
+            self.vertex_inputs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .drain()
+                .map(|(_, p)| p),
+        );
+        parts.extend(
+            self.outputs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .drain()
+                .map(|(_, p)| p),
+        );
         for part in parts {
             if let Some(Ok(pipeline)) = part.get() {
                 // SAFETY: nothing uses the parts any more; linked pipelines do not need them
@@ -743,8 +855,20 @@ impl Libraries {
             }
         }
         let mut shader_parts: Vec<Arc<ShaderPart>> = Vec::new();
-        shader_parts.extend(self.vertex_shaders.lock().unwrap_or_else(|p| p.into_inner()).drain().map(|(_, p)| p));
-        shader_parts.extend(self.fragment_shaders.lock().unwrap_or_else(|p| p.into_inner()).drain().map(|(_, p)| p));
+        shader_parts.extend(
+            self.vertex_shaders
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .drain()
+                .map(|(_, p)| p),
+        );
+        shader_parts.extend(
+            self.fragment_shaders
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .drain()
+                .map(|(_, p)| p),
+        );
         for part in shader_parts {
             if let Some(Ok(pipeline)) = part.get_ready() {
                 // SAFETY: nothing uses the parts any more; linked pipelines do not need them

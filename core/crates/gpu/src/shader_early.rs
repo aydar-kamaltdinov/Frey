@@ -57,8 +57,21 @@ fn with_state(work: impl FnOnce(&mut State)) {
                 ) else {
                     continue;
                 };
-                let words: Vec<u32> = f.get(5).map(|t| t.split(',').filter_map(|w| u32::from_str_radix(w, 16).ok()).collect()).unwrap_or_default();
-                state.watched.push(Watched { address, hash, used_at, present_at: None, words });
+                let words: Vec<u32> = f
+                    .get(5)
+                    .map(|t| {
+                        t.split(',')
+                            .filter_map(|w| u32::from_str_radix(w, 16).ok())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                state.watched.push(Watched {
+                    address,
+                    hash,
+                    used_at,
+                    present_at: None,
+                    words,
+                });
             }
         }
         state.loaded = true;
@@ -70,12 +83,20 @@ fn with_state(work: impl FnOnce(&mut State)) {
 fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("FREY_SHADER_LOG").is_some() || std::env::var_os("FREY_SHADER_WATCH").is_some()
+        std::env::var_os("FREY_SHADER_LOG").is_some()
+            || std::env::var_os("FREY_SHADER_WATCH").is_some()
     })
 }
 
 /// A shader loaded by IM_LOAD from guest memory
-pub(crate) fn note_load(frame: u64, address: u32, size: u32, hash: u64, pixel: bool, words: &[u32]) {
+pub(crate) fn note_load(
+    frame: u64,
+    address: u32,
+    size: u32,
+    hash: u64,
+    pixel: bool,
+    words: &[u32],
+) {
     if !enabled() {
         return;
     }
@@ -84,7 +105,12 @@ pub(crate) fn note_load(frame: u64, address: u32, size: u32, hash: u64, pixel: b
             if let Some(log) = state.log.as_mut() {
                 use std::io::Write;
                 let text: Vec<String> = words.iter().map(|w| format!("{w:08x}")).collect();
-                let _ = writeln!(log, "{frame} {address:08x} {size} {hash:016x} {} {}", if pixel { "ps" } else { "vs" }, text.join(","));
+                let _ = writeln!(
+                    log,
+                    "{frame} {address:08x} {size} {hash:016x} {} {}",
+                    if pixel { "ps" } else { "vs" },
+                    text.join(",")
+                );
             }
         }
     });
@@ -104,27 +130,43 @@ pub(crate) fn frame(bus: &mut dyn GpuBus, frame: u64) {
         return;
     }
     with_state(|state| {
-        let mut starts: crate::fast_hash::FastMap<[u32; KEY_WORDS], Vec<usize>> = Default::default();
+        let mut starts: crate::fast_hash::FastMap<[u32; KEY_WORDS], Vec<usize>> =
+            Default::default();
         for (i, w) in state.watched.iter().enumerate() {
             if w.present_at.is_none() && w.words.len() >= KEY_WORDS {
-                starts.entry(w.words[..KEY_WORDS].try_into().expect("key")).or_default().push(i);
+                starts
+                    .entry(w.words[..KEY_WORDS].try_into().expect("key"))
+                    .or_default()
+                    .push(i);
             }
         }
         if starts.is_empty() {
             return;
         }
         const CHUNK: u32 = 1 << 20;
-        let word = |b: &[u8], at: usize| u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+        let word =
+            |b: &[u8], at: usize| u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
         let mut found = Vec::new();
         for base in (0..PHYSICAL_BYTES).step_by(CHUNK as usize) {
-            let Some(bytes) = bus.physical_bytes(base, CHUNK as usize) else { continue };
+            let Some(bytes) = bus.physical_bytes(base, CHUNK as usize) else {
+                continue;
+            };
             for at in (0..bytes.len() - 4 * KEY_WORDS).step_by(SHADER_ALIGN) {
-                let key = [word(bytes, at), word(bytes, at + 4), word(bytes, at + 8), word(bytes, at + 12)];
-                let Some(list) = starts.get(&key) else { continue };
+                let key = [
+                    word(bytes, at),
+                    word(bytes, at + 4),
+                    word(bytes, at + 8),
+                    word(bytes, at + 12),
+                ];
+                let Some(list) = starts.get(&key) else {
+                    continue;
+                };
                 for &i in list {
                     let w = &state.watched[i];
                     let end = at + 4 * w.words.len();
-                    if end <= bytes.len() && (0..w.words.len()).all(|k| word(bytes, at + 4 * k) == w.words[k]) {
+                    if end <= bytes.len()
+                        && (0..w.words.len()).all(|k| word(bytes, at + 4 * k) == w.words[k])
+                    {
                         found.push((i, base + at as u32));
                     }
                 }

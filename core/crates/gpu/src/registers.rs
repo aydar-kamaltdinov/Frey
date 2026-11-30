@@ -4,7 +4,7 @@
 //! The Xenos register file: 0x8000 dword registers, byte offset = number × 4 in the MMIO window.
 //! Numbers from freedreno rnndb (`adreno-common.xml`, `adreno-a2xx.xml`).
 
-use std::sync::atomic::{AtomicU64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Registers in the file (the MMIO window is 0x20000 bytes)
@@ -140,7 +140,11 @@ impl Registers {
             let word = vector / 64;
             let until = to.min((word + 1) * 64);
             let count = until - vector;
-            let mask = if count == 64 { u64::MAX } else { ((1u64 << count) - 1) << (vector % 64) };
+            let mask = if count == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << count) - 1) << (vector % 64)
+            };
             self.constant_dirty[word as usize].fetch_or(mask, Ordering::Relaxed);
             vector = until;
         }
@@ -280,9 +284,20 @@ mod constant_dirty_tests {
 
     #[test]
     fn runs_mark_exactly_their_vectors() {
-        for (first, count) in [(0u32, 4u32), (3, 1), (5, 300), (250, 20), (0, 2048), (1020, 8)] {
+        for (first, count) in [
+            (0u32, 4u32),
+            (3, 1),
+            (5, 300),
+            (250, 20),
+            (0, 2048),
+            (1020, 8),
+        ] {
             let mut registers = Registers::default();
-            registers.set_run(FLOAT_CONSTANT_FIRST + first, &vec![1; count as usize], false);
+            registers.set_run(
+                FLOAT_CONSTANT_FIRST + first,
+                &vec![1; count as usize],
+                false,
+            );
             let dirty = registers.take_constant_dirty();
             for vector in 0..512u32 {
                 let expected = vector * 4 + 4 > first && vector * 4 < first + count;

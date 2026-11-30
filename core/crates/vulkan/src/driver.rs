@@ -104,7 +104,10 @@ static ROUTE: Mutex<Option<String>> = Mutex::new(None);
 
 /// How the chosen driver was loaded last, for the log (None: the system driver)
 pub fn route() -> Option<String> {
-    ROUTE.lock().unwrap_or_else(|poison| poison.into_inner()).clone()
+    ROUTE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone()
 }
 
 /// The chosen driver's entry point: through the system loader (libadrenotools) when it works,
@@ -184,7 +187,9 @@ fn open_through_loader(path: &str) -> Result<ash::Entry, String> {
             return Err("the loader instance has no vkGetInstanceProcAddr".into());
         }
         let get_instance_proc_addr: vk::PFN_vkGetInstanceProcAddr = std::mem::transmute(symbol);
-        Ok(ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr }))
+        Ok(ash::Entry::from_static_fn(ash::StaticFn {
+            get_instance_proc_addr,
+        }))
     }
 }
 
@@ -194,11 +199,14 @@ fn library_folder() -> Option<std::path::PathBuf> {
     // SAFETY: an address inside this library; dladdr fills `info` with static strings
     unsafe {
         let mut info: libc::Dl_info = std::mem::zeroed();
-        if libc::dladdr(library_folder as *const c_void, &mut info) == 0 || info.dli_fname.is_null() {
+        if libc::dladdr(library_folder as *const c_void, &mut info) == 0 || info.dli_fname.is_null()
+        {
             return None;
         }
         let path = CStr::from_ptr(info.dli_fname).to_str().ok()?;
-        std::path::Path::new(path).parent().map(std::path::Path::to_path_buf)
+        std::path::Path::new(path)
+            .parent()
+            .map(std::path::Path::to_path_buf)
     }
 }
 

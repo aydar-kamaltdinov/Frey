@@ -527,10 +527,16 @@ mod resolve_format_tests {
     #[test]
     fn sixteen_sixteen_float_resolves_into_two_half_floats() {
         // Alone in the Dark's 1040×600 post-processing targets (format 31)
-        assert_eq!(resolve_format(FORMAT_16_16_FLOAT), Some(vk::Format::R16G16_SFLOAT));
+        assert_eq!(
+            resolve_format(FORMAT_16_16_FLOAT),
+            Some(vk::Format::R16G16_SFLOAT)
+        );
         assert_eq!(resolve_texel_bytes(FORMAT_16_16_FLOAT), 4);
         // and its shadow map (format 30)
-        assert_eq!(resolve_format(FORMAT_16_FLOAT), Some(vk::Format::R16_SFLOAT));
+        assert_eq!(
+            resolve_format(FORMAT_16_FLOAT),
+            Some(vk::Format::R16_SFLOAT)
+        );
         assert_eq!(resolve_texel_bytes(FORMAT_16_FLOAT), 2);
     }
 
@@ -538,7 +544,10 @@ mod resolve_format_tests {
     fn every_resolve_output_format_has_a_copy_pipeline() {
         for format in 0..64 {
             if let Some(image) = resolve_format(format) {
-                assert!(crate::copy::FORMATS.contains(&image), "format {format}: {image:?}");
+                assert!(
+                    crate::copy::FORMATS.contains(&image),
+                    "format {format}: {image:?}"
+                );
             }
         }
     }

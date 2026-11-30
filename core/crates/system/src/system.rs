@@ -240,6 +240,17 @@ fn trace_limit() -> u64 {
     })
 }
 
+/// A stack's size rounded up to whole 64 KiB pages, the reservation `allocate_stack` makes
+/// anyway: the thread gets all of it. Need for Speed: Most Wanted's engine threads default to
+/// 4096-byte stacks (82288EE8); one is started with 0x400 bytes (from 82289054) and goes past
+/// them (a 0x140-byte frame at 825BD048 with 0x120 left); the console runs it, so its stacks
+/// are larger than asked. Approximation:
+/// how much larger is not in a source we hold (with stacks in the system data window an
+/// overflow wrote over the blocks below it, unnoticed)
+fn stack_bytes(size: u32) -> u32 {
+    size.max(1).next_multiple_of(crate::memory::map::SIZE_64K)
+}
+
 /// A thread's stack of `size` bytes from the title's virtual memory (64 KiB pages, from the
 /// top), committed: the console kernel keeps stacks out of the title's own allocations too, but
 /// our system data window is 16 MiB, never freed, and ran out when Alone in the Dark started
@@ -303,18 +314,27 @@ pub fn create_thread(
 ) -> Result<usize, frey_cpu::memory::MemoryFault> {
     let id = kernel.next_thread_id;
     kernel.next_thread_id += 1;
-    let stack_size = if stack_size == 0 {
+    let stack_size = stack_bytes(if stack_size == 0 {
         kernel.default_stack_size
     } else {
         stack_size
-    };
+    });
     let layout = kernel.tls.layout;
     let stack_limit = allocate_stack(memory, kernel, stack_size)?;
     let (spare, record) = match take_spare_block(kernel) {
         Some((block, record)) => (Some(block), record),
         None => (None, None),
     };
-    let block = ThreadBlock::create(memory, data, spare, stack_limit, stack_size, id, pc, &layout)?;
+    let block = ThreadBlock::create(
+        memory,
+        data,
+        spare,
+        stack_limit,
+        stack_size,
+        id,
+        pc,
+        &layout,
+    )?;
     objects::initialize(memory, block.kthread, ObjectType::Thread, 0)?;
     if kernel.title_process == 0 {
         use crate::kernel::layout::process;
@@ -968,7 +988,9 @@ impl System {
     fn thread_tombstone(&mut self) -> Result<u32, frey_cpu::memory::MemoryFault> {
         let tombstone = match self.kernel.free_thread_tombstones.pop() {
             Some(tombstone) => tombstone,
-            None => self.data.allocate(&mut self.memory, objects::header::SIZE)?,
+            None => self
+                .data
+                .allocate(&mut self.memory, objects::header::SIZE)?,
         };
         objects::initialize(&mut self.memory, tombstone, ObjectType::Thread, 1)?;
         self.kernel.thread_tombstones.insert(tombstone);
@@ -1491,6 +1513,28 @@ mod audit_deep {
     }
 
     /// Alone in the Dark starts 35 threads; stacks no longer come from the 16 MiB system data
+    /// Need for Speed: Most Wanted asks for small stacks and uses a little more: the thread
+    /// gets the whole 64 KiB page its stack is reserved in, every byte of it mapped
+    #[test]
+    fn a_small_stack_gets_its_whole_page() {
+        let mut system = empty_system();
+        system.kernel.tls = crate::kernel::tls::Tls::new(Default::default());
+        let index = create_thread(
+            &mut system.memory,
+            &mut system.data,
+            &mut system.kernel,
+            4096,
+            0x1000,
+            &[],
+            false,
+        )
+        .unwrap();
+        let block = system.kernel.scheduler.threads[index].block;
+        assert_eq!(block.stack_base - block.stack_limit, 0x1_0000);
+        assert!(system.memory.is_mapped(block.stack_limit));
+        assert!(system.memory.is_mapped(block.stack_base - 4));
+    }
+
     /// window, and an exited thread's stack goes back to the title's virtual memory
     #[test]
     fn many_large_stacks_fit_and_an_exited_threads_stack_is_released() {
@@ -1512,12 +1556,20 @@ mod audit_deep {
         let block = system.kernel.scheduler.threads[5].block;
         assert!(block.stack_base - block.stack_limit >= STACK);
         assert!(system.memory.is_mapped(block.stack_base - 4));
-        assert!(system.kernel.virtual_memory.region_of(block.stack_limit).is_some());
+        assert!(system
+            .kernel
+            .virtual_memory
+            .region_of(block.stack_limit)
+            .is_some());
         let r1 = system.kernel.scheduler.threads[5].state.gpr[1] as u32;
         assert!((block.stack_limit..block.stack_base).contains(&r1));
         assert!(system.exit_thread(5, 0).is_none());
         assert!(!system.memory.is_mapped(block.stack_base - 4));
-        assert!(system.kernel.virtual_memory.region_of(block.stack_limit).is_none());
+        assert!(system
+            .kernel
+            .virtual_memory
+            .region_of(block.stack_limit)
+            .is_none());
         // The thread object stays for its handles
         assert!(system.memory.is_mapped(block.kthread));
     }
@@ -1555,7 +1607,11 @@ mod audit_deep {
             .map(|thread| thread.block.kthread)
             .filter(|&kthread| kthread != 0)
             .collect();
-        assert!(kthreads.len() < 64, "{} thread objects made", kthreads.len());
+        assert!(
+            kthreads.len() < 64,
+            "{} thread objects made",
+            kthreads.len()
+        );
         // Exited threads' records are taken too: the list scheduler passes walk stays short
         let records = system.kernel.scheduler.threads.len();
         assert!(records < 64, "{records} thread records");
@@ -1563,7 +1619,10 @@ mod audit_deep {
         for &handle in &handles[..10] {
             let object = system.kernel.handles.object(handle).unwrap();
             assert!(system.kernel.thread_tombstones.contains(&object));
-            let signal = system.memory.read_u32(object + objects::header::SIGNAL_STATE).unwrap();
+            let signal = system
+                .memory
+                .read_u32(object + objects::header::SIGNAL_STATE)
+                .unwrap();
             assert_eq!(signal, 1);
         }
         // A new thread's TLS slots start empty

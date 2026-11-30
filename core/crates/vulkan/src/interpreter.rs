@@ -34,7 +34,10 @@ pub(crate) struct Interpreter {
 }
 
 fn words(bytes: &[u8]) -> Vec<u32> {
-    bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
 }
 
 impl Interpreter {
@@ -42,10 +45,17 @@ impl Interpreter {
         let module = |bytes: &[u8]| {
             let code = words(bytes);
             // SAFETY: SPIR-V validated by build.sh (spirv-val)
-            unsafe { device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }
-                .map_err(|e| format!("interpreter module: {e}"))
+            unsafe {
+                device
+                    .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
+            }
+            .map_err(|e| format!("interpreter module: {e}"))
         };
-        Ok(Self { vertex: module(VERTEX_SPIRV)?, pixel: module(PIXEL_SPIRV)?, pixel_depth: module(PIXEL_DEPTH_SPIRV)? })
+        Ok(Self {
+            vertex: module(VERTEX_SPIRV)?,
+            pixel: module(PIXEL_SPIRV)?,
+            pixel_depth: module(PIXEL_DEPTH_SPIRV)?,
+        })
     }
 
     pub(crate) fn destroy(&self, device: &ash::Device) {
@@ -151,7 +161,10 @@ impl Lowering<'_> {
         let mut words = Self::words(slot);
         if alu.export() {
             let (vector, scalar) = (alu.vector_dest(), alu.scalar_dest());
-            for (dest, mask) in [(vector, alu.vector_write_mask()), (scalar, alu.scalar_write_mask())] {
+            for (dest, mask) in [
+                (vector, alu.vector_write_mask()),
+                (scalar, alu.scalar_write_mask()),
+            ] {
                 if mask != 0 && (EXPORT_MEMORY_FIRST..=EXPORT_MEMORY_LAST).contains(&dest) {
                     return Err("memory export".into());
                 }
@@ -169,7 +182,8 @@ impl Lowering<'_> {
                     if !(0..64).contains(&dest) {
                         return Err(format!("relative destination {dest}"));
                     }
-                    words[0] = (words[0] & !(63 << bit_dest) & !(1 << bit_relative)) | (dest as u32) << bit_dest;
+                    words[0] = (words[0] & !(63 << bit_dest) & !(1 << bit_relative))
+                        | (dest as u32) << bit_dest;
                 }
             }
         }
@@ -196,12 +210,12 @@ impl Lowering<'_> {
                     _ => (fetch.vertex_constant(), fetch.vertex_stride()),
                 };
                 self.last_fetch = Some((constant, stride));
-                let slot_index = self
-                    .layout
-                    .vertex_slots
-                    .iter()
-                    .position(|&c| c == constant)
-                    .ok_or("vertex buffer not in the translation")? as u32;
+                let slot_index =
+                    self.layout
+                        .vertex_slots
+                        .iter()
+                        .position(|&c| c == constant)
+                        .ok_or("vertex buffer not in the translation")? as u32;
                 use crate::shader::format;
                 let (count, half, float32, fields) = match fetch.vertex_format() {
                     format::K_32_FLOAT => (1, false, true, vec![]),
@@ -209,8 +223,8 @@ impl Lowering<'_> {
                     format::K_32_32_32_FLOAT => (3, false, true, vec![]),
                     format::K_32_32_32_32_FLOAT => (4, false, true, vec![]),
                     other => {
-                        let (fields, half) =
-                            crate::shader::packed_layout(other).ok_or_else(|| format!("vertex format {other}"))?;
+                        let (fields, half) = crate::shader::packed_layout(other)
+                            .ok_or_else(|| format!("vertex format {other}"))?;
                         (fields.len() as u32, half, false, fields)
                     }
                 };
@@ -220,7 +234,11 @@ impl Lowering<'_> {
                     packed[k / 2] |= field << (16 * (k % 2));
                 }
                 let layout = stride | count << 16 | (half as u32) << 20 | (float32 as u32) << 21;
-                self.push(head | KIND_VERTEX_FETCH, words, [slot_index, layout, packed[0], packed[1]])
+                self.push(
+                    head | KIND_VERTEX_FETCH,
+                    words,
+                    [slot_index, layout, packed[0], packed[1]],
+                )
             }
             FETCH_TEXTURE | FETCH_GET_WEIGHTS => {
                 let constant = fetch.texture_constant();
@@ -236,8 +254,17 @@ impl Lowering<'_> {
                     .iter()
                     .position(|&c| c == constant)
                     .ok_or("texture not in the translation")? as u32;
-                let binding = position + if vertex { crate::shader::VERTEX_TEXTURE_FIRST } else { 0 };
-                let kind = if fetch.opcode() == FETCH_TEXTURE { KIND_TEXTURE_FETCH } else { KIND_WEIGHTS };
+                let binding = position
+                    + if vertex {
+                        crate::shader::VERTEX_TEXTURE_FIRST
+                    } else {
+                        0
+                    };
+                let kind = if fetch.opcode() == FETCH_TEXTURE {
+                    KIND_TEXTURE_FETCH
+                } else {
+                    KIND_WEIGHTS
+                };
                 self.push(head | kind, words, [binding, 0, 0, 0])
             }
             FETCH_SET_TEXTURE_LOD => self.push(head | KIND_SET_LOD, words, [0; 4]),
@@ -247,7 +274,12 @@ impl Lowering<'_> {
     }
 
     /// Clauses `start..end` (`emit_clauses`)
-    fn clauses(&mut self, cfs: &[frey_gpu::shader::ucode::Cf], start: usize, end: usize) -> Result<(), String> {
+    fn clauses(
+        &mut self,
+        cfs: &[frey_gpu::shader::ucode::Cf],
+        start: usize,
+        end: usize,
+    ) -> Result<(), String> {
         use frey_gpu::shader::ucode::CfOpcode;
         let mut index = start;
         while index < end {
@@ -264,7 +296,11 @@ impl Lowering<'_> {
                         | CfOpcode::CondExecPredCleanEnd => {
                             if self.control.bool(clause.bool_address()) != clause.condition() {
                                 if opcode.is_end() {
-                                    self.push(self.guard(index, None) | KIND_END_CLAUSE, [0; 3], [0; 4])?;
+                                    self.push(
+                                        self.guard(index, None) | KIND_END_CLAUSE,
+                                        [0; 3],
+                                        [0; 4],
+                                    )?;
                                 }
                                 index += 1;
                                 continue;
@@ -277,7 +313,10 @@ impl Lowering<'_> {
                     let mut sequence = clause.exec_sequence();
                     for i in 0..clause.exec_count() {
                         let address = (clause.exec_address() + i) as usize;
-                        let slot = *self.slots.get(address).ok_or_else(|| format!("instruction {address} past the end"))?;
+                        let slot = *self
+                            .slots
+                            .get(address)
+                            .ok_or_else(|| format!("instruction {address} past the end"))?;
                         if sequence & 1 != 0 {
                             self.fetch(head, slot)?;
                         } else {
@@ -304,7 +343,11 @@ impl Lowering<'_> {
                         index += 1;
                         continue;
                     };
-                    self.push(self.guard(index, predicate) | KIND_JUMP, [0; 3], [target, 0, 0, 0])?;
+                    self.push(
+                        self.guard(index, predicate) | KIND_JUMP,
+                        [0; 3],
+                        [target, 0, 0, 0],
+                    )?;
                 }
                 CfOpcode::LoopStart => {
                     let mut depth = 0;
@@ -361,7 +404,9 @@ pub(crate) fn lower(
     if !cfs.iter().any(|clause| clause.opcode().is_end()) {
         return Err("no EXEC_END".into());
     }
-    let jumps = cfs.iter().any(|clause| clause.opcode() == CfOpcode::CondJmp);
+    let jumps = cfs
+        .iter()
+        .any(|clause| clause.opcode() == CfOpcode::CondJmp);
     let mut lowering = Lowering {
         stage,
         layout,
@@ -396,12 +441,24 @@ mod tests {
         let stage = frey_gpu::shader::disasm::Stage::Vertex;
         let control = crate::shader::ControlConstants::default();
         let translated = crate::shader::translate(&VERTEX, stage, 0, 0, 0, &control).unwrap();
-        let layout = Layout { vertex_slots: &translated.vertex_slots, textures: &translated.textures, volumes: 0, cubes: 0 };
+        let layout = Layout {
+            vertex_slots: &translated.vertex_slots,
+            textures: &translated.textures,
+            volumes: 0,
+            cubes: 0,
+        };
         let program = lower(&VERTEX, stage, &layout, &control).unwrap();
         assert_eq!(program.words.len() % ENTRY_WORDS, 0);
-        let entries: Vec<u32> = program.words.chunks(ENTRY_WORDS).map(|e| e[0] & 15).collect();
+        let entries: Vec<u32> = program
+            .words
+            .chunks(ENTRY_WORDS)
+            .map(|e| e[0] & 15)
+            .collect();
         assert_eq!(*entries.last().unwrap(), KIND_STOP);
-        assert!(entries.contains(&KIND_VERTEX_FETCH) && entries.contains(&KIND_ALU), "{entries:?}");
+        assert!(
+            entries.contains(&KIND_VERTEX_FETCH) && entries.contains(&KIND_ALU),
+            "{entries:?}"
+        );
         assert!(!program.writes_depth);
     }
 

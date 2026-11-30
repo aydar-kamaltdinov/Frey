@@ -32,6 +32,8 @@ class CoverStore(
         private const val INFO_LIMIT = 256 * 1024
         private const val IMAGE_LIMIT = 8 * 1024 * 1024
         private const val MAX_COVERS_IN_RESPONSE = 1000
+        /** Listed covers tried in rank order when an image is empty or unusable */
+        private const val MAX_COVER_TRIES = 5
         private const val MIN_SIDE = 300
         private const val MAX_SIDE = 4096
         private const val MAX_PIXELS = 8_000_000L
@@ -106,21 +108,45 @@ class CoverStore(
         }
     }
 
+    /**
+     * The image of the best-ranked cover that downloads as a usable picture. The server can list
+     * a cover whose image is empty (DOOM 3 BFG 425307F1: cover 26918 answers 200 with no bytes),
+     * so the next ones are tried, up to [MAX_COVER_TRIES]; the error names every failed cover.
+     */
+    private fun firstAcceptableImage(ranked: List<JSONObject>, cancelled: () -> Boolean): ByteArray {
+        val failures = mutableListOf<String>()
+        for (row in ranked.take(MAX_COVER_TRIES)) {
+            val id = row.optString("CoverID")
+            if (!id.matches(COVER_ID)) {
+                failures += "invalid id"
+                continue
+            }
+            val bytes = try {
+                fetch(COVER_IMAGE + id, IMAGE_LIMIT, cancelled)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failures += "$id: ${e.message}"
+                continue
+            }
+            if (acceptable(bytes)) return bytes
+            failures += "$id: unsupported image (${bytes.size} bytes)"
+        }
+        error("no usable cover image (${failures.joinToString("; ")})")
+    }
+
     private fun download(titleId: String, target: AtomicFile, cancelled: () -> Boolean) {
         val info = JSONObject(String(fetch(COVER_INFO + titleId, INFO_LIMIT, cancelled), Charsets.UTF_8))
         val rows = info.getJSONArray("Covers")
         check(rows.length() <= MAX_COVERS_IN_RESPONSE) { "Too many covers in the response" }
-        val best = (0 until rows.length())
+        val ranked = (0 until rows.length())
             .map { rows.getJSONObject(it) }
             .sortedWith(
                 compareByDescending<JSONObject> { it.optString("Official") == "1" }
                     .thenByDescending { it.optString("Rating").toDoubleOrNull() ?: 0.0 },
             )
-            .firstOrNull() ?: error("no cover listed")
-        val id = best.getString("CoverID")
-        check(id.matches(COVER_ID)) { "Invalid cover ID" }
-        val bytes = fetch(COVER_IMAGE + id, IMAGE_LIMIT, cancelled)
-        check(acceptable(bytes)) { "Unsupported cover image" }
+        check(ranked.isNotEmpty()) { "no cover listed" }
+        val bytes = firstAcceptableImage(ranked, cancelled)
         val bitmap = requireNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size)) { "Undecodable cover" }
         try {
             val aspect = bitmap.width.toFloat() / bitmap.height

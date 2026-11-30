@@ -63,7 +63,12 @@ impl SlotMarks {
             )
         }
         .ok();
-        Self { pool, labels: Vec::new(), shaders: Vec::new(), overflow: 0 }
+        Self {
+            pool,
+            labels: Vec::new(),
+            shaders: Vec::new(),
+            overflow: 0,
+        }
     }
 
     /// A new recording of the slot: its pool, reset in the command buffer
@@ -95,7 +100,9 @@ impl SlotMarks {
 
     /// The slot's fence signaled: its intervals added to `totals`
     pub(crate) fn collect(&self, device: &Device, totals: &mut Totals) {
-        let (Some(pool), Some(period)) = (self.pool, device.timestamp_period) else { return };
+        let (Some(pool), Some(period)) = (self.pool, device.timestamp_period) else {
+            return;
+        };
         totals.overflow += self.overflow as u64;
         let used = self.labels.len();
         if used < 2 {
@@ -174,7 +181,11 @@ impl Totals {
             self.overflow,
             self.unreadable
         );
-        let top: Vec<String> = rows.iter().take(SHADERS_FOR_LABELS).map(|(label, _)| (*label).clone()).collect();
+        let top: Vec<String> = rows
+            .iter()
+            .take(SHADERS_FOR_LABELS)
+            .map(|(label, _)| (*label).clone())
+            .collect();
         for (label, (nanos, count, draws)) in rows.into_iter().take(LISTED) {
             out += &format!(
                 "\n    {:>6.2} ms {:>5.1}% {:>6.1}x {:>7.1} draws  {label}",
@@ -185,11 +196,21 @@ impl Totals {
             );
         }
         for label in top {
-            let mut shaders: Vec<_> = self.by_shader.iter().filter(|((l, _), _)| *l == label).collect();
+            let mut shaders: Vec<_> = self
+                .by_shader
+                .iter()
+                .filter(|((l, _), _)| *l == label)
+                .collect();
             shaders.sort_by_key(|(_, (_, draws))| std::cmp::Reverse(*draws));
-            out += &format!("\n    pixel shaders of \"{label}\" (draws a frame, ms a frame by even split):");
+            out += &format!(
+                "\n    pixel shaders of \"{label}\" (draws a frame, ms a frame by even split):"
+            );
             for ((_, pixel), (nanos, draws)) in shaders.into_iter().take(SHADERS_LISTED) {
-                out += &format!("\n      {pixel:016x} {:>6.1} draws {:>5.2} ms", *draws as f64 / frames, nanos / NANOS_PER_MILLI / frames);
+                out += &format!(
+                    "\n      {pixel:016x} {:>6.1} draws {:>5.2} ms",
+                    *draws as f64 / frames,
+                    nanos / NANOS_PER_MILLI / frames
+                );
             }
         }
         out

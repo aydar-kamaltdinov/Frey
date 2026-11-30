@@ -70,7 +70,10 @@ impl TextureCacheLog {
             Some(first) if first.0 != key.0 => {
                 self.copies += 1;
                 self.copy_bytes += bytes as u64;
-                let line = format!("{:08X} holds the same {bytes} bytes as {:08X} (format {}, size {:08X})", key.0, first.0, index.1, index.2);
+                let line = format!(
+                    "{:08X} holds the same {bytes} bytes as {:08X} (format {}, size {:08X})",
+                    key.0, first.0, index.1, index.2
+                );
                 if every_event() {
                     eprintln!("texture cache: same data at another address: {line}");
                 }
@@ -85,7 +88,13 @@ impl TextureCacheLog {
         }
     }
 
-    pub fn put(&mut self, key: Key, bytes: u32, replaced: Option<(Replaced, u32)>, content: Option<u64>) {
+    pub fn put(
+        &mut self,
+        key: Key,
+        bytes: u32,
+        replaced: Option<(Replaced, u32)>,
+        content: Option<u64>,
+    ) {
         if let Some(content) = content {
             self.note_content(key, bytes, content);
         }
@@ -205,7 +214,15 @@ mod tests {
         log.put(c, 4096, None, Some(7));
         assert_eq!(log.copies, 1);
         // a, b and c made; a replaced once and uploaded again once; b the same memory as a
-        assert_eq!((log.made, log.replaced_rewritten, log.replaced_changed, log.aliases), (3, 1, 1, 1));
+        assert_eq!(
+            (
+                log.made,
+                log.replaced_rewritten,
+                log.replaced_changed,
+                log.aliases
+            ),
+            (3, 1, 1, 1)
+        );
         assert_eq!(log.alias_bits[1], 0x400);
         assert_eq!(log.held_bytes, 12288);
     }

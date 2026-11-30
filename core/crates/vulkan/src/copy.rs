@@ -323,7 +323,10 @@ mod gather_tests {
         assert_eq!(Gather::from_sample_select(4), Gather::Pair(0));
         assert_eq!(Gather::from_sample_select(5), Gather::Pair(1));
         // Alone in the Dark's controller picture: RB_COPY_CONTROL 00100060
-        assert_eq!(Gather::from_sample_select((0x0010_0060 >> 4) & 7), Gather::All);
+        assert_eq!(
+            Gather::from_sample_select((0x0010_0060 >> 4) & 7),
+            Gather::All
+        );
         assert_eq!(Gather::Texel.code(), 0);
         assert_eq!(Gather::All.code(), 7);
     }

@@ -708,7 +708,8 @@ fn emit_clauses(
                                             break;
                                         };
                                         let next = Fetch(next_slot);
-                                        if next.opcode() != FETCH_VERTEX || next.predicate_select() {
+                                        if next.opcode() != FETCH_VERTEX || next.predicate_select()
+                                        {
                                             break;
                                         }
                                         let next_const = if next.0.bit(VERTEX_FETCH_MINI_BIT) {
@@ -775,7 +776,9 @@ fn emit_clauses(
                 // jumps are loops (`emit_jump_loop`); one reaching here crosses another loop's
                 // bounds or jumps to itself
                 if target <= index {
-                    return Err(format!("jump {index} -> {target} (backward, not a nested loop)"));
+                    return Err(format!(
+                        "jump {index} -> {target} (backward, not a nested loop)"
+                    ));
                 }
                 builder.unless_skipped(index, |builder| {
                     if clause.force_call() {
@@ -933,7 +936,9 @@ fn emit_jump_loop(
         return Err(format!("jump loop {start}..={back} inside a selection"));
     }
     if predicate_branches() {
-        return Err(format!("jump loop {start}..={back} with FREY_PREDICATE_BRANCHES"));
+        return Err(format!(
+            "jump loop {start}..={back} with FREY_PREDICATE_BRANCHES"
+        ));
     }
     let jump = cfs[back];
     if builder.loop_depth == 0 {
@@ -949,11 +954,18 @@ fn emit_jump_loop(
     builder.jump_loop_lanes.push(lane);
     let all = builder.m.bool_constant(true);
     builder.code(op::STORE, &[lane, all]);
-    let (header, body, cont, merge) =
-        (builder.m.id(), builder.m.id(), builder.m.id(), builder.m.id());
+    let (header, body, cont, merge) = (
+        builder.m.id(),
+        builder.m.id(),
+        builder.m.id(),
+        builder.m.id(),
+    );
     builder.code(op::BRANCH, &[header]);
     builder.label(header);
-    builder.code(op::LOOP_MERGE, &[merge, cont, value::LOOP_CONTROL_DONT_UNROLL]);
+    builder.code(
+        op::LOOP_MERGE,
+        &[merge, cont, value::LOOP_CONTROL_DONT_UNROLL],
+    );
     builder.code(op::BRANCH, &[body]);
     builder.label(body);
     let running = builder.compute(op::LOAD, boolean, &[lane]);
@@ -1373,7 +1385,7 @@ impl Builder {
         }
         let pointer = self.m.pointer(value::STORAGE_PUSH_CONSTANT, push);
         self.push = self.m.global(pointer, value::STORAGE_PUSH_CONSTANT);
-                }
+    }
 
     /// The vertex shader is a hardware tessellated patch's evaluation stage
     fn tessellated(&self) -> bool {
@@ -1399,9 +1411,18 @@ impl Builder {
                 self.m
                     .decorate(self.position, value::DECORATION_INVARIANT, &[]);
                 if self.capture_position {
-                    self.m.decorate(self.position, value::DECORATION_XFB_BUFFER, &[POSITION_CAPTURE_BUFFER]);
-                    self.m.decorate(self.position, value::DECORATION_XFB_STRIDE, &[POSITION_CAPTURE_STRIDE]);
-                    self.m.decorate(self.position, value::DECORATION_OFFSET, &[0]);
+                    self.m.decorate(
+                        self.position,
+                        value::DECORATION_XFB_BUFFER,
+                        &[POSITION_CAPTURE_BUFFER],
+                    );
+                    self.m.decorate(
+                        self.position,
+                        value::DECORATION_XFB_STRIDE,
+                        &[POSITION_CAPTURE_STRIDE],
+                    );
+                    self.m
+                        .decorate(self.position, value::DECORATION_OFFSET, &[0]);
                 }
                 self.interface.push(self.position);
                 let tessellated = self.tessellated();
@@ -1427,17 +1448,25 @@ impl Builder {
                     // memory exports) see 0
                     let private_int = self.m.pointer(value::STORAGE_PRIVATE, self.int);
                     let zero = self.m.int_constant(0);
-                    self.vertex_index = self.m.global_with(private_int, value::STORAGE_PRIVATE, zero);
+                    self.vertex_index =
+                        self.m
+                            .global_with(private_int, value::STORAGE_PRIVATE, zero);
                     let vec3 = self.m.vector(self.float, 3);
                     let input_vec3 = self.m.pointer(value::STORAGE_INPUT, vec3);
                     self.tess_coord = self.m.global(input_vec3, value::STORAGE_INPUT);
-                    self.m.decorate(self.tess_coord, value::DECORATION_BUILT_IN, &[value::BUILT_IN_TESS_COORD]);
+                    self.m.decorate(
+                        self.tess_coord,
+                        value::DECORATION_BUILT_IN,
+                        &[value::BUILT_IN_TESS_COORD],
+                    );
                     self.interface.push(self.tess_coord);
                     let uint = self.uint;
                     let input_uint = self.m.pointer(value::STORAGE_INPUT, uint);
                     self.patch_cell = self.m.global(input_uint, value::STORAGE_INPUT);
-                    self.m.decorate(self.patch_cell, value::DECORATION_LOCATION, &[0]);
-                    self.m.decorate(self.patch_cell, value::DECORATION_PATCH, &[]);
+                    self.m
+                        .decorate(self.patch_cell, value::DECORATION_LOCATION, &[0]);
+                    self.m
+                        .decorate(self.patch_cell, value::DECORATION_PATCH, &[]);
                     self.interface.push(self.patch_cell);
                 } else {
                     let input_int = self.m.pointer(value::STORAGE_INPUT, self.int);
@@ -1452,7 +1481,6 @@ impl Builder {
                 self.declare_vertex_buffers_and_push();
             }
             Stage::Pixel => {
-
                 let _ = output;
                 self.outputs = vec![None; COLOR_TARGETS as usize];
                 let input = self.m.pointer(value::STORAGE_INPUT, vec4);
@@ -1488,7 +1516,8 @@ impl Builder {
         }
         let id = self.m.id();
         if reuse {
-            self.computed.insert((opcode, result_type, operands.to_vec()), id);
+            self.computed
+                .insert((opcode, result_type, operands.to_vec()), id);
         }
 
         let mut words = vec![result_type, id];
@@ -1563,15 +1592,18 @@ impl Builder {
             let (boolean, float, int) = (self.boolean, self.float, self.int);
             if self.predicate_val != before_pred {
                 let new = self.predicate_val;
-                self.predicate_val = self.compute(op::PHI, boolean, &[new, then_end, before_pred, header]);
+                self.predicate_val =
+                    self.compute(op::PHI, boolean, &[new, then_end, before_pred, header]);
             }
             if self.previous_val != before_prev {
                 let new = self.previous_val;
-                self.previous_val = self.compute(op::PHI, float, &[new, then_end, before_prev, header]);
+                self.previous_val =
+                    self.compute(op::PHI, float, &[new, then_end, before_prev, header]);
             }
             if self.address_val != before_addr {
                 let new = self.address_val;
-                self.address_val = self.compute(op::PHI, int, &[new, then_end, before_addr, header]);
+                self.address_val =
+                    self.compute(op::PHI, int, &[new, then_end, before_addr, header]);
             }
             if self.skip_val != before_skip {
                 let new = self.skip_val;
@@ -1579,7 +1611,8 @@ impl Builder {
             }
             if self.texture_lod_val != before_lod {
                 let new = self.texture_lod_val;
-                self.texture_lod_val = self.compute(op::PHI, float, &[new, then_end, before_lod, header]);
+                self.texture_lod_val =
+                    self.compute(op::PHI, float, &[new, then_end, before_lod, header]);
             }
         }
         Ok(())
@@ -2240,7 +2273,13 @@ impl Builder {
 
     /// Writes scalar `value` (float) into the channels of `mask` of a register or export,
     /// using scalar select + `OpCompositeInsert` for single-channel SSA register writes.
-    fn write_scalar(&mut self, index: u32, mask: u32, export: bool, value: Id) -> Result<(), String> {
+    fn write_scalar(
+        &mut self,
+        index: u32,
+        mask: u32,
+        export: bool,
+        value: Id,
+    ) -> Result<(), String> {
         if mask == 0 {
             return Ok(());
         }
@@ -2310,7 +2349,11 @@ impl Builder {
         if !export && self.loop_depth > 0 && index < REGISTERS {
             self.written_in_loop |= 1u64 << index;
         }
-        let target = if export { self.export_target(index)? } else { self.register_pointer(index) };
+        let target = if export {
+            self.export_target(index)?
+        } else {
+            self.register_pointer(index)
+        };
         let vec4 = self.vec4;
         let merged = if mask == 0xF {
             value
@@ -2597,7 +2640,8 @@ impl Builder {
             || (PREDICATE_PUSH_FIRST..=PREDICATE_PUSH_LAST).contains(&vector_opcode);
         // Read every source first (before either unit writes), using scalar channel reads
         // wherever only 1 channel or scalar operands are needed to avoid 4-wide shuffles.
-        let scalar_is_const = (CONSTANT_SCALAR_FIRST..=CONSTANT_SCALAR_LAST).contains(&scalar_opcode);
+        let scalar_is_const =
+            (CONSTANT_SCALAR_FIRST..=CONSTANT_SCALAR_LAST).contains(&scalar_opcode);
         let scalar_ops = if !scalar_active || scalar_is_const || scalar_opcode == PREDICATE_CLEAR {
             None
         } else {
@@ -2613,9 +2657,21 @@ impl Builder {
             None
         } else if vector_opcode <= 14 && vector_mask.count_ones() == 1 {
             let ch = vector_mask.trailing_zeros();
-            let a = if source_count >= 1 { self.source_channel(alu, 1, ch) } else { 0 };
-            let b = if source_count >= 2 { self.source_channel(alu, 2, ch) } else { 0 };
-            let c = if source_count == 3 { self.source_channel(alu, 3, ch) } else { 0 };
+            let a = if source_count >= 1 {
+                self.source_channel(alu, 1, ch)
+            } else {
+                0
+            };
+            let b = if source_count >= 2 {
+                self.source_channel(alu, 2, ch)
+            } else {
+                0
+            };
+            let c = if source_count == 3 {
+                self.source_channel(alu, 3, ch)
+            } else {
+                0
+            };
             Some((self.vector_operation_scalar(vector_opcode, a, b, c), true))
         } else if vector_opcode == 16 {
             let a = self.source_vec3(alu, 1);
@@ -2635,11 +2691,26 @@ impl Builder {
         } else if (PREDICATE_PUSH_FIRST..=PREDICATE_PUSH_LAST).contains(&vector_opcode) {
             let counter = self.source_channel(alu, 1, 0);
             let cond = self.source_channel(alu, 2, 0);
-            Some((self.vector_predicate_push(vector_opcode, counter, cond), true))
+            Some((
+                self.vector_predicate_push(vector_opcode, counter, cond),
+                true,
+            ))
         } else {
-            let src1 = if source_count >= 1 { Some(self.source(alu, 1)?) } else { None };
-            let src2 = if source_count >= 2 { Some(self.source(alu, 2)?) } else { None };
-            let src3 = if source_count == 3 { Some(self.source(alu, 3)?) } else { None };
+            let src1 = if source_count >= 1 {
+                Some(self.source(alu, 1)?)
+            } else {
+                None
+            };
+            let src2 = if source_count >= 2 {
+                Some(self.source(alu, 2)?)
+            } else {
+                None
+            };
+            let src3 = if source_count == 3 {
+                Some(self.source(alu, 3)?)
+            } else {
+                None
+            };
             self.vector_operation(vector_opcode, src1, src2, src3)?
         };
         let scalar = if !scalar_active {
@@ -3101,7 +3172,7 @@ impl Builder {
                 let val = self.glsl(float, glsl::SQRT, &[a]);
                 let hi = self.fconst(f32::MAX);
                 self.glsl(float, glsl::N_CLAMP, &[val, zero, hi])
-            },
+            }
             48 => self.glsl(float, glsl::SIN, &[a]),
             49 => self.glsl(float, glsl::COS, &[a]),
             // RETAIN_PREV: the operand passes through and PS keeps its value (see `alu`). As
@@ -3301,8 +3372,14 @@ impl Builder {
         let zero = self.m.int_constant(0);
         let (vertices, cache) = (self.vertices, self.vertex_cache);
         let (cache_label, upload_label, merge_label) = (self.m.id(), self.m.id(), self.m.id());
-        self.code(op::SELECTION_MERGE, &[merge_label, value::SELECTION_CONTROL_NONE]);
-        self.code(op::BRANCH_CONDITIONAL, &[in_cache, cache_label, upload_label]);
+        self.code(
+            op::SELECTION_MERGE,
+            &[merge_label, value::SELECTION_CONTROL_NONE],
+        );
+        self.code(
+            op::BRANCH_CONDITIONAL,
+            &[in_cache, cache_label, upload_label],
+        );
         self.label(cache_label);
         let mut cached_all: Vec<[Id; 4]> = Vec::with_capacity(planned.len());
         for &(_, word_count, addresses) in &planned {
@@ -3319,7 +3396,8 @@ impl Builder {
         for &(_, word_count, addresses) in &planned {
             let mut words = [zero_word; 4];
             for k in 0..word_count {
-                let element = self.compute(op::ACCESS_CHAIN, pointer, &[vertices, zero, addresses[k]]);
+                let element =
+                    self.compute(op::ACCESS_CHAIN, pointer, &[vertices, zero, addresses[k]]);
                 words[k] = self.compute(op::LOAD, uint, &[element]);
             }
             uploaded_all.push(words);
@@ -3334,7 +3412,12 @@ impl Builder {
                 words[k] = self.compute(
                     op::PHI,
                     uint,
-                    &[cached_all[idx][k], cache_label, uploaded_all[idx][k], upload_label],
+                    &[
+                        cached_all[idx][k],
+                        cache_label,
+                        uploaded_all[idx][k],
+                        upload_label,
+                    ],
                 );
             }
             fetched_all.push(words);
@@ -3373,8 +3456,8 @@ impl Builder {
                             let raw = fetched_words[index as usize];
                             if half {
                                 // Two half floats per word, component 0 in the low half
-                                let pair = *unpacked_halves[index as usize]
-                                    .get_or_insert_with(|| {
+                                let pair =
+                                    *unpacked_halves[index as usize].get_or_insert_with(|| {
                                         self.glsl(vec2, glsl::UNPACK_HALF_2X16, &[raw])
                                     });
                                 return self.component(pair, offset / 16);
@@ -3681,8 +3764,9 @@ impl Builder {
             let select = swizzle & 7;
             swizzle >>= 3;
             let value = match select {
-                0..=3 => *extracted[select as usize]
-                    .get_or_insert_with(|| self.component(texel, select)),
+                0..=3 => {
+                    *extracted[select as usize].get_or_insert_with(|| self.component(texel, select))
+                }
                 SELECT_ZERO => self.fconst(0.0),
                 SELECT_ONE => self.fconst(1.0),
                 SELECT_KEEP => {
@@ -4072,7 +4156,8 @@ impl Builder {
             }
             Stage::Pixel => {
                 // Debugging (env FREY_PS_SWAP=a,b with FREY_PS_SHOW_HASH): swap two inputs
-                static PS_SWAP: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+                static PS_SWAP: std::sync::OnceLock<Option<(u32, u32)>> =
+                    std::sync::OnceLock::new();
                 let swap = (*PS_SWAP.get_or_init(|| {
                     let text = std::env::var("FREY_PS_SWAP").ok()?;
                     let (a, b) = text.split_once(',')?;
@@ -4113,27 +4198,39 @@ impl Builder {
             None => {
                 let input_vec4 = self.m.pointer(value::STORAGE_INPUT, vec4);
                 let coord = self.m.global(input_vec4, value::STORAGE_INPUT);
-                self.m
-                    .decorate(coord, value::DECORATION_BUILT_IN, &[value::BUILT_IN_FRAG_COORD]);
+                self.m.decorate(
+                    coord,
+                    value::DECORATION_BUILT_IN,
+                    &[value::BUILT_IN_FRAG_COORD],
+                );
                 self.interface.push(coord);
                 coord
             }
         };
         let input_bool = self.m.pointer(value::STORAGE_INPUT, boolean);
         let facing = self.m.global(input_bool, value::STORAGE_INPUT);
-        self.m
-            .decorate(facing, value::DECORATION_BUILT_IN, &[value::BUILT_IN_FRONT_FACING]);
+        self.m.decorate(
+            facing,
+            value::DECORATION_BUILT_IN,
+            &[value::BUILT_IN_FRONT_FACING],
+        );
         self.interface.push(facing);
         self.param_gen_inputs = Some((coord, facing));
     }
 
     fn param_gen_value(&mut self) -> Id {
         let (float, boolean, vec4) = (self.float, self.boolean, self.vec4);
-        let (coord, facing) = self.param_gen_inputs.expect("declared before the entry point");
+        let (coord, facing) = self
+            .param_gen_inputs
+            .expect("declared before the entry point");
         let position = self.compute(op::LOAD, vec4, &[coord]);
         let front = self.compute(op::LOAD, boolean, &[facing]);
         // Vulkan's fragment coordinates are pixel centres at +0.5; Direct3D's at whole numbers
-        let shift = if self.param_gen & PARAM_GEN_OPENGL_CENTER != 0 { 0.0 } else { 0.5 };
+        let shift = if self.param_gen & PARAM_GEN_OPENGL_CENTER != 0 {
+            0.0
+        } else {
+            0.5
+        };
         let shift = self.fconst(shift);
         let x = self.component(position, 0);
         let y = self.component(position, 1);
@@ -4251,7 +4348,8 @@ impl Builder {
         // FREY_VS_TRACE_EXPORTS: only the exports (position, interpolants) of each vertex
         static VS_TRACE_EXPORTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let exports_only = self.stage == Stage::Vertex
-            && *VS_TRACE_EXPORTS.get_or_init(|| std::env::var_os("FREY_VS_TRACE_EXPORTS").is_some());
+            && *VS_TRACE_EXPORTS
+                .get_or_init(|| std::env::var_os("FREY_VS_TRACE_EXPORTS").is_some());
         if exports_only && (fetch || !Alu(slot).export()) {
             return;
         }
@@ -4339,7 +4437,9 @@ impl Builder {
     /// The register (r<n>), constant (c<n>) or interpolant (i<n>) FREY_PS_SHOW names, now
     fn shown_value(&mut self) -> Option<Id> {
         static PS_SHOW: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-        let what = PS_SHOW.get_or_init(|| std::env::var("FREY_PS_SHOW").ok()).as_deref()?;
+        let what = PS_SHOW
+            .get_or_init(|| std::env::var("FREY_PS_SHOW").ok())
+            .as_deref()?;
         let name = what.split_once('.').map_or(what, |(name, _)| name);
         let index = name.get(1..)?.parse::<u32>().ok()?;
         Some(if what.starts_with('c') {
@@ -4359,7 +4459,10 @@ impl Builder {
 
     fn show_register(&mut self) {
         static PS_SHOW: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-        let Some(what) = PS_SHOW.get_or_init(|| std::env::var("FREY_PS_SHOW").ok()).as_deref() else {
+        let Some(what) = PS_SHOW
+            .get_or_init(|| std::env::var("FREY_PS_SHOW").ok())
+            .as_deref()
+        else {
             return;
         };
         if !SHOW_THIS.with(|show| show.get()) {
@@ -4396,7 +4499,8 @@ impl Builder {
         // FREY_PS_SHOW_BITS=1: one component's 32 bits, a byte a channel from the top (exact
         // where the 8-bit target rounds values): bits = round(r·255) << 24 | g … | a
         static PS_SHOW_BITS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *PS_SHOW_BITS.get_or_init(|| std::env::var("FREY_PS_SHOW_BITS").is_ok_and(|v| v == "1")) {
+        if *PS_SHOW_BITS.get_or_init(|| std::env::var("FREY_PS_SHOW_BITS").is_ok_and(|v| v == "1"))
+        {
             let single = self.component(value, component.unwrap_or(0));
             let bits = self.compute(op::BITCAST, uint, &[single]);
             let mask = self.m.uint_constant(0xFF);
@@ -4574,12 +4678,10 @@ impl Builder {
         let is_even = self.compute(op::I_EQUAL, boolean, &[round_mode, mode_2]);
         let mut snapped_xy = [zero; 2];
         let mut in_guard = self.compute(op::LOGICAL_AND, boolean, &[vport_on, w_pos]);
-        for (axis, (scale_full, offset_full, inv_scale)) in [
-            (sx_full, ox_full, inv_sx_abs),
-            (sy_full, oy_full, inv_sy),
-        ]
-        .into_iter()
-        .enumerate()
+        for (axis, (scale_full, offset_full, inv_scale)) in
+            [(sx_full, ox_full, inv_sx_abs), (sy_full, oy_full, inv_sy)]
+                .into_iter()
+                .enumerate()
         {
             let val = self.component(raw, axis as u32);
             let ndc_raw = self.compute(op::F_DIV, float, &[val, safe_w]);
@@ -4704,12 +4806,27 @@ mod tests {
         };
         let translated = translate(&FABLE_DOWNSAMPLE, Stage::Pixel, 0, 0, 0, &with).unwrap();
         validate(&translated.spirv);
-        assert!(declares_built_in(&translated.spirv, value::BUILT_IN_FRAG_COORD));
-        assert!(declares_built_in(&translated.spirv, value::BUILT_IN_FRONT_FACING));
-        let without =
-            translate(&FABLE_DOWNSAMPLE, Stage::Pixel, 0, 0, 0, &ControlConstants::default())
-                .unwrap();
-        assert!(!declares_built_in(&without.spirv, value::BUILT_IN_FRAG_COORD));
+        assert!(declares_built_in(
+            &translated.spirv,
+            value::BUILT_IN_FRAG_COORD
+        ));
+        assert!(declares_built_in(
+            &translated.spirv,
+            value::BUILT_IN_FRONT_FACING
+        ));
+        let without = translate(
+            &FABLE_DOWNSAMPLE,
+            Stage::Pixel,
+            0,
+            0,
+            0,
+            &ControlConstants::default(),
+        )
+        .unwrap();
+        assert!(!declares_built_in(
+            &without.spirv,
+            value::BUILT_IN_FRAG_COORD
+        ));
     }
 
     #[test]
@@ -4751,7 +4868,10 @@ mod tests {
             .windows(4)
             .filter(|w| (w[0] & 0xFFFF) == u32::from(op::LOAD) && (w[0] >> 16) == 4)
             .count();
-        assert!(uniform_loads < 16, "unexpectedly many loads: {uniform_loads}");
+        assert!(
+            uniform_loads < 16,
+            "unexpectedly many loads: {uniform_loads}"
+        );
     }
 
     #[test]
@@ -4776,38 +4896,83 @@ mod tests {
     /// shader is left alone
     #[test]
     fn captured_position_is_a_transform_feedback_output() {
-        let control = ControlConstants { capture_position: true, ..ControlConstants::default() };
+        let control = ControlConstants {
+            capture_position: true,
+            ..ControlConstants::default()
+        };
         let translated = translate(&VERTEX, Stage::Vertex, 0, 0, 0, &control).unwrap();
         validate(&translated.spirv);
         let words = &translated.spirv;
         let has = |opcode: u32, operands: &[u32]| {
             (0..words.len()).any(|i| {
-                words[i] & 0xFFFF == opcode && words.get(i + 1..i + 1 + operands.len()).is_some_and(|w| {
-                    w.iter().zip(operands).all(|(a, b)| b == &u32::MAX || a == b)
-                })
+                words[i] & 0xFFFF == opcode
+                    && words.get(i + 1..i + 1 + operands.len()).is_some_and(|w| {
+                        w.iter()
+                            .zip(operands)
+                            .all(|(a, b)| b == &u32::MAX || a == b)
+                    })
             })
         };
         const OP_CAPABILITY: u32 = 17;
         const OP_EXECUTION_MODE: u32 = 16;
         const OP_DECORATE: u32 = 71;
         assert!(has(OP_CAPABILITY, &[value::CAPABILITY_TRANSFORM_FEEDBACK]));
-        assert!(has(OP_EXECUTION_MODE, &[u32::MAX, value::EXECUTION_MODE_XFB]));
-        assert!(has(OP_DECORATE, &[u32::MAX, value::DECORATION_XFB_BUFFER, POSITION_CAPTURE_BUFFER]));
-        assert!(has(OP_DECORATE, &[u32::MAX, value::DECORATION_XFB_STRIDE, POSITION_CAPTURE_STRIDE]));
-        let plain = translate(&VERTEX, Stage::Vertex, 0, 0, 0, &ControlConstants::default()).unwrap();
-        assert!(!plain.spirv.windows(2).any(|w| w[0] & 0xFFFF == OP_CAPABILITY && w[1] == value::CAPABILITY_TRANSFORM_FEEDBACK));
+        assert!(has(
+            OP_EXECUTION_MODE,
+            &[u32::MAX, value::EXECUTION_MODE_XFB]
+        ));
+        assert!(has(
+            OP_DECORATE,
+            &[
+                u32::MAX,
+                value::DECORATION_XFB_BUFFER,
+                POSITION_CAPTURE_BUFFER
+            ]
+        ));
+        assert!(has(
+            OP_DECORATE,
+            &[
+                u32::MAX,
+                value::DECORATION_XFB_STRIDE,
+                POSITION_CAPTURE_STRIDE
+            ]
+        ));
+        let plain = translate(
+            &VERTEX,
+            Stage::Vertex,
+            0,
+            0,
+            0,
+            &ControlConstants::default(),
+        )
+        .unwrap();
+        assert!(!plain.spirv.windows(2).any(
+            |w| w[0] & 0xFFFF == OP_CAPABILITY && w[1] == value::CAPABILITY_TRANSFORM_FEEDBACK
+        ));
     }
 
     #[test]
     fn hardware_patch_vertex_shader_is_a_valid_evaluation_stage() {
-        let control = ControlConstants { patch: PATCH_ON | PATCH_QUAD | PATCH_HARDWARE, ..ControlConstants::default() };
+        let control = ControlConstants {
+            patch: PATCH_ON | PATCH_QUAD | PATCH_HARDWARE,
+            ..ControlConstants::default()
+        };
         let translated = translate(&VERTEX, Stage::Vertex, 0, 0, 0, &control).unwrap();
         assert!(translated.tessellated);
         // OpEntryPoint TessellationEvaluation
-        assert!(translated.spirv.windows(2).any(|w| (w[0] & 0xFFFF) == 15 && w[1] == value::EXECUTION_MODEL_TESSELLATION_EVALUATION));
+        assert!(translated.spirv.windows(2).any(
+            |w| (w[0] & 0xFFFF) == 15 && w[1] == value::EXECUTION_MODEL_TESSELLATION_EVALUATION
+        ));
         validate(&translated.spirv);
-        let grid = ControlConstants { patch: PATCH_ON | PATCH_QUAD, ..ControlConstants::default() };
-        assert!(!translate(&VERTEX, Stage::Vertex, 0, 0, 0, &grid).unwrap().tessellated);
+        let grid = ControlConstants {
+            patch: PATCH_ON | PATCH_QUAD,
+            ..ControlConstants::default()
+        };
+        assert!(
+            !translate(&VERTEX, Stage::Vertex, 0, 0, 0, &grid)
+                .unwrap()
+                .tessellated
+        );
     }
 
     #[test]
@@ -5023,18 +5188,59 @@ mod constant_run_tests {
 /// side effects, derivatives or cross-invocation operations
 fn reusable(opcode: u16, operands: &[u32]) -> bool {
     match opcode {
-        op::VECTOR_SHUFFLE | op::COMPOSITE_CONSTRUCT | op::COMPOSITE_EXTRACT | op::COMPOSITE_INSERT
-        | op::VECTOR_EXTRACT_DYNAMIC | op::CONVERT_F_TO_U | op::CONVERT_F_TO_S | op::CONVERT_S_TO_F
-        | op::CONVERT_U_TO_F | op::BITCAST | op::S_NEGATE | op::F_NEGATE | op::I_ADD | op::I_SUB
-        | op::I_MUL | op::F_ADD | op::F_SUB | op::F_MUL | op::F_DIV | op::DOT | op::VECTOR_TIMES_SCALAR
-        | op::IS_NAN | op::LOGICAL_NOT_EQUAL | op::LOGICAL_OR | op::LOGICAL_AND | op::LOGICAL_NOT
-        | op::SELECT | op::I_EQUAL | op::I_NOT_EQUAL | op::U_GREATER_THAN | op::S_GREATER_THAN
-        | op::U_GREATER_THAN_EQUAL | op::S_GREATER_THAN_EQUAL | op::U_LESS_THAN | op::S_LESS_THAN
-        | op::U_LESS_THAN_EQUAL | op::S_LESS_THAN_EQUAL | op::F_ORD_EQUAL | op::F_ORD_NOT_EQUAL
-        | op::F_ORD_GREATER_THAN | op::F_ORD_GREATER_THAN_EQUAL | op::F_ORD_LESS_THAN_EQUAL | op::ANY
-        | op::SHIFT_RIGHT_LOGICAL | op::SHIFT_RIGHT_ARITHMETIC | op::SHIFT_LEFT_LOGICAL
-        | op::BITWISE_OR | op::BITWISE_XOR | op::BITWISE_AND | op::NOT | op::BIT_FIELD_INSERT
-        | op::BIT_FIELD_S_EXTRACT | op::BIT_FIELD_U_EXTRACT => true,
+        op::VECTOR_SHUFFLE
+        | op::COMPOSITE_CONSTRUCT
+        | op::COMPOSITE_EXTRACT
+        | op::COMPOSITE_INSERT
+        | op::VECTOR_EXTRACT_DYNAMIC
+        | op::CONVERT_F_TO_U
+        | op::CONVERT_F_TO_S
+        | op::CONVERT_S_TO_F
+        | op::CONVERT_U_TO_F
+        | op::BITCAST
+        | op::S_NEGATE
+        | op::F_NEGATE
+        | op::I_ADD
+        | op::I_SUB
+        | op::I_MUL
+        | op::F_ADD
+        | op::F_SUB
+        | op::F_MUL
+        | op::F_DIV
+        | op::DOT
+        | op::VECTOR_TIMES_SCALAR
+        | op::IS_NAN
+        | op::LOGICAL_NOT_EQUAL
+        | op::LOGICAL_OR
+        | op::LOGICAL_AND
+        | op::LOGICAL_NOT
+        | op::SELECT
+        | op::I_EQUAL
+        | op::I_NOT_EQUAL
+        | op::U_GREATER_THAN
+        | op::S_GREATER_THAN
+        | op::U_GREATER_THAN_EQUAL
+        | op::S_GREATER_THAN_EQUAL
+        | op::U_LESS_THAN
+        | op::S_LESS_THAN
+        | op::U_LESS_THAN_EQUAL
+        | op::S_LESS_THAN_EQUAL
+        | op::F_ORD_EQUAL
+        | op::F_ORD_NOT_EQUAL
+        | op::F_ORD_GREATER_THAN
+        | op::F_ORD_GREATER_THAN_EQUAL
+        | op::F_ORD_LESS_THAN_EQUAL
+        | op::ANY
+        | op::SHIFT_RIGHT_LOGICAL
+        | op::SHIFT_RIGHT_ARITHMETIC
+        | op::SHIFT_LEFT_LOGICAL
+        | op::BITWISE_OR
+        | op::BITWISE_XOR
+        | op::BITWISE_AND
+        | op::NOT
+        | op::BIT_FIELD_INSERT
+        | op::BIT_FIELD_S_EXTRACT
+        | op::BIT_FIELD_U_EXTRACT => true,
         // GLSL.std.450 functions of values only (not Modf/Frexp's out pointers, not the
         // InterpolateAt* reads of an input)
         op::EXT_INST => !matches!(operands.get(1), Some(35 | 51 | 76 | 77 | 78)),
@@ -5048,9 +5254,17 @@ fn removable(opcode: u16, operands: &[u32]) -> bool {
     reusable(opcode, operands)
         || matches!(
             opcode,
-            op::LOAD | op::ACCESS_CHAIN | op::COPY_OBJECT | op::IMAGE | op::IMAGE_QUERY_SIZE_LOD
-                | op::IMAGE_SAMPLE_IMPLICIT_LOD | op::IMAGE_SAMPLE_EXPLICIT_LOD | op::IMAGE_FETCH
-                | op::DPDX | op::DPDY | op::PHI
+            op::LOAD
+                | op::ACCESS_CHAIN
+                | op::COPY_OBJECT
+                | op::IMAGE
+                | op::IMAGE_QUERY_SIZE_LOD
+                | op::IMAGE_SAMPLE_IMPLICIT_LOD
+                | op::IMAGE_SAMPLE_EXPLICIT_LOD
+                | op::IMAGE_FETCH
+                | op::DPDX
+                | op::DPDY
+                | op::PHI
         )
 }
 
@@ -5080,5 +5294,4 @@ fn remove_unused(function: Vec<(u16, Vec<u32>)>) -> Vec<(u16, Vec<u32>)> {
         .zip(keep)
         .filter_map(|(instruction, kept)| kept.then_some(instruction))
         .collect()
-
 }

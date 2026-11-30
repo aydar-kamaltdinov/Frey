@@ -158,28 +158,47 @@ impl Context {
                 &vk::ImageCreateInfo::default()
                     .image_type(vk::ImageType::TYPE_2D)
                     .format(vk::Format::R8G8B8A8_UNORM)
-                    .extent(vk::Extent3D { width: 64, height: 64, depth: 1 })
+                    .extent(vk::Extent3D {
+                        width: 64,
+                        height: 64,
+                        depth: 1,
+                    })
                     .mip_levels(1)
                     .array_layers(1)
                     .samples(vk::SampleCountFlags::TYPE_1)
                     .tiling(vk::ImageTiling::OPTIMAL)
-                    .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC)
+                    .usage(
+                        vk::ImageUsageFlags::SAMPLED
+                            | vk::ImageUsageFlags::TRANSFER_DST
+                            | vk::ImageUsageFlags::TRANSFER_SRC,
+                    )
                     .initial_layout(vk::ImageLayout::UNDEFINED),
                 None,
             );
             if let Ok(probe) = probe {
-                let bits = device.device.get_image_memory_requirements(probe).memory_type_bits;
+                let bits = device
+                    .device
+                    .get_image_memory_requirements(probe)
+                    .memory_type_bits;
                 device.device.destroy_image(probe, None);
-                if let Some(index) = device.memory_type(bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+                if let Some(index) = device.memory_type(bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                {
                     spare.ready.lock().unwrap_or_else(|p| p.into_inner()).1 = Some(index);
                 }
             }
         }
         {
             let (device, spare) = (device.clone(), spare.clone());
-            let _ = std::thread::Builder::new().name("frey-image-memory".into()).spawn(move || spare_blocks(&device, &spare));
+            let _ = std::thread::Builder::new()
+                .name("frey-image-memory".into())
+                .spawn(move || spare_blocks(&device, &spare));
         }
-        Ok(Self { device, pool, image_memory: Default::default(), spare })
+        Ok(Self {
+            device,
+            pool,
+            image_memory: Default::default(),
+            spare,
+        })
     }
 
     pub fn vk(&self) -> &ash::Device {
@@ -188,7 +207,10 @@ impl Context {
 
     /// Device-local memory for `image`, bound: a place in a block, or memory of its own when
     /// large; (memory, offset, bytes, place)
-    fn bind_image(&self, image: vk::Image) -> Result<(vk::DeviceMemory, u64, u64, ImagePlace), vk::Result> {
+    fn bind_image(
+        &self,
+        image: vk::Image,
+    ) -> Result<(vk::DeviceMemory, u64, u64, ImagePlace), vk::Result> {
         // SAFETY: requirements of our image
         let requirements = unsafe { self.vk().get_image_memory_requirements(image) };
         if requirements.size > IMAGE_PLACE_LIMIT {
@@ -202,14 +224,18 @@ impl Context {
         }
         let index = self
             .device
-            .memory_type(requirements.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            .memory_type(
+                requirements.memory_type_bits,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
             .ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
         let mut images = self.image_memory.lock().unwrap_or_else(|p| p.into_inner());
         let blocks = images.blocks.entry(index).or_default();
-        let found = blocks
-            .iter_mut()
-            .enumerate()
-            .find_map(|(n, block)| block.take(requirements.size, requirements.alignment).map(|offset| (n, offset)));
+        let found = blocks.iter_mut().enumerate().find_map(|(n, block)| {
+            block
+                .take(requirements.size, requirements.alignment)
+                .map(|offset| (n, offset))
+        });
         let (n, offset) = match found {
             Some(found) => found,
             None => {
@@ -220,15 +246,24 @@ impl Context {
                     }
                     None => {
                         let began = now();
-                        let block_requirements = vk::MemoryRequirements { size: IMAGE_BLOCK_BYTES, ..requirements };
-                        let memory = self.allocate(block_requirements, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+                        let block_requirements = vk::MemoryRequirements {
+                            size: IMAGE_BLOCK_BYTES,
+                            ..requirements
+                        };
+                        let memory = self
+                            .allocate(block_requirements, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
                         cost(2, 1);
                         cost(3, began.elapsed().as_nanos() as u64);
                         memory
                     }
                 };
-                let mut block = ImageBlock { memory, free: std::collections::BTreeMap::from([(0, IMAGE_BLOCK_BYTES)]) };
-                let offset = block.take(requirements.size, requirements.alignment).expect("a new block holds it");
+                let mut block = ImageBlock {
+                    memory,
+                    free: std::collections::BTreeMap::from([(0, IMAGE_BLOCK_BYTES)]),
+                };
+                let offset = block
+                    .take(requirements.size, requirements.alignment)
+                    .expect("a new block holds it");
                 blocks.push(block);
                 (blocks.len() - 1, offset)
             }
@@ -243,7 +278,11 @@ impl Context {
     fn take_spare(&self, index: u32) -> Option<vk::DeviceMemory> {
         let mut ready = self.spare.ready.lock().unwrap_or_else(|p| p.into_inner());
         ready.1 = Some(index);
-        let taken = ready.0.iter().position(|&(i, _)| i == index).map(|at| ready.0.swap_remove(at).1);
+        let taken = ready
+            .0
+            .iter()
+            .position(|&(i, _)| i == index)
+            .map(|at| ready.0.swap_remove(at).1);
         drop(ready);
         self.spare.changed.notify_all();
         taken
@@ -369,7 +408,15 @@ impl Context {
         aspect: vk::ImageAspectFlags,
         levels: u32,
     ) -> Result<Image, vk::Result> {
-        self.image_levels_mapped(width, height, format, usage, aspect, levels, vk::ComponentMapping::default())
+        self.image_levels_mapped(
+            width,
+            height,
+            format,
+            usage,
+            aspect,
+            levels,
+            vk::ComponentMapping::default(),
+        )
     }
 
     /// A 2D multisampled image (1 mip level), for hardware MSAA color and depth targets.
@@ -664,7 +711,11 @@ impl Context {
         match image.place {
             Some((index, n)) => {
                 let mut images = self.image_memory.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(block) = images.blocks.get_mut(&index).and_then(|blocks| blocks.get_mut(n)) {
+                if let Some(block) = images
+                    .blocks
+                    .get_mut(&index)
+                    .and_then(|blocks| blocks.get_mut(n))
+                {
                     block.give_back(image.memory_offset, image.memory_size);
                 }
             }
@@ -962,7 +1013,10 @@ pub fn image_barrier(
     // resolves a frame (1.6 ms of 15.9 between its passes)
     let (src_stage, src_access) = match layout_scope(from) {
         Some((stages, _, writes)) => (stages, writes),
-        None => (vk::PipelineStageFlags2::ALL_COMMANDS, vk::AccessFlags2::MEMORY_WRITE),
+        None => (
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::MEMORY_WRITE,
+        ),
     };
     let (dst_stage, dst_access) = match layout_scope(to) {
         Some((stages, reads, writes)) => (stages, reads | writes),
@@ -993,7 +1047,8 @@ pub fn image_barrier(
 /// What making images cost on the calling thread (ns, counts), for the report: creating the
 /// image, binding memory (of it: blocks allocated there because no spare was ready, and their
 /// time), creating the view, images made, spare blocks taken
-pub static IMAGE_COSTS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+pub static IMAGE_COSTS: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 fn cost(index: usize, nanos: u64) {
     IMAGE_COSTS[index].fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
@@ -1005,7 +1060,10 @@ fn now() -> std::time::Instant {
 
 /// The image costs as a report line
 pub fn image_costs_report() -> String {
-    let v: Vec<u64> = IMAGE_COSTS.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    let v: Vec<u64> = IMAGE_COSTS
+        .iter()
+        .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        .collect();
     format!(
         "\n  images made: {} (create {:.1} ms, bind memory {:.1} ms of which {} blocks allocated in place {:.1} ms, views {:.1} ms; {} spare blocks taken; large images with memory of their own {} in {:.1} ms)",
         v[4], v[0] as f64 / 1e6, v[1] as f64 / 1e6, v[2], v[3] as f64 / 1e6, v[5] as f64 / 1e6, v[6], v[7] >> 32, (v[7] & 0xFFFF_FFFF) as f64 / 1e3
@@ -1033,7 +1091,9 @@ fn spare_blocks(device: &Device, spare: &SpareBlocks) {
         // SAFETY: a plain allocation of a valid type
         let memory = unsafe {
             device.device.allocate_memory(
-                &vk::MemoryAllocateInfo::default().allocation_size(IMAGE_BLOCK_BYTES).memory_type_index(index),
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(IMAGE_BLOCK_BYTES)
+                    .memory_type_index(index),
                 None,
             )
         };

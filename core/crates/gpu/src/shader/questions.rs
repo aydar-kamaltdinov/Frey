@@ -27,7 +27,8 @@ const ARBITRARY_FILTER_PLAIN: [u32; 2] = [0, 7];
 
 /// Bit positions inside an instruction's 96 bits
 const ALU_LOW_PRECISION: u32 = 7;
-const ALU_SOURCE_REGISTER_BYTES: [(u32, u32); 3] = [(64 + 16, 64 + 31), (64 + 8, 64 + 30), (64, 64 + 29)];
+const ALU_SOURCE_REGISTER_BYTES: [(u32, u32); 3] =
+    [(64 + 16, 64 + 31), (64 + 8, 64 + 30), (64, 64 + 29)];
 const REGISTER_SELECT_IN_BYTE: u32 = 6;
 const FETCH_SOURCE_RELATIVE: u32 = 11;
 const FETCH_DEST_RELATIVE: u32 = 18;
@@ -37,11 +38,12 @@ const TEXTURE_REGISTER_LOD_HIGH: u32 = 32 + 30;
 /// The questions an ALU instruction raises. `source_count`: operands of its vector operation.
 pub fn alu(alu: Alu, source_count: u32, mut ask: impl FnMut(&'static str)) {
     let scalar = alu.scalar_opcode();
-    let scalar_active =
-        scalar != SCALAR_NONE && !(scalar == SCALAR_RETAIN_PREVIOUS && alu.scalar_write_mask() == 0);
+    let scalar_active = scalar != SCALAR_NONE
+        && !(scalar == SCALAR_RETAIN_PREVIOUS && alu.scalar_write_mask() == 0);
     let constant_scalar = (CONSTANT_SCALAR_FIRST..=CONSTANT_SCALAR_LAST).contains(&scalar);
     // Operands the instruction reads: the vector operation's, and source 3 for the scalar one
-    let read = |number: u32| number <= source_count || (number == 3 && scalar_active && !constant_scalar);
+    let read =
+        |number: u32| number <= source_count || (number == 3 && scalar_active && !constant_scalar);
     for (number, &(register_byte, select_bit)) in (1..).zip(&ALU_SOURCE_REGISTER_BYTES) {
         let temporary = alu.0.bit(select_bit);
         if read(number) && temporary && alu.0.bit(register_byte + REGISTER_SELECT_IN_BYTE) {
@@ -126,6 +128,8 @@ pub fn control_flow(clause: Cf, mut ask: impl FnMut(&'static str)) {
             | CfOpcode::LoopEnd
     );
     if addressed && clause.absolute_address() {
-        ask("open question: control flow clause with address_mode = 1 (addresses read as absolute)");
+        ask(
+            "open question: control flow clause with address_mode = 1 (addresses read as absolute)",
+        );
     }
 }

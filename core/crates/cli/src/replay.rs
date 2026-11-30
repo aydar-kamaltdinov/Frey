@@ -46,6 +46,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // One recorded frame must give the same picture every run: no draw is left out while its
+    // pipeline compiles (which draws were depended on the pipeline threads' timing)
+    renderer.wait_for_pipelines();
     let frames_dir = std::env::var("FREY_REPLAY_FRAMES").ok();
     if let Some(directory) = &frames_dir {
         let _ = std::fs::create_dir_all(directory);
@@ -119,11 +122,13 @@ fn main() -> ExitCode {
                                 .chunks(3)
                                 .enumerate()
                                 .map(|(i, c)| {
-                                    let words: Vec<String> = c.iter().map(|w| format!("{w:08x}")).collect();
+                                    let words: Vec<String> =
+                                        c.iter().map(|w| format!("{w:08x}")).collect();
                                     format!("{i:3x}: {}\n", words.join(" "))
                                 })
                                 .collect();
-                            let text = format!("{}\n-- raw slots\n{raw}", disassemble(words, stage));
+                            let text =
+                                format!("{}\n-- raw slots\n{raw}", disassemble(words, stage));
                             let _ = std::fs::write(&path, text);
                         }
                     }
@@ -159,7 +164,8 @@ fn main() -> ExitCode {
                     // (`=<frame>`: that frame only)
                     let resolves = std::env::var("FREY_REPLAY_RESOLVES").ok();
                     if resolves.as_deref().is_some_and(|v| {
-                        v.parse::<u64>().map_or(true, |frame| frame == frames as u64)
+                        v.parse::<u64>()
+                            .map_or(true, |frame| frame == frames as u64)
                     }) {
                         // FREY_REPLAY_ALPHA: alpha kept (passes that write only alpha)
                         let keep_alpha = std::env::var("FREY_REPLAY_ALPHA").is_ok();

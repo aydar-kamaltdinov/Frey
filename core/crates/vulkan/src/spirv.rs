@@ -356,7 +356,6 @@ impl Module {
         id
     }
 
-
     /// The constant true or false, made once each.
     pub fn bool_constant(&mut self, value: bool) -> Id {
         let boolean = self.boolean();
@@ -434,7 +433,8 @@ impl Module {
     pub fn structure(&mut self, members: &[Id]) -> Id {
         let id = self.id();
         let count = 2 + members.len() as u32;
-        self.globals.push((count << 16) | u32::from(op::TYPE_STRUCT));
+        self.globals
+            .push((count << 16) | u32::from(op::TYPE_STRUCT));
         self.globals.push(id);
         self.globals.extend_from_slice(members);
         id
@@ -496,7 +496,8 @@ impl Module {
         }
         let id = self.id();
         let count = 3 + constituents.len() as u32;
-        self.globals.push((count << 16) | u32::from(op::CONSTANT_COMPOSITE));
+        self.globals
+            .push((count << 16) | u32::from(op::CONSTANT_COMPOSITE));
         self.globals.push(type_id);
         self.globals.push(id);
         self.globals.extend_from_slice(constituents);
@@ -531,12 +532,20 @@ impl Module {
 
     /// Declares transform feedback (positions captured for `EVENT_WRITE_EXT`, `extents`)
     pub fn enable_transform_feedback(&mut self) {
-        instruction(&mut self.capabilities, op::CAPABILITY, &[value::CAPABILITY_TRANSFORM_FEEDBACK]);
+        instruction(
+            &mut self.capabilities,
+            op::CAPABILITY,
+            &[value::CAPABILITY_TRANSFORM_FEEDBACK],
+        );
     }
 
     /// Declares tessellation stages (an evaluation shader)
     pub fn enable_tessellation(&mut self) {
-        instruction(&mut self.capabilities, op::CAPABILITY, &[value::CAPABILITY_TESSELLATION]);
+        instruction(
+            &mut self.capabilities,
+            op::CAPABILITY,
+            &[value::CAPABILITY_TESSELLATION],
+        );
     }
 
     /// Declares the quad group operations (SPIR-V 1.3).
@@ -556,7 +565,8 @@ impl Module {
     #[inline]
     pub fn decorate(&mut self, target: Id, decoration: u32, operands: &[u32]) {
         let count = 3 + operands.len() as u32;
-        self.annotations.push((count << 16) | u32::from(op::DECORATE));
+        self.annotations
+            .push((count << 16) | u32::from(op::DECORATE));
         self.annotations.push(target);
         self.annotations.push(decoration);
         self.annotations.extend_from_slice(operands);
@@ -565,7 +575,8 @@ impl Module {
     #[inline]
     pub fn member_decorate(&mut self, target: Id, member: u32, decoration: u32, operands: &[u32]) {
         let count = 4 + operands.len() as u32;
-        self.annotations.push((count << 16) | u32::from(op::MEMBER_DECORATE));
+        self.annotations
+            .push((count << 16) | u32::from(op::MEMBER_DECORATE));
         self.annotations.push(target);
         self.annotations.push(member);
         self.annotations.push(decoration);
@@ -582,7 +593,11 @@ impl Module {
     /// A global variable of pointer type `pointer` in `storage` starting as `initializer`
     pub fn global_with(&mut self, pointer: Id, storage: u32, initializer: Id) -> Id {
         let id = self.id();
-        instruction(&mut self.globals, op::VARIABLE, &[pointer, id, storage, initializer]);
+        instruction(
+            &mut self.globals,
+            op::VARIABLE,
+            &[pointer, id, storage, initializer],
+        );
         id
     }
 
@@ -594,7 +609,8 @@ impl Module {
         let id = self.id();
         let name = string_words("GLSL.std.450");
         let count = 2 + name.len() as u32;
-        self.imports.push((count << 16) | u32::from(op::EXT_INST_IMPORT));
+        self.imports
+            .push((count << 16) | u32::from(op::EXT_INST_IMPORT));
         self.imports.push(id);
         self.imports.extend_from_slice(&name);
         self.glsl = Some(id);
@@ -604,7 +620,8 @@ impl Module {
     pub fn entry_point(&mut self, model: u32, function: Id, name: &str, interface: &[Id]) {
         let name = string_words(name);
         let count = 3 + (name.len() + interface.len()) as u32;
-        self.entry_points.push((count << 16) | u32::from(op::ENTRY_POINT));
+        self.entry_points
+            .push((count << 16) | u32::from(op::ENTRY_POINT));
         self.entry_points.push(model);
         self.entry_points.push(function);
         self.entry_points.extend_from_slice(&name);

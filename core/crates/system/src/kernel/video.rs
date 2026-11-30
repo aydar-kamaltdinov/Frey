@@ -65,3 +65,14 @@ pub fn initialize_display_registers(registers: &mut frey_gpu::registers::Registe
 /// setup for 3, 4, 6 and 8, so those are the digital/HD packs; 6 is taken for our HDMI-like
 /// output. Approximation: no source we hold names the values.
 pub const AV_PACK: u32 = 6;
+
+/// XGetVideoCapabilities: extra output abilities as flags. DOOM 3 BFG (821EAB00) prints
+/// "XC_VIDEO_STEREOSCOPIC_3D_ENABLED" for bit 0 and "XC_VIDEO_STEREOSCOPIC_3D_720P_60HZ" for
+/// bit 4, then turns stereo rendering on when both are set. No stereo 3D display is modelled,
+/// so no bit is set (other bits are not named by a source we hold).
+pub const VIDEO_CAPABILITIES: u32 = 0;
+
+/// XGetDisplaySize: the low 16 bits are the screen size; 0 = not known. DOOM 3 BFG (821EABBC)
+/// takes 0 as "use 100 cm screen width", otherwise derives the width from the value as a
+/// 16:9 diagonal. The display has no physical size here, so 0 is reported.
+pub const DISPLAY_SIZE: u32 = 0;

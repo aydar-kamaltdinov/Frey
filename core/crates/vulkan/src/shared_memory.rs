@@ -47,9 +47,9 @@ impl<'a> SharedMemory<'a> {
         let wanted = vk::MemoryPropertyFlags::HOST_VISIBLE
             | vk::MemoryPropertyFlags::HOST_COHERENT
             | vk::MemoryPropertyFlags::HOST_CACHED;
-        let memory_type = device
-            .memory_type(bits, wanted)
-            .ok_or_else(|| "no host-visible, coherent, cached memory type for buffers".to_string())?;
+        let memory_type = device.memory_type(bits, wanted).ok_or_else(|| {
+            "no host-visible, coherent, cached memory type for buffers".to_string()
+        })?;
         let shared = Self {
             device,
             map_memory2,
@@ -172,7 +172,8 @@ impl<'a> SharedMemory<'a> {
             let words = 16384 / 4;
             let value = |offset: u64| 0xa500_0000u32 ^ (offset / 4) as u32;
             // SAFETY: inside the placed 4 MiB mapping
-            let all = unsafe { std::slice::from_raw_parts_mut(host as *mut u32, (BYTES / 4) as usize) };
+            let all =
+                unsafe { std::slice::from_raw_parts_mut(host as *mut u32, (BYTES / 4) as usize) };
             let from = (3 << 20) / 4;
             for i in 0..words {
                 all[from + i] = value((3 << 20) | (4 * i as u64));
@@ -212,7 +213,9 @@ impl<'a> SharedMemory<'a> {
                     &[],
                     &[],
                 );
-                device.end_command_buffer(command).map_err(|e| format!("{e:?}"))?;
+                device
+                    .end_command_buffer(command)
+                    .map_err(|e| format!("{e:?}"))?;
                 let fence = device
                     .create_fence(&vk::FenceCreateInfo::default(), None)
                     .map_err(|e| format!("{e:?}"))?;

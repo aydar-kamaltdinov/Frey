@@ -41,8 +41,10 @@ pub(crate) fn cell(patch: u32, segments: u32) -> u32 {
 }
 
 fn module(device: &ash::Device, bytes: &[u8]) -> Result<vk::ShaderModule, vk::Result> {
-    let code: Vec<u32> =
-        bytes.chunks_exact(4).map(|chunk| u32::from_le_bytes(chunk.try_into().expect("4 bytes"))).collect();
+    let code: Vec<u32> = bytes
+        .chunks_exact(4)
+        .map(|chunk| u32::from_le_bytes(chunk.try_into().expect("4 bytes")))
+        .collect();
     // SAFETY: validated SPIR-V (`tessellation/build.sh`); destroyed in `destroy`
     unsafe { device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }
 }

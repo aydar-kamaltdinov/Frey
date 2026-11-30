@@ -286,7 +286,8 @@ impl BudgetPoint {
         let mut host = std::collections::BTreeMap::new();
         // Clock ticks of each host thread (utime + stime, fields 14 and 15 of stat), summed
         // by name (frey-cpu-0 .. frey-gpu, frey-record ...)
-        let tick_nanos = 1_000_000_000 / (unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64);
+        let tick_nanos =
+            1_000_000_000 / (unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64);
         if let Ok(tasks) = std::fs::read_dir("/proc/self/task") {
             for task in tasks.flatten() {
                 let path = task.path();
@@ -301,9 +302,15 @@ impl BudgetPoint {
                     continue;
                 };
                 let fields: Vec<&str> = rest.split_whitespace().collect();
-                let ticks = |i: usize| fields.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                let ticks = |i: usize| {
+                    fields
+                        .get(i)
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0)
+                };
                 // rest starts at field 3 (state): utime is field 14, stime 15
-                *host.entry(comm.trim().to_string()).or_default() += (ticks(11) + ticks(12)) * tick_nanos;
+                *host.entry(comm.trim().to_string()).or_default() +=
+                    (ticks(11) + ticks(12)) * tick_nanos;
             }
         }
         let guest = system
@@ -388,7 +395,10 @@ impl Shots {
                 .host
                 .iter()
                 .map(|(name, &nanos)| {
-                    (name.clone(), per_frame(nanos.saturating_sub(last.host.get(name).copied().unwrap_or(0))))
+                    (
+                        name.clone(),
+                        per_frame(nanos.saturating_sub(last.host.get(name).copied().unwrap_or(0))),
+                    )
                 })
                 .filter(|(_, ms)| *ms >= 0.1)
                 .collect();
@@ -401,9 +411,17 @@ impl Shots {
                 .guest
                 .iter()
                 .map(|(&t, &(nanos, instructions))| {
-                    let (before_nanos, before_instructions) = last.guest.get(&t).copied().unwrap_or((0, 0));
-                    let (nanos, instructions) = (nanos.saturating_sub(before_nanos), instructions.saturating_sub(before_instructions));
-                    let ns = if instructions > 0 { nanos as f64 / instructions as f64 } else { 0.0 };
+                    let (before_nanos, before_instructions) =
+                        last.guest.get(&t).copied().unwrap_or((0, 0));
+                    let (nanos, instructions) = (
+                        nanos.saturating_sub(before_nanos),
+                        instructions.saturating_sub(before_instructions),
+                    );
+                    let ns = if instructions > 0 {
+                        nanos as f64 / instructions as f64
+                    } else {
+                        0.0
+                    };
                     (t, per_frame(nanos), instructions as f64 / frames / 1e6, ns)
                 })
                 .filter(|(_, ms, _, _)| *ms >= 0.1)
@@ -414,7 +432,10 @@ impl Shots {
                 .take(10)
                 .map(|(t, ms, mi, ns)| format!("t{t} {ms:.1} ({mi:.2} M instr, {ns:.2} ns each)"))
                 .collect();
-            println!("  guest threads, host ms a frame running them: {}", listed.join(", "));
+            println!(
+                "  guest threads, host ms a frame running them: {}",
+                listed.join(", ")
+            );
         }
         self.last = Some(now);
     }
@@ -1062,7 +1083,10 @@ fn run(arguments: &[String]) -> Result<()> {
         println!("  {}", renderer.report());
     } else {
         // The GPU thread holds the renderer: its report as last published (every few frames)
-        println!("  renderer report as last published: {}", frey_vulkan::stall::published_report());
+        println!(
+            "  renderer report as last published: {}",
+            frey_vulkan::stall::published_report()
+        );
     }
     if let Some(thread) = &system.kernel.graphics.gpu_thread {
         for line in thread.time_report() {
@@ -1406,7 +1430,11 @@ impl SecondLines {
         Self {
             heat: frey_system::device_heat::DeviceHeat::find(),
             started: now,
-            last: (now, system.kernel.graphics.frames(), system.graphics_busy_nanos()),
+            last: (
+                now,
+                system.kernel.graphics.frames(),
+                system.graphics_busy_nanos(),
+            ),
         }
     }
 
@@ -1415,7 +1443,10 @@ impl SecondLines {
         if window < 1.0 {
             return;
         }
-        let (frames, busy) = (system.kernel.graphics.frames(), system.graphics_busy_nanos());
+        let (frames, busy) = (
+            system.kernel.graphics.frames(),
+            system.graphics_busy_nanos(),
+        );
         let (paced, longest, late) = frey_gpu::command_processor::frame_gaps::take();
         let frame_count = (frames - self.last.1).max(1) as f64;
         eprintln!(

@@ -77,7 +77,8 @@ impl Layout {
         let block = self.block_bytes();
         (
             self.base,
-            self.base.wrapping_add(self.height.div_ceil(self.block_rows()) * block),
+            self.base
+                .wrapping_add(self.height.div_ceil(self.block_rows()) * block),
         )
     }
 
@@ -188,7 +189,11 @@ pub(crate) fn overlap(a: (u32, u32), b: (u32, u32)) -> Option<(u32, u32)> {
 /// What a write of `written` (a range of the writer's row line) makes stale in another
 /// output: exactly those rows when both are the same rows, else every block of the other's
 /// that shares memory with the blocks written (rows within a block interleave in memory)
-pub(crate) fn stale_after(writer: &Layout, written: (u32, u32), other: &Layout) -> Option<(u32, u32)> {
+pub(crate) fn stale_after(
+    writer: &Layout,
+    written: (u32, u32),
+    other: &Layout,
+) -> Option<(u32, u32)> {
     if writer.same_rows(other) {
         return overlap(other.line(), written);
     }
@@ -266,8 +271,21 @@ mod tests {
             texel_bytes: 2,
             ..layout(0x1000_0000, 1056, 600)
         };
-        assert_eq!(narrow.place(&Layout { base: 0x1000_0000 + 1056 * 32 * 2, ..narrow }), None);
-        assert_eq!(narrow.place(&Layout { base: 0x1000_0000 + 1056 * 64 * 2, height: 64, ..narrow }), Some(64));
+        assert_eq!(
+            narrow.place(&Layout {
+                base: 0x1000_0000 + 1056 * 32 * 2,
+                ..narrow
+            }),
+            None
+        );
+        assert_eq!(
+            narrow.place(&Layout {
+                base: 0x1000_0000 + 1056 * 64 * 2,
+                height: 64,
+                ..narrow
+            }),
+            Some(64)
+        );
     }
 
     #[test]
@@ -281,7 +299,10 @@ mod tests {
             Some(224)
         );
         let scene = layout(0x1000_0000, 1280, 720);
-        assert_eq!(scene.place(&layout(0x1000_0000 + 480 * 1280 * 4, 1280, 720)), None);
+        assert_eq!(
+            scene.place(&layout(0x1000_0000 + 480 * 1280 * 4, 1280, 720)),
+            None
+        );
     }
 
     #[test]
@@ -291,7 +312,10 @@ mod tests {
         let earlier = layout(0x0677_9000, 1056, 448);
         let later = layout(0x0677_9000, 1056, 672);
         let written = later.rows(0, 152);
-        assert_eq!(stale_after(&later, written, &earlier), Some(earlier.rows(0, 152)));
+        assert_eq!(
+            stale_after(&later, written, &earlier),
+            Some(earlier.rows(0, 152))
+        );
     }
 
     #[test]
@@ -304,7 +328,11 @@ mod tests {
         assert_eq!(stale, output.rows(0, 64));
         // Far away: nothing
         assert_eq!(
-            stale_after(&layout(0x2000_0000, 1024, 64), (0x2000_0000, 0x2000_1000), &output),
+            stale_after(
+                &layout(0x2000_0000, 1024, 64),
+                (0x2000_0000, 0x2000_1000),
+                &output
+            ),
             None
         );
     }

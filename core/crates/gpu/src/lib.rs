@@ -14,7 +14,6 @@
 //! `adreno-common.xml`, `adreno-pm4.xml`, MIT): Adreno 2xx descends from Xenos. Behaviour of the
 //! ring buffer follows the homebrew drivers libxenon and gpu-005 (Free60).
 
-mod shader_early;
 pub mod bus;
 pub mod command_processor;
 pub mod compressed;
@@ -26,5 +25,6 @@ pub mod registers;
 pub mod renderer;
 pub mod replay;
 pub mod shader;
+mod shader_early;
 pub mod texture;
 pub mod tiling;

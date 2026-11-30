@@ -261,14 +261,21 @@ impl Device {
             // each shader compiles on its own when it comes and draws link pairs in a moment
             // (`pipeline_library`). Off with FREY_NO_PIPELINE_LIBRARY=1
             let pipeline_library = std::env::var_os("FREY_NO_PIPELINE_LIBRARY").is_none()
-                && has_extension(&device_extensions, ash::ext::graphics_pipeline_library::NAME)
+                && has_extension(
+                    &device_extensions,
+                    ash::ext::graphics_pipeline_library::NAME,
+                )
                 && has_extension(&device_extensions, ash::khr::pipeline_library::NAME)
                 && {
-                    let mut library = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default();
-                    let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut library);
+                    let mut library =
+                        vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default();
+                    let mut features2 =
+                        vk::PhysicalDeviceFeatures2::default().push_next(&mut library);
                     instance.get_physical_device_features2(physical, &mut features2);
-                    let mut library_properties = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
-                    let mut properties2 = vk::PhysicalDeviceProperties2::default().push_next(&mut library_properties);
+                    let mut library_properties =
+                        vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
+                    let mut properties2 =
+                        vk::PhysicalDeviceProperties2::default().push_next(&mut library_properties);
                     instance.get_physical_device_properties2(physical, &mut properties2);
                     library.graphics_pipeline_library == vk::TRUE
                         && library_properties.graphics_pipeline_library_fast_linking == vk::TRUE
@@ -277,7 +284,14 @@ impl Device {
                 device_extension_names.push(ash::khr::pipeline_library::NAME.as_ptr());
                 device_extension_names.push(ash::ext::graphics_pipeline_library::NAME.as_ptr());
             }
-            eprintln!("graphics pipeline libraries: {}", if pipeline_library { "on (fast linking)" } else { "off" });
+            eprintln!(
+                "graphics pipeline libraries: {}",
+                if pipeline_library {
+                    "on (fast linking)"
+                } else {
+                    "off"
+                }
+            );
             let supported = instance.get_physical_device_features(physical);
             // VK_EXT_extended_dynamic_state3 (Turnip): dynamic blend/write-mask, alpha-to-coverage,
             // and depth clamp. Opt-out via FREY_NO_DYNAMIC_EDS3=1 (all) or FREY_NO_DYNAMIC_BLEND=1
@@ -297,7 +311,12 @@ impl Device {
                     eds3.extended_dynamic_state3_alpha_to_coverage_enable == vk::TRUE;
                 let depth_clamp = supported.depth_clamp != 0
                     && eds3.extended_dynamic_state3_depth_clamp_enable == vk::TRUE;
-                crate::dynamic_state::Eds3Caps { blend, alpha_to_coverage, depth_clamp, unused_attachments: false }
+                crate::dynamic_state::Eds3Caps {
+                    blend,
+                    alpha_to_coverage,
+                    depth_clamp,
+                    unused_attachments: false,
+                }
             } else {
                 crate::dynamic_state::Eds3Caps::default()
             };
@@ -308,15 +327,21 @@ impl Device {
             // writing some of its targets (`Eds3Caps::unused_attachments`). Opt-out via
             // FREY_NO_UNUSED_ATTACHMENTS=1
             eds3_caps.unused_attachments = std::env::var_os("FREY_NO_UNUSED_ATTACHMENTS").is_none()
-                && has_extension(&device_extensions, ash::ext::dynamic_rendering_unused_attachments::NAME)
+                && has_extension(
+                    &device_extensions,
+                    ash::ext::dynamic_rendering_unused_attachments::NAME,
+                )
                 && {
-                    let mut unused = vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT::default();
-                    let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut unused);
+                    let mut unused =
+                        vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT::default();
+                    let mut features2 =
+                        vk::PhysicalDeviceFeatures2::default().push_next(&mut unused);
                     instance.get_physical_device_features2(physical, &mut features2);
                     unused.dynamic_rendering_unused_attachments == vk::TRUE
                 };
             if eds3_caps.unused_attachments {
-                device_extension_names.push(ash::ext::dynamic_rendering_unused_attachments::NAME.as_ptr());
+                device_extension_names
+                    .push(ash::ext::dynamic_rendering_unused_attachments::NAME.as_ptr());
             }
             let transform_feedback = std::env::var("FREY_EXTENTS_CAPTURE").is_ok_and(|v| v == "1")
                 && has_extension(&device_extensions, ash::ext::transform_feedback::NAME)
@@ -325,7 +350,8 @@ impl Device {
                     let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut xfb);
                     instance.get_physical_device_features2(physical, &mut features2);
                     let mut xfb_props = vk::PhysicalDeviceTransformFeedbackPropertiesEXT::default();
-                    let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut xfb_props);
+                    let mut props2 =
+                        vk::PhysicalDeviceProperties2::default().push_next(&mut xfb_props);
                     instance.get_physical_device_properties2(physical, &mut props2);
                     xfb.transform_feedback == vk::TRUE
                         && xfb_props.max_transform_feedback_buffers >= 1
@@ -337,15 +363,26 @@ impl Device {
             if transform_feedback {
                 device_extension_names.push(ash::ext::transform_feedback::NAME.as_ptr());
             }
-            eprintln!("transform feedback: {}", if transform_feedback { "on" } else { "off" });
-            eprintln!("unused attachments: {}", if eds3_caps.unused_attachments { "on" } else { "off" });
+            eprintln!(
+                "transform feedback: {}",
+                if transform_feedback { "on" } else { "off" }
+            );
+            eprintln!(
+                "unused attachments: {}",
+                if eds3_caps.unused_attachments {
+                    "on"
+                } else {
+                    "off"
+                }
+            );
             eprintln!(
                 "extended dynamic state 3: blend={} alpha_to_coverage={} depth_clamp={}",
                 eds3_caps.blend, eds3_caps.alpha_to_coverage, eds3_caps.depth_clamp
             );
             // VK_EXT_robustness2 (Turnip): out-of-bounds buffer/image reads return zero (matching
             // Xenos hardware). Opt-out via FREY_NO_ROBUSTNESS2=1.
-            let (robust_buffer2, robust_image2) = if std::env::var_os("FREY_NO_ROBUSTNESS2").is_none()
+            let (robust_buffer2, robust_image2) = if std::env::var_os("FREY_NO_ROBUSTNESS2")
+                .is_none()
                 && has_extension(&device_extensions, ash::ext::robustness2::NAME)
             {
                 let mut rob2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
@@ -361,7 +398,10 @@ impl Device {
             if robust_buffer2 || robust_image2 {
                 device_extension_names.push(ash::ext::robustness2::NAME.as_ptr());
             }
-            eprintln!("robustness2: buffer={} image={}", robust_buffer2, robust_image2);
+            eprintln!(
+                "robustness2: buffer={} image={}",
+                robust_buffer2, robust_image2
+            );
             // VK_EXT_map_memory_placed (Turnip): placed host-cached Vulkan memory (`shared_memory`).
             // Opt-out via FREY_NO_PLACED_MEMORY=1.
             let placed_maps = if std::env::var_os("FREY_NO_PLACED_MEMORY").is_none()
@@ -371,7 +411,8 @@ impl Device {
                 let api_1_4 = properties.api_version >= vk::make_api_version(0, 1, 4, 0);
                 if map2_extension || api_1_4 {
                     let mut placed = vk::PhysicalDeviceMapMemoryPlacedFeaturesEXT::default();
-                    let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut placed);
+                    let mut features2 =
+                        vk::PhysicalDeviceFeatures2::default().push_next(&mut placed);
                     instance.get_physical_device_features2(physical, &mut features2);
                     (placed.memory_map_placed == vk::TRUE).then_some(map2_extension)
                 } else {
@@ -386,7 +427,8 @@ impl Device {
                     device_extension_names.push(ash::khr::map_memory2::NAME.as_ptr());
                 }
                 let mut placed_props = vk::PhysicalDeviceMapMemoryPlacedPropertiesEXT::default();
-                let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut placed_props);
+                let mut props2 =
+                    vk::PhysicalDeviceProperties2::default().push_next(&mut placed_props);
                 instance.get_physical_device_properties2(physical, &mut props2);
                 placed_props.min_placed_memory_map_alignment.max(4096)
             } else {
@@ -408,18 +450,28 @@ impl Device {
             // shader (measuring shader cost on the device itself). Opt-in via
             // FREY_EXECUTABLE_STATISTICS=1 so CAPTURE_STATISTICS_KHR does not add compile
             // overhead or inhibit driver fast paths during normal play.
-            let executable_statistics = std::env::var("FREY_EXECUTABLE_STATISTICS").is_ok_and(|v| v == "1")
-                && has_extension(&device_extensions, ash::khr::pipeline_executable_properties::NAME)
+            let executable_statistics = std::env::var("FREY_EXECUTABLE_STATISTICS")
+                .is_ok_and(|v| v == "1")
+                && has_extension(
+                    &device_extensions,
+                    ash::khr::pipeline_executable_properties::NAME,
+                )
                 && {
-                    let mut executable = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default();
-                    let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut executable);
+                    let mut executable =
+                        vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default();
+                    let mut features2 =
+                        vk::PhysicalDeviceFeatures2::default().push_next(&mut executable);
                     instance.get_physical_device_features2(physical, &mut features2);
                     executable.pipeline_executable_info == vk::TRUE
                 };
             if executable_statistics {
-                device_extension_names.push(ash::khr::pipeline_executable_properties::NAME.as_ptr());
+                device_extension_names
+                    .push(ash::khr::pipeline_executable_properties::NAME.as_ptr());
             }
-            eprintln!("pipeline executable statistics: {}", if executable_statistics { "on" } else { "off" });
+            eprintln!(
+                "pipeline executable statistics: {}",
+                if executable_statistics { "on" } else { "off" }
+            );
             // VK_KHR_push_descriptor: opt-in via FREY_PUSH_DESCRIPTORS=1. Pushing all 16
             // texture slots on every texture change slowed Turnip's recording thread by ~2x
             // on heavy Fable II frames compared to binding cached descriptor sets.
@@ -427,14 +479,18 @@ impl Device {
                 && has_extension(&device_extensions, ash::khr::push_descriptor::NAME)
                 && {
                     let mut push = vk::PhysicalDevicePushDescriptorPropertiesKHR::default();
-                    let mut properties2 = vk::PhysicalDeviceProperties2::default().push_next(&mut push);
+                    let mut properties2 =
+                        vk::PhysicalDeviceProperties2::default().push_next(&mut push);
                     instance.get_physical_device_properties2(physical, &mut properties2);
                     push.max_push_descriptors >= crate::renderer::TEXTURE_SLOTS
                 };
             if push_descriptor {
                 device_extension_names.push(ash::khr::push_descriptor::NAME.as_ptr());
             }
-            eprintln!("push descriptors: {}", if push_descriptor { "on" } else { "off" });
+            eprintln!(
+                "push descriptors: {}",
+                if push_descriptor { "on" } else { "off" }
+            );
             // VK_KHR_load_store_op_none / VK_EXT_load_store_op_none: allows `LOAD_OP_NONE` on
             // unused depth/stencil attachments so tiled GPUs skip DDR->GMEM loads completely.
             let load_op_none = std::env::var_os("FREY_NO_LOAD_OP_NONE").is_none()
@@ -459,7 +515,16 @@ impl Device {
             if display_timing {
                 device_extension_names.push(ash::google::display_timing::NAME.as_ptr());
             }
-            eprintln!("display timing: {}", if display_timing { "on" } else if presentable { "off" } else { "off (no presenting)" });
+            eprintln!(
+                "display timing: {}",
+                if display_timing {
+                    "on"
+                } else if presentable {
+                    "off"
+                } else {
+                    "off (no presenting)"
+                }
+            );
             let priorities = [1.0];
             let queues = [vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(queue_family)
@@ -473,7 +538,13 @@ impl Device {
             let tessellation = !tessellation_off && supported.tessellation_shader != 0;
             eprintln!(
                 "hardware tessellation: {}",
-                if tessellation { "on" } else if tessellation_off { "off (FREY_HW_TESSELLATION=0)" } else { "off (not supported)" }
+                if tessellation {
+                    "on"
+                } else if tessellation_off {
+                    "off (FREY_HW_TESSELLATION=0)"
+                } else {
+                    "off (not supported)"
+                }
             );
             // Pixel shader stores: probes (debugging) write their logs with them
             let features = vk::PhysicalDeviceFeatures::default()
@@ -499,7 +570,8 @@ impl Device {
             };
             let precise_occlusion = supported.occlusion_query_precise != 0;
             let mut library_features =
-                vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default().graphics_pipeline_library(true);
+                vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default()
+                    .graphics_pipeline_library(true);
             let mut eds3_features = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default()
                 .extended_dynamic_state3_color_blend_enable(eds3_caps.blend)
                 .extended_dynamic_state3_color_blend_equation(eds3_caps.blend)
@@ -509,10 +581,11 @@ impl Device {
             let mut robustness2_features = vk::PhysicalDeviceRobustness2FeaturesEXT::default()
                 .robust_buffer_access2(robust_buffer2)
                 .robust_image_access2(robust_image2);
-            let mut placed_features = vk::PhysicalDeviceMapMemoryPlacedFeaturesEXT::default()
-                .memory_map_placed(true);
+            let mut placed_features =
+                vk::PhysicalDeviceMapMemoryPlacedFeaturesEXT::default().memory_map_placed(true);
             let mut executable_features =
-                vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default().pipeline_executable_info(true);
+                vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default()
+                    .pipeline_executable_info(true);
             let mut device_info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queues)
                 .enabled_extension_names(&device_extension_names)
@@ -551,15 +624,19 @@ impl Device {
                 } else {
                     c"vkMapMemory2"
                 };
-                let function = (instance.fp_v1_0().get_device_proc_addr)(device.handle(), name.as_ptr())?;
-                Some(std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkMapMemory2KHR>(function))
+                let function =
+                    (instance.fp_v1_0().get_device_proc_addr)(device.handle(), name.as_ptr())?;
+                Some(std::mem::transmute::<
+                    unsafe extern "system" fn(),
+                    vk::PFN_vkMapMemory2KHR,
+                >(function))
             });
             let executable_statistics = executable_statistics
                 .then(|| ash::khr::pipeline_executable_properties::Device::new(&instance, &device));
             let push_descriptor =
                 push_descriptor.then(|| ash::khr::push_descriptor::Device::new(&instance, &device));
-            let transform_feedback_commands =
-                transform_feedback.then(|| ash::ext::transform_feedback::Device::new(&instance, &device));
+            let transform_feedback_commands = transform_feedback
+                .then(|| ash::ext::transform_feedback::Device::new(&instance, &device));
             let queue = device.get_device_queue(queue_family, 0);
             let timestamp_valid_bits = instance
                 .get_physical_device_queue_family_properties(physical)[queue_family as usize]

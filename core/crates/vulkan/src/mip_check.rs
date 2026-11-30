@@ -19,7 +19,11 @@ pub(crate) type LevelCheck = (u32, u32, u32, f64);
 
 /// Width or height in blocks of a level's place: aligned to 32 blocks, a power of two
 pub(crate) fn place_blocks(texels: u32) -> u32 {
-    texels.div_ceil(4).max(1).next_multiple_of(32).next_power_of_two()
+    texels
+        .div_ceil(4)
+        .max(1)
+        .next_multiple_of(32)
+        .next_power_of_two()
 }
 
 /// Bytes a level's place takes (`place_blocks` squared by the element, 4 KiB aligned)
@@ -39,7 +43,9 @@ pub(crate) fn check(
     width: u32,
     height: u32,
 ) -> Vec<LevelCheck> {
-    let Some(element) = compressed::block_bytes(format) else { return Vec::new() };
+    let Some(element) = compressed::block_bytes(format) else {
+        return Vec::new();
+    };
     let mip_address = frey_gpu::bus::physical_address(words[5] & !0xFFF);
     let stored = (words[4] >> 6) & 0xF;
     let packed = words[5] & (1 << 11) != 0;
@@ -66,8 +72,16 @@ pub(crate) fn check(
         let mut texels = vec![0u8; (lw * lh * 4) as usize];
         for by in 0..by_count {
             for bx in 0..bx_count {
-                let index = if tiled { tiling::tiled_offset(bx, by, pitch, element) } else { by * pitch + bx } as usize;
-                let Some(block) = bytes.get(index * element as usize..(index + 1) * element as usize) else { continue };
+                let index = if tiled {
+                    tiling::tiled_offset(bx, by, pitch, element)
+                } else {
+                    by * pitch + bx
+                } as usize;
+                let Some(block) =
+                    bytes.get(index * element as usize..(index + 1) * element as usize)
+                else {
+                    continue;
+                };
                 for (i, texel) in compressed::decode_block(format, block).iter().enumerate() {
                     let (x, y) = (bx * 4 + i as u32 % 4, by * 4 + i as u32 / 4);
                     if x < lw && y < lh {
@@ -88,18 +102,29 @@ pub(crate) fn check(
                         sum += previous[((sy * pw + sx) * 4 + c) as usize] as u32;
                     }
                     let expected = (sum + 2) / 4;
-                    total += (expected as i64 - texels[((y * lw + x) * 4 + c) as usize] as i64).unsigned_abs();
+                    total += (expected as i64 - texels[((y * lw + x) * 4 + c) as usize] as i64)
+                        .unsigned_abs();
                 }
             }
         }
         // Debugging (env FREY_CHECK_MIPS_DUMP=<dir>[,<hex address>]): the level found and the one
         // before it, as <address>-<level>-<w>x<h>-{found,before}.rgba
         if let Ok(spec) = std::env::var("FREY_CHECK_MIPS_DUMP") {
-            let (directory, only) = spec.split_once(',').map_or((spec.as_str(), None), |(d, a)| (d, u32::from_str_radix(a, 16).ok()));
+            let (directory, only) = spec
+                .split_once(',')
+                .map_or((spec.as_str(), None), |(d, a)| {
+                    (d, u32::from_str_radix(a, 16).ok())
+                });
             let base_address = frey_gpu::bus::physical_address(words[1] & !0xFFF);
             if only.is_none_or(|a| a == base_address) {
-                let _ = std::fs::write(format!("{directory}/{base_address:08x}-{level}-{lw}x{lh}-found.rgba"), &texels);
-                let _ = std::fs::write(format!("{directory}/{base_address:08x}-{level}-{pw}x{ph}-before.rgba"), &previous);
+                let _ = std::fs::write(
+                    format!("{directory}/{base_address:08x}-{level}-{lw}x{lh}-found.rgba"),
+                    &texels,
+                );
+                let _ = std::fs::write(
+                    format!("{directory}/{base_address:08x}-{level}-{pw}x{ph}-before.rgba"),
+                    &previous,
+                );
             }
         }
         results.push((level, lw, lh, total as f64 / (lw * lh * 4) as f64));

@@ -30,8 +30,7 @@ fn thread_count() -> usize {
         .and_then(|v| v.parse().ok())
         .filter(|&n| n > 0)
         .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map_or(THREADS, |n| n.get().clamp(THREADS, 6))
+            std::thread::available_parallelism().map_or(THREADS, |n| n.get().clamp(THREADS, 6))
         })
 }
 
@@ -179,7 +178,11 @@ fn record_stats(statistics: &Mutex<Statistics>, counters: &Counters, nanos: u64,
     statistics.made += 1;
     statistics.nanos += nanos;
     statistics.longest = statistics.longest.max(nanos);
-    statistics.all.push((frey_gpu::freeze_journal::seconds() - nanos as f64 / 1e9, nanos, describe.clone()));
+    statistics.all.push((
+        frey_gpu::freeze_journal::seconds() - nanos as f64 / 1e9,
+        nanos,
+        describe.clone(),
+    ));
     statistics.slowest.push((nanos, describe));
     statistics
         .slowest
@@ -194,7 +197,8 @@ impl PipelinePool {
         let counters = Arc::new(Counters::default());
         let threads = (0..thread_count())
             .map(|index| {
-                let (jobs, statistics, counters) = (jobs.clone(), statistics.clone(), counters.clone());
+                let (jobs, statistics, counters) =
+                    (jobs.clone(), statistics.clone(), counters.clone());
                 std::thread::Builder::new()
                     .name(format!("frey-pipelines-{index}"))
                     .spawn(move || serve(&jobs, &statistics, &counters))
@@ -216,7 +220,11 @@ impl PipelinePool {
         describe: String,
     ) -> Arc<Pending> {
         let pending = Arc::new(Pending::default());
-        let job = Job { make: Box::new(make), describe, pending: pending.clone() };
+        let job = Job {
+            make: Box::new(make),
+            describe,
+            pending: pending.clone(),
+        };
         let mut queue = self.jobs.queue.lock().unwrap_or_else(|p| p.into_inner());
         if queue.closed {
             pending.set(Err("pipeline threads gone".into()));
@@ -252,7 +260,11 @@ impl PipelinePool {
 
     /// Makes what was asked for and ends the threads
     pub(crate) fn finish(&mut self) {
-        self.jobs.queue.lock().unwrap_or_else(|p| p.into_inner()).closed = true;
+        self.jobs
+            .queue
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .closed = true;
         self.jobs.added.notify_all();
         for thread in self.threads.drain(..) {
             let _ = thread.join();

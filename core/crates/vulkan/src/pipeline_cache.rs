@@ -90,12 +90,15 @@ impl PipelineCache {
         // launches hid what a first launch costs and mixed up comparisons): nothing is read
         // from disk or written there unless FREY_DISK_PIPELINE_CACHE=1. The cache object
         // itself stays: pipelines of one run share compiled shaders through it
-        let path = disk_cache_enabled().then(directory).flatten().map(|directory| {
-            directory.join(format!(
-                "pipelines-{:04x}-{:08x}.bin",
-                device.vendor_id, device.device_id
-            ))
-        });
+        let path = disk_cache_enabled()
+            .then(directory)
+            .flatten()
+            .map(|directory| {
+                directory.join(format!(
+                    "pipelines-{:04x}-{:08x}.bin",
+                    device.vendor_id, device.device_id
+                ))
+            });
         let data = path
             .as_ref()
             .and_then(|path| std::fs::read(path).ok())

@@ -82,7 +82,9 @@ pub(crate) fn enabled() -> bool {
 pub(crate) fn topology_class(topology: vk::PrimitiveTopology) -> vk::PrimitiveTopology {
     match topology {
         vk::PrimitiveTopology::POINT_LIST => vk::PrimitiveTopology::POINT_LIST,
-        vk::PrimitiveTopology::LINE_LIST | vk::PrimitiveTopology::LINE_STRIP => vk::PrimitiveTopology::LINE_LIST,
+        vk::PrimitiveTopology::LINE_LIST | vk::PrimitiveTopology::LINE_STRIP => {
+            vk::PrimitiveTopology::LINE_LIST
+        }
         vk::PrimitiveTopology::TRIANGLE_LIST
         | vk::PrimitiveTopology::TRIANGLE_STRIP
         | vk::PrimitiveTopology::TRIANGLE_FAN => vk::PrimitiveTopology::TRIANGLE_LIST,
@@ -136,13 +138,28 @@ pub(crate) fn record(device: &ash::Device, command: vk::CommandBuffer, raster: &
     unsafe {
         device.cmd_set_cull_mode(command, cull_mode(raster.cull));
         device.cmd_set_front_face(command, front_face(raster.cull));
-        device.cmd_set_primitive_topology(command, vk::PrimitiveTopology::from_raw(raster.topology));
+        device
+            .cmd_set_primitive_topology(command, vk::PrimitiveTopology::from_raw(raster.topology));
         device.cmd_set_depth_test_enable(command, depth_enabled);
-        device.cmd_set_depth_write_enable(command, depth_enabled && raster.depth & DEPTH_WRITE != 0);
-        device.cmd_set_depth_compare_op(command, vk::CompareOp::from_raw(((raster.depth >> 4) & 7) as i32));
+        device
+            .cmd_set_depth_write_enable(command, depth_enabled && raster.depth & DEPTH_WRITE != 0);
+        device.cmd_set_depth_compare_op(
+            command,
+            vk::CompareOp::from_raw(((raster.depth >> 4) & 7) as i32),
+        );
         device.cmd_set_stencil_test_enable(command, raster.depth & STENCIL_ENABLE != 0);
-        for (faces, state) in [(vk::StencilFaceFlags::FRONT, front), (vk::StencilFaceFlags::BACK, back)] {
-            device.cmd_set_stencil_op(command, faces, state.fail_op, state.pass_op, state.depth_fail_op, state.compare_op);
+        for (faces, state) in [
+            (vk::StencilFaceFlags::FRONT, front),
+            (vk::StencilFaceFlags::BACK, back),
+        ] {
+            device.cmd_set_stencil_op(
+                command,
+                faces,
+                state.fail_op,
+                state.pass_op,
+                state.depth_fail_op,
+                state.compare_op,
+            );
         }
     }
 }

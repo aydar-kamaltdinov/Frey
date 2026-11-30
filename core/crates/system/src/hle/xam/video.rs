@@ -28,6 +28,20 @@ pub fn x_get_av_pack(call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(video::AV_PACK as u64))
 }
 
+/// XGetVideoCapabilities() -> output ability flags (`kernel::video::VIDEO_CAPABILITIES`: none)
+pub fn x_get_video_capabilities(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel
+        .note_once("XGetVideoCapabilities: reported 0 (no stereoscopic 3D display)");
+    Ok(Outcome::Return(video::VIDEO_CAPABILITIES as u64))
+}
+
+/// XGetDisplaySize() -> the screen size (`kernel::video::DISPLAY_SIZE`: 0 = not known)
+pub fn x_get_display_size(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel
+        .note_once("XGetDisplaySize: reported 0 (screen size not known)");
+    Ok(Outcome::Return(video::DISPLAY_SIZE as u64))
+}
+
 /// The console's game region XGetGameRegion reports: North America (the low byte for its
 /// countries, as region masks have them; an approximation, any region-free title accepts it)
 const GAME_REGION: u32 = 0x00FF;

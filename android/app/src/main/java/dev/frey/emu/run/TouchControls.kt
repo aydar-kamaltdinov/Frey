@@ -38,9 +38,10 @@ private const val IDLE_ALPHA = 0.35f
 private const val PRESSED_ALPHA = 0.7f
 
 /**
- * On-screen Xbox 360 pad drawn over the frame: triggers, bumpers
- * and d-pad on the left, face buttons on the right, BACK/START in between. Buttons are translucent so the frame shows
- * through; each is its own touch target, so several can be held at once.
+ * On-screen Xbox 360 pad drawn over the frame: triggers, bumpers and d-pad on the left, face
+ * buttons on the right, the two analog sticks inside them (`TouchStick`), BACK/START with the
+ * stick clicks L3/R3 in between. Controls are translucent so the frame shows through; each is
+ * its own touch target, so several can be held at once.
  */
 @Composable
 fun TouchControls(controller: ControllerState, modifier: Modifier = Modifier) {
@@ -62,10 +63,22 @@ fun TouchControls(controller: ControllerState, modifier: Modifier = Modifier) {
                 bottom = { ControlButton("▼", XboxButton.DPAD_DOWN, controller) },
             )
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            ControlButton("◁", XboxButton.BACK, controller, SHOULDER_SIZE)
-            ControlButton("▷", XboxButton.START, controller, SHOULDER_SIZE)
+        TouchStick(ControllerState.Stick.LEFT, controller)
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                ControlButton("◁", XboxButton.BACK, controller, SHOULDER_SIZE)
+                ControlButton("▷", XboxButton.START, controller, SHOULDER_SIZE)
+            }
+            // Stick clicks as their own buttons: pressing a stick down has no touch equivalent
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                ControlButton("L3", XboxButton.LEFT_THUMB, controller, SHOULDER_SIZE)
+                ControlButton("R3", XboxButton.RIGHT_THUMB, controller, SHOULDER_SIZE)
+            }
         }
+        TouchStick(ControllerState.Stick.RIGHT, controller)
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ControlButton("RB", XboxButton.RIGHT_SHOULDER, controller, SHOULDER_SIZE, Pill)

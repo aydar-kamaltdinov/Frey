@@ -149,7 +149,11 @@ fn read_module(call: &mut Call, name: &str) -> Option<frey_formats::xex::Xex> {
     let relative = !name.contains(':') && !name.starts_with('\\');
     let resolved = call.kernel.files.resolve(name).or_else(|| {
         relative
-            .then(|| call.kernel.files.resolve(&format!("{TITLE_DEVICE}\\{name}")))
+            .then(|| {
+                call.kernel
+                    .files
+                    .resolve(&format!("{TITLE_DEVICE}\\{name}"))
+            })
             .flatten()
     })?;
     let Some((crate::kernel::files::Node::File(storage), _)) =

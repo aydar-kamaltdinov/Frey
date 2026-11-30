@@ -99,7 +99,12 @@ impl IndexCache {
     }
 
     /// `key`'s entry when its memory was found unchanged at `epoch` (no version check needed)
-    pub fn lookup_unchanged(&mut self, key: Key, epoch: u64, submission: u64) -> Option<Entry<Prepared>> {
+    pub fn lookup_unchanged(
+        &mut self,
+        key: Key,
+        epoch: u64,
+        submission: u64,
+    ) -> Option<Entry<Prepared>> {
         let entry = self
             .places
             .get(key)

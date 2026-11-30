@@ -100,7 +100,9 @@ impl<K: std::hash::Hash + Eq + Copy, T: Copy> PlaceCache<K, T> {
 
     /// The data kept with `key`'s entry
     pub fn data_mut(&mut self, key: K) -> Option<&mut T> {
-        self.entries.get_mut(&key).map(|(entry, _, _)| &mut entry.data)
+        self.entries
+            .get_mut(&key)
+            .map(|(entry, _, _)| &mut entry.data)
     }
 
     pub fn get(&self, key: K) -> Option<Entry<T>> {
@@ -336,7 +338,11 @@ mod tests {
         cache.insert((2, 0), entry(b, 2));
         // (1) read again by submission 5: (2) is the oldest now
         cache.touch((1, 0), 5);
-        assert_eq!(cache.allocate(64, 3), Some(b), "the untouched entry goes first");
+        assert_eq!(
+            cache.allocate(64, 3),
+            Some(b),
+            "the untouched entry goes first"
+        );
         assert!(cache.get((1, 0)).is_some() && cache.get((2, 0)).is_none());
         // (1) is read by submission 5, still in flight at 5
         assert_eq!(cache.allocate(half, 5), None);

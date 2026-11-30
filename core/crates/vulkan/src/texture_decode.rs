@@ -75,23 +75,57 @@ impl TextureDecoder {
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE)];
             let set_layout = device
-                .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding), None)
+                .create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding),
+                    None,
+                )
                 .ok()?;
-            let sizes = [vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(MAX_SETS)];
+            let sizes = [vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(MAX_SETS)];
             let pool = device
-                .create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(MAX_SETS).pool_sizes(&sizes), None)
+                .create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .max_sets(MAX_SETS)
+                        .pool_sizes(&sizes),
+                    None,
+                )
                 .ok()?;
-            let push = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(PUSH_BYTES)];
+            let push = [vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                .size(PUSH_BYTES)];
             let layouts = [set_layout];
             let layout = device
-                .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&push), None)
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default()
+                        .set_layouts(&layouts)
+                        .push_constant_ranges(&push),
+                    None,
+                )
                 .ok()?;
-            let code: Vec<u32> = SPIRV.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-            let module = device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).ok()?;
-            let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
-            let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+            let code: Vec<u32> = SPIRV
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            let module = device
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
+                .ok()?;
+            let stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(module)
+                .name(c"main");
+            let info = vk::ComputePipelineCreateInfo::default()
+                .stage(stage)
+                .layout(layout);
             let pipeline = device.create_compute_pipelines(cache, &[info], None).ok()?[0];
-            Some(Self { set_layout, pool, layout, module, pipeline, sets: Default::default() })
+            Some(Self {
+                set_layout,
+                pool,
+                layout,
+                module,
+                pipeline,
+                sets: Default::default(),
+            })
         }
     }
 
@@ -104,9 +138,16 @@ impl TextureDecoder {
         // SAFETY: allocation from our pool; the write names a live buffer
         let set = unsafe {
             let set = device
-                .allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&layouts))
+                .allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(self.pool)
+                        .set_layouts(&layouts),
+                )
                 .ok()?[0];
-            let info = [vk::DescriptorBufferInfo::default().buffer(buffer).offset(0).range(vk::WHOLE_SIZE)];
+            let info = [vk::DescriptorBufferInfo::default()
+                .buffer(buffer)
+                .offset(0)
+                .range(vk::WHOLE_SIZE)];
             let write = vk::WriteDescriptorSet::default()
                 .dst_set(set)
                 .dst_binding(0)
@@ -172,8 +213,21 @@ impl TextureDecoder {
             // the blocks were written by the host before the submission
             unsafe {
                 device.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, pipeline);
-                device.cmd_bind_descriptor_sets(command, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
-                device.cmd_push_constants(command, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+                device.cmd_bind_descriptor_sets(
+                    command,
+                    vk::PipelineBindPoint::COMPUTE,
+                    layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+                device.cmd_push_constants(
+                    command,
+                    layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    &bytes,
+                );
                 device.cmd_dispatch(command, groups, 1, 1);
                 device.cmd_pipeline_barrier(
                     command,
@@ -209,11 +263,24 @@ impl TextureDecoder {
             // each pass writes to a disjoint target region in `buffer`
             unsafe {
                 device.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, pipeline);
-                device.cmd_bind_descriptor_sets(command, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+                device.cmd_bind_descriptor_sets(
+                    command,
+                    vk::PipelineBindPoint::COMPUTE,
+                    layout,
+                    0,
+                    &[set],
+                    &[],
+                );
                 for pass in passes {
                     let bytes = Self::push_bytes(pass);
                     let groups = (pass.blocks_x * pass.blocks_y).div_ceil(GROUP);
-                    device.cmd_push_constants(command, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+                    device.cmd_push_constants(
+                        command,
+                        layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        &bytes,
+                    );
                     device.cmd_dispatch(command, groups, 1, 1);
                 }
                 device.cmd_pipeline_barrier(

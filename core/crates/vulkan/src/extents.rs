@@ -166,16 +166,37 @@ impl Extents {
         }
         let size = u64::from(indices) * CAPTURED_PER_INDEX * VERTEX_BYTES;
         if *NO_XFB {
-            self.pending.push(Capture { offset: u64::MAX, size: 0, counter: 0, viewport, window, scale });
+            self.pending.push(Capture {
+                offset: u64::MAX,
+                size: 0,
+                counter: 0,
+                viewport,
+                window,
+                scale,
+            });
             return None;
         }
         if self.next_offset + size > POSITION_BYTES || self.next_counter >= CAPTURES {
             self.overflows += 1;
             // Its event must not come out smaller than the draw: marked whole
-            self.pending.push(Capture { offset: u64::MAX, size: 0, counter: 0, viewport, window, scale });
+            self.pending.push(Capture {
+                offset: u64::MAX,
+                size: 0,
+                counter: 0,
+                viewport,
+                window,
+                scale,
+            });
             return None;
         }
-        let capture = Capture { offset: self.next_offset, size, counter: self.next_counter, viewport, window, scale };
+        let capture = Capture {
+            offset: self.next_offset,
+            size,
+            counter: self.next_counter,
+            viewport,
+            window,
+            scale,
+        };
         let counter_offset = u64::from(capture.counter) * COUNTER_BYTES;
         // Zero this draw's counter slot before recording so a skipped draw (e.g. failed pipeline)
         // deterministically reads 0 instead of stale/uninitialized memory.
@@ -241,7 +262,12 @@ impl Extents {
                 } else {
                     // SAFETY: the counter and the positions inside their mapped buffers, written
                     // by the finished submission (made visible to the host by its barrier)
-                    let bytes = unsafe { counters.add((u64::from(capture.counter) * COUNTER_BYTES) as usize).cast::<u32>().read_unaligned() };
+                    let bytes = unsafe {
+                        counters
+                            .add((u64::from(capture.counter) * COUNTER_BYTES) as usize)
+                            .cast::<u32>()
+                            .read_unaligned()
+                    };
                     let bytes_u64 = u64::from(bytes);
                     let count = (bytes_u64 / VERTEX_BYTES) as usize;
                     if count == 0 {
@@ -256,9 +282,17 @@ impl Extents {
                         WHOLE_SURFACE
                     } else {
                         let vertices = unsafe {
-                            std::slice::from_raw_parts(positions.add(capture.offset as usize).cast::<[f32; 4]>(), count)
+                            std::slice::from_raw_parts(
+                                positions.add(capture.offset as usize).cast::<[f32; 4]>(),
+                                count,
+                            )
                         };
-                        let draw = screen_extents(vertices, &capture.viewport, capture.window, capture.scale);
+                        let draw = screen_extents(
+                            vertices,
+                            &capture.viewport,
+                            capture.window,
+                            capture.scale,
+                        );
                         if let Some(frame) = dump {
                             let v = |i: usize| vertices.get(i).copied().unwrap_or_default();
                             eprintln!(
@@ -278,9 +312,14 @@ impl Extents {
             // Debugging (FREY_EXTENTS_WHOLE=1): captured and waited for as usual, but the title
             // is told the whole surface, to tell the capture's cost from what the title does
             // with real extents
-            static WHOLE: std::sync::LazyLock<bool> =
-                std::sync::LazyLock::new(|| std::env::var("FREY_EXTENTS_WHOLE").is_ok_and(|v| v == "1"));
-            let extents = if *WHOLE { WHOLE_SURFACE } else { extents.unwrap_or(WHOLE_SURFACE) };
+            static WHOLE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+                std::env::var("FREY_EXTENTS_WHOLE").is_ok_and(|v| v == "1")
+            });
+            let extents = if *WHOLE {
+                WHOLE_SURFACE
+            } else {
+                extents.unwrap_or(WHOLE_SURFACE)
+            };
             if let Some(frame) = dump {
                 eprintln!("extents dump {frame} written {address:08X} {extents:?}");
             }
@@ -308,14 +347,26 @@ impl Extents {
 
 /// The union of two extents
 fn union(a: [u16; 6], b: [u16; 6]) -> [u16; 6] {
-    [a[0].min(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].max(b[3]), a[4].min(b[4]), a[5].max(b[5])]
+    [
+        a[0].min(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].max(b[3]),
+        a[4].min(b[4]),
+        a[5].max(b[5]),
+    ]
 }
 
 /// The window rectangle and depth range of clip-space `vertices` drawn with `viewport` into a
 /// target at resolution `scale` with the window offset `window` (EDRAM = screen + offset):
 /// their bounding box, clamped to what the extents hold. A vertex at or behind the eye
 /// (w <= 0) gives the whole surface: its projection is not where it is drawn
-pub(crate) fn screen_extents(vertices: &[[f32; 4]], viewport: &vk::Viewport, window: (i32, i32), scale: u32) -> [u16; 6] {
+pub(crate) fn screen_extents(
+    vertices: &[[f32; 4]],
+    viewport: &vk::Viewport,
+    window: (i32, i32),
+    scale: u32,
+) -> [u16; 6] {
     if vertices.is_empty() {
         // Nothing drawn: an empty rectangle no band contains
         return [MAX_COORDINATE, 0, MAX_COORDINATE, 0, MAX_DEPTH, 0];
@@ -359,14 +410,28 @@ mod tests {
     use super::*;
 
     fn viewport(width: f32, height: f32) -> vk::Viewport {
-        vk::Viewport { x: 0.0, y: 0.0, width, height, min_depth: 0.0, max_depth: 1.0 }
+        vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width,
+            height,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }
     }
 
     /// A triangle in the lower right quarter of a 1120x720 window: its pixel rectangle
     #[test]
     fn a_triangle_gives_its_window_rectangle() {
-        let vertices = [[0.0, 0.0, 0.5, 1.0], [1.0, 0.0, 0.5, 1.0], [1.0, 1.0, 0.25, 1.0]];
-        assert_eq!(screen_extents(&vertices, &viewport(1120.0, 720.0), (0, 0), 1), [560, 1120, 360, 720, 16384, 32768]);
+        let vertices = [
+            [0.0, 0.0, 0.5, 1.0],
+            [1.0, 0.0, 0.5, 1.0],
+            [1.0, 1.0, 0.25, 1.0],
+        ];
+        assert_eq!(
+            screen_extents(&vertices, &viewport(1120.0, 720.0), (0, 0), 1),
+            [560, 1120, 360, 720, 16384, 32768]
+        );
     }
 
     /// The w divide, the resolution scale and a band's window offset (-576: EDRAM rows 0-144
@@ -375,14 +440,20 @@ mod tests {
     fn scale_and_window_offset_give_window_coordinates() {
         let vertices = [[-2.0, -2.0, 0.0, 2.0], [2.0, 2.0, 0.0, 2.0]];
         // Target pixels 0..2240 x 0..288 at scale 2: EDRAM 0..1120 x 0..144, screen rows 576..720
-        assert_eq!(screen_extents(&vertices, &viewport(2240.0, 288.0), (0, -576), 2)[..4], [0, 1120, 576, 720]);
+        assert_eq!(
+            screen_extents(&vertices, &viewport(2240.0, 288.0), (0, -576), 2)[..4],
+            [0, 1120, 576, 720]
+        );
     }
 
     /// A vertex behind the eye: its projection lies, the whole surface is reported
     #[test]
     fn a_vertex_behind_the_eye_gives_the_whole_surface() {
         let vertices = [[0.0, 0.0, 0.5, 1.0], [0.0, 0.0, 0.5, -1.0]];
-        assert_eq!(screen_extents(&vertices, &viewport(1120.0, 720.0), (0, 0), 1), WHOLE_SURFACE);
+        assert_eq!(
+            screen_extents(&vertices, &viewport(1120.0, 720.0), (0, 0), 1),
+            WHOLE_SURFACE
+        );
     }
 
     /// Off screen to the right: clamped to the largest coordinate, no band contains it
@@ -397,14 +468,27 @@ mod tests {
     /// Two draws of one event: the union of their rectangles
     #[test]
     fn an_events_draws_unite() {
-        assert_eq!(union([10, 20, 30, 40, 5, 6], [0, 15, 35, 50, 4, 9]), [0, 20, 30, 50, 4, 9]);
+        assert_eq!(
+            union([10, 20, 30, 40, 5, 6], [0, 15, 35, 50, 4, 9]),
+            [0, 20, 30, 50, 4, 9]
+        );
     }
 
     /// Negative-height Vulkan viewport (Y-flip): min_y/max_y still bracket the flipped vertices
     #[test]
     fn negative_height_viewport_maps_y_correctly() {
-        let flipped = vk::Viewport { x: 0.0, y: 720.0, width: 1280.0, height: -720.0, min_depth: 0.0, max_depth: 1.0 };
+        let flipped = vk::Viewport {
+            x: 0.0,
+            y: 720.0,
+            width: 1280.0,
+            height: -720.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
         let vertices = [[-1.0, 1.0, 0.0, 1.0], [0.0, 0.0, 0.5, 1.0]];
-        assert_eq!(screen_extents(&vertices, &flipped, (0, 0), 1)[..4], [0, 640, 0, 360]);
+        assert_eq!(
+            screen_extents(&vertices, &flipped, (0, 0), 1)[..4],
+            [0, 640, 0, 360]
+        );
     }
 }

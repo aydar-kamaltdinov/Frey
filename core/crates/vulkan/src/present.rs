@@ -166,9 +166,9 @@ impl Presenter {
             remakes: 0,
             rotated: false,
             mode: vk::PresentModeKHR::FIFO,
-            timing: device
-                .display_timing
-                .then(|| ash::google::display_timing::Device::new(&device.instance, &device.device)),
+            timing: device.display_timing.then(|| {
+                ash::google::display_timing::Device::new(&device.instance, &device.device)
+            }),
             present_id: 1,
             dropped: 0,
         };
@@ -279,8 +279,13 @@ impl Presenter {
             self.swapchain = swapchain;
             self.mode = mode;
             if let Some(timing) = &self.timing {
-                let nominal = timing.get_refresh_cycle_duration(swapchain).map_or(0, |cycle| cycle.refresh_duration);
-                eprintln!("display refresh: nominal {:.3} Hz", 1e9 / nominal.max(1) as f64);
+                let nominal = timing
+                    .get_refresh_cycle_duration(swapchain)
+                    .map_or(0, |cycle| cycle.refresh_duration);
+                eprintln!(
+                    "display refresh: nominal {:.3} Hz",
+                    1e9 / nominal.max(1) as f64
+                );
                 if let Some((on_nominal, _)) = LISTENERS.get() {
                     on_nominal(nominal);
                 }
@@ -382,7 +387,9 @@ impl Presenter {
     fn report_displayed(&mut self) {
         let Some(timing) = &self.timing else { return };
         // SAFETY: our swapchain; the call only reads timings already collected
-        let Ok(past) = (unsafe { timing.get_past_presentation_timing(self.swapchain) }) else { return };
+        let Ok(past) = (unsafe { timing.get_past_presentation_timing(self.swapchain) }) else {
+            return;
+        };
         let listener = LISTENERS.get().map(|(_, on_displayed)| *on_displayed);
         for frame in past {
             if frame.actual_present_time > 0 {
@@ -433,4 +440,3 @@ pub(crate) fn set_active(changes: u64, active: bool) {
     ACTIVE.store(active, Ordering::Release);
     TRIED.store(changes, Ordering::Release);
 }
-

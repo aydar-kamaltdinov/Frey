@@ -26,8 +26,12 @@ pub struct Draw<'a> {
 /// differ by one): draws, bin registers, events, and the extents written
 pub fn extents_dump(frame: u64) -> bool {
     static FROM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    FROM.get_or_init(|| std::env::var("FREY_EXTENTS_DUMP").ok().and_then(|v| v.parse().ok()))
-        .is_some_and(|from| (from..=from + 1).contains(&frame))
+    FROM.get_or_init(|| {
+        std::env::var("FREY_EXTENTS_DUMP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+    })
+    .is_some_and(|from| (from..=from + 1).contains(&frame))
 }
 
 /// The hash of shader words that names shaders (dumps, debugging switches) and keys caches

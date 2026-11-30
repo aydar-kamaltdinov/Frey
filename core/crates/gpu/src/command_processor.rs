@@ -629,10 +629,19 @@ impl CommandProcessor {
                 // A draw followed by EVENT_WRITE_EXT before the next draw: its extents will be
                 // asked for (`extents_follow`)
                 let dump = crate::renderer::extents_dump(self.frames);
-                if matches!(opcode, DRAW_INDX | DRAW_INDX_2 | DRAW_INDX_BIN | DRAW_INDX_2_BIN) {
+                if matches!(
+                    opcode,
+                    DRAW_INDX | DRAW_INDX_2 | DRAW_INDX_BIN | DRAW_INDX_2_BIN
+                ) {
                     let capturing = self.renderer.as_ref().is_some_and(|r| r.captures_extents());
                     let captured = if capturing || dump {
-                        extents_follow(bus, &stream, index + 1 + words, self.bin_mask.0, self.bin_select.0)
+                        extents_follow(
+                            bus,
+                            &stream,
+                            index + 1 + words,
+                            self.bin_mask.0,
+                            self.bin_select.0,
+                        )
                     } else {
                         false
                     };
@@ -654,8 +663,14 @@ impl CommandProcessor {
                 } else if dump
                     && matches!(
                         opcode,
-                        SET_BIN_MASK | SET_BIN_SELECT | SET_BIN_MASK_LO | SET_BIN_MASK_HI | SET_BIN_SELECT_LO
-                            | SET_BIN_SELECT_HI | EVENT_WRITE_EXT | XE_INTERRUPT
+                        SET_BIN_MASK
+                            | SET_BIN_SELECT
+                            | SET_BIN_MASK_LO
+                            | SET_BIN_MASK_HI
+                            | SET_BIN_SELECT_LO
+                            | SET_BIN_SELECT_HI
+                            | EVENT_WRITE_EXT
+                            | XE_INTERRUPT
                     )
                 {
                     eprintln!(
@@ -753,12 +768,32 @@ impl CommandProcessor {
         // the guest the GPU went past earlier work or waits for the guest's writes
         let unobserved = matches!(
             opcode,
-            EVENT_WRITE | EVENT_WRITE_CFL | EVENT_WRITE_EXT | EVENT_WRITE_ZPD | VIZ_QUERY
-                | INVALIDATE_STATE | SET_SHADER_BASES | CONTEXT_UPDATE | SET_STATE
-                | INDIRECT_BUFFER | INDIRECT_BUFFER_PFD | SET_CONSTANT | SET_CONSTANT2
-                | SET_SHADER_CONSTANTS | SET_BIN_MASK | SET_BIN_SELECT | SET_BIN_MASK_LO
-                | SET_BIN_MASK_HI | SET_BIN_SELECT_LO | SET_BIN_SELECT_HI | IM_LOAD
-                | IM_LOAD_IMMEDIATE | DRAW_INDX | DRAW_INDX_2 | DRAW_INDX_BIN | DRAW_INDX_2_BIN
+            EVENT_WRITE
+                | EVENT_WRITE_CFL
+                | EVENT_WRITE_EXT
+                | EVENT_WRITE_ZPD
+                | VIZ_QUERY
+                | INVALIDATE_STATE
+                | SET_SHADER_BASES
+                | CONTEXT_UPDATE
+                | SET_STATE
+                | INDIRECT_BUFFER
+                | INDIRECT_BUFFER_PFD
+                | SET_CONSTANT
+                | SET_CONSTANT2
+                | SET_SHADER_CONSTANTS
+                | SET_BIN_MASK
+                | SET_BIN_SELECT
+                | SET_BIN_MASK_LO
+                | SET_BIN_MASK_HI
+                | SET_BIN_SELECT_LO
+                | SET_BIN_SELECT_HI
+                | IM_LOAD
+                | IM_LOAD_IMMEDIATE
+                | DRAW_INDX
+                | DRAW_INDX_2
+                | DRAW_INDX_BIN
+                | DRAW_INDX_2_BIN
         ) || (opcode == NOP && !payload.starts_with(&crate::pm4::SWAP_MARKER));
         if !unobserved {
             crate::bus::guest_sync_point();
@@ -874,8 +909,8 @@ impl CommandProcessor {
                 // Debugging (env FREY_SAMPLES_BY_DRAWS): the draw-count approximation even with a
                 // renderer, so every query that drew something reads as visible
                 static BY_DRAWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                let by_draws = *BY_DRAWS
-                    .get_or_init(|| std::env::var("FREY_SAMPLES_BY_DRAWS").is_ok());
+                let by_draws =
+                    *BY_DRAWS.get_or_init(|| std::env::var("FREY_SAMPLES_BY_DRAWS").is_ok());
                 if let Some(renderer) = self.renderer.as_mut().filter(|_| !by_draws) {
                     if renderer.sample_count(bus, address) {
                         self.payload = payload;
@@ -959,9 +994,14 @@ impl CommandProcessor {
                     None => self.warn(format!("pm4: SET_SHADER_CONSTANTS type {kind}")),
                 }
             }
-            SET_BIN_MASK | SET_BIN_SELECT | SET_BIN_MASK_LO | SET_BIN_MASK_HI | SET_BIN_SELECT_LO
-            | SET_BIN_SELECT_HI => {
-                write_bin_register(opcode, &payload, &mut self.bin_mask.0, &mut self.bin_select.0);
+            SET_BIN_MASK | SET_BIN_SELECT | SET_BIN_MASK_LO | SET_BIN_MASK_HI
+            | SET_BIN_SELECT_LO | SET_BIN_SELECT_HI => {
+                write_bin_register(
+                    opcode,
+                    &payload,
+                    &mut self.bin_mask.0,
+                    &mut self.bin_select.0,
+                );
             }
             IM_LOAD => {
                 // Xenos: two words, address | type and start << 16 | size (NFS: 1837C001
@@ -999,9 +1039,24 @@ impl CommandProcessor {
                         .collect();
                     self.store_shader(kind, words);
                     self.remember_shader(bus, kind, address, size);
-                    let hash = if kind == SHADER_PIXEL { self.pixel_shader_hash } else { self.vertex_shader_hash };
-                    let current = if kind == SHADER_PIXEL { &self.pixel_shader } else { &self.vertex_shader };
-                    crate::shader_early::note_load(self.frames as u64, address, size, hash, kind == SHADER_PIXEL, current);
+                    let hash = if kind == SHADER_PIXEL {
+                        self.pixel_shader_hash
+                    } else {
+                        self.vertex_shader_hash
+                    };
+                    let current = if kind == SHADER_PIXEL {
+                        &self.pixel_shader
+                    } else {
+                        &self.vertex_shader
+                    };
+                    crate::shader_early::note_load(
+                        self.frames as u64,
+                        address,
+                        size,
+                        hash,
+                        kind == SHADER_PIXEL,
+                        current,
+                    );
                 }
             }
             IM_LOAD_IMMEDIATE => {
@@ -1349,7 +1404,11 @@ mod tests {
         cp.renderer = Some(Box::new(ExtentsLog(log.clone())));
         cp.process(&mut bus);
         assert_eq!(*log.lock().unwrap(), ["capture", "event 0x600", "write"]);
-        assert_eq!(bus.memory[0x600 / 4], 0x0010_0020, "the renderer's extents, not the whole surface");
+        assert_eq!(
+            bus.memory[0x600 / 4],
+            0x0010_0020,
+            "the renderer's extents, not the whole surface"
+        );
         assert_eq!(bus.registers.get(CP_INT_STATUS) & 0x20, 0x20);
     }
 
@@ -1395,7 +1454,11 @@ mod tests {
             let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             cp.renderer = Some(Box::new(ExtentsLog(log.clone())));
             cp.process(&mut bus);
-            let expected: &[&str] = if captured { &["capture", "event 0x600"] } else { &[] };
+            let expected: &[&str] = if captured {
+                &["capture", "event 0x600"]
+            } else {
+                &[]
+            };
             assert_eq!(*log.lock().unwrap(), expected, "select {select:08X}");
         }
     }
@@ -1728,7 +1791,13 @@ const EXTENTS_LOOKAHEAD: u32 = 16;
 /// select share a bit: the bin registers written on the way are followed (D3D sets the mask
 /// between the depth pass draw and its event), and predicated tiling replays the depth pass's
 /// buffer in every band with its events predicated off: those draws are not captured
-fn extents_follow(bus: &mut dyn GpuBus, stream: &Stream, mut index: u32, mut mask: u64, mut select: u64) -> bool {
+fn extents_follow(
+    bus: &mut dyn GpuBus,
+    stream: &Stream,
+    mut index: u32,
+    mut mask: u64,
+    mut select: u64,
+) -> bool {
     if stream.wrap {
         return false;
     }
@@ -1741,13 +1810,16 @@ fn extents_follow(bus: &mut dyn GpuBus, stream: &Stream, mut index: u32, mut mas
         if index + 1 + words > stream.size {
             return false;
         }
-        if let Packet::Type3 { opcode, predicated, .. } = packet {
+        if let Packet::Type3 {
+            opcode, predicated, ..
+        } = packet
+        {
             let runs = !predicated || mask & select != 0;
             match opcode {
                 EVENT_WRITE_EXT => return runs,
                 DRAW_INDX | DRAW_INDX_2 | DRAW_INDX_BIN | DRAW_INDX_2_BIN => return false,
-                SET_BIN_MASK | SET_BIN_SELECT | SET_BIN_MASK_LO | SET_BIN_MASK_HI | SET_BIN_SELECT_LO
-                | SET_BIN_SELECT_HI
+                SET_BIN_MASK | SET_BIN_SELECT | SET_BIN_MASK_LO | SET_BIN_MASK_HI
+                | SET_BIN_SELECT_LO | SET_BIN_SELECT_HI
                     if runs =>
                 {
                     let mut payload = [0u32; 2];

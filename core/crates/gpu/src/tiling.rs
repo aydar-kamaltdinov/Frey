@@ -47,6 +47,22 @@ pub fn tiled_size(width: u32, height: u32, bytes: u32) -> u32 {
     width.next_multiple_of(TILE) * height.next_multiple_of(TILE) * bytes
 }
 
+/// Bytes from the base through the last element [`tiled_offset`] places for a tiled surface of
+/// `width × height` elements of `bytes` bytes: at least [`tiled_size`], more for 1- and 2-byte
+/// elements, whose 32-row bands reach past 32 padded rows (an 8-bit 32×32 surface ends at
+/// element 2559). The last element lies in the last 32×32 tile, so only that tile is searched
+pub fn tiled_extent(width: u32, height: u32, bytes: u32) -> u32 {
+    let (padded_width, padded_height) =
+        (width.next_multiple_of(TILE), height.next_multiple_of(TILE));
+    let mut last = 0;
+    for y in padded_height.saturating_sub(TILE)..padded_height {
+        for x in padded_width.saturating_sub(TILE)..padded_width {
+            last = last.max(tiled_offset(x, y, width, bytes));
+        }
+    }
+    tiled_size(width, height, bytes).max((last + 1) * bytes)
+}
+
 /// Bytes a tiled 32-bit surface occupies.
 pub fn tiled_size_32(width: u32, height: u32) -> u32 {
     width.next_multiple_of(TILE) * height.next_multiple_of(TILE) * 4
@@ -55,6 +71,35 @@ pub fn tiled_size_32(width: u32, height: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extent_covers_every_element() {
+        for bytes in [1, 2, 4, 8, 16] {
+            for (width, height) in [
+                (32u32, 16u32),
+                (32, 32),
+                (64, 32),
+                (96, 64),
+                (256, 16),
+                (40, 48),
+            ] {
+                let mut last = 0;
+                for y in 0..height.next_multiple_of(TILE) {
+                    for x in 0..width.next_multiple_of(TILE) {
+                        last = last.max(tiled_offset(x, y, width, bytes));
+                    }
+                }
+                let extent = tiled_extent(width, height, bytes);
+                assert_eq!(
+                    extent,
+                    tiled_size(width, height, bytes).max((last + 1) * bytes)
+                );
+            }
+        }
+        // An 8-bit 64×32 surface reaches past its 64×32 bytes
+        assert_eq!(tiled_extent(64, 32, 1), 3072);
+        assert_eq!(tiled_extent(64, 32, 4), tiled_size(64, 32, 4));
+    }
 
     #[test]
     fn every_texel_of_a_tile_has_its_own_slot() {

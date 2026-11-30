@@ -366,7 +366,10 @@ impl Renderer for RecordingRenderer {
                 None => self.start.elapsed() >= self.after,
             }
         {
-            println!("recording {} frames into {} from frame {}", self.frames, self.path, self.frames_seen);
+            println!(
+                "recording {} frames into {} from frame {}",
+                self.frames, self.path, self.frames_seen
+            );
             if let Err(error) = self.begin(bus) {
                 println!("recording failed: {error}");
                 self.finished = true;
@@ -441,7 +444,12 @@ impl ReplayBus {
                 self.page_epochs.resize(PHYSICAL_SIZE / PAGE, 0);
             }
             self.page_epochs[number as usize] = self.epoch;
-            if self.texture_pages.get(number as usize).copied().unwrap_or(false) {
+            if self
+                .texture_pages
+                .get(number as usize)
+                .copied()
+                .unwrap_or(false)
+            {
                 self.texture_epoch += 1;
             }
             (address, rest) = (address + length, &rest[length..]);

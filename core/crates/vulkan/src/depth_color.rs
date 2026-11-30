@@ -458,7 +458,12 @@ impl ColorDepthPipeline {
                     .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
                 None,
             )?;
-            Ok(Self { set_layout, layout, pipeline, sampler })
+            Ok(Self {
+                set_layout,
+                layout,
+                pipeline,
+                sampler,
+            })
         }
     }
 
@@ -534,7 +539,13 @@ impl ColorDepthPipeline {
                 &[set],
                 &[],
             );
-            device.cmd_push_constants(command, self.layout, vk::ShaderStageFlags::FRAGMENT, 0, &push);
+            device.cmd_push_constants(
+                command,
+                self.layout,
+                vk::ShaderStageFlags::FRAGMENT,
+                0,
+                &push,
+            );
             device.cmd_set_viewport(
                 command,
                 0,

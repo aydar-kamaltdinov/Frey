@@ -20,7 +20,7 @@
 use ash::vk;
 
 use crate::xenos_formats::{
-    FORMAT_16, FORMAT_1_5_5_5, FORMAT_2_10_10_10, FORMAT_4_4_4_4, FORMAT_8_8,
+    FORMAT_16, FORMAT_1_5_5_5, FORMAT_2_10_10_10, FORMAT_4_4_4_4, FORMAT_5_6_5, FORMAT_8_8,
 };
 use frey_gpu::texture::{FORMAT_8, FORMAT_8_8_8_8};
 
@@ -39,12 +39,14 @@ const SIGN_MASK: u32 = 3;
 
 /// The four components' signs of a fetch constant's sign field (`(words[0] >> 2) & 0xFF`)
 pub(crate) fn signs(field: u32) -> [Sign; 4] {
-    std::array::from_fn(|component| match (field >> (component as u32 * SIGN_BITS)) & SIGN_MASK {
-        0 => Sign::Unsigned,
-        1 => Sign::Signed,
-        2 => Sign::Biased,
-        _ => Sign::Gamma,
-    })
+    std::array::from_fn(
+        |component| match (field >> (component as u32 * SIGN_BITS)) & SIGN_MASK {
+            0 => Sign::Unsigned,
+            1 => Sign::Signed,
+            2 => Sign::Biased,
+            _ => Sign::Gamma,
+        },
+    )
 }
 
 /// A fixed-point texture format's element: its bytes and each component's bits from the
@@ -58,7 +60,13 @@ pub(crate) struct Element {
 }
 
 pub(crate) fn element(format: u32) -> Option<Element> {
-    let element = |bytes, bits, replicated| Some(Element { bytes, bits, replicated });
+    let element = |bytes, bits, replicated| {
+        Some(Element {
+            bytes,
+            bits,
+            replicated,
+        })
+    };
     match format {
         FORMAT_8 => element(1, [8, 0, 0, 0], true),
         FORMAT_16 => element(2, [16, 0, 0, 0], true),
@@ -66,6 +74,7 @@ pub(crate) fn element(format: u32) -> Option<Element> {
         FORMAT_8_8_8_8 => element(4, [8, 8, 8, 8], false),
         FORMAT_1_5_5_5 => element(2, [5, 5, 5, 1], false),
         FORMAT_4_4_4_4 => element(2, [4, 4, 4, 4], false),
+        FORMAT_5_6_5 => element(2, [5, 6, 5, 0], false),
         FORMAT_2_10_10_10 => element(4, [10, 10, 10, 2], false),
         _ => None,
     }
@@ -75,10 +84,9 @@ pub(crate) fn element(format: u32) -> Option<Element> {
 /// fixed-point format (or a compressed one decoded to 8-bit components) with a signed or
 /// biased component it has
 pub(crate) fn needs_conversion(bits: [u32; 4], replicated: bool, field: u32) -> bool {
-    signs(field)
-        .iter()
-        .zip(bits)
-        .any(|(&sign, bits)| (bits > 0 || replicated) && matches!(sign, Sign::Signed | Sign::Biased))
+    signs(field).iter().zip(bits).any(|(&sign, bits)| {
+        (bits > 0 || replicated) && matches!(sign, Sign::Signed | Sign::Biased)
+    })
 }
 
 /// The image format converted texels take: 16-bit signed normalized while the stored
@@ -139,7 +147,13 @@ pub(crate) fn raw_components(value: u64, element: &Element) -> [u32; 4] {
 }
 
 /// Appends one converted texel (`raw` components of `bits`, signs `signs`) in `format`
-pub(crate) fn push_texel(out: &mut Vec<u8>, raw: [u32; 4], bits: [u32; 4], signs: &[Sign; 4], format: vk::Format) {
+pub(crate) fn push_texel(
+    out: &mut Vec<u8>,
+    raw: [u32; 4],
+    bits: [u32; 4],
+    signs: &[Sign; 4],
+    format: vk::Format,
+) {
     for (index, (&raw, &bits)) in raw.iter().zip(&bits).enumerate() {
         let value = component(raw, bits, signs[index], index);
         if format == vk::Format::R32G32B32A32_SFLOAT {
@@ -160,7 +174,10 @@ mod tests {
         // Alone in the Dark's normal maps: every component signed; Forza Horizon 2's: X, Y, Z
         // biased
         assert_eq!(signs(0x55), [Sign::Signed; 4]);
-        assert_eq!(signs(0b0010_1010), [Sign::Biased, Sign::Biased, Sign::Biased, Sign::Unsigned]);
+        assert_eq!(
+            signs(0b0010_1010),
+            [Sign::Biased, Sign::Biased, Sign::Biased, Sign::Unsigned]
+        );
         assert_eq!(signs(0x3F)[..3], [Sign::Gamma; 3]);
     }
 
@@ -190,7 +207,11 @@ mod tests {
         let two = element(FORMAT_8_8).unwrap();
         assert!(!needs_conversion(two.bits, false, 0b01_0000));
         // D3D9's A2W10V10U10: W unsigned, the rest signed
-        assert!(needs_conversion(element(FORMAT_2_10_10_10).unwrap().bits, false, 0b00_010101));
+        assert!(needs_conversion(
+            element(FORMAT_2_10_10_10).unwrap().bits,
+            false,
+            0b00_010101
+        ));
         assert!(element(crate::xenos_formats::FORMAT_16_16_FLOAT).is_none());
     }
 
@@ -200,8 +221,14 @@ mod tests {
         let value = 0x3FF | (0x200 << 10) | (1 << 20) | (2 << 30);
         assert_eq!(raw_components(value, &packed), [0x3FF, 0x200, 1, 2]);
         assert_eq!(raw_components(0xAB, &element(FORMAT_8).unwrap()), [0xAB; 4]);
-        assert_eq!(converted_format(packed.bits), vk::Format::R16G16B16A16_SNORM);
-        assert_eq!(converted_format(element(FORMAT_16).unwrap().bits), vk::Format::R32G32B32A32_SFLOAT);
+        assert_eq!(
+            converted_format(packed.bits),
+            vk::Format::R16G16B16A16_SNORM
+        );
+        assert_eq!(
+            converted_format(element(FORMAT_16).unwrap().bits),
+            vk::Format::R32G32B32A32_SFLOAT
+        );
     }
 
     #[test]
@@ -209,8 +236,17 @@ mod tests {
         // X8L8V8U8 as 8:8:8:8: U, V signed, L unsigned, X unused
         let mut out = Vec::new();
         let signs = signs(0b00_00_01_01);
-        push_texel(&mut out, [0x81, 0x7F, 0xFF, 0], [8; 4], &signs, vk::Format::R16G16B16A16_SNORM);
-        let values: Vec<i16> = out.chunks(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+        push_texel(
+            &mut out,
+            [0x81, 0x7F, 0xFF, 0],
+            [8; 4],
+            &signs,
+            vk::Format::R16G16B16A16_SNORM,
+        );
+        let values: Vec<i16> = out
+            .chunks(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .collect();
         assert_eq!(values, vec![-i16::MAX, i16::MAX, i16::MAX, 0]);
     }
 }

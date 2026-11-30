@@ -37,6 +37,8 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ("XMsgSendMessage", messages::x_msg_send_message),
     ("XGetVideoMode", video::x_get_video_mode),
     ("XGetAVPack", video::x_get_av_pack),
+    ("XGetVideoCapabilities", video::x_get_video_capabilities),
+    ("XGetDisplaySize", video::x_get_display_size),
     ("XGetGameRegion", video::x_get_game_region),
     ("XGetLanguage", video::x_get_language),
     ("XamGetLocale", video::xam_get_locale),

@@ -15,9 +15,8 @@ const FORMATS: [u32; 5] = [
 
 fn legacy(data: [u32; 4], format: u32, endian: u32) -> Vec<u8> {
     let half = |bits: u32| -> u32 { float_to_half(bits) as u32 };
-    let unorm8 = |bits: u32| -> u32 {
-        (f32::from_bits(bits).clamp(0.0, 1.0) * 255.0).round() as u32
-    };
+    let unorm8 =
+        |bits: u32| -> u32 { (f32::from_bits(bits).clamp(0.0, 1.0) * 255.0).round() as u32 };
     let words: Vec<u32> = match format {
         FORMAT_32_32_32_32_FLOAT_EXPORT => data.to_vec(),
         FORMAT_32_32_FLOAT_EXPORT => data[..2].to_vec(),
@@ -27,8 +26,7 @@ fn legacy(data: [u32; 4], format: u32, endian: u32) -> Vec<u8> {
             half(data[2]) << 16 | half(data[3]),
         ],
         FORMAT_8_8_8_8 => vec![
-            unorm8(data[3]) << 24 | unorm8(data[2]) << 16
-                | unorm8(data[1]) << 8 | unorm8(data[0]),
+            unorm8(data[3]) << 24 | unorm8(data[2]) << 16 | unorm8(data[1]) << 8 | unorm8(data[0]),
         ],
         _ => unreachable!(),
     };
@@ -48,7 +46,11 @@ fn compare(data: [u32; 4]) {
                 chunk.copy_from_slice(&word.to_le_bytes());
             }
             frey_gpu::compressed::swap_endian(bytes, endian);
-            assert_eq!(bytes, expected.as_slice(), "format={format} endian={endian} data={data:x?}");
+            assert_eq!(
+                bytes,
+                expected.as_slice(),
+                "format={format} endian={endian} data={data:x?}"
+            );
             assert!(storage[count * 4..].iter().all(|&b| b == 0xA5));
         }
     }

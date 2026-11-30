@@ -43,8 +43,6 @@ use crate::present::{Pending, Presenter};
 /// Room a new batch vector starts with (it grows as needed; vectors are reused)
 const BATCH_CAPACITY: usize = 256;
 
-
-
 /// Upper bounds of the present-gap buckets (milliseconds); the last bucket is beyond them
 const GAP_BUCKETS_MS: [f64; 8] = [20.0, 34.0, 40.0, 45.0, 50.0, 70.0, 100.0, 200.0];
 /// Longest present gaps kept for the report
@@ -542,10 +540,9 @@ struct Side {
 
 impl Side {
     fn new(device: Arc<Device>, shared: Arc<Shared>) -> Self {
-        let eds3 = device
-            .eds3
-            .any()
-            .then(|| ash::ext::extended_dynamic_state3::Device::new(&device.instance, &device.device));
+        let eds3 = device.eds3.any().then(|| {
+            ash::ext::extended_dynamic_state3::Device::new(&device.instance, &device.device)
+        });
         Self {
             device,
             eds3,
@@ -590,7 +587,8 @@ impl Side {
                         )
                     };
                     if let Err(error) = result {
-                        self.shared.fail(format!("begin early command buffer: {error}"));
+                        self.shared
+                            .fail(format!("begin early command buffer: {error}"));
                         return;
                     }
                     self.early_open = true;
@@ -712,21 +710,27 @@ impl Side {
                         &[],
                     ),
                     DrawTextures::Push(views) => {
-                        let image_infos: [vk::DescriptorImageInfo; crate::renderer::TEXTURE_SLOTS as usize] =
+                        let image_infos: [vk::DescriptorImageInfo;
+                            crate::renderer::TEXTURE_SLOTS as usize] =
                             std::array::from_fn(|slot| {
                                 vk::DescriptorImageInfo::default()
                                     .sampler(views[slot].1)
                                     .image_view(views[slot].0)
                                     .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
                             });
-                        let writes: [vk::WriteDescriptorSet; crate::renderer::TEXTURE_SLOTS as usize] =
+                        let writes: [vk::WriteDescriptorSet;
+                            crate::renderer::TEXTURE_SLOTS as usize] =
                             std::array::from_fn(|slot| {
                                 vk::WriteDescriptorSet::default()
                                     .dst_binding(crate::shader::BINDING_FIRST_TEXTURE + slot as u32)
                                     .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                                     .image_info(std::slice::from_ref(&image_infos[slot]))
                             });
-                        let push = self.device.push_descriptor.as_ref().expect("push textures with push descriptors on");
+                        let push = self
+                            .device
+                            .push_descriptor
+                            .as_ref()
+                            .expect("push textures with push descriptors on");
                         push.cmd_push_descriptor_set(
                             command,
                             vk::PipelineBindPoint::GRAPHICS,
@@ -788,15 +792,26 @@ impl Side {
                 crate::dynamic_state::record(device, command, &raster);
                 self.bound.raster = Some(raster);
             }
-            if let (Some(eds3), Some(blend)) = (&self.eds3, op.blend.filter(|b| self.bound.blend != Some(*b))) {
+            if let (Some(eds3), Some(blend)) = (
+                &self.eds3,
+                op.blend.filter(|b| self.bound.blend != Some(*b)),
+            ) {
                 crate::dynamic_state::record_blend(eds3, command, &blend);
                 self.bound.blend = Some(blend);
             }
-            if let (Some(eds3), Some(a2c)) = (&self.eds3, op.alpha_to_coverage.filter(|v| self.bound.alpha_to_coverage != Some(*v))) {
+            if let (Some(eds3), Some(a2c)) = (
+                &self.eds3,
+                op.alpha_to_coverage
+                    .filter(|v| self.bound.alpha_to_coverage != Some(*v)),
+            ) {
                 crate::dynamic_state::record_alpha_to_coverage(eds3, command, a2c);
                 self.bound.alpha_to_coverage = Some(a2c);
             }
-            if let (Some(eds3), Some(clamp)) = (&self.eds3, op.depth_clamp.filter(|v| self.bound.depth_clamp != Some(*v))) {
+            if let (Some(eds3), Some(clamp)) = (
+                &self.eds3,
+                op.depth_clamp
+                    .filter(|v| self.bound.depth_clamp != Some(*v)),
+            ) {
                 crate::dynamic_state::record_depth_clamp(eds3, command, clamp);
                 self.bound.depth_clamp = Some(clamp);
             }
@@ -810,11 +825,30 @@ impl Side {
                 // bound, the draw, and the bytes written ended into its counter
                 (Some(capture), Some(xfb)) => {
                     let fp = xfb.fp();
-                    (fp.cmd_bind_transform_feedback_buffers_ext)(command, 0, 1, &capture.buffer, &capture.offset, &capture.size);
+                    (fp.cmd_bind_transform_feedback_buffers_ext)(
+                        command,
+                        0,
+                        1,
+                        &capture.buffer,
+                        &capture.offset,
+                        &capture.size,
+                    );
                     // No counter to resume from: the range is written from its start
-                    (fp.cmd_begin_transform_feedback_ext)(command, 0, 0, std::ptr::null(), std::ptr::null());
+                    (fp.cmd_begin_transform_feedback_ext)(
+                        command,
+                        0,
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                    );
                     device.cmd_draw_indexed(command, op.index_count, 1, op.first_index, 0, 0);
-                    (fp.cmd_end_transform_feedback_ext)(command, 0, 1, &capture.counters, &capture.counter_offset);
+                    (fp.cmd_end_transform_feedback_ext)(
+                        command,
+                        0,
+                        1,
+                        &capture.counters,
+                        &capture.counter_offset,
+                    );
                 }
                 _ => device.cmd_draw_indexed(command, op.index_count, 1, op.first_index, 0, 0),
             }
@@ -839,25 +873,31 @@ impl Side {
         // SAFETY: the command buffer this thread recorded; its resources live until the fence
         let early_open = std::mem::take(&mut self.early_open);
         let result = unsafe {
-            let early = if early_open { device.end_command_buffer(self.early) } else { Ok(()) };
-            early.and_then(|()| device.end_command_buffer(self.command)).and_then(|()| {
-                let both = [self.early, self.command];
-                let commands = if early_open { &both[..] } else { &both[1..] };
-                let (waits_buf, signals_buf, sem_count) = match &pending {
-                    Some(p) => ([p.acquired], [p.rendered], 1),
-                    None => ([vk::Semaphore::null()], [vk::Semaphore::null()], 0),
-                };
-                let stages = [vk::PipelineStageFlags::TRANSFER];
-                device.queue_submit(
-                    self.device.queue,
-                    &[vk::SubmitInfo::default()
-                        .command_buffers(commands)
-                        .wait_semaphores(&waits_buf[..sem_count])
-                        .wait_dst_stage_mask(&stages[..sem_count])
-                        .signal_semaphores(&signals_buf[..sem_count])],
-                    fence,
-                )
-            })
+            let early = if early_open {
+                device.end_command_buffer(self.early)
+            } else {
+                Ok(())
+            };
+            early
+                .and_then(|()| device.end_command_buffer(self.command))
+                .and_then(|()| {
+                    let both = [self.early, self.command];
+                    let commands = if early_open { &both[..] } else { &both[1..] };
+                    let (waits_buf, signals_buf, sem_count) = match &pending {
+                        Some(p) => ([p.acquired], [p.rendered], 1),
+                        None => ([vk::Semaphore::null()], [vk::Semaphore::null()], 0),
+                    };
+                    let stages = [vk::PipelineStageFlags::TRANSFER];
+                    device.queue_submit(
+                        self.device.queue,
+                        &[vk::SubmitInfo::default()
+                            .command_buffers(commands)
+                            .wait_semaphores(&waits_buf[..sem_count])
+                            .wait_dst_stage_mask(&stages[..sem_count])
+                            .signal_semaphores(&signals_buf[..sem_count])],
+                        fence,
+                    )
+                })
         };
         self.command = vk::CommandBuffer::null();
         crate::stall::submitted(number, result.is_ok());
@@ -972,7 +1012,10 @@ impl Side {
             .subresource_range(crate::context::range(vk::ImageAspectFlags::COLOR))];
         // SAFETY: recording into the command buffer being recorded
         unsafe {
-            device.cmd_pipeline_barrier2(command, &vk::DependencyInfo::default().image_memory_barriers(&acquired))
+            device.cmd_pipeline_barrier2(
+                command,
+                &vk::DependencyInfo::default().image_memory_barriers(&acquired),
+            )
         };
         let corner = |x: u32, y: u32| vk::Offset3D {
             x: x as i32,

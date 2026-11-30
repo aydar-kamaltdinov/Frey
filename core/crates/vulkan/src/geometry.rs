@@ -4,10 +4,10 @@
 //! Index buffer decoding, primitive restart expansion, quad/rectangle list expansion,
 //! and quad-patch tessellation grid generation for Xenos draw calls.
 
+use crate::renderer::reg;
 use ash::vk;
 use frey_gpu::bus::GpuBus;
 use frey_gpu::renderer::Draw;
-use crate::renderer::reg;
 
 use crate::renderer::{
     float_to_half, half_to_f32, primitive, read_swapped_words_into, MAX_PATCH_SEGMENTS,
@@ -237,8 +237,7 @@ fn indices_from_source(
                 let mut factors: Vec<u32> = source.clone();
                 factors.sort_unstable();
                 factors.dedup();
-                let shown: Vec<f32> =
-                    factors.iter().take(8).map(|&f| f32::from_bits(f)).collect();
+                let shown: Vec<f32> = factors.iter().take(8).map(|&f| f32::from_bits(f)).collect();
                 if mode == "all" {
                     let all: Vec<f32> = source.iter().map(|&f| f32::from_bits(f)).collect();
                     eprintln!(
@@ -263,8 +262,7 @@ fn indices_from_source(
         other => {
             // Debugging aid: the first few draws of an unknown type, with their indices
             static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8
-            {
+            if SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
                 let r = bus.registers();
                 eprintln!(
                     "primitive {other}: vs {:016x} count {count} indices {:?} mode {:08X} vgt {:08X?}",
@@ -280,8 +278,7 @@ fn indices_from_source(
                 );
                 for constant in [8u32, 11, 46, 47, 72, 113, 114, 115, 254, 255] {
                     let base = reg::FLOAT_CONSTANTS + 4 * constant;
-                    let value: Vec<f32> =
-                        (0..4).map(|i| f32::from_bits(r.get(base + i))).collect();
+                    let value: Vec<f32> = (0..4).map(|i| f32::from_bits(r.get(base + i))).collect();
                     eprintln!("  C{constant} = {value:?}");
                 }
             }
@@ -304,8 +301,7 @@ pub(crate) fn expand_rectangles(
     position_format: u32,
     position_signed: bool,
 ) -> Result<Vec<u32>, String> {
-    let (position_slot, position_offset) =
-        position.ok_or("rectangle list without positions")?;
+    let (position_slot, position_offset) = position.ok_or("rectangle list without positions")?;
     if position_slot >= data.len() || position_slot >= strides.len() {
         return Err("rectangle position slot outside its vertex buffers".into());
     }
@@ -364,8 +360,7 @@ pub(crate) fn expand_rectangles(
                         (p[i].0 - p[k].0, p[i].1 - p[k].1),
                         (p[j].0 - p[k].0, p[j].1 - p[k].1),
                     );
-                    (u.0 * w.0 + u.1 * w.1).abs()
-                        / ((u.0.hypot(u.1) * w.0.hypot(w.1)).max(1e-9))
+                    (u.0 * w.0 + u.1 * w.1).abs() / ((u.0.hypot(u.1) * w.0.hypot(w.1)).max(1e-9))
                 };
                 cosine(a).total_cmp(&cosine(b))
             })
@@ -388,8 +383,8 @@ pub(crate) fn expand_rectangles(
                     if vk_[w] == vi[w] && vi[w] == vj[w] {
                         vk_[w]
                     } else {
-                        let value = f32::from_bits(vi[w]) + f32::from_bits(vj[w])
-                            - f32::from_bits(vk_[w]);
+                        let value =
+                            f32::from_bits(vi[w]) + f32::from_bits(vj[w]) - f32::from_bits(vk_[w]);
                         value.to_bits()
                     }
                 })
@@ -399,9 +394,7 @@ pub(crate) fn expand_rectangles(
                     for &(word, shift, bits) in fields {
                         let at = position_offset as usize + word as usize;
                         if at >= stride {
-                            return Err(
-                                "rectangle position attribute outside its stride".into()
-                            );
+                            return Err("rectangle position attribute outside its stride".into());
                         }
                         let mask = u32::MAX >> (32 - bits);
                         let field = |v: &[u32]| (v[at] >> shift) & mask;
@@ -458,7 +451,11 @@ pub(crate) fn patch_cells(bus: &mut dyn GpuBus, source: &[u32]) -> Vec<(u32, u32
             .chunks_exact(QUAD_PATCH_EDGES as usize)
             .enumerate()
             .map(|(p, edges)| {
-                let level = edges.iter().map(|&f| f32::from_bits(f)).fold(min_level, f32::max).min(max_level);
+                let level = edges
+                    .iter()
+                    .map(|&f| f32::from_bits(f))
+                    .fold(min_level, f32::max)
+                    .min(max_level);
                 (p as u32, patch_segments(level))
             })
             .collect()
@@ -485,6 +482,10 @@ pub(crate) fn patch_grid(patches: &[(u32, u32)], quad: bool, source: &mut Vec<u3
             }
         }
     } else {
-        source.extend(patches.iter().flat_map(|&(p, _)| (0..3).map(move |k| p.wrapping_mul(3).wrapping_add(k))));
+        source.extend(
+            patches
+                .iter()
+                .flat_map(|&(p, _)| (0..3).map(move |k| p.wrapping_mul(3).wrapping_add(k))),
+        );
     }
 }

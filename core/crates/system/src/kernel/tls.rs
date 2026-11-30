@@ -60,7 +60,10 @@ impl TlsLayout {
     /// (a block of an exited thread taken for a new one, `ThreadBlock::create`)
     pub fn fill_block(&self, memory: &mut GuestMemory, tls_data: u32) -> Result<(), MemoryFault> {
         let slots = self.slot_count.max(1) * SLOT_BYTES;
-        memory.write_bytes(tls_data - slots, &vec![0; (slots + self.static_area()) as usize])?;
+        memory.write_bytes(
+            tls_data - slots,
+            &vec![0; (slots + self.static_area()) as usize],
+        )?;
         if self.raw_data_size > 0 {
             let mut raw = vec![0u8; self.raw_data_size as usize];
             memory.read(self.raw_data_address, &mut raw)?;
@@ -212,8 +215,12 @@ mod tests {
         let slot = tls.allocate();
         let other = tls.allocate();
         for (index, &block) in blocks.iter().enumerate() {
-            memory.write_u32(Tls::slot_address(block, slot), 0x4E1C_E524 + index as u32).unwrap();
-            memory.write_u32(Tls::slot_address(block, other), 7).unwrap();
+            memory
+                .write_u32(Tls::slot_address(block, slot), 0x4E1C_E524 + index as u32)
+                .unwrap();
+            memory
+                .write_u32(Tls::slot_address(block, other), 7)
+                .unwrap();
         }
         assert!(tls.free(slot, &mut memory, blocks).unwrap());
         assert_eq!(tls.allocate(), slot);

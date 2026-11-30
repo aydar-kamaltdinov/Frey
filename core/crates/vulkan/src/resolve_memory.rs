@@ -1,0 +1,331 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Resolve outputs as guest memory. A resolve writes a rectangle of EDRAM into memory in the
+//! tiled layout of its destination (rows of `pitch` elements, `frey_gpu::tiling::tiled_offset`);
+//! the renderer keeps the result as an image on the GPU instead of writing memory. These rules
+//! keep those images a faithful cache of that memory.
+//!
+//! - The tiled layout keeps every band of `block_rows` rows (32 rows for elements of 4 bytes and
+//!   more, 64 for 2, 128 for 1) in one block of memory, the blocks one after another: a surface's
+//!   memory is `Layout::bytes`.
+//! - Within a block the rows interleave, so which rows of a block hold what is not a byte
+//!   range. Each output's rows are therefore kept on a row line: row `y` at `base + y × row`
+//!   (`row` = the pitch × element size). Two layouts of the same pitch and element size whose
+//!   bases lie whole blocks apart are the same surface seen from two places (`Layout::same_rows`):
+//!   their row lines coincide, and a write of some rows in one is exactly those rows in the
+//!   other. Between other layouts only whole blocks can be told apart (`Layout::blocks`).
+//! - `Layout::place`: a destination inside an output is a place in it (a band) only where the
+//!   layouts are the same rows (predicated tiling resolves its bands so: Alone in the Dark's
+//!   069CA000 = 068E3000 + 224 rows). A surface starting inside a block of another one is not a
+//!   rectangle of it: its rows run across the other's rows (memory reused for another surface).
+//! - `Ranges`: the rows of an output's row line it does not hold as memory is now (never
+//!   written into it, or written since by another output); a read takes each row from the
+//!   output that holds it.
+
+use frey_gpu::tiling::TILE;
+
+/// Elements of this many bytes and more keep every 32 rows in one block of memory; smaller
+/// ones pair rows of tiles (2 bytes: 64 rows, 1 byte: 128) (`frey_gpu::tiling::tiled_offset`;
+/// checked by a test below)
+const ROW_BLOCK_MIN_BYTES: u32 = 4;
+
+/// Where an output (or a texture) lies in memory
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Layout {
+    pub base: u32,
+    /// Elements a row (the destination pitch)
+    pub pitch: u32,
+    /// Rows
+    pub height: u32,
+    /// Bytes an element takes in memory
+    pub texel_bytes: u32,
+}
+
+impl Layout {
+    /// Rows the layout keeps in one block of memory
+    pub fn block_rows(&self) -> u32 {
+        TILE * (ROW_BLOCK_MIN_BYTES / self.texel_bytes.clamp(1, ROW_BLOCK_MIN_BYTES))
+    }
+
+    /// Bytes of one block of rows
+    pub fn block_bytes(&self) -> u32 {
+        self.block_rows() * self.row()
+    }
+
+    /// Bytes a row takes in memory (its share of a block)
+    pub fn row(&self) -> u32 {
+        self.pitch.next_multiple_of(TILE) * self.texel_bytes
+    }
+
+    /// Rows `first..end` on the row line
+    pub fn rows(&self, first: u32, end: u32) -> (u32, u32) {
+        let row = self.row();
+        (
+            self.base.wrapping_add(first * row),
+            self.base.wrapping_add(end.max(first) * row),
+        )
+    }
+
+    /// All its rows on the row line
+    pub fn line(&self) -> (u32, u32) {
+        self.rows(0, self.height)
+    }
+
+    /// The memory the surface takes: whole blocks of rows
+    pub fn bytes(&self) -> (u32, u32) {
+        let block = self.block_bytes();
+        (
+            self.base,
+            self.base.wrapping_add(self.height.div_ceil(self.block_rows()) * block),
+        )
+    }
+
+    /// `range` of the row line widened to the whole blocks of memory it lies in
+    pub fn blocks(&self, (start, end): (u32, u32)) -> (u32, u32) {
+        let block = self.block_bytes();
+        let first = start.wrapping_sub(self.base) / block;
+        let last = end.wrapping_sub(self.base).div_ceil(block);
+        (
+            self.base.wrapping_add(first * block),
+            self.base.wrapping_add(last * block),
+        )
+    }
+
+    /// Whether `other` is the same surface seen from another place: same pitch and element
+    /// size, bases whole blocks apart (their row lines coincide)
+    pub fn same_rows(&self, other: &Layout) -> bool {
+        self.pitch == other.pitch
+            && self.texel_bytes == other.texel_bytes
+            && self.base.abs_diff(other.base) % self.block_bytes() == 0
+    }
+
+    /// The row where `inner` (a surface of the same rows at a later address) starts in this
+    /// output, when its rows lie inside this output; else None
+    pub fn place(&self, inner: &Layout) -> Option<u32> {
+        if inner.base <= self.base || !self.same_rows(inner) {
+            return None;
+        }
+        let first = (inner.base - self.base) / self.row();
+        (first + inner.height <= self.height).then_some(first)
+    }
+}
+
+/// Ranges `start..end` of a row line, kept sorted and disjoint
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Ranges(Vec<(u32, u32)>);
+
+impl Ranges {
+    pub fn add(&mut self, (start, end): (u32, u32)) {
+        if start >= end {
+            return;
+        }
+        let (mut start, mut end) = (start, end);
+        self.0.retain(|&(s, e)| {
+            if e < start || s > end {
+                true
+            } else {
+                start = start.min(s);
+                end = end.max(e);
+                false
+            }
+        });
+        let at = self.0.partition_point(|&(s, _)| s < start);
+        self.0.insert(at, (start, end));
+    }
+
+    pub fn remove(&mut self, (start, end): (u32, u32)) {
+        if start >= end {
+            return;
+        }
+        let mut kept = Vec::with_capacity(self.0.len() + 1);
+        for &(s, e) in &self.0 {
+            if e <= start || s >= end {
+                kept.push((s, e));
+                continue;
+            }
+            if s < start {
+                kept.push((s, start));
+            }
+            if e > end {
+                kept.push((end, e));
+            }
+        }
+        self.0 = kept;
+    }
+
+    pub fn intersects(&self, (start, end): (u32, u32)) -> bool {
+        self.0.iter().any(|&(s, e)| s < end && start < e)
+    }
+
+    /// From `at`, outside these ranges: where the next range starts (`u32::MAX`: none); inside
+    /// one: None
+    pub fn clear_until(&self, at: u32) -> Option<u32> {
+        let mut next = u32::MAX;
+        for &(s, e) in &self.0 {
+            if s <= at && at < e {
+                return None;
+            }
+            if s > at {
+                next = next.min(s);
+            }
+        }
+        Some(next)
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// The bytes two ranges share
+pub(crate) fn overlap(a: (u32, u32), b: (u32, u32)) -> Option<(u32, u32)> {
+    let (start, end) = (a.0.max(b.0), a.1.min(b.1));
+    (start < end).then_some((start, end))
+}
+
+/// What a write of `written` (a range of the writer's row line) makes stale in another
+/// output: exactly those rows when both are the same rows, else every block of the other's
+/// that shares memory with the blocks written (rows within a block interleave in memory)
+pub(crate) fn stale_after(writer: &Layout, written: (u32, u32), other: &Layout) -> Option<(u32, u32)> {
+    if writer.same_rows(other) {
+        return overlap(other.line(), written);
+    }
+    let common = overlap(other.bytes(), writer.blocks(written))?;
+    overlap(other.line(), other.blocks(common))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layout(base: u32, pitch: u32, height: u32) -> Layout {
+        Layout {
+            base,
+            pitch,
+            height,
+            texel_bytes: 4,
+        }
+    }
+
+    #[test]
+    fn rows_of_a_block_are_one_block_of_memory_and_blocks_follow_one_another() {
+        // What `bytes`, `blocks` and `same_rows` rely on, checked against the tiled layout
+        for bytes in [1u32, 2, 4, 8, 16] {
+            let width = 96;
+            let rows = Layout {
+                base: 0,
+                pitch: width,
+                height: 0,
+                texel_bytes: bytes,
+            }
+            .block_rows();
+            assert_eq!(rows, [128, 64, 32, 32, 32][bytes.trailing_zeros() as usize]);
+            for block in 0..3u32 {
+                let first = block * rows * width;
+                for y in block * rows..(block + 1) * rows {
+                    for x in 0..width {
+                        let element = frey_gpu::tiling::tiled_offset(x, y, width, bytes);
+                        assert!(
+                            (first..first + rows * width).contains(&element),
+                            "{bytes} {x} {y}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bands_of_predicated_tiling_are_places_in_their_output() {
+        // Alone in the Dark's 1056-wide outputs: bands of 224 rows at base + 224 rows
+        let output = layout(0x068E_3000, 1056, 600);
+        assert_eq!(output.row(), 1056 * 4);
+        assert_eq!(output.place(&layout(0x069C_A000, 1056, 224)), Some(224));
+        assert_eq!(output.place(&layout(0x06AB_1000, 1056, 152)), Some(448));
+        // Another pitch, another element size or its own base: no place
+        assert_eq!(output.place(&layout(0x069C_A000, 1024, 224)), None);
+        assert_eq!(
+            output.place(&Layout {
+                texel_bytes: 8,
+                ..layout(0x069C_A000, 1056, 224)
+            }),
+            None
+        );
+        assert_eq!(output.place(&output), None);
+    }
+
+    #[test]
+    fn a_surface_inside_a_block_of_rows_is_no_place() {
+        // "band at (704,32)" in an earlier log: 06665000 starts 55 tiles into 0662E000
+        let output = layout(0x0662_E000, 1056, 672);
+        assert_eq!(output.place(&layout(0x0666_5000, 1056, 224)), None);
+        // 2-byte elements: 32 rows in is inside a block of 64
+        let narrow = Layout {
+            texel_bytes: 2,
+            ..layout(0x1000_0000, 1056, 600)
+        };
+        assert_eq!(narrow.place(&Layout { base: 0x1000_0000 + 1056 * 32 * 2, ..narrow }), None);
+        assert_eq!(narrow.place(&Layout { base: 0x1000_0000 + 1056 * 64 * 2, height: 64, ..narrow }), Some(64));
+    }
+
+    #[test]
+    fn a_place_lies_inside_its_output() {
+        // 224 rows on: past a 224-row output, inside it once it grew to 448. Forza Horizon 2's
+        // 720-row scene starting at row 480 of a 720-row output is its own image
+        let output = layout(0x06EF_1000, 1056, 224);
+        assert_eq!(output.place(&layout(0x06FD_8000, 1056, 224)), None);
+        assert_eq!(
+            layout(0x06EF_1000, 1056, 448).place(&layout(0x06FD_8000, 1056, 224)),
+            Some(224)
+        );
+        let scene = layout(0x1000_0000, 1280, 720);
+        assert_eq!(scene.place(&layout(0x1000_0000 + 480 * 1280 * 4, 1280, 720)), None);
+    }
+
+    #[test]
+    fn a_partial_write_of_the_same_rows_leaves_the_rest_of_its_block() {
+        // Alone in the Dark writes a band of 152 rows where 224 were: rows 152-223 keep the
+        // earlier band, though rows 128-159 share a block
+        let earlier = layout(0x0677_9000, 1056, 448);
+        let later = layout(0x0677_9000, 1056, 672);
+        let written = later.rows(0, 152);
+        assert_eq!(stale_after(&later, written, &earlier), Some(earlier.rows(0, 152)));
+    }
+
+    #[test]
+    fn a_write_in_another_layout_makes_whole_blocks_stale() {
+        let output = layout(0x1000_0000, 1056, 600);
+        // A 1024-wide surface 3 rows of `output` on, writing its rows 0-9
+        let other = layout(0x1000_0000 + 3 * output.row(), 1024, 64);
+        let stale = stale_after(&other, other.rows(0, 10), &output).unwrap();
+        // Its first block lies in output's first two blocks
+        assert_eq!(stale, output.rows(0, 64));
+        // Far away: nothing
+        assert_eq!(
+            stale_after(&layout(0x2000_0000, 1024, 64), (0x2000_0000, 0x2000_1000), &output),
+            None
+        );
+    }
+
+    #[test]
+    fn ranges_merge_split_and_answer() {
+        let mut ranges = Ranges::default();
+        ranges.add((10, 20));
+        ranges.add((30, 40));
+        ranges.add((20, 30));
+        assert_eq!(ranges, Ranges(vec![(10, 40)]));
+        ranges.remove((15, 25));
+        assert_eq!(ranges, Ranges(vec![(10, 15), (25, 40)]));
+        assert!(ranges.intersects((14, 16)));
+        assert!(!ranges.intersects((15, 25)));
+        assert_eq!(ranges.clear_until(15), Some(25));
+        assert_eq!(ranges.clear_until(12), None);
+        assert_eq!(ranges.clear_until(40), Some(u32::MAX));
+        ranges.remove((0, 100));
+        assert!(ranges.is_empty());
+        assert_eq!(overlap((0, 10), (5, 20)), Some((5, 10)));
+        assert_eq!(overlap((0, 10), (10, 20)), None);
+    }
+}

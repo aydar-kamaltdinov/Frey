@@ -40,6 +40,7 @@ use frey_gpu::texture::FetchConstant;
 
 use crate::context::{image_barrier, layers, Buffer, Context, Image};
 use crate::index_cache;
+use crate::resolve_memory::{overlap, stale_after, Layout, Ranges};
 use crate::shader::{self, Translated};
 use crate::vertex_cache;
 pub(crate) use crate::xenos_formats::*;
@@ -123,6 +124,49 @@ const TEXTURE_MEMO_ENTRIES: usize = 4096;
 /// Fetch constant sign field (2 bits a channel, X lowest): 3 = gamma on X, Y and Z
 const GAMMA_RGB_MASK: u32 = 0x3F;
 const GAMMA_RGB: u32 = 0x3F;
+/// The components a fetch's texels are converted from by `texture_sign` (their stored bits,
+/// and whether they are a compressed format's decoded bytes), or
+/// None when nothing in its sign field changes the texels or signed BC images apply. Signed
+/// components of other compressed formats stay unconverted (their blocks interpolate before
+/// a conversion could): named in the report.
+fn sign_conversion(format: u32, sign: u32, native: bool) -> Option<([u32; 4], bool)> {
+    use crate::texture_sign::{element, needs_conversion, signs, Sign};
+    use frey_gpu::compressed::{FORMAT_DXN, FORMAT_DXT3A, FORMAT_DXT5A};
+    if let Some(element) = element(format) {
+        return needs_conversion(element.bits, element.replicated, sign)
+            .then_some((element.bits, false));
+    }
+    frey_gpu::compressed::block_bytes(format)?;
+    if native && compressed_signed(format, sign) {
+        return None;
+    }
+    // Decoded blocks: 8-bit components, DXN's X and Y, DXT5A's and DXT3A's one replicated
+    let (bits, replicated) = match format {
+        FORMAT_DXN => ([8, 8, 0, 0], false),
+        FORMAT_DXT5A | FORMAT_DXT3A => ([8, 0, 0, 0], true),
+        _ => ([8; 4], false),
+    };
+    let signed = signs(sign)
+        .iter()
+        .zip(bits)
+        .any(|(&s, b)| (b > 0 || replicated) && s == Sign::Signed);
+    (!signed && needs_conversion(bits, replicated, sign)).then_some((bits, true))
+}
+
+/// Whether a compressed format's channels are read signed: DXT5A its X, DXN its X and Y (the
+/// endpoints two's complement, interpolated as such: Alone in the Dark's normal maps, all
+/// signed, have two thirds of their blocks' endpoints on both sides of zero, which an unsigned
+/// interpolation would turn into -1 halfway)
+fn compressed_signed(format: u32, sign: u32) -> bool {
+    use crate::texture_sign::{signs, Sign};
+    use frey_gpu::compressed::{FORMAT_DXN, FORMAT_DXT5A};
+    let signs = signs(sign);
+    match format {
+        FORMAT_DXT5A => signs[0] == Sign::Signed,
+        FORMAT_DXN => signs[0] == Sign::Signed && signs[1] == Sign::Signed,
+        _ => false,
+    }
+}
 
 /// Normalizes SQ_TEX_0 (`words[0]`) for texture cache keys by retaining only bits
 /// that affect the cached VkImage data or format: `tiled` (bit 31), `pitch` (bits 22..=30),
@@ -135,7 +179,9 @@ fn texture_key_word0(word0: u32) -> u32 {
     let srgb = if ((word0 >> 2) & GAMMA_RGB_MASK) == GAMMA_RGB {
         GAMMA_RGB << 2
     } else {
-        0
+        // Signed and biased components make other images (signed BC images, texels converted
+        // by `texture_sign`): the whole sign field
+        word0 & (0xFF << 2)
     };
     layout | srgb
 }
@@ -397,8 +443,6 @@ const RB_ALPHA_REF: u32 = 0x210E;
 const COPY_SOURCE_DEPTH: u32 = 4;
 const RB_DEPTH_CLEAR: u32 = 0x231D;
 
-/// 32-bit words in one 32×32 tile of a tiled surface
-const TILE_WORDS: u32 = frey_gpu::tiling::TILE * frey_gpu::tiling::TILE;
 
 
 
@@ -610,15 +654,64 @@ struct Resolved {
     /// True when a 7e3 float EDRAM target was resolved via FORMAT_2_10_10_10 as a bit-exact
     /// 32-bit save (kept in R16G16B16A16_SFLOAT so HDR values > 1.0 survive save/restore).
     float10_alias: bool,
+    /// The guest memory the image stands for (`resolve_memory`)
+    memory: Layout,
+    /// Bytes of `memory` this image does not hold as they are now: never written into it, or
+    /// written since by another output (`mark_written`). A read takes those from the output
+    /// that holds them (`texture_parts`)
+    stale: Ranges,
 }
 
-/// A resolve output's top-left part at a texture's size (`cropped_texture`)
+impl Resolved {
+    /// A new image for `memory`, none of it written yet
+    fn new(image: Image, layout: vk::ImageLayout, version: u64, memory: Layout) -> Self {
+        let mut stale = Ranges::default();
+        stale.add(memory.line());
+        Self {
+            image,
+            layout,
+            version,
+            float10_alias: false,
+            memory,
+            stale,
+        }
+    }
+}
+
+/// A texture made of resolve outputs (`cropped_texture`): an output's top-left part at the
+/// texture's size, or the rows of several outputs that hold its memory (`texture_parts`)
 struct Cropped {
     image: Image,
     layout: vk::ImageLayout,
-    /// The source's version (`Resolved::version`) when it was last copied (the resolve count
-    /// before: any resolve anywhere made every crop copy again at its next use)
-    copied: u64,
+    /// The parts and their sources' versions (`Resolved::version`) when last copied (the
+    /// resolve count before: any resolve anywhere made every crop copy again at its next use)
+    copied: Vec<(Part, u64)>,
+}
+
+/// Rows `from_y..from_y + rows` of the resolve output at `source` as rows `to_y..` of a
+/// texture (`cropped_texture`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Part {
+    source: Source,
+    from_y: u32,
+    to_y: u32,
+    rows: u32,
+}
+
+/// A resolve output a texture part is read from: one at its address, or one moved aside
+/// (`VulkanRenderer::park`) that still holds rows of memory nothing wrote since
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    Live(u32),
+    Parked(ParkedKey),
+}
+
+/// Where a texture's memory is held among the resolve outputs (`texture_parts`)
+enum TextureParts {
+    /// In none: read from memory
+    Memory,
+    /// In these rows of outputs, in order (one part: one output)
+    Outputs(Vec<Part>),
 }
 
 /// A cube image whose faces are copied from resolve outputs (`resolved_cube`)
@@ -920,20 +1013,25 @@ fn native_compressed() -> bool {
     *ON.get_or_init(|| std::env::var_os("FREY_DECODED_TEXTURES").is_none_or(|v| v != "1"))
 }
 
-/// The Vulkan format of a compressed fetch format as a native BC image (sRGB when its colour
-/// channels are gamma: SQ_TEX_0 sign 3 on X, Y and Z). BC4/BC5 have no sRGB variants in Vulkan,
-/// so gamma DXN/DXT5A fall back to decoded RGBA8 sRGB.
-fn native_compressed_format(format: u32, gamma: bool) -> Option<vk::Format> {
+/// The Vulkan format of a compressed fetch format as a native BC image, by its SQ_TEX_0 sign
+/// field: sRGB when its colour channels are gamma (sign 3 on X, Y and Z), signed BC4/BC5 when
+/// read signed (`compressed_signed`). BC4/BC5 have no sRGB variants in Vulkan, so gamma
+/// DXN/DXT5A fall back to decoded RGBA8 sRGB.
+fn native_compressed_format(format: u32, sign: u32) -> Option<vk::Format> {
     use frey_gpu::compressed::{FORMAT_DXN, FORMAT_DXT1, FORMAT_DXT2_3, FORMAT_DXT4_5, FORMAT_DXT5A};
-    Some(match (format, gamma) {
-        (FORMAT_DXT1, false) => vk::Format::BC1_RGBA_UNORM_BLOCK,
-        (FORMAT_DXT1, true) => vk::Format::BC1_RGBA_SRGB_BLOCK,
-        (FORMAT_DXT2_3, false) => vk::Format::BC2_UNORM_BLOCK,
-        (FORMAT_DXT2_3, true) => vk::Format::BC2_SRGB_BLOCK,
-        (FORMAT_DXT4_5, false) => vk::Format::BC3_UNORM_BLOCK,
-        (FORMAT_DXT4_5, true) => vk::Format::BC3_SRGB_BLOCK,
-        (FORMAT_DXT5A, false) => vk::Format::BC4_UNORM_BLOCK,
-        (FORMAT_DXN, false) => vk::Format::BC5_UNORM_BLOCK,
+    let gamma = sign & GAMMA_RGB_MASK == GAMMA_RGB;
+    let signed = compressed_signed(format, sign);
+    Some(match (format, gamma, signed) {
+        (FORMAT_DXT1, false, _) => vk::Format::BC1_RGBA_UNORM_BLOCK,
+        (FORMAT_DXT1, true, _) => vk::Format::BC1_RGBA_SRGB_BLOCK,
+        (FORMAT_DXT2_3, false, _) => vk::Format::BC2_UNORM_BLOCK,
+        (FORMAT_DXT2_3, true, _) => vk::Format::BC2_SRGB_BLOCK,
+        (FORMAT_DXT4_5, false, _) => vk::Format::BC3_UNORM_BLOCK,
+        (FORMAT_DXT4_5, true, _) => vk::Format::BC3_SRGB_BLOCK,
+        (FORMAT_DXT5A, false, false) => vk::Format::BC4_UNORM_BLOCK,
+        (FORMAT_DXT5A, false, true) => vk::Format::BC4_SNORM_BLOCK,
+        (FORMAT_DXN, false, false) => vk::Format::BC5_UNORM_BLOCK,
+        (FORMAT_DXN, false, true) => vk::Format::BC5_SNORM_BLOCK,
         _ => return None,
     })
 }
@@ -953,6 +1051,20 @@ fn swizzle_mapping(swizzle: u32, replicate: bool) -> vk::ComponentMapping {
         _ => vk::ComponentSwizzle::ONE,
     };
     vk::ComponentMapping { r: pick(0), g: pick(1), b: pick(2), a: pick(3) }
+}
+
+/// Texture formats whose texels are floats as they are, read without decoding: (bytes a
+/// texel, image format, whether its one component is every component's). The expand formats
+/// are taken as half floats (assumption, `FORMAT_16_16_16_16_EXPAND`)
+fn float_texels(format: u32) -> Option<(u32, vk::Format, bool)> {
+    match format {
+        FORMAT_16_16_16_16_EXPAND => Some((8, vk::Format::R16G16B16A16_SFLOAT, false)),
+        FORMAT_16_16_FLOAT | FORMAT_16_16_EXPAND => Some((4, vk::Format::R16G16_SFLOAT, false)),
+        FORMAT_16_FLOAT | FORMAT_16_EXPAND => Some((2, vk::Format::R16_SFLOAT, true)),
+        FORMAT_32_32_FLOAT_EXPORT => Some((8, vk::Format::R32G32_SFLOAT, false)),
+        FORMAT_32_32_32_32_FLOAT => Some((16, vk::Format::R32G32B32A32_SFLOAT, false)),
+        _ => None,
+    }
 }
 
 /// SQ_TEX_5 PACKED_MIPS: levels of 16 texels and less share one tile (the mip tail)
@@ -1449,6 +1561,7 @@ pub struct VulkanRenderer {
     /// same memory as D24/FS8 (numeric depth) or RGBA8 (bytes decoded by their own shader).
     packed_depth: HashMap<u32, Resolved>,
     /// Resolve outputs sampled as smaller textures: (address, width, height) → the copy
+    /// By (texture address, width, height, packed depth, format)
     cropped: HashMap<(u32, u32, u32, bool, i32), Cropped>,
     /// Resolve outputs of the other kind (colour 8:8:8:8 / depth R32F) last made at an
     /// address the current one replaced: games alternate colour and depth resolves into the
@@ -4050,7 +4163,10 @@ impl VulkanRenderer {
             ..key
         };
         let depth_base = bus.registers().get(reg::RB_DEPTH_INFO) & 0xFFF;
+        // A colour clear of the wide surface waiting for its pass wrote it too (a depth clear
+        // makes its image at once): the place holds that layout from then on
         if self.targets.contains_key(&wide)
+            || self.pending_clears.iter().any(|clear| clear.key == wide)
             || self.depth_targets.contains_key(&(depth_base, wide.pitch, 1))
         {
             (wide, 2)
@@ -5619,6 +5735,7 @@ impl VulkanRenderer {
         // reads the output in the shader-read layout. Without this, Fable II kept the
         // previous crop: a light path stayed visible through a house (app-0.0.115-648fb48).
         self.resolved_writes += 1;
+        self.mark_written(address, area);
         let resolved = self.resolved.get_mut(&address).expect("made");
         resolved.version = self.resolved_writes;
         self.rec.barrier(
@@ -5643,6 +5760,7 @@ impl VulkanRenderer {
         area: vk::Rect2D,
         delta: [i32; 2],
         scale: f32,
+        gather: crate::copy::Gather,
     ) -> Result<(), String> {
         if area.extent.width == 0 || area.extent.height == 0 {
             return Ok(());
@@ -5670,6 +5788,7 @@ impl VulkanRenderer {
             Some(view) => (view, vk::Format::R8G8B8A8_UNORM),
             None => {
                 self.resolved_writes += 1;
+                self.mark_written(address, area);
                 let resolved = self.resolved.get_mut(&address).expect("made");
                 resolved.version = self.resolved_writes;
                 // Only colour outputs are drawn into (`resolve` makes them so)
@@ -5694,7 +5813,7 @@ impl VulkanRenderer {
         };
         let copier = self.copier;
         self.rec.commands(move |device, command| {
-            copier.record(device, command, set, target, format, area, delta, scale)
+            copier.record(device, command, set, target, format, area, delta, scale, gather)
         });
         // A resolve output goes back to the shader-read layout now, outside any pass: left
         // as an attachment, the first draw sampling it ended its pass for the barrier, and the
@@ -5717,42 +5836,41 @@ impl VulkanRenderer {
 
     /// The top-left `width` × `height` of the resolve output at `address` (in shader-read
     /// layout) as an image of its own, copied again after any resolve since the last copy
+    /// The texture at `address` (`width` × `height`) made of `parts` of resolve outputs (or
+    /// of the packed depth image there): copied again whenever a part's source was written.
     fn cropped_texture(
         &mut self,
         address: u32,
+        parts: &[Part],
         width: u32,
         height: u32,
         packed: bool,
     ) -> Result<vk::ImageView, String> {
-        let output = if packed {
-            &self.packed_depth[&address]
-        } else {
-            &self.resolved[&address]
-        };
-        let resolves = output.version;
-        let format = output.image.format;
+        fn output(renderer: &VulkanRenderer, source: Source, packed: bool) -> &Resolved {
+            match source {
+                Source::Live(base) if packed => &renderer.packed_depth[&base],
+                source => renderer.source(source),
+            }
+        }
+        let format = output(self, parts[0].source, packed).image.format;
+        let wanted: Vec<(Part, u64)> = parts
+            .iter()
+            .map(|&part| (part, output(self, part.source, packed).version))
+            .collect();
         // By format too: an output whose format changes within a frame (Fable II's 0EC73000,
         // 8:8:8:8 then 16:16:16:16 float) kept one image and made it again each time; every
         // image destroyed makes the slots forget their descriptor sets (189 made a frame)
         let key = (address, width, height, packed, format.as_raw());
-        let source = output.image.view;
         if let Some(cropped) = self.cropped.get(&key) {
-            if cropped.copied == resolves && cropped.image.format == format {
+            if cropped.copied == wanted && cropped.image.format == format {
                 return Ok(cropped.image.view);
             }
         }
         if !crate::copy::FORMATS.contains(&format) {
-            return Ok(source);
+            // Not drawable: the first source as it is (a depth output read whole)
+            return Ok(output(self, parts[0].source, packed).image.view);
         }
         self.end_pass(PassEnd::CroppedTexture);
-        if self
-            .cropped
-            .get(&key)
-            .is_some_and(|c| c.image.format != format)
-        {
-            let old = self.cropped.remove(&key).expect("checked");
-            self.discard_image(old.image);
-        }
         if !self.cropped.contains_key(&key) {
             let image = self
                 .context
@@ -5769,26 +5887,31 @@ impl VulkanRenderer {
                 Cropped {
                     image,
                     layout: vk::ImageLayout::UNDEFINED,
-                    copied: 0,
+                    copied: Vec::new(),
                 },
             );
         }
-        let set = match self.slot.copy_sets.get(&source) {
-            Some(&set) => set,
-            None => {
-                let set = self
-                    .copier
-                    .set(
-                        self.context.vk(),
-                        self.slot.descriptor_pool,
-                        source,
-                        self.sampler,
-                    )
-                    .map_err(|e| e.to_string())?;
-                self.slot.copy_sets.insert(source, set);
-                set
-            }
-        };
+        let mut sets = Vec::with_capacity(parts.len());
+        for part in parts {
+            let source = output(self, part.source, packed).image.view;
+            let set = match self.slot.copy_sets.get(&source) {
+                Some(&set) => set,
+                None => {
+                    let set = self
+                        .copier
+                        .set(
+                            self.context.vk(),
+                            self.slot.descriptor_pool,
+                            source,
+                            self.sampler,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    self.slot.copy_sets.insert(source, set);
+                    set
+                }
+            };
+            sets.push(set);
+        }
         let cropped = self.cropped.get_mut(&key).expect("made");
         self.rec.barrier(
             cropped.image.image,
@@ -5796,14 +5919,23 @@ impl VulkanRenderer {
             cropped.layout,
             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
         );
-        let area = vk::Rect2D {
-            offset: vk::Offset2D { x: 0, y: 0 },
-            extent: vk::Extent2D { width, height },
-        };
         let (copier, view) = (self.copier, cropped.image.view);
-        self.rec.commands(move |device, command| {
-            copier.record(device, command, set, view, format, area, [0, 0], 1.0)
-        });
+        for (part, set) in parts.iter().zip(sets) {
+            let area = vk::Rect2D {
+                offset: vk::Offset2D {
+                    x: 0,
+                    y: part.to_y as i32,
+                },
+                extent: vk::Extent2D {
+                    width,
+                    height: part.rows,
+                },
+            };
+            let delta = [0, part.from_y as i32 - part.to_y as i32];
+            self.rec.commands(move |device, command| {
+                copier.record(device, command, set, view, format, area, delta, 1.0, crate::copy::Gather::Texel)
+            });
+        }
         self.rec.barrier(
             cropped.image.image,
             cropped.image.aspect,
@@ -5811,10 +5943,224 @@ impl VulkanRenderer {
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         );
         cropped.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
-        cropped.copied = resolves;
+        cropped.copied = wanted;
         self.last_binding = None;
         self.last_textures = None;
         Ok(cropped.image.view)
+    }
+
+    /// The top `height` rows of the output (or packed depth image) at `address`
+    fn top_left(address: u32, height: u32) -> [Part; 1] {
+        [Part {
+            source: Source::Live(address),
+            from_y: 0,
+            to_y: 0,
+            rows: height,
+        }]
+    }
+
+    /// The output a part is read from
+    fn source(&self, source: Source) -> &Resolved {
+        match source {
+            Source::Live(address) => &self.resolved[&address],
+            Source::Parked(key) => &self.parked[&key],
+        }
+    }
+
+    fn source_mut(&mut self, source: Source) -> &mut Resolved {
+        match source {
+            Source::Live(address) => self.resolved.get_mut(&address).expect("live output"),
+            Source::Parked(key) => self.parked.get_mut(&key).expect("parked output"),
+        }
+    }
+
+    /// After `area` of the output at `address` was written: those rows of memory are its own
+    /// now and stale in every other output over them, parked ones too (`Resolved::stale`,
+    /// `resolve_memory::stale_after`). Whole rows: the columns a resolve leaves are the
+    /// pitch's padding past its width.
+    fn mark_written(&mut self, address: u32, area: vk::Rect2D) {
+        let Some(owner) = self.resolved.get_mut(&address) else {
+            return;
+        };
+        let y = area.offset.y.max(0) as u32;
+        let writer = owner.memory;
+        let written = writer.rows(y, y + area.extent.height);
+        owner.stale.remove(written);
+        let others = self
+            .resolved
+            .iter_mut()
+            .filter(|(&base, _)| base != address)
+            .map(|(_, r)| r)
+            .chain(self.parked.values_mut());
+        for other in others {
+            if let Some(stale) = stale_after(&writer, written, &other.memory) {
+                other.stale.add(stale);
+            }
+        }
+    }
+
+    /// Which resolve outputs hold the memory of the texture at `address` as it is now, row by
+    /// row (`resolve_memory`). Memory is one: a resolve to an address inside an output as a band
+    /// of it writes that output there (`resolve`), so a texture there reads it from that output;
+    /// rows another output wrote since are read from that one, parked or not (Alone in the Dark
+    /// resolves each band to one address, the last band 152 rows where the others wrote 224:
+    /// rows 152-223 are the band before's, in the image parked when the destination grew).
+    fn texture_parts(&mut self, fetch: &FetchConstant, address: u32) -> TextureParts {
+        let exact = self.resolved.get(&address);
+        let Some(format) = exact
+            .map(|r| r.image.format)
+            .or_else(|| resolve_format(fetch.format))
+        else {
+            return TextureParts::Memory;
+        };
+        // A texture at an output's own address takes its layout (Gears of War's 322-wide
+        // bloom in its 352-wide output)
+        let read = match exact {
+            Some(r) => Layout {
+                base: address,
+                height: fetch.height,
+                ..r.memory
+            },
+            None => Layout {
+                base: address,
+                pitch: fetch.width.next_multiple_of(tiling::TILE),
+                height: fetch.height,
+                texel_bytes: resolve_texel_bytes(fetch.format),
+            },
+        };
+        if let Some(r) = exact {
+            let whole = fetch.height <= r.image.height;
+            // All its rows current there, or a linear texture (no blocks of rows to follow into
+            // other outputs): the output itself
+            if whole && (!fetch.tiled || !r.stale.intersects(read.line())) {
+                return TextureParts::Outputs(Self::top_left(address, fetch.height).to_vec());
+            }
+        }
+        if !fetch.tiled {
+            return TextureParts::Memory;
+        }
+        // No output over its memory: a texture of memory, as most are
+        let bytes = read.bytes();
+        let covered = exact.is_some()
+            || self
+                .resolved
+                .values()
+                .chain(self.parked.values())
+                .any(|r| overlap(r.memory.bytes(), bytes).is_some());
+        if !covered {
+            return TextureParts::Memory;
+        }
+        let row = read.row();
+        let sources = self
+            .resolved
+            .iter()
+            .map(|(&base, r)| (Source::Live(base), r))
+            .chain(self.parked.iter().map(|(&key, r)| (Source::Parked(key), r)));
+        let candidates: Vec<(Source, Layout, u32, &Ranges)> = sources
+            .filter(|(_, r)| r.image.format == format && r.memory.same_rows(&read))
+            .map(|(source, r)| (source, r.memory, r.image.height, &r.stale))
+            .collect();
+        let mut parts: Vec<Part> = Vec::new();
+        let mut missing = Vec::new();
+        let mut y = 0;
+        while y < fetch.height {
+            let at = read.base.wrapping_add(y * row);
+            // The output holding this row that holds the most rows from here on (live first)
+            let mut best: Option<(Source, u32, u32)> = None;
+            for &(source, memory, height, stale) in &candidates {
+                if at < memory.base {
+                    continue;
+                }
+                let from_y = (at - memory.base) / row;
+                if from_y >= height {
+                    continue;
+                }
+                let Some(clear_end) = stale.clear_until(at) else {
+                    continue;
+                };
+                let end = clear_end.min(memory.rows(0, height).1);
+                let rows = ((end - at) / row).min(fetch.height - y);
+                if best.is_none_or(|(_, _, most)| rows > most) {
+                    best = Some((source, from_y, rows));
+                }
+            }
+            let Some((source, from_y, rows)) = best else {
+                missing.push(y);
+                y += 1;
+                continue;
+            };
+            parts.push(Part {
+                source,
+                from_y,
+                to_y: y,
+                rows,
+            });
+            y += rows;
+        }
+        if missing.is_empty() {
+            return TextureParts::Outputs(parts);
+        }
+        // Rows no output of this layout holds as they are now: memory was written there in
+        // another layout (another pitch, or a surface starting inside a block of rows) or
+        // never by the GPU. Outputs are not written to memory, so it cannot be read from there
+        // either: the output at the address as it was (or memory) for the texture, named
+        let exact = self.resolved.contains_key(&address);
+        self.ignored_note(&format!(
+            "texture {}x{} format {}: {} of {} rows held by no resolve output of its layout as they are now ({})",
+            fetch.width,
+            fetch.height,
+            fetch.format,
+            missing.len(),
+            fetch.height,
+            if exact {
+                "the output at its address as it was"
+            } else {
+                "read from memory"
+            }
+        ));
+        // In the app's log, first cases: the rows missing and the outputs over them
+        static SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+        let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
+        if seen.len() < 64 && !seen.contains(&address) {
+            seen.push(address);
+            let (first, last) = (missing[0], missing[missing.len() - 1]);
+            let over: Vec<String> = self
+                .resolved
+                .iter()
+                .map(|(&base, r)| (format!("{base:08X}"), r))
+                .chain(
+                    self.parked
+                        .iter()
+                        .map(|(key, r)| (format!("parked {:08X}", key.0), r)),
+                )
+                .filter(|(_, r)| overlap(r.memory.bytes(), bytes).is_some())
+                .map(|(name, r)| {
+                    format!(
+                        "{name} {}x{} {:?} pitch {} bytes {} stale {:?}",
+                        r.image.width,
+                        r.image.height,
+                        r.image.format,
+                        r.memory.pitch,
+                        r.memory.texel_bytes,
+                        r.stale
+                    )
+                })
+                .collect();
+            eprintln!(
+                "frame {}: texture {address:08X} {}x{} format {} ({format:?} pitch {} bytes {}): {} rows from {first} to {last} held by no output of its layout; outputs over its memory: {over:?}",
+                self.frames,
+                fetch.width,
+                fetch.height,
+                fetch.format,
+                read.pitch,
+                read.texel_bytes,
+                missing.len()
+            );
+        }
+        if exact {
+            return TextureParts::Outputs(Self::top_left(address, fetch.height).to_vec());
+        }
+        TextureParts::Memory
     }
 
     /// Moves the resolve output at `address` aside (`parked`), by its format; one parked
@@ -6020,7 +6366,7 @@ impl VulkanRenderer {
                     height: size,
                 },
             };
-            self.copy_by_drawing(source, address, Some(target), area, [0, 0], 1.0)?;
+            self.copy_by_drawing(source, address, Some(target), area, [0, 0], 1.0, crate::copy::Gather::Texel)?;
         }
         let cube = self.resolved_cubes.get_mut(&address).expect("made");
         self.rec.barrier(
@@ -6173,34 +6519,59 @@ impl VulkanRenderer {
         if packed {
             let image = &self.packed_depth[&address].image;
             if fetch.width < image.width || fetch.height < image.height {
-                return self.cropped_texture(address, fetch.width, fetch.height, true);
+                return self.cropped_texture(
+                    address,
+                    &Self::top_left(address, fetch.height),
+                    fetch.width,
+                    fetch.height,
+                    true,
+                );
             }
             return Ok(image.view);
         }
-        if self
-            .resolved
-            .get(&address)
-            .is_some_and(|r| r.layout != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-        {
-            self.end_pass(PassEnd::ResolveOutputSampled);
+        let mut parts = self.texture_parts(&fetch, address);
+        // A CPU write over another output read here drops it (`resolve_overwritten`): looked
+        // up again without it
+        if let TextureParts::Outputs(list) = &parts {
+            let sources: Vec<u32> = list
+                .iter()
+                .filter_map(|part| match part.source {
+                    Source::Live(source) if source != address => Some(source),
+                    _ => None,
+                })
+                .collect();
+            let mut dropped = false;
+            for source in sources {
+                dropped |= self.resolve_overwritten(bus, source);
+            }
+            if dropped {
+                parts = self.texture_parts(&fetch, address);
+            }
         }
-        if let Some(resolved) = self.resolved.get_mut(&address) {
-            if resolved.layout != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
-                self.rec.barrier(
-                    resolved.image.image,
-                    resolved.image.aspect,
-                    resolved.layout,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                );
-                resolved.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        if let TextureParts::Outputs(parts) = parts {
+            for part in &parts {
+                let output = self.source(part.source);
+                let (image, aspect, layout) =
+                    (output.image.image, output.image.aspect, output.layout);
+                if layout != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
+                    self.end_pass(PassEnd::ResolveOutputSampled);
+                    self.rec
+                        .barrier(image, aspect, layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                    self.source_mut(part.source).layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+                }
             }
-            let (width, height) = (resolved.image.width, resolved.image.height);
-            // A texture smaller than the output (its pitch padded: Gears of War's 322-wide
-            // bloom in a 352-wide output) samples its top-left part, not the whole image
-            if fetch.width < width || fetch.height < height {
-                return self.cropped_texture(address, fetch.width, fetch.height, false);
+            let first = self.source(parts[0].source);
+            // The whole output at the address: itself. A texture smaller than the output (its
+            // pitch padded: Gears of War's 322-wide bloom in a 352-wide output) or made of
+            // rows of outputs: copied together at its size
+            let whole = parts.len() == 1
+                && parts[0].source == Source::Live(address)
+                && fetch.width == first.image.width
+                && fetch.height == first.image.height;
+            if whole {
+                return Ok(first.image.view);
             }
-            return Ok(self.resolved[&address].image.view);
+            return self.cropped_texture(address, &parts, fetch.width, fetch.height, false);
         }
         // Elements: 8:8:8:8 texels, or 4×4 blocks of a compressed format
         let (block, element) = match fetch.format {
@@ -6213,7 +6584,10 @@ impl VulkanRenderer {
             FORMAT_2_10_10_10 => (1, 4),
             FORMAT_16 => (1, 2),
             FORMAT_8_8 => (1, 2),
-            FORMAT_16_16_16_16_EXPAND => (1, 8),
+            FORMAT_16_16_16_16_EXPAND | FORMAT_32_32_FLOAT_EXPORT => (1, 8),
+            FORMAT_16_16_FLOAT | FORMAT_16_16_EXPAND => (1, 4),
+            FORMAT_16_EXPAND | FORMAT_16_FLOAT => (1, 2),
+            FORMAT_32_32_32_32_FLOAT => (1, 16),
             format => match frey_gpu::compressed::block_bytes(format) {
                 Some(bytes) => (4, bytes),
                 None => {
@@ -6276,13 +6650,13 @@ impl VulkanRenderer {
         let native = faces == 1
             && native_compressed()
             && self.texture_decoder.is_some()
-            && native_compressed_format(fetch.format, sign & GAMMA_RGB_MASK == GAMMA_RGB).is_some()
+            && native_compressed_format(fetch.format, sign).is_some()
             && self.texture_dump.is_none();
         let single_channel = faces == 1
             && ((element == 1 && !fetch.tiled)
                 || fetch.format == FORMAT_32_FLOAT
                 || fetch.format == FORMAT_16
-                || fetch.format == FORMAT_16_16_16_16_EXPAND);
+                || float_texels(fetch.format).is_some());
         let mip_key = texture_mip_key(&words, width, height, native, !cube && !single_channel);
         let key_words = [texture_key_word0(words[0]), words[1] & !0x0F00, words[2], mip_key];
         let swizzle_key = (words[3] >> 1) & 0xFFF;
@@ -6348,7 +6722,15 @@ impl VulkanRenderer {
                 .entry("cube texture with non-square faces sampled as 2D".into())
                 .or_default() += 1;
         }
-        if (sign != 0 && sign & GAMMA_RGB_MASK != GAMMA_RGB) || number_format != 0 {
+        // Signed BC4/BC5 are applied as signed images (`native_compressed_format`, native path
+        // only), other signed or biased components by converting the texels (`texture_sign`);
+        // float formats have no use for the field
+        let converted = faces == 1 && sign_conversion(fetch.format, sign, native).is_some();
+        let applied = (native && compressed_signed(fetch.format, sign)) || converted;
+        let fixed_point = crate::texture_sign::element(fetch.format).is_some()
+            || frey_gpu::compressed::block_bytes(fetch.format).is_some();
+        let sign_ignored = fixed_point && sign != 0 && sign & GAMMA_RGB_MASK != GAMMA_RGB && !applied;
+        if sign_ignored || (fixed_point && number_format != 0) {
             *self
                 .ignored_fetch
                 .entry(format!(
@@ -6384,6 +6766,65 @@ impl VulkanRenderer {
                 ),
                 source.clone(),
             ));
+        }
+        // Signed or biased components (`texture_sign`): each texel converted from its stored
+        // bits, before any filtering
+        if let (Some((bits, compressed)), 1) = (sign_conversion(fetch.format, sign, native), faces) {
+            frey_gpu::compressed::swap_endian(&mut source, fetch.endian);
+            let format = crate::texture_sign::converted_format(bits);
+            let signs = crate::texture_sign::signs(sign);
+            let (tail_x, tail_y) = packed_base_offset(&words, width, height).unwrap_or((0, 0));
+            let mut raw = vec![[0u32; 4]; (width * height) as usize];
+            if compressed {
+                let (tail_x, tail_y) = (tail_x / 4, tail_y / 4);
+                for by in 0..height.div_ceil(4) {
+                    for bx in 0..width.div_ceil(4) {
+                        let index = if fetch.tiled {
+                            tiling::tiled_offset(bx + tail_x, by + tail_y, pitch_blocks, element)
+                        } else {
+                            by * pitch_blocks + bx
+                        } as usize;
+                        let data = &source[index * element as usize..(index + 1) * element as usize];
+                        let decoded = frey_gpu::compressed::decode_block(fetch.format, data);
+                        for (i, texel) in decoded.iter().enumerate() {
+                            let (x, y) = (bx * 4 + i as u32 % 4, by * 4 + i as u32 / 4);
+                            if x < width && y < height {
+                                raw[(y * width + x) as usize] = texel.map(u32::from);
+                            }
+                        }
+                    }
+                }
+            } else {
+                let layout = crate::texture_sign::element(fetch.format).expect("fixed point");
+                let bytes = layout.bytes as usize;
+                for y in 0..height {
+                    for x in 0..width {
+                        let index = if fetch.tiled {
+                            tiling::tiled_offset(x + tail_x, y + tail_y, pitch, layout.bytes)
+                        } else {
+                            y * pitch + x
+                        } as usize;
+                        let mut value = [0u8; 8];
+                        value[..bytes].copy_from_slice(&source[index * bytes..(index + 1) * bytes]);
+                        raw[(y * width + x) as usize] =
+                            crate::texture_sign::raw_components(u64::from_le_bytes(value), &layout);
+                    }
+                }
+            }
+            let mut texels = Vec::with_capacity(
+                (width * height * crate::texture_sign::converted_bytes(format)) as usize,
+            );
+            for components in raw {
+                crate::texture_sign::push_texel(&mut texels, components, bits, &signs, format);
+            }
+            // Its own texels: one level, as the other textures uploaded as they are
+            self.ignored_note(&format!(
+                "texture format {} with signed or biased components (sign {sign:08b}): converted, base level only",
+                fetch.format
+            ));
+            return self.texture_single_channel(
+                &texels, format, false, key, key_words, bytes, cached, &fetch, swizzle,
+            );
         }
         if element == 1 && !fetch.tiled && faces == 1 {
             let pitch = pitch as usize;
@@ -6456,24 +6897,26 @@ impl VulkanRenderer {
                 swizzle,
             );
         }
-        // Four half floats: the texels themselves, in 16-bit order after the endian swap
-        if fetch.format == FORMAT_16_16_16_16_EXPAND && faces == 1 {
+        // Four (EXPAND) or two (16:16 float) half floats: the texels themselves, in 16-bit
+        // order after the endian swap
+        if let (Some((texel_bytes, format, replicate)), 1) = (float_texels(fetch.format), faces) {
             frey_gpu::compressed::swap_endian(&mut source, fetch.endian);
-            let mut texels = Vec::with_capacity((width * height * 8) as usize);
+            let texel_bytes = texel_bytes as usize;
+            let mut texels = Vec::with_capacity(width as usize * height as usize * texel_bytes);
             for y in 0..height {
                 for x in 0..width {
                     let index = if fetch.tiled {
-                        tiling::tiled_offset(x, y, pitch, 8)
+                        tiling::tiled_offset(x, y, pitch, texel_bytes as u32)
                     } else {
                         y * pitch + x
                     } as usize;
-                    texels.extend_from_slice(&source[index * 8..index * 8 + 8]);
+                    texels.extend_from_slice(&source[index * texel_bytes..(index + 1) * texel_bytes]);
                 }
             }
             return self.texture_single_channel(
                 &texels,
-                vk::Format::R16G16B16A16_SFLOAT,
-                false,
+                format,
+                replicate,
                 key,
                 key_words,
                 bytes,
@@ -6803,7 +7246,7 @@ impl VulkanRenderer {
         bytes: u32,
     ) -> Result<vk::ImageView, String> {
         let began = crate::frame_costs::now_nanos();
-        let format = native_compressed_format(fetch.format, sign & GAMMA_RGB_MASK == GAMMA_RGB)
+        let format = native_compressed_format(fetch.format, sign)
             .ok_or("native texture of another format")?;
         // Levels read: the base, then the guest's levels until the packed tail
         let mip_address = frey_gpu::bus::physical_address(words[5] & !0xFFF);
@@ -7594,6 +8037,20 @@ impl VulkanRenderer {
             keys[index] = Some(key);
         }
         let color_mask = color_mask & ((1u32 << (4 * targets)) - 1);
+        // Debugging (env FREY_LOG_FRAME_DRAWS=<frame>): the images each draw of that frame
+        // goes into (after `edram_alias`)
+        if debug().frame_draws == Some(self.frames) {
+            let images: Vec<String> = keys
+                .iter()
+                .take(targets as usize)
+                .flatten()
+                .map(|key| {
+                    let size = self.targets.get(key).map(|t| (t.image.width, t.image.height, t.drawn_height));
+                    format!("{:03X}/{}/{}x{} {size:?}", key.base, key.pitch, key.format, key.samples)
+                })
+                .collect();
+            eprintln!("frame draw targets: scale {scale} mask {color_mask:04X} {images:?}");
+        }
         self.note_colour_over_depth(bus, &keys, targets, color_mask);
         let mut formats = [0u32; MAX_TARGETS];
         for (format, key) in formats.iter_mut().zip(keys.iter()).take(targets as usize) {
@@ -9432,6 +9889,14 @@ impl VulkanRenderer {
             0
         };
         let target_key = self.color_target_at(bus, color_source)?;
+        // Debugging (env FREY_LOG_FRAME_DRAWS=<frame>): the image a resolve of that frame reads
+        if debug().frame_draws == Some(self.frames) {
+            let size = self.targets.get(&target_key).map(|t| (t.image.width, t.image.height, t.drawn_height));
+            eprintln!(
+                "frame resolve source: {:03X}/{}/{}x{} {size:?}",
+                target_key.base, target_key.pitch, target_key.format, target_key.samples
+            );
+        }
         // gpu-005 Xe_ResolveInto submits a RECTLIST with a float2 vertex buffer. D3D also
         // submits several such rectangles in every tiled pass; the scissor alone is not the
         // copy area. Reading through the bus records these changing vertices for replays.
@@ -9519,46 +9984,54 @@ impl VulkanRenderer {
             // The size in memory, not the image's: Fable II's second 256×256 1:5:5:5 terrain
             // map follows the first 128 KiB on and was taken for a band of it (black ground)
             let texel_bytes = resolve_texel_bytes(dest_format);
+            // The memory this resolve writes: rows up to the copy's end of its destination
+            let written = Layout {
+                base: address,
+                pitch: dest_width,
+                height: crop[1] + copy_height,
+                texel_bytes,
+            };
+            // A band of an output (`Layout::place`): the destination starts inside an output of
+            // its pitch, element size and format at a whole block of rows, and the rows written
+            // lie within it. Predicated tiling resolves its bands so (Alone in the Dark:
+            // 069CA000 = 068E3000 + 224 rows). Anything else there is a surface of its own; the
+            // bytes it writes are stale in that output from then on (`mark_written`): Forza
+            // Horizon 2's scene at 15C98000 starts inside a leftover loading output at y 480
+            // but is 720 rows high, and Alone in the Dark resolves into the middle of a row of
+            // tiles of another surface (memory reused within a frame)
             let band = self.resolved.iter().find_map(|(&base, r)| {
-                let size = frey_gpu::tiling::tiled_size_32(r.image.width, r.image.height) / 4
-                    * texel_bytes;
-                let units = (address.wrapping_sub(base)) / texel_bytes;
-                if address <= base
-                    || address >= base + size
-                    || r.image.width != dest_width
-                    || r.image.format != output_format
-                    || units % TILE_WORDS != 0
-                {
-                    return None;
-                }
-                let tile = units / TILE_WORDS;
-                let tiles_per_row = dest_width.div_ceil(frey_gpu::tiling::TILE);
-                let tile_size = frey_gpu::tiling::TILE;
-                let band_y = (tile / tiles_per_row) * tile_size;
-                // A band lies within its image: a whole image that merely starts inside an old
-                // output of its size is its own (Forza Horizon 2's scene at 15C98000 went into
-                // a leftover loading output at y 480, and the level stayed black)
-                let fits = band_fits(band_y, crop[1] + copy_height, r.image.height);
-                // In the app's log, first cases: a resolve inside an older output of its width
-                // taken as its own image because the band would not fit
-                if !fits {
-                    static REJECTED: std::sync::Mutex<Vec<(u32, u32)>> =
+                (r.image.format == output_format)
+                    .then(|| r.memory.place(&written))
+                    .flatten()
+                    .map(|band_y| (base, 0, band_y))
+            });
+            // In the app's log, first cases: a resolve starting inside an output of its layout
+            // that is no band of it
+            if band.is_none() {
+                let inside = self.resolved.iter().find(|(&base, r)| {
+                    let bytes = r.memory.bytes();
+                    address > base
+                        && address < bytes.1
+                        && r.memory.pitch == dest_width
+                        && r.memory.texel_bytes == texel_bytes
+                });
+                if let Some((&base, r)) = inside {
+                    static SEEN: std::sync::Mutex<Vec<(u32, u32)>> =
                         std::sync::Mutex::new(Vec::new());
-                    let mut rejected = REJECTED.lock().unwrap_or_else(|p| p.into_inner());
-                    if rejected.len() < 64 && !rejected.contains(&(address, base)) {
-                        rejected.push((address, base));
+                    let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
+                    if seen.len() < 64 && !seen.contains(&(address, base)) {
+                        seen.push((address, base));
                         eprintln!(
-                            "frame {}: resolve {address:08X} copy {copy_width}x{copy_height} (crop {crop:?}) lies inside the output {base:08X} ({}x{}) at row {band_y} but does not fit there: made its own image",
-                            self.frames, r.image.width, r.image.height
+                            "frame {}: resolve {address:08X} copy {copy_width}x{copy_height} (crop {crop:?}) starts inside the output {base:08X} ({}x{} {:?}) {} bytes on, not as a band of it: its own image, those bytes stale there",
+                            self.frames,
+                            r.image.width,
+                            r.image.height,
+                            r.image.format,
+                            address - base
                         );
                     }
                 }
-                fits.then_some((
-                    base,
-                    (tile % tiles_per_row) * tile_size,
-                    band_y,
-                ))
-            });
+            }
             if debug().log_resolves && self.log.len() < 4000 {
                 self.log.push(format!(
                     "  tile {band:X?} source ({source_x},{source_y}) copy {copy_width}x{copy_height}"
@@ -9584,6 +10057,18 @@ impl VulkanRenderer {
             }
             let (address, dest_x, dest_y) = band.unwrap_or((address, 0, 0));
             let (dest_x, dest_y) = (dest_x + crop[0], dest_y + crop[1]);
+            // Debugging (env FREY_LOG_FRAME_DRAWS=<frame>): where each resolve of that frame lands
+            if debug().frame_draws == Some(self.frames) {
+                let r = bus.registers();
+                eprintln!(
+                    "frame resolve placed: dest {dest_base:08X} {dest_width}x{dest_height} fmt {dest_format} into {address:08X} at ({dest_x},{dest_y}) copy {copy_width}x{copy_height} from ({source_x},{source_y}) rectangle {bounds:?} crop {crop:?} band {band:X?} dest_offset {:08X} window {:08X} scissor {:08X}-{:08X} mode_cntl {:08X}",
+                    r.get(RB_COPY_DEST_OFFSET),
+                    r.get(PA_SC_WINDOW_OFFSET),
+                    r.get(PA_SC_WINDOW_SCISSOR_TL),
+                    r.get(PA_SC_WINDOW_SCISSOR_BR),
+                    r.get(reg::PA_SU_SC_MODE_CNTL),
+                );
+            }
             // A colour output only: a depth resolve (R32F, not drawable) at the same place is
             // made again (copies draw into it: `copy`)
             let fits = band.is_some()
@@ -9619,16 +10104,26 @@ impl VulkanRenderer {
                 self.resolved_generation += 1;
                 self.resolved.insert(
                     address,
-                    Resolved {
+                    Resolved::new(
                         image,
-                        layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        version: self.resolved_writes,
-                        float10_alias,
-                    },
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        self.resolved_writes,
+                        Layout {
+                            base: address,
+                            pitch: width,
+                            height,
+                            texel_bytes,
+                        },
+                    ),
                 );
             }
             if let Some(resolved) = self.resolved.get_mut(&address) {
                 resolved.float10_alias = float10_alias;
+                // The same image written in another destination format of its size (an
+                // 8:8:8:8 and a 2:10:10:10 output alike are R8G8B8A8): memory as written now
+                if band.is_none() {
+                    resolved.memory.texel_bytes = texel_bytes;
+                }
             }
             let (dest_width_left, dest_height_left) = {
                 let resolved = &self.resolved[&address];
@@ -9655,16 +10150,31 @@ impl VulkanRenderer {
                 source_y as i32 - dest_y as i32,
             ];
             let scale = resolve_scale(info);
-            // Same format and no exponent bias: a transfer, not a pass. The draw remains where
-            // the destination format differs (2:10:10:10 is stored as 16-bit float) or RGB is scaled.
-            if !self.transfer_copy(target_key, address, area, delta, scale)? {
+            // A 4x MSAA surface drawn at its samples (`edram_alias`: the wide image, 2×2 samples
+            // a pixel): the resolve reads that image, each pixel from its samples as
+            // RB_COPY_CONTROL COPY_SAMPLE_SELECT (bits 4-6) asks. Read at its own pitch it was
+            // an image nothing was drawn into: Alone in the Dark's tutorial controller (drawn
+            // 4x, resolved as the mean of its samples) came out black
+            let (drawn, sample_scale) = self.edram_alias(bus, target_key);
+            if sample_scale == 2 {
+                let gather = crate::copy::Gather::from_sample_select((control >> 4) & 7);
+                if !matches!(gather, crate::copy::Gather::All) {
+                    self.ignored_note(&format!(
+                        "4x MSAA resolve of {gather:?}: {}",
+                        crate::copy::SAMPLE_PLACES
+                    ));
+                }
+                self.transition(drawn, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
+                let source = self.targets[&drawn].image.view;
+                self.copy_by_drawing(source, address, None, area, delta, scale, gather)?;
+            } else if !self.transfer_copy(target_key, address, area, delta, scale)? {
                 let source = if target_key.samples > 1 {
                     self.resolve_msaa_color(target_key, copy_rect)?
                 } else {
                     self.transition(target_key, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
                     self.targets[&target_key].image.view
                 };
-                self.copy_by_drawing(source, address, None, area, delta, scale)?;
+                self.copy_by_drawing(source, address, None, area, delta, scale, crate::copy::Gather::Texel)?;
             }
             self.resolves += 1;
             self.note_resolve_memory(bus, address, texel_bytes);
@@ -10136,22 +10646,18 @@ impl VulkanRenderer {
             self.depth_target(bus, pitch, samples, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
             self.depth_targets[&depth_key].image.image
         };
-        // A band of a larger depth image resolved earlier (same row pitch): copied into it at
-        // its row, as color bands are
-        let row_bytes = dest_width * 4;
+        // A band of a larger depth output (`Layout::place`), as colour bands are
+        let written = Layout {
+            base: address,
+            pitch: dest_width,
+            height: crop[1] + height,
+            texel_bytes: 4,
+        };
         let band = self.resolved.iter().find_map(|(&start, r)| {
-            let size = r.image.width * 4 * r.image.height;
-            (address > start
-                && address < start + size
-                && r.image.width == dest_width
-                && r.image.format == vk::Format::R32_SFLOAT
-                && (address - start) % row_bytes == 0
-                && band_fits(
-                    (address - start) / row_bytes,
-                    crop[1] + height,
-                    r.image.height,
-                ))
-            .then(|| (start, (address - start) / row_bytes))
+            (r.image.format == vk::Format::R32_SFLOAT)
+                .then(|| r.memory.place(&written))
+                .flatten()
+                .map(|band_y| (start, band_y))
         });
         if debug().log_resolves && self.log.len() < 4000 {
             self.log.push(format!(
@@ -10202,15 +10708,31 @@ impl VulkanRenderer {
             self.resolved_generation += 1;
             self.resolved.insert(
                 address,
-                Resolved {
+                Resolved::new(
                     image,
-                    layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    version: self.resolved_writes,
-                    float10_alias: false,
-                },
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    self.resolved_writes,
+                    Layout {
+                        base: address,
+                        pitch: image_width,
+                        height: image_height,
+                        texel_bytes: 4,
+                    },
+                ),
             );
         }
         self.note_resolve_memory(bus, address, 4);
+        // Where the copy below lands in the output
+        self.mark_written(
+            address,
+            vk::Rect2D {
+                offset: vk::Offset2D {
+                    x: crop[0] as i32,
+                    y: dest_y as i32,
+                },
+                extent: vk::Extent2D { width, height },
+            },
+        );
         let size = width as u64 * height as u64 * 4;
         let staging = self.pooled_buffer(size)?;
         self.resolved_writes += 1;
@@ -10319,15 +10841,21 @@ impl VulkanRenderer {
                 )
                 .map_err(|e| e.to_string())?;
             self.clear_new_image(image.image);
-            self.packed_depth.insert(
-                address,
-                Resolved {
-                    image,
-                    layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    version: output_version,
-                    float10_alias: false,
-                },
+            // Not an output of its own: the depth output's bytes seen as 8:8:8:8
+            let memory = Layout {
+                base: address,
+                pitch: width,
+                height: packed_height,
+                texel_bytes: 4,
+            };
+            let mut packed = Resolved::new(
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                output_version,
+                memory,
             );
+            packed.stale = Ranges::default();
+            self.packed_depth.insert(address, packed);
         }
         if samples > 1 {
             let dst = self.msaa_depth_resolved.get_mut(&depth_key).expect("resolved above");
@@ -11011,10 +11539,6 @@ fn begin_target_pass(
 
 /// Whether `height` rows from row `y` lie in an image `image_height` high, rounded up to whole
 /// tiles (a band's scissor may end on a tile boundary past the image's last row)
-fn band_fits(y: u32, height: u32, image_height: u32) -> bool {
-    y + height <= image_height.next_multiple_of(frey_gpu::tiling::TILE)
-}
-
 /// A 16-bit float's value
 pub(crate) fn half_to_f32(bits: u16) -> f32 {
     let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
@@ -12928,26 +13452,7 @@ mod rectangle_expansion_tests {
 mod audit_frey_vulkan {
     use super::*;
 
-    #[test]
-    fn pooled_sizes_fall_into_classes() {
-        assert_eq!(pooled_size(1), BUFFER_POOL_MIN_BYTES);
-        assert_eq!(pooled_size(BUFFER_POOL_MIN_BYTES), BUFFER_POOL_MIN_BYTES);
-        assert_eq!(
-            pooled_size(BUFFER_POOL_MIN_BYTES + 1),
-            2 * BUFFER_POOL_MIN_BYTES
-        );
-        assert_eq!(pooled_size(1280 * 720 * 4), 4 << 20);
-    }
-
-    #[test]
-    fn band_fits_within_its_image() {
-        // A lower band of a 720-high image, whose scissor may end on a tile boundary
-        assert!(band_fits(512, 208, 720));
-        assert!(band_fits(512, 224, 720));
-        // A whole 720-high image starting inside an old output of its size is not a band
-        assert!(!band_fits(480, 720, 720));
-    }
-    struct Bus {
+        struct Bus {
         registers: frey_gpu::registers::Registers,
     }
     impl GpuBus for Bus {
@@ -12962,6 +13467,117 @@ mod audit_frey_vulkan {
 
     /// A resolved depth image has two views of one guest allocation: numeric depth for
     /// depth-format fetches, and stored D24FS8 bytes for an RGBA8 reinterpretation.
+    #[test]
+    #[ignore = "requires an available headless Vulkan device"]
+    fn a_texture_takes_each_block_of_rows_from_the_output_that_wrote_it_last() {
+        // Output A: 32×96, rows 0-63 written by it. Output B starts 32 rows into A (its own
+        // image: it was resolved before A grew over it) and wrote rows 32-63 of A's memory
+        // since. A texture of A's 96 rows: A's rows 0-31, B's 0-31, then rows 64-95 that no
+        // output wrote (named; A as it was). Then a parked image holding A's rows 0-31 newer
+        // than A, written 20 rows deep in A since: rows 0-19 from A, 20-31 from the parked one
+        const WIDTH: u32 = 32;
+        const A: u32 = 0x10_0000;
+        let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+        let layout = |base, height| Layout {
+            base,
+            pitch: WIDTH,
+            height,
+            texel_bytes: 4,
+        };
+        let block = layout(A, 0).block_bytes();
+        let b = A + block;
+        let add = |renderer: &mut VulkanRenderer, base, height, written: (u32, u32)| {
+            let image = renderer
+                .context
+                .image(
+                    WIDTH,
+                    height,
+                    vk::Format::R8G8B8A8_UNORM,
+                    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                    vk::ImageAspectFlags::COLOR,
+                )
+                .unwrap();
+            let mut output = Resolved::new(
+                image,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                1,
+                layout(base, height),
+            );
+            output.stale.remove(written);
+            renderer.resolved.insert(base, output);
+        };
+        add(&mut renderer, b, 32, (b, b + block));
+        add(&mut renderer, A, 96, (A, A + 2 * block));
+        // B's write after A's: those bytes stale in A
+        renderer.resolved.get_mut(&A).unwrap().stale.add((b, b + block));
+        let fetch = |height: u32| {
+            FetchConstant::decode(&[
+                1 << 31,
+                A | FORMAT_8_8_8_8,
+                (WIDTH - 1) | ((height - 1) << 13),
+                0,
+                0,
+                0,
+            ])
+        };
+        let parts = |renderer: &mut VulkanRenderer, height| match renderer.texture_parts(&fetch(height), A) {
+            TextureParts::Outputs(parts) => parts,
+            TextureParts::Memory => panic!("read from memory"),
+        };
+        let part = |source, from_y, to_y, rows| Part {
+            source: Source::Live(source),
+            from_y,
+            to_y,
+            rows,
+        };
+        assert_eq!(parts(&mut renderer, 32), vec![part(A, 0, 0, 32)]);
+        assert_eq!(parts(&mut renderer, 64), vec![part(A, 0, 0, 32), part(b, 0, 32, 32)]);
+        // Rows 64-95 held by no output: A as it was, named in the report
+        assert_eq!(parts(&mut renderer, 96), vec![part(A, 0, 0, 96)]);
+        assert!(renderer
+            .ignored_fetch
+            .keys()
+            .any(|note| note.contains("32 of 96 rows held by no resolve output")));
+        // A parked image of A's first 32 rows wrote them after A; A wrote rows 0-19 again since
+        let row = layout(A, 0).row();
+        let image = renderer
+            .context
+            .image(
+                WIDTH,
+                32,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                vk::ImageAspectFlags::COLOR,
+            )
+            .unwrap();
+        let key = (A, vk::Format::R8G8B8A8_UNORM, WIDTH, 32);
+        let mut parked = Resolved::new(image, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, 2, layout(A, 32));
+        parked.stale.remove((A, A + block));
+        parked.stale.add((A, A + 20 * row));
+        renderer.parked.insert(key, parked);
+        let a = renderer.resolved.get_mut(&A).unwrap();
+        a.stale.add((A + 20 * row, A + block));
+        assert_eq!(
+            parts(&mut renderer, 64),
+            vec![
+                part(A, 0, 0, 20),
+                Part {
+                    source: Source::Parked(key),
+                    from_y: 20,
+                    to_y: 20,
+                    rows: 12
+                },
+                part(b, 0, 32, 32)
+            ]
+        );
+        // B's texture: B itself
+        let b_fetch = FetchConstant::decode(&[1 << 31, b | FORMAT_8_8_8_8, (WIDTH - 1) | (31 << 13), 0, 0, 0]);
+        assert!(matches!(
+            renderer.texture_parts(&b_fetch, b),
+            TextureParts::Outputs(parts) if parts == vec![part(b, 0, 0, 32)]
+        ));
+    }
+
     #[test]
     #[ignore = "requires an available headless Vulkan device"]
     fn depth_resolve_selects_packed_bits_and_preserves_numeric_depth_across_bands() {
@@ -13100,15 +13716,19 @@ mod audit_frey_vulkan {
         renderer.resolved_writes += 1;
         // A resolve output appeared or went (`resolved_generation`)
         renderer.resolved_generation += 1;
-        renderer.resolved.insert(
-            DESTINATION,
-            Resolved {
-                image: color,
-                layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                version: renderer.resolved_writes,
-                float10_alias: false,
+        let mut output = Resolved::new(
+            color,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            renderer.resolved_writes,
+            Layout {
+                base: DESTINATION,
+                pitch: WIDTH,
+                height: 2 * ROWS,
+                texel_bytes: 4,
             },
         );
+        output.stale = Ranges::default();
+        renderer.resolved.insert(DESTINATION, output);
         fetch(&mut bus, FORMAT_8_8_8_8);
         assert_eq!(renderer.texture(&mut bus, 0).unwrap(), color_view);
         assert_ne!(color_view, packed_view);
@@ -13681,13 +14301,34 @@ mod texture_key_tests {
     fn native_compressed_format_supports_dxn_bc5_and_dxt5a_bc4() {
         use ash::vk;
         use frey_gpu::compressed::{FORMAT_DXN, FORMAT_DXT1, FORMAT_DXT3A, FORMAT_DXT5A};
-        assert_eq!(native_compressed_format(FORMAT_DXT1, false), Some(vk::Format::BC1_RGBA_UNORM_BLOCK));
-        assert_eq!(native_compressed_format(FORMAT_DXT1, true), Some(vk::Format::BC1_RGBA_SRGB_BLOCK));
-        assert_eq!(native_compressed_format(FORMAT_DXN, false), Some(vk::Format::BC5_UNORM_BLOCK));
-        assert_eq!(native_compressed_format(FORMAT_DXN, true), None);
-        assert_eq!(native_compressed_format(FORMAT_DXT5A, false), Some(vk::Format::BC4_UNORM_BLOCK));
-        assert_eq!(native_compressed_format(FORMAT_DXT5A, true), None);
-        assert_eq!(native_compressed_format(FORMAT_DXT3A, false), None);
+        const GAMMA: u32 = super::GAMMA_RGB;
+        // Every channel signed (Alone in the Dark's normal maps: sign 0x55)
+        const SIGNED: u32 = 0x55;
+        assert_eq!(native_compressed_format(FORMAT_DXT1, 0), Some(vk::Format::BC1_RGBA_UNORM_BLOCK));
+        assert_eq!(native_compressed_format(FORMAT_DXT1, GAMMA), Some(vk::Format::BC1_RGBA_SRGB_BLOCK));
+        assert_eq!(native_compressed_format(FORMAT_DXN, 0), Some(vk::Format::BC5_UNORM_BLOCK));
+        assert_eq!(native_compressed_format(FORMAT_DXN, GAMMA), None);
+        assert_eq!(native_compressed_format(FORMAT_DXN, SIGNED), Some(vk::Format::BC5_SNORM_BLOCK));
+        // X signed, Y not: no BC5 variant
+        assert_eq!(native_compressed_format(FORMAT_DXN, 0b01), Some(vk::Format::BC5_UNORM_BLOCK));
+        assert_eq!(native_compressed_format(FORMAT_DXT5A, 0), Some(vk::Format::BC4_UNORM_BLOCK));
+        assert_eq!(native_compressed_format(FORMAT_DXT5A, SIGNED), Some(vk::Format::BC4_SNORM_BLOCK));
+        assert_eq!(native_compressed_format(FORMAT_DXT5A, GAMMA), None);
+        assert_eq!(native_compressed_format(FORMAT_DXT3A, 0), None);
+        // Signed and unsigned DXN are different images in the cache
+        assert_ne!(texture_key_word0(SIGNED << 2), texture_key_word0(0));
+        // Biased DXN (Forza Horizon 2: X, Y, Z biased): decoded blocks converted
+        const BIASED: u32 = 0b0010_1010;
+        assert_eq!(super::sign_conversion(FORMAT_DXN, BIASED, true), Some(([8, 8, 0, 0], true)));
+        assert_ne!(texture_key_word0(BIASED << 2), texture_key_word0(SIGNED << 2));
+        // Signed DXN: a signed BC image, nothing converted
+        assert_eq!(super::sign_conversion(FORMAT_DXN, SIGNED, true), None);
+        // Signed DXT1: its blocks interpolate before a conversion could (named in the report)
+        assert_eq!(super::sign_conversion(FORMAT_DXT1, SIGNED, true), None);
+        // Signed 8:8:8:8 (D3D9's Q8W8V8U8): converted; float formats: nothing
+        assert_eq!(super::sign_conversion(frey_gpu::texture::FORMAT_8_8_8_8, SIGNED, true), Some(([8; 4], false)));
+        assert_eq!(super::sign_conversion(crate::xenos_formats::FORMAT_16_16_FLOAT, SIGNED, true), None);
+        assert_eq!(super::sign_conversion(frey_gpu::texture::FORMAT_8_8_8_8, 0, true), None);
 
         // DXT5A (BC4) replicates R across channels 0..=3 while preserving ZERO/ONE
         let swiz = 0 | (1 << 3) | (4 << 6) | (5 << 9); // R, G, ZERO, ONE

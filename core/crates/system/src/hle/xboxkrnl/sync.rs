@@ -413,6 +413,10 @@ pub fn nt_close(call: &mut Call) -> Result<Outcome, Failure> {
         if let Some(object) = object {
             if !call.kernel.handles.has_object(object) {
                 call.kernel.files.open.remove(&object);
+                // An exited thread's stand-in goes back for reuse with its last handle
+                if call.kernel.thread_tombstones.remove(&object) {
+                    call.kernel.free_thread_tombstones.push(object);
+                }
             }
         }
     }

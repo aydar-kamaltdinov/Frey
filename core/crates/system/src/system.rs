@@ -240,6 +240,57 @@ fn trace_limit() -> u64 {
     })
 }
 
+/// A thread's stack of `size` bytes from the title's virtual memory (64 KiB pages, from the
+/// top), committed: the console kernel keeps stacks out of the title's own allocations too, but
+/// our system data window is 16 MiB, never freed, and ran out when Alone in the Dark started
+/// its 35th thread (ExCreateThread stopped on a fault at 9FFDF310). Released when the thread
+/// exits (`System::exit_thread`).
+fn allocate_stack(
+    memory: &mut GuestMemory,
+    kernel: &mut Kernel,
+    size: u32,
+) -> Result<u32, frey_cpu::memory::MemoryFault> {
+    use crate::kernel::virtual_memory::PageSize;
+    let fault = |address| frey_cpu::memory::MemoryFault {
+        address,
+        write: true,
+    };
+    let base = kernel
+        .virtual_memory
+        .reserve(0, size, PageSize::Large, true)
+        .map_err(|_| fault(0))?;
+    kernel
+        .virtual_memory
+        .commit(memory, base, size)
+        .map_err(|_| fault(base))?;
+    kernel.virtual_memory.set_protect(base, PAGE_READWRITE);
+    Ok(base)
+}
+
+/// Exited threads' blocks waiting before one is taken again: a just-exited thread's object may
+/// still be looked at by a thread that has not closed its handle yet
+const SPARE_BLOCKS_KEPT: usize = 16;
+
+/// The oldest exited thread's blocks no open handle names any more, once enough wait, and the
+/// index of that exited thread's record (for the new thread to take)
+fn take_spare_block(kernel: &mut Kernel) -> Option<(ThreadBlock, Option<usize>)> {
+    if kernel.spare_thread_blocks.len() <= SPARE_BLOCKS_KEPT {
+        return None;
+    }
+    let position = kernel
+        .spare_thread_blocks
+        .iter()
+        .position(|block| !kernel.handles.has_object(block.kthread))?;
+    let spare = kernel.spare_thread_blocks.remove(position)?;
+    let record = kernel.scheduler.threads.iter().position(|thread| {
+        matches!(thread.status, ThreadStatus::Exited(_)) && thread.block.kthread == spare.kthread
+    });
+    Some((spare, record))
+}
+
+/// PAGE_READWRITE (winnt.h): what a stack's pages allow
+const PAGE_READWRITE: u32 = 0x04;
+
 /// Creates a guest thread object (KTHREAD with its header, stack, PCR) ready to run `pc`.
 pub fn create_thread(
     memory: &mut GuestMemory,
@@ -258,7 +309,12 @@ pub fn create_thread(
         stack_size
     };
     let layout = kernel.tls.layout;
-    let block = ThreadBlock::create(memory, data, stack_size, id, pc, &layout)?;
+    let stack_limit = allocate_stack(memory, kernel, stack_size)?;
+    let (spare, record) = match take_spare_block(kernel) {
+        Some((block, record)) => (Some(block), record),
+        None => (None, None),
+    };
+    let block = ThreadBlock::create(memory, data, spare, stack_limit, stack_size, id, pc, &layout)?;
     objects::initialize(memory, block.kthread, ObjectType::Thread, 0)?;
     if kernel.title_process == 0 {
         use crate::kernel::layout::process;
@@ -284,7 +340,7 @@ pub fn create_thread(
         state.gpr[3 + index] = *value;
     }
     let handle = kernel.handles.insert(block.kthread);
-    Ok(kernel.scheduler.spawn(GuestThread {
+    let thread = GuestThread {
         block,
         handle,
         state,
@@ -298,7 +354,16 @@ pub fn create_thread(
         quantum_ends: [0; crate::kernel::scheduler::SPIN_WINDOW],
         quantum_end_count: 0,
         running: false,
-    }))
+    };
+    // The exited thread whose blocks these were gives up its record too, so the thread list
+    // (walked by every scheduler pass) stays as long as the live threads and the spares
+    Ok(match record {
+        Some(index) => {
+            kernel.scheduler.threads[index] = thread;
+            index
+        }
+        None => kernel.scheduler.spawn(thread),
+    })
 }
 
 /// The frame hot spots count from (env `FREY_HOT_FROM`; never started over without it)
@@ -859,8 +924,35 @@ impl System {
     /// Ends thread `index`: its object becomes signaled; the main thread ends the run.
     fn exit_thread(&mut self, index: usize, code: u32) -> Option<Stop> {
         self.wake_pending = true;
-        let kthread = self.kernel.scheduler.threads[index].block.kthread;
+        let block = self.kernel.scheduler.threads[index].block;
+        let kthread = block.kthread;
         self.kernel.scheduler.threads[index].status = ThreadStatus::Exited(code);
+        // Its stack goes back to the title's virtual memory: nothing runs on it any more (the
+        // thread object stays for its handles)
+        if index != 0 {
+            let _ = self
+                .kernel
+                .virtual_memory
+                .release(&mut self.memory, block.stack_limit);
+            // Open handles move to a small signaled stand-in, so the blocks are free to reuse
+            if self.kernel.handles.has_object(kthread) {
+                match self.thread_tombstone() {
+                    Ok(tombstone) => {
+                        self.kernel.handles.repoint(kthread, tombstone);
+                        self.kernel.spare_thread_blocks.push_back(block);
+                    }
+                    Err(fault) => {
+                        return Some(Stop::Cpu {
+                            exit: Exit::MemoryFault(fault),
+                            pc: 0,
+                            thread: index as u32,
+                        })
+                    }
+                }
+            } else {
+                self.kernel.spare_thread_blocks.push_back(block);
+            }
+        }
         if let Err(fault) = objects::set_signal_state(&mut self.memory, kthread, 1) {
             return Some(Stop::Cpu {
                 exit: Exit::MemoryFault(fault),
@@ -869,6 +961,18 @@ impl System {
             });
         }
         (index == 0).then_some(Stop::Exited(code))
+    }
+
+    /// A signaled thread header standing in for an exited thread's KTHREAD (waits on it end at
+    /// once; nothing past the header is read once a thread has exited)
+    fn thread_tombstone(&mut self) -> Result<u32, frey_cpu::memory::MemoryFault> {
+        let tombstone = match self.kernel.free_thread_tombstones.pop() {
+            Some(tombstone) => tombstone,
+            None => self.data.allocate(&mut self.memory, objects::header::SIZE)?,
+        };
+        objects::initialize(&mut self.memory, tombstone, ObjectType::Thread, 1)?;
+        self.kernel.thread_tombstones.insert(tombstone);
+        Ok(tombstone)
     }
 
     /// Debugging (`FREY_TRACE_PC`): the traced instructions thread `thread_id` ran in its
@@ -1384,6 +1488,89 @@ mod audit_deep {
         .unwrap();
         let state = system.kernel.scheduler.threads[0].state.clone();
         (system, state)
+    }
+
+    /// Alone in the Dark starts 35 threads; stacks no longer come from the 16 MiB system data
+    /// window, and an exited thread's stack goes back to the title's virtual memory
+    #[test]
+    fn many_large_stacks_fit_and_an_exited_threads_stack_is_released() {
+        const STACK: u32 = 1 << 20;
+        let mut system = empty_system();
+        system.kernel.tls = crate::kernel::tls::Tls::new(Default::default());
+        for _ in 0..48 {
+            create_thread(
+                &mut system.memory,
+                &mut system.data,
+                &mut system.kernel,
+                STACK,
+                0x1000,
+                &[],
+                false,
+            )
+            .unwrap();
+        }
+        let block = system.kernel.scheduler.threads[5].block;
+        assert!(block.stack_base - block.stack_limit >= STACK);
+        assert!(system.memory.is_mapped(block.stack_base - 4));
+        assert!(system.kernel.virtual_memory.region_of(block.stack_limit).is_some());
+        let r1 = system.kernel.scheduler.threads[5].state.gpr[1] as u32;
+        assert!((block.stack_limit..block.stack_base).contains(&r1));
+        assert!(system.exit_thread(5, 0).is_none());
+        assert!(!system.memory.is_mapped(block.stack_base - 4));
+        assert!(system.kernel.virtual_memory.region_of(block.stack_limit).is_none());
+        // The thread object stays for its handles
+        assert!(system.memory.is_mapped(block.kthread));
+    }
+
+    /// Thousands of short threads whose handles are never closed (Alone in the Dark): the handles
+    /// move to signaled stand-ins and the blocks are reused, so the system data stays small
+    #[test]
+    fn short_threads_with_open_handles_reuse_their_blocks() {
+        let mut system = empty_system();
+        system.kernel.tls = crate::kernel::tls::Tls::new(Default::default());
+        let spawn = |system: &mut System| {
+            create_thread(
+                &mut system.memory,
+                &mut system.data,
+                &mut system.kernel,
+                0x10000,
+                0x1000,
+                &[],
+                false,
+            )
+            .unwrap()
+        };
+        spawn(&mut system);
+        let mut handles = Vec::new();
+        for _ in 0..6000 {
+            let index = spawn(&mut system);
+            handles.push(system.kernel.scheduler.threads[index].handle);
+            assert!(system.exit_thread(index, 0).is_none());
+        }
+        let kthreads: std::collections::BTreeSet<u32> = system
+            .kernel
+            .scheduler
+            .threads
+            .iter()
+            .map(|thread| thread.block.kthread)
+            .filter(|&kthread| kthread != 0)
+            .collect();
+        assert!(kthreads.len() < 64, "{} thread objects made", kthreads.len());
+        // Exited threads' records are taken too: the list scheduler passes walk stays short
+        let records = system.kernel.scheduler.threads.len();
+        assert!(records < 64, "{records} thread records");
+        // Every open handle names a signaled stand-in
+        for &handle in &handles[..10] {
+            let object = system.kernel.handles.object(handle).unwrap();
+            assert!(system.kernel.thread_tombstones.contains(&object));
+            let signal = system.memory.read_u32(object + objects::header::SIGNAL_STATE).unwrap();
+            assert_eq!(signal, 1);
+        }
+        // A new thread's TLS slots start empty
+        let index = spawn(&mut system);
+        let tls = system.kernel.scheduler.threads[index].block.tls_data;
+        let slot = crate::kernel::tls::Tls::slot_address(tls, 0);
+        assert_eq!(system.memory.read_u32(slot).unwrap(), 0);
     }
 
     fn add_test_import(system: &mut System, name: &'static str) -> u32 {

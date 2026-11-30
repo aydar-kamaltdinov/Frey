@@ -8,6 +8,7 @@ use frey_cpu::memory::Memory;
 
 use super::super::{Call, Failure, Outcome};
 use crate::kernel::layout::pcr;
+use crate::kernel::scheduler::ThreadStatus;
 use crate::kernel::tls::Tls;
 
 impl Call<'_> {
@@ -33,6 +34,7 @@ pub fn ke_tls_free(call: &mut Call) -> Result<Outcome, Failure> {
         .scheduler
         .threads
         .iter()
+        .filter(|thread| !matches!(thread.status, ThreadStatus::Exited(_)))
         .map(|thread| thread.block.tls_data);
     let freed = call.kernel.tls.free(slot, call.memory, blocks)?;
     Ok(Outcome::Return(freed as u64))

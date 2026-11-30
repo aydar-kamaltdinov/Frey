@@ -52,12 +52,21 @@ impl TlsLayout {
         let slots = self.slot_count.max(1) * SLOT_BYTES;
         let block = data.allocate(memory, slots + self.static_area())?;
         let tls_data = block + slots;
+        self.fill_block(memory, tls_data)?;
+        Ok(tls_data)
+    }
+
+    /// Makes the TLS block at `tls_data` new: slots zero, the static data copied from the image
+    /// (a block of an exited thread taken for a new one, `ThreadBlock::create`)
+    pub fn fill_block(&self, memory: &mut GuestMemory, tls_data: u32) -> Result<(), MemoryFault> {
+        let slots = self.slot_count.max(1) * SLOT_BYTES;
+        memory.write_bytes(tls_data - slots, &vec![0; (slots + self.static_area()) as usize])?;
         if self.raw_data_size > 0 {
             let mut raw = vec![0u8; self.raw_data_size as usize];
             memory.read(self.raw_data_address, &mut raw)?;
             memory.write_bytes(tls_data, &raw)?;
         }
-        Ok(tls_data)
+        Ok(())
     }
 }
 

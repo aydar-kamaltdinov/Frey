@@ -53,6 +53,19 @@ pub(crate) const COLOR_2_10_10_10_AS_16_16_16_16: u32 = 10;
 pub(crate) const COLOR_2_10_10_10_FLOAT_AS_16_16_16_16: u32 = 12;
 /// 16:16:16:16 fixed: Forza Horizon 2 resolves its 320×180 float bloom targets into it
 pub(crate) const FORMAT_16_16_16_16: u32 = 26;
+/// Texture format 16:16 float (FMT_16_16_FLOAT, a2xx_sq_surfaceformat): Alone in the Dark
+/// resolves its 1040×600 post-processing targets into it and samples them
+pub(crate) const FORMAT_16_16_FLOAT: u32 = 31;
+/// Texture formats 16 and 16:16 "expand" (FMT_16_EXPAND, FMT_16_16_EXPAND): taken as half
+/// floats like 16:16:16:16 expand (assumption; Alone in the Dark samples its 1024×1024 shadow
+/// map, resolved as 16 float, as 16 expand)
+pub(crate) const FORMAT_16_EXPAND: u32 = 27;
+pub(crate) const FORMAT_16_16_EXPAND: u32 = 28;
+/// Texture format 16 float (FMT_16_FLOAT): also a resolve destination (Alone in the Dark's
+/// shadow map)
+pub(crate) const FORMAT_16_FLOAT: u32 = 30;
+/// Texture format 32:32:32:32 float (FMT_32_32_32_32_FLOAT; Alone in the Dark's 8192×3 tables)
+pub(crate) const FORMAT_32_32_32_32_FLOAT: u32 = 38;
 /// Texture format 32 float
 pub(crate) const FORMAT_32_FLOAT: u32 = 36;
 /// 32:32 and 32:32:32:32 float (memory export elements)
@@ -297,6 +310,10 @@ pub(crate) fn resolve_format(format: u32) -> Option<vk::Format> {
         // 2:10:10:10 (Gears of War); 16:16 kept as floats, sampled as they are
         FORMAT_2_10_10_10 => Some(vk::Format::A2B10G10R10_UNORM_PACK32),
         FORMAT_16_16 => Some(vk::Format::R16G16_SFLOAT),
+        // Two half floats, as they are
+        FORMAT_16_16_FLOAT => Some(vk::Format::R16G16_SFLOAT),
+        // One half float
+        FORMAT_16_FLOAT => Some(vk::Format::R16_SFLOAT),
         // 32-bit float (Fable II's luminance chain), sampled as that texture format
         FORMAT_32_FLOAT => Some(vk::Format::R32_SFLOAT),
         // 8-bit (Fable II's loading screen): sampled as (r, 0, 0, 1), not yet with the value
@@ -314,7 +331,7 @@ pub(crate) fn resolve_texel_bytes(format: u32) -> u32 {
     match format {
         FORMAT_16_16_16_16_FLOAT | FORMAT_16_16_16_16 => 8,
         FORMAT_8 => 1,
-        FORMAT_1_5_5_5 => 2,
+        FORMAT_1_5_5_5 | FORMAT_16_FLOAT => 2,
         _ => 4,
     }
 }
@@ -500,5 +517,29 @@ mod clear_color_tests {
             clear_color_for_format(14, 1.5_f32.to_bits()),
             [1.5, 0.0, 0.0, 1.0]
         );
+    }
+}
+
+#[cfg(test)]
+mod resolve_format_tests {
+    use super::*;
+
+    #[test]
+    fn sixteen_sixteen_float_resolves_into_two_half_floats() {
+        // Alone in the Dark's 1040×600 post-processing targets (format 31)
+        assert_eq!(resolve_format(FORMAT_16_16_FLOAT), Some(vk::Format::R16G16_SFLOAT));
+        assert_eq!(resolve_texel_bytes(FORMAT_16_16_FLOAT), 4);
+        // and its shadow map (format 30)
+        assert_eq!(resolve_format(FORMAT_16_FLOAT), Some(vk::Format::R16_SFLOAT));
+        assert_eq!(resolve_texel_bytes(FORMAT_16_FLOAT), 2);
+    }
+
+    #[test]
+    fn every_resolve_output_format_has_a_copy_pipeline() {
+        for format in 0..64 {
+            if let Some(image) = resolve_format(format) {
+                assert!(crate::copy::FORMATS.contains(&image), "format {format}: {image:?}");
+            }
+        }
     }
 }

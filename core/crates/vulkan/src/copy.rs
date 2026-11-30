@@ -13,17 +13,59 @@ use ash::vk;
 
 const VERTEX_SPIRV: &[u8] = include_bytes!("copy/copy.vert.spv");
 const FRAGMENT_SPIRV: &[u8] = include_bytes!("copy/copy.frag.spv");
-/// The fragment shader's push constant: the source origin minus the destination origin, and
-/// the colour scale (a resolve's exponent bias; 1 otherwise)
-const PUSH_BYTES: u32 = 12;
-/// Destination formats (resolve outputs): 8:8:8:8 and 16:16:16:16 float, one pipeline each
-pub const FORMATS: [vk::Format; 6] = [
+/// The fragment shader's push constant: the source origin minus the destination origin, the
+/// colour scale (a resolve's exponent bias; 1 otherwise) and the gather (`Gather`)
+const PUSH_BYTES: u32 = 16;
+
+/// How a destination pixel takes the source (`copy/copy.frag`): one texel, or the samples of a
+/// 4x MSAA surface drawn at its samples (2×2 a pixel: the wide image `edram_alias` gives),
+/// as RB_COPY_CONTROL COPY_SAMPLE_SELECT asks (a2xx rnndb `a2xx_rb_copy_sample_select`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gather {
+    Texel,
+    /// Sample 0-3 alone
+    Sample(u32),
+    /// The mean of samples 0 and 1 (0) or 2 and 3 (1)
+    Pair(u32),
+    /// The mean of all four
+    All,
+}
+
+/// Where sample n lies in its pixel's 2×2 block: (n & 1, n >> 1). Not known from a document:
+/// a resolve of one sample or a pair names it in the report; the mean of all four does not
+/// depend on it
+pub const SAMPLE_PLACES: &str = "sample n at (n & 1, n >> 1) of its 2x2 block";
+
+impl Gather {
+    /// RB_COPY_CONTROL bits 4-6 of a resolve of a 4x surface drawn at its samples
+    pub fn from_sample_select(select: u32) -> Self {
+        match select {
+            0..=3 => Gather::Sample(select),
+            4 => Gather::Pair(0),
+            5 => Gather::Pair(1),
+            _ => Gather::All,
+        }
+    }
+
+    fn code(self) -> u32 {
+        match self {
+            Gather::Texel => 0,
+            Gather::Sample(n) => 1 + n.min(3),
+            Gather::Pair(pair) => 5 + pair.min(1),
+            Gather::All => 7,
+        }
+    }
+}
+/// Destination formats (resolve outputs), one pipeline each: every format `resolve_format`
+/// gives (16 float: Alone in the Dark's shadow map)
+pub const FORMATS: [vk::Format; 7] = [
     vk::Format::R8G8B8A8_UNORM,
     vk::Format::R16G16B16A16_SFLOAT,
     vk::Format::A2B10G10R10_UNORM_PACK32,
     vk::Format::R16G16_SFLOAT,
     vk::Format::R32_SFLOAT,
     vk::Format::R8_UNORM,
+    vk::Format::R16_SFLOAT,
 ];
 /// One triangle covers the viewport
 const VERTICES: u32 = 3;
@@ -203,6 +245,7 @@ impl CopyPipeline {
         area: vk::Rect2D,
         delta: [i32; 2],
         scale: f32,
+        gather: Gather,
     ) {
         let pipeline = FORMATS
             .iter()
@@ -215,6 +258,7 @@ impl CopyPipeline {
             .store_op(vk::AttachmentStoreOp::STORE)];
         let mut push: Vec<u8> = delta.iter().flat_map(|value| value.to_le_bytes()).collect();
         push.extend_from_slice(&scale.to_le_bytes());
+        push.extend_from_slice(&gather.code().to_le_bytes());
         // SAFETY: recording into a command buffer being recorded, outside rendering
         unsafe {
             device.cmd_begin_rendering(
@@ -265,5 +309,22 @@ impl CopyPipeline {
             device.destroy_pipeline_layout(self.layout, None);
             device.destroy_descriptor_set_layout(self.set_layout, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod gather_tests {
+    use super::Gather;
+
+    #[test]
+    fn sample_select_values_give_their_gathers() {
+        // a2xx rnndb a2xx_rb_copy_sample_select: SAMPLE_0..3, SAMPLE_01, SAMPLE_23, SAMPLE_0123
+        assert_eq!(Gather::from_sample_select(2), Gather::Sample(2));
+        assert_eq!(Gather::from_sample_select(4), Gather::Pair(0));
+        assert_eq!(Gather::from_sample_select(5), Gather::Pair(1));
+        // Alone in the Dark's controller picture: RB_COPY_CONTROL 00100060
+        assert_eq!(Gather::from_sample_select((0x0010_0060 >> 4) & 7), Gather::All);
+        assert_eq!(Gather::Texel.code(), 0);
+        assert_eq!(Gather::All.code(), 7);
     }
 }

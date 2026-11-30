@@ -51,9 +51,34 @@ impl Handles {
         }
     }
 
+    /// Removes `handle` without counting it in `closes`: tests that close thousands of handles
+    /// would invalidate the fast-call tests' copy of the table running beside them
+    #[cfg(test)]
+    pub fn remove_quietly(&mut self, handle: u32) -> bool {
+        self.objects.remove(&handle).is_some()
+    }
+
     /// Monotonically incremented whenever a handle is inserted or closed
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Makes every handle of `from` name `to` (an exited thread's handles move to its small
+    /// stand-in, `System::exit_thread`). Not counted in `closes`: the fast-call copy of the
+    /// table (`system::fast_calls`) answers only for objects whose header says mutant, and only
+    /// thread handles are moved. Whether any handle named `from`
+    pub fn repoint(&mut self, from: u32, to: u32) -> bool {
+        let mut moved = false;
+        for entry in self.objects.values_mut() {
+            if *entry == from {
+                *entry = to;
+                moved = true;
+            }
+        }
+        if moved {
+            self.generation += 1;
+        }
+        moved
     }
 
     /// Whether any open handle still references `object` (for duplicated handles on close)

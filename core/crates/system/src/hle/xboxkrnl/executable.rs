@@ -142,8 +142,16 @@ pub fn xex_load_image(call: &mut Call) -> Result<Outcome, Failure> {
 }
 
 /// The module file at the guest path `name`, read and parsed
+/// The module file `name` names, read: a name without a device (`FireProcess_Master.dll`, as
+/// Alone in the Dark loads its physics and codec modules) is looked for beside the title's
+/// executable, in `game:\`
 fn read_module(call: &mut Call, name: &str) -> Option<frey_formats::xex::Xex> {
-    let resolved = call.kernel.files.resolve(name)?;
+    let relative = !name.contains(':') && !name.starts_with('\\');
+    let resolved = call.kernel.files.resolve(name).or_else(|| {
+        relative
+            .then(|| call.kernel.files.resolve(&format!("{TITLE_DEVICE}\\{name}")))
+            .flatten()
+    })?;
     let Some((crate::kernel::files::Node::File(storage), _)) =
         crate::kernel::files::FileSystem::open_node(&resolved)
     else {
@@ -151,6 +159,9 @@ fn read_module(call: &mut Call, name: &str) -> Option<frey_formats::xex::Xex> {
     };
     frey_formats::xex::Xex::read(storage.as_ref()).ok()
 }
+
+/// The device of the title's own files
+const TITLE_DEVICE: &str = "game:";
 
 /// XexGetProcedureAddress(module, ordinal, address*): an export of a loaded module by ordinal
 pub fn xex_get_procedure_address(call: &mut Call) -> Result<Outcome, Failure> {

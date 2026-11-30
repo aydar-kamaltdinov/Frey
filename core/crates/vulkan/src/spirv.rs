@@ -177,6 +177,7 @@ pub mod value {
     pub const DECORATION_BINDING: u32 = 33;
     pub const DECORATION_DESCRIPTOR_SET: u32 = 34;
     pub const DECORATION_OFFSET: u32 = 35;
+    pub const DECORATION_NO_CONTRACTION: u32 = 42;
     pub const BUILT_IN_POSITION: u32 = 0;
     pub const BUILT_IN_POINT_SIZE: u32 = 1;
     pub const BUILT_IN_FRAG_COORD: u32 = 15;

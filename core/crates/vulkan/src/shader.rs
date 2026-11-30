@@ -1636,9 +1636,54 @@ impl Builder {
         self.compute(op::F_MUL, kind, &[a, b])
     }
 
+    /// Error-free transformation of `a + b` (Knuth TwoSum): returns `(s, e)` with `a + b == s + e`
+    /// in exact arithmetic. `NoContraction` prevents the driver compiler from fusing multiplies or
+    /// algebraically cancelling `(s - a)` back to `b`.
+    fn two_sum(&mut self, a: Id, b: Id) -> (Id, Id) {
+        let float = self.float;
+        let s = self.compute(op::F_ADD, float, &[a, b]);
+        self.m.decorate(s, value::DECORATION_NO_CONTRACTION, &[]);
+        let v = self.compute(op::F_SUB, float, &[s, a]);
+        self.m.decorate(v, value::DECORATION_NO_CONTRACTION, &[]);
+        let sv = self.compute(op::F_SUB, float, &[s, v]);
+        self.m.decorate(sv, value::DECORATION_NO_CONTRACTION, &[]);
+        let ea = self.compute(op::F_SUB, float, &[a, sv]);
+        self.m.decorate(ea, value::DECORATION_NO_CONTRACTION, &[]);
+        let eb = self.compute(op::F_SUB, float, &[b, v]);
+        self.m.decorate(eb, value::DECORATION_NO_CONTRACTION, &[]);
+        let e = self.compute(op::F_ADD, float, &[ea, eb]);
+        self.m.decorate(e, value::DECORATION_NO_CONTRACTION, &[]);
+        (s, e)
+    }
+
     fn legacy_dot(&mut self, a: Id, b: Id, count: u32) -> Id {
         let float = self.float;
         if count == 4 {
+            if self.stage == Stage::Vertex {
+                // Xenos DOT4 accumulates all four products with extended internal precision
+                // before rounding once to f32. Lowering OpDot to left-to-right f32 FMAs loses
+                // low bits when large world coordinates cancel (e.g. reversed-Z clip.z and
+                // clip.w differing only by near = 0.01), inverting depth order on thin offsets.
+                let products = self.legacy_mul(a, b, true);
+                self.m
+                    .decorate(products, value::DECORATION_NO_CONTRACTION, &[]);
+                let p0 = self.component(products, 0);
+                let p1 = self.component(products, 1);
+                let p2 = self.component(products, 2);
+                let p3 = self.component(products, 3);
+                let (s01, e01) = self.two_sum(p0, p1);
+                let (s23, e23) = self.two_sum(p2, p3);
+                let (s, e) = self.two_sum(s01, s23);
+                let err01_23 = self.compute(op::F_ADD, float, &[e01, e23]);
+                self.m
+                    .decorate(err01_23, value::DECORATION_NO_CONTRACTION, &[]);
+                let err = self.compute(op::F_ADD, float, &[err01_23, e]);
+                self.m.decorate(err, value::DECORATION_NO_CONTRACTION, &[]);
+                let total = self.compute(op::F_ADD, float, &[s, err]);
+                self.m
+                    .decorate(total, value::DECORATION_NO_CONTRACTION, &[]);
+                return total;
+            }
             return self.compute(op::DOT, float, &[a, b]);
         }
         let products = self.legacy_mul(a, b, true);

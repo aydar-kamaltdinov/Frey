@@ -74,6 +74,15 @@ pub struct Kernel {
     pub lzx: HashMap<u32, lzxd::Lzxd>,
     pub timers: timers::Timers,
     pub scheduler: scheduler::Scheduler,
+    /// PCR, KTHREAD and TLS blocks of exited threads, oldest first, for new threads
+    /// (`system::create_thread`): titles that start threads all the time (Alone in the Dark,
+    /// thousands in a minute) ran the system data window out
+    pub spare_thread_blocks: std::collections::VecDeque<thread_block::ThreadBlock>,
+    /// Stand-ins for exited threads whose handles stay open (a signaled thread header, 16
+    /// bytes, instead of the whole KTHREAD), live and free ones: Alone in the Dark never
+    /// closes the handles of its thousands of one-shot worker threads
+    pub thread_tombstones: frey_gpu::fast_hash::FastSet<u32>,
+    pub free_thread_tombstones: Vec<u32>,
     /// The title's KPROCESS (made with the first thread; 0 before)
     pub title_process: u32,
     /// Address of the stub threads return to when their start routine ends

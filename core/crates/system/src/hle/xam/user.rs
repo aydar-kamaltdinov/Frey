@@ -138,6 +138,17 @@ const SETTING_VALUE_POINTER: u32 = 36;
 /// Longest pointed value kept (title data blobs are at most 1000 bytes)
 const POINTED_VALUE_LIMIT: u32 = 0x1_0000;
 
+/// XPROFILE_GAMERCARD_TITLES_PLAYED (public GFWL xlive.h): titles the profile has played
+const GAMERCARD_TITLES_PLAYED: u32 = 0x1004_0012;
+
+/// A system setting's value on a profile that never set it, where zero is not what a console
+/// reports: a profile playing a title has played at least that one (Alone in the Dark checks
+/// TITLES_PLAYED at START, 82277FB4, and calls a profile with none unreadable: "reconnect the
+/// storage device")
+fn system_default(id: u32) -> Option<i32> {
+    (id == GAMERCARD_TITLES_PLAYED).then_some(1)
+}
+
 fn is_pointed(data_type: u8) -> bool {
     matches!(data_type, DATA_TYPE_UNICODE | DATA_TYPE_BINARY)
 }
@@ -242,6 +253,9 @@ pub fn xam_user_read_profile_settings(call: &mut Call) -> Result<Outcome, Failur
                 };
                 call.memory.write_u32(at, source)?;
                 call.memory.write_u8(at + SETTING_DATA_TYPE, data_type)?;
+                if let Some(value) = system_default(id) {
+                    call.memory.write_u32(at + SETTING_VALUE, value as u32)?;
+                }
                 call.kernel
                     .note_once_keyed(crate::kernel::NOTE_PROFILE_SETTING | id as u64, || {
                         format!("profile setting {id:08X} read as its default (never written)")

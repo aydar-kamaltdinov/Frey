@@ -325,7 +325,14 @@ impl Emitter<'_> {
     }
 
     /// Translates a vector instruction natively; false when it is not one of those.
-    pub(super) fn vector(&mut self, handler: u64, mnemonic: &str, word: u32, pc: u32, index: usize) -> bool {
+    pub(super) fn vector(
+        &mut self,
+        handler: u64,
+        mnemonic: &str,
+        word: u32,
+        pc: u32,
+        index: usize,
+    ) -> bool {
         // VMX128 record forms are instructions of their own, named with a '.'
         let fields = if mnemonic.trim_end_matches('.').ends_with("128") {
             vmx128(word)
@@ -536,7 +543,11 @@ impl Emitter<'_> {
             "vupkhsb" | "vupkhsb128" | "vupklsb" | "vupklsb128" | "vupkhsh" | "vupklsh" => {
                 // Guest high elements are the host's upper half
                 // The VMX128 forms unpack halfwords too (`interpreter::vector`)
-                let size = if mnemonic.contains("sh") || mnemonic.ends_with("128") { 1 } else { 0 };
+                let size = if mnemonic.contains("sh") || mnemonic.ends_with("128") {
+                    1
+                } else {
+                    0
+                };
                 let upper = mnemonic.starts_with("vupkh");
                 let (d, b) = if mnemonic.ends_with("128") {
                     (vd128(word) as usize, vb128(word) as usize)
@@ -561,7 +572,12 @@ impl Emitter<'_> {
                 };
                 let element = field(word, 16, 5) & (count - 1);
                 self.load_vr(SECOND, b);
-                self.emit(arm64::dup_element(size, RESULT, SECOND, count - 1 - element));
+                self.emit(arm64::dup_element(
+                    size,
+                    RESULT,
+                    SECOND,
+                    count - 1 - element,
+                ));
                 self.store_vr(RESULT, d);
             }
             "vspltisb" | "vspltish" | "vspltisw" | "vspltisw128" => {
@@ -660,7 +676,11 @@ impl Emitter<'_> {
             }
             _ => match access(mnemonic) {
                 Some((store, bytes, wide_field)) => {
-                    let register = if wide_field { vd128(word) as usize } else { rt(word) };
+                    let register = if wide_field {
+                        vd128(word) as usize
+                    } else {
+                        rt(word)
+                    };
                     self.vector_access(handler, store, bytes, register, word, pc, index);
                 }
                 None => return false,
@@ -728,7 +748,12 @@ impl Emitter<'_> {
         self.asm.bind(done);
         // nan_override quiets all lanes of its host operand, including numeric lanes.
         // A cached state load in those registers is invalid on one way into this join.
-        let mut changed = vec![(true, RESULT), (true, TEMP), (true, WRAPPED), (false, host::A)];
+        let mut changed = vec![
+            (true, RESULT),
+            (true, TEMP),
+            (true, WRAPPED),
+            (false, host::A),
+        ];
         changed.extend(operands.iter().map(|&operand| (true, operand)));
         self.asm.restore(known, &changed);
     }
@@ -942,7 +967,11 @@ impl Emitter<'_> {
         }
         self.effective_address(super::Form::Indexed, word);
         // Aligned to the access: it never crosses a page
-        self.emit(arm64::clear_low_bits(ADDRESS, ADDRESS, bytes.trailing_zeros()));
+        self.emit(arm64::clear_low_bits(
+            ADDRESS,
+            ADDRESS,
+            bytes.trailing_zeros(),
+        ));
         let entry = self.slow_entry();
         let join = self.asm.label();
         // Registers either way changes; what else is known survives (the slow path reloads it)
@@ -967,7 +996,9 @@ impl Emitter<'_> {
             self.emit(arm64::ubfx(false, T2, ADDRESS, 0, PAGE_SHIFT));
             self.emit(arm64::sub_imm(false, T1, T1, 1));
             if store {
-                self.emit(arm64::load_store_register(1, true, T3, CODE_PAGES, T1, false));
+                self.emit(arm64::load_store_register(
+                    1, true, T3, CODE_PAGES, T1, false,
+                ));
                 self.asm.compare_zero_to(T3, false, true, entry);
             }
             self.emit(arm64::add_reg(true, T1, T2, T1, PAGE_SHIFT));
@@ -1021,5 +1052,4 @@ impl Emitter<'_> {
             result: (!store).then(|| vr(register)),
         });
     }
-
 }

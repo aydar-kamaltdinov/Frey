@@ -283,7 +283,11 @@ pub fn bitmask_immediate(value: u64, wide: bool) -> Option<(u32, u32, u32)> {
         }
         size = half;
     }
-    let mask = if size == 64 { u64::MAX } else { (1u64 << size) - 1 };
+    let mask = if size == 64 {
+        u64::MAX
+    } else {
+        (1u64 << size) - 1
+    };
     let element = value & mask;
     let ones = element.count_ones();
     if ones == 0 || ones == size {
@@ -721,9 +725,9 @@ impl Branch {
     /// The instruction branching `offset` instructions on, or None out of its range
     pub fn encode(self, offset: i64) -> Option<u32> {
         match self {
-            Branch::Always => {
-                (-(1i64 << 25)..(1i64 << 25)).contains(&offset).then(|| b(offset as i32))
-            }
+            Branch::Always => (-(1i64 << 25)..(1i64 << 25))
+                .contains(&offset)
+                .then(|| b(offset as i32)),
             Branch::Condition(condition) => (-(1i64 << 18)..(1i64 << 18))
                 .contains(&offset)
                 .then(|| b_cond(condition, offset as i32)),
@@ -792,7 +796,11 @@ struct StateAccess {
 fn unsigned_offset_access(word: u32) -> Option<(u32, bool, u32, Reg, Reg, u32)> {
     (word & 0x3B00_0000 == 0x3900_0000).then(|| {
         let (size, vector, opc) = (word >> 30, word & (1 << 26) != 0, (word >> 22) & 3);
-        let bytes = if vector && size == 0 && opc >= 2 { 16 } else { 1 << size };
+        let bytes = if vector && size == 0 && opc >= 2 {
+            16
+        } else {
+            1 << size
+        };
         let offset = ((word >> 10) & 0xFFF) * bytes;
         (size, vector, opc, (word >> 5) & 31, word & 31, offset)
     })
@@ -886,7 +894,9 @@ impl Assembler {
                     return Some(Some(match (vector, access.bytes) {
                         (true, _) => simd3(simd::ORR, 0, register, held.register, held.register),
                         (false, 8) => mov(register, held.register),
-                        (false, _) => logic_reg(false, Logic::Orr, false, register, ZR, held.register),
+                        (false, _) => {
+                            logic_reg(false, Logic::Orr, false, register, ZR, held.register)
+                        }
                     }));
                 }
                 return None;
@@ -1213,7 +1223,10 @@ mod system_assembler {
             (simd3(simd::ADD, 1, 0, 1, 2), "add v0.8h, v1.8h, v2.8h"),
             (simd3(simd::SUB, 2, 0, 1, 2), "sub v0.4s, v1.4s, v2.4s"),
             (simd3(simd::SQADD, 1, 0, 1, 2), "sqadd v0.8h, v1.8h, v2.8h"),
-            (simd3(simd::UQADD, 0, 0, 1, 2), "uqadd v0.16b, v1.16b, v2.16b"),
+            (
+                simd3(simd::UQADD, 0, 0, 1, 2),
+                "uqadd v0.16b, v1.16b, v2.16b",
+            ),
             (simd3(simd::SQSUB, 2, 3, 4, 5), "sqsub v3.4s, v4.4s, v5.4s"),
             (simd3(simd::UQSUB, 1, 3, 4, 5), "uqsub v3.8h, v4.8h, v5.8h"),
             (simd3(simd::SSHL, 1, 0, 1, 3), "sshl v0.8h, v1.8h, v3.8h"),
@@ -1222,8 +1235,14 @@ mod system_assembler {
             (simd3(simd::UMAX, 0, 0, 1, 2), "umax v0.16b, v1.16b, v2.16b"),
             (simd3(simd::SMIN, 2, 0, 1, 2), "smin v0.4s, v1.4s, v2.4s"),
             (simd3(simd::UMIN, 1, 0, 1, 2), "umin v0.8h, v1.8h, v2.8h"),
-            (simd3(simd::SRHADD, 0, 0, 1, 2), "srhadd v0.16b, v1.16b, v2.16b"),
-            (simd3(simd::URHADD, 2, 0, 1, 2), "urhadd v0.4s, v1.4s, v2.4s"),
+            (
+                simd3(simd::SRHADD, 0, 0, 1, 2),
+                "srhadd v0.16b, v1.16b, v2.16b",
+            ),
+            (
+                simd3(simd::URHADD, 2, 0, 1, 2),
+                "urhadd v0.4s, v1.4s, v2.4s",
+            ),
             (simd3(simd::ZIP1, 1, 0, 2, 1), "zip1 v0.8h, v2.8h, v1.8h"),
             (simd3(simd::ZIP2, 2, 0, 2, 1), "zip2 v0.4s, v2.4s, v1.4s"),
             (simd3(simd::AND, 0, 0, 1, 2), "and v0.16b, v1.16b, v2.16b"),
@@ -1236,12 +1255,30 @@ mod system_assembler {
             (simd2(simd::REV64, 0, 0, 0), "rev64 v0.16b, v0.16b"),
             (narrow(Narrow::Truncate, false, 0, 0, 2), "xtn v0.8b, v2.8h"),
             (narrow(Narrow::Truncate, true, 1, 0, 1), "xtn2 v0.8h, v1.4s"),
-            (narrow(Narrow::SignedSaturate, false, 0, 0, 2), "sqxtn v0.8b, v2.8h"),
-            (narrow(Narrow::SignedSaturate, true, 1, 0, 1), "sqxtn2 v0.8h, v1.4s"),
-            (narrow(Narrow::UnsignedSaturate, false, 1, 0, 2), "uqxtn v0.4h, v2.4s"),
-            (narrow(Narrow::UnsignedSaturate, true, 0, 0, 1), "uqxtn2 v0.16b, v1.8h"),
-            (narrow(Narrow::SignedToUnsignedSaturate, false, 0, 0, 2), "sqxtun v0.8b, v2.8h"),
-            (narrow(Narrow::SignedToUnsignedSaturate, true, 0, 0, 1), "sqxtun2 v0.16b, v1.8h"),
+            (
+                narrow(Narrow::SignedSaturate, false, 0, 0, 2),
+                "sqxtn v0.8b, v2.8h",
+            ),
+            (
+                narrow(Narrow::SignedSaturate, true, 1, 0, 1),
+                "sqxtn2 v0.8h, v1.4s",
+            ),
+            (
+                narrow(Narrow::UnsignedSaturate, false, 1, 0, 2),
+                "uqxtn v0.4h, v2.4s",
+            ),
+            (
+                narrow(Narrow::UnsignedSaturate, true, 0, 0, 1),
+                "uqxtn2 v0.16b, v1.8h",
+            ),
+            (
+                narrow(Narrow::SignedToUnsignedSaturate, false, 0, 0, 2),
+                "sqxtun v0.8b, v2.8h",
+            ),
+            (
+                narrow(Narrow::SignedToUnsignedSaturate, true, 0, 0, 1),
+                "sqxtun2 v0.16b, v1.8h",
+            ),
             (sign_extend_long(false, 0, 0, 1), "sxtl v0.8h, v1.8b"),
             (sign_extend_long(true, 0, 0, 1), "sxtl2 v0.8h, v1.16b"),
             (sign_extend_long(false, 1, 0, 1), "sxtl v0.4s, v1.4h"),
@@ -1316,9 +1353,17 @@ mod bitmask_tests {
         let levels = size - 1;
         let s = imms & levels;
         let r = immr & levels;
-        let mask = if size == 64 { u64::MAX } else { (1u64 << size) - 1 };
+        let mask = if size == 64 {
+            u64::MAX
+        } else {
+            (1u64 << size) - 1
+        };
         let welem = (1u64 << (s + 1)) - 1;
-        let element = if r == 0 { welem } else { ((welem >> r) | (welem << (size - r))) & mask };
+        let element = if r == 0 {
+            welem
+        } else {
+            ((welem >> r) | (welem << (size - r))) & mask
+        };
         let width = if wide { 64 } else { 32 };
         let mut value = 0u64;
         let mut at = 0;
@@ -1326,7 +1371,11 @@ mod bitmask_tests {
             value |= element << at;
             at += size;
         }
-        if wide { value } else { value & 0xFFFF_FFFF }
+        if wide {
+            value
+        } else {
+            value & 0xFFFF_FFFF
+        }
     }
 
     #[test]
@@ -1339,17 +1388,29 @@ mod bitmask_tests {
                 let mut b = mb;
                 loop {
                     m |= 1u64 << (31 - b);
-                    if b == me { break; }
+                    if b == me {
+                        break;
+                    }
                     b = (b + 1) % 32;
                 }
                 values.push((m, false));
                 values.push((m, true));
             }
         }
-        values.extend([(0x5555_5555_5555_5555, true), (0x00FF_00FF_00FF_00FF, true), (0xF0F0_F0F0, false), (0x1234, false), (0xFFFF, false)]);
+        values.extend([
+            (0x5555_5555_5555_5555, true),
+            (0x00FF_00FF_00FF_00FF, true),
+            (0xF0F0_F0F0, false),
+            (0x1234, false),
+            (0xFFFF, false),
+        ]);
         for (value, wide) in values {
             if let Some((n, r, s)) = bitmask_immediate(value, wide) {
-                assert_eq!(decode(n, r, s, wide), if wide { value } else { value & 0xFFFF_FFFF }, "{value:#x} wide {wide}");
+                assert_eq!(
+                    decode(n, r, s, wide),
+                    if wide { value } else { value & 0xFFFF_FFFF },
+                    "{value:#x} wide {wide}"
+                );
             }
         }
         // Contiguous runs always encode

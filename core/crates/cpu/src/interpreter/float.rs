@@ -227,7 +227,10 @@ pub fn fmul<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
 pub fn fmuls<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let (a, c) = (core.fpr(ra(word)), core.fpr(rc(word)));
     let mode = core.rounding_mode();
-    core.finish_float(word, single_rounded(propagate(&[a, c], || rounded_multiply(a, c, mode)), mode))
+    core.finish_float(
+        word,
+        single_rounded(propagate(&[a, c], || rounded_multiply(a, c, mode)), mode),
+    )
 }
 
 /// FPSCR[RN]
@@ -286,7 +289,11 @@ fn rounded_multiply(a: f64, b: f64, mode: u32) -> f64 {
     if mode == ROUND_NEAREST || !a.is_finite() || !b.is_finite() {
         return product;
     }
-    let error = if product.is_finite() { a.mul_add(b, -product) } else { 0.0 };
+    let error = if product.is_finite() {
+        a.mul_add(b, -product)
+    } else {
+        0.0
+    };
     directed(product, error, mode)
 }
 
@@ -296,7 +303,11 @@ fn rounded_divide(a: f64, b: f64, mode: u32) -> f64 {
         return quotient;
     }
     // a - q*b exactly: its sign over b's is the error's
-    let remainder = if quotient.is_finite() { (-quotient).mul_add(b, a) } else { 0.0 };
+    let remainder = if quotient.is_finite() {
+        (-quotient).mul_add(b, a)
+    } else {
+        0.0
+    };
     directed(quotient, remainder * b.signum(), mode)
 }
 
@@ -546,7 +557,10 @@ mod tests {
         // 1/3 is between two doubles: up and down differ by one step, nearest is one of them
         assert_eq!(third(ROUND_UP), third(ROUND_DOWN).next_up());
         assert_eq!(third(ROUND_TOWARD_ZERO), third(ROUND_DOWN));
-        assert_eq!(rounded_divide(-1.0, 3.0, ROUND_TOWARD_ZERO), -third(ROUND_DOWN));
+        assert_eq!(
+            rounded_divide(-1.0, 3.0, ROUND_TOWARD_ZERO),
+            -third(ROUND_DOWN)
+        );
         // Exact results do not move
         assert_eq!(rounded_multiply(1.5, 2.0, ROUND_UP), 3.0);
         assert_eq!(rounded_sqrt(4.0, ROUND_DOWN), 2.0);

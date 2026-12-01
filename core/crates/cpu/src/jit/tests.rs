@@ -31,7 +31,9 @@ impl std::ops::Deref for Bytes {
         match self {
             Self::Owned(bytes) => bytes,
             // SAFETY: the object's mapping of PHYSICAL_PAGES pages, alive with the memory
-            Self::Shared(bytes) => unsafe { std::slice::from_raw_parts(*bytes, PHYSICAL_PAGES << 12) },
+            Self::Shared(bytes) => unsafe {
+                std::slice::from_raw_parts(*bytes, PHYSICAL_PAGES << 12)
+            },
         }
     }
 }
@@ -41,7 +43,9 @@ impl std::ops::DerefMut for Bytes {
         match self {
             Self::Owned(bytes) => bytes,
             // SAFETY: as in deref
-            Self::Shared(bytes) => unsafe { std::slice::from_raw_parts_mut(*bytes, PHYSICAL_PAGES << 12) },
+            Self::Shared(bytes) => unsafe {
+                std::slice::from_raw_parts_mut(*bytes, PHYSICAL_PAGES << 12)
+            },
         }
     }
 }
@@ -68,7 +72,9 @@ impl PagedMemory {
         // cases must not take one case's cached code for another's
         static EPOCHS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let epoch = EPOCHS.fetch_add(1 << 32, std::sync::atomic::Ordering::Relaxed);
-        let fastmem = fast.then(|| crate::fastmem::Fastmem::new(PHYSICAL_PAGES << 12)).flatten();
+        let fastmem = fast
+            .then(|| crate::fastmem::Fastmem::new(PHYSICAL_PAGES << 12))
+            .flatten();
         let physical = match &fastmem {
             Some(fastmem) => {
                 for page in 0..(MAPPED / PAGE) as usize {
@@ -167,7 +173,10 @@ impl Memory for PagedMemory {
             pages: self.pages.as_ptr(),
             physical: self.physical.as_mut_ptr(),
             code_pages: self.code_pages.as_ptr(),
-            fastmem: self.fastmem.as_ref().map_or(std::ptr::null_mut(), |fastmem| fastmem.base()),
+            fastmem: self
+                .fastmem
+                .as_ref()
+                .map_or(std::ptr::null_mut(), |fastmem| fastmem.base()),
         })
     }
 }
@@ -447,7 +456,8 @@ fn compare_budget_open(
             break;
         }
     }
-    let (steps, exit) = interpreter.run(&mut interpreter_state, &mut interpreter_memory, 10_000_000);
+    let (steps, exit) =
+        interpreter.run(&mut interpreter_state, &mut interpreter_memory, 10_000_000);
     let case = format!("program {:08x?} seed {seed:x} budget {budget}", program);
     assert_eq!(jit_exit, exit, "{case}: exit differs");
     assert_eq!(jit_steps, steps, "{case}: steps differ");
@@ -726,7 +736,10 @@ fn counted_yield_hints_use_up_the_budget_like_reported_ones() {
     if !reported.enabled() {
         return;
     }
-    let mut state = ThreadState { pc: CODE, ..ThreadState::default() };
+    let mut state = ThreadState {
+        pc: CODE,
+        ..ThreadState::default()
+    };
     let (mut steps, mut hints) = (0, 0);
     while steps < budget {
         let (ran, exit) = reported.run(&mut state, &mut memory, budget - steps);
@@ -739,14 +752,24 @@ fn counted_yield_hints_use_up_the_budget_like_reported_ones() {
     // Counted: one run, the hints in the state
     let mut counted = Jit::<PagedMemory>::new();
     counted.count_yield_hints(true);
-    let mut other = ThreadState { pc: CODE, ..ThreadState::default() };
+    let mut other = ThreadState {
+        pc: CODE,
+        ..ThreadState::default()
+    };
     let (ran, exit) = counted.run(&mut other, &mut memory, budget);
     assert_eq!(exit, None);
     assert!(other.yield_hints > 0 && other.gpr[3] > 0);
     // The run ends at a block end, within one block of the budget the reported way used
     let used = ran + other.yield_hints * YIELD_HINT_COST;
-    assert!(used >= budget && used < budget + 2 * (YIELD_HINT_COST + 3), "used {used} of {budget}");
-    assert!(other.yield_hints.abs_diff(hints) <= 2, "{} counted, {hints} reported", other.yield_hints);
+    assert!(
+        used >= budget && used < budget + 2 * (YIELD_HINT_COST + 3),
+        "used {used} of {budget}"
+    );
+    assert!(
+        other.yield_hints.abs_diff(hints) <= 2,
+        "{} counted, {hints} reported",
+        other.yield_hints
+    );
     assert_eq!(other.gpr[3], other.yield_hints, "one addi a hint");
     assert_eq!(other.gpr[31], 0, "the hint changes no register");
 }
@@ -786,8 +809,8 @@ fn loops_with_bound_registers_match_the_interpreter() {
     let mut random = Random(0xB0C4);
     let body_kinds = [
         "addi", "addis", "ori", "xori", "andi.", "cmpi", "cmpli", "cmp", "cmpl", "or", "and",
-        "xor", "nor", "andc", "add", "subf", "neg", "mullw", "extsb", "extsh", "extsw",
-        "rlwinm", "mfcr", "mtcrf", "mulld", "divdu",
+        "xor", "nor", "andc", "add", "subf", "neg", "mullw", "extsb", "extsh", "extsw", "rlwinm",
+        "mfcr", "mtcrf", "mulld", "divdu",
     ];
     let bdnz =
         |back: u32| (16 << 26) | (0b10000 << 21) | (back.wrapping_neg().wrapping_mul(4) & 0xFFFC);
@@ -797,8 +820,10 @@ fn loops_with_bound_registers_match_the_interpreter() {
         // r20 counts the condition loops down: the body leaves it alone
         let mut program: Vec<u32> = Vec::new();
         while program.len() < prefix + body {
-            let word =
-                instance(body_kinds[random.below(body_kinds.len() as u64) as usize], &mut random);
+            let word = instance(
+                body_kinds[random.below(body_kinds.len() as u64) as usize],
+                &mut random,
+            );
             if (word >> 21) & 31 != 20 && (word >> 16) & 31 != 20 {
                 program.push(word);
             }
@@ -859,7 +884,11 @@ fn cached_gprs_stay_current_across_chained_blocks() {
     ];
     for fast in [false, true] {
         for iterations in [1, 2, 1000] {
-            let mut state = ThreadState { pc: CODE, ctr: iterations, ..Default::default() };
+            let mut state = ThreadState {
+                pc: CODE,
+                ctr: iterations,
+                ..Default::default()
+            };
             // Upper bits must survive native 64-bit GPR arithmetic and host-register copies.
             state.gpr[1] = 0xFEDC_BA98_7654_3210;
             state.gpr[31] = 0x0123_4567_89AB_CDEF;
@@ -879,7 +908,10 @@ fn cached_gprs_reload_after_interpreter_handlers_change_them() {
         d_form(10, 0, 31, 0x1357), // cmplwi: low-word read from cached GPR31
     ];
     for fast in [false, true] {
-        let mut state = ThreadState { pc: CODE, ..Default::default() };
+        let mut state = ThreadState {
+            pc: CODE,
+            ..Default::default()
+        };
         state.gpr[1] = 0x1234_5678_FFFF_FFFF;
         state.gpr[31] = 0xFFFF_FFFF_0123_4567;
         state.gpr[3] = u64::from(DATA);
@@ -899,11 +931,18 @@ fn cached_gprs_match_on_update_addressing_and_slow_memory_paths() {
     ];
     for fast in [false, true] {
         for fault in [false, true] {
-            let mut state = ThreadState { pc: CODE, ..Default::default() };
+            let mut state = ThreadState {
+                pc: CODE,
+                ..Default::default()
+            };
             // Both first stores straddle pages. In the fault case the second crosses into
             // unmapped memory, so its base register must retain its value before the access.
             state.gpr[31] = u64::from(DATA + PAGE - 6);
-            state.gpr[1] = u64::from(if fault { MAPPED - 6 } else { DATA + 2 * PAGE - 6 });
+            state.gpr[1] = u64::from(if fault {
+                MAPPED - 6
+            } else {
+                DATA + 2 * PAGE - 6
+            });
             state.gpr[3] = 0x8765_4321;
             compare(&mut pair, &program, state, 0x5100_ACCE, fast);
         }
@@ -912,28 +951,176 @@ fn cached_gprs_match_on_update_addressing_and_slow_memory_paths() {
 
 /// The natively translated vector instructions (`translate::vector`).
 const VECTOR_NATIVE: &[&str] = &[
-    "vaddubm", "vadduhm", "vadduwm", "vsububm", "vsubuhm", "vsubuwm", "vaddubs", "vadduhs",
-    "vadduws", "vaddsbs", "vaddshs", "vaddsws", "vsububs", "vsubuhs", "vsubuws", "vsubsbs",
-    "vsubshs", "vsubsws", "vmaxub", "vmaxuh", "vmaxuw", "vmaxsb", "vmaxsh", "vmaxsw", "vminub",
-    "vminuh", "vminuw", "vminsb", "vminsh", "vminsw", "vavgub", "vavguh", "vavguw", "vavgsb",
-    "vavgsh", "vavgsw", "vand", "vandc", "vor", "vxor", "vnor", "vand128", "vandc128", "vor128",
-    "vxor128", "vnor128", "vslb", "vslh", "vslw", "vsrb", "vsrh", "vsrw", "vsrab", "vsrah",
-    "vsraw", "vslw128", "vsrw128", "vsraw128", "vpkuhum", "vpkuwum", "vpkshss", "vpkswss",
-    "vpkuhus", "vpkuwus", "vpkshus", "vpkswus", "vpkuhum128", "vpkuwum128", "vpkshss128",
-    "vpkswss128", "vpkuhus128", "vpkuwus128", "vpkshus128", "vpkswus128", "vsel", "vsel128",
-    "vperm", "vperm128", "vsldoi", "vsldoi128", "vmrghb", "vmrghh", "vmrghw", "vmrghw128",
-    "vmrglb", "vmrglh", "vmrglw", "vmrglw128", "vupkhsb", "vupkhsb128", "vupklsb", "vupklsb128",
-    "vupkhsh", "vupklsh", "vspltb", "vsplth", "vspltw", "vspltw128", "vspltisb", "vspltish",
-    "vspltisw", "vspltisw128", "lvx", "lvxl", "lvx128", "lvxl128", "stvx", "stvxl", "stvx128",
-    "stvxl128", "stvewx", "stvewx128", "vaddfp", "vsubfp", "vaddfp128", "vsubfp128", "vmulfp128",
-    "vmaddfp", "vmaddfp128", "vmaddcfp128", "vcfsx", "vctsxs", "vcfpsxws128", "lvsl", "lvsr", "lvsl128",
-    "vmaxfp", "vminfp", "vmaxfp128", "vminfp128", "vmsum3fp128", "vmsum4fp128", "vcfux",
-    "vcmpeqfp", "vcmpgefp", "vcmpgtfp", "vcmpeqfp128", "vcmpgefp128", "vcmpgtfp128",
-    "vcmpeqfp128.", "vcmpgefp128.", "vcmpgtfp128.",
-    "lvsr128", "lvlx", "lvlxl", "lvrx", "lvrxl", "lvlx128", "lvlxl128", "lvrx128", "lvrxl128",
-    "vcmpequb", "vcmpequh", "vcmpequw", "vcmpgtub", "vcmpgtuh", "vcmpgtuw", "vcmpgtsb",
-    "vcmpgtsh", "vcmpgtsw", "vpermwi128", "vrlimi128", "stvlx", "stvlxl", "stvrx", "stvrxl",
-    "stvlx128", "stvlxl128", "stvrx128", "stvrxl128",
+    "vaddubm",
+    "vadduhm",
+    "vadduwm",
+    "vsububm",
+    "vsubuhm",
+    "vsubuwm",
+    "vaddubs",
+    "vadduhs",
+    "vadduws",
+    "vaddsbs",
+    "vaddshs",
+    "vaddsws",
+    "vsububs",
+    "vsubuhs",
+    "vsubuws",
+    "vsubsbs",
+    "vsubshs",
+    "vsubsws",
+    "vmaxub",
+    "vmaxuh",
+    "vmaxuw",
+    "vmaxsb",
+    "vmaxsh",
+    "vmaxsw",
+    "vminub",
+    "vminuh",
+    "vminuw",
+    "vminsb",
+    "vminsh",
+    "vminsw",
+    "vavgub",
+    "vavguh",
+    "vavguw",
+    "vavgsb",
+    "vavgsh",
+    "vavgsw",
+    "vand",
+    "vandc",
+    "vor",
+    "vxor",
+    "vnor",
+    "vand128",
+    "vandc128",
+    "vor128",
+    "vxor128",
+    "vnor128",
+    "vslb",
+    "vslh",
+    "vslw",
+    "vsrb",
+    "vsrh",
+    "vsrw",
+    "vsrab",
+    "vsrah",
+    "vsraw",
+    "vslw128",
+    "vsrw128",
+    "vsraw128",
+    "vpkuhum",
+    "vpkuwum",
+    "vpkshss",
+    "vpkswss",
+    "vpkuhus",
+    "vpkuwus",
+    "vpkshus",
+    "vpkswus",
+    "vpkuhum128",
+    "vpkuwum128",
+    "vpkshss128",
+    "vpkswss128",
+    "vpkuhus128",
+    "vpkuwus128",
+    "vpkshus128",
+    "vpkswus128",
+    "vsel",
+    "vsel128",
+    "vperm",
+    "vperm128",
+    "vsldoi",
+    "vsldoi128",
+    "vmrghb",
+    "vmrghh",
+    "vmrghw",
+    "vmrghw128",
+    "vmrglb",
+    "vmrglh",
+    "vmrglw",
+    "vmrglw128",
+    "vupkhsb",
+    "vupkhsb128",
+    "vupklsb",
+    "vupklsb128",
+    "vupkhsh",
+    "vupklsh",
+    "vspltb",
+    "vsplth",
+    "vspltw",
+    "vspltw128",
+    "vspltisb",
+    "vspltish",
+    "vspltisw",
+    "vspltisw128",
+    "lvx",
+    "lvxl",
+    "lvx128",
+    "lvxl128",
+    "stvx",
+    "stvxl",
+    "stvx128",
+    "stvxl128",
+    "stvewx",
+    "stvewx128",
+    "vaddfp",
+    "vsubfp",
+    "vaddfp128",
+    "vsubfp128",
+    "vmulfp128",
+    "vmaddfp",
+    "vmaddfp128",
+    "vmaddcfp128",
+    "vcfsx",
+    "vctsxs",
+    "vcfpsxws128",
+    "lvsl",
+    "lvsr",
+    "lvsl128",
+    "vmaxfp",
+    "vminfp",
+    "vmaxfp128",
+    "vminfp128",
+    "vmsum3fp128",
+    "vmsum4fp128",
+    "vcfux",
+    "vcmpeqfp",
+    "vcmpgefp",
+    "vcmpgtfp",
+    "vcmpeqfp128",
+    "vcmpgefp128",
+    "vcmpgtfp128",
+    "vcmpeqfp128.",
+    "vcmpgefp128.",
+    "vcmpgtfp128.",
+    "lvsr128",
+    "lvlx",
+    "lvlxl",
+    "lvrx",
+    "lvrxl",
+    "lvlx128",
+    "lvlxl128",
+    "lvrx128",
+    "lvrxl128",
+    "vcmpequb",
+    "vcmpequh",
+    "vcmpequw",
+    "vcmpgtub",
+    "vcmpgtuh",
+    "vcmpgtuw",
+    "vcmpgtsb",
+    "vcmpgtsh",
+    "vcmpgtsw",
+    "vpermwi128",
+    "vrlimi128",
+    "stvlx",
+    "stvlxl",
+    "stvrx",
+    "stvrxl",
+    "stvlx128",
+    "stvlxl128",
+    "stvrx128",
+    "stvrxl128",
 ];
 
 /// Random words the decoder reads as `mnemonic` (any field values), found by search: the
@@ -992,10 +1179,7 @@ fn vector_instructions_match_the_interpreter() {
             let mut state = random_state(&mut random);
             if access_like(mnemonic) {
                 // (RA|0) small, RB an address: mapped, unmapped, code page, page edges
-                let (ra, rb) = (
-                    crate::isa::fields::ra(word),
-                    crate::isa::fields::rb(word),
-                );
+                let (ra, rb) = (crate::isa::fields::ra(word), crate::isa::fields::rb(word));
                 state.gpr[ra] = random.below(64);
                 state.gpr[rb] = random.address();
             }
@@ -1019,10 +1203,14 @@ fn vector_accesses_keep_cached_registers() {
     for mnemonic in VECTOR_NATIVE.iter().filter(|name| access_like(name)) {
         for word in vector_instances(&decoder, mnemonic, &mut random, 40) {
             let (ra, rb) = (crate::isa::fields::ra(word), crate::isa::fields::rb(word));
-            let registers: Vec<u32> =
-                (2..32).filter(|&r| r != 31 && r as usize != ra && r as usize != rb).take(8).collect();
-            let mut program: Vec<u32> =
-                registers.iter().map(|&r| d_form(14, r, r, 0x111 * r)).collect();
+            let registers: Vec<u32> = (2..32)
+                .filter(|&r| r != 31 && r as usize != ra && r as usize != rb)
+                .take(8)
+                .collect();
+            let mut program: Vec<u32> = registers
+                .iter()
+                .map(|&r| d_form(14, r, r, 0x111 * r))
+                .collect();
             program.push(word);
             program.extend(registers.iter().map(|&r| d_form(14, r, r, 1)));
             let mut state = random_state(&mut random);
@@ -1037,8 +1225,10 @@ fn vector_accesses_keep_cached_registers() {
 /// Binutils VMX128 VX128_3: VD high bits 2-3, VB high bits 0-1, scale bits 16-20.
 fn signed_conversion_word(destination: u8, source: u8, scale: u8) -> u32 {
     crate::isa::encoding::vx128_3(6, 560).value
-        | (u32::from(destination & 31) << 21) | (u32::from(destination & 96) >> 3)
-        | (u32::from(source & 31) << 11) | (u32::from(source & 96) >> 5)
+        | (u32::from(destination & 31) << 21)
+        | (u32::from(destination & 96) >> 3)
+        | (u32::from(source & 31) << 11)
+        | (u32::from(source & 96) >> 5)
         | (u32::from(scale) << 16)
 }
 
@@ -1054,9 +1244,19 @@ fn vmx128_signed_conversion_matches_the_interpreter() {
             [0, 0x8000_0000, 1, 0x8000_0001],
             [0x7FC0_0123, 0xFFC0_0456, 0x7F80_0789, 0xFF80_0ABC],
             [0x7F80_0000, 0xFF80_0000, 0x7F7F_FFFF, 0xFF7F_FFFF],
-            [1.5f32.to_bits(), (-1.5f32).to_bits(), limit - 1, (limit - 1) | 0x8000_0000],
+            [
+                1.5f32.to_bits(),
+                (-1.5f32).to_bits(),
+                limit - 1,
+                (limit - 1) | 0x8000_0000,
+            ],
         ];
-        for (destination, source, vscr) in [(0, 0, 0), (95, 127, 1), (127, 95, 1 << 16), (127, 127, (1 << 16) | 1)] {
+        for (destination, source, vscr) in [
+            (0, 0, 0),
+            (95, 127, 1),
+            (127, 95, 1 << 16),
+            (127, 127, (1 << 16) | 1),
+        ] {
             let word = signed_conversion_word(destination, source, scale);
             assert_eq!(decoder.decode(word).unwrap().opcode.mnemonic, "vcfpsxws128");
             assert_eq!(crate::isa::fields::vd128(word), destination);
@@ -1065,7 +1265,9 @@ fn vmx128_signed_conversion_matches_the_interpreter() {
             for lanes in inputs {
                 let mut state = random_state(&mut random);
                 state.vscr = vscr;
-                state.vr[source as usize] = lanes.into_iter().fold(0u128, |v, lane| (v << 32) | u128::from(lane));
+                state.vr[source as usize] = lanes
+                    .into_iter()
+                    .fold(0u128, |v, lane| (v << 32) | u128::from(lane));
                 compare(&mut pair, &[word], state, random.next(), true);
             }
         }
@@ -1081,14 +1283,34 @@ fn benchmark_vmx128_signed_conversion() {
     const BUDGET: u64 = (CONVERSIONS + 1) * 200_000;
     let mut memory = FlatMemory::new(CODE, PAGE as usize);
     for index in 0..CONVERSIONS as u32 {
-        memory.write_u32(CODE + index * 4, signed_conversion_word(64 + index as u8, 127, 17)).unwrap();
+        memory
+            .write_u32(
+                CODE + index * 4,
+                signed_conversion_word(64 + index as u8, 127, 17),
+            )
+            .unwrap();
     }
     // Branch back after sixteen conversions; the input is stable, with both saturated and
     // ordinary lanes, so warm runs exercise the same native/interpreter work.
-    memory.write_u32(CODE + CONVERSIONS as u32 * 4, 0x4800_0000 | ((-(CONVERSIONS as i32) * 4) as u32 & 0x03FF_FFFC)).unwrap();
-    let mut state = ThreadState { pc: CODE, vscr: 1 << 16, ..Default::default() };
-    state.vr[127] = [1.5f32.to_bits(), (-1.5f32).to_bits(), 0x7FC0_0123, 0x7F80_0000]
-        .into_iter().fold(0u128, |v, lane| (v << 32) | u128::from(lane));
+    memory
+        .write_u32(
+            CODE + CONVERSIONS as u32 * 4,
+            0x4800_0000 | ((-(CONVERSIONS as i32) * 4) as u32 & 0x03FF_FFFC),
+        )
+        .unwrap();
+    let mut state = ThreadState {
+        pc: CODE,
+        vscr: 1 << 16,
+        ..Default::default()
+    };
+    state.vr[127] = [
+        1.5f32.to_bits(),
+        (-1.5f32).to_bits(),
+        0x7FC0_0123,
+        0x7F80_0000,
+    ]
+    .into_iter()
+    .fold(0u128, |v, lane| (v << 32) | u128::from(lane));
     let mut jit = Jit::new();
     assert!(jit.enabled(), "requires native AArch64 JIT");
     jit.run(&mut state, &mut memory, 1700);
@@ -1103,13 +1325,23 @@ fn benchmark_vmx128_signed_conversion() {
     }
     assert_eq!(jit.statistics().blocks, before.blocks);
     samples.sort_by(f64::total_cmp);
-    eprintln!("VMX128_SIGNED_CONVERSION median_ns={:.3} host_words_per_guest={:.2} code_bytes={}", samples[3], before.main_words as f64 / before.guest_instructions as f64, before.code_bytes);
+    eprintln!(
+        "VMX128_SIGNED_CONVERSION median_ns={:.3} host_words_per_guest={:.2} code_bytes={}",
+        samples[3],
+        before.main_words as f64 / before.guest_instructions as f64,
+        before.code_bytes
+    );
 }
 
 /// IBM Book I fsel A-form: frD = frA >= 0 ? frC : frB; Rc updates CR1 only.
 fn fsel_word(destination: u32, selector: u32, record: bool) -> u32 {
-    (63 << 26) | (destination << 21) | (selector << 16) | (2 << 11) | (3 << 6)
-        | (23 << 1) | u32::from(record)
+    (63 << 26)
+        | (destination << 21)
+        | (selector << 16)
+        | (2 << 11)
+        | (3 << 6)
+        | (23 << 1)
+        | u32::from(record)
 }
 
 #[test]
@@ -1118,11 +1350,20 @@ fn fsel_preserves_selected_bits_and_matches_the_interpreter() {
     let decoder = crate::isa::decode::Decoder::new();
     let mut random = Random(0xF5E1_0123);
     for selector in [
-        0, 0x8000_0000_0000_0000, 1, 0x8000_0000_0000_0001,
-        1.0f64.to_bits(), (-1.0f64).to_bits(), 0x7FEF_FFFF_FFFF_FFFF,
-        0xFFEF_FFFF_FFFF_FFFF, 0x7FF0_0000_0000_0000, 0xFFF0_0000_0000_0000,
-        0x7FF8_0000_0000_0123, 0xFFF8_0000_0000_0456,
-        0x7FF0_0000_0000_0789, 0xFFF0_0000_0000_0ABC,
+        0,
+        0x8000_0000_0000_0000,
+        1,
+        0x8000_0000_0000_0001,
+        1.0f64.to_bits(),
+        (-1.0f64).to_bits(),
+        0x7FEF_FFFF_FFFF_FFFF,
+        0xFFEF_FFFF_FFFF_FFFF,
+        0x7FF0_0000_0000_0000,
+        0xFFF0_0000_0000_0000,
+        0x7FF8_0000_0000_0123,
+        0xFFF8_0000_0000_0456,
+        0x7FF0_0000_0000_0789,
+        0xFFF0_0000_0000_0ABC,
     ] {
         for [b, c] in [
             [0, 0x8000_0000_0000_0000],
@@ -1157,10 +1398,23 @@ fn benchmark_fsel() {
     const BUDGET: u64 = (SELECTS + 1) * 200_000;
     let mut memory = FlatMemory::new(CODE, PAGE as usize);
     for index in 0..SELECTS as u32 {
-        memory.write_u32(CODE + index * 4, fsel_word(16 + index, if index & 1 == 0 { 1 } else { 4 }, false)).unwrap();
+        memory
+            .write_u32(
+                CODE + index * 4,
+                fsel_word(16 + index, if index & 1 == 0 { 1 } else { 4 }, false),
+            )
+            .unwrap();
     }
-    memory.write_u32(CODE + SELECTS as u32 * 4, 0x4800_0000 | ((-(SELECTS as i32) * 4) as u32 & 0x03FF_FFFC)).unwrap();
-    let mut state = ThreadState { pc: CODE, ..Default::default() };
+    memory
+        .write_u32(
+            CODE + SELECTS as u32 * 4,
+            0x4800_0000 | ((-(SELECTS as i32) * 4) as u32 & 0x03FF_FFFC),
+        )
+        .unwrap();
+    let mut state = ThreadState {
+        pc: CODE,
+        ..Default::default()
+    };
     state.fpr[1] = 1.0;
     state.fpr[2] = f64::from_bits(0xFFF0_0000_0000_0123);
     state.fpr[3] = -0.0;
@@ -1179,7 +1433,12 @@ fn benchmark_fsel() {
     }
     assert_eq!(jit.statistics().blocks, before.blocks);
     samples.sort_by(f64::total_cmp);
-    eprintln!("FSEL median_ns={:.3} host_words_per_guest={:.2} code_bytes={}", samples[3], before.main_words as f64 / before.guest_instructions as f64, before.code_bytes);
+    eprintln!(
+        "FSEL median_ns={:.3} host_words_per_guest={:.2} code_bytes={}",
+        samples[3],
+        before.main_words as f64 / before.guest_instructions as f64,
+        before.code_bytes
+    );
 }
 
 /// Keep the opcode from decoder search while choosing non-overlapping operands and high
@@ -1187,19 +1446,27 @@ fn benchmark_fsel() {
 fn vector_float_registers(mut word: u32, mnemonic: &str, d: u8, a: u8, b: u8) -> u32 {
     if mnemonic.ends_with("128") {
         word &= !((31 << 21) | (3 << 2) | (31 << 16) | (1 << 5) | (1 << 10) | (31 << 11) | 3);
-        word |= (u32::from(d & 31) << 21) | (u32::from(d & 96) >> 3)
-            | (u32::from(a & 31) << 16) | u32::from(a & 32) | (u32::from(a & 64) << 4)
-            | (u32::from(b & 31) << 11) | (u32::from(b & 96) >> 5);
+        word |= (u32::from(d & 31) << 21)
+            | (u32::from(d & 96) >> 3)
+            | (u32::from(a & 31) << 16)
+            | u32::from(a & 32)
+            | (u32::from(a & 64) << 4)
+            | (u32::from(b & 31) << 11)
+            | (u32::from(b & 96) >> 5);
     } else {
         word &= !((31 << 21) | (31 << 16) | (31 << 11));
         word |= (u32::from(d) << 21) | (u32::from(a) << 16) | (u32::from(b) << 11);
-        if mnemonic == "vmaddfp" { word = (word & !(31 << 6)) | (3 << 6); }
+        if mnemonic == "vmaddfp" {
+            word = (word & !(31 << 6)) | (3 << 6);
+        }
     }
     word
 }
 
 fn vector_words(lanes: [u32; 4]) -> u128 {
-    lanes.into_iter().fold(0u128, |v, lane| (v << 32) | u128::from(lane))
+    lanes
+        .into_iter()
+        .fold(0u128, |v, lane| (v << 32) | u128::from(lane))
 }
 
 #[test]
@@ -1208,12 +1475,32 @@ fn vmx_float_nan_paths_and_forwarded_sources_match_the_interpreter() {
     let decoder = crate::isa::decode::Decoder::new();
     let mut random = Random(0x4E41_4E00);
     let ordinary = [
-        [1.0f32.to_bits(), (-1.0f32).to_bits(), 0.25f32.to_bits(), (-0.25f32).to_bits()],
-        [2.0f32.to_bits(), 0.5f32.to_bits(), (-2.0f32).to_bits(), (-0.5f32).to_bits()],
-        [0.5f32.to_bits(), (-0.5f32).to_bits(), 4.0f32.to_bits(), (-4.0f32).to_bits()],
+        [
+            1.0f32.to_bits(),
+            (-1.0f32).to_bits(),
+            0.25f32.to_bits(),
+            (-0.25f32).to_bits(),
+        ],
+        [
+            2.0f32.to_bits(),
+            0.5f32.to_bits(),
+            (-2.0f32).to_bits(),
+            (-0.5f32).to_bits(),
+        ],
+        [
+            0.5f32.to_bits(),
+            (-0.5f32).to_bits(),
+            4.0f32.to_bits(),
+            (-4.0f32).to_bits(),
+        ],
     ];
-    let mut cases = vec![ordinary,
-        [[0, 0x8000_0000, 0, 0x8000_0000], [0x8000_0000, 0, 0, 0x8000_0000], [0, 0, 0x8000_0000, 0x8000_0000]],
+    let mut cases = vec![
+        ordinary,
+        [
+            [0, 0x8000_0000, 0, 0x8000_0000],
+            [0x8000_0000, 0, 0, 0x8000_0000],
+            [0, 0, 0x8000_0000, 0x8000_0000],
+        ],
         [[1, 0x8000_0001, 0x007F_FFFF, 0x807F_FFFF]; 3],
         [[0x7F80_0000; 4], [0xFF80_0000; 4], [1.0f32.to_bits(); 4]],
         [[0x7F80_0000; 4], [0; 4], [0; 4]],
@@ -1225,13 +1512,27 @@ fn vmx_float_nan_paths_and_forwarded_sources_match_the_interpreter() {
             cases.push(input);
         }
         let mut input = ordinary;
-        for operand in 0..3 { input[operand][lane] = [0xFF80_0123, 0x7FC0_0456, 0xFFC0_0789][operand]; }
+        for operand in 0..3 {
+            input[operand][lane] = [0xFF80_0123, 0x7FC0_0456, 0xFFC0_0789][operand];
+        }
         cases.push(input);
         input[0][lane] = ordinary[0][lane];
         cases.push(input);
     }
-    for mnemonic in ["vaddfp", "vsubfp", "vmaxfp", "vminfp", "vmaddfp",
-        "vaddfp128", "vsubfp128", "vmulfp128", "vmaxfp128", "vminfp128", "vmaddfp128", "vmaddcfp128"] {
+    for mnemonic in [
+        "vaddfp",
+        "vsubfp",
+        "vmaxfp",
+        "vminfp",
+        "vmaddfp",
+        "vaddfp128",
+        "vsubfp128",
+        "vmulfp128",
+        "vmaxfp128",
+        "vminfp128",
+        "vmaddfp128",
+        "vmaddcfp128",
+    ] {
         let high = mnemonic.ends_with("128");
         let (d, a, b) = if high { (95, 96, 127) } else { (4, 1, 2) };
         let seed = vector_instances(&decoder, mnemonic, &mut random, 1)[0];
@@ -1247,18 +1548,28 @@ fn vmx_float_nan_paths_and_forwarded_sources_match_the_interpreter() {
                     state.vscr = nj | 1;
                     state.vr[a as usize] = vector_words(input[0]);
                     state.vr[b as usize] = vector_words(input[1]);
-                    if mnemonic == "vmaddfp" { state.vr[3] = vector_words(input[2]); }
+                    if mnemonic == "vmaddfp" {
+                        state.vr[3] = vector_words(input[2]);
+                    }
                     if mnemonic == "vmaddfp128" {
                         state.vr[b as usize] = vector_words(input[2]);
                         state.vr[d as usize] = vector_words(input[1]);
                     }
-                    if mnemonic == "vmaddcfp128" { state.vr[d as usize] = vector_words(input[2]); }
+                    if mnemonic == "vmaddcfp128" {
+                        state.vr[d as usize] = vector_words(input[2]);
+                    }
                     let mut program = vec![word];
                     // Each original operand is consumed first in one run. A wrong join
                     // restoration could otherwise be hidden when a prior copy clobbers it.
                     for offset in 0..3 {
                         let source = sources[(first + offset) % 3];
-                        program.push(vector_float_registers(copy_seed, copy_name, 8 + offset as u8, source, source));
+                        program.push(vector_float_registers(
+                            copy_seed,
+                            copy_name,
+                            8 + offset as u8,
+                            source,
+                            source,
+                        ));
                     }
                     program.push(vector_float_registers(copy_seed, copy_name, 12, d, d));
                     compare(&mut pair, &program, state, random.next(), true);
@@ -1283,11 +1594,30 @@ fn benchmark_vmx_float_nan_paths() {
         for nan in [false, true] {
             let mut memory = FlatMemory::new(CODE, PAGE as usize);
             for index in 0..OPS as u32 {
-                memory.write_u32(CODE + index * 4, vector_float_registers(seed, mnemonic, 16 + index as u8, 1, 2)).unwrap();
+                memory
+                    .write_u32(
+                        CODE + index * 4,
+                        vector_float_registers(seed, mnemonic, 16 + index as u8, 1, 2),
+                    )
+                    .unwrap();
             }
-            memory.write_u32(CODE + OPS as u32 * 4, 0x4800_0000 | ((-(OPS as i32) * 4) as u32 & 0x03FF_FFFC)).unwrap();
-            let mut state = ThreadState { pc: CODE, vscr: 1 << 16, ..Default::default() };
-            state.vr[1] = vector_words([if nan { 0x7F80_0123 } else { 1.0f32.to_bits() }, (-1.0f32).to_bits(), 0.25f32.to_bits(), (-0.25f32).to_bits()]);
+            memory
+                .write_u32(
+                    CODE + OPS as u32 * 4,
+                    0x4800_0000 | ((-(OPS as i32) * 4) as u32 & 0x03FF_FFFC),
+                )
+                .unwrap();
+            let mut state = ThreadState {
+                pc: CODE,
+                vscr: 1 << 16,
+                ..Default::default()
+            };
+            state.vr[1] = vector_words([
+                if nan { 0x7F80_0123 } else { 1.0f32.to_bits() },
+                (-1.0f32).to_bits(),
+                0.25f32.to_bits(),
+                (-0.25f32).to_bits(),
+            ]);
             state.vr[2] = vector_words([0.5f32.to_bits(); 4]);
             state.vr[3] = vector_words([2.0f32.to_bits(); 4]);
             let mut jit = Jit::new();
@@ -1304,7 +1634,10 @@ fn benchmark_vmx_float_nan_paths() {
             }
             assert_eq!(jit.statistics().blocks, before.blocks);
             samples.sort_by(f64::total_cmp);
-            eprintln!("VMX_NAN_GUARD op={mnemonic} nan={nan} median_ns={:.3} main_words={} code_bytes={}", samples[3], before.main_words, before.code_bytes);
+            eprintln!(
+                "VMX_NAN_GUARD op={mnemonic} nan={nan} median_ns={:.3} main_words={} code_bytes={}",
+                samples[3], before.main_words, before.code_bytes
+            );
         }
     }
 }
@@ -1314,10 +1647,10 @@ const SCALAR_NATIVE: &[&str] = &[
     "srawi", "slw", "srw", "sld", "rldicl", "rldicr", "rlwimi", "addic", "addic.", "subfic",
     "mulli", "cntlzw", "dcbt", "crand", "cror", "crxor", "crnand", "crnor", "creqv", "crandc",
     "crorc", "lfs", "lfsu", "lfd", "lfdu", "stfs", "stfsu", "stfd", "stfdu", "lfsx", "lfsux",
-    "lfdx", "stfsx", "stfsux", "stfdx", "fadd", "fsub", "fmul", "fadds", "fsubs", "fmuls",
-    "fmadd", "fmadds", "fmr", "fneg", "fabs", "frsp", "fcfid", "fctiwz", "fcmpu", "fcmpo", "fsel",
-    "srd", "divwu", "cmp", "cmpl", "cmpi", "cmpli", "dcbz", "mfocrf", "subfc", "subfe", "addze",
-    "fdiv", "fdivs", "fmsub", "fmsubs", "fnmadd", "fnmadds", "fnmsub", "fnmsubs", "fsqrt", "fsqrts",
+    "lfdx", "stfsx", "stfsux", "stfdx", "fadd", "fsub", "fmul", "fadds", "fsubs", "fmuls", "fmadd",
+    "fmadds", "fmr", "fneg", "fabs", "frsp", "fcfid", "fctiwz", "fcmpu", "fcmpo", "fsel", "srd",
+    "divwu", "cmp", "cmpl", "cmpi", "cmpli", "dcbz", "mfocrf", "subfc", "subfe", "addze", "fdiv",
+    "fdivs", "fmsub", "fmsubs", "fnmadd", "fnmadds", "fnmsub", "fnmsubs", "fsqrt", "fsqrts",
     "cntlzd", "srad", "stfiwx", "divw", "mulhw", "nand", "eqv", "sraw", "fctid", "fctidz", "dcbst",
     "dcbf",
 ];
@@ -1359,98 +1692,158 @@ fn scalar_instructions_match_the_interpreter() {
     }
 }
 
-
 // Deep audit, second pass: synthetic programs only. These are intentionally red on 211d370.
 #[test]
 fn audit_deep_jit_self_modification_after_isync() {
     let mut failures = Vec::new();
     for fast in [false, true] {
         let program = [
-            d_form(36, 4, 3, 0), // stw r4,0(r3)
-            x_form(0, 0, 3, 54, false), // dcbst 0,r3
-            0x7c00_04ac, // sync
+            d_form(36, 4, 3, 0),         // stw r4,0(r3)
+            x_form(0, 0, 3, 54, false),  // dcbst 0,r3
+            0x7c00_04ac,                 // sync
             x_form(0, 0, 3, 982, false), // icbi 0,r3
-            0x7c00_04ac, // sync
-            0x4c00_012c, // isync
-            d_form(14, 5, 0, 7), // overwritten with addi r5,0,9
+            0x7c00_04ac,                 // sync
+            0x4c00_012c,                 // isync
+            d_form(14, 5, 0, 7),         // overwritten with addi r5,0,9
             SC,
         ];
         let mut results = Vec::new();
         for native in [false, true] {
             let mut memory = PagedMemory::new(fast);
-            memory.fill(CODE, &program.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<_>>());
-            let mut state = ThreadState { pc: CODE, ..Default::default() };
+            memory.fill(
+                CODE,
+                &program
+                    .iter()
+                    .flat_map(|w| w.to_be_bytes())
+                    .collect::<Vec<_>>(),
+            );
+            let mut state = ThreadState {
+                pc: CODE,
+                ..Default::default()
+            };
             state.gpr[3] = (CODE + 24) as u64;
             state.gpr[4] = d_form(14, 5, 0, 9) as u64;
             let result = if native {
                 let mut jit = Jit::<PagedMemory>::new();
                 assert!(jit.enabled(), "Requires native AArch64 JIT");
                 jit.run(&mut state, &mut memory, 100)
-            } else { Interpreter::new().run(&mut state, &mut memory, 100) };
+            } else {
+                Interpreter::new().run(&mut state, &mut memory, 100)
+            };
             assert_eq!(memory.read_u32(CODE + 24).unwrap(), d_form(14, 5, 0, 9));
             results.push(state.gpr[5]);
-            eprintln!("self modification fast={fast} native={native}: r5={} {result:?}", state.gpr[5]);
+            eprintln!(
+                "self modification fast={fast} native={native}: r5={} {result:?}",
+                state.gpr[5]
+            );
         }
         assert_eq!(results[0], 9);
-        if results[1] != results[0] { failures.push((fast, results)); }
+        if results[1] != results[0] {
+            failures.push((fast, results));
+        }
     }
-    assert!(failures.is_empty(), "JIT executed old instructions after isync: {failures:?}");
+    assert!(
+        failures.is_empty(),
+        "JIT executed old instructions after isync: {failures:?}"
+    );
 }
 
 #[test]
 fn audit_deep_jit_msr_sf_change_within_run() {
     let program = [
         x_form(3, 0, 0, 178, false), // mtmsrd r3,0
-        0x4c00_012c, // isync
-        x_form(5, 4, 0, 266, true), // add. r5,r4,r0
+        0x4c00_012c,                 // isync
+        x_form(5, 4, 0, 266, true),  // add. r5,r4,r0
         SC,
     ];
     let mut results = Vec::new();
     for native in [false, true] {
         let mut memory = PagedMemory::new(true);
-        memory.fill(CODE, &program.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<_>>());
-        let mut state = ThreadState { pc: CODE, ..Default::default() };
+        memory.fill(
+            CODE,
+            &program
+                .iter()
+                .flat_map(|w| w.to_be_bytes())
+                .collect::<Vec<_>>(),
+        );
+        let mut state = ThreadState {
+            pc: CODE,
+            ..Default::default()
+        };
         state.gpr[3] = crate::state::msr::SF;
         state.gpr[4] = 1 << 32;
         let result = if native {
             let mut jit = Jit::<PagedMemory>::new();
             assert!(jit.enabled(), "Requires native AArch64 JIT");
             jit.run(&mut state, &mut memory, 100)
-        } else { Interpreter::new().run(&mut state, &mut memory, 100) };
-        eprintln!("MSR change native={native}: msr={:x} r5={:x} cr0={} {result:?}", state.msr, state.gpr[5], state.cr >> 28);
+        } else {
+            Interpreter::new().run(&mut state, &mut memory, 100)
+        };
+        eprintln!(
+            "MSR change native={native}: msr={:x} r5={:x} cr0={} {result:?}",
+            state.msr,
+            state.gpr[5],
+            state.cr >> 28
+        );
         assert!(state.sixty_four_bit());
         assert_eq!(state.gpr[5], 1 << 32);
         results.push(state.cr >> 28);
     }
     assert_eq!(results[0], crate::state::cr::GT);
-    assert_eq!(results[1], results[0], "JIT continued SF=0 translation after setting SF=1");
+    assert_eq!(
+        results[1], results[0],
+        "JIT continued SF=0 translation after setting SF=1"
+    );
 }
 
 #[test]
 fn audit_deep_floating_add_honors_fpscr_rounding() {
     // IBM Book I v2.02 4.6.5.1: 1 + 2^-53 is halfway between 1 and its next f64.
-    let program = [(63 << 26) | (3 << 21) | (1 << 16) | (2 << 11) | (21 << 1), SC];
+    let program = [
+        (63 << 26) | (3 << 21) | (1 << 16) | (2 << 11) | (21 << 1),
+        SC,
+    ];
     let mut failures = Vec::new();
     for native in [false, true] {
         for mode in 0..4 {
             let mut memory = PagedMemory::new(true);
-            memory.fill(CODE, &program.iter().flat_map(|w: &u32| w.to_be_bytes()).collect::<Vec<_>>());
-            let mut state = ThreadState { pc: CODE, fpscr: mode, ..Default::default() };
+            memory.fill(
+                CODE,
+                &program
+                    .iter()
+                    .flat_map(|w: &u32| w.to_be_bytes())
+                    .collect::<Vec<_>>(),
+            );
+            let mut state = ThreadState {
+                pc: CODE,
+                fpscr: mode,
+                ..Default::default()
+            };
             state.fpr[1] = 1.0;
             state.fpr[2] = f64::from_bits(0x3ca0_0000_0000_0000);
             let result = if native {
                 let mut jit = Jit::<PagedMemory>::new();
                 assert!(jit.enabled(), "Requires native AArch64 JIT");
                 jit.run(&mut state, &mut memory, 100)
-            } else { Interpreter::new().run(&mut state, &mut memory, 100) };
-            let expected = if mode == 2 { 0x3ff0_0000_0000_0001 } else { 0x3ff0_0000_0000_0000 };
-            eprintln!("fadd native={native} RN={mode} actual={:016x} expected={expected:016x} {result:?}", state.fpr[3].to_bits());
-            if state.fpr[3].to_bits() != expected { failures.push((native, mode)); }
+            } else {
+                Interpreter::new().run(&mut state, &mut memory, 100)
+            };
+            let expected = if mode == 2 {
+                0x3ff0_0000_0000_0001
+            } else {
+                0x3ff0_0000_0000_0000
+            };
+            eprintln!(
+                "fadd native={native} RN={mode} actual={:016x} expected={expected:016x} {result:?}",
+                state.fpr[3].to_bits()
+            );
+            if state.fpr[3].to_bits() != expected {
+                failures.push((native, mode));
+            }
         }
     }
     assert!(failures.is_empty(), "FPSCR rounding failures: {failures:?}");
 }
-
 
 #[test]
 #[ignore = "Microbenchmark: run explicitly in release mode with one test thread"]
@@ -1464,12 +1857,17 @@ fn audit_deep_bench_indirect_lookup_collision() {
         let mut memory = FlatMemory::new(0, 0x50000);
         // Two equal two-instruction blocks, indirect tail calls through LR.
         for (pc, reg) in [(a, 3), (b, 4)] {
-            memory.write_u32(pc, (31 << 26) | (reg << 21) | (8 << 16) | (467 << 1)).unwrap();
+            memory
+                .write_u32(pc, (31 << 26) | (reg << 21) | (8 << 16) | (467 << 1))
+                .unwrap();
             memory.write_u32(pc + 4, 0x4e80_0020).unwrap();
         }
         let mut jit = Jit::<FlatMemory>::new();
         assert!(jit.enabled());
-        let mut state = ThreadState { pc: a, ..Default::default() };
+        let mut state = ThreadState {
+            pc: a,
+            ..Default::default()
+        };
         state.gpr[3] = b as u64;
         state.gpr[4] = a as u64;
         jit.run(&mut state, &mut memory, 1000);
@@ -1522,7 +1920,12 @@ fn shifted_store_code(program: &[u32], fastmem: bool) -> Vec<u32> {
     let interpreter: Interpreter<PagedMemory> = Interpreter::new();
     super::translate::translate(
         0x1000,
-        |address| program.get(((address - 0x1000) / 4) as usize).copied().or(Some(0)),
+        |address| {
+            program
+                .get(((address - 0x1000) / 4) as usize)
+                .copied()
+                .or(Some(0))
+        },
         |word| {
             let (mnemonic, handler) = interpreter.lookup(word)?;
             Some(super::translate::Decoded {
@@ -1552,13 +1955,15 @@ fn shifted_vector_stores_never_load_and_rewrite_the_guest_block() {
     const STVLX: u32 = 0x7C23_250E;
     const STVRX: u32 = 0x7C23_254E;
     // LDR Qt, [Xn, Xm] (register offset) from guest memory: fastmem base or physical memory
-    let block_load = |word: &u32| {
-        *word & 0xFFE0_FC00 == 0x3CE0_6800 && matches!((*word >> 5) & 31, 22 | 26)
-    };
+    let block_load =
+        |word: &u32| *word & 0xFFE0_FC00 == 0x3CE0_6800 && matches!((*word >> 5) & 31, 22 | 26);
     for store in [STVLX, STVRX] {
         for fastmem in [false, true] {
             let code = shifted_store_code(&[store], fastmem);
-            assert!(!code.iter().any(block_load), "{store:08X} fastmem {fastmem}");
+            assert!(
+                !code.iter().any(block_load),
+                "{store:08X} fastmem {fastmem}"
+            );
         }
     }
 }
@@ -1585,7 +1990,11 @@ fn lwarx_and_stwcx_match_the_interpreter() {
     let stwcx = |rs, ra, rb| x_form(rs, ra, rb, STWCX, true);
     let cases: [(&str, Vec<u32>, u64); 6] = [
         // Reserve, add 1, store: stored (CR0 EQ), the reservation consumed
-        ("increment", vec![lwarx(3, 0, 4), d_form(14, 3, 3, 1), stwcx(3, 0, 4)], 0),
+        (
+            "increment",
+            vec![lwarx(3, 0, 4), d_form(14, 3, 3, 1), stwcx(3, 0, 4)],
+            0,
+        ),
         // No reservation: not stored (CR0 EQ clear)
         ("unreserved", vec![stwcx(3, 0, 4)], 0),
         // Reserved one word, stored to the next: not stored
@@ -1663,9 +2072,17 @@ fn call_hook_makes_calls_without_leaving_guest_code() {
     let (ran, exit) = jit.run_with_calls(&mut state, &mut memory, 1000, Some(&mut hook));
     assert_eq!(
         (exit, state.gpr[3], state.pc, ran),
-        (Some(crate::interpreter::Exit::SystemCall { level: 0 }), 43, CODE + 16, 4)
+        (
+            Some(crate::interpreter::Exit::SystemCall { level: 0 }),
+            43,
+            CODE + 16,
+            4
+        )
     );
-    assert_eq!(sites, vec![(CODE + 4, CODE + 8, 5), (CODE + 12, CODE + 16, 43)]);
+    assert_eq!(
+        sites,
+        vec![(CODE + 4, CODE + 8, 5), (CODE + 12, CODE + 16, 43)]
+    );
 }
 
 #[test]
@@ -1673,9 +2090,17 @@ fn exits_compiled_before_their_target_are_linked_later() {
     // A: addi r3,r3,1 ; b B   (B 0x100 bytes on)   B: addi r3,r3,10 ; sc
     let mut memory = PagedMemory::new(true);
     let b_offset = 0x100u32;
-    let a = [d_form(14, 3, 3, 1), 0x4800_0000 | ((b_offset - 4) & 0x03FF_FFFC)];
+    let a = [
+        d_form(14, 3, 3, 1),
+        0x4800_0000 | ((b_offset - 4) & 0x03FF_FFFC),
+    ];
     let b = [d_form(14, 3, 3, 10), SC];
-    let bytes = |words: &[u32]| words.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>();
+    let bytes = |words: &[u32]| {
+        words
+            .iter()
+            .flat_map(|w| w.to_be_bytes())
+            .collect::<Vec<u8>>()
+    };
     memory.fill(CODE, &bytes(&a));
     memory.fill(CODE + b_offset, &bytes(&b));
     let mut jit = Jit::new();
@@ -1690,7 +2115,11 @@ fn exits_compiled_before_their_target_are_linked_later() {
         let (_, exit) = jit.run(&mut state, &mut memory, 100);
         assert_eq!(
             (exit, state.gpr[3], state.pc),
-            (Some(crate::interpreter::Exit::SystemCall { level: 0 }), 11, CODE + b_offset + 8),
+            (
+                Some(crate::interpreter::Exit::SystemCall { level: 0 }),
+                11,
+                CODE + b_offset + 8
+            ),
             "round {round}"
         );
     }

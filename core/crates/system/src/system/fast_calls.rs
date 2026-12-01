@@ -465,14 +465,20 @@ thread_local! {
     static FAILED_OWNER: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// The owner (KTHREAD) of the spin lock this host thread last failed to take, cleared
+/// The owner (KTHREAD) of the spin lock this host thread last failed to take; both it and the
+/// lock the freeze journal names are cleared (a new quantum: an earlier one's failure, often of
+/// another thread, said nothing about it)
 pub fn take_failed_spin_owner() -> u32 {
+    CONTENDED.with(|last| last.set((0, 0, 0)));
     FAILED_OWNER.with(|failed| failed.replace(0))
 }
 
-/// The last spin lock this host thread found taken, for the freeze journal
+/// The last spin lock this host thread found taken in this quantum, for the freeze journal
 pub fn last_contended_spin_lock() -> String {
     let (lock, owner, taker) = CONTENDED.with(std::cell::Cell::get);
+    if lock == 0 {
+        return "none taken".into();
+    }
     format!("{lock:08X} owned by {owner:08X}, wanted by {taker:08X}")
 }
 

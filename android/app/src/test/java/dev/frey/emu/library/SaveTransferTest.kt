@@ -1,0 +1,117 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
+package dev.frey.emu.library
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+class SaveTransferTest {
+    @get:Rule
+    val temporary = TemporaryFolder()
+
+    private val title = "454107D9"
+    private val alice = "E000000000000001"
+    private val bob = "E000000000000002"
+
+    private fun write(root: File, path: String, text: String) {
+        File(root, path).apply { parentFile?.mkdirs() }.writeText(text)
+    }
+
+    private fun profilesWithSaves(): File {
+        val profiles = temporary.newFolder("profiles")
+        write(profiles, "$alice/content/$title/00000001/career/display-name", "Career")
+        write(profiles, "$alice/content/$title/00000001/career/files/save.dat", "alice progress")
+        write(profiles, "$alice/settings/$title.bin", "alice settings")
+        write(profiles, "${SaveTransfer.NO_PROFILE_XUID}/content/$title/00000001/shared/files/x.dat", "shared")
+        // Another game's saves must not travel
+        write(profiles, "$alice/content/4D5307D5/00000001/other/files/y.dat", "other game")
+        return profiles
+    }
+
+    private fun exported(profiles: File, xuid: String = alice): ByteArray =
+        ByteArrayOutputStream().also { SaveTransfer.export(profiles, xuid, "Alice", title, "test", it) }.toByteArray()
+
+    @Test
+    fun exports_one_games_saves_with_a_manifest() {
+        val zip = exported(profilesWithSaves())
+        val manifest = SaveTransfer.readManifest(ByteArrayInputStream(zip))!!
+        assertEquals(title, manifest.titleId)
+        assertEquals(alice, manifest.xuid)
+        assertEquals("Alice", manifest.gamertag)
+        val names = java.util.zip.ZipInputStream(ByteArrayInputStream(zip)).use { z ->
+            generateSequence { z.nextEntry }.map { it.name }.toList()
+        }
+        assertTrue(names.contains("profile/content/$title/00000001/career/files/save.dat"))
+        assertTrue(names.contains("profile/settings/$title.bin"))
+        assertTrue(names.contains("shared/content/$title/00000001/shared/files/x.dat"))
+        assertFalse(names.any { it.contains("4D5307D5") })
+    }
+
+    @Test
+    fun import_replaces_packages_keeps_others_and_backs_up() {
+        val source = profilesWithSaves()
+        val zip = exported(source)
+        val target = temporary.newFolder("device2", "profiles")
+        // Bob already has the career package with an extra file and another package
+        write(target, "$bob/content/$title/00000001/career/files/old.dat", "bob old")
+        write(target, "$bob/content/$title/00000001/second/files/keep.dat", "bob second")
+        val files = SaveTransfer.import(target, bob, "Bob", title, "test") { ByteArrayInputStream(zip) }
+        assertEquals(4, files)
+        assertEquals("alice progress", File(target, "$bob/content/$title/00000001/career/files/save.dat").readText())
+        assertFalse(File(target, "$bob/content/$title/00000001/career/files/old.dat").exists())
+        assertEquals("bob second", File(target, "$bob/content/$title/00000001/second/files/keep.dat").readText())
+        assertEquals("alice settings", File(target, "$bob/settings/$title.bin").readText())
+        assertEquals("shared", File(target, "${SaveTransfer.NO_PROFILE_XUID}/content/$title/00000001/shared/files/x.dat").readText())
+        val backups = File(target.parentFile, "save-backups").listFiles()!!
+        assertEquals(1, backups.size)
+        val backup = SaveTransfer.readManifest(backups[0].inputStream())!!
+        assertEquals(bob, backup.xuid)
+    }
+
+    @Test
+    fun an_archive_for_another_game_or_leaving_its_place_is_refused() {
+        val target = temporary.newFolder("device2", "profiles")
+        val source = exported(profilesWithSaves())
+        val evil = ByteArrayOutputStream().also { out ->
+            ZipOutputStream(out).use { z ->
+                z.putNextEntry(ZipEntry(SaveTransfer.MANIFEST))
+                z.write("""{"format":1,"titleId":"$title","xuid":"$alice","gamertag":"A"}""".toByteArray())
+                z.putNextEntry(ZipEntry("profile/content/$title/00000001/x/../../../../../escape.txt"))
+                z.write("no".toByteArray())
+            }
+        }.toByteArray()
+        try {
+            SaveTransfer.import(target, alice, "A", title, "test") { ByteArrayInputStream(evil) }
+            fail("an entry leaving the save place was accepted")
+        } catch (expected: IllegalArgumentException) {
+        }
+        assertFalse(File(target.parentFile, "escape.txt").exists())
+        assertTrue(target.listFiles()!!.isEmpty())
+        try {
+            SaveTransfer.import(target, alice, "A", "4D5307D5", "test") { ByteArrayInputStream(source) }
+            fail("another game's saves were accepted")
+        } catch (expected: IllegalArgumentException) {
+        }
+    }
+
+    @Test
+    fun a_file_without_manifest_is_not_a_save_archive() {
+        val plain = ByteArrayOutputStream().also { out ->
+            ZipOutputStream(out).use { z -> z.putNextEntry(ZipEntry("readme.txt")); z.write(1) }
+        }.toByteArray()
+        assertNull(SaveTransfer.readManifest(ByteArrayInputStream(plain)))
+        assertNull(SaveTransfer.readManifest(ByteArrayInputStream("not a zip".toByteArray())))
+    }
+}

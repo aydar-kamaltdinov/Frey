@@ -229,6 +229,55 @@ pub extern "system" fn Java_dev_frey_emu_core_NativeCore_profileName<'local>(
     }
 }
 
+/// The XUID of the profile games sign in with in `directory`, as 16 hex digits (null: none).
+/// Save transfer tells by it whether saves come from this profile (titles may keep it inside
+/// their saves)
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_profileXuid<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass,
+    directory: JString,
+) -> JString<'local> {
+    let xuid = profile_storage(&mut env, &directory)
+        .and_then(|storage| storage.signed_in())
+        .map(|profile| format!("{:016X}", profile.xuid));
+    match xuid.and_then(|text| env.new_string(text).ok()) {
+        Some(text) => text,
+        None => JString::from(jni::objects::JObject::null()),
+    }
+}
+
+/// Signs in the profile `xuid` (16 hex digits) named `name` in `directory`, made if it is new:
+/// imported saves keep the XUID of the profile that made them; whether it was stored
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_signInProfile(
+    mut env: JNIEnv,
+    _class: JClass,
+    directory: JString,
+    xuid: JString,
+    name: JString,
+) -> jboolean {
+    let xuid =
+        optional_string(&mut env, &xuid).and_then(|text| u64::from_str_radix(&text, 16).ok());
+    let name = optional_string(&mut env, &name).unwrap_or_default();
+    let gamertag: String = name
+        .trim()
+        .chars()
+        .take(frey_system::kernel::profiles::GAMERTAG_CAPACITY - 1)
+        .collect();
+    let signed_in = match (profile_storage(&mut env, &directory), xuid) {
+        (Some(storage), Some(xuid)) if !gamertag.is_empty() => storage
+            .sign_in(&frey_system::kernel::profiles::Profile { xuid, gamertag })
+            .is_ok(),
+        _ => false,
+    };
+    if signed_in {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
 /// Makes the profile `name` in `directory` (replacing which one games sign in with); whether
 /// it was stored
 #[no_mangle]

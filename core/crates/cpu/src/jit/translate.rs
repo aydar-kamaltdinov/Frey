@@ -475,7 +475,10 @@ enum BlockEnd {
     Unknown,
     Jump(u32),
     /// A conditional branch: C holds 1 when taken (`branch_conditional`)
-    Branch { taken: Option<u32>, not_taken: u32 },
+    Branch {
+        taken: Option<u32>,
+        not_taken: u32,
+    },
     /// bc with a static target, the pc not written yet: C decides (`Emitter::branch_flag`)
     StaticBranch {
         taken: u32,
@@ -681,7 +684,10 @@ fn translate_pass(
     let mut asm = Assembler::default();
     if FORWARD_STATE.with(|on| *on) {
         // With fastmem guest memory is reached through SPARE: stores there never hit the state
-        asm.forward_state(host::STATE, if fastmem { host::SPARE } else { host::PHYSICAL });
+        asm.forward_state(
+            host::STATE,
+            if fastmem { host::SPARE } else { host::PHYSICAL },
+        );
     }
     let exit_code = asm.label();
     let exit_one = asm.label();
@@ -775,12 +781,20 @@ fn translate_pass(
         emitter.end = BlockEnd::Jump(start.wrapping_add(4 * count as u32));
     }
     emitter.finish_block(count);
-    let (main_words, memory_words, memory_accesses) =
-        (emitter.main_words, emitter.memory_words, emitter.memory_accesses);
+    let (main_words, memory_words, memory_accesses) = (
+        emitter.main_words,
+        emitter.memory_words,
+        emitter.memory_accesses,
+    );
     let fault_sites = emitter
         .fault_sites
         .iter()
-        .map(|&(access, resume)| (access, emitter.asm.position(resume).expect("slow path bound")))
+        .map(|&(access, resume)| {
+            (
+                access,
+                emitter.asm.position(resume).expect("slow path bound"),
+            )
+        })
         .collect();
     let far_jumps = std::mem::take(&mut emitter.far_jumps);
     let pending_links = std::mem::take(&mut emitter.pending_links);
@@ -964,7 +978,8 @@ impl Emitter<'_> {
         let multiplier = if self.fastmem {
             MULTIPLIER
         } else {
-            self.asm.load_constant(false, D, u64::from(LOOKUP_MULTIPLIER));
+            self.asm
+                .load_constant(false, D, u64::from(LOOKUP_MULTIPLIER));
             D
         };
         self.emit(arm64::lsr(false, VALUE, C, 2));
@@ -1009,10 +1024,13 @@ impl Emitter<'_> {
         self.note_use(register);
         self.cache_tick += 1;
         let tick = self.cache_tick;
-        self.cache.iter_mut().find(|c| c.guest == register).map(|c| {
-            c.used = tick;
-            c.host
-        })
+        self.cache
+            .iter_mut()
+            .find(|c| c.guest == register)
+            .map(|c| {
+                c.used = tick;
+                c.host
+            })
     }
 
     fn load_gpr(&mut self, d: Reg, register: usize) {
@@ -1158,7 +1176,11 @@ impl Emitter<'_> {
             }
         }
         for &(host, guest) in bound {
-            if !self.cache.iter().any(|c| c.host == host && c.guest == guest) {
+            if !self
+                .cache
+                .iter()
+                .any(|c| c.host == host && c.guest == guest)
+            {
                 self.emit(cache_load(host, guest));
             }
         }
@@ -1367,7 +1389,11 @@ impl Emitter<'_> {
                 self.emit(arm64::cmn_imm(wide, a, (-value) as u32))
             }
             Some(value) => {
-                let bits = if wide { value as u64 } else { value as u32 as u64 };
+                let bits = if wide {
+                    value as u64
+                } else {
+                    value as u32 as u64
+                };
                 self.asm.load_constant(wide, B, bits);
                 self.emit(arm64::cmp_reg(wide, a, B));
             }
@@ -1452,7 +1478,12 @@ impl Emitter<'_> {
                 self.emit(arm64::add_imm(true, A, A, 1));
                 self.emit(arm64::str_x(A, STATE, yield_hints()));
                 self.emit(arm64::ldr_x(A, CONTEXT, CONTEXT_LIMIT));
-                self.emit(arm64::subs_imm(true, A, A, crate::state::YIELD_HINT_COST as u32));
+                self.emit(arm64::subs_imm(
+                    true,
+                    A,
+                    A,
+                    crate::state::YIELD_HINT_COST as u32,
+                ));
                 // Below zero: no limit left
                 self.emit(arm64::csel(true, A, ZR, A, cond::LO));
                 self.emit(arm64::str_x(A, CONTEXT, CONTEXT_LIMIT));
@@ -1498,7 +1529,11 @@ impl Emitter<'_> {
             }
             "add" | "subf" | "neg" if !oe => {
                 let a = self.src(ra(word), A);
-                let b = if decoded.mnemonic == "neg" { ZR } else { self.src(rb(word), B) };
+                let b = if decoded.mnemonic == "neg" {
+                    ZR
+                } else {
+                    self.src(rb(word), B)
+                };
                 let d = self.dst(rt(word), A);
                 match decoded.mnemonic {
                     "add" => self.emit(arm64::add_reg(true, d, a, b, 0)),
@@ -1857,7 +1892,13 @@ impl Emitter<'_> {
                 self.zero_block(decoded.handler, bytes, word, pc, index);
             }
             "lwarx" | "stwcx." if self.fast && lse() => {
-                self.reserved_access(decoded.handler, decoded.mnemonic == "stwcx.", word, pc, index);
+                self.reserved_access(
+                    decoded.handler,
+                    decoded.mnemonic == "stwcx.",
+                    word,
+                    pc,
+                    index,
+                );
             }
             "mfcr" => {
                 // CR into the GPR, zero-extended (prologues save it this way)
@@ -1937,7 +1978,11 @@ impl Emitter<'_> {
             }
             "mftb" | "mfspr" if matches!(spr(word), SPR_TIME_BASE | SPR_TIME_BASE_UPPER) => {
                 let d = self.dst(rt(word), A);
-                self.emit(arm64::ldr_x(d, STATE, offset_of!(ThreadState, time_base) as u32));
+                self.emit(arm64::ldr_x(
+                    d,
+                    STATE,
+                    offset_of!(ThreadState, time_base) as u32,
+                ));
                 if spr(word) == SPR_TIME_BASE_UPPER {
                     self.emit(arm64::lsr(true, d, d, 32));
                 }
@@ -2092,7 +2137,8 @@ impl Emitter<'_> {
             let iteration = index + 1 - (target.wrapping_sub(self.start) / 4) as usize;
             let known = self.asm.snapshot();
             let not_taken = self.asm.label();
-            self.asm.compare_zero_to(flag, false, !taken_nonzero, not_taken);
+            self.asm
+                .compare_zero_to(flag, false, !taken_nonzero, not_taken);
             if self.counter_in_register() {
                 self.add_constant(true, A, RETIRED, iteration as i64);
             } else {
@@ -2273,7 +2319,11 @@ impl Emitter<'_> {
             return;
         }
         self.effective_address(Form::Indexed, word);
-        self.emit(arm64::clear_low_bits(ADDRESS, ADDRESS, bytes.trailing_zeros()));
+        self.emit(arm64::clear_low_bits(
+            ADDRESS,
+            ADDRESS,
+            bytes.trailing_zeros(),
+        ));
         let entry = self.slow_entry();
         let join = self.asm.label();
         if self.fastmem {
@@ -2334,8 +2384,9 @@ impl Emitter<'_> {
         self.effective_address(Form::Indexed, word);
         let entry = self.slow_entry();
         let join = self.asm.label();
-        let changed: Vec<(bool, Reg)> =
-            [A, B, C, D, E, T0, T1, T2, T3, VALUE].map(|register| (false, register)).into();
+        let changed: Vec<(bool, Reg)> = [A, B, C, D, E, T0, T1, T2, T3, VALUE]
+            .map(|register| (false, register))
+            .into();
         let reservation_bytes = std::mem::size_of::<Reservation>() as u32;
         let known: Vec<arm64::Known> = self
             .asm
@@ -2363,7 +2414,9 @@ impl Emitter<'_> {
             self.emit(arm64::sub_imm(false, T1, T1, 1));
             if store {
                 // Pages holding decoded code: through the handler (invalidation)
-                self.emit(arm64::load_store_register(1, true, T3, CODE_PAGES, T1, false));
+                self.emit(arm64::load_store_register(
+                    1, true, T3, CODE_PAGES, T1, false,
+                ));
                 self.asm.compare_zero_to(T3, false, true, entry);
             }
             self.emit(arm64::add_reg(true, T1, T2, T1, PAGE_SHIFT));
@@ -2498,10 +2551,24 @@ impl Emitter<'_> {
                     store_source
                 };
                 self.fault_sites.push((self.asm.code.len(), entry));
-                self.emit(arm64::load_store_register(access.bytes, false, source, SPARE, ADDRESS, false));
+                self.emit(arm64::load_store_register(
+                    access.bytes,
+                    false,
+                    source,
+                    SPARE,
+                    ADDRESS,
+                    false,
+                ));
             } else {
                 self.fault_sites.push((self.asm.code.len(), entry));
-                self.emit(arm64::load_store_register(access.bytes, true, loaded, SPARE, ADDRESS, false));
+                self.emit(arm64::load_store_register(
+                    access.bytes,
+                    true,
+                    loaded,
+                    SPARE,
+                    ADDRESS,
+                    false,
+                ));
                 if access.bytes > 1 && !access.reversed {
                     self.emit(arm64::rev(access.bytes, loaded, loaded));
                 }
@@ -2522,7 +2589,9 @@ impl Emitter<'_> {
             self.emit(arm64::sub_imm(false, T1, T1, 1));
             if access.store {
                 // Stores to pages holding decoded code go through Memory (invalidation)
-                self.emit(arm64::load_store_register(1, true, T3, CODE_PAGES, T1, false));
+                self.emit(arm64::load_store_register(
+                    1, true, T3, CODE_PAGES, T1, false,
+                ));
                 self.asm.compare_zero_to(T3, false, true, entry);
             }
             self.emit(arm64::add_reg(true, T1, T2, T1, PAGE_SHIFT));
@@ -2733,4 +2802,3 @@ impl Emitter<'_> {
         }
     }
 }
-

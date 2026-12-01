@@ -59,6 +59,12 @@ object NativeCore {
     /** Removes the profile in [directory] with its settings and saves; whether it is gone. */
     external fun deleteProfile(directory: String): Boolean
 
+    /** The XUID of the profile games sign in with (16 hex digits), null without one. */
+    external fun profileXuid(directory: String): String?
+
+    /** Signs in the profile [xuid] (16 hex digits) named [name], made if it is new. */
+    external fun signInProfile(directory: String, xuid: String, name: String): Boolean
+
     /** The display's refresh rate in Hz: polls for a video frame keep to it. */
     external fun setDisplayRefreshRate(hz: Int)
 

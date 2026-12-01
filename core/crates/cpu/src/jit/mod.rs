@@ -177,7 +177,9 @@ pub mod trace {
         let count = || {
             let value: u64;
             // SAFETY: reads a counter register user mode may read; no memory, no flags
-            unsafe { std::arch::asm!("mrs {}, cntvct_el0", out(reg) value, options(nomem, nostack, preserves_flags)) };
+            unsafe {
+                std::arch::asm!("mrs {}, cntvct_el0", out(reg) value, options(nomem, nostack, preserves_flags))
+            };
             value
         };
         let &(first, frequency) = START.get_or_init(|| {
@@ -193,7 +195,10 @@ pub mod trace {
     #[cfg(not(target_arch = "aarch64"))]
     pub fn now_nanos() -> u64 {
         static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-        EPOCH.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+        EPOCH
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_nanos() as u64
     }
 
     thread_local! {
@@ -206,7 +211,9 @@ pub mod trace {
             std::env::var("FREY_TRACE_PC")
                 .map(|text| {
                     text.split(',')
-                        .filter_map(|part| u32::from_str_radix(part.trim().trim_start_matches("0x"), 16).ok())
+                        .filter_map(|part| {
+                            u32::from_str_radix(part.trim().trim_start_matches("0x"), 16).ok()
+                        })
                         .collect()
                 })
                 .unwrap_or_default()
@@ -224,19 +231,29 @@ pub mod trace {
         // FREY_TRACE_PC_FROM=<seconds>: nothing noted before then (host time)
         static FROM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let from = *FROM.get_or_init(|| {
-            std::env::var("FREY_TRACE_PC_FROM").ok().and_then(|text| text.parse::<f64>().ok()).map_or(0, |s| (s * 1e9) as u64)
+            std::env::var("FREY_TRACE_PC_FROM")
+                .ok()
+                .and_then(|text| text.parse::<f64>().ok())
+                .map_or(0, |s| (s * 1e9) as u64)
         });
         if now_nanos() < from {
             return true;
         }
         static EACH: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-        static SEEN: std::sync::Mutex<Option<std::collections::HashMap<u32, u32>>> = std::sync::Mutex::new(None);
-        let Some(each) = *EACH.get_or_init(|| std::env::var("FREY_TRACE_PC_EACH").ok().and_then(|text| text.parse().ok()))
-        else {
+        static SEEN: std::sync::Mutex<Option<std::collections::HashMap<u32, u32>>> =
+            std::sync::Mutex::new(None);
+        let Some(each) = *EACH.get_or_init(|| {
+            std::env::var("FREY_TRACE_PC_EACH")
+                .ok()
+                .and_then(|text| text.parse().ok())
+        }) else {
             return false;
         };
         let mut seen = SEEN.lock().unwrap_or_else(|poison| poison.into_inner());
-        let count = seen.get_or_insert_with(Default::default).entry(pc).or_default();
+        let count = seen
+            .get_or_insert_with(Default::default)
+            .entry(pc)
+            .or_default();
         *count += 1;
         *count > each
     }
@@ -244,13 +261,16 @@ pub mod trace {
     /// How often each traced address ran, whatever FREY_TRACE_PC_EACH and _FROM left out of
     /// the records: "did this code run at all, and how much" in one run
     fn hits() -> &'static [std::sync::atomic::AtomicU64] {
-        static HITS: std::sync::OnceLock<Vec<std::sync::atomic::AtomicU64>> = std::sync::OnceLock::new();
+        static HITS: std::sync::OnceLock<Vec<std::sync::atomic::AtomicU64>> =
+            std::sync::OnceLock::new();
         HITS.get_or_init(|| addresses().iter().map(|_| Default::default()).collect())
     }
 
     /// (traced address, times it ran) in FREY_TRACE_PC order
     pub fn hit_counts() -> Vec<(u32, u64)> {
-        let counts = hits().iter().map(|count| count.load(std::sync::atomic::Ordering::Relaxed));
+        let counts = hits()
+            .iter()
+            .map(|count| count.load(std::sync::atomic::Ordering::Relaxed));
         addresses().iter().copied().zip(counts).collect()
     }
 
@@ -263,14 +283,21 @@ pub mod trace {
     fn distinct_register() -> Option<usize> {
         static REGISTER: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
         *REGISTER.get_or_init(|| {
-            std::env::var("FREY_TRACE_PC_DISTINCT").ok().and_then(|text| text.parse().ok()).filter(|&r| r < 32)
+            std::env::var("FREY_TRACE_PC_DISTINCT")
+                .ok()
+                .and_then(|text| text.parse().ok())
+                .filter(|&r| r < 32)
         })
     }
 
     /// (traced address, register value, link register, count), most frequent first
     pub fn distinct_values() -> Vec<(u32, u32, u32, u64)> {
         let map = DISTINCT.lock().unwrap_or_else(|poison| poison.into_inner());
-        let mut list: Vec<_> = map.iter().flatten().map(|(&(pc, value, lr), &count)| (pc, value, lr, count)).collect();
+        let mut list: Vec<_> = map
+            .iter()
+            .flatten()
+            .map(|(&(pc, value, lr), &count)| (pc, value, lr, count))
+            .collect();
         list.sort_by_key(|&(pc, value, lr, count)| (pc, std::cmp::Reverse(count), value, lr));
         list
     }
@@ -278,13 +305,18 @@ pub mod trace {
     /// FREY_TRACE_PC_IF=<register>:<hex low>-<hex high>: traced instructions count and are
     /// noted only while that register's low word is in the range (a hot function, one case)
     fn condition() -> Option<(usize, u32, u32)> {
-        static CONDITION: std::sync::OnceLock<Option<(usize, u32, u32)>> = std::sync::OnceLock::new();
+        static CONDITION: std::sync::OnceLock<Option<(usize, u32, u32)>> =
+            std::sync::OnceLock::new();
         *CONDITION.get_or_init(|| {
             let text = std::env::var("FREY_TRACE_PC_IF").ok()?;
             let (register, range) = text.split_once(':')?;
             let (low, high) = range.split_once('-')?;
             let register: usize = register.parse().ok().filter(|&r| r < 32)?;
-            Some((register, u32::from_str_radix(low, 16).ok()?, u32::from_str_radix(high, 16).ok()?))
+            Some((
+                register,
+                u32::from_str_radix(low, 16).ok()?,
+                u32::from_str_radix(high, 16).ok()?,
+            ))
         })
     }
 
@@ -302,7 +334,9 @@ pub mod trace {
         if let Some(register) = distinct_register() {
             let key = (pc, state.gpr[register] as u32, state.lr as u32);
             let mut map = DISTINCT.lock().unwrap_or_else(|poison| poison.into_inner());
-            *map.get_or_insert_with(Default::default).entry(key).or_default() += 1;
+            *map.get_or_insert_with(Default::default)
+                .entry(key)
+                .or_default() += 1;
         }
         if over_limit(pc) {
             return false;
@@ -318,14 +352,20 @@ pub mod trace {
             static VECTORS: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
             let vectors = VECTORS.get_or_init(|| {
                 std::env::var("FREY_TRACE_PC_VR")
-                    .map(|text| text.split(',').filter_map(|part| part.trim().parse().ok()).filter(|&n| n < 128).collect())
+                    .map(|text| {
+                        text.split(',')
+                            .filter_map(|part| part.trim().parse().ok())
+                            .filter(|&n| n < 128)
+                            .collect()
+                    })
                     .unwrap_or_default()
             });
             let vectors: Vec<String> = vectors
                 .iter()
                 .map(|&n| {
                     let value = state.vr[n];
-                    let floats: [f32; 4] = std::array::from_fn(|i| f32::from_bits((value >> (96 - 32 * i)) as u32));
+                    let floats: [f32; 4] =
+                        std::array::from_fn(|i| f32::from_bits((value >> (96 - 32 * i)) as u32));
                     format!(" v{n} {floats:?}")
                 })
                 .collect();
@@ -336,13 +376,24 @@ pub mod trace {
                 nanos as f64 / 1e9
             );
         }
-        RECORDS.with(|records| records.borrow_mut().push(Record { nanos, pc, registers, lr }));
+        RECORDS.with(|records| {
+            records.borrow_mut().push(Record {
+                nanos,
+                pc,
+                registers,
+                lr,
+            })
+        });
         true
     }
 
     /// FREY_TRACE_PC_ALL=1 (with _PRINT): every general register of a noted instruction, and
     /// the four words each one points at when it holds a mapped address (`read`)
-    pub(super) fn print_all(pc: u32, state: &crate::state::ThreadState, mut read: impl FnMut(u32) -> Option<u32>) {
+    pub(super) fn print_all(
+        pc: u32,
+        state: &crate::state::ThreadState,
+        mut read: impl FnMut(u32) -> Option<u32>,
+    ) {
         static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ALL.get_or_init(|| std::env::var_os("FREY_TRACE_PC_ALL").is_some()) {
             return;
@@ -352,7 +403,10 @@ pub mod trace {
             let value = *value as u32;
             text.push_str(&format!(" r{register}={value:08X}"));
             if value >= 0x1000_0000 && value & 3 == 0 {
-                let words: Vec<String> = (0..4).map_while(|i| read(value.wrapping_add(4 * i))).map(|w| format!("{w:08X}")).collect();
+                let words: Vec<String> = (0..4)
+                    .map_while(|i| read(value.wrapping_add(4 * i)))
+                    .map(|w| format!("{w:08X}"))
+                    .collect();
                 if !words.is_empty() {
                     text.push_str(&format!("[{}]", words.join(" ")));
                 }
@@ -393,9 +447,50 @@ pub fn ordered_stores() -> bool {
 static FALLBACK_PROFILE: std::sync::Mutex<Option<std::collections::HashMap<u32, u64>>> =
     std::sync::Mutex::new(None);
 
+/// What generated code left its fast paths for on this host thread, for the freeze journal's
+/// long quanta (`take_slow_work`): a quantum of normal instruction count can still be slow
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SlowWork {
+    /// Blocks translated, and the host time that took
+    pub compiles: u64,
+    pub compile_nanos: u64,
+    /// Instructions the interpreter ran for generated code (kernel calls not counted)
+    pub fallbacks: u64,
+    /// Memory accesses that took the slow path (flagged pages, MMIO, faults)
+    pub slow_reads: u64,
+    pub slow_writes: u64,
+}
+
+thread_local! {
+    static SLOW_WORK: std::cell::Cell<SlowWork> = const {
+        std::cell::Cell::new(SlowWork {
+            compiles: 0,
+            compile_nanos: 0,
+            fallbacks: 0,
+            slow_reads: 0,
+            slow_writes: 0,
+        })
+    };
+}
+
+fn note_slow_work(change: impl FnOnce(&mut SlowWork)) {
+    SLOW_WORK.with(|cell| {
+        let mut work = cell.get();
+        change(&mut work);
+        cell.set(work);
+    });
+}
+
+/// This host thread's slow work since the last call, cleared
+pub fn take_slow_work() -> SlowWork {
+    SLOW_WORK.with(|cell| cell.replace(SlowWork::default()))
+}
+
 /// The interpreted instruction words with their counts (empty unless profiling).
 pub fn fallback_profile() -> Vec<(u32, u64)> {
-    let profile = FALLBACK_PROFILE.lock().unwrap_or_else(|poison| poison.into_inner());
+    let profile = FALLBACK_PROFILE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
     profile
         .as_ref()
         .map(|map| map.iter().map(|(&word, &count)| (word, count)).collect())
@@ -416,11 +511,19 @@ extern "C" fn fallback<M: Memory>(
     let (state, memory) = unsafe { (&mut *context.state, &mut *context.memory) };
     let pc = pc as u32;
     if context.profile {
-        let mut profile = FALLBACK_PROFILE.lock().unwrap_or_else(|poison| poison.into_inner());
-        *profile.get_or_insert_with(Default::default).entry(word as u32).or_default() += 1;
+        let mut profile = FALLBACK_PROFILE
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *profile
+            .get_or_insert_with(Default::default)
+            .entry(word as u32)
+            .or_default() += 1;
     }
     if trace::traced(pc) && trace::note(pc, state) {
         trace::print_all(pc, state, |address| memory.read_u32(address).ok());
+    }
+    if !is_system_call(word as u32) {
+        note_slow_work(|work| work.fallbacks += 1);
     }
     // A kernel call the run's hook makes here: no exit from guest code, no return through the
     // run loop and back into the block (~2.8 million calls a second in Fable II)
@@ -509,6 +612,7 @@ extern "C" fn read_memory<M: Memory>(
     let context = unsafe { &mut *context };
     let memory = unsafe { &mut *context.memory };
     let address = address as u32;
+    note_slow_work(|work| work.slow_reads += 1);
     let value = match bytes {
         1 => memory.read_u8(address).map(u64::from),
         2 => memory.read_u16(address).map(u64::from),
@@ -540,6 +644,7 @@ extern "C" fn write_memory<M: Memory>(
     let context = unsafe { &mut *context };
     let memory = unsafe { &mut *context.memory };
     let address = address as u32;
+    note_slow_work(|work| work.slow_writes += 1);
     let epoch = memory.code_epoch();
     // The store's own address for the write watch (no link register here)
     memory.note_instruction(pc as u32, 0);
@@ -917,8 +1022,10 @@ impl<M: Memory> Jit<M> {
         let cold_entry = self.code.as_mut()?.append_cold(&placed.cold)?;
         debug_assert_eq!(cold_entry as u64, cold_base);
         for &(access, resume) in &translation.fault_sites {
-            self.fault_sites
-                .add(placed.address(access) as usize, placed.address(resume) as usize);
+            self.fault_sites.add(
+                placed.address(access) as usize,
+                placed.address(resume) as usize,
+            );
         }
         // This block's exits to blocks not translated yet wait for them; exits that waited
         // for this block jump into it now (past its prologue, as chained jumps do)
@@ -931,9 +1038,7 @@ impl<M: Memory> Jit<M> {
         if let Some(waiting) = self.pending_links.remove(&pc) {
             let into = entry as u64 + u64::from(translate::PROLOGUE_BYTES);
             for site in waiting {
-                if let Some(word) =
-                    arm64::Branch::Always.encode((into as i64 - site as i64) / 4)
-                {
+                if let Some(word) = arm64::Branch::Always.encode((into as i64 - site as i64) / 4) {
                     if let Some(code) = &mut self.code {
                         code.patch_instruction(site as *const u8, word);
                         self.late_links += 1;
@@ -1010,7 +1115,8 @@ impl<M: Memory> Jit<M> {
         loop {
             let steps = state.retired_instructions - start;
             // Hints counted by generated code use up the budget too (`count_yield_hints`)
-            let hinted = (state.yield_hints - hints_before).saturating_mul(crate::state::YIELD_HINT_COST);
+            let hinted =
+                (state.yield_hints - hints_before).saturating_mul(crate::state::YIELD_HINT_COST);
             if steps.saturating_add(hinted) >= budget {
                 return (steps, None);
             }
@@ -1028,7 +1134,16 @@ impl<M: Memory> Jit<M> {
             let pc = state.pc;
             let entry = match self.lookup(pc) {
                 Some(entry) => entry,
-                None => match self.compile(pc, memory, fast, fastmem) {
+                None => match {
+                    let began = trace::now_nanos();
+                    let compiled = self.compile(pc, memory, fast, fastmem);
+                    let nanos = trace::now_nanos().saturating_sub(began);
+                    note_slow_work(|work| {
+                        work.compiles += 1;
+                        work.compile_nanos += nanos;
+                    });
+                    compiled
+                } {
                     Some(entry) => {
                         // Compiling marked a code page: maybe a new epoch, the block stays
                         self.epoch = memory.code_epoch();
@@ -1090,6 +1205,9 @@ fn jit_range() -> Option<(u32, u32)> {
     *RANGE.get_or_init(|| {
         let text = std::env::var("FREY_JIT_RANGE").ok()?;
         let (low, high) = text.split_once('-')?;
-        Some((u32::from_str_radix(low, 16).ok()?, u32::from_str_radix(high, 16).ok()?))
+        Some((
+            u32::from_str_radix(low, 16).ok()?,
+            u32::from_str_radix(high, 16).ok()?,
+        ))
     })
 }

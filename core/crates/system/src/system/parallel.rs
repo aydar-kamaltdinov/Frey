@@ -31,6 +31,7 @@ use super::{
     AfterCall, Stop, System, DEBUG_PRINT_TRAP, IDLE_TURN_INSTRUCTIONS, QUANTUM, SPIN_BACKOFF_TICKS,
     TICKS_PER_MICROSECOND, WAKE_CHECK_TURNS, YIELD_HINT_COST,
 };
+use crate::kernel::scheduler::{WakeHold, WAKE_HOLD_TICKS};
 use crate::memory::GuestMemory;
 
 /// Host threads running guest code: one per hardware thread of the console
@@ -107,6 +108,19 @@ fn now() -> u64 {
     frey_cpu::jit::trace::now_nanos()
 }
 
+/// CPU time of the calling host thread, in nanoseconds (0 when the host cannot tell)
+fn thread_cpu_nanos() -> u64 {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: writes only `time`
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) } != 0 {
+        return 0;
+    }
+    time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
+}
+
 impl WorkerTime {
     fn add(counter: &AtomicU64, since: u64) {
         counter.fetch_add(now().saturating_sub(since), Ordering::Relaxed);
@@ -169,6 +183,9 @@ struct Run<'s, 'a> {
     limit: Duration,
     /// When it began (`now`)
     started: u64,
+    /// When a worker first found the run over (`now()`; 0: not yet): quanta begun before it
+    /// still end in this run (`another_quantum_before`)
+    over_at: &'s AtomicU64,
 }
 
 impl<'s, 'a> Run<'s, 'a> {
@@ -201,6 +218,18 @@ impl<'s, 'a> Run<'s, 'a> {
         self.steps.load(Ordering::Relaxed) >= self.max_steps
             || now().saturating_sub(self.started) >= self.limit.as_nanos() as u64
     }
+
+    /// When the run was first found over (now, if this is the first look that finds it so)
+    fn over_since(&self) -> u64 {
+        let at = now();
+        match self
+            .over_at
+            .compare_exchange(0, at, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => at,
+            Err(earlier) => earlier,
+        }
+    }
 }
 
 /// Kernel lock waits and holds this long go to the freeze journal (`frey_gpu::freeze_journal`)
@@ -224,6 +253,11 @@ impl WorkerId {
 /// The KTHREAD each worker runs (0: none), read without the lock by spin lock retries
 static RUNNING_KTHREAD: [std::sync::atomic::AtomicU32; WORKERS] =
     [const { std::sync::atomic::AtomicU32::new(0) }; WORKERS];
+
+/// When each worker's current quantum was picked (`now()`; 0: none), set and cleared under the
+/// kernel's lock: a run found over goes on while another worker is in a quantum begun before
+/// that (`another_quantum_before`)
+static QUANTUM_BEGAN: [AtomicU64; WORKERS] = [const { AtomicU64::new(0) }; WORKERS];
 
 /// The KTHREAD the calling host thread runs as a worker (0: not a worker, or between threads)
 pub(crate) fn current_kthread() -> u32 {
@@ -394,6 +428,11 @@ enum Pick {
 struct Quantum {
     /// Host time it took
     nanos: u64,
+    /// Of it, CPU time of the worker's host thread: the rest it waited for a core (the OS ran
+    /// other threads there) or slept in the kernel
+    cpu_nanos: u64,
+    /// What its generated code left the fast paths for (compiles, interpreter, slow accesses)
+    slow: frey_cpu::jit::SlowWork,
     state: ThreadState,
     /// The thread's retired instruction count when the quantum began
     before: u64,
@@ -485,6 +524,7 @@ impl System {
             stop: None,
         });
         let steps = AtomicU64::new(0);
+        let over_at = AtomicU64::new(0);
         let run = Run {
             shared: &shared,
             time: &time,
@@ -494,6 +534,7 @@ impl System {
             max_steps,
             limit,
             started: now(),
+            over_at: &over_at,
         };
         let results: [Mutex<Option<(Ring, WorkerCpu, Vec<u64>)>>; WORKERS] = Default::default();
         let jobs: Vec<Box<dyn FnOnce() + Send + '_>> = views
@@ -557,25 +598,37 @@ impl System {
     /// Waits satisfied since the last look (timers, sign-in, signalled objects) make their
     /// threads ready; the workers that now have a thread to run (`ready_workers`)
     fn settle_waits(&mut self, now: u64) -> Result<u32, Stop> {
+        self.settle_waits_after(now, None)
+    }
+
+    /// [`System::settle_waits`] after a kernel call of thread `waker`: the threads it readied
+    /// wait for the end of its quantum (`WakeHold`)
+    fn settle_waits_after(&mut self, now: u64, waker: Option<usize>) -> Result<u32, Stop> {
+        let hold = waker.map(|waker| WakeHold {
+            waker,
+            quanta: self.kernel.scheduler.threads[waker].quanta,
+            until: now + WAKE_HOLD_TICKS,
+        });
         self.kernel
             .timers
             .fire(&mut self.memory, now)
             .and_then(|()| self.kernel.service_signin(&mut self.memory))
-            .and_then(|()| self.kernel.scheduler.wake(&mut self.memory, now))
+            .and_then(|()| self.kernel.scheduler.wake_held(&mut self.memory, now, hold))
             .map_err(fault_stop)?;
-        Ok(self.ready_workers())
+        Ok(self.ready_workers(now))
     }
 
     /// Bit n: worker n has a thread that can run and is on no worker now. Every way a thread
     /// becomes ready shows here (waits, new and resumed threads), whatever made it so
-    fn ready_workers(&self) -> u32 {
-        self.kernel
-            .scheduler
-            .threads
-            .iter()
-            .filter(|thread| thread.runnable() && !thread.running)
-            .fold(0, |mask, thread| {
-                mask | 1 << (thread.processor() as usize % WORKERS)
+    fn ready_workers(&self, now: u64) -> u32 {
+        let scheduler = &self.kernel.scheduler;
+        (0..scheduler.threads.len())
+            .filter(|&index| {
+                let thread = &scheduler.threads[index];
+                thread.runnable() && !thread.running && !scheduler.held(index, now)
+            })
+            .fold(0, |mask, index| {
+                mask | 1 << (scheduler.threads[index].processor() as usize % WORKERS)
             })
     }
 
@@ -621,6 +674,7 @@ impl System {
     fn idle_wait(&self, now: u64) -> Duration {
         let events = [
             self.kernel.scheduler.earliest_deadline(),
+            self.kernel.scheduler.earliest_hold_end(now),
             self.kernel.timers.earliest(),
             self.kernel
                 .graphics
@@ -725,11 +779,17 @@ fn run_worker(
                 }
                 journal(quantum.nanos, WORKER_JOURNAL_NANOS, || {
                     format!(
-                        "worker {worker} ran guest thread index {index} {:.1} ms ({} instructions, ended at {:08X}, spin lock {}); others now: {}",
+                        "worker {worker} ran guest thread index {index} {:.1} ms, its host thread on a core {:.1} ms ({} instructions, ended at {:08X}, spin lock {}; compiled {} blocks in {:.1} ms, interpreted {}, slow reads {}, slow writes {}); others now: {}",
                         quantum.nanos as f64 / 1e6,
+                        quantum.cpu_nanos as f64 / 1e6,
                         quantum.steps,
                         quantum.state.pc,
                         crate::system::fast_calls::last_contended_spin_lock(),
+                        quantum.slow.compiles,
+                        quantum.slow.compile_nanos as f64 / 1e6,
+                        quantum.slow.fallbacks,
+                        quantum.slow.slow_reads,
+                        quantum.slow.slow_writes,
                         others(worker)
                     )
                 });
@@ -817,11 +877,25 @@ fn note_hold(system: &mut System, site: u32, nanos: u64, _run_started: u64) {
     }
 }
 
+/// Under the lock: whether another worker is still in a quantum it began before `over` (when
+/// the run was first found over). The run then goes on for the other workers until that
+/// quantum ends: stopping at once left them idle all that time, with every guest timer, wait
+/// and frame behind it (NFS MW on the phone: a 740-instruction quantum took 88 ms of host time
+/// while its host thread was off its core, the five other workers waited for it 58 ms and the
+/// picture froze 68 ms). Quanta begun later do not extend the run, so it ends at most one
+/// quantum after the long one.
+fn another_quantum_before(over: u64, worker: usize) -> bool {
+    (0..WORKERS).filter(|&other| other != worker).any(|other| {
+        let began = QUANTUM_BEGAN[other].load(Ordering::Relaxed);
+        began != 0 && began <= over
+    })
+}
+
 fn pick_locked(run: &Run, guard: &mut Held, worker: usize, cursor: &mut usize) -> Pick {
     if guard.stop.is_some() {
         return Pick::Stop;
     }
-    if run.over() {
+    if run.over() && !another_quantum_before(run.over_since(), worker) {
         guard.stop = Some(Stop::StepLimit);
         run.wake.notify_all();
         return Pick::Stop;
@@ -848,7 +922,9 @@ fn pick_locked(run: &Run, guard: &mut Held, worker: usize, cursor: &mut usize) -
     let time_base = system.kernel.clock.time_base();
     let thread = &mut system.kernel.scheduler.threads[index];
     thread.running = true;
+    thread.held_for = None;
     RUNNING_KTHREAD[worker].store(thread.block.kthread, Ordering::Relaxed);
+    QUANTUM_BEGAN[worker].store(self::now(), Ordering::Relaxed);
     // A spinning thread waits out its backoff here (events cut it short): on the console it
     // would spin on a hardware thread of its own; here it would take the worker's host core
     let delay =
@@ -876,6 +952,8 @@ fn run_quantum(
     mut state: ThreadState,
 ) -> Quantum {
     let began = now();
+    let cpu_began = thread_cpu_nanos();
+    frey_cpu::jit::take_slow_work();
     // The quantum's time outside the kernel's lock counts as guest code (`ended`)
     let kernel_before = run.time.in_kernel();
     let ended = |run: &Run| {
@@ -953,6 +1031,8 @@ fn run_quantum(
             AfterExit::Stop(stop) => {
                 return Quantum {
                     nanos: ended(run),
+                    cpu_nanos: thread_cpu_nanos().saturating_sub(cpu_began),
+                    slow: frey_cpu::jit::take_slow_work(),
                     state,
                     before,
                     steps,
@@ -965,6 +1045,8 @@ fn run_quantum(
     }
     Quantum {
         nanos: ended(run),
+        cpu_nanos: thread_cpu_nanos().saturating_sub(cpu_began),
+        slow: frey_cpu::jit::take_slow_work(),
         state,
         before,
         steps,
@@ -1249,7 +1331,7 @@ fn handle_exit(
     // that got one to run are woken (this one looks for itself at its next pick)
     if std::mem::take(&mut system.wake_pending) {
         let now = system.kernel.clock.system_time();
-        match system.settle_waits(now) {
+        match system.settle_waits_after(now, Some(index)) {
             Ok(ready) => run.wake.notify_workers(ready, worker),
             Err(stop) => return AfterExit::Stop(stop),
         }
@@ -1337,6 +1419,7 @@ fn finish<'s, 'a>(run: &Run<'s, 'a>, index: usize, quantum: Quantum) -> Held<'s,
     thread.running = false;
     if let Some(worker) = WORKER_ID.get() {
         RUNNING_KTHREAD[worker].store(0, Ordering::Relaxed);
+        QUANTUM_BEGAN[worker].store(0, Ordering::Relaxed);
     }
     // A wait that began in this quantum may already be satisfied (signals while the registers
     // were out wait for this, `Scheduler::wake`): checked at the next pick
@@ -1344,6 +1427,17 @@ fn finish<'s, 'a>(run: &Run<'s, 'a>, index: usize, quantum: Quantum) -> Held<'s,
         thread.status,
         crate::kernel::scheduler::ThreadStatus::Waiting(_)
     );
+    thread.quanta += 1;
+    thread.note_end(crate::kernel::scheduler::QuantumEnd {
+        at: now,
+        pc,
+        lr: thread.state.lr as u32,
+        steps: quantum.steps,
+        nanos: quantum.nanos,
+        worker: WORKER_ID.get().map_or(u8::MAX, |worker| worker as u8),
+        waiting,
+        yielded: quantum.yielded,
+    });
     // Debugging (FREY_SPIN_TRACE): the quantum of the traced lock's holder ended
     if let Some(lock) = super::spin_trace::target() {
         use frey_cpu::memory::Memory;
@@ -1358,12 +1452,17 @@ fn finish<'s, 'a>(run: &Run<'s, 'a>, index: usize, quantum: Quantum) -> Held<'s,
                 .read_u8(thread.state.gpr[13] as u32 + crate::kernel::layout::pcr::CURRENT_IRQL)
                 .unwrap_or(0xFF);
             let (steps, yielded, nanos) = (quantum.steps, quantum.yielded, quantum.nanos);
-            super::spin_trace::note(lock, kthread, || {
-                format!(
-                    "quantum ended holding it: thread {id} index {index}, waiting {waiting}, irql {irql}, pc {pc:08X}, {steps} instructions in {:.1} ms, yielded {yielded}",
-                    nanos as f64 / 1e6
-                )
-            });
+            let line = format!(
+                "quantum ended holding it: thread {id} index {index}, waiting {waiting}, irql {irql}, pc {pc:08X}, lr {:08X}, {steps} instructions in {:.1} ms, yielded {yielded}",
+                thread.state.lr as u32,
+                nanos as f64 / 1e6
+            );
+            // At once too: a holder off its processor is what makes others spin
+            eprintln!(
+                "spin trace: {:.4} {kthread:08X} {line}",
+                frey_gpu::freeze_journal::seconds()
+            );
+            super::spin_trace::note(lock, kthread, || line);
         }
     }
     // A yield after (almost) no work, or full quanta ending in the same loop: spinning
@@ -1389,8 +1488,10 @@ fn finish<'s, 'a>(run: &Run<'s, 'a>, index: usize, quantum: Quantum) -> Held<'s,
     entry.1 += instructions;
     entry.2 += quantum.nanos;
     run.steps.fetch_add(quantum.steps, Ordering::Relaxed);
-    // (settled at this worker's pick, which follows with the lock still held)
-    if waiting {
+    // (settled at this worker's pick, which follows with the lock still held; threads held
+    // for this quantum's end run now, `WakeHold`)
+    let ended = system.kernel.scheduler.threads[index].quanta - 1;
+    if waiting || system.kernel.scheduler.held_for_quantum(index, ended) {
         system.wake_pending = true;
     }
     if let Some(stop) = quantum.stop {

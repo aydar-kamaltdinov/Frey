@@ -63,10 +63,58 @@ pub struct GuestThread {
     /// whose full quanta keep ending at the same few places is polling in a loop
     pub quantum_ends: [u32; SPIN_WINDOW],
     pub quantum_end_count: usize,
+    /// Quanta it ran on workers
+    pub quanta: u64,
+    /// Readied by a kernel call of another thread: not run before that thread's quantum ends
+    /// (`WakeHold`)
+    pub held_for: Option<WakeHold>,
+    /// How its last quanta on workers ended (a ring, `recent_end_count` written so far): the
+    /// stall report shows where a stuck thread was put out before its last wait
+    pub recent_ends: [QuantumEnd; RECENT_ENDS],
+    pub recent_end_count: usize,
     /// Its registers are out on a host thread running guest code (`System::run_parallel`):
     /// not picked by another until they come back
     pub running: bool,
 }
+
+/// How one quantum of a thread on a worker ended (`GuestThread::recent_ends`)
+#[derive(Clone, Copy, Debug, Default)]
+pub struct QuantumEnd {
+    /// FILETIME at its end
+    pub at: u64,
+    pub pc: u32,
+    pub lr: u32,
+    pub steps: u64,
+    /// Host time it ran
+    pub nanos: u64,
+    pub worker: u8,
+    /// It ended in a wait
+    pub waiting: bool,
+    /// It gave up the rest of its quantum (a yield, a hand-off)
+    pub yielded: bool,
+}
+
+/// A thread readied by another thread's kernel call waits for the end of the caller's
+/// quantum, at most until `until` (FILETIME). On the console a woken thread starts on its
+/// hardware thread microseconds later, while the caller goes on: the caller's next few dozen
+/// instructions always come first. Titles count on it: NFS MW's main thread queues a job,
+/// wakes the job thread, then checks the job's flag and counts itself as a waiter on a
+/// condition variable; the job thread, started at once here while the main thread's host
+/// thread was off its core, finished the job and woke no one in between, and the main thread
+/// waited forever
+#[derive(Clone, Copy, Debug)]
+pub struct WakeHold {
+    /// The caller's thread index and its `quanta` at the call
+    pub waker: usize,
+    pub quanta: u64,
+    pub until: u64,
+}
+
+/// How long at most a woken thread waits for its waker's quantum to end: 1 ms
+pub const WAKE_HOLD_TICKS: u64 = 10_000;
+
+/// Quantum ends each thread keeps (`GuestThread::recent_ends`)
+pub const RECENT_ENDS: usize = 16;
 
 /// Full quanta looked at, and at most this many distinct end addresses among them, for a
 /// thread to count as polling (NFS MW's render thread waiting for ring space ends its quanta
@@ -95,6 +143,19 @@ impl GuestThread {
             }
         }
         true
+    }
+
+    /// Notes how a quantum on a worker ended
+    pub fn note_end(&mut self, end: QuantumEnd) {
+        self.recent_ends[self.recent_end_count % RECENT_ENDS] = end;
+        self.recent_end_count += 1;
+    }
+
+    /// Its last quantum ends, oldest first
+    pub fn recent_ends(&self) -> impl Iterator<Item = &QuantumEnd> {
+        let kept = self.recent_end_count.min(RECENT_ENDS);
+        (self.recent_end_count - kept..self.recent_end_count)
+            .map(|index| &self.recent_ends[index % RECENT_ENDS])
     }
 
     pub fn runnable(&self) -> bool {
@@ -261,8 +322,18 @@ impl Scheduler {
 
     /// Wakes every waiting thread whose wait is now satisfied; the result goes to its r3.
     pub fn wake(&mut self, memory: &mut GuestMemory, now: u64) -> Result<(), MemoryFault> {
+        self.wake_held(memory, now, None)
+    }
+
+    /// [`Scheduler::wake`]; threads it readies wait for `hold` (`WakeHold`) when given
+    pub fn wake_held(
+        &mut self,
+        memory: &mut GuestMemory,
+        now: u64,
+        hold: Option<WakeHold>,
+    ) -> Result<(), MemoryFault> {
         let contended = self.contended.clone();
-        for thread in &mut self.threads {
+        for (index, thread) in self.threads.iter_mut().enumerate() {
             let ThreadStatus::Waiting(wait) = &thread.status else {
                 continue;
             };
@@ -278,6 +349,7 @@ impl Scheduler {
             {
                 thread.state.gpr[3] = result as u64;
                 thread.status = ThreadStatus::Ready;
+                thread.held_for = hold.filter(|hold| hold.waker != index);
                 if let Some((since, call, caller)) = thread.waiting_since.take() {
                     let entry = self
                         .wait_profile
@@ -371,6 +443,7 @@ impl Scheduler {
                 && !thread.running
                 && thread.poll_until <= now
                 && thread.runs_on(worker, workers)
+                && !self.held(*index, now)
         };
         let found = order(*cursor)
             .filter(eligible)
@@ -378,6 +451,31 @@ impl Scheduler {
             .or_else(|| order(*cursor).find(eligible))?;
         *cursor = (found + 1) % count;
         Some(found)
+    }
+
+    /// Whether thread `index` still waits for its waker's quantum to end (`WakeHold`)
+    pub fn held(&self, index: usize, now: u64) -> bool {
+        self.threads[index]
+            .held_for
+            .is_some_and(|hold| now < hold.until && self.threads[hold.waker].quanta == hold.quanta)
+    }
+
+    /// When the earliest hold of a ready thread runs out (`WakeHold`)
+    pub fn earliest_hold_end(&self, now: u64) -> Option<u64> {
+        (0..self.threads.len())
+            .filter(|&index| self.threads[index].runnable() && self.held(index, now))
+            .filter_map(|index| self.threads[index].held_for.map(|hold| hold.until))
+            .min()
+    }
+
+    /// Whether a ready thread waited for the end of thread `waker`'s quantum number `ended`
+    pub fn held_for_quantum(&self, waker: usize, ended: u64) -> bool {
+        self.threads.iter().any(|thread| {
+            thread.runnable()
+                && thread
+                    .held_for
+                    .is_some_and(|hold| hold.waker == waker && hold.quanta == ended)
+        })
     }
 
     /// The earliest deadline among waiting, unsuspended threads.

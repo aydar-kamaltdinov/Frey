@@ -556,6 +556,20 @@ fn print_stall(system: &System, frame: u64, seconds: f64) {
             thread.status,
             registers.join(" ")
         );
+        let now = system.kernel.clock.system_time();
+        for end in thread.recent_ends() {
+            println!(
+                "  quantum ended {:.3} ms ago on worker {}: pc {:08X} lr {:08X}, {} instructions in {:.3} ms{}{}",
+                now.saturating_sub(end.at) as f64 / 10_000.0,
+                end.worker,
+                end.pc,
+                end.lr,
+                end.steps,
+                end.nanos as f64 / 1e6,
+                if end.waiting { ", waiting" } else { "" },
+                if end.yielded { ", yielded" } else { "" },
+            );
+        }
     }
 }
 
@@ -982,12 +996,13 @@ fn run(arguments: &[String]) -> Result<()> {
         let thread = &system.kernel.scheduler.threads[index];
         let calls: Vec<String> = calls.iter().map(|a| format!("{a:08X}")).collect();
         println!(
-            "thread {:>2}  {:>6.2}G instr  kthread {:08X}  processor {} mask {:02X}  pc {:08X}  lr {:08X}  suspend {}  {:?}  calls {}",
+            "thread {:>2}  {:>6.2}G instr  kthread {:08X}  processor {} mask {:02X}  priority {}  pc {:08X}  lr {:08X}  suspend {}  {:?}  calls {}",
             thread.block.id,
             thread.state.retired_instructions as f64 / 1e9,
             thread.block.kthread,
             thread.processor(),
             thread.affinity,
+            thread.priority,
             thread.state.pc,
             thread.state.lr,
             thread.suspend_count,

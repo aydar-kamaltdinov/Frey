@@ -373,6 +373,10 @@ pub fn create_thread(
         poll_until: 0,
         quantum_ends: [0; crate::kernel::scheduler::SPIN_WINDOW],
         quantum_end_count: 0,
+        recent_ends: Default::default(),
+        quanta: 0,
+        held_for: None,
+        recent_end_count: 0,
         running: false,
     };
     // The exited thread whose blocks these were gives up its record too, so the thread list

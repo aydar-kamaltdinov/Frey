@@ -285,7 +285,10 @@ mod tests {
         assert!(floats(dot3(far, far, &mut context))[0].is_nan());
         // Infinite factors and ordinary values keep their IEEE results
         let infinite = from_floats([f32::INFINITY, 1.0, 1.0, 1.0]);
-        assert_eq!(floats(dot3(infinite, infinite, &mut context))[0], f32::INFINITY);
+        assert_eq!(
+            floats(dot3(infinite, infinite, &mut context))[0],
+            f32::INFINITY
+        );
         let big = from_floats([1e19, 0.0, 0.0, 0.0]);
         assert_eq!(floats(dot3(big, big, &mut context))[0], 1e19f32 * 1e19f32);
     }

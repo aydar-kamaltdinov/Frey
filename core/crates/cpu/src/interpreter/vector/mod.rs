@@ -819,12 +819,40 @@ const VPKD3D_NORMPACKED32: u32 = 2;
 const VPKD3D_FLOAT16_2: u32 = 3;
 const VPKD3D_NORMSHORT4: u32 = 4;
 const VPKD3D_FLOAT16_4: u32 = 5;
+/// vpkd3d128 pack 3: with a 64-bit type, two words (`vpkd3d128`)
+const VPKD3D_PACK_64_HIGH: u32 = 3;
 /// 3.0: its mantissa step is 2^-22, so `3.0 + n * 2^-22` holds n in the low bits
 const THREE_BITS: i32 = 0x4040_0000;
 
 /// The field biased into the low mantissa bits of 3.0, clamped to `min..=max`.
 fn biased_field(word: u32, min: i32, max: i32) -> u32 {
     (word as i32).wrapping_sub(THREE_BITS).clamp(min, max) as u32
+}
+
+/// What a type packs to: the words (the second unused for 32-bit types) and how many
+type PackedWords = ([u32; 2], usize);
+
+/// A 32-bit type's result (D3DCOLOR, NORMSHORT2, NORMPACKED32, FLOAT16_2)
+fn one_word(word: u32) -> PackedWords {
+    ([word, 0], 1)
+}
+
+/// A 64-bit type's result (NORMSHORT4, FLOAT16_4)
+fn two_words(first: u32, second: u32) -> PackedWords {
+    ([first, second], 2)
+}
+
+/// D3DCOLOR: four unsigned 8-bit fields, 0xAARRGGBB from (R, G, B, A) = (x, y, z, w)
+fn d3dcolor_word(x: u32, y: u32, z: u32, w: u32) -> u32 {
+    let byte = |word| biased_field(word, 0, u8::MAX as i32);
+    byte(w) << 24 | byte(x) << 16 | byte(y) << 8 | byte(z)
+}
+
+/// NORMPACKED32: x, y and z as signed 10-bit fields from the low bits up, w as an unsigned
+/// 2-bit field on top (the GPU's 2:10:10:10 vertex format)
+fn packed_10_10_10_2_word(x: u32, y: u32, z: u32, w: u32) -> u32 {
+    let ten = |word| biased_field(word, -511, 511) & 0x3FF;
+    biased_field(w, 0, 3) << 30 | ten(z) << 20 | ten(y) << 10 | ten(x)
 }
 
 fn short_pair(first: u32, second: u32) -> u32 {
@@ -891,30 +919,33 @@ fn float_to_half(bits: u32) -> u16 {
 /// vpkd3d128 vD,vB,type,pack,shift: packs vB into `pack` words (1: 32 bits, 2: 64 bits), put
 /// at the end of a vector, rotated left by `shift` words and inserted into vD. NFS MW uses
 /// pack 1 shift 3 and pack 2 shift 2, then reads words 0 (and 1), which fixes this placement
-/// for them.
+/// for them. Pack 3 with a 64-bit type places its two words the same way: Fallout: New Vegas
+/// turns floats into halves eight at a time (824596F4), `5,2,2` of the first four then
+/// `5,3,0` of the next four into the same register, and stores the vector as eight halves in
+/// a row, so the second pair is words 2 and 3. Other packs of other sizes are not known.
 pub fn vpkd3d128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let (d, b) = db128(word);
     let (kind, pack, shift) = (field(word, 18, 3), field(word, 16, 2), field(word, 6, 2));
     let [x, y, z, w] = lanes::words(core.state.vr[b]);
-    let (packed, len): ([u32; 2], usize) = match kind {
-        VPKD3D_D3DCOLOR => {
-            let byte = |word| biased_field(word, 0, u8::MAX as i32);
-            ([byte(w) << 24 | byte(x) << 16 | byte(y) << 8 | byte(z), 0], 1)
-        }
-        VPKD3D_NORMSHORT2 => ([short_pair(x, y), 0], 1),
-        VPKD3D_NORMPACKED32 => {
-            let ten = |word| biased_field(word, -511, 511) & 0x3FF;
-            ([biased_field(w, 0, 3) << 30 | ten(z) << 20 | ten(y) << 10 | ten(x), 0], 1)
-        }
-        VPKD3D_FLOAT16_2 => ([half_pair(x, y), 0], 1),
-        VPKD3D_NORMSHORT4 => ([short_pair(x, y), short_pair(z, w)], 2),
-        VPKD3D_FLOAT16_4 => ([half_pair(x, y), half_pair(z, w)], 2),
+    let (packed, len) = match kind {
+        VPKD3D_D3DCOLOR => one_word(d3dcolor_word(x, y, z, w)),
+        VPKD3D_NORMSHORT2 => one_word(short_pair(x, y)),
+        VPKD3D_NORMPACKED32 => one_word(packed_10_10_10_2_word(x, y, z, w)),
+        VPKD3D_FLOAT16_2 => one_word(half_pair(x, y)),
+        VPKD3D_NORMSHORT4 => two_words(short_pair(x, y), short_pair(z, w)),
+        VPKD3D_FLOAT16_4 => two_words(half_pair(x, y), half_pair(z, w)),
         _ => {
             return Err(crate::interpreter::Exit::Unimplemented {
                 mnemonic: &VPKD3D_TYPE_NAMES[kind as usize],
                 word,
             })
         }
+    };
+    // Pack 3 of a 64-bit type: two words as pack 2 (above)
+    let pack = if pack == VPKD3D_PACK_64_HIGH && len == 2 {
+        2
+    } else {
+        pack
     };
     if pack as usize != len {
         return Err(crate::interpreter::Exit::Unimplemented {

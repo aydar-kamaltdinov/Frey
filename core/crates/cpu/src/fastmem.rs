@@ -17,7 +17,10 @@
 //! pages (Apple silicon's 16 KiB) cannot show. Elsewhere `Fastmem::new` gives None and the
 //! page-table path stays. Env FREY_FASTMEM=0 turns it off.
 
-#![cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code, unused_imports))]
+#![cfg_attr(
+    not(any(target_os = "linux", target_os = "android")),
+    allow(dead_code, unused_imports)
+)]
 
 use std::ffi::c_void;
 
@@ -126,7 +129,11 @@ impl Fastmem {
         // SAFETY: inside our reservation (MAP_FIXED replaces what was there)
         unsafe {
             debug_assert!(offset + bytes <= self.physical_size);
-            let protection = if writable { libc::PROT_READ | libc::PROT_WRITE } else { libc::PROT_READ };
+            let protection = if writable {
+                libc::PROT_READ | libc::PROT_WRITE
+            } else {
+                libc::PROT_READ
+            };
             libc::mmap(
                 self.base.add(address as usize).cast::<c_void>(),
                 bytes,
@@ -163,8 +170,16 @@ impl Fastmem {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         // SAFETY: inside our reservation
         unsafe {
-            let protection = if writable { libc::PROT_READ | libc::PROT_WRITE } else { libc::PROT_READ };
-            libc::mprotect(self.base.add(address as usize).cast::<c_void>(), bytes, protection);
+            let protection = if writable {
+                libc::PROT_READ | libc::PROT_WRITE
+            } else {
+                libc::PROT_READ
+            };
+            libc::mprotect(
+                self.base.add(address as usize).cast::<c_void>(),
+                bytes,
+                protection,
+            );
         }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let _ = (address, bytes, writable);
@@ -222,7 +237,8 @@ impl FaultSites {
     pub fn clear(&mut self) {
         self.sites.clear();
         self.faults.clear();
-        self.pending_count.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.pending_count
+            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The slow path of the access at host address `pc` (the signal handler: counts the fault)
@@ -247,11 +263,15 @@ impl FaultSites {
     pub fn take_hot(&self) -> Vec<(usize, usize)> {
         use std::sync::atomic::Ordering::Relaxed;
         let count = self.pending_count.swap(0, Relaxed);
-        (0..count).map(|slot| self.sites[self.pending[slot].load(Relaxed)]).collect()
+        (0..count)
+            .map(|slot| self.sites[self.pending[slot].load(Relaxed)])
+            .collect()
     }
 
     pub fn has_hot(&self) -> bool {
-        self.pending_count.load(std::sync::atomic::Ordering::Relaxed) != 0
+        self.pending_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+            != 0
     }
 }
 
@@ -323,13 +343,16 @@ extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *mut c_v
                     FAULTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let guest = (context.uc_mcontext.fault_address as usize)
                         .wrapping_sub(BASE.load(std::sync::atomic::Ordering::Relaxed));
-                    FAULTS_BY_REGION[(guest >> 28) & 15].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    FAULTS_BY_REGION[(guest >> 28) & 15]
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return;
                 }
             }
         }
         let index = if signal == libc::SIGBUS { 1 } else { 0 };
-        let Some(previous) = PREVIOUS.get() else { return };
+        let Some(previous) = PREVIOUS.get() else {
+            return;
+        };
         let previous = &previous[index];
         if previous.sa_flags & libc::SA_SIGINFO != 0 && previous.sa_sigaction > 1 {
             let chained: extern "C" fn(i32, *mut libc::siginfo_t, *mut c_void) =

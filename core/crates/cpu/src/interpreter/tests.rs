@@ -224,7 +224,9 @@ fn unimplemented_rows_name_themselves() {
     let mut interpreter = Interpreter::new();
     let mut memory = FlatMemory::new(BASE, SIZE);
     // vpkd3d128 v0,v0,6,1,0 (type 6 has no implementation yet)
-    memory.write_u32(BASE, (6 << 26) | 0x610 | (6 << 18) | (1 << 16)).unwrap();
+    memory
+        .write_u32(BASE, (6 << 26) | 0x610 | (6 << 18) | (1 << 16))
+        .unwrap();
     let mut state = ThreadState {
         pc: BASE,
         ..ThreadState::default()
@@ -241,6 +243,21 @@ fn unimplemented_rows_name_themselves() {
         "{exit:?}"
     );
     assert_eq!(state.pc, BASE);
+}
+
+#[test]
+fn vpkd3d128_pack_3_puts_four_halves_after_the_first_four() {
+    // Fallout: New Vegas 824596F4: vpkd3d128 v59,v60,5,2,2 ; vpkd3d128 v59,v56,5,3,0
+    let floats = |values: [f32; 4]| {
+        values.into_iter().fold(0u128, |value, float| {
+            (value << 32) | float.to_bits() as u128
+        })
+    };
+    let (state, _) = run(&[0x1B76_E695, 0x1B77_C615], |state, _| {
+        state.vr[60] = floats([1.0, 2.0, 3.0, 4.0]);
+        state.vr[56] = floats([5.0, 6.0, 7.0, 8.0]);
+    });
+    assert_eq!(state.vr[59], 0x3C00_4000_4200_4400_4500_4600_4700_4800_u128);
 }
 
 /// Handler results must fit two registers (decision F8)

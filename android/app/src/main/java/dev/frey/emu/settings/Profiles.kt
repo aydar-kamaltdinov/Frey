@@ -48,6 +48,13 @@ object Profiles {
         NativeCore.renameProfile(directory(context).absolutePath, name)
 
     fun delete(context: Context): Boolean = NativeCore.deleteProfile(directory(context).absolutePath)
+
+    /** The profile's XUID (16 hex digits); null before one is made. */
+    fun xuid(context: Context): String? = NativeCore.profileXuid(directory(context).absolutePath)
+
+    /** Signs in the profile [xuid] named [name] (made if new): saves imported keep their owner. */
+    fun signIn(context: Context, xuid: String, name: String): Boolean =
+        NativeCore.signInProfile(directory(context).absolutePath, xuid, name)
 }
 
 /**

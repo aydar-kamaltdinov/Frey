@@ -31,6 +31,8 @@ pub const PAGE_WAKE: u8 = 1 << 2;
 /// Debugging (`GuestMemory::mark_watched_range`): stores take the slow path, which records
 /// those in the watched range
 pub const PAGE_DEBUG: u8 = 1 << 3;
+/// Stores to decoded code named in the log (each drops all compiled code; more are only counted)
+const CODE_CHANGES_LOGGED: u64 = 100;
 
 pub struct PageState {
     /// Per physical page: PAGE_CODE, PAGE_GPU
@@ -374,7 +376,7 @@ impl PageState {
     #[cold]
     pub fn written(&self, pages: std::ops::Range<usize>) {
         let mut code = false;
-        for page in pages {
+        for page in pages.clone() {
             let flags = self.flags(page);
             code |= flags & PAGE_CODE != 0;
             if flags & PAGE_WAKE != 0 {
@@ -395,6 +397,14 @@ impl PageState {
             }
         }
         if code {
+            let epoch = self.code_epoch.load(Ordering::Relaxed) + 1;
+            if epoch <= CODE_CHANGES_LOGGED {
+                eprintln!(
+                    "warning: a store to decoded code (physical {:08X}..{:08X}): every worker's compiled code is dropped (code change {epoch})",
+                    (pages.start << PAGE_SHIFT) as u32,
+                    (pages.end << PAGE_SHIFT) as u32
+                );
+            }
             self.code_changed();
         }
     }

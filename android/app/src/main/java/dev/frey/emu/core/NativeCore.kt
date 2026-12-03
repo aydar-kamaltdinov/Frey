@@ -47,6 +47,21 @@ object NativeCore {
      */
     external fun setProfileDirectory(path: String?)
 
+    /**
+     * The DLC packages sessions opened from now on offer their game: host paths, one per line
+     * (the core takes only the game's own); null: none set here.
+     */
+    external fun setDlcPaths(paths: String?)
+
+    /** The console language sessions opened from now on report (1-12; 0: the default, English). */
+    external fun setGameLanguage(language: Int)
+
+    /**
+     * The languages of the game at [path] (dump folder, disc image or package): the console's
+     * language ids its string tables are in. Throws IllegalArgumentException when not readable.
+     */
+    external fun gameLanguages(path: String): IntArray
+
     /** The name of the profile stored in [directory] (games sign in with it); null: none yet. */
     external fun profileName(directory: String): String?
 

@@ -224,6 +224,84 @@ impl<M: Memory> Interpreter<M> {
         (steps, exit)
     }
 
+    /// Runs one basic block (up to the first branch, exit, page boundary or `max_steps`):
+    /// used as Tier-0 by the shared JIT so cold blocks execute immediately without stalling
+    /// on synchronous compilation, and jump back into Tier-1 at the first compiled target.
+    pub fn run_block(
+        &mut self,
+        state: &mut ThreadState,
+        memory: &mut M,
+        max_steps: u64,
+    ) -> (u64, Option<Exit>) {
+        crate::state::note_running_thread(state);
+        if max_steps == 0 {
+            return (0, None);
+        }
+        let epoch = memory.code_epoch();
+        self.cache.sync(epoch);
+        let mut steps = 0;
+        let mut pc = state.pc;
+        let page_of_start = pc >> cache::PAGE_SHIFT;
+        while steps < max_steps {
+            if let Some(page) = self.cache.page(pc) {
+                let mut index = (pc >> 2) as usize & (cache::SLOTS - 1);
+                while let (Some(handler), word) = page[index] {
+                    let mut core = Core { state, memory, pc };
+                    match handler(&mut core, word) {
+                        Ok(Flow::Next) => {
+                            steps += 1;
+                            pc = pc.wrapping_add(INSTRUCTION_BYTES);
+                            index += 1;
+                            if index == cache::SLOTS
+                                || steps >= max_steps
+                                || memory.code_epoch() != epoch
+                            {
+                                state.pc = pc;
+                                state.retired_instructions += steps;
+                                return (steps, None);
+                            }
+                        }
+                        Ok(Flow::Branch(target)) => {
+                            steps += 1;
+                            state.pc = target;
+                            state.retired_instructions += steps;
+                            return (steps, None);
+                        }
+                        Err(stop) if stop.after_instruction() => {
+                            steps += 1;
+                            state.pc = pc.wrapping_add(INSTRUCTION_BYTES);
+                            state.retired_instructions += steps;
+                            return (steps, Some(stop));
+                        }
+                        Err(stop) => {
+                            state.pc = pc;
+                            state.retired_instructions += steps;
+                            return (steps, Some(stop));
+                        }
+                    }
+                }
+                state.pc = pc;
+            }
+            // Decode and run one instruction; stop if it branched, exited, or left the page.
+            let before = state.pc;
+            if let Some(stop) = self.execute(state, memory) {
+                steps += stop.after_instruction() as u64;
+                state.retired_instructions += steps;
+                return (steps, Some(stop));
+            }
+            steps += 1;
+            pc = state.pc;
+            if pc != before.wrapping_add(INSTRUCTION_BYTES)
+                || (pc >> cache::PAGE_SHIFT) != page_of_start
+                || memory.code_epoch() != epoch
+            {
+                break;
+            }
+        }
+        state.retired_instructions += steps;
+        (steps, None)
+    }
+
     /// Executes one instruction.
     pub fn step(&mut self, state: &mut ThreadState, memory: &mut M) -> Option<Exit> {
         crate::state::note_running_thread(state);

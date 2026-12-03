@@ -26,11 +26,14 @@ use frey_gpu::fast_hash::FastMap as HashMap;
 use frey_gpu::registers::Registers;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use watch::Item;
 
+/// The view is served to this host only
+const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
 /// The port the Android app serves on (`adb forward tcp:7360 tcp:7360`)
 pub const DEFAULT_PORT: u16 = 7360;
 
@@ -85,12 +88,53 @@ struct Shared {
     snapshot: Snapshot,
     /// Buttons pressed through `/press`, held until the instant
     presses: Vec<(u16, Instant)>,
+    /// Set when the view is dropped: both threads end
+    stopped: bool,
+}
+
+/// What the emulation thread and the view's two threads share
+#[derive(Default)]
+struct State {
+    shared: Mutex<Shared>,
+    /// Signalled with `Shared::stopped`: ends the sampler's sleep at once
+    stopping: Condvar,
+}
+
+impl State {
+    fn lock(&self) -> MutexGuard<'_, Shared> {
+        self.shared
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
 }
 
 pub struct Live {
-    shared: Arc<Mutex<Shared>>,
+    state: Arc<State>,
+    /// The server and the sampler, joined when the view is dropped
+    threads: Vec<JoinHandle<()>>,
     last_publish: Instant,
+    /// The port served (the one the system gave when asked for port 0)
     pub port: u16,
+}
+
+impl Drop for Live {
+    /// Ends both threads and waits for them: they hold the listening port and views of guest
+    /// memory, and the process's next session needs both free.
+    fn drop(&mut self) {
+        self.state.lock().stopped = true;
+        self.state.stopping.notify_all();
+        // The server waits in accept(): a connection to its own port makes it see `stopped`
+        if let Err(error) = TcpStream::connect((LOOPBACK, self.port)) {
+            eprintln!(
+                "live: port {} not reached ({error}): its server thread is left waiting",
+                self.port
+            );
+            return;
+        }
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
 }
 
 impl Live {
@@ -102,23 +146,36 @@ impl Live {
         registers: Registers,
         watches: &str,
     ) -> std::io::Result<Self> {
-        let listener = TcpListener::bind(("127.0.0.1", port))?;
-        let shared = Arc::new(Mutex::new(Shared::default()));
-        set_watches(&mut lock(&shared), watches);
+        let listener = TcpListener::bind((LOOPBACK, port))?;
+        let port = listener.local_addr()?.port();
+        let state = Arc::new(State::default());
+        set_watches(&mut state.lock(), watches);
         let started = Instant::now();
-        let server = (shared.clone(), registers.clone(), memory.view());
-        std::thread::Builder::new()
-            .name("frey-live".into())
-            .spawn(move || serve(listener, server.0, server.1, server.2, started))?;
-        let sampler = shared.clone();
-        std::thread::Builder::new()
-            .name("frey-live-sampler".into())
-            .spawn(move || sample(sampler, memory, registers, started))?;
-        Ok(Self {
-            shared,
+        let server = Server {
+            state: state.clone(),
+            registers: registers.clone(),
+            memory: memory.view(),
+            scan: None,
+            started,
+        };
+        // From here a failure drops `live`, which ends the threads started so far
+        let mut live = Self {
+            state: state.clone(),
+            threads: Vec::new(),
             last_publish: Instant::now() - PUBLISH_INTERVAL,
             port,
-        })
+        };
+        live.threads.push(
+            std::thread::Builder::new()
+                .name("frey-live".into())
+                .spawn(move || serve(listener, server))?,
+        );
+        live.threads.push(
+            std::thread::Builder::new()
+                .name("frey-live-sampler".into())
+                .spawn(move || sample(state, memory, registers, started))?,
+        );
+        Ok(live)
     }
 
     /// From the emulation thread: the frame count, guest time and import calls (name, calls),
@@ -134,30 +191,23 @@ impl Live {
         }
         self.last_publish = Instant::now();
         let imports = imports();
-        let mut shared = lock(&self.shared);
-        shared.snapshot = Snapshot {
+        self.state.lock().snapshot = Snapshot {
             frames,
             guest_seconds,
             imports,
         };
     }
-}
 
-impl Live {
     /// The buttons `/press` holds now (XINPUT bits)
     pub fn held_buttons(&self) -> u16 {
         let now = Instant::now();
-        let mut shared = lock(&self.shared);
+        let mut shared = self.state.lock();
         shared.presses.retain(|(_, until)| *until > now);
         shared
             .presses
             .iter()
             .fold(0, |buttons, (button, _)| buttons | button)
     }
-}
-
-fn lock(shared: &Mutex<Shared>) -> std::sync::MutexGuard<'_, Shared> {
-    shared.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
 fn set_watches(shared: &mut Shared, list: &str) {
@@ -177,94 +227,107 @@ fn add_watch(shared: &mut Shared, text: &str) -> bool {
     true
 }
 
-/// The sampler thread
-fn sample(shared: Arc<Mutex<Shared>>, memory: GuestMemory, registers: Registers, started: Instant) {
-    loop {
-        let idle = {
-            let mut guard = lock(&shared);
-            let shared = &mut *guard;
-            let time = started.elapsed().as_secs_f64();
-            let frame = shared.snapshot.frames;
-            for item in &shared.watches {
-                let bits = item.read(&memory, &registers);
-                let value = shared.values.entry(item.text.clone()).or_insert(Value {
-                    bits,
-                    changes: 0,
-                    last_change: time,
-                    history: VecDeque::new(),
-                });
-                if value.bits != bits {
-                    let show = |bits: Option<u64>| {
-                        bits.map_or("unmapped".to_string(), |bits| item.show(bits))
-                    };
-                    shared.changes.push_back(Change {
-                        id: shared.next_change,
-                        time,
-                        frame,
-                        item: item.text.clone(),
-                        old: show(value.bits),
-                        new: show(bits),
-                    });
-                    shared.next_change += 1;
-                    if shared.changes.len() > CHANGES_KEPT {
-                        shared.changes.pop_front();
-                    }
-                    value.bits = bits;
-                    value.changes += 1;
-                    value.last_change = time;
-                }
-                if let Some(bits) = bits {
-                    let changed = value
-                        .history
-                        .back()
-                        .is_none_or(|&(_, last)| last != item.number(bits));
-                    // Changes, and a point a second while steady so plots keep their time axis
-                    let stale = value.history.back().is_none_or(|&(at, _)| time - at >= 1.0);
-                    if changed || stale {
-                        value.history.push_back((time, item.number(bits)));
-                        if value.history.len() > HISTORY_KEPT {
-                            value.history.pop_front();
-                        }
-                    }
-                }
-            }
-            shared.watches.is_empty()
+/// The sampler thread: reads the watch list every `SAMPLE_INTERVAL` until the view is dropped.
+/// It sleeps with the lock released.
+fn sample(state: Arc<State>, memory: GuestMemory, registers: Registers, started: Instant) {
+    let mut shared = state.lock();
+    while !shared.stopped {
+        read_watches(
+            &mut shared,
+            &memory,
+            &registers,
+            started.elapsed().as_secs_f64(),
+        );
+        let interval = if shared.watches.is_empty() {
+            IDLE_INTERVAL
+        } else {
+            SAMPLE_INTERVAL
         };
-        std::thread::sleep(if idle { IDLE_INTERVAL } else { SAMPLE_INTERVAL });
+        shared = state
+            .stopping
+            .wait_timeout_while(shared, interval, |shared| !shared.stopped)
+            .unwrap_or_else(|poison| poison.into_inner())
+            .0;
+    }
+}
+
+/// Reads every watched item at host `time` (seconds since the start): a change of its bits is
+/// recorded, and its number goes to the item's plot
+fn read_watches(shared: &mut Shared, memory: &GuestMemory, registers: &Registers, time: f64) {
+    let frame = shared.snapshot.frames;
+    for item in &shared.watches {
+        let bits = item.read(memory, registers);
+        let value = shared.values.entry(item.text.clone()).or_insert(Value {
+            bits,
+            changes: 0,
+            last_change: time,
+            history: VecDeque::new(),
+        });
+        if value.bits != bits {
+            let show = |bits: Option<u64>| bits.map_or("unmapped".to_string(), |b| item.show(b));
+            shared.changes.push_back(Change {
+                id: shared.next_change,
+                time,
+                frame,
+                item: item.text.clone(),
+                old: show(value.bits),
+                new: show(bits),
+            });
+            shared.next_change += 1;
+            if shared.changes.len() > CHANGES_KEPT {
+                shared.changes.pop_front();
+            }
+            value.bits = bits;
+            value.changes += 1;
+            value.last_change = time;
+        }
+        if let Some(bits) = bits {
+            value.plot(time, item.number(bits));
+        }
+    }
+}
+
+impl Value {
+    /// Adds a plot point when the number changed, and one a second while it is steady so
+    /// plots keep their time axis
+    fn plot(&mut self, time: f64, number: f64) {
+        let last = self.history.back();
+        let changed = last.is_none_or(|&(_, before)| before != number);
+        let stale = last.is_none_or(|&(at, _)| time - at >= 1.0);
+        if !(changed || stale) {
+            return;
+        }
+        self.history.push_back((time, number));
+        if self.history.len() > HISTORY_KEPT {
+            self.history.pop_front();
+        }
     }
 }
 
 /// What the server thread keeps between requests
 struct Server {
-    shared: Arc<Mutex<Shared>>,
+    state: Arc<State>,
     registers: Registers,
     memory: GuestMemory,
     scan: Option<scan::Scan>,
     started: Instant,
 }
 
-/// The server thread: one request at a time
-fn serve(
-    listener: TcpListener,
-    shared: Arc<Mutex<Shared>>,
-    registers: Registers,
-    memory: GuestMemory,
-    started: Instant,
-) {
-    let mut server = Server {
-        shared,
-        registers,
-        memory,
-        scan: None,
-        started,
-    };
-    for stream in listener.incoming().flatten() {
-        let _ = answer(stream, &mut server);
+/// The server thread: one request at a time, until the view is dropped (`Live::drop` makes
+/// the last connection itself)
+fn serve(listener: TcpListener, mut server: Server) {
+    for stream in listener.incoming() {
+        if server.state.lock().stopped {
+            return;
+        }
+        if let Ok(stream) = stream {
+            let _ = answer(stream, &mut server);
+        }
     }
 }
 
 fn answer(mut stream: TcpStream, server: &mut Server) -> std::io::Result<()> {
-    let (shared, registers, started) = (&*server.shared, &server.registers, server.started);
+    let (state, registers, started) = (&*server.state, &server.registers, server.started);
     stream.set_read_timeout(Some(READ_TIMEOUT))?;
     let mut request = Vec::new();
     let mut buffer = [0u8; 2048];
@@ -289,20 +352,20 @@ fn answer(mut stream: TcpStream, server: &mut Server) -> std::io::Result<()> {
         "/" => ("text/html; charset=utf-8", PAGE.to_string()),
         "/state" => (
             "application/json",
-            state_json(&lock(shared), registers, started),
+            state_json(&state.lock(), registers, started),
         ),
         "/changes" => {
             let since = parameter("since")
                 .and_then(|text| text.parse().ok())
                 .unwrap_or(0);
-            ("application/json", changes_json(&lock(shared), since))
+            ("application/json", changes_json(&state.lock(), since))
         }
         "/history" => {
             let item = parameter("item").unwrap_or_default();
-            ("application/json", history_json(&lock(shared), &item))
+            ("application/json", history_json(&state.lock(), &item))
         }
         "/watch" => {
-            let mut guard = lock(shared);
+            let mut guard = state.lock();
             let mut ok = true;
             if let Some(text) = parameter("add") {
                 ok = add_watch(&mut guard, &text);
@@ -380,7 +443,8 @@ fn answer(mut stream: TcpStream, server: &mut Server) -> std::io::Result<()> {
             let body = match buttons {
                 Some(buttons) if !names.is_empty() => {
                     let until = Instant::now() + hold;
-                    lock(shared)
+                    state
+                        .lock()
                         .presses
                         .extend(buttons.into_iter().map(|button| (button, until)));
                     "{}".to_string()
@@ -390,7 +454,7 @@ fn answer(mut stream: TcpStream, server: &mut Server) -> std::io::Result<()> {
             ("application/json", body)
         }
         "/clear" => {
-            let mut guard = lock(shared);
+            let mut guard = state.lock();
             guard.changes.clear();
             for value in guard.values.values_mut() {
                 value.changes = 0;
@@ -591,5 +655,14 @@ mod tests {
     fn decodes_escapes_and_keeps_plus() {
         assert_eq!(percent_decode("p%3A82B71360+1C%2B4"), "p:82B71360+1C+4");
         assert_eq!(json_string("a\"b\\\n"), "\"a\\\"b\\\\\\u000a\"");
+    }
+
+    #[test]
+    fn dropping_the_view_frees_its_port() {
+        let memory = GuestMemory::new();
+        let live = Live::start(0, memory.view(), Registers::default(), "").unwrap();
+        let port = live.port;
+        drop(live);
+        TcpListener::bind((LOOPBACK, port)).expect("the port is free once the view is dropped");
     }
 }

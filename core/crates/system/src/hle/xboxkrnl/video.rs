@@ -338,7 +338,10 @@ pub fn vd_is_hsio_training_succeeded(_call: &mut Call) -> Result<Outcome, Failur
 }
 
 /// VdGetCurrentDisplayGamma(DWORD* type, float* power) (NFS 825A2008 then builds a 256-entry
-/// gamma ramp from the power). Assumption: type 1 with a TV power curve of 2.22.
+/// gamma ramp from the power). Type 1: sRGB. The D3D runtime converts the title's gamma ramp
+/// from sRGB to the display's curve by this type (Gears of War 3 82AFD990): type 1 leaves it
+/// as it is, type 2 (BT.709) and 0 darken it, type 3 applies the power. Assumption: type 1 with
+/// a TV power curve of 2.22.
 const DISPLAY_GAMMA_TYPE: u32 = 1;
 const DISPLAY_GAMMA_POWER: f32 = 2.22;
 

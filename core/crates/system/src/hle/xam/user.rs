@@ -327,10 +327,8 @@ pub fn xam_user_get_online_country_from_xuid(_call: &mut Call) -> Result<Outcome
 }
 
 /// XamUserGetOnlineLanguageFromXUID(XUID) → language: the console's XConfig language
-pub fn xam_user_get_online_language_from_xuid(_call: &mut Call) -> Result<Outcome, Failure> {
-    Ok(Outcome::Return(
-        crate::kernel::xconfig::LANGUAGE_ENGLISH as u64,
-    ))
+pub fn xam_user_get_online_language_from_xuid(call: &mut Call) -> Result<Outcome, Failure> {
+    Ok(Outcome::Return(call.kernel.language.0 as u64))
 }
 
 /// XamUserGetMembershipTierFromXUID(XUID) → tier byte: 0, an offline profile with no Live

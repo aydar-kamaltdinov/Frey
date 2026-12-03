@@ -106,7 +106,8 @@ pub fn xex_load_image(call: &mut Call) -> Result<Outcome, Failure> {
             "module {name} with TLS slots"
         )));
     }
-    let module_variables = crate::kernel::variables::initialize(&image, call.memory)?;
+    let module_variables =
+        crate::kernel::variables::initialize(&image, call.image.module_handle, call.memory)?;
     if call.kernel.variables.time_stamp_bundle.is_none() {
         call.kernel.variables.time_stamp_bundle = module_variables.time_stamp_bundle;
     }

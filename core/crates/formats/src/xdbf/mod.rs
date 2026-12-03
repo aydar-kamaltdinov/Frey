@@ -110,6 +110,25 @@ impl<'a> Xdbf<'a> {
         Ok(None)
     }
 
+    /// The languages the title has string tables for (their ids, XC_LANGUAGE numbering), in
+    /// id order: the languages its dashboard texts (name, achievements) come in
+    pub fn languages(&self) -> Vec<u32> {
+        let mut languages: Vec<u32> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.namespace == NAMESPACE_STRING_TABLE)
+            .filter_map(|entry| u32::try_from(entry.id).ok())
+            .collect();
+        languages.sort_unstable();
+        languages.dedup();
+        languages
+    }
+
+    /// The title name in `language`, if its table has one
+    pub fn title_name_in(&self, language: u32) -> Result<Option<String>> {
+        self.string(language as u64, TITLE_ID_ENTRY as u16)
+    }
+
     /// The title name in the default language, else English.
     pub fn title_name(&self) -> Result<Option<String>> {
         let id = TITLE_ID_ENTRY as u16;

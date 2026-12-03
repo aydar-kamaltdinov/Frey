@@ -8,6 +8,7 @@ use frey_gpu::fast_hash::FastMap as HashMap;
 
 pub mod audio;
 pub mod content;
+pub mod dlc;
 pub mod files;
 pub mod graphics;
 pub mod handles;
@@ -22,6 +23,7 @@ pub mod scheduler;
 pub mod thread_block;
 pub mod time;
 pub mod timers;
+pub mod title_update;
 pub mod tls;
 pub mod user_storage;
 pub mod variables;
@@ -63,6 +65,8 @@ pub struct Kernel {
     pub profiles: profiles::Profiles,
     /// Where profiles, their settings and saves are kept between runs (None: for the run only)
     pub user_storage: Option<user_storage::Storage>,
+    /// The console language titles are told (XC_LANGUAGE id; `xconfig::language_from_host`)
+    pub language: xconfig::ConsoleLanguage,
     /// Profile settings titles wrote, by (XUID, title id): setting id → value (loaded from the
     /// storage when first asked for)
     pub profile_settings:
@@ -185,6 +189,25 @@ impl Kernel {
             self.profiles.signed_in[0] = Some(profile);
         }
         self.user_storage = storage;
+    }
+
+    /// Offers the title `title` its DLC among the host's packages (`dlc::from_host`); every
+    /// package taken and every file left out is logged
+    pub fn attach_dlc(&mut self, paths: &[std::path::PathBuf], title: u32) {
+        let (found, log) = dlc::open_for_title(paths, title);
+        self.log.extend(log);
+        self.files.content.dlc = found;
+    }
+
+    /// Puts the files of the title update the title started with on `update:`
+    pub fn attach_title_update(
+        &mut self,
+        volume: std::sync::Arc<dyn frey_formats::volume::Volume>,
+    ) {
+        self.files
+            .content
+            .read_only
+            .insert(title_update::DEVICE.into(), volume);
     }
 
     /// The settings `title` wrote for profile `xuid` (loaded from the storage the first time)

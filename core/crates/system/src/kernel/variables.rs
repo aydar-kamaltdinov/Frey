@@ -8,6 +8,8 @@
 //! - VdGpuClockInMHz: Xenos runs at 500 MHz (public specification);
 //! - KeTimeStampBundle: KTIME_STAMP_BUNDLE (xkelib): InterruptTime +0, SystemTime +8,
 //!   TickCount +0x10 — refreshed by the system loop;
+//! - XexExecutableModuleHandle: the address of the title's loader entry
+//!   (`loader::module_entry`), also for a module that is the first to import it;
 //! - ExLoadedCommandLine: the launch command line, empty here. Debugging (env
 //!   FREY_COMMAND_LINE): that text, for titles' own debug switches (Forza Horizon 2's
 //!   CForzaCommandLineParameters: `streamingmetrics`, `name=true`).
@@ -30,8 +32,13 @@ pub struct Variables {
     pub time_stamp_bundle: Option<u32>,
 }
 
-/// Fills the imported variables; returns the ones to refresh.
-pub fn initialize(image: &LoadedImage, memory: &mut GuestMemory) -> Result<Variables, MemoryFault> {
+/// Fills the variables `image` imports (`executable`: the title's loader entry); returns the
+/// ones to refresh.
+pub fn initialize(
+    image: &LoadedImage,
+    executable: u32,
+    memory: &mut GuestMemory,
+) -> Result<Variables, MemoryFault> {
     let mut variables = Variables::default();
     for (import, block) in &image.variables {
         match import.name {
@@ -40,6 +47,7 @@ pub fn initialize(image: &LoadedImage, memory: &mut GuestMemory) -> Result<Varia
             }
             Some("VdGpuClockInMHz") => memory.write_u32(*block, GPU_CLOCK_MHZ)?,
             Some("KeTimeStampBundle") => variables.time_stamp_bundle = Some(*block),
+            Some("XexExecutableModuleHandle") => memory.write_u32(*block, executable)?,
             Some("ExLoadedCommandLine") => {
                 if let Ok(text) = std::env::var("FREY_COMMAND_LINE") {
                     let limit = crate::loader::VARIABLE_BLOCK as usize - 1;

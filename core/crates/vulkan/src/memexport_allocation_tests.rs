@@ -22,8 +22,8 @@ fn legacy(data: [u32; 4], format: u32, endian: u32) -> Vec<u8> {
         FORMAT_32_32_FLOAT_EXPORT => data[..2].to_vec(),
         FORMAT_32_FLOAT => data[..1].to_vec(),
         FORMAT_16_16_16_16_FLOAT => vec![
-            half(data[0]) << 16 | half(data[1]),
-            half(data[2]) << 16 | half(data[3]),
+            half(data[1]) << 16 | half(data[0]),
+            half(data[3]) << 16 | half(data[2]),
         ],
         FORMAT_8_8_8_8 => vec![
             unorm8(data[3]) << 24 | unorm8(data[2]) << 16 | unorm8(data[1]) << 8 | unorm8(data[0]),
@@ -39,7 +39,7 @@ fn compare(data: [u32; 4]) {
     for format in FORMATS {
         for endian in 0..4 {
             let expected = legacy(data, format, endian);
-            let (words, count) = memory_export_words(data, format).expect("known format");
+            let (words, count) = memory_export_words(data, format, 0).expect("known format");
             let mut storage = [0xA5u8; 16];
             let bytes = &mut storage[..count * 4];
             for (chunk, word) in bytes.chunks_exact_mut(4).zip(&words[..count]) {
@@ -87,11 +87,29 @@ fn packing_matches_legacy_randomized_words() {
 #[test]
 fn formats_keep_their_original_record_sizes() {
     for (format, count) in FORMATS.into_iter().zip([4, 2, 1, 2, 1]) {
-        assert_eq!(memory_export_words([0; 4], format).unwrap().1, count);
+        assert_eq!(memory_export_words([0; 4], format, 0).unwrap().1, count);
     }
 }
 
 #[test]
 fn unsupported_format_remains_rejected() {
-    assert!(memory_export_words([0; 4], u32::MAX).is_none());
+    assert!(memory_export_words([0; 4], u32::MAX, 0).is_none());
+}
+
+#[test]
+fn fixed_16_16_16_16_exports_integers_or_normalized_values() {
+    let format = crate::xenos_formats::FORMAT_16_16_16_16;
+    let data = [
+        2113.0f32.to_bits(),
+        43529.0f32.to_bits(),
+        0.5f32.to_bits(),
+        70000.0f32.to_bits(),
+    ];
+    // Gears of War 3's GPU memory copy: eA.z bit 17 (integer), unsigned; component 0 low
+    let (words, count) = memory_export_words(data, format, 1 << 17).unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(words[..2], [43529 << 16 | 2113, 65535 << 16 | 1]);
+    // Normalized, unsigned: 0.5 of 65535, the rest clamped to 1
+    let (words, _) = memory_export_words(data, format, 0).unwrap();
+    assert_eq!(words[..2], [65535 << 16 | 65535, 65535 << 16 | 32768]);
 }

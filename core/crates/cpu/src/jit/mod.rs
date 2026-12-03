@@ -15,9 +15,12 @@
 
 mod arm64;
 mod exec_memory;
+pub mod shared;
 #[cfg(test)]
 mod tests;
 mod translate;
+
+pub use shared::{SharedCodeCache, SharedJitWorker};
 
 use crate::interpreter::{Core, Exit, Flow, Handler, Interpreter};
 use crate::memory::{FastTables, Memory, MemoryFault};
@@ -370,9 +373,10 @@ pub mod trace {
                 })
                 .collect();
             eprintln!(
-                "trace pc {pc:08X}: registers {registers:08X?} lr {lr:08X} cr {:08X}{} at {:.2} s",
+                "trace pc {pc:08X}: registers {registers:08X?} lr {lr:08X} cr {:08X}{} retired {} at {:.6} s",
                 state.cr,
                 vectors.concat(),
+                state.retired_instructions,
                 nanos as f64 / 1e9
             );
         }
@@ -387,8 +391,9 @@ pub mod trace {
         true
     }
 
-    /// FREY_TRACE_PC_ALL=1 (with _PRINT): every general register of a noted instruction, and
-    /// the four words each one points at when it holds a mapped address (`read`)
+    /// FREY_TRACE_PC_ALL=1 (with _PRINT): every general register of a noted instruction, the
+    /// four words each one points at when it holds a mapped address (`read`), and the calls
+    /// that led to it (link register, then the saved links of the stack's back chain)
     pub(super) fn print_all(
         pc: u32,
         state: &crate::state::ThreadState,
@@ -412,6 +417,23 @@ pub mod trace {
                 }
             }
         }
+        // The calls that led here: the stack's back chain, each frame's saved link 8 bytes
+        // below the caller's frame
+        const FRAMES: usize = 16;
+        const SAVED_LINK: u32 = 8;
+        let mut calls = vec![format!("{:08X}", state.lr as u32)];
+        let mut frame = state.gpr[1] as u32;
+        while calls.len() < FRAMES {
+            let Some(caller) = read(frame).filter(|&caller| caller > frame) else {
+                break;
+            };
+            match read(caller.wrapping_sub(SAVED_LINK)) {
+                Some(link) if link != 0 => calls.push(format!("{link:08X}")),
+                _ => break,
+            }
+            frame = caller;
+        }
+        text.push_str(&format!(" calls {}", calls.join(" ")));
         eprintln!("{text}");
     }
 

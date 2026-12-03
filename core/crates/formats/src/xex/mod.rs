@@ -5,6 +5,8 @@
 //!
 //! [`Xex::parse`] reads the headers; [`Xex::decode_image`] produces the PE image (decryption
 //! and decompression, see [`image`]); imports and resources are read from that image.
+//! [`Xex::apply_patch`] gives the executable a title update's `default.xexp` makes of it
+//! ([`patch`]).
 
 pub mod constants;
 pub mod exports;
@@ -12,6 +14,9 @@ pub mod header;
 pub mod image;
 pub mod imports;
 pub mod keys;
+pub mod lzx_delta;
+pub mod pages;
+pub mod patch;
 pub mod resources;
 
 use self::constants::*;
@@ -28,6 +33,8 @@ pub const MAX_FILE_SIZE: u64 = 512 * 1024 * 1024;
 pub struct Xex {
     raw: Vec<u8>,
     pub header: XexHeader,
+    /// The image of an executable made by [`Self::apply_patch`]: `raw` holds its headers only
+    patched_image: Option<image::DecodedImage>,
 }
 
 impl Xex {
@@ -40,7 +47,25 @@ impl Xex {
 
     pub fn parse(raw: Vec<u8>) -> Result<Self> {
         let header = XexHeader::parse(&raw)?;
-        Ok(Self { raw, header })
+        Ok(Self {
+            raw,
+            header,
+            patched_image: None,
+        })
+    }
+
+    /// An updated executable: its headers and its image, decoded
+    fn patched(headers: Vec<u8>, header: XexHeader, image: image::DecodedImage) -> Self {
+        Self {
+            raw: headers,
+            header,
+            patched_image: Some(image),
+        }
+    }
+
+    /// This executable with a title update's delta patch (`default.xexp`) applied
+    pub fn apply_patch(&self, patch: &Xex) -> Result<Self> {
+        patch::apply(self, patch)
     }
 
     pub fn raw(&self) -> &[u8] {
@@ -104,6 +129,9 @@ impl Xex {
     }
 
     pub fn decode_image(&self) -> Result<image::DecodedImage> {
-        image::decode(&self.raw, &self.header)
+        match &self.patched_image {
+            Some(image) => Ok(image.clone()),
+            None => image::decode(&self.raw, &self.header),
+        }
     }
 }

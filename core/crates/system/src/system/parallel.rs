@@ -21,7 +21,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use frey_cpu::interpreter::Exit;
-use frey_cpu::jit::Jit;
+use frey_cpu::jit::{SharedCodeCache, SharedJitWorker};
 use frey_cpu::state::ThreadState;
 
 use super::fast_calls::{FastCalls, FastExit, YIELDS_PER_TURN};
@@ -73,11 +73,7 @@ fn display_period_ticks() -> u64 {
 
 /// A worker's JIT, kept across runs: workers start again every `RUN_TIME_LIMIT` (on the same
 /// host threads, `worker_pool`), compiled code must not. Each code change reaches it through the shared code epoch, as for a single JIT.
-pub(super) struct WorkerCpu(Jit<GuestMemory>);
-
-// SAFETY: one worker at a time owns it; its raw pointers lead to its own code memory, and the
-// thread-local state generated code depends on is set on each worker (`run_worker`, `Jit::run`).
-unsafe impl Send for WorkerCpu {}
+pub(super) struct WorkerCpu(SharedJitWorker<GuestMemory>);
 
 /// Where workers' host time went (nanoseconds, all workers), for reports
 /// Conservative separation for hosts with cache lines up to 128 bytes.
@@ -503,16 +499,12 @@ impl System {
         if rings.is_empty() {
             rings = (0..WORKERS).map(Ring::new).collect();
         }
+        let shared = self
+            .shared_jit
+            .get_or_insert_with(|| SharedCodeCache::new(self.memory.view(), true));
         let mut cpus = std::mem::take(&mut self.worker_cpus);
         if cpus.is_empty() {
-            cpus = (0..WORKERS)
-                .map(|_| {
-                    let mut jit = Jit::new();
-                    // Hints are charged in `run_quantum` without leaving generated code
-                    jit.count_yield_hints(true);
-                    WorkerCpu(jit)
-                })
-                .collect();
+            cpus = (0..WORKERS).map(|_| WorkerCpu(shared.worker())).collect();
         }
         // The same host threads for every run (`worker_pool`)
         let pool = self
@@ -944,7 +936,7 @@ fn pick_locked(run: &Run, guard: &mut Held, worker: usize, cursor: &mut usize) -
 fn run_quantum(
     run: &Run,
     worker: usize,
-    cpu: &mut Jit<GuestMemory>,
+    cpu: &mut SharedJitWorker<GuestMemory>,
     view: &mut GuestMemory,
     ring: &mut Ring,
     counts: &mut [u64],

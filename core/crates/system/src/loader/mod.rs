@@ -9,6 +9,10 @@
 //! and `blr` returns to the caller with r3 set. Variable imports (a record without a thunk) get
 //! the address of a zeroed block in system data, which the HLE kernel fills when it knows the
 //! variable.
+//!
+//! The title also gets its loader entry (`module_entry`).
+
+mod module_entry;
 
 use std::collections::BTreeMap;
 
@@ -68,6 +72,11 @@ pub struct LoadedImage {
     pub title_id: u32,
     /// The execution info header as stored (XEX_EXECUTION_ID, XamGetExecutionId), if any
     pub execution_id: Option<[u8; EXECUTION_INFO_SIZE]>,
+    /// The title's loader entry (`module_entry`), what `XexExecutableModuleHandle` points to;
+    /// 0 for a module loaded later
+    pub module_handle: u32,
+    /// Function entry points from the PE `.pdata` exception directory (background AOT prewarm)
+    pub pdata_functions: Vec<u32>,
 }
 
 #[derive(Debug)]
@@ -97,10 +106,12 @@ pub fn load(
     data: &mut SystemData,
 ) -> Result<LoadedImage, LoadError> {
     let (image, base, size) = map_image(xex, memory)?;
+    let entry_point = xex.entry_point().unwrap_or(base);
+    let module_handle = module_entry::place(xex, memory, data, base, size, entry_point)?;
     let mut loaded = LoadedImage {
         base,
         size,
-        entry_point: xex.entry_point().unwrap_or(base),
+        entry_point,
         stack_size: xex.stack_size().unwrap_or(DEFAULT_STACK_SIZE),
         system_flags: xex.header.value(KEY_SYSTEM_FLAGS).unwrap_or(0),
         tls: tls_layout(xex)?,
@@ -121,10 +132,79 @@ pub fn load(
             .ok()
             .flatten()
             .and_then(|data| data.get(..EXECUTION_INFO_SIZE)?.try_into().ok()),
+        module_handle,
+        pdata_functions: extract_pdata_functions(&image, base),
         ..LoadedImage::default()
     };
     bind_imports(xex, &image, memory, data, &[], &mut loaded)?;
     Ok(loaded)
+}
+
+/// Extracts function start addresses from the PE32 `.pdata` exception directory
+/// (`IMAGE_DIRECTORY_ENTRY_EXCEPTION`, index 3). On Xbox 360 PowerPC PE images, each
+/// 8-byte `RUNTIME_FUNCTION` entry stores `(begin_va: u32 LE, flags: u32 LE)`.
+fn extract_pdata_functions(image: &[u8], base: u32) -> Vec<u32> {
+    let u16_le = |off: usize| -> Option<u16> {
+        Some(u16::from_le_bytes(
+            image.get(off..off + 2)?.try_into().ok()?,
+        ))
+    };
+    let u32_le = |off: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(
+            image.get(off..off + 4)?.try_into().ok()?,
+        ))
+    };
+    let Some(magic) = u16_le(0) else {
+        return Vec::new();
+    };
+    if magic != 0x5A4D {
+        return Vec::new();
+    }
+    let Some(pe_off) = u32_le(0x3C).map(|v| v as usize) else {
+        return Vec::new();
+    };
+    if u32_le(pe_off) != Some(0x0000_4550) {
+        return Vec::new();
+    }
+    // COFF header is 20 bytes after PE\0\0; OptionalHeader follows at pe_off + 24.
+    let opt_off = pe_off + 24;
+    if u16_le(opt_off) != Some(0x010B) {
+        return Vec::new();
+    }
+    let num_dirs = u32_le(opt_off + 92).unwrap_or(0);
+    if num_dirs <= 3 {
+        return Vec::new();
+    }
+    // DataDirectory starts at opt_off + 96; index 3 (Exception / .pdata) is at +24.
+    let dir_off = opt_off + 96 + 3 * 8;
+    let (Some(rva), Some(size)) = (u32_le(dir_off), u32_le(dir_off + 4)) else {
+        return Vec::new();
+    };
+    if rva == 0 || size < 8 {
+        return Vec::new();
+    }
+    let start = rva as usize;
+    let end = start.saturating_add(size as usize).min(image.len());
+    if start >= end {
+        return Vec::new();
+    }
+    let image_end = base.saturating_add(image.len() as u32);
+    let mut pcs = Vec::with_capacity((end - start) / 8);
+    for chunk in image[start..end].chunks_exact(8) {
+        let begin = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        // Accept either absolute VA (`base..image_end`) or RVA (`0..image.len()`).
+        let addr = if begin >= base && begin < image_end {
+            begin
+        } else if begin < image.len() as u32 {
+            base.wrapping_add(begin)
+        } else {
+            continue;
+        };
+        if addr & 3 == 0 {
+            pcs.push(addr);
+        }
+    }
+    pcs
 }
 
 /// A module (DLL) the title loads at run time (XexLoadImage): mapped at its own base like the

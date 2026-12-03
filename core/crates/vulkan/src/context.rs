@@ -10,6 +10,8 @@ use crate::device::{Device, DeviceError};
 
 /// Faces of a cube image
 pub const CUBE_FACES: u32 = 6;
+/// Base mip level only (no mip chain)
+const SINGLE_MIP_LEVEL: u32 = 1;
 
 pub struct Context {
     /// Shared with the recording thread (`recorder`), which presents with it
@@ -127,6 +129,9 @@ pub struct Image {
     pub memory_size: u64,
     pub place: ImagePlace,
     pub view: vk::ImageView,
+    /// An `R8G8B8A8_SRGB` view of an `R8G8B8A8_UNORM` resolve output (`output_image`): a
+    /// texture reading the output with gamma channels decodes them to linear
+    pub srgb_view: Option<vk::ImageView>,
     pub format: vk::Format,
     pub width: u32,
     pub height: u32,
@@ -395,7 +400,7 @@ impl Context {
         usage: vk::ImageUsageFlags,
         aspect: vk::ImageAspectFlags,
     ) -> Result<Image, vk::Result> {
-        self.image_levels(width, height, format, usage, aspect, 1)
+        self.image_levels(width, height, format, usage, aspect, SINGLE_MIP_LEVEL)
     }
 
     /// A 2D image with `levels` mip levels, its view covering them all.
@@ -435,9 +440,10 @@ impl Context {
             format,
             usage,
             aspect,
-            1,
+            SINGLE_MIP_LEVEL,
             samples,
             vk::ComponentMapping::default(),
+            false,
         )
     }
 
@@ -463,6 +469,30 @@ impl Context {
             levels,
             vk::SampleCountFlags::TYPE_1,
             components,
+            false,
+        )
+    }
+
+    /// A resolve output (or a texture copied from outputs): `image` that also gets an
+    /// `R8G8B8A8_SRGB` view (`Image::srgb_view`) when it is `R8G8B8A8_UNORM`, for textures
+    /// reading it with gamma channels. Such images are made mutable in format
+    pub fn output_image(
+        &self,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<Image, vk::Result> {
+        self.image_2d(
+            width,
+            height,
+            format,
+            usage,
+            vk::ImageAspectFlags::COLOR,
+            SINGLE_MIP_LEVEL,
+            vk::SampleCountFlags::TYPE_1,
+            vk::ComponentMapping::default(),
+            true,
         )
     }
 
@@ -477,27 +507,37 @@ impl Context {
         levels: u32,
         samples: vk::SampleCountFlags,
         components: vk::ComponentMapping,
+        with_srgb_view: bool,
     ) -> Result<Image, vk::Result> {
+        // An sRGB view needs the image mutable in format, limited to the two formats viewed
+        let srgb_mutable = with_srgb_view
+            && format == vk::Format::R8G8B8A8_UNORM
+            && samples == vk::SampleCountFlags::TYPE_1;
+        let view_formats = [vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SRGB];
+        let mut format_list = vk::ImageFormatListCreateInfo::default().view_formats(&view_formats);
         // SAFETY: object creation with valid infos; the memory is bound once
         unsafe {
             let began = now();
-            let image = self.vk().create_image(
-                &vk::ImageCreateInfo::default()
-                    .image_type(vk::ImageType::TYPE_2D)
-                    .format(format)
-                    .extent(vk::Extent3D {
-                        width,
-                        height,
-                        depth: 1,
-                    })
-                    .mip_levels(levels)
-                    .array_layers(1)
-                    .samples(samples)
-                    .tiling(vk::ImageTiling::OPTIMAL)
-                    .usage(usage)
-                    .initial_layout(vk::ImageLayout::UNDEFINED),
-                None,
-            )?;
+            let mut info = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(format)
+                .extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                })
+                .mip_levels(levels)
+                .array_layers(1)
+                .samples(samples)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(usage)
+                .initial_layout(vk::ImageLayout::UNDEFINED);
+            if srgb_mutable {
+                info = info
+                    .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
+                    .push_next(&mut format_list);
+            }
+            let image = self.vk().create_image(&info, None)?;
             let created = now();
             cost(0, (created - began).as_nanos() as u64);
             let (memory, memory_offset, memory_size, place) = self.bind_image(image)?;
@@ -512,6 +552,21 @@ impl Context {
                     .subresource_range(range(aspect)),
                 None,
             )?;
+            let srgb_view = if srgb_mutable {
+                Some(
+                    self.vk().create_image_view(
+                        &vk::ImageViewCreateInfo::default()
+                            .image(image)
+                            .view_type(vk::ImageViewType::TYPE_2D)
+                            .format(vk::Format::R8G8B8A8_SRGB)
+                            .components(components)
+                            .subresource_range(range(aspect)),
+                        None,
+                    )?,
+                )
+            } else {
+                None
+            };
             cost(5, bound.elapsed().as_nanos() as u64);
             cost(4, 1);
             Ok(Image {
@@ -521,6 +576,7 @@ impl Context {
                 memory_size,
                 place,
                 view,
+                srgb_view,
                 format,
                 width,
                 height,
@@ -540,21 +596,15 @@ impl Context {
         usage: vk::ImageUsageFlags,
         components: vk::ComponentMapping,
     ) -> Result<Image, vk::Result> {
-        let plain = self.image(width, height, format, usage, vk::ImageAspectFlags::COLOR)?;
-        // SAFETY: a second view of our image replaces the identity one
-        unsafe {
-            self.vk().destroy_image_view(plain.view, None);
-            let view = self.vk().create_image_view(
-                &vk::ImageViewCreateInfo::default()
-                    .image(plain.image)
-                    .view_type(vk::ImageViewType::TYPE_2D)
-                    .format(format)
-                    .components(components)
-                    .subresource_range(range(vk::ImageAspectFlags::COLOR)),
-                None,
-            )?;
-            Ok(Image { view, ..plain })
-        }
+        self.image_levels_mapped(
+            width,
+            height,
+            format,
+            usage,
+            vk::ImageAspectFlags::COLOR,
+            SINGLE_MIP_LEVEL,
+            components,
+        )
     }
 
     /// A sampled cube image (6 layers, +X -X +Y -Y +Z -Z) with a cube view.
@@ -576,7 +626,7 @@ impl Context {
                         height: size,
                         depth: 1,
                     })
-                    .mip_levels(1)
+                    .mip_levels(SINGLE_MIP_LEVEL)
                     .array_layers(CUBE_FACES)
                     .samples(vk::SampleCountFlags::TYPE_1)
                     .tiling(vk::ImageTiling::OPTIMAL)
@@ -600,11 +650,12 @@ impl Context {
                 memory_size,
                 place,
                 view,
+                srgb_view: None,
                 format,
                 width: size,
                 height: size,
                 aspect: vk::ImageAspectFlags::COLOR,
-                levels: 1,
+                levels: SINGLE_MIP_LEVEL,
             })
         }
     }
@@ -629,7 +680,7 @@ impl Context {
                         height,
                         depth,
                     })
-                    .mip_levels(1)
+                    .mip_levels(SINGLE_MIP_LEVEL)
                     .array_layers(1)
                     .samples(vk::SampleCountFlags::TYPE_1)
                     .tiling(vk::ImageTiling::OPTIMAL)
@@ -653,11 +704,12 @@ impl Context {
                 memory_size,
                 place,
                 view,
+                srgb_view: None,
                 format,
                 width,
                 height,
                 aspect: vk::ImageAspectFlags::COLOR,
-                levels: 1,
+                levels: SINGLE_MIP_LEVEL,
             })
         }
     }
@@ -705,6 +757,9 @@ impl Context {
     pub fn destroy_image(&self, image: &Image) {
         // SAFETY: as in destroy_buffer
         unsafe {
+            if let Some(srgb_view) = image.srgb_view {
+                self.vk().destroy_image_view(srgb_view, None);
+            }
             self.vk().destroy_image_view(image.view, None);
             self.vk().destroy_image(image.image, None);
         }

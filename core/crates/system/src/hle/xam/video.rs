@@ -46,11 +46,9 @@ pub fn x_get_display_size(call: &mut Call) -> Result<Outcome, Failure> {
 /// countries, as region masks have them; an approximation, any region-free title accepts it)
 const GAME_REGION: u32 = 0x00FF;
 
-/// XGetLanguage() -> the console's XConfig language
-pub fn x_get_language(_call: &mut Call) -> Result<Outcome, Failure> {
-    Ok(Outcome::Return(
-        crate::kernel::xconfig::LANGUAGE_ENGLISH as u64,
-    ))
+/// XGetLanguage() -> the console's XConfig language (the one chosen for the game)
+pub fn x_get_language(call: &mut Call) -> Result<Outcome, Failure> {
+    Ok(Outcome::Return(call.kernel.language.0 as u64))
 }
 
 /// XamGetLocale() / XamGetLocaleEx() -> the console's locale (agrees with its XConfig country)

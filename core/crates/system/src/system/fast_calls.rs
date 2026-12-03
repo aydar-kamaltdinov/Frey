@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! Kernel calls workers make without the kernel's lock (`parallel`): those that touch only the
-//! calling thread's own PCR or one guest word with an atomic operation. Fable II makes ~2 of its
+//! calling thread's own PCR or one guest word with an atomic operation, and those that work
+//! on the caller's buffers alone as guest code would (string conversions: Gears of War 3
+//! converts every path it opens). Fable II makes ~2 of its
 //! 5 million calls a minute to these (IRQL changes, spin locks, yields), Forza Horizon 2
 //! 260000 critical sections a second; through the lock six workers queued for them. A call
 //! that needs the kernel after all (a held section) goes through the lock as usual.
@@ -19,6 +21,7 @@ use frey_cpu::state::ThreadState;
 
 use super::System;
 use crate::address_map::AddressMap;
+use crate::hle::xboxkrnl::strings::{self, Conversion};
 use crate::hle::{leave_section_uncontended, try_enter_section};
 use crate::kernel::layout::pcr;
 use crate::kernel::objects::{self, header, MUTANT_OWNER};
@@ -79,6 +82,8 @@ pub(super) enum FastCall {
     TlsGetValue,
     WaitForMutant,
     ReleaseMutant,
+    MultiByteToUnicodeN,
+    UnicodeToMultiByteN,
 }
 
 impl FastCall {
@@ -107,6 +112,8 @@ impl FastCall {
             "KeTlsGetValue" => Self::TlsGetValue,
             "NtWaitForSingleObjectEx" => Self::WaitForMutant,
             "NtReleaseMutant" => Self::ReleaseMutant,
+            "RtlMultiByteToUnicodeN" => Self::MultiByteToUnicodeN,
+            "RtlUnicodeToMultiByteN" => Self::UnicodeToMultiByteN,
             _ => return None,
         })
     }
@@ -420,6 +427,16 @@ fn run(
             }
             0
         }
+        FastCall::MultiByteToUnicodeN => {
+            let conversion = Conversion::from_arguments(|index| argument(index) as u32);
+            strings::multi_byte_to_unicode(memory, &conversion)?;
+            crate::hle::status::SUCCESS as u64
+        }
+        FastCall::UnicodeToMultiByteN => {
+            let conversion = Conversion::from_arguments(|index| argument(index) as u32);
+            strings::unicode_to_multi_byte(memory, &conversion)?;
+            crate::hle::status::SUCCESS as u64
+        }
     };
     state.gpr[3] = result;
     Ok(Some(FastExit::Continue))
@@ -522,9 +539,9 @@ mod tests {
     use super::*;
     use crate::hle::{Call, Outcome};
 
-    #[test]
-    fn constant_queries_match_hle_without_accessing_guest_memory() {
-        let answers = FastCalls {
+    /// Fast calls of a run with no call sites and empty kernel tables
+    fn no_answers() -> FastCalls {
+        FastCalls {
             sites: Default::default(),
             slots: 0,
             tls: Default::default(),
@@ -538,7 +555,12 @@ mod tests {
             handles_generation: 0,
             tracing_imports: false,
             contended: Default::default(),
-        };
+        }
+    }
+
+    #[test]
+    fn constant_queries_match_hle_without_accessing_guest_memory() {
+        let answers = no_answers();
         for name in ["KeQueryPerformanceFrequency", "KeGetCurrentProcessType"] {
             // No memory is mapped: even arbitrary argument and PCR register values must
             // not become guest memory accesses for a query with no pointer arguments.
@@ -639,19 +661,8 @@ mod tests {
         const VALUES: [u32; 2] = [0x1122_3344, 0x5566_7788];
         let mut tls = Tls::new(Default::default());
         let answers = FastCalls {
-            sites: Default::default(),
-            slots: 0,
             tls: tls.allocation_view(),
-            clock: Default::default(),
-            exports: HashMap::default(),
-            xuids: [None; USERS],
-            notifications_pending: false,
-            handles: Default::default(),
-            handle_closes: crate::kernel::handles::closes(),
-            modules_loaded: 0,
-            handles_generation: 0,
-            tracing_imports: false,
-            contended: Default::default(),
+            ..no_answers()
         };
         let mut memory = GuestMemory::new();
         memory.map(0, 0x10000).unwrap();
@@ -691,21 +702,7 @@ mod tests {
         const MUTANT: u32 = 0x7000;
         const HANDLE: u32 = 0xF000_0010;
         const PREVIOUS_OUT: u32 = 0x8000;
-        let mut answers = FastCalls {
-            sites: Default::default(),
-            slots: 0,
-            tls: Default::default(),
-            clock: Default::default(),
-            exports: HashMap::default(),
-            xuids: [None; USERS],
-            notifications_pending: false,
-            handles: Default::default(),
-            handle_closes: crate::kernel::handles::closes(),
-            modules_loaded: 0,
-            handles_generation: 0,
-            tracing_imports: false,
-            contended: Default::default(),
-        };
+        let mut answers = no_answers();
         answers.handles.insert(HANDLE, MUTANT);
         let mut memory = GuestMemory::new();
         memory.map(0, 0x10000).unwrap();
@@ -784,6 +781,58 @@ mod tests {
         assert_eq!(
             call(&mut memory, FastCall::WaitForMutant, 0, &answers),
             None
+        );
+    }
+
+    /// 300 characters (more than one conversion step) across a page boundary, widened and
+    /// narrowed back into a buffer of 290 with one character beyond Latin-1
+    #[test]
+    fn string_conversions_go_in_steps_across_pages() {
+        const BYTES: u32 = 0x1F80;
+        const UNICODE: u32 = 0x2800;
+        const NARROWED: u32 = 0x3800;
+        const WRITTEN: u32 = 0x1000;
+        const ROOM: usize = 290;
+        let answers = no_answers();
+        let mut memory = GuestMemory::new();
+        memory.map(0x1000, 0x4000).unwrap();
+        let text: Vec<u8> = (0..300).map(|index| index as u8).collect();
+        let length = text.len() as u64;
+        memory.write_bytes(BYTES, &text).unwrap();
+        let convert = |call, arguments: [u64; 5], memory: &mut GuestMemory| {
+            let mut state = ThreadState::default();
+            state.gpr[3..8].copy_from_slice(&arguments);
+            let exit = run(call, 0, &mut state, memory, &answers).unwrap();
+            assert!(matches!(exit, Some(FastExit::Continue)));
+            assert_eq!(state.gpr[3], crate::hle::status::SUCCESS as u64);
+        };
+
+        let widen = [
+            UNICODE.into(),
+            2 * length,
+            WRITTEN.into(),
+            BYTES.into(),
+            length,
+        ];
+        convert(FastCall::MultiByteToUnicodeN, widen, &mut memory);
+        assert_eq!(memory.read_u32(WRITTEN).unwrap(), 2 * text.len() as u32);
+        for (index, &byte) in text.iter().enumerate() {
+            let unit = memory.read_u16(UNICODE + 2 * index as u32).unwrap();
+            assert_eq!(unit, u16::from(byte), "character {index}");
+        }
+
+        memory.write_u16(UNICODE + 2 * 5, 0x0410).unwrap();
+        let narrow = [NARROWED.into(), ROOM as u64, 0, UNICODE.into(), 2 * length];
+        convert(FastCall::UnicodeToMultiByteN, narrow, &mut memory);
+        let mut narrowed = [0u8; ROOM + 1];
+        memory.read(NARROWED, &mut narrowed).unwrap();
+        let mut expected = text[..ROOM].to_vec();
+        expected[5] = b'?';
+        expected.push(0);
+        assert_eq!(
+            narrowed[..],
+            expected[..],
+            "nothing past the room is written"
         );
     }
 }

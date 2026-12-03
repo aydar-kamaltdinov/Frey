@@ -81,22 +81,50 @@ pub const POSITION_CAPTURE_BUFFER: u32 = 0;
 /// Bytes a captured vertex takes: its position, a vec4
 pub const POSITION_CAPTURE_STRIDE: u32 = 16;
 pub const PIXEL_ALPHA_TEST_VECTOR: u32 = 0;
-pub const PIXEL_TEXTURE_GAIN_FIRST: u32 = 1;
+/// Per-target `RB_COLOR_INFO.COLOR_EXP_BIAS` RGB write scales (`2^bias` for targets 0..3)
+pub const PIXEL_COLOR_BIAS_VECTOR: u32 = 1;
+pub const PIXEL_TEXTURE_GAIN_FIRST: u32 = 2;
 pub const PIXEL_STAGE_FIRST: u32 = PIXEL_TEXTURE_GAIN_FIRST + TEXTURE_CONSTANTS;
 pub const PIXEL_UNIFORM_VECTORS: u32 = PIXEL_STAGE_FIRST + STAGE_CONSTANTS;
+/// Minimal no-op Xenos pixel shader (`EXECEND ADDR(0) CNT(0); NOP`) used when a depth-only draw
+/// has `SQ_PROGRAM_CNTL.PS_EXPORT_MODE == 0` (`SetPixelShader(NULL)`), preventing a stale
+/// previous pixel shader's `KILL` instructions from discarding depth/stencil fragments.
+pub const NULL_PIXEL_SHADER: [u32; 3] = [0x0000_0000, 0x0000_2000, 0x0000_0000];
 /// Vertex buffers (fetch constants) one shader may use
 pub const VERTEX_SLOTS: usize = 8;
 /// Memory export (eA = export 32, eM0-eM4 = exports 33-37, after ALLOC Memory): a vertex
-/// shader that exports to memory writes records of `MEMEXPORT_RECORD_WORDS` words (eA's four
-/// words, then the four data words, as bits) into the upload buffer from the word offset in
-/// push-constant slot `MEMEXPORT_SLOT`, record (vertex × `MEMEXPORT_DATA` + n) for eMn; the
-/// renderer writes them into memory after the draw (`Translated::memexport`)
+/// shader that exports to memory writes records of `MEMEXPORT_RECORD_WORDS` words (eA's x, y
+/// and z as they were at that write, n of eMn in place of eA.w, then the four data words, as
+/// bits; eMn goes to element index + n) into the upload buffer
+/// from the word offset in push-constant slot `MEMEXPORT_SLOT`: record (vertex × records per
+/// vertex + k) for the shader's k-th eM write in program order (`Translated::memexport_records`).
+/// A shader may set eA again and write eM0-eM3 once more (Gears of War 3's GPU memory copy:
+/// two groups of four 8-byte elements a vertex); numbered by eM index the second group took
+/// the first one's records and half of every copy was lost. The renderer writes the records
+/// into memory after the draw (`Translated::memexport`)
 pub const MEMEXPORT_SLOT: usize = VERTEX_SLOTS - 1;
 pub const MEMEXPORT_RECORD_WORDS: u32 = 8;
+/// eM exports there are (eM0-eM4)
 pub const MEMEXPORT_DATA: u32 = 5;
+/// eM writes one vertex shader may make (in program order, after unrolling)
+pub const MEMEXPORT_RECORDS_MAX: u32 = 64;
 const EXPORT_ADDRESS: u32 = 32;
 const EXPORT_DATA_FIRST: u32 = 33;
 pub const PUSH_BYTES: u32 = 80;
+/// Byte offset in push constants of the draw's clip flags (member 4's last word, after the
+/// interpreter's program entries and the round mode): `CLIP_UNBIASED_Z`
+pub const CLIP_FLAGS_PUSH_OFFSET: usize = PUSH_BYTES as usize + 12;
+/// Clip flag: depth clipped by the clip distances, on the depth before polygon offset (the
+/// draw has depth clamping on instead of the built-in depth clipping). Xenos clips first and
+/// offsets the depth of what is left (PA_SU_POLY_OFFSET_*, after the clipper in the setup
+/// unit), clamping the result: Gears of War 3's depth downsampling rectangle lies on the far
+/// plane with an offset of 6e-5; offset in the vertex shader it was clipped away whole, the
+/// half-size depth stayed old and occlusion queries hid the rooms behind it
+pub const CLIP_UNBIASED_Z: u32 = 1;
+/// Vertex shaders write the two depth clip distances (`CLIP_UNBIASED_Z`): set once from the
+/// device (shaderClipDistance and depthClamp) before any shader is translated
+pub static UNBIASED_Z_CLIP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 /// Byte offset in push constants of the unshifted Xenos viewport (`vport`, member 5) and
 /// `PA_SU_VTX_CNTL` subpixel quantization parameters (`su_vtx`, member 6).
 pub const VPORT_PUSH_OFFSET: usize = 96;
@@ -247,6 +275,10 @@ pub struct Translated {
     pub position_format: u32,
     /// Whether that fetch's integer components are signed (rectangle completion)
     pub position_signed: bool,
+    /// Whether that fetch's index is one the shader computed, not the vertex index itself: the
+    /// draw's vertices then say nothing about which buffer elements it reads (Gears of War 3's
+    /// quads fetch at C252.x + index × C253.x)
+    pub position_index_computed: bool,
     /// Texture fetch constant numbers, in binding order
     pub textures: Vec<u32>,
     /// Bitmask of texture fetch constants (`0..32`) sampled by this shader
@@ -266,6 +298,8 @@ pub struct Translated {
     pub constant_runs: Vec<(u32, u32)>,
     /// VS: exports to memory (`MEMEXPORT_SLOT`)
     pub memexport: bool,
+    /// VS: memory export records each vertex writes (its eM writes, `MEMEXPORT_SLOT`)
+    pub memexport_records: u32,
     /// VS: a hardware tessellated patch's evaluation stage (`PATCH_HARDWARE`)
     pub tessellated: bool,
     /// What the translation leaves out or approximates (instructions, instruction fields), for
@@ -318,6 +352,12 @@ pub struct ControlConstants {
     /// (SQ_PROGRAM_CNTL PARAM_GEN, register SQ_CONTEXT_MISC PARAM_GEN_POS) plus 1, 0 for none;
     /// `PARAM_GEN_OPENGL_CENTER` when pixel centres are OpenGL's (`param_gen_value`)
     pub param_gen: u32,
+    /// Pixel shaders: the depth they export (export 61) is the pixel's depth, as SQ_PROGRAM_CNTL
+    /// PS_EXPORT_MODE bit 0 says; without it the rasterized depth stays and the export goes
+    /// nowhere. Gears of War 3 draws its occlusion query boxes with its depth downsampling
+    /// pixel shader and mode 0: given the shader's depth (the scene's own) instead of the
+    /// boxes', visible objects counted no samples and were not drawn
+    pub depth_export: bool,
 }
 
 /// `ControlConstants::param_gen`: pixel centres at +0.5 (PA_SU_VTX_CNTL PIX_CENTER 1)
@@ -626,6 +666,7 @@ pub fn translate(
     builder.unorm_targets = control.unorm_targets;
     builder.patch = control.patch;
     builder.param_gen = control.param_gen;
+    builder.depth_export = control.depth_export;
     if !cfs.iter().any(|clause| clause.opcode().is_end()) {
         return Err("no EXEC_END".into());
     }
@@ -1103,6 +1144,11 @@ struct Builder {
     /// Debugging (`FREY_PS_SHOW_AT`): the shown register as it was after that instruction
     show_snapshot: Id,
     show_snapshot_taken: bool,
+    /// Its export 61 is the pixel's depth (`ControlConstants::depth_export`)
+    depth_export: bool,
+    /// It writes export 61 while that is not the depth: the write goes to the point size's
+    /// register, declared for it, and nowhere else
+    depth_export_dropped: bool,
     /// The fragment depth output (FragDepth), made when the pixel shader exports depth
     frag_depth: Option<Id>,
     constants: Id,
@@ -1115,6 +1161,10 @@ struct Builder {
     memexport_address: Id,
     /// A memory export was written
     memexport: bool,
+    /// eM writes so far (the next one's record number within its vertex)
+    memexport_records: u32,
+    /// The records each vertex writes, a constant defined at `finish` (0 until needed)
+    memexport_per_vertex: Id,
     push: Id,
     /// The PointSize output (vertex shaders)
     point_size: Id,
@@ -1126,6 +1176,8 @@ struct Builder {
     /// Outputs by location: VS interpolants, PS colors (declared lazily on first write)
     outputs: Vec<Option<Id>>,
     position: Id,
+    /// VS: gl_ClipDistance[2], the depth clip planes before polygon offset (`CLIP_UNBIASED_Z`)
+    clip_distance: Option<Id>,
     /// PS inputs: (location, variable)
     inputs: Vec<(u32, Id)>,
     interface: Vec<Id>,
@@ -1140,6 +1192,7 @@ struct Builder {
     position_fetch: Option<(usize, u32)>,
     position_format: u32,
     position_signed: bool,
+    position_index_computed: bool,
     last_fetch: Option<(u32, u32)>,
     interpolants_written: u32,
     colors_written: u32,
@@ -1270,6 +1323,8 @@ impl Builder {
             show_snapshot,
             show_snapshot_taken: false,
             frag_depth: None,
+            depth_export: false,
+            depth_export_dropped: false,
             constants,
             vertices: 0,
             vertex_cache: 0,
@@ -1280,6 +1335,7 @@ impl Builder {
             patch_cell: 0,
             outputs: Vec::new(),
             position: 0,
+            clip_distance: None,
             inputs: Vec::new(),
             // SPIR-V 1.0: the entry point lists inputs and outputs only
             interface: Vec::new(),
@@ -1290,6 +1346,8 @@ impl Builder {
             notes: Vec::new(),
             memexport_address: 0,
             memexport: false,
+            memexport_records: 0,
+            memexport_per_vertex: 0,
             vertex_slots: Vec::new(),
             vertex_words: Vec::new(),
             index_written: false,
@@ -1297,6 +1355,7 @@ impl Builder {
             position_fetch: None,
             position_format: 0,
             position_signed: false,
+            position_index_computed: false,
             last_fetch: None,
             interpolants_written: 0,
             colors_written: 0,
@@ -1425,6 +1484,19 @@ impl Builder {
                         .decorate(self.position, value::DECORATION_OFFSET, &[0]);
                 }
                 self.interface.push(self.position);
+                if UNBIASED_Z_CLIP.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.m.enable_clip_distance();
+                    let array = self.m.array(self.float, 2);
+                    let array_output = self.m.pointer(value::STORAGE_OUTPUT, array);
+                    let distances = self.m.global(array_output, value::STORAGE_OUTPUT);
+                    self.m.decorate(
+                        distances,
+                        value::DECORATION_BUILT_IN,
+                        &[value::BUILT_IN_CLIP_DISTANCE],
+                    );
+                    self.interface.push(distances);
+                    self.clip_distance = Some(distances);
+                }
                 let tessellated = self.tessellated();
                 if tessellated {
                     // Triangles only: the point size goes to a private variable (an output
@@ -1764,18 +1836,23 @@ impl Builder {
         }
         let (vec4, uint, boolean) = (self.vec4, self.uint, self.boolean);
         let pointer = self.m.pointer(value::STORAGE_UNIFORM, vec4);
-        let (zero_i, index) = (
+        let (zero_i, index, bias_index) = (
             self.m.int_constant(0),
             self.m.int_constant(PIXEL_ALPHA_TEST_VECTOR as i32),
+            self.m.int_constant(PIXEL_COLOR_BIAS_VECTOR as i32),
         );
         let constants = self.constants;
         let element = self.compute(op::ACCESS_CHAIN, pointer, &[constants, zero_i, index]);
         let test = self.compute(op::LOAD, vec4, &[element]);
+        let bias_element =
+            self.compute(op::ACCESS_CHAIN, pointer, &[constants, zero_i, bias_index]);
+        let biases = self.compute(op::LOAD, vec4, &[bias_element]);
         let float10_f = self.component(test, 2);
         let unorm_f = self.component(test, 3);
         let float10_mask = self.compute(op::CONVERT_F_TO_U, uint, &[float10_f]);
         let unorm_mask = self.compute(op::CONVERT_F_TO_U, uint, &[unorm_f]);
         let uint_zero = self.m.uint_constant(0);
+        let one = self.fconst(1.0);
         let low = self.vconst([0.0; 4]);
         let high_float10 = self.vconst([FLOAT10_MAX, FLOAT10_MAX, FLOAT10_MAX, 1.0]);
         let high_unorm = self.vconst([1.0; 4]);
@@ -1786,7 +1863,11 @@ impl Builder {
             let Some(output) = self.outputs[target as usize] else {
                 continue;
             };
-            let color = self.compute(op::LOAD, vec4, &[output]);
+            let raw = self.compute(op::LOAD, vec4, &[output]);
+            // RB_COLOR_INFO.COLOR_EXP_BIAS scales RGB by 2^bias on EDRAM write, leaving alpha unchanged.
+            let bias = self.component(biases, target);
+            let scale_vec = self.compute(op::COMPOSITE_CONSTRUCT, vec4, &[bias, bias, bias, one]);
+            let color = self.compute(op::F_MUL, vec4, &[raw, scale_vec]);
             let bit = self.m.uint_constant(1u32 << target);
             let f10_bits = self.compute(op::BITWISE_AND, uint, &[float10_mask, bit]);
             let is_float10 = self.compute(op::I_NOT_EQUAL, boolean, &[f10_bits, uint_zero]);
@@ -2398,7 +2479,7 @@ impl Builder {
         }
         self.memexport = true;
         let (int, uint) = (self.int, self.uint);
-        // Record (vertex × MEMEXPORT_DATA + n) from the slot's word offset
+        // Record (vertex × records per vertex + k, the k-th eM write) from the slot's word offset
         let pointer = self.m.pointer(value::STORAGE_PUSH_CONSTANT, uint);
         let (member, row, column) = (
             self.m.int_constant(2),
@@ -2410,9 +2491,18 @@ impl Builder {
         let base = self.compute(op::LOAD, uint, &[base_pointer]);
         let vertex = self.compute(op::LOAD, int, &[self.vertex_index]);
         let vertex = self.compute(op::BITCAST, uint, &[vertex]);
-        let per_vertex = self.m.uint_constant(MEMEXPORT_DATA);
+        if self.memexport_records >= MEMEXPORT_RECORDS_MAX {
+            return Err(format!(
+                "memory export of more than {MEMEXPORT_RECORDS_MAX} records a vertex"
+            ));
+        }
+        if self.memexport_per_vertex == 0 {
+            self.memexport_per_vertex = self.m.later_uint_constant();
+        }
+        let per_vertex = self.memexport_per_vertex;
         let record = self.compute(op::I_MUL, uint, &[vertex, per_vertex]);
-        let n = self.m.uint_constant(index - EXPORT_DATA_FIRST);
+        let n = self.m.uint_constant(self.memexport_records);
+        self.memexport_records += 1;
         let record = self.compute(op::I_ADD, uint, &[record, n]);
         let words = self.m.uint_constant(MEMEXPORT_RECORD_WORDS);
         let record = self.compute(op::I_MUL, uint, &[record, words]);
@@ -2424,6 +2514,9 @@ impl Builder {
         let element_pointer = self.m.pointer(value::STORAGE_UNIFORM, uint);
         let zero = self.m.int_constant(0);
         let vertices = self.vertices;
+        // eMn writes element n after eA's index: n goes in the record in place of eA.w (the
+        // count, which the renderer does not use)
+        let element_number = self.m.uint_constant(index - EXPORT_DATA_FIRST);
         for k in 0..8u32 {
             // As uint: extracted as float the module was invalid (MoltenVK took it, a stricter
             // driver need not)
@@ -2432,7 +2525,11 @@ impl Builder {
             } else {
                 (data_bits, k - 4)
             };
-            let word = self.compute(op::COMPOSITE_EXTRACT, uint, &[vector, element]);
+            let word = if k == 3 {
+                element_number
+            } else {
+                self.compute(op::COMPOSITE_EXTRACT, uint, &[vector, element])
+            };
             let offset = self.m.uint_constant(k);
             let at = self.compute(op::I_ADD, uint, &[first, offset]);
             let element = self.compute(op::ACCESS_CHAIN, element_pointer, &[vertices, zero, at]);
@@ -2478,6 +2575,11 @@ impl Builder {
                 Ok(self.output_variable(n))
             }
             // Kept in the point size's register (unused by pixel shaders) until the epilogue
+            // Without PS_EXPORT_MODE's depth bit the export goes nowhere (`depth_export`)
+            (Stage::Pixel, EXPORT_DEPTH) if !self.depth_export => {
+                self.depth_export_dropped = true;
+                Ok(self.raw_point_size)
+            }
             (Stage::Pixel, EXPORT_DEPTH) => {
                 if self.frag_depth.is_none() {
                     let float_output = self.m.pointer(value::STORAGE_OUTPUT, self.float);
@@ -3341,16 +3443,17 @@ impl Builder {
                     .unwrap_or(1),
             };
             let used = stride.max(fetch.vertex_offset() + format_words);
-            if self.position_fetch.is_none() && fetch.vertex_format() != format::K_8_8_8_8 {
-                self.position_fetch = Some((slot, fetch.vertex_offset()));
-                self.position_format = fetch.vertex_format();
-                self.position_signed = fetch.vertex_signed();
-            }
             // An index the shader computed (Fable II's roofs add C20.x to the vertex index to read
             // their vertex colours) reaches past the draw's highest index: the whole buffer
             let computed = fetch.source_register() != 0
                 || fetch.vertex_source_swizzle() != 0
                 || self.index_written;
+            if self.position_fetch.is_none() && fetch.vertex_format() != format::K_8_8_8_8 {
+                self.position_fetch = Some((slot, fetch.vertex_offset()));
+                self.position_format = fetch.vertex_format();
+                self.position_signed = fetch.vertex_signed();
+                self.position_index_computed = computed;
+            }
             let used = if computed { WHOLE_BUFFER } else { used };
             self.vertex_words[slot] = self.vertex_words[slot].max(used);
             let word_count = (format_words as usize).min(4);
@@ -3906,6 +4009,12 @@ impl Builder {
         // reads (FREY_PS_SHOW / FREY_VS_CAPTURE) before prologue prunes unused register zeros.
         self.epilogue();
         let epilogue = std::mem::take(&mut self.body);
+        // Every eM write is made now (the epilogue's position capture among them): the records
+        // each vertex writes are known
+        if self.memexport_per_vertex != 0 {
+            self.m
+                .define_uint_constant(self.memexport_per_vertex, self.memexport_records);
+        }
         self.prologue(zero, one);
         let prologue = std::mem::take(&mut self.body);
         let predicate = self.predicate;
@@ -3925,7 +4034,8 @@ impl Builder {
         let jump_loop_lanes = std::mem::take(&mut self.jump_loop_lanes);
         let has_loops = !loop_counters.is_empty() || !jump_loop_lanes.is_empty();
         let needs_raw_position = self.stage == Stage::Vertex;
-        let needs_raw_point_size = self.writes_point_size || self.frag_depth.is_some();
+        let needs_raw_point_size =
+            self.writes_point_size || self.frag_depth.is_some() || self.depth_export_dropped;
         let needs_show_snapshot = self.show_snapshot_taken;
         let mut m = self.m;
         m.code(
@@ -4007,9 +4117,11 @@ impl Builder {
             position_fetch: self.position_fetch,
             position_format: self.position_format,
             position_signed: self.position_signed,
+            position_index_computed: self.position_index_computed,
             textures: self.samplers.iter().map(|s| s.0).collect(),
             texture_mask,
             memexport: self.memexport,
+            memexport_records: self.memexport_records,
             tessellated,
             interpolants: self.interpolants_written,
             colors: self.colors_written,
@@ -4717,7 +4829,26 @@ impl Builder {
         let offset = self.compute(op::LOAD, vec4, &[offset_pointer]);
         let offset = self.component(offset, 1);
         let moved = self.compute(op::F_MUL, float, &[offset, w]);
+        let unbiased_z = clip[2];
         clip[2] = self.compute(op::F_ADD, float, &[clip[2], moved]);
+        // The depth clip planes on the depth before the offset (D3D clip space, 0 <= z <= w)
+        // when the draw asks (`CLIP_UNBIASED_Z`); else 1, clipping nothing
+        if let Some(distances) = self.clip_distance {
+            let flags = self.compute(op::COMPOSITE_EXTRACT, uint, &[prog, 3]);
+            let bit = self.m.uint_constant(CLIP_UNBIASED_Z);
+            let masked = self.compute(op::BITWISE_AND, uint, &[flags, bit]);
+            let uint_zero = self.m.uint_constant(0);
+            let on = self.compute(op::I_NOT_EQUAL, boolean, &[masked, uint_zero]);
+            let one = self.fconst(1.0);
+            let far = self.compute(op::F_SUB, float, &[w, unbiased_z]);
+            let float_output = self.m.pointer(value::STORAGE_OUTPUT, float);
+            for (index, distance) in [unbiased_z, far].into_iter().enumerate() {
+                let value = self.compute(op::SELECT, float, &[on, distance, one]);
+                let index = self.m.int_constant(index as i32);
+                let element = self.compute(op::ACCESS_CHAIN, float_output, &[distances, index]);
+                self.code(op::STORE, &[element, value]);
+            }
+        }
         clip.push(w);
         let position = self.compute(op::COMPOSITE_CONSTRUCT, vec4, &clip);
         self.code(op::STORE, &[self.position, position]);
@@ -4973,6 +5104,27 @@ mod tests {
                 .unwrap()
                 .tessellated
         );
+    }
+
+    #[test]
+    fn null_pixel_shader_is_empty_and_has_no_kill() {
+        let translated = translate(
+            &NULL_PIXEL_SHADER,
+            Stage::Pixel,
+            0,
+            0,
+            0,
+            &ControlConstants::default(),
+        )
+        .unwrap();
+        validate(&translated.spirv);
+        assert!(translated.textures.is_empty());
+        assert_eq!(translated.colors, 0);
+        assert_eq!(translated.constants, 0);
+        assert!(!translated
+            .spirv
+            .iter()
+            .any(|&w| (w & 0xFFFF) == u32::from(op::KILL)));
     }
 
     #[test]

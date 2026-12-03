@@ -439,26 +439,30 @@ fn cache_registers(fastmem: bool) -> &'static [Reg] {
 /// The cache's name for CR (a 32-bit register held like a GPR: compares change one field of
 /// it and branches test a bit, both in a register instead of loading and storing CR)
 const CR_GUEST: usize = 32;
+/// The cache's name for CTR (a 64-bit register held like a GPR: counted loops decrement and
+/// test it in a host register instead of loading and storing CTR every iteration)
+const CTR_GUEST: usize = 33;
 
-/// The state store of a cached register (`Cached::guest`: a GPR, or CR in 32 bits)
+/// The state store of a cached register (`Cached::guest`: a GPR, CTR, or CR in 32 bits)
 fn cache_store(host: Reg, guest: usize) -> u32 {
-    if guest == CR_GUEST {
-        arm64::str_w(host, host::STATE, cr())
-    } else {
-        arm64::str_x(host, host::STATE, gpr(guest))
+    match guest {
+        CR_GUEST => arm64::str_w(host, host::STATE, cr()),
+        CTR_GUEST => arm64::str_x(host, host::STATE, ctr()),
+        _ => arm64::str_x(host, host::STATE, gpr(guest)),
     }
 }
 
 /// The state load of a cached register
 fn cache_load(host: Reg, guest: usize) -> u32 {
-    if guest == CR_GUEST {
-        arm64::ldr_w(host, host::STATE, cr())
-    } else {
-        arm64::ldr_x(host, host::STATE, gpr(guest))
+    match guest {
+        CR_GUEST => arm64::ldr_w(host, host::STATE, cr()),
+        CTR_GUEST => arm64::ldr_x(host, host::STATE, ctr()),
+        _ => arm64::ldr_x(host, host::STATE, gpr(guest)),
     }
 }
 
-/// A guest GPR held in a host register (`CACHE_REGISTERS`); `dirty`: newer than the state
+/// A guest register (a GPR, CR or CTR: `Cached::guest`) held in a host register
+/// (`CACHE_REGISTERS`); `dirty`: newer than the state
 #[derive(Clone, Copy, Debug)]
 struct Cached {
     host: Reg,
@@ -644,8 +648,9 @@ pub fn translate(
     .0
 }
 
-/// The registers bound at a loop's head: the ones its instructions use most, at least twice,
-/// one per cache register (r1 and r31 have their own)
+/// The registers bound at a loop's head: the ones its instructions use most, one per cache
+/// register (r1 and r31 have their own). One use an iteration is enough: unbound, a register
+/// read in the loop is loaded from the state every time round, and CTR is one (`bdnz`)
 fn loop_registers(head: &LoopHead, uses: &[(u32, usize)], fastmem: bool) -> Vec<(Reg, usize)> {
     let mut counts: Vec<(usize, u32)> = Vec::new();
     for &(pc, register) in uses {
@@ -662,7 +667,6 @@ fn loop_registers(head: &LoopHead, uses: &[(u32, usize)], fastmem: bool) -> Vec<
     counts.sort_by_key(|&(register, count)| (std::cmp::Reverse(count), register));
     counts
         .iter()
-        .filter(|(_, count)| *count >= 2)
         .zip(cache_registers(fastmem).iter().copied())
         .map(|(&(register, _), host)| (host, register))
         .collect()
@@ -1063,20 +1067,40 @@ impl Emitter<'_> {
             }
             return;
         }
-        if self.in_stub || !CACHE_GPRS.with(|on| *on) {
+        if !self.caching() {
             self.emit(arm64::str_x(s, host::STATE, gpr(register)));
             return;
         }
-        let host = match self.cached(register) {
-            Some(host) => host,
-            None => self.allocate_cached(register),
-        };
+        let host = self.cached_for_write(register, false);
         if host != s {
             self.emit(arm64::mov(host, s));
         }
-        if let Some(c) = self.cache.iter_mut().find(|c| c.guest == register) {
+    }
+
+    /// Whether guest registers are held in cache registers here (not in stubs, which run
+    /// with the fast path's cache written back)
+    fn caching(&self) -> bool {
+        !self.in_stub && CACHE_GPRS.with(|on| *on)
+    }
+
+    /// The cache register of `guest` (a GPR, CR or CTR) for an instruction that writes it:
+    /// taken now when it has none, and newer than the state from here on. `keep`: the
+    /// instruction changes the value it has, so a register taken now is loaded first.
+    fn cached_for_write(&mut self, guest: usize, keep: bool) -> Reg {
+        let host = match self.cached(guest) {
+            Some(host) => host,
+            None => {
+                let host = self.allocate_cached(guest);
+                if keep {
+                    self.emit(cache_load(host, guest));
+                }
+                host
+            }
+        };
+        if let Some(c) = self.cache.iter_mut().find(|c| c.guest == guest) {
             c.dirty = true;
         }
+        host
     }
 
     /// A guest GPR as an operand: the host register holding it (r1, r31, a cached one), else
@@ -1314,24 +1338,14 @@ impl Emitter<'_> {
     /// Writes CR field `field` from the 4-bit value in `value` (clobbers D).
     fn set_cr_field(&mut self, field: u32, value: Reg) {
         use host::*;
-        if self.in_stub || !CACHE_GPRS.with(|on| *on) {
+        if !self.caching() {
             self.emit(arm64::ldr_w(D, STATE, cr()));
             self.emit(arm64::bfi(false, D, value, (7 - field) * 4, 4));
             self.emit(arm64::str_w(D, STATE, cr()));
             return;
         }
-        let r = match self.cached(CR_GUEST) {
-            Some(r) => r,
-            None => {
-                let r = self.allocate_cached(CR_GUEST);
-                self.emit(arm64::ldr_w(r, STATE, cr()));
-                r
-            }
-        };
+        let r = self.cached_for_write(CR_GUEST, true);
         self.emit(arm64::bfi(false, r, value, (7 - field) * 4, 4));
-        if let Some(c) = self.cache.iter_mut().find(|c| c.guest == CR_GUEST) {
-            c.dirty = true;
-        }
     }
 
     /// CR into `d` (from its cache register when it has one)
@@ -1350,6 +1364,44 @@ impl Emitter<'_> {
                 self.emit(cache_store(c.host, c.guest));
             }
         }
+    }
+
+    /// CTR into `d` (from its cache register when it has one)
+    fn load_ctr(&mut self, d: Reg) {
+        match self.cached(CTR_GUEST) {
+            Some(r) => {
+                if d != r {
+                    self.emit(arm64::mov(d, r));
+                }
+            }
+            None => self.emit(arm64::ldr_x(d, host::STATE, ctr())),
+        }
+    }
+
+    /// CTR = `s`
+    fn store_ctr(&mut self, s: Reg) {
+        if !self.caching() {
+            self.emit(arm64::str_x(s, host::STATE, ctr()));
+            return;
+        }
+        let r = self.cached_for_write(CTR_GUEST, false);
+        if r != s {
+            self.emit(arm64::mov(r, s));
+        }
+    }
+
+    /// Counts CTR down by one; the new value is in the register returned (CTR's cache
+    /// register, else `scratch`)
+    fn decrement_ctr(&mut self, scratch: Reg) -> Reg {
+        if !self.caching() {
+            self.emit(arm64::ldr_x(scratch, host::STATE, ctr()));
+            self.emit(arm64::sub_imm(true, scratch, scratch, 1));
+            self.emit(arm64::str_x(scratch, host::STATE, ctr()));
+            return scratch;
+        }
+        let r = self.cached_for_write(CTR_GUEST, true);
+        self.emit(arm64::sub_imm(true, r, r, 1));
+        r
     }
 
     /// The CR field of the flags of a compare just made: LT/GT/EQ by `signed` order, SO
@@ -2001,14 +2053,21 @@ impl Emitter<'_> {
                 self.commit(d, rt(word));
             }
             "mfspr" if matches!(spr(word), SPR_LR | SPR_CTR) => {
-                let offset = if spr(word) == SPR_LR { lr() } else { ctr() };
-                self.emit(arm64::ldr_x(A, STATE, offset));
+                if spr(word) == SPR_LR {
+                    self.emit(arm64::ldr_x(A, STATE, lr()));
+                } else {
+                    self.load_ctr(A);
+                }
                 self.store_gpr(A, rt(word));
             }
             "mtspr" if matches!(spr(word), SPR_LR | SPR_CTR) => {
-                let offset = if spr(word) == SPR_LR { lr() } else { ctr() };
-                self.load_gpr(A, rt(word));
-                self.emit(arm64::str_x(A, STATE, offset));
+                if spr(word) == SPR_LR {
+                    self.load_gpr(A, rt(word));
+                    self.emit(arm64::str_x(A, STATE, lr()));
+                } else {
+                    let s = self.src(rt(word), A);
+                    self.store_ctr(s);
+                }
             }
             "b" => {
                 let displacement = li(word) as u32;
@@ -2068,9 +2127,10 @@ impl Emitter<'_> {
         let test_condition = bo & BO_IGNORE_CONDITION == 0;
         match (decrement, test_condition) {
             (true, false) => {
-                self.emit(arm64::ldr_x(C, STATE, ctr()));
-                self.emit(arm64::sub_imm(true, C, C, 1));
-                self.emit(arm64::str_x(C, STATE, ctr()));
+                let r = self.decrement_ctr(C);
+                if r != C {
+                    self.emit(arm64::mov(C, r));
+                }
                 // 32-bit mode: the low word is tested
                 bo & BO_CTR_ZERO == 0
             }
@@ -2090,10 +2150,8 @@ impl Emitter<'_> {
                 true
             }
             (true, true) => {
-                self.emit(arm64::ldr_x(A, STATE, ctr()));
-                self.emit(arm64::sub_imm(true, A, A, 1));
-                self.emit(arm64::str_x(A, STATE, ctr()));
-                self.emit(arm64::cmp_imm(false, A, 0));
+                let r = self.decrement_ctr(A);
+                self.emit(arm64::cmp_imm(false, r, 0));
                 let when = if bo & BO_CTR_ZERO != 0 {
                     cond::EQ
                 } else {
@@ -2202,8 +2260,11 @@ impl Emitter<'_> {
                 self.asm.load_constant(false, E, target as u64);
             }
             _ => {
-                let offset = if mnemonic == "bclr" { lr() } else { ctr() };
-                self.emit(arm64::ldr_x(E, STATE, offset));
+                if mnemonic == "bclr" {
+                    self.emit(arm64::ldr_x(E, STATE, lr()));
+                } else {
+                    self.load_ctr(E);
+                }
                 self.emit(arm64::lsr(false, E, E, 2));
                 self.emit(arm64::lsl(false, E, E, 2));
             }
@@ -2212,11 +2273,9 @@ impl Emitter<'_> {
         let decrement = bo & BO_KEEP_CTR == 0 && mnemonic != "bcctr";
         let test_condition = bo & BO_IGNORE_CONDITION == 0;
         if decrement {
-            self.emit(arm64::ldr_x(A, STATE, ctr()));
-            self.emit(arm64::sub_imm(true, A, A, 1));
-            self.emit(arm64::str_x(A, STATE, ctr()));
+            let r = self.decrement_ctr(A);
             // 32-bit mode: the low word is tested
-            self.emit(arm64::cmp_imm(false, A, 0));
+            self.emit(arm64::cmp_imm(false, r, 0));
             let when = if bo & BO_CTR_ZERO != 0 {
                 cond::EQ
             } else {

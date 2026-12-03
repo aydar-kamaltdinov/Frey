@@ -114,6 +114,11 @@ impl GameDump {
         }
     }
 
+    /// The languages of the game (`languages`), read from its executable
+    pub fn languages(&self) -> Result<Vec<(u32, String)>> {
+        languages(self.open_volume()?.open(EXECUTABLE)?.as_ref())
+    }
+
     pub fn metadata(&self) -> Result<GameMetadata> {
         let mut metadata = match self.format {
             DumpFormat::GamesOnDemand | DumpFormat::Package(_) => {
@@ -207,6 +212,26 @@ pub fn executable_metadata(executable: &dyn ReadAt) -> Result<GameMetadata> {
     Ok(metadata)
 }
 
+/// The languages a game's title resource has string tables for, each with the title's name
+/// in it (empty when the table has none): (XC_LANGUAGE id, name), in id order
+pub fn languages(executable: &dyn ReadAt) -> Result<Vec<(u32, String)>> {
+    let xex = Xex::read(executable)?;
+    let title_id = xex.execution_info()?.unwrap_or_default().title_id;
+    let wanted = format!("{title_id:08X}");
+    let resource = xex
+        .resources()?
+        .into_iter()
+        .find(|resource| resource.name.eq_ignore_ascii_case(&wanted))
+        .ok_or_else(|| Error::NotFound(format!("title resource {wanted}")))?;
+    let image = xex.decode_image()?;
+    let data = resources::bytes(&resource, &image.data, xex.image_base()?)?;
+    let xdbf = Xdbf::parse(data)?;
+    xdbf.languages()
+        .into_iter()
+        .map(|language| Ok((language, xdbf.title_name_in(language)?.unwrap_or_default())))
+        .collect()
+}
+
 fn title_resource(xex: &Xex, title_id: u32) -> Result<(String, Vec<u8>)> {
     let wanted = format!("{title_id:08X}");
     let resource = xex
@@ -258,4 +283,21 @@ pub fn open(path: &Path) -> Result<Option<GameDump>> {
         format,
         path: path.to_path_buf(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    /// A real dump (env FREY_TEST_GAME=<path>): its languages with the title in each, to see
+    /// which XC_LANGUAGE id holds which language
+    #[test]
+    #[ignore = "needs a game dump on the host"]
+    fn real_game_languages() {
+        let path = std::env::var("FREY_TEST_GAME").expect("FREY_TEST_GAME=<dump path>");
+        let dump = super::open(std::path::Path::new(&path)).unwrap().unwrap();
+        let languages = dump.languages().unwrap();
+        for (language, name) in &languages {
+            eprintln!("language {language}: {name}");
+        }
+        assert!(!languages.is_empty());
+    }
 }

@@ -46,6 +46,10 @@ pub struct OpenFile {
     pub enumeration: usize,
     /// The name mask of the directory enumeration, from its first NtQueryDirectoryFile
     pub enumeration_mask: Option<Vec<u8>>,
+    /// Cached directory listing for the current enumeration (avoids O(N^2) re-reads)
+    pub enumeration_entries: Option<Vec<Entry>>,
+    /// Entries the current listing returned so far (for its log line at the end)
+    pub enumeration_returned: usize,
 }
 
 #[derive(Default)]
@@ -100,6 +104,11 @@ impl FileLog {
 
     pub fn len(&self) -> usize {
         self.lines.len()
+    }
+
+    /// Lines pushed since the start, the dropped ones included
+    pub fn total(&self) -> u64 {
+        self.dropped + self.lines.len() as u64
     }
 
     pub fn is_empty(&self) -> bool {

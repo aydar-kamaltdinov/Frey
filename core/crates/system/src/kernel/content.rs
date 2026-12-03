@@ -10,11 +10,15 @@
 //! the title first asks for its content, and a changed package is written back when the title
 //! closes or flushes it (and when the session ends); without it they live for the run only,
 //! so scripted runs start with no saves.
+//!
+//! DLC of the title (`dlc`) belongs to no profile: every user's enumeration lists it, and
+//! XamContentCreate mounts it read-only.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use super::dlc::{Dlc, CONTENT_TYPE_MARKETPLACE};
 use super::user_storage::{Storage, StoredPackage};
 
 use frey_formats::storage::ReadAt;
@@ -280,6 +284,8 @@ pub struct Content {
     /// Content enumerations by their object's address: the items not yet returned (content
     /// type, file name, display name) and how many one XamEnumerate returns at most
     pub enumerations: BTreeMap<u32, (Vec<(u32, String, Vec<u16>)>, u32)>,
+    /// The title's DLC packages (`kernel::dlc`), read-only
+    pub dlc: Vec<Dlc>,
 }
 
 impl Content {
@@ -423,11 +429,28 @@ impl Content {
         true
     }
 
-    /// `owner`'s packages of `content_type` (every type for 0), in name order: (content type,
-    /// file name, display name), for enumerations
+    /// The DLC package named `name` (any case), if the title has one
+    pub fn dlc(&self, name: &str) -> Option<&Dlc> {
+        self.dlc
+            .iter()
+            .find(|dlc| dlc.file_name.eq_ignore_ascii_case(name))
+    }
+
+    /// `owner`'s packages of `content_type` (every type for 0), in name order, then the title's
+    /// DLC (every owner's) when that type is asked for: (content type, file name, display name),
+    /// for enumerations
     pub fn list(&mut self, owner: u64, content_type: u32) -> Vec<(u32, String, Vec<u16>)> {
         self.load(owner);
-        self.packages
+        let wants_dlc = content_type == 0 || content_type == CONTENT_TYPE_MARKETPLACE;
+        let dlc = self.dlc.iter().filter(|_| wants_dlc).map(|dlc| {
+            (
+                CONTENT_TYPE_MARKETPLACE,
+                dlc.file_name.clone(),
+                dlc.display_name.clone(),
+            )
+        });
+        let saved: Vec<_> = self
+            .packages
             .iter()
             .filter(|((key_owner, key_type, _), _)| {
                 *key_owner == owner && (content_type == 0 || *key_type == content_type)
@@ -439,7 +462,8 @@ impl Content {
                     package.display_name.clone(),
                 )
             })
-            .collect()
+            .collect();
+        saved.into_iter().chain(dlc).collect()
     }
 
     /// Failures to store packages since the last call
@@ -522,6 +546,25 @@ mod tests {
         assert!(!content.delete(0, 1, "Save01"));
         assert!(content.delete(PLAYER, 1, "save01"));
         assert!(content.list(PLAYER, 1).is_empty());
+    }
+
+    #[test]
+    fn dlc_is_listed_for_every_user_with_its_type() {
+        let mut content = Content::default();
+        content.create(PLAYER, 1, "Save01", Vec::new());
+        content.dlc.push(Dlc {
+            file_name: "Map Pack".into(),
+            display_name: "Карты".encode_utf16().collect(),
+            license_mask: 1,
+            volume: Arc::new(ContentVolume::default()),
+        });
+        let every = content.list(PLAYER, 0);
+        assert_eq!(every.len(), 2);
+        assert_eq!(every[1].0, CONTENT_TYPE_MARKETPLACE);
+        assert_eq!(content.list(0, CONTENT_TYPE_MARKETPLACE).len(), 1);
+        assert!(content.list(PLAYER, 1).iter().all(|item| item.0 == 1));
+        assert!(content.dlc("map pack").is_some());
+        assert!(!content.delete(PLAYER, CONTENT_TYPE_MARKETPLACE, "Map Pack"));
     }
 
     #[test]

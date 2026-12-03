@@ -20,7 +20,10 @@ pub struct Exports {
 impl Exports {
     pub fn address(&self, ordinal: u32) -> Option<u32> {
         let index = ordinal.checked_sub(self.first_ordinal)? as usize;
-        self.addresses.get(index).copied().filter(|&address| address != 0)
+        self.addresses
+            .get(index)
+            .copied()
+            .filter(|&address| address != 0)
     }
 }
 
@@ -40,12 +43,17 @@ pub fn parse(image: &[u8], image_base: u32, table_address: u32) -> Result<Export
         return Err(Error::malformed(format!("{count} exports")));
     }
     let addresses = (0..count as usize)
-        .map(|index| Ok(match word(EXPORT_OFFSETS + index)? {
-            0 => 0,
-            offset => base.wrapping_add(offset),
-        }))
+        .map(|index| {
+            Ok(match word(EXPORT_OFFSETS + index)? {
+                0 => 0,
+                offset => base.wrapping_add(offset),
+            })
+        })
         .collect::<Result<_>>()?;
-    Ok(Exports { first_ordinal: word(EXPORT_FIRST_ORDINAL)?, addresses })
+    Ok(Exports {
+        first_ordinal: word(EXPORT_FIRST_ORDINAL)?,
+        addresses,
+    })
 }
 
 #[cfg(test)]
@@ -54,8 +62,26 @@ mod tests {
 
     #[test]
     fn ordinals_map_to_addresses() {
-        let words = [0x4800_0000, 0x0048_5645, 0x4800_0000, 0, 0, 0, 0, 0x1400, 0x8800, 2, 1, 0x5_0388, 0];
-        let image: Vec<u8> = [0u32; 4].iter().chain(&words).flat_map(|w| w.to_be_bytes()).collect();
+        let words = [
+            0x4800_0000,
+            0x0048_5645,
+            0x4800_0000,
+            0,
+            0,
+            0,
+            0,
+            0x1400,
+            0x8800,
+            2,
+            1,
+            0x5_0388,
+            0,
+        ];
+        let image: Vec<u8> = [0u32; 4]
+            .iter()
+            .chain(&words)
+            .flat_map(|w| w.to_be_bytes())
+            .collect();
         let exports = parse(&image, 0x8800_0000, 0x8800_0010).unwrap();
         assert_eq!(exports.address(1), Some(0x8805_0388));
         assert_eq!(exports.address(2), None);

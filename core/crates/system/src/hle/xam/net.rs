@@ -226,19 +226,27 @@ pub fn inet_addr(call: &mut Call) -> Result<Outcome, Failure> {
     no_network(call, "NetDll_inet_addr", INADDR_NONE)
 }
 
-/// XNet calls that set something up (register a key, translate addresses, connect, QoS)
+/// XNet calls that set something up (register a key, translate addresses, look up DNS names,
+/// connect, QoS lookups and statistics)
 /// → WSAENETDOWN
 pub fn xnet_refused(call: &mut Call) -> Result<Outcome, Failure> {
     no_network(
         call,
-        "NetDll_XNet (register, translate, connect, QoS)",
+        "NetDll_XNet (register, translate, DNS, connect, QoS)",
         WSAENETDOWN as u64,
     )
 }
 
-/// XNet calls that undo something (unregister a key or an address) → 0: nothing to undo
+/// XNet calls that undo something (unregister a key or an address, release a DNS lookup) → 0:
+/// nothing to undo
 pub fn xnet_undone(call: &mut Call) -> Result<Outcome, Failure> {
     no_network(call, "NetDll_XNet (unregister)", 0)
+}
+
+/// NetDll_XNetSetSystemLinkPort(caller, port) → 0: the port system link games talk on is
+/// recorded (Gears of War 3 sets 14000 at start); with no network nothing uses it
+pub fn xnet_set_system_link_port(call: &mut Call) -> Result<Outcome, Failure> {
+    no_network(call, "NetDll_XNetSetSystemLinkPort", 0)
 }
 
 /// NetDll_XNetGetConnectStatus(caller, address) → XNET_CONNECT_STATUS_LOST

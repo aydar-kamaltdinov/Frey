@@ -15,8 +15,9 @@ import java.util.concurrent.CancellationException
  * file contents (that is the core's job, see [LibraryRepository]):
  * - a directory holding `default.xex` is an extracted game — its subdirectories are its content;
  * - an `.iso` file is a disc image;
- * - any other file may be a CON/LIVE/PIRS package (Games on Demand header, XBLA); the core tells
- *   games from updates and DLC.
+ * - any other file may be a CON/LIVE/PIRS package (Games on Demand header, XBLA, DLC); the core
+ *   tells games and DLC from updates and saves. DLC goes with its game by title id, wherever it
+ *   lies in the directory (but not inside an extracted game's folder, which is not walked).
  *
  * `<header>.data` directories (GOD data files) and hidden entries are skipped.
  */

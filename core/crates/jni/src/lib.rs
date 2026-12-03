@@ -10,6 +10,7 @@
 //! on and closed from the app's one emulation thread; only `setSurface` comes from the UI
 //! thread, and it touches the display slot alone, never the running system.
 
+mod log_lines;
 mod record;
 mod session;
 #[cfg(target_os = "android")]
@@ -56,6 +57,13 @@ fn read(fd: jint, kind: jint) -> Result<Vec<u8>> {
                 return Ok(record::not_a_game());
             }
             let header = XContentHeader::read(storage.as_ref())?;
+            // A title update goes with its game as its DLC does (`kernel::title_update`)
+            if matches!(
+                header.kind,
+                xcontent::ContentKind::Marketplace | xcontent::ContentKind::TitleUpdate
+            ) {
+                return Ok(record::dlc(&header));
+            }
             if !header.kind.is_game() {
                 return Ok(record::not_a_game());
             }
@@ -193,6 +201,67 @@ pub extern "system" fn Java_dev_frey_emu_core_NativeCore_setProfileDirectory(
 ) {
     let path = optional_string(&mut env, &path);
     frey_system::kernel::user_storage::set_directory(path.map(std::path::PathBuf::from));
+}
+
+/// The DLC and title update packages sessions opened from now on have for their title
+/// (`kernel::dlc`, `kernel::title_update`): host paths one per line (the app's library found
+/// them for the game); null: env FREY_DLC
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_setDlcPaths(
+    mut env: JNIEnv,
+    _class: JClass,
+    paths: JString,
+) {
+    let paths = optional_string(&mut env, &paths).map(|text| {
+        text.lines()
+            .filter(|line| !line.is_empty())
+            .map(std::path::PathBuf::from)
+            .collect()
+    });
+    frey_system::kernel::dlc::set_paths(paths);
+}
+
+/// The console language sessions opened from now on report (XC_LANGUAGE id, 1-12; 0: the
+/// default, English)
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_setGameLanguage(
+    _env: JNIEnv,
+    _class: JClass,
+    language: jint,
+) {
+    let language = u32::try_from(language)
+        .ok()
+        .filter(|&language| language != 0);
+    frey_system::kernel::xconfig::set_language(language);
+}
+
+/// The languages the game at `path` (dump folder, disc image or package) has, as XC_LANGUAGE
+/// ids in order; throws IllegalArgumentException with the reason when they cannot be read
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_gameLanguages(
+    mut env: JNIEnv,
+    _class: JClass,
+    path: JString,
+) -> jni::sys::jintArray {
+    let path: String = env.get_string(&path).map(Into::into).unwrap_or_default();
+    let languages = game::open(std::path::Path::new(&path)).and_then(|dump| {
+        dump.ok_or_else(|| frey_formats::Error::unsupported("not a game"))?
+            .languages()
+    });
+    let ids: Vec<jint> = match languages {
+        Ok(languages) => languages.iter().map(|(id, _)| *id as jint).collect(),
+        Err(error) => {
+            let _ = env.throw_new(ILLEGAL_ARGUMENT, format!("{path}: {error}"));
+            return std::ptr::null_mut();
+        }
+    };
+    match env.new_int_array(ids.len() as i32) {
+        Ok(array) => {
+            let _ = env.set_int_array_region(&array, 0, &ids);
+            array.into_raw()
+        }
+        Err(_) => std::ptr::null_mut(),
+    }
 }
 
 /// A Java string, None for null

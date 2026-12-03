@@ -136,6 +136,7 @@ pub mod op {
 pub mod value {
     pub const CAPABILITY_SHADER: u32 = 1;
     pub const CAPABILITY_TESSELLATION: u32 = 3;
+    pub const CAPABILITY_CLIP_DISTANCE: u32 = 32;
     pub const CAPABILITY_IMAGE_QUERY: u32 = 50;
     pub const CAPABILITY_DERIVATIVE_CONTROL: u32 = 51;
     pub const CAPABILITY_TRANSFORM_FEEDBACK: u32 = 53;
@@ -180,6 +181,7 @@ pub mod value {
     pub const DECORATION_NO_CONTRACTION: u32 = 42;
     pub const BUILT_IN_POSITION: u32 = 0;
     pub const BUILT_IN_POINT_SIZE: u32 = 1;
+    pub const BUILT_IN_CLIP_DISTANCE: u32 = 3;
     pub const BUILT_IN_FRAG_COORD: u32 = 15;
     pub const BUILT_IN_FRONT_FACING: u32 = 17;
     pub const BUILT_IN_FRAG_DEPTH: u32 = 22;
@@ -478,6 +480,19 @@ impl Module {
         self.constant_of(float, value.to_bits())
     }
 
+    /// A uint constant whose value is given later (`define_uint_constant`), before `finish`:
+    /// for counts only known once the whole program is translated
+    pub fn later_uint_constant(&mut self) -> Id {
+        self.id()
+    }
+
+    /// Gives the value of a `later_uint_constant` (constants are global, so defining it after
+    /// its uses in functions is valid)
+    pub fn define_uint_constant(&mut self, id: Id, value: u32) {
+        let uint = self.uint();
+        instruction(&mut self.globals, op::CONSTANT, &[uint, id, value]);
+    }
+
     pub fn uint_constant(&mut self, value: u32) -> Id {
         let uint = self.uint();
         self.constant_of(uint, value)
@@ -536,6 +551,15 @@ impl Module {
             &mut self.capabilities,
             op::CAPABILITY,
             &[value::CAPABILITY_TRANSFORM_FEEDBACK],
+        );
+    }
+
+    /// Declares clip distance outputs (`BUILT_IN_CLIP_DISTANCE`)
+    pub fn enable_clip_distance(&mut self) {
+        instruction(
+            &mut self.capabilities,
+            op::CAPABILITY,
+            &[value::CAPABILITY_CLIP_DISTANCE],
         );
     }
 

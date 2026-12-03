@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use frey_cpu::interpreter::{Exit, Interpreter};
-use frey_cpu::jit::Jit;
+use frey_cpu::jit::{Jit, SharedCodeCache};
 use frey_cpu::memory::Memory;
 use frey_cpu::state::ThreadState;
 use frey_formats::xex::Xex;
@@ -178,6 +178,7 @@ pub struct System {
     /// Pad 0 as the host last set it, read while workers run (`run_for`)
     pub controls: Option<std::sync::Arc<std::sync::Mutex<crate::kernel::input::Controls>>>,
     /// The workers' JITs between runs (`parallel`)
+    shared_jit: Option<SharedCodeCache<GuestMemory>>,
     worker_cpus: Vec<parallel::WorkerCpu>,
     /// Kernel calls made under the workers' lock, by call site: (calls, nanoseconds held)
     pub locked_call_time: frey_gpu::fast_hash::FastMap<u32, (u64, u64)>,
@@ -427,7 +428,15 @@ impl System {
         let mut memory = GuestMemory::new();
         crate::kernel::video::initialize_display_registers(&mut memory.gpu_registers);
         let mut data = SystemData::default();
-        let image = loader::load(xex, &mut memory, &mut data)?;
+
+        // The title starts as its title update makes it, when the host has one
+        let host_packages = crate::kernel::dlc::from_host();
+        let (update, update_log) = crate::kernel::title_update::apply(&host_packages, xex);
+        let executable = update
+            .as_ref()
+            .and_then(|update| update.executable.as_ref())
+            .unwrap_or(xex);
+        let image = loader::load(executable, &mut memory, &mut data)?;
 
         let exit_stub = data.allocate_code(&mut memory, 8)?;
         memory.write_u32(exit_stub, SC)?;
@@ -443,8 +452,17 @@ impl System {
                 .unwrap_or_default(),
             ..Kernel::default()
         };
-        kernel.variables = crate::kernel::variables::initialize(&image, &mut memory)?;
+        kernel.log.extend(update_log);
+        if let Some(update) = update {
+            kernel.attach_title_update(update.volume);
+        }
+        kernel.variables =
+            crate::kernel::variables::initialize(&image, image.module_handle, &mut memory)?;
         kernel.attach_user_storage(crate::kernel::user_storage::from_host(), image.title_id);
+        kernel.attach_dlc(&host_packages, image.title_id);
+        let (language, note) = crate::kernel::xconfig::language_from_host();
+        kernel.language = crate::kernel::xconfig::ConsoleLanguage(language);
+        kernel.log.extend(note);
         create_thread(
             &mut memory,
             &mut data,
@@ -493,6 +511,19 @@ impl System {
                 missing.join(", ")
             );
         }
+        let shared_jit = if parallel::enabled() {
+            let cache = SharedCodeCache::new(memory.view(), true);
+            if std::env::var("FREY_NO_PRECOMPILE").as_deref() != Ok("1") {
+                if !image.pdata_functions.is_empty() {
+                    cache.precompile(&image.pdata_functions);
+                } else {
+                    cache.precompile(&[image.entry_point]);
+                }
+            }
+            Some(cache)
+        } else {
+            None
+        };
         Ok(Self {
             memory,
             data,
@@ -519,6 +550,7 @@ impl System {
             housekeeping_gap: (0, 0.0),
             housekeeping_seen: 0,
             journal: Vec::new(),
+            shared_jit,
             worker_cpus: Vec::new(),
             locked_call_time: Default::default(),
             longest_hold: Default::default(),
@@ -1488,6 +1520,7 @@ mod audit_deep {
             housekeeping_gap: (0, 0.0),
             housekeeping_seen: 0,
             journal: Vec::new(),
+            shared_jit: None,
             worker_cpus: Vec::new(),
             locked_call_time: Default::default(),
             longest_hold: Default::default(),

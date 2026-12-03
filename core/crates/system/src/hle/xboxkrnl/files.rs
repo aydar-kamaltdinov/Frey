@@ -201,6 +201,8 @@ fn open(
                     asynchronous: options & FILE_SYNCHRONOUS_IO == 0,
                     enumeration: 0,
                     enumeration_mask: None,
+                    enumeration_entries: None,
+                    enumeration_returned: 0,
                 },
             );
             let handle = call.kernel.handles.insert(object);
@@ -399,6 +401,9 @@ pub fn execute_prepared_read(
         .read_at(read.position, &mut bytes)
         .map_err(|error| Failure::Unsupported(format!("disc read failed: {error}")))?;
     match read.target {
+        // A read of nothing leaves the buffer alone: Gears of War 3 reads 0 bytes into a null
+        // buffer after START (829803E0) and the empty write faulted at address 0
+        ReadTarget::Buffer(_) if bytes.is_empty() => {}
         ReadTarget::Buffer(buffer) => memory.write_bytes(buffer, &bytes)?,
         ReadTarget::Segments(array) => {
             for (index, page) in bytes.chunks(SCATTER_SEGMENT_BYTES).enumerate() {
@@ -502,6 +507,12 @@ pub fn nt_write_file(call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(status::SUCCESS as u64))
 }
 
+/// NtQueryInformationFile class 26: the file's physical sort key (assumed), 4 bytes
+const FILE_PHYSICAL_SORT_KEY: u32 = 26;
+const PHYSICAL_SORT_KEY_SIZE: u32 = 4;
+/// Disc sectors (GDFX): the unit of the physical sort key
+const DISC_SECTOR_BYTES: u64 = 2048;
+
 /// FILE_ATTRIBUTE_NORMAL: a writable file without other attributes
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 
@@ -541,6 +552,12 @@ pub fn nt_query_information_file(call: &mut Call) -> Result<Outcome, Failure> {
     };
     let (size, attributes) = describe(file);
     let position = file.position;
+    let sort_key = match &file.node {
+        Node::File(storage) => storage
+            .image_offset()
+            .map_or(0, |offset| (offset / DISC_SECTOR_BYTES) as u32),
+        Node::Directory => 0,
+    };
     let written = match class {
         FILE_BASIC_INFORMATION => {
             call.memory.write_bytes(out, &[0; BASIC_SIZE as usize])?;
@@ -567,8 +584,19 @@ pub fn nt_query_information_file(call: &mut Call) -> Result<Outcome, Failure> {
             write_network_open(call, out, size, attributes)?;
             NETWORK_OPEN_SIZE
         }
-        // Unknown classes fail as the kernel's own would (Fable II's CRT asks class 26 for
-        // 4 bytes and takes -1 on failure); noted once each
+        // Class 26, 4 bytes: the file's physical sort key (assumed: the CRT function asking
+        // it returns the 4 bytes or -1 as XGetFilePhysicalSortKey does; Gears of War 3 and
+        // Fable II ask it of every file they open). Answered with the file's first 2 KiB
+        // sector in its disc image, 0 for files read from a folder. Failing it (before),
+        // Gears of War 3 stored -1 in each file reader
+        FILE_PHYSICAL_SORT_KEY => {
+            call.kernel.note_once(
+                "NtQueryInformationFile class 26: answered as the file's physical sort key (its first disc sector; assumed)",
+            );
+            call.memory.write_u32(out, sort_key)?;
+            PHYSICAL_SORT_KEY_SIZE
+        }
+        // Unknown classes fail as the kernel's own would; noted once each
         other => {
             call.kernel.note_once(&format!(
                 "NtQueryInformationFile: class {other} unknown, failed"
@@ -786,6 +814,8 @@ pub fn nt_query_directory_file(call: &mut Call) -> Result<Outcome, Failure> {
     };
     if restart {
         file.enumeration = 0;
+        file.enumeration_returned = 0;
+        file.enumeration_entries = None;
         if given.is_some() {
             file.enumeration_mask = None;
         }
@@ -794,15 +824,39 @@ pub fn nt_query_directory_file(call: &mut Call) -> Result<Outcome, Failure> {
         .enumeration_mask
         .get_or_insert_with(|| given.unwrap_or_else(|| b"*".to_vec()))
         .clone();
-    let entries = file.volume.read_dir(&file.path).unwrap_or_default();
     let first = file.enumeration == 0;
-    let found = entries
-        .iter()
-        .enumerate()
-        .skip(file.enumeration)
-        .find(|(_, entry)| matches_mask(entry.name.as_bytes(), &mask));
-    let Some((index, entry)) = found else {
-        file.enumeration = entries.len();
+    let path = file.path.clone();
+    let (entries_len, found) = {
+        let entries = file
+            .enumeration_entries
+            .get_or_insert_with(|| file.volume.read_dir(&file.path).unwrap_or_default());
+        let found = entries
+            .iter()
+            .enumerate()
+            .skip(file.enumeration)
+            .find(|(_, entry)| matches_mask(entry.name.as_bytes(), &mask))
+            .map(|(index, entry)| (index, entry.name.clone(), entry.size, entry.is_directory()));
+        (entries.len(), found)
+    };
+    // One line where a listing starts and one where it ends (not one per entry): which
+    // directories a title walks, with what mask, and how far
+    let mask_text = String::from_utf8_lossy(&mask).into_owned();
+    let seconds = call.kernel.clock.elapsed_nanos() as f64 / 1e9;
+    if first {
+        call.kernel.files.log.push(format!(
+            "list {path:?} mask {mask_text:?}: {entries_len} entries at {seconds:.2} s"
+        ));
+    }
+    let Some(file) = open_file(call, handle) else {
+        return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
+    };
+    let Some((index, name, size, directory)) = found else {
+        let returned = file.enumeration_returned;
+        file.enumeration = entries_len;
+        file.enumeration_returned = 0;
+        call.kernel.files.log.push(format!(
+            "list {path:?} mask {mask_text:?} ended: {returned} returned at {seconds:.2} s"
+        ));
         let result = if first {
             status::NO_SUCH_FILE
         } else {
@@ -812,7 +866,7 @@ pub fn nt_query_directory_file(call: &mut Call) -> Result<Outcome, Failure> {
         return Ok(Outcome::Return(result as u64));
     };
     file.enumeration = index + 1;
-    let (name, size, directory) = (entry.name.clone(), entry.size, entry.is_directory());
+    file.enumeration_returned += 1;
     let needed = DIRECTORY_INFORMATION_NAME + name.len() as u32;
     if length < needed {
         call.write_io_status(io_status, status::BUFFER_OVERFLOW, 0)?;

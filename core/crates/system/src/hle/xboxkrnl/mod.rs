@@ -23,7 +23,7 @@ pub(super) mod process;
 mod rtl_memory;
 mod slist;
 mod statistics;
-mod strings;
+pub(crate) mod strings;
 pub(crate) mod sync;
 mod threads;
 mod time;

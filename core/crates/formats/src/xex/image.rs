@@ -22,10 +22,10 @@ use super::keys;
 use crate::bytes::Bytes;
 use crate::error::{Error, Result};
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct DecodedImage {
     pub data: Vec<u8>,
-    /// Which key-encryption key worked: "retail", "devkit" or "none"
+    /// Which key-encryption key worked: "retail", "devkit" or "none" (not encrypted)
     pub key: &'static str,
 }
 
@@ -72,7 +72,10 @@ fn checked(data: Vec<u8>, key: &'static str) -> Result<DecodedImage> {
     }
 }
 
-fn decrypt_key(kek: &[u8; AES_KEY_SIZE], encrypted: &[u8; AES_KEY_SIZE]) -> [u8; AES_KEY_SIZE] {
+pub(super) fn decrypt_key(
+    kek: &[u8; AES_KEY_SIZE],
+    encrypted: &[u8; AES_KEY_SIZE],
+) -> [u8; AES_KEY_SIZE] {
     let cipher = Aes128::new(kek.into());
     let mut block = (*encrypted).into();
     cipher.decrypt_block(&mut block);
@@ -80,7 +83,7 @@ fn decrypt_key(kek: &[u8; AES_KEY_SIZE], encrypted: &[u8; AES_KEY_SIZE]) -> [u8;
 }
 
 /// AES-128-CBC with a zero IV over the whole payload; a trailing partial block stays as is.
-fn decrypt_payload(payload: &[u8], key: &[u8; AES_KEY_SIZE]) -> Vec<u8> {
+pub(super) fn decrypt_payload(payload: &[u8], key: &[u8; AES_KEY_SIZE]) -> Vec<u8> {
     let mut data = payload.to_vec();
     let whole = data.len() - data.len() % AES_BLOCK_SIZE;
     let iv = [0u8; AES_BLOCK_SIZE];
@@ -102,7 +105,9 @@ fn decompress(data: &[u8], compression: &Compression, image_size: usize) -> Resu
             window_size,
             first_block_size,
         } => lzx(data, *window_size, *first_block_size, image_size),
-        Compression::Delta => Err(Error::unsupported("delta-compressed XEX (patch files)")),
+        Compression::Delta { .. } => {
+            Err(Error::unsupported("a delta patch has no image of its own"))
+        }
     }
 }
 

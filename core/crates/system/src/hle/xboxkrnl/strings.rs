@@ -7,7 +7,7 @@
 //! `u16 MaximumLength`, `u32 Buffer` — 8 bytes with 32-bit pointers. Unicode is UTF-16BE in
 //! guest memory. Buffers that the kernel allocates come from system data and are not freed yet.
 
-use frey_cpu::memory::Memory;
+use frey_cpu::memory::{Memory, MemoryFault};
 
 use super::super::{status, Call, Failure, Outcome};
 
@@ -136,46 +136,98 @@ pub fn rtl_unicode_string_to_ansi_string(call: &mut Call) -> Result<Outcome, Fai
     Ok(Outcome::Return(status::SUCCESS as u64))
 }
 
-/// RtlMultiByteToUnicodeN(unicode*, max bytes, written bytes*, multibyte*, bytes): bytes
-/// widened one by one (Latin-1 as the code page), as many as fit; written bytes optional
+/// The arguments of RtlMultiByteToUnicodeN and RtlUnicodeToMultiByteN, in call order
+pub(crate) struct Conversion {
+    out: u32,
+    /// Bytes `out` has room for
+    capacity: u32,
+    /// Where the bytes written are reported; 0: nowhere
+    written_out: u32,
+    source: u32,
+    /// Bytes at `source`
+    length: u32,
+}
+
+impl Conversion {
+    /// From a call's first five arguments
+    pub(crate) fn from_arguments(argument: impl Fn(usize) -> u32) -> Self {
+        Self {
+            out: argument(0),
+            capacity: argument(1),
+            written_out: argument(2),
+            source: argument(3),
+            length: argument(4),
+        }
+    }
+
+    fn report(&self, memory: &mut impl Memory, written: u32) -> Result<(), MemoryFault> {
+        match self.written_out {
+            0 => Ok(()),
+            out => memory.write_u32(out, written),
+        }
+    }
+}
+
+/// Characters converted between one read and one write of guest memory (each finds its
+/// pages once for the run instead of once a character)
+const CONVERSION_STEP: usize = 256;
+
+/// RtlMultiByteToUnicodeN: bytes widened to UTF-16BE (Latin-1 as the code page), as many as
+/// fit. Works on guest memory alone, so it is also a fast call (`system::fast_calls`).
+pub(crate) fn multi_byte_to_unicode(
+    memory: &mut impl Memory,
+    conversion: &Conversion,
+) -> Result<(), MemoryFault> {
+    let count = conversion.length.min(conversion.capacity / 2);
+    let mut bytes = [0u8; CONVERSION_STEP];
+    let mut units = [0u8; 2 * CONVERSION_STEP];
+    for done in (0..count).step_by(CONVERSION_STEP) {
+        let step = CONVERSION_STEP.min((count - done) as usize);
+        memory.read(conversion.source.wrapping_add(done), &mut bytes[..step])?;
+        for (unit, &byte) in units.chunks_exact_mut(2).zip(&bytes[..step]) {
+            unit.copy_from_slice(&[0, byte]);
+        }
+        memory.write(conversion.out.wrapping_add(2 * done), &units[..2 * step])?;
+    }
+    conversion.report(memory, 2 * count)
+}
+
+/// RtlUnicodeToMultiByteN: UTF-16BE characters narrowed to bytes (above 0xFF become '?'), as
+/// many as fit. Also a fast call, as `multi_byte_to_unicode`.
+pub(crate) fn unicode_to_multi_byte(
+    memory: &mut impl Memory,
+    conversion: &Conversion,
+) -> Result<(), MemoryFault> {
+    let count = (conversion.length / 2).min(conversion.capacity);
+    let mut units = [0u8; 2 * CONVERSION_STEP];
+    let mut bytes = [0u8; CONVERSION_STEP];
+    for done in (0..count).step_by(CONVERSION_STEP) {
+        let step = CONVERSION_STEP.min((count - done) as usize);
+        memory.read(
+            conversion.source.wrapping_add(2 * done),
+            &mut units[..2 * step],
+        )?;
+        for (byte, unit) in bytes.iter_mut().zip(units[..2 * step].chunks_exact(2)) {
+            *byte = if unit[0] == 0 { unit[1] } else { b'?' };
+        }
+        memory.write(conversion.out.wrapping_add(done), &bytes[..step])?;
+    }
+    conversion.report(memory, count)
+}
+
+/// RtlMultiByteToUnicodeN(unicode*, max bytes, written bytes*, multibyte*, bytes); written
+/// bytes optional
 pub fn rtl_multi_byte_to_unicode_n(call: &mut Call) -> Result<Outcome, Failure> {
-    let (out, max_bytes, written_out, source, length) = (
-        call.argument_u32(0),
-        call.argument_u32(1),
-        call.argument_u32(2),
-        call.argument_u32(3),
-        call.argument_u32(4),
-    );
-    let count = length.min(max_bytes / 2);
-    for index in 0..count {
-        let byte = call.memory.read_u8(source + index)?;
-        call.memory.write_u16(out + 2 * index, byte as u16)?;
-    }
-    if written_out != 0 {
-        call.memory.write_u32(written_out, count * 2)?;
-    }
+    let conversion = Conversion::from_arguments(|index| call.argument_u32(index));
+    multi_byte_to_unicode(call.memory, &conversion)?;
     Ok(Outcome::Return(status::SUCCESS as u64))
 }
 
-/// RtlUnicodeToMultiByteN(multibyte*, max bytes, written bytes*, unicode*, bytes): characters
-/// narrowed one by one (above 0xFF become '?'), as many as fit; written bytes optional
+/// RtlUnicodeToMultiByteN(multibyte*, max bytes, written bytes*, unicode*, bytes); written
+/// bytes optional
 pub fn rtl_unicode_to_multi_byte_n(call: &mut Call) -> Result<Outcome, Failure> {
-    let (out, max_bytes, written_out, source, length) = (
-        call.argument_u32(0),
-        call.argument_u32(1),
-        call.argument_u32(2),
-        call.argument_u32(3),
-        call.argument_u32(4),
-    );
-    let count = (length / 2).min(max_bytes);
-    for index in 0..count {
-        let unit = call.memory.read_u16(source + 2 * index)?;
-        let byte = if unit > 0xFF { b'?' } else { unit as u8 };
-        call.memory.write_u8(out + index, byte)?;
-    }
-    if written_out != 0 {
-        call.memory.write_u32(written_out, count)?;
-    }
+    let conversion = Conversion::from_arguments(|index| call.argument_u32(index));
+    unicode_to_multi_byte(call.memory, &conversion)?;
     Ok(Outcome::Return(status::SUCCESS as u64))
 }
 

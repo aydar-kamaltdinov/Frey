@@ -90,6 +90,21 @@ pub struct ExecMemory {
     mode: Mode,
 }
 
+// SAFETY: `ExecMemory` owns its OS mappings exclusively; in shared mode only the compiler
+// thread writes to `write` while workers execute from `base` after cache maintenance + Release.
+unsafe impl Send for ExecMemory {}
+
+/// Context-synchronizing instruction barrier on a worker core before executing newly published
+/// instructions compiled on another core (ARM ARM B2.2.5).
+#[inline]
+pub fn instruction_barrier() {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: ISB has no memory or register side effects beyond pipeline synchronization.
+    unsafe {
+        std::arch::asm!("isb", options(nostack, nomem, preserves_flags));
+    }
+}
+
 /// A fresh anonymous mapping, or None.
 fn map(
     protection: libc::c_int,
@@ -238,6 +253,13 @@ impl ExecMemory {
                 _ => None,
             }
         }
+    }
+
+    /// Whether another thread may safely execute from `base` while this thread patches a single
+    /// 32-bit branch instruction (`B`) through `write` (true for DualView, Huge, and macOS
+    /// MAP_JIT; false for Protect where `mprotect` toggles page permissions process-wide).
+    pub fn supports_concurrent_patch(&self) -> bool {
+        !matches!(self.mode, Mode::Protect { .. })
     }
 
     /// Room left for main paths

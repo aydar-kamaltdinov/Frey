@@ -79,8 +79,11 @@ pub const BASIC_BLOCK_SIZE: usize = 8;
 /// Normal (LZX) compression: window size, then the first block's size and SHA-1
 pub const NORMAL_WINDOW_SIZE: usize = 0x08;
 pub const NORMAL_FIRST_BLOCK_SIZE: usize = 0x0C;
-/// Each compressed block starts with the next block's size and SHA-1
-pub const LZX_BLOCK_HEADER_SIZE: usize = 4 + 20;
+pub const NORMAL_FIRST_BLOCK_HASH: usize = 0x10;
+pub const SHA1_SIZE: usize = 20;
+/// Each compressed block starts with the next block's size (4 bytes) and SHA-1 (20 bytes)
+pub const LZX_BLOCK_HASH_OFFSET: usize = 4;
+pub const LZX_BLOCK_HEADER_SIZE: usize = LZX_BLOCK_HASH_OFFSET + SHA1_SIZE;
 /// Compressed chunks inside a block: u16 BE length, then data; length 0 ends the block
 pub const LZX_CHUNK_LENGTH_SIZE: usize = 2;
 /// One LZX frame decompresses to at most 32 KiB
@@ -90,10 +93,18 @@ pub const LZX_FRAME_SIZE: usize = 0x8000;
 pub const SECURITY_IMAGE_SIZE: usize = 0x004;
 pub const SECURITY_IMAGE_FLAGS: usize = 0x10C;
 pub const SECURITY_LOAD_ADDRESS: usize = 0x110;
+pub const SECURITY_IMAGE_HASH: usize = 0x114;
 pub const SECURITY_FILE_KEY: usize = 0x150;
 pub const SECURITY_EXPORT_TABLE: usize = 0x160;
 pub const SECURITY_REGION: usize = 0x178;
 pub const SECURITY_ALLOWED_MEDIA: usize = 0x17C;
+/// The page descriptors ([`super::pages`]): their number, then each a u32 (pages in the bits
+/// above the 4 of protection info) and the SHA-1 of what the next one covers
+pub const SECURITY_PAGE_COUNT: usize = 0x180;
+pub const SECURITY_PAGES: usize = 0x184;
+pub const PAGE_DESCRIPTOR_INFO_BITS: u32 = 4;
+pub const PAGE_DESCRIPTOR_DIGEST: usize = 4;
+pub const PAGE_DESCRIPTOR_SIZE: usize = PAGE_DESCRIPTOR_DIGEST + SHA1_SIZE;
 pub const AES_KEY_SIZE: usize = 16;
 pub const AES_BLOCK_SIZE: usize = 16;
 
@@ -132,3 +143,26 @@ pub const IMPORT_TYPE_THUNK: u32 = 1;
 pub const MAX_IMAGE_SIZE: u32 = 256 * 1024 * 1024;
 /// PE image signature at the start of a decoded image
 pub const PE_DOS_MAGIC: &[u8; 2] = b"MZ";
+
+/// Delta patch descriptor (`KEY_DELTA_PATCH_DESCRIPTOR`, [`super::patch`]). Not read: the
+/// source's digest (0x0C, 20 bytes) and image key (0x20, 16 bytes)
+pub const DELTA_TARGET_VERSION: usize = 0x04;
+pub const DELTA_SOURCE_VERSION: usize = 0x08;
+pub const DELTA_TARGET_HEADERS_SIZE: usize = 0x30;
+pub const DELTA_HEADERS_SOURCE_OFFSET: usize = 0x34;
+pub const DELTA_HEADERS_SOURCE_SIZE: usize = 0x38;
+pub const DELTA_HEADERS_TARGET_OFFSET: usize = 0x3C;
+pub const DELTA_IMAGE_SOURCE_OFFSET: usize = 0x40;
+pub const DELTA_IMAGE_SOURCE_SIZE: usize = 0x44;
+pub const DELTA_IMAGE_TARGET_OFFSET: usize = 0x48;
+/// The records for the headers, to the descriptor's end
+pub const DELTA_HEADER_RECORDS: usize = 0x4C;
+/// One delta patch record; an LZX DELTA stream follows unless the compressed length is one
+/// of the two special values
+pub const DELTA_RECORD_OLD_ADDRESS: usize = 0;
+pub const DELTA_RECORD_NEW_ADDRESS: usize = 4;
+pub const DELTA_RECORD_LENGTH: usize = 8;
+pub const DELTA_RECORD_COMPRESSED_LENGTH: usize = 10;
+pub const DELTA_RECORD_SIZE: usize = 12;
+pub const DELTA_RECORD_ZEROS: usize = 0;
+pub const DELTA_RECORD_COPY: usize = 1;

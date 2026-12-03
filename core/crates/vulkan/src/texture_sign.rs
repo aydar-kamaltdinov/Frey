@@ -20,7 +20,8 @@
 use ash::vk;
 
 use crate::xenos_formats::{
-    FORMAT_16, FORMAT_1_5_5_5, FORMAT_2_10_10_10, FORMAT_4_4_4_4, FORMAT_5_6_5, FORMAT_8_8,
+    FORMAT_16, FORMAT_16_16_16_16, FORMAT_1_5_5_5, FORMAT_2_10_10_10, FORMAT_4_4_4_4, FORMAT_5_6_5,
+    FORMAT_8_8,
 };
 use frey_gpu::texture::{FORMAT_8, FORMAT_8_8_8_8};
 
@@ -76,6 +77,7 @@ pub(crate) fn element(format: u32) -> Option<Element> {
         FORMAT_4_4_4_4 => element(2, [4, 4, 4, 4], false),
         FORMAT_5_6_5 => element(2, [5, 6, 5, 0], false),
         FORMAT_2_10_10_10 => element(4, [10, 10, 10, 2], false),
+        FORMAT_16_16_16_16 => element(8, [16, 16, 16, 16], false),
         _ => None,
     }
 }
@@ -124,6 +126,10 @@ pub(crate) fn component(raw: u32, bits: u32, sign: Sign, component: usize) -> f3
             let value = ((raw << (32 - bits)) as i32 >> (32 - bits)) as f32;
             (value / ((1u32 << (bits - 1)) - 1) as f32).max(-1.0)
         }
+        // Gamma is an 8-bit reading (D3D's sRGB textures are 8-bit or compressed): wider
+        // components read unsigned (Gears of War 3's 16:16:16:16 histogram counts, gamma in
+        // their sign field, came out curved)
+        Sign::Gamma if bits > 8 => unsigned,
         // The sRGB curve, as the gamma images elsewhere decode it
         Sign::Gamma if unsigned <= 0.04045 => unsigned / 12.92,
         Sign::Gamma => ((unsigned + 0.055) / 1.055).powf(2.4),

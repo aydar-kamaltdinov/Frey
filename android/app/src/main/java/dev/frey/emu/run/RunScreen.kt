@@ -99,6 +99,25 @@ private const val SCANOUT_HEIGHT = 720
 /** The session's report, in the app's external files directory (reachable by `adb pull`). */
 private const val REPORT_FILE = "report.txt"
 private const val LOG_FILE = "log.txt"
+/** The previous run's log and report, kept when a game starts (one run back) */
+private const val PREVIOUS_LOG_FILE = "log.prev.txt"
+private const val PREVIOUS_REPORT_FILE = "report.prev.txt"
+
+/**
+ * Keeps the last run's log and report as `*.prev.txt` before a new run empties them: a hang
+ * looked at after starting the game again is still there.
+ */
+private fun keepPreviousLogs(directory: File?) {
+    directory ?: return
+    for ((current, previous) in listOf(LOG_FILE to PREVIOUS_LOG_FILE, REPORT_FILE to PREVIOUS_REPORT_FILE)) {
+        val file = File(directory, current)
+        if (file.isFile) {
+            val target = File(directory, previous)
+            target.delete()
+            file.renameTo(target)
+        }
+    }
+}
 
 /** The one thread that touches sessions. */
 private val emulation = Executors.newSingleThreadExecutor { Thread(it, "frey-emulation") }
@@ -172,6 +191,7 @@ fun RunScreen(path: String, onBack: () -> Unit) {
                 NativeCore.setProfileDirectory(Profiles.directory(context).absolutePath)
                 NativeCore.setDirectPresent(true)
                 // Next to the report: why a game stopped is in it (the report only names the stop)
+                keepPreviousLogs(context.getExternalFilesDir(null))
                 NativeCore.setLogFile(File(context.getExternalFilesDir(null), LOG_FILE).absolutePath)
                 NativeCore.openSession(path)
             } catch (error: Exception) {

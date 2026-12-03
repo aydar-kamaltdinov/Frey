@@ -107,9 +107,14 @@ class MainActivity : ComponentActivity() {
             )
             return null
         }
-        return dumpPath(game.uri) ?: run {
+        val path = dumpPath(game.uri) ?: run {
             Toast.makeText(this, "Could not find the game's path", Toast.LENGTH_LONG).show()
-            null
+            return null
         }
+        // The game's DLC from the library scan; the core logs each package it takes or leaves out
+        NativeCore.setDlcPaths(game.dlc.mapNotNull { dumpPath(it.uri) }.joinToString("\n"))
+        // The language chosen for the game in its menu (0: the default, English)
+        NativeCore.setGameLanguage(dev.frey.emu.settings.GameLanguages.chosen(this, game.titleId))
+        return path
     }
 }

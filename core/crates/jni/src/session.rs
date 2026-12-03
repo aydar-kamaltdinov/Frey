@@ -69,6 +69,8 @@ pub struct Session {
     history: std::collections::VecDeque<String>,
     /// Device temperatures and clocks added to each history line
     heat: frey_system::device_heat::DeviceHeat,
+    /// The kernel's log and file requests written to the app's log so far
+    log_lines: crate::log_lines::LogLines,
 }
 
 /// Shown frames kept until the display (which queues up to 3) has surely let go of them
@@ -169,6 +171,7 @@ impl Session {
             last_report: None,
             history: Default::default(),
             heat: frey_system::device_heat::DeviceHeat::find(),
+            log_lines: Default::default(),
         })
     }
 
@@ -226,6 +229,8 @@ impl Session {
         }
         self.running_time += started.elapsed();
         self.record_history_if_due();
+        self.log_lines
+            .write_new(&self.system, &mut std::io::stderr().lock());
         self.stop.is_none()
     }
 

@@ -23,8 +23,11 @@ sealed interface MetadataRecord {
         val note: String,
     ) : MetadataRecord
 
-    /** A title update, DLC or other package that is not a game */
+    /** A title update, save or other package that is neither a game nor DLC */
     data object NotAGame : MetadataRecord
+
+    /** A DLC package of the game [titleId], named [name] */
+    data class Dlc(val titleId: Int, val name: String) : MetadataRecord
 
     data class Failed(val message: String) : MetadataRecord
 
@@ -32,6 +35,7 @@ sealed interface MetadataRecord {
         private const val STATUS_GAME = 0
         private const val STATUS_NOT_A_GAME = 1
         private const val STATUS_ERROR = 2
+        private const val STATUS_DLC = 3
         private const val MAX_TEXT = 64 * 1024
         private const val MAX_ICON = 4 * 1024 * 1024
 
@@ -58,6 +62,7 @@ sealed interface MetadataRecord {
                 )
                 STATUS_NOT_A_GAME -> NotAGame
                 STATUS_ERROR -> Failed(text())
+                STATUS_DLC -> Dlc(titleId = input.readInt(), name = text())
                 else -> Failed("Unknown metadata status $status")
             }
         }

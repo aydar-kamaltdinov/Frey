@@ -19,12 +19,22 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import dev.frey.emu.BuildConfig
 import dev.frey.emu.library.Game
 import dev.frey.emu.library.SaveTransfer
+import dev.frey.emu.settings.GameLanguages
 import dev.frey.emu.settings.Profiles
+import dev.frey.emu.core.NativeCore
+import dev.frey.emu.run.dumpPath
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import dev.frey.emu.library.NameSource
 
@@ -34,6 +44,10 @@ fun GameDetailsDialog(game: Game, onLaunch: () -> Unit, onDismiss: () -> Unit) {
     var message by remember { mutableStateOf<String?>(null) }
     // A zip whose saves come from another profile: asked before importing
     var foreign by remember { mutableStateOf<Pair<Uri, SaveTransfer.Manifest>?>(null) }
+    // The language chosen for the game, and the game's languages while the list is open
+    var language by remember { mutableStateOf(GameLanguages.chosen(context, game.titleId)) }
+    var languages by remember { mutableStateOf<List<Int>?>(null) }
+    val scope = rememberCoroutineScope()
     val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(ZIP_TYPE)) { uri ->
         uri ?: return@rememberLauncherForActivityResult
         message = exportSaves(context, game, uri)
@@ -65,6 +79,20 @@ fun GameDetailsDialog(game: Game, onLaunch: () -> Unit, onDismiss: () -> Unit) {
                 if (game.note.isNotBlank()) {
                     Text("Metadata read in part: ${game.note}", style = MaterialTheme.typography.bodySmall)
                 }
+                if (game.dlc.isEmpty()) {
+                    Text("DLC: none found in the games folder", style = MaterialTheme.typography.bodySmall)
+                } else {
+                    Text("DLC (${game.dlc.size}):", style = MaterialTheme.typography.bodySmall)
+                    game.dlc.forEach { Text("• ${it.name}", style = MaterialTheme.typography.bodySmall) }
+                }
+                TextButton(onClick = {
+                    scope.launch {
+                        val found = withContext(Dispatchers.IO) { readLanguages(game) }
+                        found.onSuccess { languages = it }.onFailure { message = "Languages not read: ${it.message}" }
+                    }
+                }) {
+                    Text("Game language: ${if (language == GameLanguages.DEFAULT) "default (English)" else GameLanguages.name(language)}")
+                }
                 Text("The emulator is in development: games may not work.")
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     TextButton(onClick = {
@@ -85,6 +113,18 @@ fun GameDetailsDialog(game: Game, onLaunch: () -> Unit, onDismiss: () -> Unit) {
         confirmButton = { TextButton(onClick = onLaunch) { Text("Launch") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Close") } },
     )
+    languages?.let { available ->
+        LanguageDialog(
+            available = available,
+            chosen = language,
+            onChoose = { id ->
+                GameLanguages.choose(context, game.titleId, id)
+                language = id
+                languages = null
+            },
+            onCancel = { languages = null },
+        )
+    }
     foreign?.let { (uri, manifest) ->
         ForeignSavesDialog(
             context = context,
@@ -127,6 +167,37 @@ private fun ForeignSavesDialog(
                 TextButton(onClick = onImportHere) {
                     Text(if (current != null) "Import into \"$current\"" else "Import without a profile")
                 }
+            }
+        },
+        confirmButton = {},
+        dismissButton = { TextButton(onClick = onCancel) { Text("Cancel") } },
+    )
+}
+
+/**
+ * The languages the game has (its string tables, read by the core from its executable); the
+ * game reads the dump by path, which needs the all-files access grant.
+ */
+private fun readLanguages(game: Game): Result<List<Int>> = runCatching {
+    check(android.os.Environment.isExternalStorageManager()) { "access to all files is needed (granted when a game is launched)" }
+    val path = dumpPath(game.uri) ?: error("the game's path was not found")
+    NativeCore.gameLanguages(path).toList()
+}
+
+/** The game's languages to choose from, the default first; the chosen one is marked */
+@Composable
+private fun LanguageDialog(available: List<Int>, chosen: Int, onChoose: (Int) -> Unit, onCancel: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onCancel,
+        title = { Text("Game language") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                val options = listOf(GameLanguages.DEFAULT) + available
+                options.forEach { id ->
+                    val name = if (id == GameLanguages.DEFAULT) "Default (English)" else GameLanguages.name(id)
+                    TextButton(onClick = { onChoose(id) }) { Text(if (id == chosen) "✓ $name" else name) }
+                }
+                if (available.isEmpty()) Text("The game lists no languages.", style = MaterialTheme.typography.bodySmall)
             }
         },
         confirmButton = {},

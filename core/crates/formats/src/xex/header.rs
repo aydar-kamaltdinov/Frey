@@ -39,7 +39,12 @@ pub enum Compression {
         window_size: u32,
         first_block_size: u32,
     },
-    Delta,
+    /// LZX delta patch (`default.xexp`): window size, first block size and first block SHA-1
+    Delta {
+        window_size: u32,
+        first_block_size: u32,
+        first_block_sha1: [u8; SHA1_SIZE],
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -171,7 +176,15 @@ impl XexHeader {
                 window_size: info.u32_be(NORMAL_WINDOW_SIZE)?,
                 first_block_size: info.u32_be(NORMAL_FIRST_BLOCK_SIZE)?,
             },
-            COMPRESSION_DELTA => Compression::Delta,
+            COMPRESSION_DELTA => {
+                let mut first_block_sha1 = [0u8; SHA1_SIZE];
+                first_block_sha1.copy_from_slice(info.slice(NORMAL_FIRST_BLOCK_HASH, SHA1_SIZE)?);
+                Compression::Delta {
+                    window_size: info.u32_be(NORMAL_WINDOW_SIZE)?,
+                    first_block_size: info.u32_be(NORMAL_FIRST_BLOCK_SIZE)?,
+                    first_block_sha1,
+                }
+            }
             other => return Err(Error::unsupported(format!("XEX compression type {other}"))),
         };
         Ok(FileFormat {

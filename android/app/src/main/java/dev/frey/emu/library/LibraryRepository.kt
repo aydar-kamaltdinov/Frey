@@ -59,11 +59,17 @@ class LibraryRepository(private val context: Context) {
         val candidates = GameScanner(context.contentResolver).scan(tree, cancelled) { progress("Folder: $it") }
 
         val games = mutableListOf<Game>()
+        // DLC packages by the title id of their game
+        val dlc = mutableMapOf<String, MutableList<DlcPackage>>()
         for (candidate in candidates) {
             if (cancelled()) throw CancellationException()
             progress("Reading: ${candidate.fallbackName}")
             try {
-                read(candidate)?.let { games += it }
+                when (val found = read(candidate)) {
+                    is Found.AGame -> games += found.game
+                    is Found.ADlc -> dlc.getOrPut(found.titleId) { mutableListOf() } += found.dlc
+                    null -> Unit
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -71,7 +77,12 @@ class LibraryRepository(private val context: Context) {
             }
         }
 
-        val withCovers = games.distinctBy { it.uri }.sortedBy { it.title.lowercase(Locale.ROOT) }.map { game ->
+        val gameTitles = games.map { it.titleId }.toSet()
+        for ((titleId, packages) in dlc) {
+            if (titleId !in gameTitles) warnings += "DLC for a game not in the library ($titleId): ${packages.joinToString { it.name }}"
+        }
+        val withCovers = games.map { it.copy(dlc = dlc[it.titleId].orEmpty().sortedBy { p -> p.name.lowercase(Locale.ROOT) }) }
+            .distinctBy { it.uri }.sortedBy { it.title.lowercase(Locale.ROOT) }.map { game ->
             if (cancelled()) throw CancellationException()
             progress("Cover: ${game.title}")
             val cover = covers.cover(game.titleId, cancelled) { warnings += "${game.title}: $it" }
@@ -82,7 +93,13 @@ class LibraryRepository(private val context: Context) {
         return ScanResult(withCovers, warnings)
     }
 
-    private fun read(candidate: GameScanner.Candidate): Game? {
+    /** What a candidate turned out to be */
+    private sealed interface Found {
+        data class AGame(val game: Game) : Found
+        data class ADlc(val titleId: String, val dlc: DlcPackage) : Found
+    }
+
+    private fun read(candidate: GameScanner.Candidate): Found? {
         val descriptor = context.contentResolver.openFileDescriptor(candidate.document, "r")
             ?: error("cannot open")
         val bytes = NativeCore.readMetadata(descriptor.detachFd(), candidate.kind)
@@ -90,10 +107,14 @@ class LibraryRepository(private val context: Context) {
         return when (val record = MetadataRecord.parse(bytes)) {
             is MetadataRecord.NotAGame -> null
             is MetadataRecord.Failed -> error(record.message)
+            is MetadataRecord.Dlc -> Found.ADlc(
+                "%08X".format(record.titleId),
+                DlcPackage(candidate.document.toString(), record.name.ifBlank { candidate.fallbackName }),
+            )
             is MetadataRecord.Found -> {
                 val uri = candidate.document.toString()
                 val nameFromFile = record.title.isBlank()
-                Game(
+                Found.AGame(Game(
                     uri = uri,
                     title = if (nameFromFile) candidate.fallbackName else record.title,
                     format = record.format,
@@ -104,7 +125,7 @@ class LibraryRepository(private val context: Context) {
                     nameSource = if (nameFromFile) NameSource.FileName else record.nameSource,
                     icon = saveIcon(uri, record.icon),
                     note = record.note,
-                )
+                ))
             }
         }
     }
@@ -159,6 +180,7 @@ class LibraryRepository(private val context: Context) {
         .put("icon", game.icon)
         .put("cover", game.cover)
         .put("note", game.note)
+        .put("dlc", JSONArray().apply { game.dlc.forEach { put(JSONObject().put("uri", it.uri).put("name", it.name)) } })
 
     private fun gameFromJson(json: JSONObject) = Game(
         uri = json.getString("uri"),
@@ -173,5 +195,8 @@ class LibraryRepository(private val context: Context) {
         icon = json.optString("icon"),
         cover = json.optString("cover"),
         note = json.optString("note"),
+        dlc = json.optJSONArray("dlc")?.let { rows ->
+            (0 until rows.length()).map { rows.getJSONObject(it).let { row -> DlcPackage(row.getString("uri"), row.getString("name")) } }
+        }.orEmpty(),
     )
 }

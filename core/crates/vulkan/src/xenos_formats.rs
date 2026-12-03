@@ -239,12 +239,32 @@ pub(crate) fn stencil_states(control: u32) -> (vk::StencilOpState, vk::StencilOp
     (front, back)
 }
 
-/// A resolve's colour scale: RB_COPY_DEST_INFO bits 16-21 are a signed exponent bias, the
-/// colour times 2^bias. Gears of War resolves its HDR scene with -3 and multiplies by 8 when
-/// drawing it back (unscaled, its scene came out 8 times as bright as on the reference
-/// emulator); it leaves alpha as it is, so the bias is taken to scale RGB only
+/// RB_COPY_DEST_INFO bit 24: the copy swaps red and blue on the way to memory (Xenos; not in the
+/// a2xx rnndb, which has a 2-bit SWAP at 8-9 where Xenos keeps its format; inferred from Gears of
+/// War 3, whose 8:8:8:8 resolves set it and whose textures of them swizzle ZYXW). Outputs kept
+/// on the GPU hold the colours as drawn and are sampled so; memory written back swaps them
+pub(crate) const RESOLVE_SWAP_RED_BLUE: u32 = 1 << 24;
+
+/// RB_COPY_DEST_INFO bits 16-21: the resolve's signed exponent bias
+pub(crate) fn resolve_bias(info: u32) -> i32 {
+    (((info >> 16) & 0x3F) as i32) << 26 >> 26
+}
+
+/// A resolve's colour scale: the colour times 2^`resolve_bias`. Gears of War resolves its HDR
+/// scene with -3 and multiplies by 8 when drawing it back (unscaled, its scene came out 8 times
+/// as bright as on the reference emulator); it leaves alpha as it is, so the bias is taken to
+/// scale RGB only
 pub(crate) fn resolve_scale(info: u32) -> f32 {
-    let bias = (((info >> 16) & 0x3F) as i32) << 26 >> 26;
+    2f32.powi(resolve_bias(info))
+}
+
+/// A render target's colour write scale: `RB_COLOR_INFO` bits 20-25 (`COLOR_EXP_BIAS`,
+/// AMD R6xx / Adreno a2xx signed 6-bit exponent bias) multiply RGB written to EDRAM by
+/// `2^bias`, leaving alpha untouched. Gears of War 3 renders its 16:16:16:16 fixed-point
+/// DOF/bloom passes with `+5` (`× 32`) and resolves them with `-5` (`÷ 32`); without the
+/// write bias every pass darkened RGB by 32× and blacked out the out-of-focus background.
+pub(crate) fn color_exp_scale(info: u32) -> f32 {
+    let bias = (((info >> 20) & 0x3F) as i32) << 26 >> 26;
     2f32.powi(bias)
 }
 
@@ -550,5 +570,23 @@ mod resolve_format_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn color_exp_scale_decodes_signed_six_bit_bias() {
+        // RB_COLOR_INFO bits 20..25: signed 6-bit exponent bias
+        assert_eq!(color_exp_scale(0x0000_0658), 1.0);
+        // Gears of War 3 DOF/bloom: +5 (× 32) paired with resolve -5 (÷ 32)
+        assert_eq!(color_exp_scale(0x0055_0658), 32.0);
+        assert_eq!(resolve_scale(0x003B_0D01), 1.0 / 32.0);
+        assert_eq!(
+            color_exp_scale(0x0055_0658) * resolve_scale(0x003B_0D01),
+            1.0
+        );
+        // Negative bias (-5 = 0x3B in bits 20..25)
+        assert_eq!(color_exp_scale(0x03B0_0000), 1.0 / 32.0);
+        // Extremes: -32 (0x20) and +31 (0x1F)
+        assert_eq!(color_exp_scale(0x0200_0000), 2f32.powi(-32));
+        assert_eq!(color_exp_scale(0x01F0_0000), 2f32.powi(31));
     }
 }

@@ -14,7 +14,8 @@ use ash::vk;
 const VERTEX_SPIRV: &[u8] = include_bytes!("copy/copy.vert.spv");
 const FRAGMENT_SPIRV: &[u8] = include_bytes!("copy/copy.frag.spv");
 /// The fragment shader's push constant: the source origin minus the destination origin, the
-/// colour scale (a resolve's exponent bias; 1 otherwise) and the gather (`Gather`)
+/// colour scale (a resolve's exponent bias; 1 otherwise) and the gather (`Gather`) with the
+/// clamp in bits 9-11 (`Clamp`)
 const PUSH_BYTES: u32 = 16;
 
 /// How a destination pixel takes the source (`copy/copy.frag`): one texel, or the samples of a
@@ -67,6 +68,24 @@ pub const FORMATS: [vk::Format; 7] = [
     vk::Format::R8_UNORM,
     vk::Format::R16_SFLOAT,
 ];
+/// Bits 9-11 of the gather word: the result clamped (`Clamp`)
+const CLAMP_SHIFT: u32 = 9;
+
+/// The range a copy clamps its result to: what a resolve into a fixed-point format stores
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Clamp {
+    None,
+    /// 0..1 (unsigned normalized)
+    Unit,
+    /// -1..1 (signed normalized)
+    SignedUnit,
+    /// RGB as the bits of the nearest 7e3 float over 1023: a 2:10:10:10 texture of a 7e3
+    /// surface's output (`float10_alias`) reads the bits the resolve kept
+    Float7e3Bits,
+    /// RGB 0..31.875, alpha 0..1: what a 7e3 surface holds (blending into it saturates there;
+    /// kept as half floats, the surface's copies clamp)
+    Float7e3Range,
+}
 /// One triangle covers the viewport
 const VERTICES: u32 = 3;
 
@@ -233,7 +252,8 @@ impl CopyPipeline {
 
     /// Records the copy of the source behind `set` into `target` (a COLOR_ATTACHMENT_OPTIMAL
     /// view of `format`, one of `FORMATS`): the destination rectangle `area` gets the texels from `area`'s origin moved by
-    /// `delta` (source origin minus destination origin), RGB times `scale`. Outside any rendering pass; binds its
+    /// `delta` (source origin minus destination origin), RGB times `scale`, clamped as
+    /// `clamp` says. Outside any rendering pass; binds its
     /// own pipeline and set (the caller rebinds its own afterwards).
     pub fn record(
         &self,
@@ -246,6 +266,7 @@ impl CopyPipeline {
         delta: [i32; 2],
         scale: f32,
         gather: Gather,
+        clamp: Clamp,
     ) {
         let pipeline = FORMATS
             .iter()
@@ -258,7 +279,8 @@ impl CopyPipeline {
             .store_op(vk::AttachmentStoreOp::STORE)];
         let mut push: Vec<u8> = delta.iter().flat_map(|value| value.to_le_bytes()).collect();
         push.extend_from_slice(&scale.to_le_bytes());
-        push.extend_from_slice(&gather.code().to_le_bytes());
+        let gather = gather.code() | (clamp as u32) << CLAMP_SHIFT;
+        push.extend_from_slice(&gather.to_le_bytes());
         // SAFETY: recording into a command buffer being recorded, outside rendering
         unsafe {
             device.cmd_begin_rendering(

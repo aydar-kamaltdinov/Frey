@@ -13,6 +13,13 @@ pub const HEADER_READ_SIZE: usize = 0x971A;
 /// Shorter prefix that already holds every non-image field
 pub const HEADER_FIELDS_END: usize = 0x171A;
 
+/// XCONTENT_LICENSE[16] (xkelib xamXContent.h): licensee id u64, license bits u32, flags u32
+pub const LICENSE_DESCRIPTORS: usize = 0x22C;
+pub const LICENSE_COUNT: usize = 0x10;
+pub const LICENSE_SIZE: usize = 0x10;
+pub const LICENSE_BITS: usize = 0x8;
+pub const LICENSE_FLAGS: usize = 0xC;
+
 pub const HEADER_SIZE: usize = 0x340;
 pub const CONTENT_TYPE: usize = 0x344;
 pub const METADATA_VERSION: usize = 0x348;

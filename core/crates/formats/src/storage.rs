@@ -29,6 +29,13 @@ pub trait ReadAt: Send + Sync {
         self.len() == 0
     }
 
+    /// Where the bytes lie in the image they come from (a disc image's byte offset of a file's
+    /// first byte), when known: the order files are placed in (`NtQueryInformationFile` class
+    /// 26). None for files read from a folder.
+    fn image_offset(&self) -> Option<u64> {
+        None
+    }
+
     /// Reads `length` bytes from `offset` into a new buffer.
     fn read_vec(&self, offset: u64, length: usize) -> Result<Vec<u8>> {
         let mut buffer = vec![0; length];
@@ -136,11 +143,25 @@ impl ReadAt for SubStorage {
         check_range(offset, buffer.len(), self.length)?;
         self.inner.read_at(self.offset + offset, buffer)
     }
+
+    /// Its start in the storage it is a part of, inside that storage's own place
+    fn image_offset(&self) -> Option<u64> {
+        Some(self.inner.image_offset().unwrap_or(0) + self.offset)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parts_know_their_place_in_the_image() {
+        let image: Arc<dyn ReadAt> = Arc::new(MemoryStorage::new(vec![0; 0x4000]));
+        assert_eq!(image.image_offset(), None);
+        let partition: Arc<dyn ReadAt> = Arc::new(SubStorage::new(image, 0x1000, 0x2000).unwrap());
+        let file = SubStorage::new(partition, 0x800, 0x100).unwrap();
+        assert_eq!(file.image_offset(), Some(0x1800));
+    }
 
     #[test]
     fn memory_reads_are_exact() {

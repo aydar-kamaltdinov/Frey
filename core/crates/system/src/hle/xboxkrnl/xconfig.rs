@@ -15,7 +15,7 @@ pub fn ex_get_x_config_setting(call: &mut Call) -> Result<Outcome, Failure> {
     let buffer = call.argument_u32(2);
     let size = call.argument(3) as u16 as usize;
     let needed_out = call.argument_u32(4);
-    let Some(value) = xconfig::setting(category, key) else {
+    let Some(value) = xconfig::setting(category, key, call.kernel.language.0) else {
         return Err(Failure::Unsupported(format!(
             "XConfig category {category:#x} key {key:#x}"
         )));

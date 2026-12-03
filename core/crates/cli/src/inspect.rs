@@ -228,6 +228,6 @@ fn short(compression: &frey_formats::xex::header::Compression) -> String {
         None => "uncompressed".into(),
         Basic(blocks) => format!("basic, {} blocks", blocks.len()),
         Normal { window_size, .. } => format!("LZX, window {window_size:#x}"),
-        Delta => "delta".into(),
+        Delta { window_size, .. } => format!("delta patch, LZX window {window_size:#x}"),
     }
 }

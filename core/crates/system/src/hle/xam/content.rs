@@ -5,11 +5,13 @@
 //! user index a call names (`kernel::content`, kept on the host when there is storage);
 //! content enumerations list them. XContentCreateEnumerator arguments (NFS 825B5910):
 //! user, device id, content type, flags, item count, buffer size*, HANDLE* (XDK public docs).
+//! The title's DLC (`kernel::dlc`) is listed with every user's packages and opened read-only.
 
 use frey_cpu::memory::Memory;
 
 use super::super::{Call, Failure, Outcome};
 use super::overlapped::{complete_overlapped, ERROR_IO_PENDING};
+use crate::kernel::dlc::CONTENT_TYPE_MARKETPLACE;
 
 const ERROR_SUCCESS: u64 = 0;
 const ERROR_NO_MORE_FILES: u64 = 0x12;
@@ -132,10 +134,9 @@ pub fn xam_enumerate(call: &mut Call) -> Result<Outcome, Failure> {
                 *unit,
             )?;
         }
-        let name: Vec<u8> = file_name
-            .bytes()
-            .take(CONTENT_FILE_NAME_LENGTH - 1)
-            .collect();
+        // All 42 bytes when the name fills them (console DLC names do): no terminator then,
+        // as XCONTENT_DATA has none to spare; the padding after it is zero
+        let name: Vec<u8> = file_name.bytes().take(CONTENT_FILE_NAME_LENGTH).collect();
         call.memory
             .write_bytes(at + CONTENT_DATA_FILE_NAME, &name)?;
     }
@@ -240,12 +241,15 @@ const ROOT_NAME_LIMIT: usize = 64;
 const CREATE_NEW: u32 = 1;
 const CREATE_ALWAYS: u32 = 2;
 const OPEN_EXISTING: u32 = 3;
+const OPEN_ALWAYS: u32 = 4;
 const TRUNCATE_EXISTING: u32 = 5;
 const CREATION_MASK: u32 = 0xF;
 const DISPOSITION_CREATED: u32 = 1;
 const DISPOSITION_OPENED: u32 = 2;
 const ERROR_FILE_NOT_FOUND: u64 = 2;
 const ERROR_ALREADY_EXISTS: u64 = 0xB7;
+/// Win32 ERROR_ACCESS_DENIED: a DLC package cannot be created or emptied
+const ERROR_ACCESS_DENIED: u64 = 5;
 
 /// The display name of an XCONTENT_DATA (UTF-16 units up to the terminator)
 fn read_display_name(call: &mut Call, data: u32) -> Result<Vec<u16>, Failure> {
@@ -298,6 +302,13 @@ fn content_create(call: &mut Call, overlapped: u32) -> Result<Outcome, Failure> 
         .read_c_string(data + CONTENT_DATA_FILE_NAME, CONTENT_FILE_NAME_LENGTH)?;
     let file_name = String::from_utf8_lossy(&file_name).into_owned();
     let display_name = read_display_name(call, data)?;
+    if content_type == CONTENT_TYPE_MARKETPLACE {
+        if let Some(outcome) =
+            open_dlc(call, &root, &file_name, flags, disposition_out, license_out)?
+        {
+            return finish(call, overlapped, outcome);
+        }
+    }
     let content = &mut call.kernel.files.content;
     let existing = content.package(owner, content_type, &file_name);
     let creation = flags & CREATION_MASK;
@@ -332,6 +343,52 @@ fn content_create(call: &mut Call, overlapped: u32) -> Result<Outcome, Failure> 
         return Ok(Outcome::Return(ERROR_IO_PENDING));
     }
     Ok(Outcome::Return(result))
+}
+
+/// The result of a call, through its XOVERLAPPED when it has one
+fn finish(call: &mut Call, overlapped: u32, result: u64) -> Result<Outcome, Failure> {
+    if overlapped != 0 {
+        complete_overlapped(call, overlapped, result as u32, 0)?;
+        return Ok(Outcome::Return(ERROR_IO_PENDING));
+    }
+    Ok(Outcome::Return(result))
+}
+
+/// XamContentCreate of a DLC package (`kernel::dlc`): mounted read-only at `<root>:` when the
+/// flags only open it, ERROR_ACCESS_DENIED when they would create or empty it; None when the
+/// title has no DLC of that name (the call goes on as for any package)
+fn open_dlc(
+    call: &mut Call,
+    root: &str,
+    file_name: &str,
+    flags: u32,
+    disposition_out: u32,
+    license_out: u32,
+) -> Result<Option<u64>, Failure> {
+    let content = &mut call.kernel.files.content;
+    let Some(dlc) = content.dlc(file_name) else {
+        return Ok(None);
+    };
+    let (volume, license) = (dlc.volume.clone(), dlc.license_mask);
+    let result = match flags & CREATION_MASK {
+        OPEN_EXISTING | OPEN_ALWAYS => {
+            content
+                .read_only
+                .insert(crate::kernel::content::mount_key(root), volume);
+            if disposition_out != 0 {
+                call.memory.write_u32(disposition_out, DISPOSITION_OPENED)?;
+            }
+            if license_out != 0 {
+                call.memory.write_u32(license_out, license)?;
+            }
+            ERROR_SUCCESS
+        }
+        _ => ERROR_ACCESS_DENIED,
+    };
+    call.kernel.files.log.push(format!(
+        "content create {root:?} DLC {file_name:?} flags {flags:#x} -> {result:#x} license {license:08X}"
+    ));
+    Ok(Some(result))
 }
 
 /// XamContentClose(root name, XOVERLAPPED*): unmounts the package (its files stay; a changed

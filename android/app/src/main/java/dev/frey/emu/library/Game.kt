@@ -22,10 +22,15 @@ data class Game(
     val cover: String = "",
     /** Why some metadata is missing */
     val note: String = "",
+    /** The game's DLC packages found in the games directory */
+    val dlc: List<DlcPackage> = emptyList(),
 ) {
     /** The picture the card shows: the cover, else the embedded icon. */
     val image: String get() = cover.ifBlank { icon }
 }
+
+/** A DLC package: its SAF document and the name its header gives */
+data class DlcPackage(val uri: String, val name: String)
 
 enum class NameSource {
     PackageHeader,

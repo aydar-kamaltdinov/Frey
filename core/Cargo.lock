@@ -142,6 +142,7 @@ dependencies = [
  "aes",
  "cbc",
  "lzxd",
+ "sha1",
 ]
 
 [[package]]

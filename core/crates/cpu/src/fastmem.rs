@@ -204,74 +204,179 @@ impl Drop for Fastmem {
 const HOT_FAULTS: u32 = 8;
 /// Accesses waiting to be patched, at most (more wait for the next faults)
 const PENDING: usize = 64;
+const PENDING_EMPTY: usize = usize::MAX;
+
+/// Segmented storage for lock-free concurrent reads from SIGSEGV handlers while the compiler
+/// appends new sites: 512 × 4096 = 2,097,152 sites per code arena, zero reallocations.
+const CHUNK_SHIFT: usize = 12;
+const CHUNK_SIZE: usize = 1 << CHUNK_SHIFT;
+const CHUNK_MASK: usize = CHUNK_SIZE - 1;
+const MAX_CHUNKS: usize = 512;
+
+struct FaultChunk {
+    sites: std::cell::UnsafeCell<[(usize, usize); CHUNK_SIZE]>,
+    faults: [std::sync::atomic::AtomicU32; CHUNK_SIZE],
+}
+
+impl FaultChunk {
+    fn new_boxed() -> *mut Self {
+        let chunk = Box::new(Self {
+            sites: std::cell::UnsafeCell::new([(0, 0); CHUNK_SIZE]),
+            faults: std::array::from_fn(|_| std::sync::atomic::AtomicU32::new(0)),
+        });
+        Box::into_raw(chunk)
+    }
+}
 
 /// Where generated code may fault on purpose and where it goes on: host addresses of fastmem
 /// accesses and of their slow paths, in the order blocks were appended (ascending, as the code
-/// memory fills from its start; cleared with it). The signal handler counts faults per access
-/// and lists the hot ones; the JIT patches them outside generated code (`take_hot`).
+/// memory fills from its start; cleared with it).
+///
+/// Lock-free and async-signal-safe for concurrent readers (SIGSEGV handlers on worker threads)
+/// while a single writer (the compiler thread) appends new entries with `Release` ordering.
 pub struct FaultSites {
-    sites: Vec<(usize, usize)>,
-    faults: Vec<std::sync::atomic::AtomicU32>,
+    chunks: Box<[std::sync::atomic::AtomicPtr<FaultChunk>]>,
+    len: std::sync::atomic::AtomicUsize,
     pending: [std::sync::atomic::AtomicUsize; PENDING],
-    pending_count: std::sync::atomic::AtomicUsize,
+    pending_head: std::sync::atomic::AtomicUsize,
+    pending_any: std::sync::atomic::AtomicBool,
 }
+
+// SAFETY: chunks are append-only and never reallocated; readers only inspect indices `< len`
+// after an `Acquire` load of `len`, and `faults` / `pending` use atomics.
+unsafe impl Send for FaultSites {}
+unsafe impl Sync for FaultSites {}
 
 impl Default for FaultSites {
     fn default() -> Self {
         Self {
-            sites: Vec::new(),
-            faults: Vec::new(),
-            pending: std::array::from_fn(|_| Default::default()),
-            pending_count: Default::default(),
+            chunks: (0..MAX_CHUNKS)
+                .map(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()))
+                .collect(),
+            len: std::sync::atomic::AtomicUsize::new(0),
+            pending: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(PENDING_EMPTY)),
+            pending_head: std::sync::atomic::AtomicUsize::new(0),
+            pending_any: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+impl Drop for FaultSites {
+    fn drop(&mut self) {
+        for slot in self.chunks.iter() {
+            let ptr = slot.load(std::sync::atomic::Ordering::Relaxed);
+            if !ptr.is_null() {
+                // SAFETY: allocated with `Box::into_raw` in `FaultChunk::new_boxed`
+                unsafe { drop(Box::from_raw(ptr)) };
+            }
         }
     }
 }
 
 impl FaultSites {
-    pub fn add(&mut self, access: usize, resume: usize) {
-        debug_assert!(self.sites.last().is_none_or(|last| last.0 < access));
-        self.sites.push((access, resume));
-        self.faults.push(Default::default());
+    #[inline]
+    fn site_at(&self, index: usize) -> (usize, usize) {
+        let ptr = self.chunks[index >> CHUNK_SHIFT].load(std::sync::atomic::Ordering::Acquire);
+        // SAFETY: `index < len` was observed with `Acquire`, so this chunk and slot are
+        // initialized and immutable for the lifetime of this `FaultSites` (until `clear`/`Drop`).
+        unsafe { (*(*ptr).sites.get())[index & CHUNK_MASK] }
     }
 
+    #[inline]
+    fn fault_counter_at(&self, index: usize) -> &std::sync::atomic::AtomicU32 {
+        let ptr = self.chunks[index >> CHUNK_SHIFT].load(std::sync::atomic::Ordering::Acquire);
+        // SAFETY: as in `site_at`.
+        unsafe { &(*ptr).faults[index & CHUNK_MASK] }
+    }
+
+    /// Appends one site. Must be called by a single writer (exclusive or single compiler thread).
+    pub fn add(&self, access: usize, resume: usize) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        let index = self.len.load(Relaxed);
+        let chunk_idx = index >> CHUNK_SHIFT;
+        if chunk_idx >= MAX_CHUNKS {
+            return;
+        }
+        debug_assert!(index == 0 || self.site_at(index - 1).0 < access);
+        let mut ptr = self.chunks[chunk_idx].load(Acquire);
+        if ptr.is_null() {
+            ptr = FaultChunk::new_boxed();
+            self.chunks[chunk_idx].store(ptr, Release);
+        }
+        // SAFETY: single writer owns every index `>= len`; readers only access `< len`.
+        unsafe {
+            (*(*ptr).sites.get())[index & CHUNK_MASK] = (access, resume);
+            (*ptr).faults[index & CHUNK_MASK].store(0, Relaxed);
+        }
+        self.len.store(index + 1, Release);
+    }
+
+    /// Resets all sites (single-threaded flush only, when no thread is executing this arena).
     pub fn clear(&mut self) {
-        self.sites.clear();
-        self.faults.clear();
-        self.pending_count
-            .store(0, std::sync::atomic::Ordering::Relaxed);
+        use std::sync::atomic::Ordering::Relaxed;
+        self.len.store(0, Relaxed);
+        for slot in &self.pending {
+            slot.store(PENDING_EMPTY, Relaxed);
+        }
+        self.pending_head.store(0, Relaxed);
+        self.pending_any.store(false, Relaxed);
     }
 
-    /// The slow path of the access at host address `pc` (the signal handler: counts the fault)
+    /// The slow path of the access at host address `pc` (the signal handler: counts the fault).
     pub fn resume(&self, pc: usize) -> Option<usize> {
-        use std::sync::atomic::Ordering::Relaxed;
-        let index = self.sites.binary_search_by_key(&pc, |site| site.0).ok()?;
-        if self.faults[index].fetch_add(1, Relaxed) + 1 == HOT_FAULTS {
-            let count = self.pending_count.load(Relaxed);
-            if count < PENDING {
-                self.pending[count].store(index, Relaxed);
-                self.pending_count.store(count + 1, Relaxed);
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        let len = self.len.load(Acquire);
+        if len == 0 {
+            return None;
+        }
+        let mut low = 0usize;
+        let mut high = len;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let (access, resume) = self.site_at(mid);
+            if access < pc {
+                low = mid + 1;
+            } else if access > pc {
+                high = mid;
             } else {
-                // Full: counted again from the start, listed by a later fault
-                self.faults[index].store(0, Relaxed);
+                let counter = self.fault_counter_at(mid);
+                if counter.fetch_add(1, Relaxed) + 1 == HOT_FAULTS {
+                    let slot = self.pending_head.fetch_add(1, Relaxed) % PENDING;
+                    if self.pending[slot]
+                        .compare_exchange(PENDING_EMPTY, mid, Release, Relaxed)
+                        .is_ok()
+                    {
+                        self.pending_any.store(true, Release);
+                    } else {
+                        // Full: counted again from the start, listed by a later fault
+                        counter.store(0, Relaxed);
+                    }
+                }
+                return Some(resume);
             }
         }
-        Some(self.sites[index].1)
+        None
     }
 
     /// The accesses that became hot since the last call: (access, slow path) host addresses.
-    /// Called on the thread that runs the code, outside it (no fault can interleave).
+    /// Safe to call concurrently with worker SIGSEGV handlers.
     pub fn take_hot(&self) -> Vec<(usize, usize)> {
-        use std::sync::atomic::Ordering::Relaxed;
-        let count = self.pending_count.swap(0, Relaxed);
-        (0..count)
-            .map(|slot| self.sites[self.pending[slot].load(Relaxed)])
-            .collect()
+        use std::sync::atomic::Ordering::AcqRel;
+        if !self.pending_any.swap(false, AcqRel) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for slot in &self.pending {
+            let index = slot.swap(PENDING_EMPTY, AcqRel);
+            if index != PENDING_EMPTY {
+                out.push(self.site_at(index));
+            }
+        }
+        out
     }
 
     pub fn has_hot(&self) -> bool {
-        self.pending_count
-            .load(std::sync::atomic::Ordering::Relaxed)
-            != 0
+        self.pending_any.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 

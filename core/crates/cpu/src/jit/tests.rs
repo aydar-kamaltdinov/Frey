@@ -2127,3 +2127,43 @@ fn exits_compiled_before_their_target_are_linked_later() {
     assert_eq!(jit.late_links, 1);
     assert!(!jit.pending_links.contains_key(&(CODE + b_offset)));
 }
+
+/// `mtctr r10; loop: stbu r9,1(r11); bdnz loop; mfctr r5` for `iterations` rounds: CTR
+/// is counted down in a cache register, written back wherever the quantum's budget ends the
+/// block, and read back from the register after the loop
+fn counted_store_loop(pair: &mut Pair, fast: bool, iterations: u64) {
+    const BDNZ_BACK_ONE: u32 = (16 << 26) | (0b10000 << 21) | (4u32.wrapping_neg() & 0xFFFC);
+    let mtctr_r10 = x_form(10, 0, 0, 467, false) | spr_field(9);
+    let mfctr_r5 = x_form(5, 0, 0, 339, false) | spr_field(9);
+    let stbu_r9_r11 = d_form(39, 9, 11, 1);
+    let program = [mtctr_r10, stbu_r9_r11, BDNZ_BACK_ONE, mfctr_r5];
+    for budget in [3u64, 7, 37, 1_000_000] {
+        let mut state = ThreadState {
+            pc: CODE,
+            ..Default::default()
+        };
+        state.gpr[9] = 0x5A;
+        state.gpr[10] = iterations;
+        state.gpr[11] = u64::from(DATA + 0x100);
+        compare_budget_open(pair, &program, state, 0xC7E0, fast, budget);
+    }
+}
+
+#[test]
+fn ctr_in_a_cache_register_matches_the_interpreter() {
+    let Some(mut pair) = Pair::new() else { return };
+    const BCTR: u32 = (19 << 26) | (0b10100 << 21) | (528 << 1);
+    let mtctr_r3 = x_form(3, 0, 0, 467, false) | spr_field(9);
+    for fast in [false, true] {
+        for iterations in [1u64, 2, 17, 512] {
+            counted_store_loop(&mut pair, fast, iterations);
+        }
+        // An indirect jump straight from the cache register (the low two bits dropped)
+        let mut state = ThreadState {
+            pc: CODE,
+            ..Default::default()
+        };
+        state.gpr[3] = u64::from(CODE + 0x40) | 3;
+        compare(&mut pair, &[mtctr_r3, BCTR], state, 0xBC7E, fast);
+    }
+}

@@ -25,6 +25,7 @@ val adrenotoolsJniLibs = layout.buildDirectory.dir("adrenotoolsJniLibs")
 /** One line of `git` output for the About screen, or "unknown" outside a Git checkout */
 fun git(vararg arguments: String): String =
     providers.exec {
+        workingDir = rootProject.projectDir
         commandLine("git", *arguments)
         isIgnoreExitValue = true
     }.standardOutput.asText.get().trim().ifEmpty { "unknown" }
@@ -152,6 +153,7 @@ val buildRustCore by tasks.registering(Exec::class) {
     workingDir = coreDirectory
     environment("PATH", "$cargoHome:${System.getenv("PATH")}")
     environment("ANDROID_NDK_HOME", android.ndkDirectory.absolutePath)
+    environment("CARGO_BUILD_JOBS", "4")
     commandLine(listOf(
         "$cargoHome/cargo", "ndk",
         "--target", "arm64-v8a",

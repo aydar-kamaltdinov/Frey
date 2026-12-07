@@ -24,6 +24,7 @@ pub mod pm4;
 pub mod registers;
 pub mod renderer;
 pub mod replay;
+mod ring_publication;
 pub mod shader;
 mod shader_early;
 pub mod texture;

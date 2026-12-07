@@ -6,6 +6,8 @@
 //! The system layer implements this over the console's address space (and later a fastmem
 //! mapping for the JIT); tests use a flat buffer.
 
+use std::sync::{atomic::AtomicU64, Arc};
+
 /// An access the memory refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemoryFault {
@@ -83,9 +85,13 @@ pub trait Memory {
         self.write(address, &value.to_be_bytes())
     }
 
-    /// Marks the page holding `address` as holding decoded code: a later change of its bytes
-    /// or mapping must change [`Memory::code_epoch`].
-    fn watch_code(&mut self, _address: u32) {}
+    /// Marks the page holding `address` before fetching instructions for a cache. A later
+    /// change of its bytes or mapping must change [`Memory::code_epoch`]. Callers use the
+    /// epoch around the fetch to detect a concurrent write. Paged memory must report a
+    /// missing mapping here, so a mapping installed during the fetch cannot evade the watch.
+    fn watch_code(&mut self, _address: u32) -> Result<(), MemoryFault> {
+        Ok(())
+    }
 
     /// The interpreter's next instruction and link register, for debugging aids that name
     /// the code behind an access (`FREY_WATCH`).
@@ -95,6 +101,13 @@ pub trait Memory {
     /// A value that changes whenever watched code may have changed (decode caches drop
     /// their contents then).
     fn code_epoch(&self) -> u64;
+
+    /// The same epoch as a stable counter for inline JIT instruction synchronization.
+    /// The owned reference keeps the counter alive across calls into memory helpers.
+    /// If absent, a generated `isync` returns to the dispatcher to read the epoch.
+    fn code_epoch_counter(&self) -> Option<Arc<AtomicU64>> {
+        None
+    }
 
     /// Direct access for generated code, when this memory offers it.
     fn fast_tables(&mut self) -> Option<FastTables> {

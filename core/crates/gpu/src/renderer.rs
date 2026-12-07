@@ -44,6 +44,18 @@ pub fn shader_hash(words: &[u32]) -> u64 {
     hasher.finish()
 }
 
+/// Whether shader loads, translations and Vulkan pipeline creation share a trace.
+pub fn pipeline_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = std::env::var("FREY_PIPELINE_TRACE").is_ok_and(|value| value == "1");
+        if enabled {
+            crate::freeze_journal::seconds();
+        }
+        enabled
+    })
+}
+
 impl Draw<'_> {
     pub fn primitive(&self) -> u32 {
         self.initiator & 0x3F
@@ -61,6 +73,25 @@ impl Draw<'_> {
     pub fn index_32(&self) -> bool {
         self.initiator & (1 << 11) != 0
     }
+}
+
+/// Cumulative rendering counters from completed submissions.
+#[derive(Clone, Copy)]
+pub struct RendererWork {
+    /// Sum of device timestamp intervals, if available. Intervals may overlap or include waits.
+    pub device_elapsed_ns: Option<u64>,
+    /// Host elapsed time waiting for the recording thread to submit commands.
+    pub submission_wait_ns: u64,
+    /// Host elapsed time waiting for submitted work to signal its fence.
+    pub fence_wait_ns: u64,
+}
+
+/// The guest swap that supplied a completed front-buffer copy, with its pixel dimensions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameInfo {
+    pub sequence: u64,
+    pub width: u32,
+    pub height: u32,
 }
 
 pub trait Renderer: Send {
@@ -132,6 +163,16 @@ pub trait Renderer: Send {
         Some((width, height))
     }
 
+    /// Copies the latest completed front buffer, reusing `rgba` without waiting for the GPU.
+    /// If `after` is set, returns only a picture from a newer guest swap.
+    fn latest_frame_after(
+        &mut self,
+        _after: Option<u64>,
+        _rgba: &mut Vec<u8>,
+    ) -> Option<FrameInfo> {
+        None
+    }
+
     /// The image a resolve wrote at `address` as RGBA8 (debug captures), if there is one.
     fn capture(&mut self, _address: u32) -> Option<(u32, u32, Vec<u8>)> {
         None
@@ -145,6 +186,11 @@ pub trait Renderer: Send {
     /// Debug lines (draw descriptions)
     fn log_lines(&self) -> Vec<String> {
         Vec::new()
+    }
+
+    /// A snapshot for measuring work between two points, without waiting for more results.
+    fn completed_work(&self) -> Option<RendererWork> {
+        None
     }
 
     /// Statistics for reports

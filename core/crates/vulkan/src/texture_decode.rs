@@ -22,11 +22,11 @@ const GROUP: u32 = 64;
 /// Upload buffers with a descriptor set at most (the slots in flight)
 const MAX_SETS: u32 = 16;
 
+#[derive(Default)]
 pub(crate) struct TextureDecoder {
     set_layout: vk::DescriptorSetLayout,
     pool: vk::DescriptorPool,
     layout: vk::PipelineLayout,
-    module: vk::ShaderModule,
     pipeline: vk::Pipeline,
     /// The set naming each upload buffer
     sets: frey_gpu::fast_hash::FastMap<vk::Buffer, vk::DescriptorSet>,
@@ -67,65 +67,83 @@ impl TextureDecoder {
         if std::env::var_os("FREY_CPU_TEXTURE_DECODE").is_some_and(|v| v == "1") {
             return None;
         }
-        // SAFETY: object creation with valid infos; destroyed in `destroy`
+        let mut decoder = Self::default();
+        if decoder.initialize(device, cache).is_err() {
+            // None of these handles have been used by any submission yet.
+            decoder.destroy(device);
+            return None;
+        }
+        Some(decoder)
+    }
+
+    /// Each successful step stores its handle immediately so the caller can free it if a
+    /// later step fails. Uncreated handles are null.
+    fn initialize(
+        &mut self,
+        device: &ash::Device,
+        cache: vk::PipelineCache,
+    ) -> Result<(), vk::Result> {
+        // SAFETY: each object is created with valid infos referencing live handles.
         unsafe {
             let binding = [vk::DescriptorSetLayoutBinding::default()
                 .binding(0)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE)];
-            let set_layout = device
-                .create_descriptor_set_layout(
-                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding),
-                    None,
-                )
-                .ok()?;
+            self.set_layout = device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding),
+                None,
+            )?;
             let sizes = [vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(MAX_SETS)];
-            let pool = device
-                .create_descriptor_pool(
-                    &vk::DescriptorPoolCreateInfo::default()
-                        .max_sets(MAX_SETS)
-                        .pool_sizes(&sizes),
-                    None,
-                )
-                .ok()?;
+            self.pool = device.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(MAX_SETS)
+                    .pool_sizes(&sizes),
+                None,
+            )?;
             let push = [vk::PushConstantRange::default()
                 .stage_flags(vk::ShaderStageFlags::COMPUTE)
                 .size(PUSH_BYTES)];
-            let layouts = [set_layout];
-            let layout = device
-                .create_pipeline_layout(
-                    &vk::PipelineLayoutCreateInfo::default()
-                        .set_layouts(&layouts)
-                        .push_constant_ranges(&push),
-                    None,
-                )
-                .ok()?;
+            let layouts = [self.set_layout];
+            self.layout = device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&layouts)
+                    .push_constant_ranges(&push),
+                None,
+            )?;
             let code: Vec<u32> = SPIRV
                 .chunks_exact(4)
                 .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect();
             let module = device
-                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
-                .ok()?;
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
             let stage = vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::COMPUTE)
                 .module(module)
                 .name(c"main");
             let info = vk::ComputePipelineCreateInfo::default()
                 .stage(stage)
-                .layout(layout);
-            let pipeline = device.create_compute_pipelines(cache, &[info], None).ok()?[0];
-            Some(Self {
-                set_layout,
-                pool,
-                layout,
-                module,
-                pipeline,
-                sets: Default::default(),
-            })
+                .layout(self.layout);
+            let result = device.create_compute_pipelines(cache, &[info], None);
+            // Vulkan permits destroying the module as soon as pipeline creation returns.
+            device.destroy_shader_module(module, None);
+            match result {
+                Ok(pipelines) => {
+                    self.pipeline = pipelines[0];
+                    Ok(())
+                }
+                Err((pipelines, error)) => {
+                    // Vulkan requires releasing any successful elements of a failed call.
+                    for pipeline in pipelines {
+                        if pipeline != vk::Pipeline::null() {
+                            device.destroy_pipeline(pipeline, None);
+                        }
+                    }
+                    Err(error)
+                }
+            }
         }
     }
 
@@ -297,13 +315,100 @@ impl TextureDecoder {
     }
 
     pub(crate) fn destroy(&self, device: &ash::Device) {
-        // SAFETY: the GPU finished with them (the renderer waited for every submission)
+        // SAFETY: handles are null or owned here. They were either never submitted or the
+        // renderer has already waited for every submission that uses them.
         unsafe {
             device.destroy_pipeline(self.pipeline, None);
-            device.destroy_shader_module(self.module, None);
             device.destroy_pipeline_layout(self.layout, None);
             device.destroy_descriptor_pool(self.pool, None);
             device.destroy_descriptor_set_layout(self.set_layout, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::Context;
+
+    #[test]
+    #[ignore = "requires an available headless Vulkan device with compute"]
+    fn compute_decoder_uploads_a_solid_bc1_block() {
+        const SOURCE_BYTES: u64 = 8;
+        const TEXEL_BYTES: u64 = 16 * 4;
+        let context = Context::new().expect("headless Vulkan required");
+        let mut decoder = TextureDecoder::new(context.vk(), vk::PipelineCache::null())
+            .expect("texture compute pipeline required");
+        let upload = context
+            .buffer(
+                SOURCE_BYTES + TEXEL_BYTES,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
+                true,
+            )
+            .unwrap();
+        let readback = context
+            .buffer(TEXEL_BYTES, vk::BufferUsageFlags::TRANSFER_DST, true)
+            .unwrap();
+        // SAFETY: an unused coherent host mapping. A solid red BC1 block uses selector zero
+        // for every pixel and places RGB565 red in the first endpoint.
+        unsafe {
+            std::slice::from_raw_parts_mut(upload.mapped.unwrap(), SOURCE_BYTES as usize)
+                .copy_from_slice(&[0, 0xf8, 0, 0, 0, 0, 0, 0]);
+        }
+        let decode = decoder
+            .prepare(
+                context.vk(),
+                upload.buffer,
+                Pass {
+                    source_word: 0,
+                    target_word: (SOURCE_BYTES / 4) as u32,
+                    blocks_x: 1,
+                    blocks_y: 1,
+                    width: 4,
+                    height: 4,
+                    format: FORMAT_DXT1,
+                    swizzle: 0x688, // X, Y, Z, W
+                    tiled: false,
+                    tail: (0, 0),
+                    pitch_blocks: 1,
+                    endian: 0,
+                    words: (SOURCE_BYTES / 4) as u32,
+                    blocks_only: false,
+                },
+            )
+            .expect("descriptor allocation");
+        context
+            .submit_and_wait(|device, command| {
+                decode(device, command);
+                let copy = vk::BufferCopy::default()
+                    .src_offset(SOURCE_BYTES)
+                    .size(TEXEL_BYTES);
+                let to_host = vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::HOST_READ);
+                // SAFETY: decode's barrier makes the texels available to this transfer.
+                unsafe {
+                    device.cmd_copy_buffer(command, upload.buffer, readback.buffer, &[copy]);
+                    device.cmd_pipeline_barrier(
+                        command,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::HOST,
+                        vk::DependencyFlags::empty(),
+                        &[to_host],
+                        &[],
+                        &[],
+                    );
+                }
+            })
+            .unwrap();
+        // SAFETY: the transfer finished and the coherent buffer belongs to this test.
+        let texels =
+            unsafe { std::slice::from_raw_parts(readback.mapped.unwrap(), TEXEL_BYTES as usize) };
+        assert!(texels
+            .chunks_exact(4)
+            .all(|pixel| pixel == [255, 0, 0, 255]));
+        decoder.destroy(context.vk());
+        context.destroy_buffer(&readback);
+        context.destroy_buffer(&upload);
     }
 }

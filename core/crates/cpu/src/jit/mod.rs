@@ -19,6 +19,7 @@ pub mod shared;
 #[cfg(test)]
 mod tests;
 mod translate;
+mod usage;
 
 pub use shared::{SharedCodeCache, SharedJitWorker};
 
@@ -50,6 +51,10 @@ pub struct Context<M: Memory> {
     /// `translate::LOOKUP_MULTIPLIER`, loaded into a register by fastmem blocks' prologue
     /// (`translate::host::MULTIPLIER`)
     lookup_multiplier: u64,
+    /// Counter owned by the run loop and the epoch of this compiled entry, loaded together
+    /// by generated `isync`. Null when the memory has no directly readable counter.
+    code_epoch_counter: *const std::sync::atomic::AtomicU64,
+    entry_epoch: u64,
     state: *mut ThreadState,
     memory: *mut M,
     exit: Option<Exit>,
@@ -116,6 +121,14 @@ const _: () = {
     assert!(
         std::mem::offset_of!(Context<crate::memory::FlatMemory>, lookup_multiplier)
             == translate::CONTEXT_LOOKUP_MULTIPLIER as usize
+    );
+    assert!(
+        std::mem::offset_of!(Context<crate::memory::FlatMemory>, code_epoch_counter)
+            == translate::CONTEXT_CODE_EPOCH_COUNTER as usize
+    );
+    assert!(
+        std::mem::offset_of!(Context<crate::memory::FlatMemory>, entry_epoch)
+            == translate::CONTEXT_CODE_EPOCH_COUNTER as usize + 8
     );
 };
 
@@ -555,7 +568,15 @@ extern "C" fn fallback<M: Memory>(
         let answer = unsafe { (*hook)(state, memory, pc) };
         match answer {
             CallAnswer::NotHandled => {}
-            CallAnswer::Continue => return HELPER_NEXT,
+            CallAnswer::Continue if memory.code_epoch() == context.entry_epoch => {
+                return HELPER_NEXT;
+            }
+            CallAnswer::Continue => {
+                // The continuation may already be linked to code the hook made stale.
+                // The hook left the next PC in state. Retire the call and dispatch again.
+                state.retired_instructions += index + 1;
+                return HELPER_BRANCHED;
+            }
             CallAnswer::EndQuantum | CallAnswer::PollWait => {
                 state.retired_instructions += index + 1;
                 context.exit = Some(Exit::CallHandled {
@@ -709,6 +730,11 @@ pub struct JitStatistics {
     pub memory_accesses: u64,
     /// Fastmem accesses patched to branch to their slow paths (`FaultSites`)
     pub hot_accesses: u64,
+    /// The shared cache's ring (`shared::ring`): parts dropped, the blocks they held, and
+    /// blocks compiled again after their part was dropped
+    pub dropped_parts: u64,
+    pub dropped_blocks: u64,
+    pub regenerated_blocks: u64,
 }
 
 pub struct Jit<M: Memory> {
@@ -763,7 +789,28 @@ impl Placed {
     }
 }
 
-/// Splits `translation` at its `cold_start` for the code memory's two halves: branches between
+/// Space used after relocation. Each conditional branch across the split adds
+/// one veneer to its source side, exactly as emitted by `place_split`.
+fn split_bytes(translation: &translate::Translation) -> (usize, usize) {
+    let split = translation.cold_start;
+    let mut hot = split;
+    let mut cold = translation.code.len() - split;
+    for &(from, to, kind) in &translation.branches {
+        if (from < split) != (to < split) && !matches!(kind, arm64::Branch::Always) {
+            if from < split {
+                hot += 1;
+            } else {
+                cold += 1;
+            }
+        }
+    }
+    (
+        hot * arm64::INSTRUCTION_BYTES,
+        cold * arm64::INSTRUCTION_BYTES,
+    )
+}
+
+/// Splits `translation` at its `cold_start` for the two execution addresses: branches between
 /// the parts pointed again (a B directly, B.cond / CBZ through a veneer B at the end of its
 /// part), jumps into other blocks pointed there
 fn place_split(translation: &translate::Translation, hot_base: u64, cold_base: u64) -> Placed {
@@ -857,6 +904,20 @@ impl BlockMap {
 
     fn flush(&mut self) {
         let _ = std::io::Write::write_all(&mut self.lines, b"flush\n");
+    }
+
+    /// What a block translates: `info <pc> <guest instructions> <main bytes> <slow-path
+    /// bytes> <memory accesses>` (for the arena analysis: repeated or overlapping guest code)
+    fn block_info(
+        &mut self,
+        pc: u32,
+        instructions: usize,
+        main: usize,
+        slow: usize,
+        accesses: usize,
+    ) {
+        let line = format!("info {pc:08x} {instructions} {main} {slow} {accesses}\n");
+        let _ = std::io::Write::write_all(&mut self.lines, line.as_bytes());
     }
 }
 
@@ -990,6 +1051,7 @@ impl<M: Memory> Jit<M> {
             fallback: fallback::<M> as *const () as usize as u64,
             read: read_memory::<M> as *const () as usize as u64,
             write: write_memory::<M> as *const () as usize as u64,
+            usage_mark: 0,
         };
         // A translation links straight to blocks compiled before; when the arena is full it is
         // cleared, those links point into code about to be overwritten, so the block is
@@ -1003,6 +1065,8 @@ impl<M: Memory> Jit<M> {
                 let page = blocks[(target >> PAGE_SHIFT) as usize].as_deref()?;
                 page[(target >> 2) as usize & (SLOTS - 1)].map(|entry| entry as usize as u64)
             };
+            // The block stays inside its page, including all analysis passes.
+            memory.watch_code(pc).ok()?;
             let attempt = translate::translate(
                 pc,
                 |address| memory.read_u32(address).ok(),
@@ -1019,30 +1083,24 @@ impl<M: Memory> Jit<M> {
                 self.count_yield_hints,
                 &linked,
             )?;
-            // Room for both parts and a veneer per branch between them
-            let spare = attempt.branches.len() * arm64::INSTRUCTION_BYTES;
-            let hot = attempt.cold_start * arm64::INSTRUCTION_BYTES + spare;
-            let cold = (attempt.code.len() - attempt.cold_start) * arm64::INSTRUCTION_BYTES + spare;
-            let memory = self.code.as_ref()?;
-            if memory.remaining() >= hot && memory.cold_remaining() >= cold {
-                translation = Some(attempt);
+            if memory.code_epoch() != self.epoch {
+                // The run loop will discard code and links from the previous epoch.
+                return None;
+            }
+            let (hot, cold) = split_bytes(&attempt);
+            if let Some((hot_base, cold_base)) = self.code.as_ref()?.block_addresses(hot, cold) {
+                translation = Some((attempt, hot_base, cold_base));
                 break;
             }
             self.flush();
         }
-        let translation = translation?;
-        let (hot_base, cold_base) = {
-            let code = self.code.as_ref()?;
-            (code.next_address(), code.next_cold_address())
-        };
+        let (translation, hot_base, cold_base) = translation?;
         let placed = place_split(&translation, hot_base, cold_base);
         let bytes = translation.code.len() * arm64::INSTRUCTION_BYTES;
-        // The block stays inside its page: one mark covers it
-        memory.watch_code(pc);
-        let entry = self.code.as_mut()?.append(&placed.hot)?;
-        debug_assert_eq!(entry as u64, hot_base);
-        let cold_entry = self.code.as_mut()?.append_cold(&placed.cold)?;
-        debug_assert_eq!(cold_entry as u64, cold_base);
+        self.code
+            .as_mut()?
+            .install((hot_base, cold_base), &placed.hot, &placed.cold);
+        let entry = hot_base as usize;
         for &(access, resume) in &translation.fault_sites {
             self.fault_sites.add(
                 placed.address(access) as usize,
@@ -1069,8 +1127,8 @@ impl<M: Memory> Jit<M> {
             }
         }
         if let Some(map) = &mut self.map {
-            map.block(entry as usize, pc, &placed.hot);
-            map.block(cold_entry as usize, pc, &placed.cold);
+            map.block(entry, pc, &placed.hot);
+            map.block(cold_base as usize, pc, &placed.cold);
         }
         self.statistics.blocks += 1;
         self.statistics.guest_instructions += translation.instructions as u64;
@@ -1120,6 +1178,10 @@ impl<M: Memory> Jit<M> {
         if self.code.is_none() || interpreted_mode(state) {
             return self.interpreter.run(state, memory, budget);
         }
+        let epoch_counter = memory.code_epoch_counter();
+        let epoch_pointer = epoch_counter
+            .as_ref()
+            .map_or(std::ptr::null(), std::sync::Arc::as_ptr);
         let tables = memory.fast_tables();
         let fast = tables.is_some();
         let tables = tables.unwrap_or(FastTables {
@@ -1164,13 +1226,13 @@ impl<M: Memory> Jit<M> {
                         work.compiles += 1;
                         work.compile_nanos += nanos;
                     });
+                    // Do not use a new epoch to make old blocks and direct links look current.
+                    if memory.code_epoch() != epoch {
+                        continue;
+                    }
                     compiled
                 } {
-                    Some(entry) => {
-                        // Compiling marked a code page: maybe a new epoch, the block stays
-                        self.epoch = memory.code_epoch();
-                        entry
-                    }
+                    Some(entry) => entry,
                     None => {
                         // Not translatable (undefined, unimplemented, unreadable): the
                         // interpreter runs it and reports
@@ -1194,6 +1256,8 @@ impl<M: Memory> Jit<M> {
                 scratch: [0; 2],
                 fastmem: tables.fastmem,
                 lookup_multiplier: u64::from(translate::LOOKUP_MULTIPLIER),
+                code_epoch_counter: epoch_pointer,
+                entry_epoch: epoch,
                 state: state_pointer,
                 memory,
                 exit: None,

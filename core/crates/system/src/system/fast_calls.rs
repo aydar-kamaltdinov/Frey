@@ -12,6 +12,11 @@
 //! Semantics as the locked implementations (`hle::xboxkrnl::irql`, `threads`): a spin lock is
 //! a guest word holding its owner (the KTHREAD) while taken, taken with compare-exchange by both
 //! paths; a taken lock makes the call run again on the thread's next quantum.
+//!
+//! `System::run_workers` refreshes kernel snapshots before dispatch while it exclusively
+//! owns `System`. Workers read immutable snapshots; live TLS allocation flags and the handle
+//! close watermark invalidate answers that cannot wait until the next run. Queued
+//! notifications fall back to the kernel, which owns and consumes their queues.
 
 use frey_gpu::fast_hash::FastMap as HashMap;
 use std::sync::atomic::Ordering;
@@ -41,6 +46,105 @@ const NO_YIELD_PERFORMED: u64 = 0x4000_0024;
 /// next video frame looks up the export, calls it and yields until there is one (Forza
 /// Horizon 2: 77000 rounds a second). Plain spin waits on locks look nothing up
 const POLLS_BEFORE_WAIT: u32 = 8;
+
+/// What became of a fast-call candidate mutant wait or release (report: `mutant_report`)
+#[derive(Clone, Copy)]
+enum MutantOutcome {
+    /// Answered without the kernel's lock
+    Answered,
+    /// An alertable wait (APCs may run): the kernel's
+    Alertable,
+    /// The handle is not in the run's copy of the table (opened during the run)
+    NewHandle,
+    /// A handle was closed during the run: the copy is no longer trusted
+    HandleClosed,
+    /// The object is no mutant (an event, a semaphore, a thread...): the kernel's
+    OtherObject,
+    /// Held by another thread: the caller waits in the kernel
+    HeldByOther,
+    /// Released while threads wait on it, or by a thread that does not own it
+    ReleaseNeedsKernel,
+}
+
+const MUTANT_OUTCOMES: [(MutantOutcome, &str); 7] = [
+    (MutantOutcome::Answered, "answered without the lock"),
+    (MutantOutcome::Alertable, "alertable"),
+    (MutantOutcome::NewHandle, "handle opened during the run"),
+    (
+        MutantOutcome::HandleClosed,
+        "a handle closed during the run",
+    ),
+    (MutantOutcome::OtherObject, "not a mutant"),
+    (MutantOutcome::HeldByOther, "held by another thread"),
+    (
+        MutantOutcome::ReleaseNeedsKernel,
+        "release with waiters or not the owner",
+    ),
+];
+
+/// Counts by `MutantOutcome`, [waits, releases], in shards of their own cache line: the
+/// fast mutant calls run ~77k/s on all workers, and one shared counter line bounced between
+/// their cores on every call. A thread counts in its own shard (`MUTANT_SHARD`); the report
+/// adds them up
+#[repr(align(64))]
+struct MutantShard([[std::sync::atomic::AtomicU64; MUTANT_OUTCOMES.len()]; 2]);
+
+/// Shards: at least the parallel workers, so each counts on a line of its own
+const MUTANT_SHARDS: usize = 8;
+
+static MUTANT_COUNTS: [MutantShard; MUTANT_SHARDS] = [const {
+    MutantShard(
+        [const { [const { std::sync::atomic::AtomicU64::new(0) }; MUTANT_OUTCOMES.len()] }; 2],
+    )
+}; MUTANT_SHARDS];
+
+/// Hands out shards to threads in turn
+static NEXT_MUTANT_SHARD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    /// This thread's shard of `MUTANT_COUNTS`
+    static MUTANT_SHARD: usize =
+        NEXT_MUTANT_SHARD.fetch_add(1, Ordering::Relaxed) % MUTANT_SHARDS;
+}
+
+fn count_mutant(release: bool, outcome: MutantOutcome) {
+    let shard = MUTANT_SHARD.with(|shard| *shard);
+    MUTANT_COUNTS[shard].0[release as usize][outcome as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// `outcome`'s count of waits (`release` false) or releases over all shards
+fn mutant_count(release: usize, outcome: usize) -> u64 {
+    MUTANT_COUNTS
+        .iter()
+        .map(|shard| shard.0[release][outcome].load(Ordering::Relaxed))
+        .sum()
+}
+
+/// Report lines: mutant waits and releases workers made, by what became of them (a call
+/// through the kernel takes its lock: `kernel calls under the lock`)
+pub(crate) fn mutant_report() -> Vec<String> {
+    [
+        "mutant waits (NtWaitForSingleObjectEx on parallel workers)",
+        "mutant releases (NtReleaseMutant on parallel workers)",
+    ]
+    .iter()
+    .enumerate()
+    .filter_map(|(release, what)| {
+        let total: u64 = (0..MUTANT_OUTCOMES.len())
+            .map(|outcome| mutant_count(release, outcome))
+            .sum();
+        (total > 0).then(|| {
+            let parts: Vec<String> = MUTANT_OUTCOMES
+                .iter()
+                .map(|&(outcome, name)| {
+                    format!("{name} {}", mutant_count(release, outcome as usize))
+                })
+                .collect();
+            format!("{what}: {total}: {}", parts.join(", "))
+        })
+    })
+    .collect()
+}
 
 thread_local! {
     /// Mutant waits and releases without the kernel's lock (`FastCall::WaitForMutant`); off with
@@ -82,6 +186,16 @@ pub(super) enum FastCall {
     TlsGetValue,
     WaitForMutant,
     ReleaseMutant,
+    DelayExecution,
+    SetEvent,
+    ClearEvent,
+    KeSetEvent,
+    KeResetEvent,
+    AudioSubmitFrame,
+    AudioVolumeChangeMask,
+    AudioVoiceVolume,
+    AudioSpeakerConfig,
+    InputGetCapabilities,
     MultiByteToUnicodeN,
     UnicodeToMultiByteN,
 }
@@ -112,6 +226,16 @@ impl FastCall {
             "KeTlsGetValue" => Self::TlsGetValue,
             "NtWaitForSingleObjectEx" => Self::WaitForMutant,
             "NtReleaseMutant" => Self::ReleaseMutant,
+            "KeDelayExecutionThread" => Self::DelayExecution,
+            "NtSetEvent" => Self::SetEvent,
+            "NtClearEvent" => Self::ClearEvent,
+            "KeSetEvent" => Self::KeSetEvent,
+            "KeResetEvent" => Self::KeResetEvent,
+            "XAudioSubmitRenderDriverFrame" => Self::AudioSubmitFrame,
+            "XAudioGetVoiceCategoryVolumeChangeMask" => Self::AudioVolumeChangeMask,
+            "XAudioGetVoiceCategoryVolume" => Self::AudioVoiceVolume,
+            "XAudioGetSpeakerConfig" => Self::AudioSpeakerConfig,
+            "XamInputGetCapabilities" | "XamInputGetCapabilitiesEx" => Self::InputGetCapabilities,
             "RtlMultiByteToUnicodeN" => Self::MultiByteToUnicodeN,
             "RtlUnicodeToMultiByteN" => Self::UnicodeToMultiByteN,
             _ => return None,
@@ -141,15 +265,17 @@ pub(super) struct FastCalls {
     /// The XUIDs signed in when the run began. Titles ask for these and for the devices below
     /// all the time, while they change on events; a run of the workers is short
     xuids: [Option<u64>; USERS],
+    /// Connected controller slots when the run began (for XamInputGetCapabilities)
+    pads_connected: [bool; USERS],
+    /// Shared lock-free/queued host audio output sink (for XAudioSubmitRenderDriverFrame)
+    audio_output: std::sync::Arc<crate::kernel::audio::AudioOutput>,
     /// Whether any listener had a notification when the run began; posted later: next run
     notifications_pending: bool,
-    /// The handle table when the run began and the closes counted then: good while no handle
-    /// was closed (`crate::kernel::handles::closes`); a newer handle goes through the kernel
-    handles: AddressMap<u32>,
-    handle_closes: u64,
+    /// Lock-free per-handle atomic view shared with `Handles`: closing an unrelated file or
+    /// event handle updates only its own slot without invalidating open mutant handles
+    handles: crate::kernel::handles::LiveHandles,
     /// Change-detection watermarks so `refresh` rebuilds tables only when kernel state changed
     modules_loaded: usize,
-    handles_generation: u64,
     tracing_imports: bool,
     /// Objects with waiters and the lock of mutant state (`crate::kernel::scheduler::Contended`)
     contended: crate::kernel::scheduler::Contended,
@@ -166,23 +292,22 @@ impl FastCalls {
             clock: system.kernel.clock.view(),
             exports: HashMap::default(),
             xuids: [None; USERS],
+            pads_connected: [false; USERS],
+            audio_output: system.kernel.audio.output.clone(),
             notifications_pending: false,
-            handles: AddressMap::default(),
-            handle_closes: 0,
+            handles: system.kernel.handles.live(),
             modules_loaded: usize::MAX,
-            handles_generation: u64::MAX,
-            tracing_imports: !system.trace_import.is_some(),
+            tracing_imports: !system.trace.imports_enabled(),
             contended: system.kernel.scheduler.contended.clone(),
         };
         fast.refresh(system);
         fast
     }
 
-    /// Incrementally updates cached tables before a worker run, skipping rebuilds of
-    /// `sites`, `exports`, `audio_frame_sites`, and `handles` when their kernel sources
-    /// have not changed since the previous run.
+    /// Updates snapshots before a worker run. Call-site, export and handle tables are rebuilt
+    /// only when their sources change; small profile and notification snapshots refresh each run.
     pub(super) fn refresh(&mut self, system: &System) {
-        let tracing = system.trace_import.is_some();
+        let tracing = system.trace.imports_enabled();
         if self.slots != system.imports.len() || self.tracing_imports != tracing {
             self.sites = AddressMap::default();
             if !tracing {
@@ -211,6 +336,22 @@ impl FastCalls {
                 .collect();
             self.modules_loaded = modules_loaded;
         }
+        self.xuids = std::array::from_fn(|index| {
+            system
+                .kernel
+                .profiles
+                .user(index as u32)
+                .map(|profile| profile.xuid)
+        });
+        self.pads_connected = std::array::from_fn(|index| {
+            system
+                .kernel
+                .input
+                .pads
+                .get(index)
+                .is_some_and(|pad| pad.connected)
+        });
+        self.notifications_pending = system.kernel.notifications.has_queued();
     }
 
     /// Whether the call at `call_site` has a fast form
@@ -218,9 +359,10 @@ impl FastCalls {
         self.sites.get(&call_site).is_some()
     }
 
-    /// Counters owned by one worker. No other worker writes this vector during a run.
-    pub(super) fn new_counts(&self) -> Vec<u64> {
-        vec![0; self.slots]
+    /// Clears one worker's counters for the current import snapshot, reusing its buffer.
+    pub(super) fn reset_counts(&self, counts: &mut Vec<u64>) {
+        counts.clear();
+        counts.resize(self.slots, 0);
     }
 
     /// Runs the call at `call_site` when it has a fast form that does not need the kernel now
@@ -362,23 +504,39 @@ fn run(
         }
         // A mutant free or the thread's own: taken as `scheduler::evaluate` takes it. Anything
         // else (another object, held by another thread, alertable: APCs) through the kernel
+        FastCall::WaitForMutant | FastCall::ReleaseMutant if !FAST_MUTANTS.with(|on| *on) => {
+            return Ok(None);
+        }
         FastCall::WaitForMutant => {
             if argument(2) != 0 {
+                count_mutant(false, MutantOutcome::Alertable);
                 return Ok(None);
             }
-            let Some(object) = answers.mutant_object(argument(0) as u32) else {
+            let handle = argument(0) as u32;
+            if let Err(outcome) = answers.mutant_object(handle) {
+                count_mutant(false, outcome);
                 return Ok(None);
-            };
+            }
             let thread = current_thread(state, memory)?;
             let _held = answers.contended.lock().unwrap_or_else(|p| p.into_inner());
+            let object = match answers.mutant_object(handle) {
+                Ok(object) => object,
+                Err(outcome) => {
+                    count_mutant(false, outcome);
+                    return Ok(None);
+                }
+            };
             if !is_mutant(memory, object)? {
+                count_mutant(false, MutantOutcome::OtherObject);
                 return Ok(None);
             }
             let signal = memory.read_u32(object + header::SIGNAL_STATE)? as i32;
             let owner = memory.read_u32(object + MUTANT_OWNER)?;
             if signal <= 0 && owner != thread {
+                count_mutant(false, MutantOutcome::HeldByOther);
                 return Ok(None);
             }
+            count_mutant(false, MutantOutcome::Answered);
             // No waiter can be readied by a take: the signal count needs no note
             memory.write_u32(object + header::SIGNAL_STATE, (signal - 1) as u32)?;
             memory.write_u32(object + MUTANT_OWNER, thread)?;
@@ -387,17 +545,29 @@ fn run(
         // The owner gives a mutant back that no thread waits on (`Contended`), as
         // `sync::release_mutant`; with waiters through the kernel (it wakes them)
         FastCall::ReleaseMutant => {
-            let Some(object) = answers.mutant_object(argument(0) as u32) else {
+            let handle = argument(0) as u32;
+            if let Err(outcome) = answers.mutant_object(handle) {
+                count_mutant(true, outcome);
                 return Ok(None);
-            };
+            }
             let thread = current_thread(state, memory)?;
             let held = answers.contended.lock().unwrap_or_else(|p| p.into_inner());
-            if held.contains(&object) || !is_mutant(memory, object)? {
+            let object = match answers.mutant_object(handle) {
+                Ok(object) => object,
+                Err(outcome) => {
+                    count_mutant(true, outcome);
+                    return Ok(None);
+                }
+            };
+            if !is_mutant(memory, object)? {
+                count_mutant(true, MutantOutcome::OtherObject);
                 return Ok(None);
             }
-            if memory.read_u32(object + MUTANT_OWNER)? != thread {
+            if held.contains(&object) || memory.read_u32(object + MUTANT_OWNER)? != thread {
+                count_mutant(true, MutantOutcome::ReleaseNeedsKernel);
                 return Ok(None);
             }
+            count_mutant(true, MutantOutcome::Answered);
             let previous = memory.read_u32(object + header::SIGNAL_STATE)? as i32;
             memory.write_u32(object + header::SIGNAL_STATE, (previous + 1) as u32)?;
             if previous + 1 > 0 {
@@ -427,6 +597,120 @@ fn run(
             }
             0
         }
+        // Sleep(0) (non-alertable zero-interval delay) gives up the quantum without taking
+        // the kernel lock; non-zero or alertable delays go to the scheduler/APC path.
+        FastCall::DelayExecution => {
+            if argument(1) as u32 != 0 {
+                return Ok(None);
+            }
+            let interval = argument(2) as u32;
+            if interval != 0 && memory.read_u64(interval)? != 0 {
+                return Ok(None);
+            }
+            state.gpr[3] = crate::hle::status::SUCCESS as u64;
+            return Ok(Some(FastExit::EndQuantum));
+        }
+        // Uncontended event sets and resets serialize through `Contended`: when a waiter is
+        // parked on the event, setting it falls back to the kernel so `wake_held` runs.
+        FastCall::SetEvent => {
+            let handle = argument(0) as u32;
+            if answers.mutant_object(handle).is_err() {
+                return Ok(None);
+            }
+            let held = answers.contended.lock().unwrap_or_else(|p| p.into_inner());
+            let Ok(object) = answers.mutant_object(handle) else {
+                return Ok(None);
+            };
+            if !is_event(memory, object)? || held.contains(&object) {
+                return Ok(None);
+            }
+            let previous = objects::signal_state(memory, object)?;
+            objects::set_signal_state(memory, object, 1)?;
+            drop(held);
+            let out = argument(1) as u32;
+            if out != 0 {
+                memory.write_u32(out, previous as u32)?;
+            }
+            crate::hle::status::SUCCESS as u64
+        }
+        FastCall::ClearEvent => {
+            let handle = argument(0) as u32;
+            if answers.mutant_object(handle).is_err() {
+                return Ok(None);
+            }
+            let _held = answers.contended.lock().unwrap_or_else(|p| p.into_inner());
+            let Ok(object) = answers.mutant_object(handle) else {
+                return Ok(None);
+            };
+            if !is_event(memory, object)? {
+                return Ok(None);
+            }
+            objects::set_signal_state(memory, object, 0)?;
+            crate::hle::status::SUCCESS as u64
+        }
+        FastCall::KeSetEvent => {
+            let object = argument(0) as u32;
+            if object == 0 {
+                return Ok(None);
+            }
+            let held = answers.contended.lock().unwrap_or_else(|p| p.into_inner());
+            if !is_event(memory, object)? || held.contains(&object) {
+                return Ok(None);
+            }
+            let previous = objects::signal_state(memory, object)?;
+            objects::set_signal_state(memory, object, 1)?;
+            previous as u64
+        }
+        FastCall::KeResetEvent => {
+            let object = argument(0) as u32;
+            if object == 0 {
+                return Ok(None);
+            }
+            let _held = answers.contended.lock().unwrap_or_else(|p| p.into_inner());
+            if !is_event(memory, object)? {
+                return Ok(None);
+            }
+            let previous = objects::signal_state(memory, object)?;
+            objects::set_signal_state(memory, object, 0)?;
+            previous as u64
+        }
+        FastCall::AudioSubmitFrame => {
+            if crate::hle::xboxkrnl::xaudio::audio_dump_path().is_some() {
+                return Ok(None);
+            }
+            crate::hle::xboxkrnl::xaudio::submit_render_driver_frame(
+                memory,
+                &answers.audio_output,
+                argument(1) as u32,
+            )?;
+            answers.audio_output.note_fast_frame_submitted();
+            crate::hle::status::SUCCESS as u64
+        }
+        FastCall::AudioVolumeChangeMask => {
+            crate::hle::xboxkrnl::xaudio::write_volume_change_mask(memory, argument(1) as u32)?;
+            crate::hle::status::SUCCESS as u64
+        }
+        FastCall::AudioVoiceVolume => {
+            crate::hle::xboxkrnl::xaudio::write_category_volume(memory, argument(1) as u32)?;
+            crate::hle::status::SUCCESS as u64
+        }
+        FastCall::AudioSpeakerConfig => {
+            crate::hle::xboxkrnl::xaudio::write_speaker_config(memory, argument(0) as u32)?;
+            0
+        }
+        FastCall::InputGetCapabilities => {
+            let user = argument(0);
+            let connected = usize::try_from(user)
+                .ok()
+                .and_then(|index| answers.pads_connected.get(index).copied())
+                .unwrap_or(false);
+            if !connected {
+                crate::hle::xam::input::ERROR_DEVICE_NOT_CONNECTED
+            } else {
+                crate::hle::xam::input::write_capabilities(memory, argument(2) as u32)?;
+                crate::hle::xam::input::ERROR_SUCCESS
+            }
+        }
         FastCall::MultiByteToUnicodeN => {
             let conversion = Conversion::from_arguments(|index| argument(index) as u32);
             strings::multi_byte_to_unicode(memory, &conversion)?;
@@ -443,11 +727,14 @@ fn run(
 }
 
 impl FastCalls {
-    /// The object of `handle` from the run's copy of the handle table, while no handle has
-    /// been closed since
-    fn mutant_object(&self, handle: u32) -> Option<u32> {
-        let object = *self.handles.get(&handle)?;
-        (crate::kernel::handles::closes() == self.handle_closes).then_some(object)
+    /// The live object of `handle` from the lock-free handle view, or why it needs the kernel.
+    #[inline]
+    fn mutant_object(&self, handle: u32) -> Result<u32, MutantOutcome> {
+        match self.handles.load(handle) {
+            crate::kernel::handles::LIVE_UNOPENED => Err(MutantOutcome::NewHandle),
+            crate::kernel::handles::LIVE_CLOSED => Err(MutantOutcome::HandleClosed),
+            object => Ok(object),
+        }
     }
 }
 
@@ -455,6 +742,13 @@ fn is_mutant(memory: &mut GuestMemory, object: u32) -> Result<bool, MemoryFault>
     Ok(matches!(
         objects::object_type(memory, object)?,
         objects::ObjectType::Mutant
+    ))
+}
+
+fn is_event(memory: &mut GuestMemory, object: u32) -> Result<bool, MemoryFault> {
+    Ok(matches!(
+        objects::object_type(memory, object)?,
+        objects::ObjectType::NotificationEvent | objects::ObjectType::SynchronizationEvent
     ))
 }
 
@@ -548,14 +842,162 @@ mod tests {
             clock: Default::default(),
             exports: HashMap::default(),
             xuids: [None; USERS],
+            pads_connected: [false; USERS],
+            audio_output: Default::default(),
             notifications_pending: false,
             handles: Default::default(),
-            handle_closes: crate::kernel::handles::closes(),
             modules_loaded: 0,
-            handles_generation: 0,
             tracing_imports: false,
             contended: Default::default(),
         }
+    }
+
+    #[test]
+    fn refresh_keeps_queued_notifications_on_the_kernel_path() {
+        use crate::kernel::notifications::{Listener, XN_SYS_SIGNINCHANGED};
+
+        const EVENT: u32 = 0x2000;
+        const ID_OUT: u32 = 0x3000;
+        const PARAMETER_OUT: u32 = 0x3004;
+        let mut system = crate::system::audit_deep::empty_system();
+        system.memory.map(0x1000, 0x3000).unwrap();
+        objects::initialize(
+            &mut system.memory,
+            EVENT,
+            objects::ObjectType::NotificationEvent,
+            0,
+        )
+        .unwrap();
+        system.kernel.notifications.insert_listener(
+            EVENT,
+            Listener {
+                areas: 1,
+                ..Listener::default()
+            },
+        );
+        let handle = system.kernel.handles.insert(EVENT);
+        let mut answers = FastCalls::new(&system);
+        let mut state = ThreadState::default();
+        let prepare = |state: &mut ThreadState| {
+            state.gpr[3..7].copy_from_slice(&[
+                handle as u64,
+                0,
+                ID_OUT as u64,
+                PARAMETER_OUT as u64,
+            ]);
+        };
+        prepare(&mut state);
+        assert!(matches!(
+            run(
+                FastCall::NotifyGetNext,
+                0,
+                &mut state,
+                &mut system.memory,
+                &answers
+            )
+            .unwrap(),
+            Some(FastExit::Continue),
+        ));
+        assert_eq!(state.gpr[3], 0);
+
+        // Real kernel state changes between worker runs must reach the cached fast path.
+        system
+            .kernel
+            .notifications
+            .post(&mut system.memory, XN_SYS_SIGNINCHANGED, 1)
+            .unwrap();
+        answers.refresh(&system);
+        prepare(&mut state);
+        assert!(run(
+            FastCall::NotifyGetNext,
+            0,
+            &mut state,
+            &mut system.memory,
+            &answers
+        )
+        .unwrap()
+        .is_none());
+        let outcome = crate::hle::find("xam.xex", "XNotifyGetNext").unwrap()(&mut Call {
+            state: &mut state,
+            memory: &mut system.memory,
+            data: &mut system.data,
+            kernel: &mut system.kernel,
+            image: &system.image,
+        })
+        .unwrap();
+        assert!(matches!(outcome, Outcome::Return(1)));
+        assert_eq!(
+            system.memory.read_u32(ID_OUT).unwrap(),
+            XN_SYS_SIGNINCHANGED
+        );
+        assert_eq!(system.memory.read_u32(PARAMETER_OUT).unwrap(), 1);
+
+        // Once the kernel consumed the queue, the next run can answer an empty poll itself.
+        answers.refresh(&system);
+        prepare(&mut state);
+        assert!(matches!(
+            run(
+                FastCall::NotifyGetNext,
+                0,
+                &mut state,
+                &mut system.memory,
+                &answers
+            )
+            .unwrap(),
+            Some(FastExit::Continue),
+        ));
+        assert_eq!(state.gpr[3], 0);
+    }
+
+    #[test]
+    fn refresh_observes_profile_and_handle_table_changes() {
+        use crate::kernel::profiles::Profile;
+
+        const XUID_OUT: u32 = 0x1000;
+        const FIRST_OBJECT: u32 = 0x2000;
+        const NEXT_OBJECT: u32 = 0x3000;
+        let mut system = crate::system::audit_deep::empty_system();
+        system.memory.map(XUID_OUT, 0x1000).unwrap();
+        system.kernel.profiles.signed_in = [Some(Profile::local("First")), None, None, None];
+        let handle = system.kernel.handles.insert(FIRST_OBJECT);
+        let mut answers = FastCalls::new(&system);
+        let read_xuid = |answers: &FastCalls, memory: &mut GuestMemory| {
+            let mut state = ThreadState::default();
+            state.gpr[3] = 0;
+            state.gpr[5] = XUID_OUT as u64;
+            let exit = run(FastCall::UserXuid, 0, &mut state, memory, answers).unwrap();
+            exit.map(|_| memory.read_u64(XUID_OUT).unwrap())
+        };
+        assert_eq!(
+            read_xuid(&answers, &mut system.memory),
+            Some(Profile::local("First").xuid),
+        );
+        assert_eq!(answers.mutant_object(handle).ok(), Some(FIRST_OBJECT));
+
+        system.kernel.profiles.signed_in[0] = Some(Profile::local("Next"));
+        assert!(system.kernel.handles.repoint(FIRST_OBJECT, NEXT_OBJECT));
+        let added = system.kernel.handles.insert(NEXT_OBJECT);
+        // Newly opened and repointed handles are immediately visible via LiveHandles.
+        assert_eq!(answers.mutant_object(handle).ok(), Some(NEXT_OBJECT));
+        assert_eq!(answers.mutant_object(added).ok(), Some(NEXT_OBJECT));
+        answers.refresh(&system);
+        assert_eq!(
+            read_xuid(&answers, &mut system.memory),
+            Some(Profile::local("Next").xuid),
+        );
+
+        system.kernel.profiles.signed_in[0] = None;
+        assert!(system.kernel.handles.close(added));
+        // Closing `added` marks `added` as HandleClosed while preserving unrelated open `handle`.
+        assert!(matches!(
+            answers.mutant_object(added),
+            Err(MutantOutcome::HandleClosed)
+        ));
+        assert_eq!(answers.mutant_object(handle).ok(), Some(NEXT_OBJECT));
+        answers.refresh(&system);
+        assert_eq!(answers.mutant_object(added).ok(), None);
+        assert_eq!(answers.mutant_object(handle).ok(), Some(NEXT_OBJECT));
+        assert_eq!(read_xuid(&answers, &mut system.memory), None);
     }
 
     #[test]
@@ -612,11 +1054,11 @@ mod tests {
             clock: Default::default(),
             exports: HashMap::default(),
             xuids: [None; USERS],
+            pads_connected: [false; USERS],
+            audio_output: Default::default(),
             notifications_pending: false,
             handles: Default::default(),
-            handle_closes: crate::kernel::handles::closes(),
             modules_loaded: 0,
-            handles_generation: 0,
             tracing_imports: false,
             contended: Default::default(),
         };
@@ -624,8 +1066,10 @@ mod tests {
         answers
             .sites
             .insert(site, (FastCall::PerformanceFrequency, 0));
-        let mut first = answers.new_counts();
-        let mut second = answers.new_counts();
+        let mut first = Vec::new();
+        let mut second = Vec::new();
+        answers.reset_counts(&mut first);
+        answers.reset_counts(&mut second);
         let mut state = ThreadState::default();
         let mut memory = GuestMemory::new();
         assert!(answers
@@ -652,6 +1096,12 @@ mod tests {
             .run(site, &mut state, &mut memory, &mut first)
             .is_none());
         assert_eq!(first, [1]);
+
+        // Reset only this worker for another run, including a changed import count.
+        answers.slots = 2;
+        answers.reset_counts(&mut first);
+        assert_eq!(first, [0, 0]);
+        assert_eq!(second, [1]);
     }
 
     #[test]
@@ -696,14 +1146,37 @@ mod tests {
         assert_eq!(read(&mut memory, PCRS[0], 0), VALUES[0] as u64);
     }
     #[test]
+    fn fast_handle_snapshots_only_observe_closes_in_their_own_table() {
+        let mut own = crate::kernel::handles::Handles::default();
+        let mut other = crate::kernel::handles::Handles::default();
+        let address = 0x1000;
+        let handle = own.insert(address);
+        let sibling = own.insert(0x2000);
+        let other_handle = other.insert(address);
+        let mut answers = no_answers();
+        answers.handles = own.live();
+
+        assert!(other.close(other_handle));
+        assert_eq!(answers.mutant_object(handle).ok(), Some(address));
+        // Closing an unrelated handle in the same table keeps `handle` on the fast path!
+        assert!(own.close(sibling));
+        assert_eq!(answers.mutant_object(handle).ok(), Some(address));
+        assert!(own.close(handle));
+        assert!(matches!(
+            answers.mutant_object(handle),
+            Err(MutantOutcome::HandleClosed)
+        ));
+    }
+
+    #[test]
     fn mutants_are_taken_and_given_back_as_the_kernel_does() {
         const PCRS: [u32; 2] = [0x1000, 0x2000];
         const THREADS: [u32; 2] = [0x5000, 0x6000];
         const MUTANT: u32 = 0x7000;
-        const HANDLE: u32 = 0xF000_0010;
+        const HANDLE: u32 = crate::kernel::handles::FIRST_HANDLE + 0x10;
         const PREVIOUS_OUT: u32 = 0x8000;
-        let mut answers = no_answers();
-        answers.handles.insert(HANDLE, MUTANT);
+        let answers = no_answers();
+        answers.handles.store(HANDLE, MUTANT);
         let mut memory = GuestMemory::new();
         memory.map(0, 0x10000).unwrap();
         for index in 0..2 {
@@ -834,5 +1307,106 @@ mod tests {
             expected[..],
             "nothing past the room is written"
         );
+    }
+
+    #[test]
+    fn uncontended_events_and_zero_delays_match_kernel_and_defer_waiters() {
+        const EVENT: u32 = 0x2000;
+        const PREV_OUT: u32 = 0x2100;
+        const INTERVAL: u32 = 0x2200;
+        const CAPS_FAST: u32 = 0x2300;
+        const CAPS_HLE: u32 = 0x2400;
+        const HANDLE: u32 = crate::kernel::handles::FIRST_HANDLE + 4;
+
+        let mut answers = no_answers();
+        answers.handles.store(HANDLE, EVENT);
+        answers.pads_connected[0] = true;
+        let mut memory = GuestMemory::new();
+        memory.map(0x1000, 0x3000).unwrap();
+        objects::initialize(&mut memory, EVENT, objects::ObjectType::SynchronizationEvent, 0)
+            .unwrap();
+
+        // NtSetEvent on an uncontended event sets signal=1 and writes previous=0
+        let mut state = ThreadState::default();
+        state.gpr[3] = HANDLE as u64;
+        state.gpr[4] = PREV_OUT as u64;
+        assert!(matches!(
+            run(FastCall::SetEvent, 0, &mut state, &mut memory, &answers).unwrap(),
+            Some(FastExit::Continue)
+        ));
+        assert_eq!(state.gpr[3], crate::hle::status::SUCCESS as u64);
+        assert_eq!(memory.read_u32(PREV_OUT).unwrap(), 0);
+        assert_eq!(objects::signal_state(&mut memory, EVENT).unwrap(), 1);
+
+        // KeSetEvent returns previous=1 when already signaled; KeResetEvent clears to 0
+        state.gpr[3] = EVENT as u64;
+        assert!(matches!(
+            run(FastCall::KeSetEvent, 0, &mut state, &mut memory, &answers).unwrap(),
+            Some(FastExit::Continue)
+        ));
+        assert_eq!(state.gpr[3], 1);
+        state.gpr[3] = EVENT as u64;
+        assert!(matches!(
+            run(FastCall::KeResetEvent, 0, &mut state, &mut memory, &answers).unwrap(),
+            Some(FastExit::Continue)
+        ));
+        assert_eq!(state.gpr[3], 1);
+        assert_eq!(objects::signal_state(&mut memory, EVENT).unwrap(), 0);
+
+        // Once contended (a thread waits on EVENT), SetEvent and KeSetEvent fall back to kernel
+        answers.contended.lock().unwrap().insert(EVENT);
+        state.gpr[3] = HANDLE as u64;
+        state.gpr[4] = 0;
+        assert!(run(FastCall::SetEvent, 0, &mut state, &mut memory, &answers)
+            .unwrap()
+            .is_none());
+        state.gpr[3] = EVENT as u64;
+        assert!(run(FastCall::KeSetEvent, 0, &mut state, &mut memory, &answers)
+            .unwrap()
+            .is_none());
+
+        // Sleep(0) ends the quantum without kernel lock; non-zero or alertable delays fall back
+        memory.write_u64(INTERVAL, 0).unwrap();
+        state.gpr[3..6].copy_from_slice(&[1, 0, INTERVAL as u64]);
+        assert!(matches!(
+            run(FastCall::DelayExecution, 0, &mut state, &mut memory, &answers).unwrap(),
+            Some(FastExit::EndQuantum)
+        ));
+        assert_eq!(state.gpr[3], crate::hle::status::SUCCESS as u64);
+        state.gpr[4] = 1; // alertable
+        assert!(run(FastCall::DelayExecution, 0, &mut state, &mut memory, &answers)
+            .unwrap()
+            .is_none());
+        state.gpr[4] = 0;
+        memory.write_u64(INTERVAL, (-10_000i64) as u64).unwrap();
+        assert!(run(FastCall::DelayExecution, 0, &mut state, &mut memory, &answers)
+            .unwrap()
+            .is_none());
+
+        // XamInputGetCapabilities fast path matches HLE byte-for-byte
+        state.gpr[3..6].copy_from_slice(&[0, 0, CAPS_FAST as u64]);
+        assert!(matches!(
+            run(FastCall::InputGetCapabilities, 0, &mut state, &mut memory, &answers).unwrap(),
+            Some(FastExit::Continue)
+        ));
+        assert_eq!(state.gpr[3], 0);
+        let mut hle_state = ThreadState::default();
+        hle_state.gpr[3..6].copy_from_slice(&[0, 0, CAPS_HLE as u64]);
+        let mut data = Default::default();
+        let mut kernel = Default::default();
+        let image = Default::default();
+        let outcome = crate::hle::find("xam.xex", "XamInputGetCapabilities").unwrap()(&mut Call {
+            state: &mut hle_state,
+            memory: &mut memory,
+            data: &mut data,
+            kernel: &mut kernel,
+            image: &image,
+        })
+        .unwrap();
+        assert!(matches!(outcome, Outcome::Return(0)));
+        let (mut fast_bytes, mut hle_bytes) = ([0u8; 20], [0u8; 20]);
+        memory.read(CAPS_FAST, &mut fast_bytes).unwrap();
+        memory.read(CAPS_HLE, &mut hle_bytes).unwrap();
+        assert_eq!(fast_bytes, hle_bytes);
     }
 }

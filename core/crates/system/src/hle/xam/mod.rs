@@ -7,7 +7,7 @@
 mod batch_tests;
 mod content;
 mod heap;
-mod input;
+pub(crate) mod input;
 mod loader;
 mod messages;
 mod net;

@@ -59,8 +59,7 @@ void vertexFetchEntry(uint entry, bool live) {
     vec4 source = r[bits(5u, 6u)];
     uint index = uint(floor(source[bits(30u, 2u)]));
     uint base = push.slots[slot / 4u][slot % 4u];
-    bool inCache = (base & SLOT_IN_CACHE) != 0u;
-    base &= ~SLOT_IN_CACHE;
+    bool inCache = ((push.program.w >> (SLOTS_IN_CACHE_SHIFT + slot)) & 1u) != 0u;
     uint first = base + index * stride + bits(72u, 22u);
     bool signed_ = bit(44u);
     bool integer = bit(45u);

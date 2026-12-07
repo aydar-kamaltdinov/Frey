@@ -16,7 +16,7 @@ pub fn xam_notify_create_listener(call: &mut Call) -> Result<Outcome, Failure> {
     let areas = call.argument(0);
     let event = call.data.allocate(call.memory, EVENT_SIZE)?;
     objects::initialize(call.memory, event, ObjectType::NotificationEvent, 0)?;
-    call.kernel.notifications.listeners.insert(
+    call.kernel.notifications.insert_listener(
         event,
         Listener {
             areas,
@@ -54,17 +54,10 @@ pub fn x_notify_get_next(call: &mut Call) -> Result<Outcome, Failure> {
     let Some(event) = call.kernel.handles.object(handle) else {
         return Ok(Outcome::Return(0));
     };
-    let Some(listener) = call.kernel.notifications.listeners.get_mut(&event) else {
+    let Some(((id, parameter), empty)) = call.kernel.notifications.pop_matching(event, wanted)
+    else {
         return Ok(Outcome::Return(0));
     };
-    let position = listener
-        .queue
-        .iter()
-        .position(|(id, _)| wanted == 0 || *id == wanted);
-    let Some((id, parameter)) = position.and_then(|index| listener.queue.remove(index)) else {
-        return Ok(Outcome::Return(0));
-    };
-    let empty = listener.queue.is_empty();
     if id_out != 0 {
         call.memory.write_u32(id_out, id)?;
     }

@@ -14,8 +14,17 @@ use ash::vk;
 
 const VERTEX_SPIRV: &[u8] = include_bytes!("copy/copy.vert.spv");
 const FRAGMENT_SPIRV: &[u8] = include_bytes!("copy/depth_color.frag.spv");
+// Build this variant with glslangValidator -V --target-env vulkan1.2
+// -DNUMERIC_DEPTH=1 depth_color.frag -o depth_resolve.frag.spv.
+const RESOLVE_SPIRV: &[u8] = include_bytes!("copy/depth_resolve.frag.spv");
 /// The colour targets it writes: 8:8:8:8
 const TARGET_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+pub(crate) const NUMERIC_RESOLVE_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
+    vk::ImageUsageFlags::SAMPLED.as_raw()
+        | vk::ImageUsageFlags::TRANSFER_DST.as_raw()
+        | vk::ImageUsageFlags::TRANSFER_SRC.as_raw()
+        | vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw(),
+);
 /// One triangle covers the viewport
 const VERTICES: u32 = 3;
 /// The fragment shader's push constants: source displacement, stencil source/value and
@@ -58,6 +67,8 @@ pub struct DepthColorPipeline {
     layout: vk::PipelineLayout,
     /// All channels, and all but blue (`Stencil::Kept`)
     pipelines: [vk::Pipeline; 2],
+    /// None before the first resolve, a null pipeline when dual output is unavailable.
+    resolve: Option<vk::Pipeline>,
     /// Texel fetches only: nearest (the stencil view is an integer format)
     sampler: vk::Sampler,
 }
@@ -67,6 +78,73 @@ fn words(bytes: &[u8]) -> Vec<u32> {
         .chunks_exact(4)
         .map(|chunk| u32::from_le_bytes(chunk.try_into().expect("4 bytes")))
         .collect()
+}
+
+/// The pipelines share the same triangle, descriptors and layout. A depth resolve also
+/// writes the sampled D32 value unmodified to its R32_SFLOAT colour attachment.
+fn depth_pipeline(
+    device: &ash::Device,
+    layout: vk::PipelineLayout,
+    vertex: vk::ShaderModule,
+    fragment: vk::ShaderModule,
+    formats: &[vk::Format],
+    mask: vk::ColorComponentFlags,
+) -> Result<vk::Pipeline, vk::Result> {
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vertex)
+            .name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(fragment)
+            .name(c"main"),
+    ];
+    let mut rendering =
+        vk::PipelineRenderingCreateInfo::default().color_attachment_formats(formats);
+    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+    let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let viewport = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let raster = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .line_width(1.0);
+    let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+    let depth = vk::PipelineDepthStencilStateCreateInfo::default();
+    let attachments = [vk::PipelineColorBlendAttachmentState::default().color_write_mask(mask); 2];
+    let blend =
+        vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments[..formats.len()]);
+    let info = vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&vertex_input)
+        .input_assembly_state(&assembly)
+        .viewport_state(&viewport)
+        .rasterization_state(&raster)
+        .multisample_state(&multisample)
+        .color_blend_state(&blend)
+        .depth_stencil_state(&depth)
+        .dynamic_state(&dynamic)
+        .layout(layout)
+        .push_next(&mut rendering);
+    // SAFETY: layouts and shader modules are live on this device, and the fixed-function
+    // state matches dynamic rendering's attachment formats.
+    unsafe {
+        match device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) {
+            Ok(pipelines) => Ok(pipelines[0]),
+            Err((pipelines, error)) => {
+                for pipeline in pipelines {
+                    device.destroy_pipeline(pipeline, None);
+                }
+                Err(error)
+            }
+        }
+    }
 }
 
 impl DepthColorPipeline {
@@ -104,35 +182,6 @@ impl DepthColorPipeline {
                 &vk::ShaderModuleCreateInfo::default().code(&fragment_words),
                 None,
             )?;
-            let stages = [
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::VERTEX)
-                    .module(vertex)
-                    .name(c"main"),
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::FRAGMENT)
-                    .module(fragment)
-                    .name(c"main"),
-            ];
-            let formats = [TARGET_FORMAT];
-            let mut rendering =
-                vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
-            let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
-            let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-                .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-            let viewport = vk::PipelineViewportStateCreateInfo::default()
-                .viewport_count(1)
-                .scissor_count(1);
-            let raster = vk::PipelineRasterizationStateCreateInfo::default()
-                .polygon_mode(vk::PolygonMode::FILL)
-                .cull_mode(vk::CullModeFlags::NONE)
-                .line_width(1.0);
-            let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-                .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-            let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-            let dynamic =
-                vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-            let depth = vk::PipelineDepthStencilStateCreateInfo::default();
             let masks = [
                 vk::ColorComponentFlags::RGBA,
                 vk::ColorComponentFlags::R
@@ -141,25 +190,8 @@ impl DepthColorPipeline {
             ];
             let mut pipelines = [vk::Pipeline::null(); 2];
             for (pipeline, mask) in pipelines.iter_mut().zip(masks) {
-                let attachments =
-                    [vk::PipelineColorBlendAttachmentState::default().color_write_mask(mask)];
-                let blend =
-                    vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
-                let info = vk::GraphicsPipelineCreateInfo::default()
-                    .stages(&stages)
-                    .vertex_input_state(&vertex_input)
-                    .input_assembly_state(&assembly)
-                    .viewport_state(&viewport)
-                    .rasterization_state(&raster)
-                    .multisample_state(&multisample)
-                    .color_blend_state(&blend)
-                    .depth_stencil_state(&depth)
-                    .dynamic_state(&dynamic)
-                    .layout(layout)
-                    .push_next(&mut rendering);
-                *pipeline = device
-                    .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
-                    .map_err(|(_, e)| e)?[0];
+                *pipeline =
+                    depth_pipeline(device, layout, vertex, fragment, &[TARGET_FORMAT], mask)?;
             }
             device.destroy_shader_module(vertex, None);
             device.destroy_shader_module(fragment, None);
@@ -177,14 +209,76 @@ impl DepthColorPipeline {
                 set_layout,
                 layout,
                 pipelines,
+                resolve: None,
                 sampler,
             })
         }
     }
 
-    /// Whether it can write a target of `format`
-    pub fn writes(format: vk::Format) -> bool {
-        format == TARGET_FORMAT
+    /// Makes the depth resolve's pipeline on its first use: one drawing writes the numeric
+    /// R32 output and the packed 8:8:8:8 bits (`record_resolve`)
+    pub(crate) fn prepare_resolve(
+        &mut self,
+        context: &crate::context::Context,
+    ) -> Result<(), String> {
+        if self.resolve.is_none() {
+            let pipeline = self
+                .make_resolve_pipeline(context)
+                .map_err(|error| format!("depth resolve pipeline: {error}"))?;
+            self.resolve = Some(pipeline);
+        }
+        Ok(())
+    }
+
+    fn make_resolve_pipeline(
+        &self,
+        context: &crate::context::Context,
+    ) -> Result<vk::Pipeline, vk::Result> {
+        let device = context.vk();
+        // SAFETY: query the selected device and create shader modules from validated SPIR-V.
+        unsafe {
+            let _ = context
+                .device
+                .instance
+                .get_physical_device_image_format_properties(
+                    context.device.physical,
+                    vk::Format::R32_SFLOAT,
+                    vk::ImageType::TYPE_2D,
+                    vk::ImageTiling::OPTIMAL,
+                    NUMERIC_RESOLVE_USAGE,
+                    vk::ImageCreateFlags::empty(),
+                )?;
+            let make_module = |source| {
+                device.create_shader_module(
+                    &vk::ShaderModuleCreateInfo::default().code(&words(source)),
+                    None,
+                )
+            };
+            let vertex = make_module(VERTEX_SPIRV)?;
+            let fragment = make_module(RESOLVE_SPIRV);
+            let result = fragment.and_then(|fragment| {
+                let result = depth_pipeline(
+                    device,
+                    self.layout,
+                    vertex,
+                    fragment,
+                    &[TARGET_FORMAT, vk::Format::R32_SFLOAT],
+                    vk::ColorComponentFlags::RGBA,
+                );
+                device.destroy_shader_module(fragment, None);
+                result
+            });
+            device.destroy_shader_module(vertex, None);
+            result
+        }
+    }
+
+    /// Whether it can write a target of `format` with `samples` samples a pixel: 8:8:8:8
+    /// (`TARGET_FORMAT`) without MSAA. Its pipelines draw one sample a pixel and the shader
+    /// reads depth and stencil through `sampler2D`/`usampler2D` (`copy/depth_color.frag`),
+    /// which an MSAA depth image cannot be bound to
+    pub fn writes(format: vk::Format, samples: u32) -> bool {
+        format == TARGET_FORMAT && samples <= 1
     }
 
     /// A descriptor set for reading `depth` and `stencil` (views of one depth image, in
@@ -269,6 +363,59 @@ impl DepthColorPipeline {
         floating_depth: bool,
         delta: [i32; 2],
     ) {
+        self.record_outputs(
+            device,
+            command,
+            set,
+            target,
+            None,
+            render_area,
+            areas,
+            stencil,
+            floating_depth,
+            delta,
+        );
+    }
+
+    /// Records both depth views into the same rectangle from one sampled depth/stencil image.
+    pub(crate) fn record_resolve(
+        &self,
+        device: &ash::Device,
+        command: vk::CommandBuffer,
+        set: vk::DescriptorSet,
+        packed: vk::ImageView,
+        numeric: vk::ImageView,
+        area: vk::Rect2D,
+        floating_depth: bool,
+        delta: [i32; 2],
+    ) {
+        self.record_outputs(
+            device,
+            command,
+            set,
+            packed,
+            Some(numeric),
+            area,
+            &[area],
+            Stencil::Image,
+            floating_depth,
+            delta,
+        );
+    }
+
+    fn record_outputs(
+        &self,
+        device: &ash::Device,
+        command: vk::CommandBuffer,
+        set: vk::DescriptorSet,
+        target: vk::ImageView,
+        numeric: Option<vk::ImageView>,
+        render_area: vk::Rect2D,
+        areas: &[vk::Rect2D],
+        stencil: Stencil,
+        floating_depth: bool,
+        delta: [i32; 2],
+    ) {
         if areas.is_empty() {
             return;
         }
@@ -276,6 +423,11 @@ impl DepthColorPipeline {
             Stencil::Kept => (self.pipelines[1], 0, 0),
             Stencil::Constant(value) => (self.pipelines[0], 1, value),
             Stencil::Image => (self.pipelines[0], 0, 0),
+        };
+        let pipeline = if numeric.is_some() {
+            self.resolve.expect("prepared dual resolve pipeline")
+        } else {
+            pipeline
         };
         let push = [
             delta[0] as u32,
@@ -285,11 +437,13 @@ impl DepthColorPipeline {
             floating_depth as u32,
         ];
         let push: Vec<u8> = push.iter().flat_map(|value| value.to_le_bytes()).collect();
-        let attachments = [vk::RenderingAttachmentInfo::default()
-            .image_view(target)
-            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-            .load_op(vk::AttachmentLoadOp::LOAD)
-            .store_op(vk::AttachmentStoreOp::STORE)];
+        let attachments = [target, numeric.unwrap_or_default()].map(|view| {
+            vk::RenderingAttachmentInfo::default()
+                .image_view(view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::STORE)
+        });
         // SAFETY: recording into a command buffer being recorded, outside rendering
         unsafe {
             device.cmd_begin_rendering(
@@ -297,7 +451,7 @@ impl DepthColorPipeline {
                 &vk::RenderingInfo::default()
                     .render_area(render_area)
                     .layer_count(1)
-                    .color_attachments(&attachments),
+                    .color_attachments(&attachments[..1 + usize::from(numeric.is_some())]),
             );
             device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline);
             device.cmd_bind_descriptor_sets(
@@ -339,6 +493,9 @@ impl DepthColorPipeline {
             device.destroy_sampler(self.sampler, None);
             for &pipeline in &self.pipelines {
                 device.destroy_pipeline(pipeline, None);
+            }
+            if let Some(resolve) = self.resolve {
+                device.destroy_pipeline(resolve, None);
             }
             device.destroy_pipeline_layout(self.layout, None);
             device.destroy_descriptor_set_layout(self.set_layout, None);
@@ -683,6 +840,22 @@ mod tests {
     use crate::context::{barrier, layers, Context};
 
     #[test]
+    fn packing_writes_only_single_sample_8888_targets() {
+        assert!(DepthColorPipeline::writes(TARGET_FORMAT, 1));
+        // MSAA: the shader's sampler2D cannot read an MSAA depth image
+        for samples in [2, 4] {
+            assert!(!DepthColorPipeline::writes(TARGET_FORMAT, samples));
+        }
+        for format in [
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::Format::R16G16_SFLOAT,
+            vk::Format::R32_SFLOAT,
+        ] {
+            assert!(!DepthColorPipeline::writes(format, 1));
+        }
+    }
+
+    #[test]
     fn floating_depth_clear_decodes_normal_and_subnormal_fields() {
         for (bits, expected) in [
             (0, 0.0),
@@ -719,16 +892,17 @@ mod tests {
     #[test]
     #[ignore = "requires an available headless Vulkan device"]
     fn compiled_depth_packer_distinguishes_float24_from_unorm24() {
-        const WIDTH: u32 = 6;
+        const WIDTH: u32 = 8;
+        const DEPTH_BYTES: usize = WIDTH as usize * 4;
         let context = Context::new().expect("headless Vulkan required");
-        let pipeline = DepthColorPipeline::new(context.vk()).unwrap();
+        let mut pipeline = DepthColorPipeline::new(context.vk()).unwrap();
         let source_usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
         let depth = context
             .image(
                 WIDTH,
                 1,
                 vk::Format::D32_SFLOAT,
-                source_usage,
+                source_usage | vk::ImageUsageFlags::TRANSFER_SRC,
                 vk::ImageAspectFlags::DEPTH,
             )
             .unwrap();
@@ -754,18 +928,47 @@ mod tests {
                 )
                 .unwrap()
         });
+        pipeline
+            .prepare_resolve(&context)
+            .expect("depth resolve pipeline");
+        let dual = Some({
+            [vk::Format::R32_SFLOAT, TARGET_FORMAT, TARGET_FORMAT].map(|format| {
+                context
+                    .image(
+                        WIDTH + 2,
+                        1,
+                        format,
+                        NUMERIC_RESOLVE_USAGE,
+                        vk::ImageAspectFlags::COLOR,
+                    )
+                    .unwrap()
+            })
+        });
         let staging = context
-            .buffer(32, vk::BufferUsageFlags::TRANSFER_SRC, true)
+            .buffer(
+                u64::from(WIDTH) * 5,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                true,
+            )
             .unwrap();
-        let depths = [0.0f32, 2f32.powi(-34), 2f32.powi(-14), 0.25, 0.5, 1.0];
-        let stencils = [0x00u8, 0x01, 0x5A, 0x80, 0xA5, 0xFF];
-        // SAFETY: the coherent host mapping has 32 bytes and no submission reads it yet.
+        let depths = [
+            0.0f32,
+            2f32.powi(-34),
+            2f32.powi(-14),
+            0.25,
+            0.5,
+            1.0,
+            -0.0,
+            f32::from_bits(1),
+        ];
+        let stencils = [0x00u8, 0x01, 0x5A, 0x80, 0xA5, 0xFF, 0x33, 0x11];
+        // SAFETY: the coherent host mapping contains the allocated depth and stencil words.
         unsafe {
-            let bytes = std::slice::from_raw_parts_mut(staging.mapped.unwrap(), 32);
-            for (out, value) in bytes[..24].chunks_exact_mut(4).zip(depths) {
+            let bytes = std::slice::from_raw_parts_mut(staging.mapped.unwrap(), WIDTH as usize * 5);
+            for (out, value) in bytes[..DEPTH_BYTES].chunks_exact_mut(4).zip(depths) {
                 out.copy_from_slice(&value.to_le_bytes());
             }
-            bytes[24..30].copy_from_slice(&stencils);
+            bytes[DEPTH_BYTES..].copy_from_slice(&stencils);
         }
         let sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
@@ -794,7 +997,7 @@ mod tests {
         };
         context
             .submit_and_wait(|device, command| {
-                for (image, offset) in [(&depth, 0), (&stencil, 24)] {
+                for (image, offset) in [(&depth, 0), (&stencil, DEPTH_BYTES as u64)] {
                     barrier(
                         device,
                         command,
@@ -847,14 +1050,64 @@ mod tests {
                         [0, 0],
                     );
                 }
+                if let Some(dual) = &dual {
+                    for image in dual {
+                        barrier(
+                            device,
+                            command,
+                            image,
+                            vk::ImageLayout::UNDEFINED,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        );
+                        // SAFETY: the whole color image has transfer-destination usage/layout.
+                        unsafe {
+                            device.cmd_clear_color_image(
+                                command,
+                                image.image,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                &vk::ClearColorValue { float32: [1.0; 4] },
+                                &[crate::context::range(image.aspect)],
+                            );
+                        }
+                        barrier(
+                            device,
+                            command,
+                            image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        );
+                    }
+                    for (packed, floating) in dual[1..].iter().zip([false, true]) {
+                        barrier(
+                            device,
+                            command,
+                            &dual[0],
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        );
+                        pipeline.record_resolve(
+                            device,
+                            command,
+                            set,
+                            packed.view,
+                            dual[0].view,
+                            vk::Rect2D {
+                                offset: vk::Offset2D { x: 1, y: 0 },
+                                ..area
+                            },
+                            floating,
+                            [-1, 0],
+                        );
+                    }
+                }
             })
             .unwrap();
         // Independent literal encodings: [0, min subnormal, min normal, 1/4, 1/2, 1].
         let encodings = [
-            [0, 0, 0x000400, 0x400000, 0x800000, 0xFFFFFF],
-            [0, 1, 0x100000, 0xD00000, 0xE00000, 0xF00000],
+            [0, 0, 0x000400, 0x400000, 0x800000, 0xFFFFFF, 0, 0],
+            [0, 1, 0x100000, 0xD00000, 0xE00000, 0xF00000, 0, 0],
         ];
-        for (target, expected_depths) in targets.iter().zip(encodings) {
+        for (mode, (target, expected_depths)) in targets.iter().zip(encodings).enumerate() {
             let pixels = context
                 .read_image(target, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                 .unwrap();
@@ -871,6 +1124,28 @@ mod tests {
                     (encoded >> 16) as u8,
                 ];
                 assert_eq!(pixel, expected, "pixel {index}, depth {}", depths[index]);
+            }
+            if let Some(dual) = &dual {
+                let result = context
+                    .read_image(&dual[mode + 1], vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .unwrap();
+                assert_eq!(&result[4..4 + DEPTH_BYTES], pixels);
+                assert_eq!(&result[..4], &[255; 4]);
+                assert_eq!(&result[4 + DEPTH_BYTES..], &[255; 4]);
+            }
+        }
+        if let Some(dual) = dual {
+            let expected = context
+                .read_image(&depth, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .unwrap();
+            let numeric = context
+                .read_image(&dual[0], vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .unwrap();
+            assert_eq!(&numeric[4..4 + DEPTH_BYTES], expected);
+            assert_eq!(&numeric[..4], &1.0f32.to_le_bytes());
+            assert_eq!(&numeric[4 + DEPTH_BYTES..], &1.0f32.to_le_bytes());
+            for target in &dual {
+                context.destroy_image(target);
             }
         }
         // submit_and_wait and read_image have waited for every use of these resources.

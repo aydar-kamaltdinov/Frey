@@ -188,10 +188,12 @@ pub fn vd_initialize_ring_buffer(call: &mut Call) -> Result<Outcome, Failure> {
     let base = call.argument_u32(0);
     let size_log2 = call.argument_u32(1);
     let dwords = 1u32 << (size_log2 + 1);
+    call.memory.gpu_registers.reset_ring_publication(0);
     call.kernel.graphics.processor().set_ring(base, dwords);
     call.memory
         .gpu_registers
         .set(frey_gpu::registers::CP_RB_WPTR, 0);
+    call.memory.gpu_registers.reset_ring_publication(dwords);
     call.kernel
         .log
         .push(format!("ring buffer {base:08X}, {dwords:#x} dwords"));

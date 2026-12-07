@@ -8,9 +8,11 @@
 //! a single bit). To avoid scanning ~150 rows of primary opcode 31 per word, the decoder
 //! precomputes, for every primary opcode and every value of the low 11 bits (where all extended
 //! opcodes live), the short list of rows that can still match; a word then checks one to three
-//! candidates.
+//! candidates. The immutable lookup tables are built once and shared by all decoders;
+//! each interpreter keeps its own mutable instruction cache. Decoding needs no synchronization.
 
 use super::{table, Opcode};
+use std::sync::OnceLock;
 
 const PRIMARY_COUNT: usize = 64;
 const LOW_BITS: u32 = 11;
@@ -19,6 +21,12 @@ const LOW_MASK: u32 = (1 << LOW_BITS) - 1;
 const PRIMARY_SHIFT: u32 = 26;
 
 pub struct Decoder {
+    rows: &'static [&'static Opcode],
+    slots: &'static [(u32, u16)],
+    candidates: &'static [u16],
+}
+
+struct DecodeTables {
     /// Every row in table order; a row's index is its position here
     rows: Vec<&'static Opcode>,
     /// `(start, length)` into `candidates`, per `primary << 11 | low bits`
@@ -63,8 +71,8 @@ impl Default for Decoder {
     }
 }
 
-impl Decoder {
-    pub fn new() -> Self {
+impl DecodeTables {
+    fn new() -> Self {
         let rows: Vec<&'static Opcode> = table::all().collect();
         let mut buckets: Vec<Vec<u16>> = vec![Vec::new(); PRIMARY_COUNT];
         for (index, opcode) in rows.iter().enumerate() {
@@ -91,6 +99,18 @@ impl Decoder {
             rows,
             slots,
             candidates,
+        }
+    }
+}
+
+impl Decoder {
+    pub fn new() -> Self {
+        static TABLES: OnceLock<DecodeTables> = OnceLock::new();
+        let tables = TABLES.get_or_init(DecodeTables::new);
+        Self {
+            rows: &tables.rows,
+            slots: &tables.slots,
+            candidates: &tables.candidates,
         }
     }
 
@@ -127,6 +147,25 @@ mod tests {
             .decode(word)
             .map(|i| i.mnemonic())
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn concurrent_decoders_share_immutable_tables() {
+        // Every interpreter and compiler sees the same row IDs without duplicating the
+        // large dispatch tables, including when initialized on different host threads.
+        let decoder = Decoder::new();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let expected = &decoder;
+                scope.spawn(move || {
+                    let other = Decoder::new();
+                    assert!(std::ptr::eq(expected.rows, other.rows));
+                    assert!(std::ptr::eq(expected.slots, other.slots));
+                    assert!(std::ptr::eq(expected.candidates, other.candidates));
+                    assert_eq!(other.decode(0x7C08_02A6).unwrap().mnemonic(), "mfspr");
+                });
+            }
+        });
     }
 
     #[test]

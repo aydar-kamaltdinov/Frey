@@ -9,6 +9,7 @@
 //! - `driver`: a Vulkan driver the user chose (Android: a HAL library loaded directly)
 //! - `renderdoc`: RenderDoc captures of a guest frame
 
+mod constant_blocks;
 pub mod context;
 pub mod copy;
 pub mod depth_color;
@@ -20,7 +21,9 @@ mod extents;
 mod frame_costs;
 pub mod gamma;
 mod geometry;
+mod geometry_state;
 mod gpu_timing;
+mod guest_data;
 mod host_allocator;
 mod index_cache;
 mod interpreter;
@@ -30,21 +33,29 @@ pub mod pipeline_cache;
 mod pipeline_library;
 mod pipeline_pool;
 mod pool_reset;
+mod position_bounds;
 pub mod present;
 mod recorder;
 pub mod renderdoc;
 pub mod renderer;
 mod resolve_memory;
 mod resolve_rect;
+mod sampler_cache;
 pub mod shader;
+mod shader_analysis;
 pub mod shared_memory;
+mod slot_descriptors;
 pub mod spirv;
 pub mod stall;
+mod submission_slot;
 mod tessellation;
 mod texture_cache_log;
+mod texture_cpu;
 mod texture_decode;
 mod texture_sign;
+mod upload;
 pub mod vertex_cache;
+pub mod vertex_index_reach;
 pub(crate) mod xenos_formats;
 
 #[cfg(test)]

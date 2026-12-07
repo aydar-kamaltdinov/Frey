@@ -238,10 +238,7 @@ const LEFT_TRIGGER: u32 = 1 << 16;
 const RIGHT_TRIGGER: u32 = 1 << 17;
 /// Sticks pushed fully, as press script names (LSUP..RSRIGHT): bits 18.. in the order of
 /// `STICK_NAMES`, each (thumb index, value) in `STICK_PUSH`
-const STICK_FIRST: u32 = 18;
-const STICK_NAMES: [&str; 8] = [
-    "LSUP", "LSDOWN", "LSLEFT", "LSRIGHT", "RSUP", "RSDOWN", "RSLEFT", "RSRIGHT",
-];
+use frey_system::live::{STICK_FIRST, STICK_NAMES};
 const STICK_PUSH: [(usize, i16); 8] = [
     (1, i16::MAX),
     (1, -i16::MAX),
@@ -279,6 +276,9 @@ struct BudgetPoint {
     /// Guest thread -> (host nanoseconds running it, guest instructions retired)
     guest: std::collections::BTreeMap<u32, (u64, u64)>,
     gpu_busy: u64,
+    /// Host CPU time of the command processor, when the GPU thread exposes it.
+    command_cpu: Option<u64>,
+    renderer: Option<frey_gpu::renderer::RendererWork>,
 }
 
 impl BudgetPoint {
@@ -318,12 +318,26 @@ impl BudgetPoint {
             .iter()
             .map(|(&thread, &(_, instructions, nanos))| (thread, (nanos, instructions)))
             .collect();
+        let graphics = &system.kernel.graphics;
+        let (frame, renderer) = {
+            let processor = graphics.processor();
+            let work = processor
+                .renderer
+                .as_ref()
+                .and_then(|renderer| renderer.completed_work());
+            (processor.frames, work)
+        };
         Self {
-            frame: system.kernel.graphics.frames(),
+            frame,
             at: Instant::now(),
             host,
             guest,
             gpu_busy: system.graphics_busy_nanos(),
+            command_cpu: graphics
+                .gpu_thread
+                .as_ref()
+                .and_then(frey_system::gpu_thread::GpuThread::cpu_nanos),
+            renderer,
         }
     }
 }
@@ -385,12 +399,37 @@ impl Shots {
             let frames = now.frame.saturating_sub(last.frame).max(1) as f64;
             let per_frame = |nanos: u64| nanos as f64 / 1e6 / frames;
             println!(
-                "frame budget, frames {}..{}: {:.1} ms a frame of wall time; GPU thread busy {:.1} ms",
+                "frame budget, frames {}..{}: {:.1} ms/frame wall; GPU thread {:.1} ms/frame elapsed in commands and waits",
                 last.frame,
                 now.frame,
                 per_frame(now.at.duration_since(last.at).as_nanos() as u64),
                 per_frame(now.gpu_busy.saturating_sub(last.gpu_busy)),
             );
+            if let Some((current, previous)) = now.command_cpu.zip(last.command_cpu) {
+                println!(
+                    "  command processor: {:.2} ms/frame CPU time",
+                    per_frame(current.saturating_sub(previous)),
+                );
+            }
+            if let Some((current, previous)) = now.renderer.zip(last.renderer) {
+                if let Some((current, previous)) =
+                    current.device_elapsed_ns.zip(previous.device_elapsed_ns)
+                {
+                    println!(
+                        "  GPU: {:.2} ms/frame summed device intervals",
+                        per_frame(current.saturating_sub(previous)),
+                    );
+                }
+                println!(
+                    "  submission wait: {:.2} ms/frame elapsed, fence wait: {:.2} ms/frame elapsed",
+                    per_frame(
+                        current
+                            .submission_wait_ns
+                            .saturating_sub(previous.submission_wait_ns),
+                    ),
+                    per_frame(current.fence_wait_ns.saturating_sub(previous.fence_wait_ns)),
+                );
+            }
             let mut host: Vec<(String, f64)> = now
                 .host
                 .iter()
@@ -510,10 +549,7 @@ impl PressScript {
                 When::Frames(at, hold) => (at..at + hold).contains(&frame),
             })
             .fold(0, |buttons, (button, _)| buttons | button)
-            | system
-                .live
-                .as_ref()
-                .map_or(0, |live| live.held_buttons() as u32);
+            | system.live.as_ref().map_or(0, |live| live.held_buttons());
         let trigger = |bit: u32| if held & bit != 0 { u8::MAX } else { 0 };
         let mut thumbs = [0i16; 4];
         for (index, &(thumb, value)) in STICK_PUSH.iter().enumerate() {
@@ -789,7 +825,7 @@ fn run(arguments: &[String]) -> Result<()> {
                     let frames: u32 = parts.next().and_then(|n| n.parse().ok()).unwrap_or(1);
                     Some((path, seconds, frames, after_frames))
                 });
-                system.kernel.graphics.processor().renderer = Some(match recording {
+                system.kernel.graphics.attach_renderer(match recording {
                     Some((path, seconds, frames, after_frames)) => Box::new(
                         frey_gpu::replay::RecordingRenderer::new(
                             Box::new(renderer),
@@ -845,7 +881,7 @@ fn run(arguments: &[String]) -> Result<()> {
         "decode cache flushes: {}",
         system.interpreter().decode_cache_flushes()
     );
-    let jit = system.cpu().statistics();
+    let jit = system.jit_statistics();
     let profile = frey_cpu::jit::fallback_profile();
     if !profile.is_empty() {
         // By mnemonic: what the JIT should translate natively next
@@ -886,12 +922,15 @@ fn run(arguments: &[String]) -> Result<()> {
     }
     if system.cpu().enabled() {
         println!(
-            "jit: {} blocks, {} guest instructions ({:.1} per block), {} KiB code, {} flushes",
+            "jit: {} blocks, {} guest instructions ({:.1} per block), {} KiB code, {} flushes; code ring: {} parts dropped with {} blocks, {} blocks compiled again after a drop",
             jit.blocks,
             jit.guest_instructions,
             jit.guest_instructions as f64 / jit.blocks.max(1) as f64,
             jit.code_bytes / 1024,
-            jit.flushes
+            jit.flushes,
+            jit.dropped_parts,
+            jit.dropped_blocks,
+            jit.regenerated_blocks
         );
         println!(
             "jit code: {:.1} host instructions a guest instruction on main paths; memory accesses {:.1}% of guest instructions at {:.1} host instructions each ({:.0}% of main path code)",

@@ -8,6 +8,12 @@
 // blue not written, `Stencil::Kept`, it does not matter)
 #version 450
 
+// With NUMERIC_DEPTH the depth value also goes to an R32 float attachment, read as the guest's
+// depth texture. A device may flush a subnormal to zero or drop a zero's sign on the way: the
+// guest's depth has 24 bits (unorm, or E4M20 float), whose least step is far above binary32's
+// subnormals, so such a value is 0 in the guest's memory as well; -0 and +0 compare equal,
+// and depth in [0, 1] is never infinite or NaN.
+
 layout(set = 0, binding = 0) uniform sampler2D depth;
 layout(set = 0, binding = 1) uniform usampler2D stencil;
 layout(push_constant) uniform Push {
@@ -17,6 +23,9 @@ layout(push_constant) uniform Push {
     uint floating_depth;
 } push;
 layout(location = 0) out vec4 color;
+#ifdef NUMERIC_DEPTH
+layout(location = 1) out float numeric;
+#endif
 
 // AMD R6xx NUMBER_FLOAT: unsigned E4M20, exponent bias 15, depth range [0,1].
 // Normal values discard three FP32 mantissa bits, rounding to nearest even; subnormals
@@ -34,6 +43,9 @@ void main() {
     ivec2 at = ivec2(gl_FragCoord.xy) + push.delta;
     uint stencil_byte = push.use_constant != 0u ? push.constant : texelFetch(stencil, at, 0).r;
     float z = texelFetch(depth, at, 0).r;
+#ifdef NUMERIC_DEPTH
+    numeric = z;
+#endif
     uint packed_depth = push.floating_depth != 0u ? float24(z)
         : uint(round(clamp(z, 0.0, 1.0) * 16777215.0));
     uint value = packed_depth << 8

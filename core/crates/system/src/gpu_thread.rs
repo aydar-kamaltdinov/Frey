@@ -27,6 +27,7 @@ use std::time::Duration;
 
 use frey_gpu::bus::GpuBus;
 use frey_gpu::command_processor::{CommandProcessor, Progress};
+use frey_gpu::renderer::FrameInfo;
 
 use crate::memory::GpuView;
 
@@ -55,6 +56,7 @@ struct Shared {
     stop: AtomicBool,
     /// Processor masks of INTERRUPT packets not taken yet (rare: a lock, not an atomic count)
     interrupts: Mutex<Vec<u32>>,
+    has_interrupts: AtomicBool,
     frames: AtomicU64,
     /// The app wants the renderer's latest frame (`latest_frame`)
     want_frame: AtomicBool,
@@ -72,15 +74,15 @@ struct Shared {
     cpu_nanos: AtomicU64,
     /// False before the first sample or when the thread CPU clock is unavailable
     cpu_time_available: AtomicBool,
-    /// Called with the system thread's wake-up (packets done, interrupts): host threads running
-    /// guest code that sleep elsewhere (`System::run_parallel`)
+    /// Called with the system thread's wake-up (argument: `true` when GPU interrupts were
+    /// raised, `false` when only ring progress moved)
     waker: Mutex<Option<Waker>>,
 }
 
-/// A wake-up callback for threads waiting on GPU progress
-pub type Waker = Arc<dyn Fn() + Send + Sync>;
+/// A wake-up callback for threads waiting on GPU progress (`true`: interrupt raised)
+pub type Waker = Arc<dyn Fn(bool) + Send + Sync>;
 
-fn wake_cpu(shared: &Shared, cpu: &std::thread::Thread) {
+fn wake_cpu(shared: &Shared, cpu: &std::thread::Thread, interrupt_raised: bool) {
     cpu.unpark();
     if let Some(waker) = shared
         .waker
@@ -88,12 +90,12 @@ fn wake_cpu(shared: &Shared, cpu: &std::thread::Thread) {
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
     {
-        waker();
+        waker(interrupt_raised);
     }
 }
 
-/// Width, height, RGBA8 (`Renderer::latest_frame`)
-type Frame = (u32, u32, Vec<u8>);
+/// The completed guest swap and its RGBA8 front buffer.
+type Frame = (FrameInfo, Vec<u8>);
 
 /// Spare frame vectors kept for reuse at most
 const SPARE_FRAMES: usize = 4;
@@ -134,6 +136,7 @@ impl GpuThread {
                 view.wake_this_thread();
                 let mut armed: Option<u32> = None;
                 let mut consumed = 0u64;
+                let mut copied_frame = 0;
                 while !published.stop.load(Ordering::Acquire) {
                     let began = std::time::Instant::now();
                     let mut reset_cpu_time = false;
@@ -144,7 +147,9 @@ impl GpuThread {
                         let waiting_on =
                             processor.waiting_on.map(|wait| (wait.memory, wait.address));
                         let raised = processor.take_interrupts();
-                        let mut should_wake = false;
+                        // A completed query or memory export may reach the CPU on a later idle
+                        // poll, after its packets and interrupts were already consumed.
+                        let mut should_wake = view.take_data_written();
                         // Packets done: fences and read pointers moved, a polling CPU thread
                         // has something new to see
                         if processor.statistics.ring_consumed != consumed {
@@ -167,37 +172,41 @@ impl GpuThread {
                                 .clear();
                             reset_cpu_time = true;
                         }
-                        if !raised.is_empty() {
+                        let interrupt_raised = !raised.is_empty();
+                        if interrupt_raised {
                             published
                                 .interrupts
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .extend(raised);
+                            published.has_interrupts.store(true, Ordering::Release);
                             should_wake = true;
                         }
                         if should_wake {
-                            wake_cpu(&published, &cpu);
+                            wake_cpu(&published, &cpu, interrupt_raised);
                         }
-                        if published.want_frame.swap(false, Ordering::AcqRel) {
+                        if processor.frames > copied_frame
+                            && published.want_frame.swap(false, Ordering::AcqRel)
+                        {
                             let mut rgba = published
                                 .spare
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .pop()
                                 .unwrap_or_default();
-                            let size = processor
-                                .renderer
-                                .as_mut()
-                                .and_then(|renderer| renderer.latest_frame_into(&mut rgba));
-                            match size {
-                                Some((width, height)) => {
+                            let frame = processor.renderer.as_mut().and_then(|renderer| {
+                                renderer.latest_frame_after(Some(copied_frame), &mut rgba)
+                            });
+                            match frame {
+                                Some(frame) => {
+                                    copied_frame = frame.sequence;
                                     let old = published
                                         .latest
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
-                                        .replace((width, height, rgba));
+                                        .replace((frame, rgba));
                                     // A frame the app never took: its vector goes back
-                                    if let Some((_, _, rgba)) = old {
+                                    if let Some((_, rgba)) = old {
                                         recycle(&published, rgba);
                                     }
                                 }
@@ -280,15 +289,21 @@ impl GpuThread {
         self.handle.as_ref().map(|handle| handle.thread().clone())
     }
 
+    /// Lock-free check whether GPU interrupts are queued for `service_graphics`.
+    #[inline]
+    pub fn has_interrupts(&self) -> bool {
+        self.shared.has_interrupts.load(Ordering::Acquire)
+    }
+
     /// Interrupts raised since the last call
     pub fn take_interrupts(&self) -> Vec<u32> {
-        std::mem::take(
-            &mut *self
-                .shared
-                .interrupts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-        )
+        let mut guard = self
+            .shared
+            .interrupts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.shared.has_interrupts.store(false, Ordering::Release);
+        std::mem::take(&mut *guard)
     }
 
     /// The renderer's latest frame copied since the last call, if any; asks for the next one
@@ -316,6 +331,7 @@ impl GpuThread {
             None => "  host worker CPU time: unavailable".to_string(),
         });
         lines.push(format!("  {}", crate::host_priority::report()));
+        lines.push(format!("  {}", crate::memory::watch_costs_report()));
         let mut waits: Vec<_> = self
             .shared
             .waits
@@ -403,5 +419,64 @@ mod time_report_tests {
             .cpu_time_available
             .store(false, Ordering::Release);
         assert_eq!(thread.cpu_nanos(), None);
+    }
+}
+
+#[cfg(test)]
+mod result_wake_tests {
+    use super::*;
+    use frey_gpu::renderer::{Draw, Renderer};
+    use std::sync::mpsc;
+
+    struct DeferredResult {
+        ready: Arc<AtomicBool>,
+        polled: mpsc::Sender<()>,
+    }
+
+    impl Renderer for DeferredResult {
+        fn draw(&mut self, _: &mut dyn GpuBus, _: &Draw) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn idle(&mut self, bus: &mut dyn GpuBus) {
+            if self.ready.swap(false, Ordering::AcqRel) {
+                bus.write_physical(0x2000, 0x1234);
+            }
+            self.polled.send(()).unwrap();
+        }
+    }
+
+    #[test]
+    fn deferred_gpu_results_wake_cpu_pollers_on_an_empty_ring() {
+        let mut memory = crate::memory::GuestMemory::new();
+        let mut cp = CommandProcessor::default();
+        cp.set_ring(0x1000, 64);
+        cp.read_pointer_writeback = Some(0x3000);
+        let ready = Arc::new(AtomicBool::new(false));
+        let (polled, polls) = mpsc::channel();
+        cp.renderer = Some(Box::new(DeferredResult {
+            ready: ready.clone(),
+            polled,
+        }));
+        let gpu = GpuThread::start(Arc::new(Mutex::new(cp)), memory.gpu_view());
+        let timeout = Duration::from_secs(3);
+        polls.recv_timeout(timeout).unwrap();
+        let (wake, wakes) = mpsc::channel();
+        gpu.set_waker(Some(Arc::new(move |_interrupt| wake.send(()).unwrap())));
+
+        ready.store(true, Ordering::Release);
+        gpu.kick();
+        wakes
+            .recv_timeout(timeout)
+            .expect("a renderer result must wake a CPU polling it");
+        polls.recv_timeout(timeout).unwrap();
+        gpu.kick();
+        polls.recv_timeout(timeout).unwrap();
+        drop(gpu);
+        assert!(
+            wakes.try_recv().is_err(),
+            "an unchanged read pointer is not a new result"
+        );
+        assert_eq!(memory.gpu_view().read_physical(0x2000), 0x1234);
     }
 }

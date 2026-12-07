@@ -123,6 +123,8 @@ private fun keepPreviousLogs(directory: File?) {
 private val emulation = Executors.newSingleThreadExecutor { Thread(it, "frey-emulation") }
     .asCoroutineDispatcher()
 
+private val sessions = EmulationSessions(Dispatchers.Main)
+
 /**
  * The file behind a SAF document of the external storage provider: the core reads dumps
  * (folders with their content) through paths, which needs the all-files access grant.
@@ -180,7 +182,7 @@ fun RunScreen(path: String, onBack: () -> Unit) {
     LaunchedEffect(path, profileReady) {
         if (!profileReady) return@LaunchedEffect
         withContext(emulation) {
-            val handle = try {
+            suspend fun open(): Long? = try {
                 // The driver and Turnip flags: this launch's (`LaunchOptions`, scripted runs), else the settings'
                 val driverId = LaunchOptions.driver ?: settings.vulkanDriver.orEmpty()
                 NativeCore.setTuDebug(LaunchOptions.tuDebug ?: settings.tuDebug)
@@ -199,11 +201,21 @@ fun RunScreen(path: String, onBack: () -> Unit) {
                     report = "Failed to load: ${error.message}"
                     failed = true
                 }
-                return@withContext
+                null
             }
             val reportFile = File(context.getExternalFilesDir(null), REPORT_FILE)
-            try {
-                withContext(Dispatchers.Main) { session = handle }
+            sessions.run(
+                open = ::open,
+                publish = { session = it },
+                close = { handle ->
+                    try {
+                        NativeCore.setSurface(handle, null)
+                        runCatching { reportFile.writeText(NativeCore.sessionReport(handle)) }
+                    } finally {
+                        NativeCore.closeSession(handle)
+                    }
+                },
+            ) { handle ->
                 var runs = 0
                 val reportWriter = Executors.newSingleThreadExecutor { Thread(it, "frey-report-io") }
                 try {
@@ -233,11 +245,6 @@ fun RunScreen(path: String, onBack: () -> Unit) {
                 } finally {
                     reportWriter.shutdown()
                 }
-            } finally {
-                withContext(Dispatchers.Main + kotlinx.coroutines.NonCancellable) { session = 0L }
-                NativeCore.setSurface(handle, null)
-                runCatching { reportFile.writeText(NativeCore.sessionReport(handle)) }
-                NativeCore.closeSession(handle)
             }
         }
     }

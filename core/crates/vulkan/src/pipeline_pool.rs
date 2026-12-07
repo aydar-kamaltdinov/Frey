@@ -15,10 +15,14 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use ash::vk;
+
+mod trace;
+pub(crate) use trace::create_graphics_pipeline;
 
 /// Threads making pipelines (the title's threads and the render threads keep the other cores)
 const THREADS: usize = 4;
@@ -41,9 +45,34 @@ pub(crate) struct Pending {
     ready: AtomicBool,
     result: Mutex<Option<Result<vk::Pipeline, String>>>,
     made: Condvar,
+    priority: OnceLock<Priority>,
+    trace: Option<Box<trace::Trace>>,
 }
 
 impl Pending {
+    fn traced(kind: trace::Kind) -> Self {
+        Self {
+            trace: trace::Trace::new(kind),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn link() -> Self {
+        Self::traced(trace::Kind::Link)
+    }
+
+    pub(crate) fn trace_link_begin(&self) {
+        if let Some(trace) = &self.trace {
+            trace.begin(Instant::now());
+        }
+    }
+
+    pub(crate) fn trace_link_finished(&self, describe: &str) {
+        if let Some(trace) = &self.trace {
+            trace.built(describe, None);
+        }
+    }
+
     /// The result if the pipeline is made
     pub(crate) fn try_get(&self) -> Option<Result<vk::Pipeline, String>> {
         if !self.ready.load(Ordering::Acquire) {
@@ -57,6 +86,7 @@ impl Pending {
 
     /// Waits until the pipeline is made
     pub(crate) fn wait(&self) -> Result<vk::Pipeline, String> {
+        self.prioritize();
         let mut result = self.result.lock().unwrap_or_else(|p| p.into_inner());
         loop {
             if let Some(done) = result.as_ref() {
@@ -66,7 +96,48 @@ impl Pending {
         }
     }
 
+    pub(crate) fn wait_timed(&self) -> (Result<vk::Pipeline, String>, std::time::Duration) {
+        trace::measure_wait(
+            || self.wait(),
+            |began, ended| {
+                if let Some(trace) = &self.trace {
+                    trace.waited(began, ended);
+                }
+            },
+        )
+    }
+
+    fn prioritize(&self) {
+        if self.ready.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(priority) = self.priority.get() else {
+            return;
+        };
+        let Some(jobs) = priority.jobs.upgrade() else {
+            return;
+        };
+        let mut queue = jobs.queue.lock().unwrap_or_else(|p| p.into_inner());
+        let mut first = 0;
+        for target in &priority.targets {
+            if let Some(index) = queue
+                .jobs
+                .iter()
+                .position(|job| std::ptr::eq(Arc::as_ptr(&job.pending), target.as_ptr()))
+            {
+                if index > first {
+                    let job = queue.jobs.remove(index).expect("found queued job");
+                    queue.jobs.insert(first, job);
+                }
+                first += 1;
+            }
+        }
+    }
+
     pub(crate) fn set(&self, done: Result<vk::Pipeline, String>) {
+        if let Some(trace) = &self.trace {
+            trace.finish();
+        }
         *self.result.lock().unwrap_or_else(|p| p.into_inner()) = Some(done);
         self.ready.store(true, Ordering::Release);
         self.made.notify_all();
@@ -96,8 +167,10 @@ pub(crate) struct Statistics {
 /// Slowest pipelines kept for the report
 const SLOWEST_KEPT: usize = 12;
 
+type Make = Box<dyn FnOnce() -> Result<vk::Pipeline, String> + Send>;
+
 struct Job {
-    make: Box<dyn FnOnce() -> Result<vk::Pipeline, String> + Send>,
+    make: Make,
     describe: String,
     pending: Arc<Pending>,
 }
@@ -113,6 +186,13 @@ struct Queue {
 struct Jobs {
     queue: Mutex<Queue>,
     added: Condvar,
+}
+
+/// Jobs needed for the first draw blocked on a pipeline. Weak references avoid a cycle
+/// from a queue through the jobs it still owns.
+struct Priority {
+    jobs: Weak<Jobs>,
+    targets: [Weak<Pending>; 2],
 }
 
 #[derive(Default)]
@@ -155,12 +235,22 @@ fn serve(jobs: &Jobs, statistics: &Mutex<Statistics>, counters: &Counters) {
                 queue = jobs.added.wait(queue).unwrap_or_else(|p| p.into_inner());
             }
         };
-        let began = std::time::Instant::now();
-        let result = (job.make)();
+        let began = Instant::now();
+        let make = job.make;
+        let (result, vulkan) = match &job.pending.trace {
+            Some(trace) => {
+                trace.begin(began);
+                trace::capture_vulkan(make)
+            }
+            None => (make(), None),
+        };
         let nanos = began.elapsed().as_nanos() as u64;
         // Publish the compiled pipeline immediately so any waiting draw thread resumes without
-        // waiting on statistics bookkeeping or lock contention.
+        // waiting on statistics bookkeeping
         job.pending.set(result);
+        if let Some(trace) = &job.pending.trace {
+            trace.built(&job.describe, vulkan);
+        }
         record_stats(statistics, counters, nanos, job.describe);
     }
 }
@@ -219,14 +309,47 @@ impl PipelinePool {
         make: impl FnOnce() -> Result<vk::Pipeline, String> + Send + 'static,
         describe: String,
     ) -> Arc<Pending> {
-        let pending = Arc::new(Pending::default());
-        let job = Job {
+        let pending = Arc::new(Pending::traced(trace::Kind::Worker));
+        self.queue_job(self.new_job(pending, make, describe))
+    }
+
+    /// A library link already has a pending result. Once its parts are ready, it can
+    /// be scheduled like any other build.
+    pub(crate) fn queue_link(
+        &self,
+        pending: Arc<Pending>,
+        make: impl FnOnce() -> Result<vk::Pipeline, String> + Send + 'static,
+        describe: String,
+    ) -> Arc<Pending> {
+        if let Some(trace) = &pending.trace {
+            trace.queue();
+        }
+        self.queue_job(self.new_job(pending, make, describe))
+    }
+
+    fn queue_job(&self, job: Job) -> Arc<Pending> {
+        let queue = self.jobs.queue.lock().unwrap_or_else(|p| p.into_inner());
+        self.enqueue(queue, job)
+    }
+
+    fn new_job(
+        &self,
+        pending: Arc<Pending>,
+        make: impl FnOnce() -> Result<vk::Pipeline, String> + Send + 'static,
+        describe: String,
+    ) -> Job {
+        self.prioritize_dependencies(&pending, [Arc::downgrade(&pending), Weak::new()]);
+        Job {
             make: Box::new(make),
             describe,
-            pending: pending.clone(),
-        };
-        let mut queue = self.jobs.queue.lock().unwrap_or_else(|p| p.into_inner());
+            pending,
+        }
+    }
+
+    fn enqueue(&self, mut queue: MutexGuard<'_, Queue>, job: Job) -> Arc<Pending> {
+        let pending = job.pending.clone();
         if queue.closed {
+            drop(queue);
             pending.set(Err("pipeline threads gone".into()));
             return pending;
         }
@@ -234,6 +357,13 @@ impl PipelinePool {
         drop(queue);
         self.jobs.added.notify_one();
         pending
+    }
+
+    pub(crate) fn prioritize_dependencies(&self, pending: &Pending, targets: [Weak<Pending>; 2]) {
+        let _ = pending.priority.set(Priority {
+            jobs: Arc::downgrade(&self.jobs),
+            targets,
+        });
     }
 
     pub(crate) fn stats_handle(&self) -> PoolStats {
@@ -282,6 +412,68 @@ impl Drop for PipelinePool {
 mod tests {
     use super::*;
     use ash::vk::Handle;
+
+    fn unstarted_pool() -> PipelinePool {
+        PipelinePool {
+            jobs: Arc::new(Jobs::default()),
+            threads: Vec::new(),
+            statistics: Arc::new(Mutex::new(Statistics::default())),
+            counters: Arc::new(Counters::default()),
+        }
+    }
+
+    fn start_worker(pool: &mut PipelinePool) {
+        let (jobs, stats, counters) = (
+            pool.jobs.clone(),
+            pool.statistics.clone(),
+            pool.counters.clone(),
+        );
+        pool.threads.push(std::thread::spawn(move || {
+            serve(&jobs, &stats, &counters);
+        }));
+    }
+
+    #[test]
+    fn a_blocked_draw_moves_its_queued_shader_parts_ahead_of_unrelated_work() {
+        let mut pool = unstarted_pool();
+        let background = pool.make(|| Ok(vk::Pipeline::null()), "background".into());
+        let vertex = pool.make(|| Ok(vk::Pipeline::null()), "vertex".into());
+        let later = pool.make(|| Ok(vk::Pipeline::null()), "later".into());
+        let pixel = pool.make(|| Ok(vk::Pipeline::null()), "pixel".into());
+        let link = Pending::default();
+        pool.prioritize_dependencies(&link, [Arc::downgrade(&vertex), Arc::downgrade(&pixel)]);
+        link.prioritize();
+        let mut queue = pool.jobs.queue.lock().unwrap();
+        let ordered: Vec<_> = queue.jobs.drain(..).map(|job| job.pending).collect();
+        drop(queue);
+        for (actual, expected) in ordered.iter().zip([vertex, pixel, background, later]) {
+            assert!(Arc::ptr_eq(actual, &expected));
+        }
+        pool.finish();
+    }
+
+    #[test]
+    fn a_ready_link_queues_and_prioritizes_its_original_pending() {
+        let mut pool = unstarted_pool();
+        let unrelated = pool.make(|| Ok(vk::Pipeline::from_raw(2)), "unrelated".into());
+        let link = Arc::new(Pending::link());
+        let queued = pool.queue_link(
+            link.clone(),
+            || Ok(vk::Pipeline::from_raw(1)),
+            "link".into(),
+        );
+        assert!(Arc::ptr_eq(&link, &queued));
+        link.prioritize();
+        {
+            let queue = pool.jobs.queue.lock().unwrap();
+            assert!(Arc::ptr_eq(&queue.jobs[0].pending, &link));
+            assert!(Arc::ptr_eq(&queue.jobs[1].pending, &unrelated));
+        }
+        start_worker(&mut pool);
+        pool.finish();
+        assert_eq!(link.wait().unwrap().as_raw(), 1);
+        assert_eq!(unrelated.wait().unwrap().as_raw(), 2);
+    }
 
     #[test]
     fn jobs_run_at_once_and_each_pending_gets_its_own_result() {

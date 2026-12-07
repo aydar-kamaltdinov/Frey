@@ -11,11 +11,13 @@
 //!
 //! Guest registers live in `ThreadState`; GPR1 and GPR31 also remain in callee-saved host
 //! registers across chained blocks. Writes stay current in the state, and helper calls reload
-//! those two registers because interpreter handlers may change them. Other guest registers
-//! are loaded into scratch registers when read. The semantics are the interpreter's, in 32-bit
-//! mode (MSR[SF] = 0; `Jit::run` leaves 64-bit mode to the interpreter):
+//! those two registers because interpreter handlers may change them. Within a block (and across
+//! in-block loop iterations), hot GPRs, CR, CTR, scalar FPRs (`d26..d31`), and VMX128 VRs
+//! (`v16..v25`) live in caller-saved host registers and reach the state at every block exit,
+//! before helper calls and in slow paths. The semantics are the interpreter's, in 32-bit mode
+//! (MSR[SF] = 0; `Jit::run` leaves 64-bit mode to the interpreter):
 //! - **Native**: integer immediates and logic, rlwinm, compares, loads and stores, LR/CTR
-//!   moves and the branches.
+//!   moves, the branches, and the scalar FP and VMX128 operations of `float` and `vector`.
 //! - **Everything else**: a direct call of the interpreter's handler for the instruction
 //!   (`fallback`), known when the block is compiled: no fetch, no decode, no dispatch.
 //! - **Memory**: the guest page table of [`FastTables`](crate::memory::FastTables) gives the
@@ -143,6 +145,9 @@ fn cr() -> u32 {
 fn fpr(register: usize) -> u32 {
     (offset_of!(ThreadState, fpr) + 8 * register) as u32
 }
+pub(super) fn vr(register: usize) -> u32 {
+    (offset_of!(ThreadState, vr) + 16 * register) as u32
+}
 fn carry() -> u32 {
     (offset_of!(ThreadState, xer) + offset_of!(crate::state::Xer, ca)) as u32
 }
@@ -177,6 +182,9 @@ pub struct Helpers {
     pub fallback: u64,
     pub read: u64,
     pub write: u64,
+    /// The block's byte in the code-use journal (`super::usage`), cleared at each entry;
+    /// 0: not journaled (the code has no such store)
+    pub usage_mark: u64,
 }
 
 /// Where the context keeps what generated code reads (`Context` is repr(C), these first).
@@ -194,6 +202,8 @@ pub const CONTEXT_SCRATCH: u32 = 48;
 pub const CONTEXT_FASTMEM: u32 = 64;
 /// The lookup hash multiplier (`Context::lookup_multiplier`)
 pub const CONTEXT_LOOKUP_MULTIPLIER: u32 = 72;
+/// Adjacent fields read by isync: the atomic code epoch address and this entry's epoch.
+pub const CONTEXT_CODE_EPOCH_COUNTER: u32 = 80;
 
 /// What the translator needs to know about one guest instruction.
 pub struct Decoded {
@@ -406,6 +416,12 @@ enum Slow {
         target: u32,
         executed: usize,
     },
+    /// isync must return to the dispatcher when its following instructions need refetching.
+    Refetch {
+        entry: Label,
+        next: u32,
+        retired: usize,
+    },
     /// The whole instruction through the interpreter's handler
     Handler {
         entry: Label,
@@ -427,6 +443,10 @@ const CACHE_REGISTERS: [Reg; 6] = [7, 8, 17, 0, 1, 2];
 /// registers. With six, a fifth of the samples in Fable II's guest code were GPR loads and
 /// stores of the state
 const FASTMEM_CACHE_REGISTERS: [Reg; 8] = [7, 8, 17, 0, 1, 2, host::T0, host::T2];
+/// Caller-saved AArch64 NEON/FP registers (`v16..v31`), partitioned between VMX128 VRs and
+/// scalar FPRs: zero prologue/epilogue save/restore overhead under AAPCS64.
+const VR_CACHE_REGISTERS: [Reg; 10] = [16, 17, 18, 19, 20, 21, 22, 23, 24, 25];
+const FPR_CACHE_REGISTERS: [Reg; 6] = [26, 27, 28, 29, 30, 31];
 
 fn cache_registers(fastmem: bool) -> &'static [Reg] {
     if fastmem && WIDE_CACHE.with(|on| *on) {
@@ -436,33 +456,70 @@ fn cache_registers(fastmem: bool) -> &'static [Reg] {
     }
 }
 
+/// A cache use counted in the first pass over a block with loops: (guest pc, register,
+/// written) (`LoopHead::bound`)
+type CacheUse = (u32, usize, bool);
+
 /// The cache's name for CR (a 32-bit register held like a GPR: compares change one field of
 /// it and branches test a bit, both in a register instead of loading and storing CR)
 const CR_GUEST: usize = 32;
 /// The cache's name for CTR (a 64-bit register held like a GPR: counted loops decrement and
 /// test it in a host register instead of loading and storing CTR every iteration)
 const CTR_GUEST: usize = 33;
+/// Guest scalar FPRs `f0..f31` in `Emitter::cache`
+pub(super) const FPR_GUEST_BASE: usize = 64;
+/// Guest VMX128 VRs `vr0..vr127` in `Emitter::cache`
+pub(super) const VR_GUEST_BASE: usize = 128;
 
-/// The state store of a cached register (`Cached::guest`: a GPR, CTR, or CR in 32 bits)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegClass {
+    Gp,
+    Fpr,
+    Vr,
+}
+
+fn guest_class(guest: usize) -> RegClass {
+    if guest >= VR_GUEST_BASE {
+        RegClass::Vr
+    } else if guest >= FPR_GUEST_BASE {
+        RegClass::Fpr
+    } else {
+        RegClass::Gp
+    }
+}
+
+/// The state store of a cached register (`Cached::guest`: GPR, CR, CTR, FPR, or VR)
 fn cache_store(host: Reg, guest: usize) -> u32 {
-    match guest {
-        CR_GUEST => arm64::str_w(host, host::STATE, cr()),
-        CTR_GUEST => arm64::str_x(host, host::STATE, ctr()),
-        _ => arm64::str_x(host, host::STATE, gpr(guest)),
+    if guest >= VR_GUEST_BASE {
+        arm64::str_q(host, host::STATE, vr(guest - VR_GUEST_BASE))
+    } else if guest >= FPR_GUEST_BASE {
+        arm64::str_d(host, host::STATE, fpr(guest - FPR_GUEST_BASE))
+    } else {
+        match guest {
+            CR_GUEST => arm64::str_w(host, host::STATE, cr()),
+            CTR_GUEST => arm64::str_x(host, host::STATE, ctr()),
+            _ => arm64::str_x(host, host::STATE, gpr(guest)),
+        }
     }
 }
 
 /// The state load of a cached register
 fn cache_load(host: Reg, guest: usize) -> u32 {
-    match guest {
-        CR_GUEST => arm64::ldr_w(host, host::STATE, cr()),
-        CTR_GUEST => arm64::ldr_x(host, host::STATE, ctr()),
-        _ => arm64::ldr_x(host, host::STATE, gpr(guest)),
+    if guest >= VR_GUEST_BASE {
+        arm64::ldr_q(host, host::STATE, vr(guest - VR_GUEST_BASE))
+    } else if guest >= FPR_GUEST_BASE {
+        arm64::ldr_d(host, host::STATE, fpr(guest - FPR_GUEST_BASE))
+    } else {
+        match guest {
+            CR_GUEST => arm64::ldr_w(host, host::STATE, cr()),
+            CTR_GUEST => arm64::ldr_x(host, host::STATE, ctr()),
+            _ => arm64::ldr_x(host, host::STATE, gpr(guest)),
+        }
     }
 }
 
-/// A guest register (a GPR, CR or CTR: `Cached::guest`) held in a host register
-/// (`CACHE_REGISTERS`); `dirty`: newer than the state
+/// A guest register (GPR, CR, CTR, FPR, or VR) held in a host register; `dirty`: newer than
+/// `ThreadState`
 #[derive(Clone, Copy, Debug)]
 struct Cached {
     host: Reg,
@@ -475,10 +532,11 @@ struct Cached {
 /// translated there are entered directly instead of through the lookup cache.
 #[derive(Clone, Copy)]
 enum BlockEnd {
-    /// Only the pc in the state says (bclr, bcctr taken)
-    Unknown,
+    /// Unconditional indirect jump (`blr`/`blrl`/`bctr`/`bctrl`): `C` holds the aligned 32-bit
+    /// target PC, written to `STATE.pc` only if chaining leaves to the dispatcher
+    Indirect,
     Jump(u32),
-    /// A conditional branch: C holds 1 when taken (`branch_conditional`)
+    /// A conditional branch (`bclr`/`bcctr` with condition/CTR): C holds 1 when taken
     Branch {
         taken: Option<u32>,
         not_taken: u32,
@@ -502,7 +560,8 @@ struct Emitter<'a> {
     count_yield_hints: bool,
     /// Fastmem accesses (instruction index) and the slow path a fault there resumes at
     fault_sites: Vec<(usize, Label)>,
-    end: BlockEnd,
+    /// How the block leaves, set by its last instruction (`finish_block`)
+    end: Option<BlockEnd>,
     /// Host entry of the translated block at a guest pc, if there is one
     linked: &'a dyn Fn(u32) -> Option<u64>,
     /// x0 holds a helper's nonzero code: 1 = branched (state set), 2 = exit
@@ -522,23 +581,28 @@ struct Emitter<'a> {
     pending_links: Vec<(usize, u32)>,
     /// `Translation::cold_start`
     cold_start: usize,
-    /// Guest GPRs held in host registers now (`CACHE_REGISTERS`) and a use counter (LRU)
+    /// Guest GPRs, CR, CTR, FPRs, and VRs held in host registers now and a use counter (LRU)
     cache: Vec<Cached>,
-    /// Emitting slow paths: GPR stores go straight to the state
-    in_stub: bool,
+    /// Whether `FLUSH_MASK` (`v6`) and `SMALLEST_NORMAL` (`v7`) already hold `VSCR[NJ]`
+    pub(super) vscr_flush_ready: bool,
+    /// Emitting slow paths: stores go straight to the state
+    pub(super) in_stub: bool,
+    /// Main-path code nested between a local branch and its label (`begin_conditional`): only
+    /// some executions run it, so the cache must not change there
+    conditional_depth: u32,
     cache_tick: u64,
     /// The cache when a slow path's entry label was made (what its stub writes back) and at
-    /// its join (what the stub loads again so both ways in agree)
+    /// its join (what the stub loads again so both ways in agree, plus `vscr_flush_ready`)
     entry_caches: Vec<(Label, Vec<Cached>)>,
-    join_caches: Vec<(Label, Vec<Cached>)>,
+    join_caches: Vec<(Label, Vec<Cached>, bool)>,
     /// Loop heads in this block (targets of its own backward bc) and their labels, bound
     /// where their instruction's code begins (`translate`)
     loop_heads: Vec<LoopHead>,
     /// The guest pc being translated
     pc: u32,
-    /// First pass over a block with loops: each cache use, (guest pc, register)
+    /// First pass over a block with loops: each cache use, (guest pc, register, written)
     /// (`LoopHead::bound`)
-    uses: Option<Vec<(u32, usize)>>,
+    uses: Option<Vec<CacheUse>>,
     slow: Vec<Slow>,
     /// Statistics: host words of memory access fast paths and their number; main path length
     memory_words: usize,
@@ -551,12 +615,12 @@ struct LoopHead {
     head: u32,
     last: u32,
     label: Option<Label>,
-    /// The registers held in host registers from the head on (cache register, guest
-    /// register): loaded at the head, considered dirty there (exits from the loop write them
-    /// back), put back in place by each branch back (`side_exit_branch`). Chosen by how often
-    /// the loop uses them in a first pass over the block: with nothing cached at the head,
-    /// every iteration loaded its registers from the state and stored them back
-    bound: Vec<(Reg, usize)>,
+    /// The registers held in host registers from the head on (`(host, guest, written)`):
+    /// loaded at the head, marked dirty when written in the loop, put back in place by each
+    /// branch back (`side_exit_branch`). Chosen by how often the loop uses them in a first
+    /// pass over the block: with nothing cached at the head, every iteration loaded its
+    /// registers from the state and stored them back
+    bound: Vec<(Reg, usize, bool)>,
 }
 
 /// The targets of the block's own backward conditional branches (bc without LK, to an
@@ -614,7 +678,8 @@ pub fn translate(
     linked: &dyn Fn(u32) -> Option<u64>,
 ) -> Option<Translation> {
     let mut heads = loop_heads(start, &mut fetch, &decode);
-    if !heads.is_empty() && CACHE_GPRS.with(|on| *on) && LOOP_BINDING.with(|on| *on) {
+    // FPRs and VRs are always cached, so loops bind registers even with the GPR cache off
+    if !heads.is_empty() && LOOP_BINDING.with(|on| *on) {
         // A first pass counts the registers each loop uses (`LoopHead::bound`)
         let first_heads = loop_heads(start, &mut fetch, &decode);
         let (_, uses) = translate_pass(
@@ -649,27 +714,69 @@ pub fn translate(
 }
 
 /// The registers bound at a loop's head: the ones its instructions use most, one per cache
-/// register (r1 and r31 have their own). One use an iteration is enough: unbound, a register
-/// read in the loop is loaded from the state every time round, and CTR is one (`bdnz`)
-fn loop_registers(head: &LoopHead, uses: &[(u32, usize)], fastmem: bool) -> Vec<(Reg, usize)> {
-    let mut counts: Vec<(usize, u32)> = Vec::new();
-    for &(pc, register) in uses {
+/// register of each class (GP; FPR `d26..d31`; VR `v16..v25`; r1 and r31 have their own). One
+/// use an iteration is enough: unbound, a register read in the loop is loaded from the state
+/// every time round, and CTR is one (`bdnz`)
+fn loop_registers(head: &LoopHead, uses: &[CacheUse], fastmem: bool) -> Vec<(Reg, usize, bool)> {
+    let mut counts: Vec<(usize, u32, bool)> = Vec::new();
+    for &(pc, register, written) in uses {
         if pc.wrapping_sub(head.head) > head.last.wrapping_sub(head.head)
-            || cached_gpr(register).is_some()
+            || (guest_class(register) == RegClass::Gp && cached_gpr(register).is_some())
         {
             continue;
         }
-        match counts.iter_mut().find(|(r, _)| *r == register) {
-            Some((_, count)) => *count += 1,
-            None => counts.push((register, 1)),
+        match counts.iter_mut().find(|(r, _, _)| *r == register) {
+            Some((_, count, w)) => {
+                *count += 1;
+                *w |= written;
+            }
+            None => counts.push((register, 1, written)),
         }
     }
-    counts.sort_by_key(|&(register, count)| (std::cmp::Reverse(count), register));
-    counts
-        .iter()
-        .zip(cache_registers(fastmem).iter().copied())
-        .map(|(&(register, _), host)| (host, register))
-        .collect()
+    counts.sort_by_key(|&(register, count, _)| (std::cmp::Reverse(count), register));
+    let mut bound = Vec::new();
+    if CACHE_GPRS.with(|on| *on) {
+        // GPRs, CR and CTR count as dirty at the head (exits from the loop write them back)
+        bind_class(
+            &mut bound,
+            &counts,
+            RegClass::Gp,
+            cache_registers(fastmem),
+            true,
+        );
+    }
+    bind_class(
+        &mut bound,
+        &counts,
+        RegClass::Fpr,
+        &FPR_CACHE_REGISTERS,
+        false,
+    );
+    bind_class(
+        &mut bound,
+        &counts,
+        RegClass::Vr,
+        &VR_CACHE_REGISTERS,
+        false,
+    );
+    bound
+}
+
+/// The most used registers of `class` (`counts`, most used first), one per host register of
+/// `pool`, as `(host, guest, dirty at the head)`: dirty when written in the loop or `dirty`
+fn bind_class(
+    bound: &mut Vec<(Reg, usize, bool)>,
+    counts: &[(usize, u32, bool)],
+    class: RegClass,
+    pool: &[Reg],
+    dirty: bool,
+) {
+    let of_class = counts.iter().filter(|&&(r, _, _)| guest_class(r) == class);
+    bound.extend(
+        of_class
+            .zip(pool.iter().copied())
+            .map(|(&(guest, _, written), host)| (host, guest, written || dirty)),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -684,13 +791,15 @@ fn translate_pass(
     linked: &dyn Fn(u32) -> Option<u64>,
     loop_heads: Vec<LoopHead>,
     count_uses: bool,
-) -> (Option<Translation>, Option<Vec<(u32, usize)>>) {
+) -> (Option<Translation>, Option<Vec<CacheUse>>) {
     let mut asm = Assembler::default();
     if FORWARD_STATE.with(|on| *on) {
-        // With fastmem guest memory is reached through SPARE: stores there never hit the state
+        // With fastmem guest memory is reached through SPARE: stores there and to CONTEXT
+        // scratch never hit `ThreadState`
         asm.forward_state(
             host::STATE,
             if fastmem { host::SPARE } else { host::PHYSICAL },
+            Some(host::CONTEXT),
         );
     }
     let exit_code = asm.label();
@@ -704,7 +813,7 @@ fn translate_pass(
         fastmem,
         count_yield_hints,
         fault_sites: Vec::new(),
-        end: BlockEnd::Unknown,
+        end: None,
         linked,
         exit_code,
         exit_one,
@@ -715,7 +824,9 @@ fn translate_pass(
         pending_links: Vec::new(),
         cold_start: 0,
         cache: Vec::new(),
+        vscr_flush_ready: false,
         in_stub: false,
+        conditional_depth: 0,
         cache_tick: 0,
         entry_caches: Vec::new(),
         join_caches: Vec::new(),
@@ -746,13 +857,14 @@ fn translate_pass(
             // the state on the way in; every branch back puts them in place again
             emitter.flush_cache();
             emitter.cache.clear();
-            for (host, register) in emitter.loop_heads[at].bound.clone() {
+            emitter.vscr_flush_ready = false;
+            for (host, register, written) in emitter.loop_heads[at].bound.clone() {
                 emitter.emit(cache_load(host, register));
                 emitter.cache_tick += 1;
                 emitter.cache.push(Cached {
                     host,
                     guest: register,
-                    dirty: true,
+                    dirty: written,
                     used: emitter.cache_tick,
                 });
             }
@@ -773,7 +885,7 @@ fn translate_pass(
         if ends_block(decoded.mnemonic) {
             // A fallback that fell through (a branch not taken); the pc is written where the
             // block leaves for the run loop (`finish_block`)
-            emitter.end = BlockEnd::Jump(pc.wrapping_add(4));
+            emitter.end = Some(BlockEnd::Jump(pc.wrapping_add(4)));
             ended = true;
             break;
         }
@@ -782,9 +894,16 @@ fn translate_pass(
         return (None, None);
     }
     if !ended {
-        emitter.end = BlockEnd::Jump(start.wrapping_add(4 * count as u32));
+        emitter.end = Some(BlockEnd::Jump(start.wrapping_add(4 * count as u32)));
     }
-    emitter.finish_block(count);
+    // Every way the loop above ends sets the block's end: one missing is a translator bug, and
+    // the block is left to the interpreter rather than given a made-up successor
+    let Some(end) = emitter.end else {
+        debug_assert!(false, "block at {start:08X} ended without a terminator");
+        eprintln!("warning: jit: block at {start:08X} ended without a terminator (translator bug): left to the interpreter");
+        return (None, None);
+    };
+    emitter.finish_block(count, end);
     let (main_words, memory_words, memory_accesses) = (
         emitter.main_words,
         emitter.memory_words,
@@ -855,13 +974,19 @@ impl Emitter<'_> {
         self.reload_cached_gprs();
         // Chained blocks enter past exactly this many instructions: checked in release too
         assert_eq!(self.asm.code.len(), PROLOGUE_INSTRUCTIONS);
+        // Code-use journal: every entry, chained or not, clears the block's byte (scratch
+        // CALL is free here: nothing is live at a block's entry)
+        if self.helpers.usage_mark != 0 {
+            self.asm.load_constant(true, CALL, self.helpers.usage_mark);
+            self.emit(arm64::strb(arm64::ZR, CALL, 0));
+        }
     }
 
     /// Adds the block's instructions to the retired count and returns 0; then the shared
     /// epilogue and exits, then the slow paths.
-    fn finish_block(&mut self, count: usize) {
+    fn finish_block(&mut self, count: usize, end: BlockEnd) {
         use host::*;
-        // Every way out of the block from here: the state holds every GPR
+        // Every way out of the block from here: the state holds every register
         self.flush_cache();
         self.main_words = self.asm.code.len();
         let retired_now = self.add_retired(count);
@@ -869,20 +994,32 @@ impl Emitter<'_> {
         // its prologue (changed code sets the limit to 0 with `stop_chaining`)
         let done = self.return_zero;
         self.compare_limit(retired_now);
-        // A jump writes the guest pc only where it leaves for the run loop or looks the target
-        // up: a block chained to needs none (helpers and fault paths get the pc they need as
-        // an argument). The store of the pc at every block end was ~5 % of guest code time
-        let jump_out = match self.end {
-            BlockEnd::Jump(_) | BlockEnd::StaticBranch { .. } => self.asm.label(),
-            _ => done,
+        // Jumps, static branches and unconditional indirect branches write the guest pc only
+        // where they leave for the run loop (`jump_out`): a block chained to needs none
+        // (helpers and fault paths get the pc they need as an argument). The store of the pc
+        // at every block end was ~5 % of guest code time
+        let jump_out = match end {
+            BlockEnd::Indirect | BlockEnd::Jump(_) | BlockEnd::StaticBranch { .. } => {
+                self.asm.label()
+            }
+            BlockEnd::Branch { .. } => done,
         };
         self.asm.b_cond_to(cond::HS, jump_out);
         // Static targets already translated: straight into them
-        match self.end {
-            BlockEnd::Unknown => {}
+        match end {
+            BlockEnd::Indirect => {
+                self.lookup_next_reg(jump_out);
+                self.asm.bind(jump_out);
+                self.emit(arm64::str_w(C, STATE, self::pc()));
+                self.asm.b_to(done);
+            }
             BlockEnd::Jump(target) => {
                 self.jump_to_block(target);
                 self.set_pc(target);
+                self.lookup_next(done);
+                self.asm.bind(jump_out);
+                self.set_pc(target);
+                self.asm.b_to(done);
             }
             BlockEnd::StaticBranch {
                 taken,
@@ -908,10 +1045,34 @@ impl Emitter<'_> {
                         self.set_pc(taken);
                     }
                 }
+                self.lookup_next(done);
+                self.asm.bind(jump_out);
+                let taken_way = self.asm.label();
+                self.asm.compare_zero_to(C, false, taken_nonzero, taken_way);
+                self.set_pc(not_taken);
+                self.asm.b_to(done);
+                self.asm.bind(taken_way);
+                self.set_pc(taken);
+                self.asm.b_to(done);
             }
             BlockEnd::Branch { taken, not_taken } => {
+                let targets = (taken, not_taken);
                 let (taken, not_taken) = (taken.and_then(self.linked), (self.linked)(not_taken));
-                if taken.is_some() || not_taken.is_some() {
+                if taken.is_none() && not_taken.is_none() && LATE_LINKS.with(|on| *on) {
+                    // Neither target translated yet: a link site for each, falling through
+                    // to the lookup (the pc is in the state already). The shared cache links
+                    // every target this way, to unlink it again when the target's part of
+                    // the code memory is dropped (`shared`)
+                    let (taken, not_taken) = targets;
+                    let other = self.asm.label();
+                    self.asm.compare_zero_to(C, false, false, other);
+                    if let Some(taken) = taken {
+                        self.jump_to_block(taken);
+                    }
+                    self.lookup_next(done);
+                    self.asm.bind(other);
+                    self.jump_to_block(not_taken);
+                } else if taken.is_some() || not_taken.is_some() {
                     let other = self.asm.label();
                     self.asm.compare_zero_to(C, false, false, other);
                     if let Some(entry) = taken {
@@ -924,28 +1085,8 @@ impl Emitter<'_> {
                         self.jump_to_entry(entry);
                     }
                 }
+                self.lookup_next(done);
             }
-        }
-        self.lookup_next(done);
-        if let BlockEnd::Jump(target) = self.end {
-            self.asm.bind(jump_out);
-            self.set_pc(target);
-            self.asm.b_to(done);
-        }
-        if let BlockEnd::StaticBranch {
-            taken,
-            not_taken,
-            taken_nonzero,
-        } = self.end
-        {
-            self.asm.bind(jump_out);
-            let taken_way = self.asm.label();
-            self.asm.compare_zero_to(C, false, taken_nonzero, taken_way);
-            self.set_pc(not_taken);
-            self.asm.b_to(done);
-            self.asm.bind(taken_way);
-            self.set_pc(taken);
-            self.asm.b_to(done);
         }
         self.asm.bind(done);
         self.emit(arm64::movz(true, 0, 0, 0));
@@ -978,6 +1119,13 @@ impl Emitter<'_> {
     fn lookup_next(&mut self, miss: Label) {
         use host::*;
         self.emit(arm64::ldr_w(C, STATE, pc()));
+        self.lookup_next_reg(miss);
+    }
+
+    /// The next block through the lookup cache by the zero-extended 32-bit guest PC in `C`,
+    /// or to `miss`.
+    fn lookup_next_reg(&mut self, miss: Label) {
+        use host::*;
         // The slot as `Jit::lookup_slot` computes it: ((pc >> 2) * multiplier) >> (32 - bits)
         let multiplier = if self.fastmem {
             MULTIPLIER
@@ -1001,7 +1149,7 @@ impl Emitter<'_> {
     /// Into the translated block at `target` if there is one; else a B to the next
     /// instruction (the way through the lookup) that `Jit` points at `target`'s block once
     /// that is translated (`Translation::pending_links`). A block translated before its
-    /// target went through the lookup on every pass otherwise (frey_audit F01)
+    /// target went through the lookup on every pass otherwise
     fn jump_to_block(&mut self, target: u32) {
         if let Some(entry) = (self.linked)(target) {
             self.jump_to_entry(entry);
@@ -1011,8 +1159,9 @@ impl Emitter<'_> {
         }
     }
 
-    /// Into a translated block's code past its prologue. Blocks are only ever dropped all
-    /// together with the code memory (`Jit::flush`), so the entry stays valid.
+    /// Into a translated block's code past its prologue, for good: only for a JIT that drops
+    /// blocks all together with the code memory (`Jit::flush`). The shared cache drops parts
+    /// of it and links through `pending_links` alone (its `linked` answers none).
     /// A single B, patched when the block is installed (the code arena is 64 MiB, within
     /// B's ±128 MiB): it was a 64-bit constant (four moves) and BR on every chained jump
     fn jump_to_entry(&mut self, entry: u64) {
@@ -1023,9 +1172,17 @@ impl Emitter<'_> {
 
     // Small building blocks
 
-    /// The host register holding guest GPR `register` in the cache, marked used
-    fn cached(&mut self, register: usize) -> Option<Reg> {
-        self.note_use(register);
+    fn pool_for(&self, class: RegClass) -> &'static [Reg] {
+        match class {
+            RegClass::Gp => cache_registers(self.fastmem),
+            RegClass::Fpr => &FPR_CACHE_REGISTERS,
+            RegClass::Vr => &VR_CACHE_REGISTERS,
+        }
+    }
+
+    /// The host register holding guest `register` in the cache, marked used
+    fn cached(&mut self, register: usize, written: bool) -> Option<Reg> {
+        self.note_use(register, written);
         self.cache_tick += 1;
         let tick = self.cache_tick;
         self.cache
@@ -1038,7 +1195,7 @@ impl Emitter<'_> {
     }
 
     fn load_gpr(&mut self, d: Reg, register: usize) {
-        if let Some(cached) = cached_gpr(register).or_else(|| self.cached(register)) {
+        if let Some(cached) = cached_gpr(register).or_else(|| self.cached(register, false)) {
             if d != cached {
                 self.emit(arm64::mov(d, cached));
             }
@@ -1051,7 +1208,7 @@ impl Emitter<'_> {
 
     /// The low word of a GPR (little-endian host: the first four bytes).
     fn load_gpr_word(&mut self, d: Reg, register: usize) {
-        if let Some(cached) = cached_gpr(register).or_else(|| self.cached(register)) {
+        if let Some(cached) = cached_gpr(register).or_else(|| self.cached(register, false)) {
             self.emit(arm64::logic_reg(false, Logic::Orr, false, d, ZR, cached));
         } else {
             self.emit(arm64::ldr_w(d, host::STATE, gpr(register)));
@@ -1077,20 +1234,25 @@ impl Emitter<'_> {
         }
     }
 
-    /// Whether guest registers are held in cache registers here (not in stubs, which run
-    /// with the fast path's cache written back)
+    /// Whether guest GPRs are held in cache registers here (not in stubs, which run with the
+    /// fast path's cache written back)
     fn caching(&self) -> bool {
         !self.in_stub && CACHE_GPRS.with(|on| *on)
+    }
+
+    /// Whether guest FPRs and VRs are held in cache registers here (always, but in stubs)
+    pub(super) fn caching_vectors(&self) -> bool {
+        !self.in_stub
     }
 
     /// The cache register of `guest` (a GPR, CR or CTR) for an instruction that writes it:
     /// taken now when it has none, and newer than the state from here on. `keep`: the
     /// instruction changes the value it has, so a register taken now is loaded first.
     fn cached_for_write(&mut self, guest: usize, keep: bool) -> Reg {
-        let host = match self.cached(guest) {
+        let host = match self.cached(guest, true) {
             Some(host) => host,
             None => {
-                let host = self.allocate_cached(guest);
+                let host = self.allocate_cached(guest, true);
                 if keep {
                     self.emit(cache_load(host, guest));
                 }
@@ -1106,7 +1268,7 @@ impl Emitter<'_> {
     /// A guest GPR as an operand: the host register holding it (r1, r31, a cached one), else
     /// loaded into `scratch`. The low word of it is the W form of the same register.
     fn src(&mut self, register: usize, scratch: Reg) -> Reg {
-        match cached_gpr(register).or_else(|| self.cached(register)) {
+        match cached_gpr(register).or_else(|| self.cached(register, false)) {
             Some(host) => host,
             None => {
                 self.emit(arm64::ldr_x(scratch, host::STATE, gpr(register)));
@@ -1123,9 +1285,9 @@ impl Emitter<'_> {
         if cached_gpr(register).is_some() || self.in_stub || !CACHE_GPRS.with(|on| *on) {
             return scratch;
         }
-        match self.cached(register) {
+        match self.cached(register, true) {
             Some(host) => host,
-            None => self.allocate_cached(register),
+            None => self.allocate_cached(register, true),
         }
     }
 
@@ -1142,16 +1304,121 @@ impl Emitter<'_> {
         self.store_gpr(d, register);
     }
 
-    /// A cache register for guest GPR `register`: a free one, else the least recently used
-    /// one written back
-    fn allocate_cached(&mut self, register: usize) -> Reg {
-        self.note_use(register);
+    /// Guest scalar FPR `register` in its cache register (`d26..d31`, taken and loaded on
+    /// the first read), else (in stubs) loaded into `scratch`. Taking a register on a read is
+    /// fine on the main path, not between a local branch and its join (`begin_conditional`)
+    pub(super) fn src_fpr(&mut self, register: usize, scratch: Reg) -> Reg {
+        let guest = FPR_GUEST_BASE + register;
+        if let Some(host) = self.cached(guest, false) {
+            return host;
+        }
+        if self.caching_vectors() {
+            let host = self.allocate_cached(guest, false);
+            self.emit(arm64::ldr_d(host, host::STATE, fpr(register)));
+            host
+        } else {
+            self.emit(arm64::ldr_d(scratch, host::STATE, fpr(register)));
+            scratch
+        }
+    }
+
+    pub(super) fn dst_fpr(&mut self, register: usize, scratch: Reg) -> Reg {
+        if !self.caching_vectors() {
+            return scratch;
+        }
+        let guest = FPR_GUEST_BASE + register;
+        match self.cached(guest, true) {
+            Some(host) => host,
+            None => self.allocate_cached(guest, true),
+        }
+    }
+
+    pub(super) fn commit_fpr(&mut self, d: Reg, register: usize) {
+        let guest = FPR_GUEST_BASE + register;
+        if let Some(c) = self
+            .cache
+            .iter_mut()
+            .find(|c| c.guest == guest && c.host == d)
+        {
+            c.dirty = true;
+            return;
+        }
+        self.emit(arm64::str_d(d, host::STATE, fpr(register)));
+    }
+
+    pub(super) fn move_fpr(&mut self, dst: Reg, src: Reg) {
+        if dst != src {
+            self.emit(arm64::simd3(arm64::simd::ORR, 0, dst, src, src));
+        }
+    }
+
+    /// Guest VMX128 VR `register` in its cache register (`v16..v25`, taken and loaded on
+    /// the first read), else (in stubs) loaded into `scratch`. Taking a register on a read is
+    /// fine on the main path, not between a local branch and its join (`begin_conditional`)
+    pub(super) fn src_vr(&mut self, register: usize, scratch: Reg) -> Reg {
+        let guest = VR_GUEST_BASE + register;
+        if let Some(host) = self.cached(guest, false) {
+            return host;
+        }
+        if self.caching_vectors() {
+            let host = self.allocate_cached(guest, false);
+            self.emit(arm64::ldr_q(host, host::STATE, vr(register)));
+            host
+        } else {
+            self.emit(arm64::ldr_q(scratch, host::STATE, vr(register)));
+            scratch
+        }
+    }
+
+    pub(super) fn dst_vr(&mut self, register: usize, scratch: Reg) -> Reg {
+        if !self.caching_vectors() {
+            return scratch;
+        }
+        let guest = VR_GUEST_BASE + register;
+        match self.cached(guest, true) {
+            Some(host) => host,
+            None => self.allocate_cached(guest, true),
+        }
+    }
+
+    pub(super) fn commit_vr(&mut self, d: Reg, register: usize) {
+        let guest = VR_GUEST_BASE + register;
+        if let Some(c) = self
+            .cache
+            .iter_mut()
+            .find(|c| c.guest == guest && c.host == d)
+        {
+            c.dirty = true;
+            return;
+        }
+        self.emit(arm64::str_q(d, host::STATE, vr(register)));
+    }
+
+    pub(super) fn move_vr(&mut self, dst: Reg, src: Reg) {
+        if dst != src {
+            self.emit(arm64::simd3(arm64::simd::ORR, 0, dst, src, src));
+        }
+    }
+
+    /// A cache register in `register`'s class: a free one, else the least recently used entry
+    /// of that class written back.
+    fn allocate_cached(&mut self, register: usize, written: bool) -> Reg {
+        // Taken on one way of a branch only, the register (and the one it evicts) would
+        // differ between the ways into the join
+        debug_assert_eq!(
+            self.conditional_depth, 0,
+            "cache register for guest {register} taken on a conditional path"
+        );
+        self.note_use(register, written);
+        let class = guest_class(register);
         self.cache_tick += 1;
         let tick = self.cache_tick;
-        let free = cache_registers(self.fastmem)
-            .iter()
-            .copied()
-            .find(|host| !self.cache.iter().any(|c| c.host == *host));
+        let free = self.pool_for(class).iter().copied().find(|&host| {
+            !self
+                .cache
+                .iter()
+                .any(|c| guest_class(c.guest) == class && c.host == host)
+        });
         let host = match free {
             Some(host) => host,
             None => {
@@ -1160,8 +1427,9 @@ impl Emitter<'_> {
                     .iter()
                     .copied()
                     .enumerate()
+                    .filter(|(_, c)| guest_class(c.guest) == class)
                     .min_by_key(|(_, c)| c.used)
-                    .expect("full cache");
+                    .expect("full register class cache");
                 if victim.dirty {
                     self.emit(cache_store(victim.host, victim.guest));
                 }
@@ -1178,12 +1446,25 @@ impl Emitter<'_> {
         host
     }
 
+    /// A label for the end of main-path code that only some executions run (skipped by a
+    /// local branch to it): until `end_conditional` binds it, no cache register may be taken
+    pub(super) fn begin_conditional(&mut self) -> Label {
+        self.conditional_depth += 1;
+        self.asm.label()
+    }
+
+    /// Binds the label of `begin_conditional`: both ways in meet here
+    pub(super) fn end_conditional(&mut self, label: Label) {
+        self.conditional_depth -= 1;
+        self.asm.bind(label);
+    }
+
     /// First pass over a block with loops: counts a use of `register` (`LoopHead::bound`)
-    fn note_use(&mut self, register: usize) {
+    fn note_use(&mut self, register: usize, written: bool) {
         if !self.in_stub {
             let pc = self.pc;
             if let Some(uses) = &mut self.uses {
-                uses.push((pc, register));
+                uses.push((pc, register, written));
             }
         }
     }
@@ -1192,25 +1473,27 @@ impl Emitter<'_> {
     /// is cached elsewhere and dirty is written back first, then the bound registers not in
     /// place are loaded; the emitter's own cache marks stay (the code goes on after the
     /// branch with them)
-    fn emit_cache_for_head(&mut self, bound: &[(Reg, usize)]) {
-        let in_place = |c: &Cached| bound.iter().any(|&(h, g)| h == c.host && g == c.guest);
+    fn emit_cache_for_head(&mut self, bound: &[(Reg, usize, bool)]) {
+        let in_place = |c: &Cached| {
+            bound.iter().any(|&(h, g, _)| {
+                guest_class(g) == guest_class(c.guest) && h == c.host && g == c.guest
+            })
+        };
         for c in self.cache.clone() {
             if c.dirty && !in_place(&c) {
                 self.emit(cache_store(c.host, c.guest));
             }
         }
-        for &(host, guest) in bound {
-            if !self
-                .cache
-                .iter()
-                .any(|c| c.host == host && c.guest == guest)
-            {
+        for &(host, guest, _) in bound {
+            if !self.cache.iter().any(|c| {
+                guest_class(c.guest) == guest_class(guest) && c.host == host && c.guest == guest
+            }) {
                 self.emit(cache_load(host, guest));
             }
         }
     }
 
-    /// Writes the dirty cached GPRs to the state (they stay cached, now clean)
+    /// Writes the dirty cached registers to the state (they stay cached, now clean)
     fn flush_cache(&mut self) {
         for c in self.cache.iter_mut().filter(|c| c.dirty) {
             c.dirty = false;
@@ -1232,22 +1515,33 @@ impl Emitter<'_> {
         label
     }
 
-    /// Binds a slow path's join, noting the cache there (the stub loads those registers)
+    /// Binds a slow path's join, noting the cache and VSCR flush state there
     fn bind_join(&mut self, join: Label) {
         self.asm.bind(join);
-        self.join_caches.push((join, self.cache.clone()));
+        self.join_caches
+            .push((join, self.cache.clone(), self.vscr_flush_ready));
     }
 
-    /// In a stub: the cached GPRs the fast path has at `join`, loaded from the state
-    fn reload_for_join(&mut self, join: Label) {
-        let cache = self
+    /// In a stub: reloads what the fast path expects at `join` after a `BLR` helper call: the
+    /// VSCR flush constants, then the cached registers and the registers it knew (`known`).
+    /// The constants first: they are made in the scratch registers A and B, which may be among
+    /// the known ones (a guest register loaded for an address). Made last, they once left
+    /// FLT_MIN's bits (0x00800000) where the next store took its base register from.
+    fn reload_for_join(&mut self, join: Label, known: &[arm64::Known]) {
+        let (cache, flush_ready) = self
             .join_caches
             .iter()
-            .find(|(label, _)| *label == join)
-            .map(|(_, cache)| cache.clone())
+            .find(|(label, _, _)| *label == join)
+            .map(|(_, cache, ready)| (cache.clone(), *ready))
             .unwrap_or_default();
+        if flush_ready {
+            self.emit_flush_constants();
+        }
         for c in cache {
             self.emit(cache_load(c.host, c.guest));
+        }
+        for held in known {
+            self.emit(held.reload(host::STATE));
         }
     }
 
@@ -1350,7 +1644,7 @@ impl Emitter<'_> {
 
     /// CR into `d` (from its cache register when it has one)
     fn load_cr(&mut self, d: Reg) {
-        match self.cached(CR_GUEST) {
+        match self.cached(CR_GUEST, false) {
             Some(r) => self.emit(arm64::logic_reg(false, Logic::Orr, false, d, ZR, r)),
             None => self.emit(arm64::ldr_w(d, host::STATE, cr())),
         }
@@ -1368,7 +1662,7 @@ impl Emitter<'_> {
 
     /// CTR into `d` (from its cache register when it has one)
     fn load_ctr(&mut self, d: Reg) {
-        match self.cached(CTR_GUEST) {
+        match self.cached(CTR_GUEST, false) {
             Some(r) => {
                 if d != r {
                     self.emit(arm64::mov(d, r));
@@ -1463,6 +1757,29 @@ impl Emitter<'_> {
         self.compare_field(0, true);
     }
 
+    /// PowerPC isync discards prefetched instructions (IBM PowerPC isync reference).
+    /// Keep the normal path in generated code when the current epoch still matches. A stale
+    /// block must resume at the next guest PC through the dispatcher, bypassing every link.
+    fn instruction_sync_guard(&mut self, pc: u32, index: usize) {
+        use host::*;
+        let entry = self.slow_entry();
+        self.emit(arm64::ldp_from(
+            A,
+            B,
+            CONTEXT,
+            CONTEXT_CODE_EPOCH_COUNTER as i32,
+        ));
+        self.asm.compare_zero_to(A, true, false, entry);
+        self.emit(arm64::ldar(true, A, A));
+        self.emit(arm64::cmp_reg(true, A, B));
+        self.asm.b_cond_to(cond::NE, entry);
+        self.slow.push(Slow::Refetch {
+            entry,
+            next: pc.wrapping_add(4),
+            retired: index + 1,
+        });
+    }
+
     // Instructions
 
     /// Emits one instruction; true when it ended the block (a native branch).
@@ -1471,6 +1788,9 @@ impl Emitter<'_> {
         // Traced instructions note their registers in the handler call (`super::trace`)
         if super::trace::traced(pc) {
             self.fallback(decoded, word, pc, index);
+            if decoded.mnemonic == "isync" {
+                self.instruction_sync_guard(pc, index);
+            }
             return false;
         }
         let rc = bit31(word);
@@ -1480,7 +1800,11 @@ impl Emitter<'_> {
             // host threads see them (guest threads run on several, `System::run_parallel`).
             // isync too: after a branch on a loaded value it is PowerPC's acquire idiom (later
             // loads wait for the flag), which ARM gives only with a barrier
-            "sync" | "eieio" | "isync" => self.emit(arm64::DMB_ISH),
+            "sync" | "eieio" => self.emit(arm64::DMB_ISH),
+            "isync" => {
+                self.emit(arm64::DMB_ISH);
+                self.instruction_sync_guard(pc, index);
+            }
             "addi" | "addis" => {
                 let imm = if decoded.mnemonic == "addi" {
                     simm16(word)
@@ -2077,7 +2401,7 @@ impl Emitter<'_> {
                     pc.wrapping_add(displacement)
                 };
                 self.link(word, pc);
-                self.end = BlockEnd::Jump(target);
+                self.end = Some(BlockEnd::Jump(target));
                 return true;
             }
             "bc" | "bclr" | "bcctr" => {
@@ -2135,7 +2459,7 @@ impl Emitter<'_> {
                 bo & BO_CTR_ZERO == 0
             }
             (false, true) => {
-                let cr = match self.cached(CR_GUEST) {
+                let cr = match self.cached(CR_GUEST, false) {
                     Some(r) => r,
                     None => {
                         self.emit(arm64::ldr_w(B, STATE, cr()));
@@ -2194,7 +2518,7 @@ impl Emitter<'_> {
         if let Some((head, bound)) = head {
             let iteration = index + 1 - (target.wrapping_sub(self.start) / 4) as usize;
             let known = self.asm.snapshot();
-            let not_taken = self.asm.label();
+            let not_taken = self.begin_conditional();
             self.asm
                 .compare_zero_to(flag, false, !taken_nonzero, not_taken);
             if self.counter_in_register() {
@@ -2212,7 +2536,7 @@ impl Emitter<'_> {
                 self.emit(arm64::str_x(A, STATE, retired()));
             }
             self.asm.b_to(head);
-            self.asm.bind(not_taken);
+            self.end_conditional(not_taken);
             // Only the not-taken way reaches here, before anything above changed
             self.asm.restore(known, &[]);
         } else {
@@ -2239,11 +2563,26 @@ impl Emitter<'_> {
             };
             let taken_nonzero = self.branch_flag(word, bo & BO_KEEP_CTR == 0);
             self.link(word, pc);
-            self.end = BlockEnd::StaticBranch {
+            self.end = Some(BlockEnd::StaticBranch {
                 taken,
                 not_taken: pc.wrapping_add(4),
                 taken_nonzero,
-            };
+            });
+            return;
+        }
+        // bcctr never decrements CTR. Unconditional `blr`/`blrl` and `bctr`/`bctrl`: the
+        // target goes straight into C for one lookup, with no pc store when chaining hits
+        let decrement = bo & BO_KEEP_CTR == 0 && mnemonic != "bcctr";
+        let test_condition = bo & BO_IGNORE_CONDITION == 0;
+        if mnemonic != "bc" && !decrement && !test_condition {
+            if mnemonic == "bclr" {
+                self.emit(arm64::ldr_x(E, STATE, lr()));
+            } else {
+                self.load_ctr(E);
+            }
+            self.emit(arm64::clear_low_bits(C, E, 2));
+            self.link(word, pc);
+            self.end = Some(BlockEnd::Indirect);
             return;
         }
         // Target into E, from LR/CTR before this instruction links (bclr) or decrements
@@ -2265,13 +2604,10 @@ impl Emitter<'_> {
                 } else {
                     self.load_ctr(E);
                 }
-                self.emit(arm64::lsr(false, E, E, 2));
-                self.emit(arm64::lsl(false, E, E, 2));
+                self.emit(arm64::clear_low_bits(E, E, 2));
             }
         }
-        // Taken flag into C (1 = taken); bcctr never decrements CTR
-        let decrement = bo & BO_KEEP_CTR == 0 && mnemonic != "bcctr";
-        let test_condition = bo & BO_IGNORE_CONDITION == 0;
+        // Taken flag into C (1 = taken)
         if decrement {
             let r = self.decrement_ctr(A);
             // 32-bit mode: the low word is tested
@@ -2298,10 +2634,10 @@ impl Emitter<'_> {
         self.emit(arm64::cmp_imm(false, C, 0));
         self.emit(arm64::csel(false, E, E, D, cond::NE));
         self.emit(arm64::str_w(E, STATE, self::pc()));
-        self.end = BlockEnd::Branch {
+        self.end = Some(BlockEnd::Branch {
             taken: static_target,
             not_taken: pc.wrapping_add(4),
-        };
+        });
     }
 
     /// The interpreter's handler, called directly.
@@ -2310,12 +2646,13 @@ impl Emitter<'_> {
     }
 
     fn fallback_handler(&mut self, handler: u64, word: u32, pc: u32, index: usize) {
-        // The handler reads and writes the state, and the call takes x0-x4: everything cached
-        // goes back first and nothing stays cached after (a stub writes back and reloads
-        // around this itself)
+        // The handler reads and writes the state, and the call takes x0-x4 and clobbers
+        // caller-saved SIMD/FP registers: everything cached goes back first and nothing stays
+        // cached after (a stub writes back and reloads around this itself).
         if !self.in_stub {
             self.flush_cache();
             self.cache.clear();
+            self.vscr_flush_ready = false;
         }
         self.asm.load_constant(true, 1, handler);
         self.asm.load_constant(true, 2, word as u64);
@@ -2495,7 +2832,7 @@ impl Emitter<'_> {
             self.emit(arm64::str_x(D, STATE, generation));
             self.store_gpr(VALUE, rt(word));
         } else {
-            let failed = self.asm.label();
+            let failed = self.begin_conditional();
             let done = self.asm.label();
             // C: 1 when stored
             self.emit(arm64::movz(false, C, 0, 0));
@@ -2525,7 +2862,7 @@ impl Emitter<'_> {
             // Every other reservation is lost: the generation advances
             self.emit(arm64::movz(true, A, 1, 0));
             self.emit(arm64::ldaddal(true, A, ZR, B));
-            self.asm.bind(failed);
+            self.end_conditional(failed);
             // Consumed either way
             self.emit(arm64::str_x(ZR, STATE, reservation(0)));
             self.emit(arm64::str_x(ZR, STATE, value));
@@ -2564,14 +2901,15 @@ impl Emitter<'_> {
         self.effective_address(access.form, word);
         if access.store {
             if access.fpr_bits {
-                self.emit(arm64::ldr_x(VALUE, STATE, fpr(rt(word))));
+                let f = self.src_fpr(rt(word), 0);
+                self.emit(arm64::fmov_double_to_general(VALUE, f));
             } else if access.float {
+                let f = self.src_fpr(rt(word), 0);
                 if access.bytes == 4 {
-                    self.emit(arm64::ldr_d(0, STATE, fpr(rt(word))));
-                    self.emit(arm64::fcvt_double_to_single(0, 0));
+                    self.emit(arm64::fcvt_double_to_single(0, f));
                     self.emit(arm64::fmov_to_general(VALUE, 0));
                 } else {
-                    self.emit(arm64::ldr_x(VALUE, STATE, fpr(rt(word))));
+                    self.emit(arm64::fmov_double_to_general(VALUE, f));
                 }
             }
         }
@@ -2692,13 +3030,14 @@ impl Emitter<'_> {
             .collect();
         self.asm.restore(known.clone(), &[]);
         if !access.store && access.float {
+            let d = self.dst_fpr(rt(word), 0);
             if access.bytes == 4 {
                 self.emit(arm64::fmov_from_general(0, VALUE));
-                self.emit(arm64::fcvt_single_to_double(0, 0));
-                self.emit(arm64::str_d(0, STATE, fpr(rt(word))));
+                self.emit(arm64::fcvt_single_to_double(d, 0));
             } else {
-                self.emit(arm64::str_x(VALUE, STATE, fpr(rt(word))));
+                self.emit(arm64::fmov_general_to_double(d, VALUE));
             }
+            self.commit_fpr(d, rt(word));
         } else if !access.store {
             if let Some((d, _)) = load_target {
                 self.commit(d, rt(word));
@@ -2787,10 +3126,7 @@ impl Emitter<'_> {
                     }
                 }
                 // The registers the fast path knew, from the state the helper left alone
-                for held in known {
-                    self.emit(held.reload(STATE));
-                }
-                self.reload_for_join(join);
+                self.reload_for_join(join, &known);
                 // A load into its cache register: the value read goes there (after the reload,
                 // which loaded the register's old guest value)
                 if let Some((d, signed)) = load_target {
@@ -2822,6 +3158,17 @@ impl Emitter<'_> {
                 self.set_pc(target);
                 self.asm.b_to(done);
             }
+            Slow::Refetch {
+                entry,
+                next,
+                retired,
+            } => {
+                self.asm.bind(entry);
+                self.flush_for_entry(entry);
+                self.set_pc(next);
+                self.add_retired(retired);
+                self.asm.b_to(self.return_zero);
+            }
             Slow::HandlerKeeping {
                 entry,
                 join,
@@ -2835,13 +3182,10 @@ impl Emitter<'_> {
                 self.asm.bind(entry);
                 self.flush_for_entry(entry);
                 self.fallback_handler(handler, word, pc, index);
-                for held in known {
-                    self.emit(held.reload(STATE));
-                }
                 if let Some(offset) = result {
                     self.emit(arm64::ldr_q(0, STATE, offset));
                 }
-                self.reload_for_join(join);
+                self.reload_for_join(join, &known);
                 self.asm.b_to(join);
             }
             Slow::Handler {
@@ -2855,7 +3199,7 @@ impl Emitter<'_> {
                 self.asm.bind(entry);
                 self.flush_for_entry(entry);
                 self.fallback_handler(handler, word, pc, index);
-                self.reload_for_join(join);
+                self.reload_for_join(join, &[]);
                 self.asm.b_to(join);
             }
         }

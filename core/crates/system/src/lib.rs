@@ -3,9 +3,10 @@
 
 //! The Xbox 360 system around the CPU: guest memory, the XEX loader and the HLE kernel.
 //!
-//! [`System`] owns one title: it loads the executable, prepares the main thread and runs it on
-//! the interpreter, dispatching import calls to the HLE kernel. Threads, scheduling and the GPU
-//! come in later stages (Obsidian "Frey/03 План этапов").
+//! [`System`] owns one title: executable loading, guest memory, the HLE kernel and scheduling.
+//! Guest threads run through the AArch64 JIT (or interpreter fallback), either on one host
+//! thread or persistent parallel workers. A separate GPU thread consumes commands through a
+//! shared memory view. Ownership and synchronization contracts are in `docs/architecture.md`.
 
 pub mod address_map;
 pub mod device_heat;

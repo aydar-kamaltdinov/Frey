@@ -125,6 +125,8 @@ pub const RESOURCE_NAME_SIZE: usize = 8;
 pub const IMPORT_STRING_TABLE_SIZE: usize = 0x04;
 pub const IMPORT_LIBRARY_COUNT: usize = 0x08;
 pub const IMPORT_STRING_TABLE: usize = 0x0C;
+/// Each name of the string table starts at a multiple of this
+pub const IMPORT_NAME_ALIGNMENT: usize = 4;
 /// Library record: size, SHA-1, id, version, min version, name index, record count, records
 pub const LIBRARY_SIZE: usize = 0x00;
 pub const LIBRARY_ID: usize = 0x18;

@@ -68,6 +68,7 @@ pub const RBBM_STATUS_IDLE: u32 = 0;
 #[derive(Clone)]
 pub struct Registers {
     values: Arc<[AtomicU32]>,
+    ring_publication: Option<Arc<Mutex<crate::ring_publication::RingPublication>>>,
     /// Writes to the vertex and the pixel shader float constants (`constant_writes`)
     constant_writes: Arc<[AtomicU64; 2]>,
     /// Float constant vectors written since `take_constant_dirty` (bit n = vector n of 512)
@@ -93,6 +94,7 @@ impl Default for Registers {
     fn default() -> Self {
         Self {
             values: (0..REGISTER_COUNT).map(|_| AtomicU32::new(0)).collect(),
+            ring_publication: crate::ring_publication::enabled().then(Arc::default),
             constant_writes: Arc::default(),
             constant_dirty: Arc::default(),
             display: Arc::default(),
@@ -105,6 +107,57 @@ const FLOAT_CONSTANT_FIRST: u32 = 0x4000;
 const FLOAT_CONSTANT_STAGE_WORDS: u32 = 0x400;
 
 impl Registers {
+    /// Publishes CPU-written ring words and, when tracing, their visibility time.
+    pub fn publish_ring_pointer(&mut self, value: u32) {
+        if let Some(trace) = self.ring_publication.clone() {
+            let mut trace = trace.lock().unwrap_or_else(|poison| poison.into_inner());
+            let previous = self.get(CP_RB_WPTR);
+            self.set(CP_RB_WPTR, value);
+            // Sample after the actual store, so the trace never credits an earlier time.
+            trace.publish(previous, value, crate::freeze_journal::seconds());
+        } else {
+            self.set(CP_RB_WPTR, value);
+        }
+    }
+
+    /// Forget publication history across a ring configuration change.
+    pub fn reset_ring_publication(&self, size: u32) {
+        if let Some(trace) = &self.ring_publication {
+            trace
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .reset(size);
+        }
+    }
+
+    pub(crate) fn traces_ring_publication(&self) -> bool {
+        self.ring_publication.is_some()
+    }
+
+    pub(crate) fn ring_packet_published_at(
+        &self,
+        size: u32,
+        start: u32,
+        words: u32,
+        tail: u32,
+    ) -> Option<f64> {
+        let trace = self
+            .ring_publication
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if size != trace.size || tail != self.get(CP_RB_WPTR) {
+            return None;
+        }
+        trace.packet_at(start, words, tail)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enable_test_ring_publication(&mut self, size: u32) {
+        self.ring_publication = Some(Arc::default());
+        self.reset_ring_publication(size);
+    }
+
     /// How many writes the vertex and the pixel shader constants have had: a reader that
     /// copied them at one count need not compare them again while it stays (a draw compared
     /// 2 × 4 KiB of constants with the previous draw's: 2-3 % of the GPU thread)
@@ -229,6 +282,31 @@ impl Registers {
             }
         }
         self.note_constant_writes(first, first + values.len() as u32);
+    }
+
+    /// `set_run` with the values as big-endian words in `bytes`: a packet's payload read in
+    /// place from guest memory (`GpuBus::shared_registers`), with no copy of it in between.
+    /// Takes `&self` because the bus lends the memory and the registers at once.
+    pub fn set_run_be_bytes(&self, first: u32, bytes: &[u8], one_register: bool) {
+        let values = bytes
+            .chunks_exact(4)
+            .map(|word| u32::from_be_bytes(word.try_into().expect("4 bytes")));
+        if one_register {
+            if let (Some(slot), Some(last)) = (self.values.get(first as usize), values.last()) {
+                slot.store(last, Ordering::Relaxed);
+            }
+            self.note_constant_writes(first, first + 1);
+            return;
+        }
+        let count = bytes.len() / 4;
+        let start = first as usize;
+        let end = (start + count).min(self.values.len());
+        if start < end {
+            for (slot, value) in self.values[start..end].iter().zip(values) {
+                slot.store(value, Ordering::Relaxed);
+            }
+        }
+        self.note_constant_writes(first, first + count as u32);
     }
 
     /// Whether `set_run` may write `first..first + count` (no display controller register)

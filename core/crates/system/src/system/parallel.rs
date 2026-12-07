@@ -17,22 +17,26 @@
 //! On with env `FREY_PARALLEL=1` and the GPU on its own thread (`gpu_thread`).
 
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use frey_cpu::interpreter::Exit;
-use frey_cpu::jit::{SharedCodeCache, SharedJitWorker};
+use frey_cpu::jit::SharedJitWorker;
 use frey_cpu::state::ThreadState;
 
 use super::fast_calls::{FastCalls, FastExit, YIELDS_PER_TURN};
 use super::journal::{Event, Ring};
-use super::worker_pool::WorkerPool;
 use super::{
     AfterCall, Stop, System, DEBUG_PRINT_TRAP, IDLE_TURN_INSTRUCTIONS, QUANTUM, SPIN_BACKOFF_TICKS,
     TICKS_PER_MICROSECOND, WAKE_CHECK_TURNS, YIELD_HINT_COST,
 };
 use crate::kernel::scheduler::{WakeHold, WAKE_HOLD_TICKS};
 use crate::memory::GuestMemory;
+
+mod stall_stacks;
+mod workers;
+
+pub(super) use workers::Workers;
 
 /// Host threads running guest code: one per hardware thread of the console
 const WORKERS: usize = 6;
@@ -70,10 +74,6 @@ pub fn set_display_hz(hz: u32) {
 fn display_period_ticks() -> u64 {
     TICKS_PER_SECOND / DISPLAY_HZ.load(Ordering::Relaxed) as u64
 }
-
-/// A worker's JIT, kept across runs: workers start again every `RUN_TIME_LIMIT` (on the same
-/// host threads, `worker_pool`), compiled code must not. Each code change reaches it through the shared code epoch, as for a single JIT.
-pub(super) struct WorkerCpu(SharedJitWorker<GuestMemory>);
 
 /// Where workers' host time went (nanoseconds, all workers), for reports
 /// Conservative separation for hosts with cache lines up to 128 bytes.
@@ -345,41 +345,96 @@ impl Drop for Held<'_, '_> {
 /// for every event: with one wake-up for all, each signalled event woke every idle worker to
 /// take the kernel's lock and find nothing (14 million of 34 million picks in a Forza Horizon
 /// 2 run, and the workers waited for the lock longer than they held it).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SleepKind {
+    #[default]
+    Awake,
+    /// Sleeping with no runnable thread on this worker (`Pick::Idle`)
+    Idle,
+    /// Waiting out a spinning/polling thread's backoff (`Pick::Thread { delay }`)
+    Backoff,
+}
+
 #[derive(Default)]
-struct Wake {
+pub(super) struct Wake {
     workers: [WorkerWake; WORKERS],
 }
 
 #[derive(Default)]
 struct WorkerWake {
-    /// Events so far and whether the worker sleeps on `changed` now (both under the mutex)
-    events: Mutex<(u64, bool)>,
+    /// Incremented by events that may ready a parked thread (`notify*`)
+    wake_seq: AtomicU64,
+    /// Incremented by GPU ring progress (`notify_backoff`): wakes only spinning/backoff threads
+    backoff_seq: AtomicU64,
+    /// Current sleep state; updates to `wake_seq`/`backoff_seq` serialize under this mutex so
+    /// an event arriving between `seen` and `wait_after` is never missed
+    sleeping: Mutex<SleepKind>,
     changed: Condvar,
 }
 
 impl WorkerWake {
-    fn events(&self) -> MutexGuard<'_, (u64, bool)> {
-        self.events
+    fn sleeping(&self) -> MutexGuard<'_, SleepKind> {
+        self.sleeping
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    /// One more event; the condition variable only when the worker sleeps on it: its
-    /// notify is a futex system call even with no sleeper, and the GPU thread woke all six
-    /// workers at every step of the ring (~1 % of its time)
+    /// Wakes any sleep (`Idle` or `Backoff`); returns true if this worker was sleeping in `Idle`.
+    /// The count goes up under the lock: a worker between its look (`wait_after`) and its
+    /// sleep holds it, so it either sees the new count or is asleep when this reads its state
+    fn notify_checking_idle(&self) -> bool {
+        let sleeping = self.sleeping();
+        self.wake_seq.fetch_add(1, Ordering::Release);
+        let kind = *sleeping;
+        if kind != SleepKind::Awake {
+            self.changed.notify_all();
+        }
+        kind == SleepKind::Idle
+    }
+
     fn notify(&self) {
-        let mut events = self.events();
-        events.0 += 1;
-        if events.1 {
+        let _ = self.notify_checking_idle();
+    }
+
+    /// GPU ring progress without an interrupt: wakes only a worker waiting out spin backoff,
+    /// leaving genuinely idle processors asleep instead of hammering the kernel lock.
+    /// (The count goes up under the lock, as in `notify_checking_idle`)
+    fn notify_backoff(&self) {
+        let sleeping = self.sleeping();
+        self.backoff_seq.fetch_add(1, Ordering::Release);
+        if *sleeping == SleepKind::Backoff {
             self.changed.notify_all();
         }
     }
 }
 
 impl Wake {
-    /// Wakes every worker: stops, and devices' progress any thread may wait for
-    fn notify_all(&self) {
+    /// Wakes every worker: stops, and global state transitions
+    pub(super) fn notify_all(&self) {
         self.workers.iter().for_each(WorkerWake::notify);
+    }
+
+    /// GPU ring progress without an interrupt: wakes only workers in spin backoff.
+    pub(super) fn notify_backoff(&self) {
+        self.workers.iter().for_each(WorkerWake::notify_backoff);
+    }
+
+    /// GPU interrupt raised: wakes any workers in spin backoff plus `preferred` (the graphics
+    /// interrupt processor's worker); if `preferred` is not currently sleeping in `Idle`, wakes
+    /// at most one other `Idle` worker so `housekeeping` delivers the interrupt immediately.
+    pub(super) fn notify_gpu_interrupt(&self, preferred: usize) {
+        self.notify_backoff();
+        let target = preferred % WORKERS;
+        if self.workers[target].notify_checking_idle() {
+            return;
+        }
+        for (worker, wake) in self.workers.iter().enumerate() {
+            if worker != target && *wake.sleeping() == SleepKind::Idle {
+                if wake.notify_checking_idle() {
+                    break;
+                }
+            }
+        }
     }
 
     /// Wakes the workers of `mask` (bit n: worker n) but `except`
@@ -391,19 +446,32 @@ impl Wake {
         }
     }
 
-    fn seen(&self, worker: usize) -> u64 {
-        self.workers[worker].events().0
+    #[inline]
+    fn seen(&self, worker: usize) -> (u64, u64) {
+        let wake = &self.workers[worker];
+        (
+            wake.wake_seq.load(Ordering::Acquire),
+            wake.backoff_seq.load(Ordering::Acquire),
+        )
     }
 
-    fn wait_after(&self, worker: usize, seen: u64, timeout: Duration) {
+    fn wait_after(&self, worker: usize, seen: (u64, u64), timeout: Duration, kind: SleepKind) {
         let wake = &self.workers[worker];
-        let mut events = wake.events();
-        events.1 = true;
-        let (mut events, _) = wake
+        let mut sleeping = wake.sleeping();
+        let unchanged = || {
+            wake.wake_seq.load(Ordering::Acquire) == seen.0
+                && (kind != SleepKind::Backoff
+                    || wake.backoff_seq.load(Ordering::Acquire) == seen.1)
+        };
+        if !unchanged() {
+            return;
+        }
+        *sleeping = kind;
+        let (mut sleeping, _) = wake
             .changed
-            .wait_timeout_while(events, timeout, |events| events.0 == seen)
+            .wait_timeout_while(sleeping, timeout, |_| unchanged())
             .unwrap_or_else(|poison| poison.into_inner());
-        events.1 = false;
+        *sleeping = SleepKind::Awake;
     }
 }
 
@@ -478,124 +546,22 @@ impl System {
         self.run(steps_otherwise)
     }
 
-    /// One run of the workers: until `max_steps`, `limit` or a stop; the stop and the
-    /// instructions counted
-    fn run_workers(&mut self, max_steps: u64, limit: Duration) -> (Stop, u64) {
-        let views: Vec<GuestMemory> = (0..WORKERS).map(|_| self.memory.view()).collect();
-        let wake = Arc::new(Wake::default());
-        let notified = wake.clone();
-        self.set_gpu_waker(Some(Arc::new(move || notified.notify_all())));
-        let time = std::mem::take(&mut self.worker_time);
-        let worker_times: [WorkerTime; WORKERS] = std::array::from_fn(|_| WorkerTime::default());
-        let fast = match self.fast_calls.take() {
-            Some(mut cached) => {
-                cached.refresh(self);
-                cached
-            }
-            None => FastCalls::new(self),
-        };
-        self.memory.mark_watched_range();
-        let mut rings = std::mem::take(&mut self.journal);
-        if rings.is_empty() {
-            rings = (0..WORKERS).map(Ring::new).collect();
-        }
-        let shared = self
-            .shared_jit
-            .get_or_insert_with(|| SharedCodeCache::new(self.memory.view(), true));
-        let mut cpus = std::mem::take(&mut self.worker_cpus);
-        if cpus.is_empty() {
-            cpus = (0..WORKERS).map(|_| WorkerCpu(shared.worker())).collect();
-        }
-        // The same host threads for every run (`worker_pool`)
-        let pool = self
-            .worker_pool
-            .take()
-            .unwrap_or_else(|| WorkerPool::new(WORKERS));
-        let shared = Mutex::new(Locked {
-            system: &mut *self,
-            stop: None,
-        });
-        let steps = AtomicU64::new(0);
-        let over_at = AtomicU64::new(0);
-        let run = Run {
-            shared: &shared,
-            time: &time,
-            fast: &fast,
-            wake: &wake,
-            steps: &steps,
-            max_steps,
-            limit,
-            started: now(),
-            over_at: &over_at,
-        };
-        let results: [Mutex<Option<(Ring, WorkerCpu, Vec<u64>)>>; WORKERS] = Default::default();
-        let jobs: Vec<Box<dyn FnOnce() + Send + '_>> = views
-            .into_iter()
-            .zip(rings)
-            .zip(cpus)
-            .enumerate()
-            .map(|(worker, ((view, ring), cpu))| {
-                let worker_run = Run {
-                    time: &worker_times[worker],
-                    ..run
-                };
-                let result = &results[worker];
-                Box::new(move || {
-                    let finished = run_worker(worker, view, ring, cpu, &worker_run);
-                    *result.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(finished);
-                }) as Box<dyn FnOnce() + Send + '_>
-            })
-            .collect();
-        pool.run(jobs);
-        let finished = results.into_iter().map(|result| {
-            result
-                .into_inner()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .expect("worker")
-        });
-        let stop = shared
-            .into_inner()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .stop;
-        let mut rings = Vec::with_capacity(WORKERS);
-        let mut cpus = Vec::with_capacity(WORKERS);
-        for (ring, cpu, counts) in finished {
-            rings.push(ring);
-            cpus.push(cpu);
-            fast.book(&counts, self);
-        }
-        for worker in &worker_times {
-            time.merge(worker);
-        }
-        self.worker_cpus = cpus;
-        self.worker_pool = Some(pool);
-        self.fast_calls = Some(fast);
-        if let Some(stop) = &stop {
-            self.print_journal(&rings, stop);
-        }
-        self.journal = rings;
-        self.worker_time = time;
-        self.set_gpu_waker(None);
-        (stop.unwrap_or(Stop::StepLimit), steps.into_inner())
-    }
-
-    fn set_gpu_waker(&self, waker: Option<crate::gpu_thread::Waker>) {
-        if let Some(gpu) = &self.kernel.graphics.gpu_thread {
-            gpu.set_waker(waker);
-        }
-    }
-
     /// The kernel's turn before a pick: clock, graphics interrupts, timers and wakes (as
     /// `run`); the current time
     /// Waits satisfied since the last look (timers, sign-in, signalled objects) make their
     /// threads ready; the workers that now have a thread to run (`ready_workers`)
     fn settle_waits(&mut self, now: u64) -> Result<u32, Stop> {
-        self.settle_waits_after(now, None)
+        self.settle_waits_after(now, None, crate::kernel::scheduler::WakeCheck::Scheduler)
     }
 
     /// [`System::settle_waits`] after a kernel call of thread `waker`: the threads it readied
     /// wait for the end of its quantum (`WakeHold`)
-    fn settle_waits_after(&mut self, now: u64, waker: Option<usize>) -> Result<u32, Stop> {
+    fn settle_waits_after(
+        &mut self,
+        now: u64,
+        waker: Option<usize>,
+        check: crate::kernel::scheduler::WakeCheck,
+    ) -> Result<u32, Stop> {
         let hold = waker.map(|waker| WakeHold {
             waker,
             quanta: self.kernel.scheduler.threads[waker].quanta,
@@ -605,7 +571,11 @@ impl System {
             .timers
             .fire(&mut self.memory, now)
             .and_then(|()| self.kernel.service_signin(&mut self.memory))
-            .and_then(|()| self.kernel.scheduler.wake_held(&mut self.memory, now, hold))
+            .and_then(|()| {
+                self.kernel
+                    .scheduler
+                    .wake_held(&mut self.memory, now, hold, check)
+            })
             .map_err(fault_stop)?;
         Ok(self.ready_workers(now))
     }
@@ -638,13 +608,24 @@ impl System {
         let due = [
             self.kernel.timers.earliest(),
             self.kernel.scheduler.earliest_deadline(),
+            self.kernel
+                .graphics
+                .interrupt_callback
+                .map(|_| self.kernel.graphics.next_vblank),
         ]
         .into_iter()
         .flatten()
         .any(|deadline| deadline <= now);
+        let gpu_irq = self
+            .kernel
+            .graphics
+            .gpu_thread
+            .as_ref()
+            .is_some_and(|thread| thread.has_interrupts());
         // Graphics interrupts and periodic wake checks every HOUSEKEEPING_TICKS; at once when a
-        // kernel call or a deadline may have readied threads
-        if !self.wake_pending && !due && now < self.last_housekeeping + HOUSEKEEPING_TICKS {
+        // kernel call, GPU interrupt, vblank or deadline may have readied threads
+        if !self.wake_pending && !gpu_irq && !due && now < self.last_housekeeping + HOUSEKEEPING_TICKS
+        {
             return Ok((now, 0));
         }
         self.last_housekeeping = now;
@@ -661,12 +642,18 @@ impl System {
         Ok((now, ready))
     }
 
-    /// How long an idle worker may sleep: until the nearest deadline, timer or vertical blank,
-    /// at most `IDLE_WAIT`
-    fn idle_wait(&self, now: u64) -> Duration {
+    /// How long idle `worker` may sleep: until the nearest deadline, timer, vertical blank, or
+    /// its own held/polling thread expiry, rounded up to at least 1 µs so sub-microsecond
+    /// remainders never spin-hammer the kernel lock with `Duration::ZERO`.
+    fn idle_wait_for(&self, worker: usize, now: u64) -> Duration {
         let events = [
             self.kernel.scheduler.earliest_deadline(),
-            self.kernel.scheduler.earliest_hold_end(now),
+            self.kernel
+                .scheduler
+                .earliest_hold_end_for(worker, WORKERS, now),
+            self.kernel
+                .scheduler
+                .earliest_poll_end_for(worker, WORKERS, now),
             self.kernel.timers.earliest(),
             self.kernel
                 .graphics
@@ -674,7 +661,11 @@ impl System {
                 .map(|_| self.kernel.graphics.next_vblank),
         ];
         let nearest = events.into_iter().flatten().min().unwrap_or(u64::MAX);
-        Duration::from_micros(nearest.saturating_sub(now) / TICKS_PER_MICROSECOND).min(IDLE_WAIT)
+        let micros = nearest
+            .saturating_sub(now)
+            .div_ceil(TICKS_PER_MICROSECOND)
+            .max(1);
+        Duration::from_micros(micros).min(IDLE_WAIT)
     }
 }
 
@@ -690,28 +681,32 @@ fn fault_stop(fault: frey_cpu::memory::MemoryFault) -> Stop {
 fn run_worker(
     worker: usize,
     mut view: GuestMemory,
-    mut ring: Ring,
-    mut cpu: WorkerCpu,
+    cpu: &mut SharedJitWorker<GuestMemory>,
+    ring: &mut Ring,
+    counts: &mut Vec<u64>,
     run: &Run,
-) -> (Ring, WorkerCpu, Vec<u64>) {
+) {
     // Guest stores in program order as other workers see them (titles count on it)
     frey_cpu::jit::set_ordered_stores(true);
     WORKER_NUMBER.with(|number| number.set(Some(worker)));
+    let sampler = stall_stacks::enabled()
+        .then(|| stall_stacks::register(worker))
+        .flatten();
     let mut cursor = 0;
-    let mut counts = run.fast.new_counts();
+    run.fast.reset_counts(counts);
     // The lock kept from giving a thread back to the next pick: one round trip a quantum
     let mut held = None;
     loop {
         let seen = run.wake.seen(worker);
         match pick(run, held.take(), worker, &mut cursor) {
-            Pick::Stop => return (ring, cpu, counts),
-            Pick::Idle(wait) => idle(run, worker, seen, wait),
+            Pick::Stop => return,
+            Pick::Idle(wait) => idle(run, worker, seen, wait, SleepKind::Idle),
             Pick::Thread {
                 index,
                 state,
                 delay,
             } => {
-                idle(run, worker, seen, delay);
+                idle(run, worker, seen, delay, SleepKind::Backoff);
                 // Debugging (env FREY_PARALLEL_SERIAL=1): one quantum at a time (the workers'
                 // scheduling without guest code running at once)
                 let _serial =
@@ -735,16 +730,11 @@ fn run_worker(
                         });
                     }
                 }
-                let quantum = run_quantum(
-                    run,
-                    worker,
-                    &mut cpu.0,
-                    &mut view,
-                    &mut ring,
-                    &mut counts,
-                    index,
-                    state,
-                );
+                if let Some(sampler) = &sampler {
+                    sampler.quantum_began();
+                }
+                let quantum = run_quantum(run, worker, cpu, &mut view, ring, counts, index, state);
+                let stacks = sampler.as_ref().and_then(|sampler| sampler.quantum_ended());
                 for record in frey_cpu::jit::trace::take_traces() {
                     ring.record_at(
                         record.nanos,
@@ -783,7 +773,7 @@ fn run_worker(
                         quantum.slow.slow_reads,
                         quantum.slow.slow_writes,
                         others(worker)
-                    )
+                    ) + &stacks.map_or(String::new(), |stacks| format!("; host stacks:{stacks}"))
                 });
                 ring.record(Event::GiveBack {
                     thread: index,
@@ -804,13 +794,13 @@ fn serial() -> bool {
 }
 
 /// Sleeps until an event after `seen` or `wait` (none for zero), timed
-fn idle(run: &Run, worker: usize, seen: u64, wait: Duration) {
+fn idle(run: &Run, worker: usize, seen: (u64, u64), wait: Duration, kind: SleepKind) {
     if wait.is_zero() {
         return;
     }
     doing(worker, 3);
     let since = now();
-    run.wake.wait_after(worker, seen, wait);
+    run.wake.wait_after(worker, seen, wait, kind);
     let slept = now().saturating_sub(since);
     journal(slept, WORKER_JOURNAL_NANOS, || {
         format!(
@@ -909,7 +899,7 @@ fn pick_locked(run: &Run, guard: &mut Held, worker: usize, cursor: &mut usize) -
         .scheduler
         .next_runnable_for(now, worker, WORKERS, cursor)
     else {
-        return Pick::Idle(system.idle_wait(now));
+        return Pick::Idle(system.idle_wait_for(worker, now));
     };
     let time_base = system.kernel.clock.time_base();
     let thread = &mut system.kernel.scheduler.threads[index];
@@ -1136,24 +1126,25 @@ fn handle_exit(
     };
     run.time.calls.fetch_add(1, Ordering::Relaxed);
     let call_site = state.pc.wrapping_sub(4);
+    let caller = state.lr as u32;
+    let first_argument = state.gpr[3] as u32;
+    let import_slot = system.import_by_site.get(&call_site).copied();
     let began = now();
     // Disk reads (NtReadFile / NtReadFileScatter) can take tens of milliseconds on mobile
     // storage: prepare file state under the kernel lock, then release the lock for storage I/O
     // and guest memory writes so the other 5 CPU workers do not stall.
     let read_target =
-        if system.trace_import.is_none() && call_site != system.kernel.thread_exit_stub {
-            system.import_by_site.get(&call_site).and_then(|&slot| {
-                match system.imports[slot].import.name {
-                    Some("NtReadFile") => Some((
-                        slot,
-                        crate::hle::xboxkrnl::files::ReadTarget::Buffer(state.gpr[8] as u32),
-                    )),
-                    Some("NtReadFileScatter") => Some((
-                        slot,
-                        crate::hle::xboxkrnl::files::ReadTarget::Segments(state.gpr[8] as u32),
-                    )),
-                    _ => None,
-                }
+        if !system.trace.imports_enabled() && call_site != system.kernel.thread_exit_stub {
+            import_slot.and_then(|slot| match system.imports[slot].import.name {
+                Some("NtReadFile") => Some((
+                    slot,
+                    crate::hle::xboxkrnl::files::ReadTarget::Buffer(state.gpr[8] as u32),
+                )),
+                Some("NtReadFileScatter") => Some((
+                    slot,
+                    crate::hle::xboxkrnl::files::ReadTarget::Segments(state.gpr[8] as u32),
+                )),
+                _ => None,
             })
         } else {
             None
@@ -1216,6 +1207,7 @@ fn handle_exit(
                 if prepared.event != 0 {
                     let mut guard = run.lock();
                     let system = &mut *guard.system;
+                    let event = system.kernel.handles.object(prepared.event);
                     match crate::hle::xboxkrnl::files::finish_prepared_read(
                         &prepared,
                         &mut system.memory,
@@ -1225,7 +1217,13 @@ fn handle_exit(
                             state.gpr[3] = value;
                             state.pc = state.lr as u32;
                             let now = system.kernel.clock.system_time();
-                            match system.settle_waits(now) {
+                            let check = crate::kernel::scheduler::WakeCheck::FileCompletion {
+                                thread,
+                                site: call_site,
+                                caller,
+                                event,
+                            };
+                            match system.settle_waits_after(now, None, check) {
                                 Ok(ready) => run.wake.notify_workers(ready, worker),
                                 Err(stop) => return AfterExit::Stop(stop),
                             }
@@ -1323,7 +1321,23 @@ fn handle_exit(
     // that got one to run are woken (this one looks for itself at its next pick)
     if std::mem::take(&mut system.wake_pending) {
         let now = system.kernel.clock.system_time();
-        match system.settle_waits_after(now, Some(index)) {
+        let import = import_slot.and_then(|slot| system.imports[slot].import.name);
+        let event = match (import, &after) {
+            (Some("KeSetEvent"), AfterExit::Continue) => Some(first_argument),
+            (Some("NtSetEvent"), AfterExit::Continue)
+                if state.gpr[3] == u64::from(crate::hle::status::SUCCESS) =>
+            {
+                system.kernel.handles.object(first_argument)
+            }
+            _ => None,
+        };
+        let check = crate::kernel::scheduler::WakeCheck::GuestCall {
+            thread,
+            site: call_site,
+            caller,
+            event,
+        };
+        match system.settle_waits_after(now, Some(index), check) {
             Ok(ready) => run.wake.notify_workers(ready, worker),
             Err(stop) => return AfterExit::Stop(stop),
         }

@@ -118,6 +118,7 @@ struct OutputCounters {
     queued_sum: AtomicU64,
     queued_least: AtomicU64,
     requests: AtomicU64,
+    fast_frames_submitted: AtomicU64,
 }
 
 /// Session totals in individual PCM16 samples (both stereo channels counted).
@@ -179,16 +180,27 @@ impl AudioOutput {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    /// Guest side: interleaved stereo samples.
-    pub fn push(&self, samples: impl IntoIterator<Item = i16>) {
+    /// Counts a host audio frame submitted via the lock-free worker fast path.
+    pub(crate) fn note_fast_frame_submitted(&self) {
+        self.counters
+            .fast_frames_submitted
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Drains fast-submitted frame counts into `Audio::frames_submitted` once workers join.
+    pub(crate) fn take_fast_frames_submitted(&self) -> u64 {
+        self.counters
+            .fast_frames_submitted
+            .swap(0, Ordering::Relaxed)
+    }
+
+    /// Guest side: interleaved stereo samples from an already-mixed slice (zero heap alloc).
+    pub fn push_slice(&self, mixed: &[i16]) {
         if !self.wanted() {
             return;
         }
-        // Mixed before the lock: the host callback waits on it, and the iterator computed
-        // the mix inside it
-        let mixed: Vec<i16> = samples.into_iter().collect();
         let mut queue = self.lock();
-        queue.extend(&mixed);
+        queue.extend(mixed.iter().copied());
         let excess = queue.len().saturating_sub(KEPT_SAMPLES);
         let dropped = excess.next_multiple_of(2).min(queue.len());
         queue.drain(..dropped);
@@ -199,6 +211,15 @@ impl AudioOutput {
         self.counters
             .overflow_discarded
             .fetch_add(dropped as u64, Ordering::Relaxed);
+    }
+
+    /// Guest side: interleaved stereo samples.
+    pub fn push(&self, samples: impl IntoIterator<Item = i16>) {
+        if !self.wanted() {
+            return;
+        }
+        let mixed: Vec<i16> = samples.into_iter().collect();
+        self.push_slice(&mixed);
     }
 
     /// Counts a host request for `asked` samples that found `queued`, once the guest has

@@ -85,13 +85,32 @@ pub(crate) struct DrawOp {
     pub alpha_to_coverage: Option<bool>,
     /// `depthClampEnable` set dynamically via VK_EXT_extended_dynamic_state3
     pub depth_clamp: Option<bool>,
-    /// Whether a still-compiling pipeline may be skipped for this frame instead of stalling
-    /// the recording thread (false for occlusion queries, memexport, depth-only, and <= 6-vertex quads)
-    pub allow_async: bool,
-    /// Indices: the buffer, the first index (its word offset in the buffer), the count
+    /// The pipeline has colour attachment formats. One without any (a depth-only pass) may
+    /// overwrite the colour blend state, blend constants included, though it was made with
+    /// them dynamic: Turnip bakes an empty blend state into such a pipeline (tu_pipeline.cc,
+    /// "If there are no color attachments"), so the next draw sets them again
+    pub has_colour: bool,
+    /// Indexed draw buffer and its Vulkan format. First index is measured in elements.
     pub index_buffer: vk::Buffer,
-    pub first_index: u32,
-    pub index_count: u32,
+    pub index_type: vk::IndexType,
+    pub indices: IndexedDraw,
+}
+
+/// The indices one draw reads from its bound index buffer
+#[derive(Clone, Copy)]
+pub(crate) struct IndexedDraw {
+    pub first: u32,
+    pub count: u32,
+    pub vertex_offset: i32,
+}
+
+impl IndexedDraw {
+    /// The caller has bound the matching index buffer and the draw's graphics state.
+    pub(crate) unsafe fn emit(self, device: &ash::Device, command: vk::CommandBuffer) {
+        unsafe {
+            device.cmd_draw_indexed(command, self.count, 1, self.first, self.vertex_offset, 0)
+        };
+    }
 }
 
 /// A draw's texture set: one made and kept (`VulkanRenderer::make_set`), or its texture views
@@ -108,6 +127,7 @@ pub(crate) const PUSH_BYTES: usize = crate::interpreter::PUSH_BYTES as usize;
 /// The front buffer blitted into the next swapchain image (`Presenter`), presented after the
 /// submission it is recorded into
 pub(crate) struct PresentOp {
+    pub frame: u64,
     /// In TRANSFER_SRC_OPTIMAL
     pub source: vk::Image,
     pub width: u32,
@@ -116,11 +136,23 @@ pub(crate) struct PresentOp {
     pub fallback: vk::Extent2D,
 }
 
+struct PendingPresent {
+    image: Pending,
+    frame: u64,
+}
+
 enum Op {
     /// Recording of `command` begins (its pool was reset); `early` goes before it in the
     /// same submission (`Recorder::early_commands`)
-    Begin(vk::CommandBuffer, vk::CommandBuffer),
-    Commands(Commands),
+    Begin(
+        vk::CommandBuffer,
+        vk::CommandBuffer,
+        crate::gpu_timing::Submission,
+    ),
+    Commands {
+        commands: Commands,
+        preserves_graphics: bool,
+    },
     /// Commands for the early command buffer, submitted before the main one
     Early(Commands),
     Draw(DrawOp),
@@ -141,6 +173,15 @@ enum Op {
     Sync(Sender<()>),
 }
 
+#[derive(Default)]
+struct Submitted {
+    /// Submissions with lower numbers are on the queue.
+    next: u64,
+    /// Successful timed submissions that included an early command buffer. Retirements
+    /// remove them in submission order, bounding the queue to in-flight slots.
+    early_timestamps: VecDeque<u64>,
+}
+
 /// What both threads see
 #[derive(Default)]
 struct Shared {
@@ -149,7 +190,7 @@ struct Shared {
     /// Submissions the recording thread handed to the queue: numbers below it are submitted
     /// (their fences can signal). A fence is waited for only after its submission (`submitted`):
     /// on Adreno a wait begun on a fence not yet submitted slept to its timeout
-    submitted: Mutex<u64>,
+    submitted: Mutex<Submitted>,
     /// `submitted` without the lock, for checks that do not wait (`Recorder::is_submitted`)
     submitted_now: AtomicU64,
     submitted_changed: std::sync::Condvar,
@@ -163,13 +204,15 @@ struct Shared {
     presenting: AtomicBool,
     presented: AtomicU64,
     dropped: AtomicU64,
+    acquire_errors: AtomicU64,
+    present_errors: AtomicU64,
     remakes: AtomicU64,
     /// Lines for the renderer's log
     notes: Mutex<Vec<String>>,
     /// Report: wall time spent on batches, batches, draws, binds left out as unchanged
     busy_nanos: AtomicU64,
-    /// Time between presents on screen: counts by `GAP_BUCKETS_MS`, and the longest gaps with
-    /// when they ended (milliseconds, seconds since the thread began)
+    /// Time between accepted presents: counts by `GAP_BUCKETS_MS`, and the longest gaps
+    /// (milliseconds, seconds since the thread began)
     gaps: [AtomicU64; GAP_BUCKETS_MS.len() + 1],
     longest_gaps: Mutex<Vec<(f32, f32)>>,
     batches: AtomicU64,
@@ -181,24 +224,43 @@ struct Shared {
     longest_pipeline_wait: AtomicU64,
     /// Draws left out because their pipeline could not be made
     pipeline_failures: AtomicU64,
-    /// Draws skipped while their pipeline compiled asynchronously in the background
-    pipeline_async_skipped: AtomicU64,
 }
 
 impl Shared {
-    fn note_submitted(&self, number: u64) {
-        *self.submitted.lock().unwrap_or_else(|p| p.into_inner()) = number + 1;
+    fn note_submitted(&self, number: u64, early_timestamp: bool) {
+        let mut submitted = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
+        submitted.next = number + 1;
+        if early_timestamp {
+            submitted.early_timestamps.push_back(number);
+        }
+        drop(submitted);
         self.submitted_now.store(number + 1, Ordering::Release);
         self.submitted_changed.notify_all();
     }
 
+    fn take_early_timestamp(&self, number: u64) -> bool {
+        let mut submitted = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
+        debug_assert!(submitted.next > number);
+        debug_assert!(submitted
+            .early_timestamps
+            .front()
+            .is_none_or(|&first| first >= number));
+        if submitted.early_timestamps.front() == Some(&number) {
+            submitted.early_timestamps.pop_front();
+            true
+        } else {
+            false
+        }
+    }
+
     fn fail(&self, what: String) {
+        // Publish under the same mutex used to enter the condition variable wait.
+        let _submitted = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
         self.error
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get_or_insert(what);
         self.has_error.store(true, Ordering::Release);
-        // A GPU thread waiting for a submission sees the error
         self.submitted_changed.notify_all();
     }
 
@@ -230,18 +292,23 @@ impl Recorder {
             .name("frey-record".into())
             .spawn(move || {
                 raise_priority();
-                let mut side = Side::new(device, side_shared);
-                for mut batch in receiver {
-                    let began = Instant::now();
-                    for op in batch.drain(..) {
-                        side.run(op);
+                let mut side = Side::new(device, side_shared.clone());
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    for mut batch in receiver {
+                        let began = Instant::now();
+                        for op in batch.drain(..) {
+                            side.run(op);
+                        }
+                        crate::stall::recorder_does(crate::stall::Op::Idle);
+                        side.shared
+                            .busy_nanos
+                            .fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        side.shared.batches.fetch_add(1, Ordering::Relaxed);
+                        let _ = give_back.send(batch);
                     }
-                    crate::stall::recorder_does(crate::stall::Op::Idle);
-                    side.shared
-                        .busy_nanos
-                        .fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    side.shared.batches.fetch_add(1, Ordering::Relaxed);
-                    let _ = give_back.send(batch);
+                }));
+                if run.is_err() {
+                    side_shared.fail("recorder thread panicked".into());
                 }
                 side.destroy();
             })
@@ -276,8 +343,13 @@ impl Recorder {
         }
     }
 
-    pub(crate) fn begin(&mut self, command: vk::CommandBuffer, early: vk::CommandBuffer) {
-        self.push(Op::Begin(command, early));
+    pub(crate) fn begin(
+        &mut self,
+        command: vk::CommandBuffer,
+        early: vk::CommandBuffer,
+        timing: crate::gpu_timing::Submission,
+    ) {
+        self.push(Op::Begin(command, early, timing));
     }
 
     /// Commands that run before everything recorded in this submission's main command buffer
@@ -295,7 +367,22 @@ impl Recorder {
         &mut self,
         commands: impl FnOnce(&ash::Device, vk::CommandBuffer) + Send + 'static,
     ) {
-        self.push(Op::Commands(Box::new(commands)));
+        self.push(Op::Commands {
+            commands: Box::new(commands),
+            preserves_graphics: false,
+        });
+    }
+
+    /// Records commands that leave graphics pipeline bindings and dynamic state unchanged.
+    /// A barrier, query, attachment clear, or render pass delimiter keeps that state.
+    pub(crate) fn preserve_graphics(
+        &mut self,
+        commands: impl FnOnce(&ash::Device, vk::CommandBuffer) + Send + 'static,
+    ) {
+        self.push(Op::Commands {
+            commands: Box::new(commands),
+            preserves_graphics: true,
+        });
     }
 
     /// A full barrier moving `image` between layouts (`context::image_barrier`)
@@ -306,7 +393,7 @@ impl Recorder {
         from: vk::ImageLayout,
         to: vk::ImageLayout,
     ) {
-        self.commands(move |device, command| {
+        self.preserve_graphics(move |device, command| {
             image_barrier(device, command, image, aspect, from, to)
         });
     }
@@ -333,9 +420,12 @@ impl Recorder {
         self.push(Op::Host(Box::new(work)));
     }
 
-    /// Submissions before `number` finished on the GPU (their fences were waited for)
-    pub(crate) fn retired(&self, number: u64) {
-        self.shared.retired.store(number, Ordering::Release);
+    /// Retires `number` after its fence. For a timed submission, returns whether an
+    /// early start timestamp was recorded.
+    pub(crate) fn retired(&self, number: u64, timed: bool) -> bool {
+        let began_early = timed && self.shared.take_early_timestamp(number);
+        self.shared.retired.store(number + 1, Ordering::Release);
+        began_early
     }
 
     /// Whether submission `number` is on the queue: its fence may be queried from now on
@@ -347,37 +437,62 @@ impl Recorder {
 
     /// Returns once submission `number` is on the queue (its fence can signal) or the recording
     /// thread failed. Woken by the recording thread, no polling.
-    pub(crate) fn wait_submitted(&self, number: u64) {
+    pub(crate) fn wait_submitted(&self, number: u64) -> Result<(), String> {
+        if self.is_submitted(number) {
+            return Ok(());
+        }
         let s = &self.shared;
         let mut submitted = s.submitted.lock().unwrap_or_else(|p| p.into_inner());
-        if *submitted > number {
-            return;
+        if submitted.next > number {
+            return Ok(());
         }
         let began = Instant::now();
-        while *submitted <= number && !s.has_error.load(Ordering::Acquire) {
+        crate::stall::gpu_waits(crate::stall::Wait::QueueSubmit, number);
+        while submitted.next <= number && !s.has_error.load(Ordering::Acquire) {
             submitted = s
                 .submitted_changed
                 .wait(submitted)
                 .unwrap_or_else(|p| p.into_inner());
         }
+        crate::stall::gpu_done();
+        let waited = began.elapsed().as_nanos() as u64;
+        let queued = submitted.next > number;
+        drop(submitted);
         s.submission_waits.fetch_add(1, Ordering::Relaxed);
-        s.submission_wait_nanos
-            .fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        s.submission_wait_nanos.fetch_add(waited, Ordering::Relaxed);
+        journal_if_long(waited, || {
+            format!("GPU thread waited for the recording thread to queue submission {number}")
+        });
+        if queued {
+            Ok(())
+        } else {
+            Err(self.error().expect("published recording error"))
+        }
     }
 
-    /// Returns once the recording thread did everything handed to it (debugging reads, the
-    /// end): the queue is idle on its side
-    pub(crate) fn sync(&mut self) {
+    /// Waits until the recording thread processes all operations handed over so far.
+    pub(crate) fn sync(&mut self) -> Result<(), String> {
         let (answer, answered) = channel();
         self.push(Op::Sync(answer));
         self.hand_over();
         crate::stall::gpu_waits(crate::stall::Wait::RecorderSync, 0);
-        let _ = answered.recv();
+        let result = answered.recv();
         crate::stall::gpu_done();
+        if let Some(error) = self.error() {
+            return Err(error);
+        }
+        result.map_err(|_| "recorder stopped before reaching the synchronization point".into())
     }
 
-    /// The first failure of the recording thread, if any
+    pub(crate) fn failed(&self) -> bool {
+        self.shared.has_error.load(Ordering::Acquire)
+    }
+
+    /// The first failure of the recording thread, if any.
     pub(crate) fn error(&self) -> Option<String> {
+        if !self.failed() {
+            return None;
+        }
         self.shared
             .error
             .lock()
@@ -400,7 +515,12 @@ impl Recorder {
         self.shared.busy_nanos.load(Ordering::Relaxed)
     }
 
-    /// Its waits for pipelines being made so far (nanoseconds), for per-frame accounting
+    /// Time the command processor spent waiting for the recorder to submit (nanoseconds).
+    pub(crate) fn submission_wait_nanos(&self) -> u64 {
+        self.shared.submission_wait_nanos.load(Ordering::Relaxed)
+    }
+
+    /// Time the recorder spent waiting for pipeline compilation (nanoseconds).
     pub(crate) fn pipeline_wait_nanos(&self) -> u64 {
         self.shared.pipeline_wait_nanos.load(Ordering::Relaxed)
     }
@@ -429,7 +549,7 @@ impl Recorder {
             .map(|(gap, at)| format!("{gap:.0} ms at {at:.1} s"))
             .collect();
         format!(
-            "\n  frames on screen, time between presents: {}; longest: {}",
+            "\n  time between accepted Vulkan presents: {}; longest: {}",
             buckets.join(", "),
             longest.join(", ")
         ) + &format!(
@@ -437,20 +557,21 @@ impl Recorder {
             load(&s.submission_waits),
             load(&s.submission_wait_nanos) as f64 / 1e6,
         ) + &format!(
-            "\n  pipelines still being made at their draws: {} draws waited {:.1} ms (longest {:.1} ms); {} skipped async; {} draws left out (pipeline not made)",
+            "\n  pipelines still being made at their draws: {} draws waited {:.1} ms (longest {:.1} ms); {} pipeline failures",
             load(&s.pipeline_waits),
             load(&s.pipeline_wait_nanos) as f64 / 1e6,
             load(&s.longest_pipeline_wait) as f64 / 1e6,
-            load(&s.pipeline_async_skipped),
             load(&s.pipeline_failures),
         ) + &format!(
-            "\n  recording thread: {:.0} ms busy, {} batches, {} draws, {} binds left out as unchanged; swapchain: {} frames presented, {} dropped (no free image), made {} times",
+            "\n  recording thread: {:.0} ms busy, {} batches, {} draws, {} binds left out as unchanged; swapchain: {} presents accepted, {} images unavailable, {} other acquire errors, {} present errors, {} recreations",
             load(&s.busy_nanos) as f64 / 1e6,
             load(&s.batches),
             load(&s.draws),
             load(&s.binds_skipped),
             load(&s.presented),
             load(&s.dropped),
+            load(&s.acquire_errors),
+            load(&s.present_errors),
             load(&s.remakes),
         )
     }
@@ -495,12 +616,24 @@ struct Bound {
     blend: Option<crate::dynamic_state::Blend>,
     alpha_to_coverage: Option<bool>,
     depth_clamp: Option<bool>,
-    index_buffer: vk::Buffer,
+    index_buffer: (vk::Buffer, vk::IndexType),
     /// The push constants last pushed with the draws' layout: they stay valid across draws
     /// and pipeline binds of that layout (Vulkan: compatible push constant ranges), so a draw
     /// with the same bytes pushes nothing. Other commands (copies, depth packing) push with
-    /// their own layouts inside `Op::Commands`, which resets `Bound`
+    /// their own layouts inside ordinary `Op::Commands`, which reset `Bound`
     push: Option<[u8; PUSH_BYTES]>,
+}
+
+impl Bound {
+    /// After a draw: a pipeline without colour attachments may have put its own blend state
+    /// and constants in place of the dynamic ones (`DrawOp::has_colour`), so they are unknown
+    /// and the next draw sets them again
+    fn after_draw(&mut self, has_colour: bool) {
+        if !has_colour {
+            self.blend = None;
+            self.blend_constants = None;
+        }
+    }
 }
 
 fn viewport_bits(v: &vk::Viewport) -> [u32; 6] {
@@ -527,10 +660,13 @@ struct Side {
     /// early commands begin it; submitted before `command`)
     early: vk::CommandBuffer,
     early_open: bool,
+    timing: crate::gpu_timing::Submission,
     bound: Bound,
+    /// A failed begin or submit invalidates subsequent recorded GPU work.
+    failed: bool,
     presenter: Option<Presenter>,
     /// The swapchain image the command buffer being recorded blits into
-    pending: Option<Pending>,
+    pending: Option<PendingPresent>,
     /// Acquire semaphores by the submission that waited for them: reused once it retired
     acquired: VecDeque<(u64, vk::Semaphore)>,
     /// When the thread began and when it last presented (present gaps)
@@ -550,7 +686,9 @@ impl Side {
             command: vk::CommandBuffer::null(),
             early: vk::CommandBuffer::null(),
             early_open: false,
+            timing: crate::gpu_timing::Submission::default(),
             bound: Bound::default(),
+            failed: false,
             presenter: None,
             pending: None,
             acquired: VecDeque::new(),
@@ -559,11 +697,19 @@ impl Side {
         }
     }
 
+    fn fail(&mut self, error: String) {
+        self.failed = true;
+        self.shared.fail(error);
+    }
+
     fn run(&mut self, op: Op) {
+        if self.failed && !matches!(op, Op::Host(_) | Op::Sync(_)) {
+            return;
+        }
         use crate::stall::Op as Doing;
         crate::stall::recorder_does(match &op {
             Op::Begin(..) => Doing::Begin,
-            Op::Commands(_) | Op::Early(_) => Doing::Commands,
+            Op::Commands { .. } | Op::Early(_) => Doing::Commands,
             Op::Draw(_) => Doing::Draw,
             Op::Submit { .. } => Doing::Submit,
             Op::Present(_) => Doing::Present,
@@ -571,9 +717,10 @@ impl Side {
             Op::Host(_) | Op::Sync(_) => Doing::Host,
         });
         match op {
-            Op::Begin(command, early) => {
+            Op::Begin(command, early, timing) => {
                 self.early = early;
                 self.early_open = false;
+                self.timing = timing;
                 self.begin(command)
             }
             Op::Early(commands) => {
@@ -587,18 +734,23 @@ impl Side {
                         )
                     };
                     if let Err(error) = result {
-                        self.shared
-                            .fail(format!("begin early command buffer: {error}"));
+                        self.fail(format!("begin early command buffer: {error}"));
                         return;
                     }
                     self.early_open = true;
+                    // SAFETY: this is the first work recorded into the early command buffer.
+                    unsafe { self.timing.begin_early(&self.device.device, self.early) };
                 }
                 commands(&self.device.device, self.early);
             }
-            Op::Commands(commands) => {
+            Op::Commands {
+                commands,
+                preserves_graphics,
+            } => {
                 commands(&self.device.device, self.command);
-                // They may have bound anything
-                self.bound = Bound::default();
+                if !preserves_graphics {
+                    self.bound = Bound::default();
+                }
             }
             Op::Draw(draw) => self.draw(&draw),
             Op::Submit { fence, number } => self.submit(fence, number),
@@ -622,8 +774,10 @@ impl Side {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )
         };
-        if let Err(error) = result {
-            self.shared.fail(format!("begin command buffer: {error}"));
+        match result {
+            // SAFETY: this is the first work recorded into the main command buffer.
+            Ok(()) => unsafe { self.timing.begin_main(&self.device.device, command) },
+            Err(error) => self.fail(format!("begin command buffer: {error}")),
         }
     }
 
@@ -631,21 +785,11 @@ impl Side {
         use crate::pipeline_pool::PipelineRef;
         let pipeline = match &op.pipeline {
             PipelineRef::Ready(pipeline) => Ok(*pipeline),
-            PipelineRef::Pending(pending) if op.allow_async => match pending.try_get() {
-                Some(made) => made,
-                None => {
-                    self.shared
-                        .pipeline_async_skipped
-                        .fetch_add(1, Ordering::Relaxed);
-                    return;
-                }
-            },
-            PipelineRef::Pending(pending) => {
-                let began = Instant::now();
+            PipelineRef::Pending(pending) => pending.try_get().unwrap_or_else(|| {
                 crate::stall::recorder_does(crate::stall::Op::Pipeline);
-                let made = pending.wait();
+                let (made, elapsed) = pending.wait_timed();
                 crate::stall::recorder_does(crate::stall::Op::Draw);
-                let waited = began.elapsed().as_nanos() as u64;
+                let waited = elapsed.as_nanos() as u64;
                 journal_if_long(waited, || {
                     "recording thread waited for a draw's pipeline".into()
                 });
@@ -657,20 +801,17 @@ impl Side {
                     .longest_pipeline_wait
                     .fetch_max(waited, Ordering::Relaxed);
                 made
-            }
+            }),
         };
         let pipeline = match pipeline {
             Ok(pipeline) => pipeline,
             Err(reason) => {
-                if self
-                    .shared
+                self.shared
                     .pipeline_failures
-                    .fetch_add(1, Ordering::Relaxed)
-                    == 0
-                {
-                    self.shared
-                        .note(format!("draw left out: pipeline not made: {reason}"));
-                }
+                    .fetch_add(1, Ordering::Relaxed);
+                self.fail(format!(
+                    "cannot record draw: pipeline creation failed: {reason}"
+                ));
                 return;
             }
         };
@@ -815,10 +956,12 @@ impl Side {
                 crate::dynamic_state::record_depth_clamp(eds3, command, clamp);
                 self.bound.depth_clamp = Some(clamp);
             }
-            // Bound once per buffer; each draw starts at its own first index
-            if self.bound.index_buffer != op.index_buffer {
-                device.cmd_bind_index_buffer(command, op.index_buffer, 0, vk::IndexType::UINT32);
-                self.bound.index_buffer = op.index_buffer;
+            // Both formats can live in the index cache buffer. Each draw supplies its own
+            // first index in the bound format.
+            let index_buffer = (op.index_buffer, op.index_type);
+            if self.bound.index_buffer != index_buffer {
+                device.cmd_bind_index_buffer(command, op.index_buffer, 0, op.index_type);
+                self.bound.index_buffer = index_buffer;
             }
             match (op.capture, self.device.transform_feedback_commands.as_ref()) {
                 // Positions captured for the screen extents (`extents`): the buffer range
@@ -841,7 +984,7 @@ impl Side {
                         std::ptr::null(),
                         std::ptr::null(),
                     );
-                    device.cmd_draw_indexed(command, op.index_count, 1, op.first_index, 0, 0);
+                    op.indices.emit(device, command);
                     (fp.cmd_end_transform_feedback_ext)(
                         command,
                         0,
@@ -850,9 +993,10 @@ impl Side {
                         &capture.counter_offset,
                     );
                 }
-                _ => device.cmd_draw_indexed(command, op.index_count, 1, op.first_index, 0, 0),
+                _ => op.indices.emit(device, command),
             }
         }
+        self.bound.after_draw(op.has_colour);
         self.shared.draws.fetch_add(1, Ordering::Relaxed);
         self.shared
             .binds_skipped
@@ -869,11 +1013,11 @@ impl Side {
 
     fn submit_inner(&mut self, fence: vk::Fence, number: u64) {
         let device = &self.device.device;
-        let pending = self.pending.take();
         // SAFETY: the command buffer this thread recorded; its resources live until the fence
         let early_open = std::mem::take(&mut self.early_open);
         let result = unsafe {
             let early = if early_open {
+                self.timing.end_early(device, self.early);
                 device.end_command_buffer(self.early)
             } else {
                 Ok(())
@@ -883,8 +1027,8 @@ impl Side {
                 .and_then(|()| {
                     let both = [self.early, self.command];
                     let commands = if early_open { &both[..] } else { &both[1..] };
-                    let (waits_buf, signals_buf, sem_count) = match &pending {
-                        Some(p) => ([p.acquired], [p.rendered], 1),
+                    let (waits_buf, signals_buf, sem_count) = match &self.pending {
+                        Some(p) => ([p.image.acquired], [p.image.rendered], 1),
                         None => ([vk::Semaphore::null()], [vk::Semaphore::null()], 0),
                     };
                     let stages = [vk::PipelineStageFlags::TRANSFER];
@@ -902,26 +1046,23 @@ impl Side {
         self.command = vk::CommandBuffer::null();
         crate::stall::submitted(number, result.is_ok());
         if let Err(error) = result {
-            self.shared.fail(format!("submission {number}: {error}"));
+            self.fail(format!("submission {number}: {error}"));
             crate::stall::log(&format!("submission {number} failed: {error}"));
-            // The fence still signals (an empty submission), so the GPU thread waiting for it
-            // goes on and sees the error instead of waiting forever
-            // SAFETY: the fence is unsignaled and belongs to no other submission
-            let _ = unsafe { device.queue_submit(self.device.queue, &[], fence) };
-            self.shared.note_submitted(number);
             return;
         }
-        self.shared.note_submitted(number);
-        if let (Some(pending), Some(presenter)) = (pending, self.presenter.as_mut()) {
-            presenter.present(&self.device, &pending);
-            self.shared
-                .presented
-                .store(presenter.presented, Ordering::Relaxed);
-            let now = Instant::now();
-            if let Some(last) = self.last_present.replace(now) {
-                self.note_gap(now.duration_since(last).as_secs_f64() * 1e3, now);
+        self.shared
+            .note_submitted(number, early_open && self.timing.has_queries());
+        if let (Some(pending), Some(presenter)) = (self.pending.take(), self.presenter.as_mut()) {
+            if presenter.present(&self.device, &pending.image, pending.frame, number) {
+                self.shared.presented.fetch_add(1, Ordering::Relaxed);
+                let now = Instant::now();
+                if let Some(last) = self.last_present.replace(now) {
+                    self.note_gap(now.duration_since(last).as_secs_f64() * 1e3, now);
+                }
+            } else {
+                self.shared.present_errors.fetch_add(1, Ordering::Relaxed);
             }
-            self.acquired.push_back((number, pending.acquired));
+            self.acquired.push_back((number, pending.image.acquired));
         }
         // Acquire semaphores of retired submissions are free again
         let retired = self.shared.retired.load(Ordering::Acquire);
@@ -976,23 +1117,27 @@ impl Side {
             return;
         };
         if presenter.stale {
-            presenter.remake(&self.device, op.fallback);
+            if presenter.remake(&self.device, op.fallback) {
+                self.shared.remakes.fetch_add(1, Ordering::Relaxed);
+            }
             eprintln!(
                 "swapchain made again: {}x{} (frame {}x{})",
                 presenter.extent.width, presenter.extent.height, op.width, op.height
             );
-            self.shared
-                .remakes
-                .store(presenter.remakes, Ordering::Relaxed);
             if presenter.stale {
                 return;
             }
         }
-        let Some(pending) = presenter.acquire(&self.device) else {
-            self.shared
-                .dropped
-                .store(presenter.dropped, Ordering::Relaxed);
-            return;
+        let pending = match presenter.acquire(&self.device) {
+            Ok(pending) => pending,
+            Err(vk::Result::NOT_READY | vk::Result::TIMEOUT) => {
+                self.shared.dropped.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            Err(_) => {
+                self.shared.acquire_errors.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
         };
         let (target, extent) = (presenter.images[pending.index as usize], presenter.extent);
         let (device, command) = (&self.device.device, self.command);
@@ -1049,7 +1194,10 @@ impl Side {
             vk::ImageLayout::PRESENT_SRC_KHR,
         );
         self.bound = Bound::default();
-        self.pending = Some(pending);
+        self.pending = Some(PendingPresent {
+            image: pending,
+            frame: op.frame,
+        });
     }
 
     fn set_window(&mut self, changes: u64, window: Option<usize>) {
@@ -1097,6 +1245,42 @@ impl Side {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pipeline_without_colour_makes_the_next_draw_set_blend_again() {
+        let blend = crate::dynamic_state::Blend {
+            blend: [0; crate::renderer::MAX_TARGETS],
+            color_mask: 0xF,
+            targets: 1,
+        };
+        let mut bound = Bound {
+            blend: Some(blend),
+            blend_constants: Some([1; 4]),
+            ..Default::default()
+        };
+        bound.after_draw(true);
+        assert!(bound.blend == Some(blend));
+        assert_eq!(bound.blend_constants, Some([1; 4]));
+        // Turnip bakes an empty blend state and zero constants into such a pipeline: a draw
+        // after it with the same values as before it must still set them
+        bound.after_draw(false);
+        assert!(bound.blend.is_none());
+        assert!(bound.blend_constants.is_none());
+    }
+
+    #[test]
+    fn early_gpu_timing_follows_the_submission_that_recorded_it() {
+        let shared = Shared::default();
+        shared.note_submitted(0, true);
+        shared.note_submitted(1, false);
+        shared.note_submitted(2, true);
+        assert_eq!(shared.submitted_now.load(Ordering::Acquire), 3);
+
+        assert!(shared.take_early_timestamp(0));
+        assert!(!shared.take_early_timestamp(1));
+        assert!(shared.take_early_timestamp(2));
+        assert!(shared.submitted.lock().unwrap().early_timestamps.is_empty());
+    }
 
     #[test]
     fn unchanged_state_compares_equal_and_changes_show() {

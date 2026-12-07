@@ -5,7 +5,7 @@
 
 use super::{Exit, Interpreter};
 use crate::isa::table;
-use crate::memory::{FlatMemory, Memory};
+use crate::memory::{FlatMemory, Memory, MemoryFault};
 use crate::state::{cr, ThreadState};
 
 const BASE: u32 = 0x8200_0000;
@@ -37,6 +37,67 @@ fn run(
         assert!(steps < 1000, "runaway");
     }
     (state, memory)
+}
+
+#[test]
+fn retries_a_first_instruction_fetch_invalidated_by_a_write() {
+    struct RewrittenCode {
+        word: u32,
+        epoch: u64,
+        watched: bool,
+        rewrite_on_read: bool,
+    }
+
+    impl Memory for RewrittenCode {
+        fn read(&mut self, address: u32, buffer: &mut [u8]) -> Result<(), MemoryFault> {
+            assert_eq!(address, BASE);
+            buffer.copy_from_slice(&self.word.to_be_bytes());
+            if std::mem::take(&mut self.rewrite_on_read) {
+                // Model another view's store after the read copied the old word.
+                self.write_u32(address, 0x3860_0007)?; // li r3,7
+            }
+            Ok(())
+        }
+
+        fn write(&mut self, address: u32, data: &[u8]) -> Result<(), MemoryFault> {
+            assert_eq!(address, BASE);
+            self.word = u32::from_be_bytes(data.try_into().unwrap());
+            if std::mem::take(&mut self.watched) {
+                self.epoch += 1;
+            }
+            Ok(())
+        }
+
+        fn watch_code(&mut self, address: u32) -> Result<(), MemoryFault> {
+            assert_eq!(address, BASE);
+            self.watched = true;
+            Ok(())
+        }
+
+        fn code_epoch(&self) -> u64 {
+            self.epoch
+        }
+    }
+
+    let mut memory = RewrittenCode {
+        word: 0x3860_0001, // li r3,1
+        epoch: 0,
+        watched: false,
+        rewrite_on_read: true,
+    };
+    let mut interpreter = Interpreter::new();
+    let mut state = ThreadState {
+        pc: BASE,
+        ..ThreadState::default()
+    };
+    assert_eq!(interpreter.step(&mut state, &mut memory), None);
+    assert_eq!(state.gpr[3], 7);
+
+    // Retrying must restore the watch, including for writes after the new word was cached.
+    memory.write_u32(BASE, 0x3860_0009).unwrap(); // li r3,9
+    state.pc = BASE;
+    assert_eq!(interpreter.step(&mut state, &mut memory), None);
+    assert_eq!(state.gpr[3], 9);
 }
 
 #[test]

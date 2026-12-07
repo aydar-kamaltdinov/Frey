@@ -121,6 +121,12 @@ pub fn load_store_offset(bytes: u32, load: bool, t: Reg, n: Reg, offset: u32) ->
 pub fn ldr_x(t: Reg, n: Reg, offset: u32) -> u32 {
     load_store_offset(8, true, t, n, offset)
 }
+
+/// LDR Xt, label (PC-relative literal load, signed byte `offset` in ±1 MiB, multiple of 4).
+pub fn ldr_x_literal(t: Reg, offset: i32) -> u32 {
+    debug_assert!(offset % 4 == 0 && (-(1 << 20)..(1 << 20)).contains(&offset));
+    0x5800_0000 | ((((offset / 4) as u32) & 0x7ffff) << 5) | t
+}
 /// CASAL Ws/Xs, Wt/Xt, [Xn] (LSE): if [Xn] equals s, stores t; s gets the old value.
 /// Acquire and release.
 pub fn casal(wide: bool, s: Reg, t: Reg, n: Reg) -> u32 {
@@ -748,9 +754,9 @@ pub struct Assembler {
     /// Where each label was bound (instruction index)
     labels: Vec<Option<usize>>,
     sites: Vec<(Label, Site)>,
-    /// Store-to-load forwarding (`forward_state`): the base registers of the guest state and of
-    /// guest memory, and which host registers hold which state bytes now
-    state: Option<(Reg, Reg)>,
+    /// Store-to-load forwarding (`forward_state`): the base registers of the guest state,
+    /// guest memory, and optional JIT context, and which host registers hold which state bytes
+    state: Option<(Reg, Reg, Option<Reg>)>,
     known: Vec<Known>,
     /// Loads of state bytes a register already held: dropped or made a register move
     pub forwarded: u64,
@@ -778,12 +784,13 @@ impl Known {
             (true, 16) => ldr_q(self.register, base, self.offset),
             (true, _) => ldr_d(self.register, base, self.offset),
             (false, 8) => ldr_x(self.register, base, self.offset),
+            (false, 1) => ldrb(self.register, base, self.offset),
             (false, _) => ldr_w(self.register, base, self.offset),
         }
     }
 }
 
-/// An unsigned-offset load or store of the guest state (LDR/STR Xt, Wt, Dt, Qt, [base, #imm])
+/// An unsigned-offset load or store of the guest state (LDR/STR Xt, Wt, Bt, Dt, Qt, [base, #imm])
 struct StateAccess {
     load: bool,
     vector: bool,
@@ -806,16 +813,87 @@ fn unsigned_offset_access(word: u32) -> Option<(u32, bool, u32, Reg, Reg, u32)> 
     })
 }
 
+/// Loads and stores (ARM ARM C4.1: op0 x1x0)
+const LOAD_STORE_MASK: u32 = 0x0A00_0000;
+const LOAD_STORE: u32 = 0x0800_0000;
+/// The load bit of the register-offset, pair and most other load/store forms (L or opc<0>)
+const LOAD_BIT: u32 = 1 << 22;
+/// STR Wt/Xt (and STRB/STRH), [Xn, Xm{, extend}] (`load_store_register` stores)
+const REGISTER_OFFSET_STORE_MASK: u32 = 0x3FE0_0C00;
+const REGISTER_OFFSET_STORE: u32 = 0x3820_0800;
+/// LDR/STR Qt, [Xn, Xm, LSL #4] (`ldr_q_reg` / `str_q_reg`)
+const REGISTER_OFFSET_Q_MASK: u32 = 0xFFA0_FC00;
+const REGISTER_OFFSET_Q: u32 = 0x3CA0_6800;
+/// LDP/STP of general registers, every addressing form (`stp`, `ldp`, `stp_pre`, ...)
+const GENERAL_PAIR_MASK: u32 = 0x7C00_0000;
+const GENERAL_PAIR: u32 = 0x2800_0000;
+/// Pre- and post-indexed pairs write the base back
+const PAIR_WRITE_BACK_BIT: u32 = 1 << 23;
+/// RET (X30) and NOP
+const RET: u32 = 0xD65F_03C0;
+const NOP: u32 = 0xD503_201F;
+
+/// The register file an instruction other than a load, store or call writes through its
+/// first register field (`Assembler::track`)
+enum Written {
+    Nothing,
+    General,
+    Vector,
+    /// Not one of the listed encodings: either file
+    Either,
+}
+
+/// Only the encodings listed here forget one register file; anything unmatched forgets both
+/// (ARM ARM C4.1 encoding groups)
+fn written_register_file(word: u32) -> Written {
+    // Branches, barriers and FCMP change no register: B, B.cond, CBZ/CBNZ, BR, RET, DMB, NOP
+    let no_register = word & 0xFC00_0000 == 0x1400_0000
+        || word & 0xFF00_0010 == 0x5400_0000
+        || word & 0x7E00_0000 == 0x3400_0000
+        || word & 0xFFFF_FC1F == 0xD61F_0000
+        || matches!(word, RET | NOP | DMB_ISH | DMB_ISHST)
+        || word & 0xFFE0_FC1F == fcmp(0, 0);
+    if no_register {
+        return Written::Nothing;
+    }
+    // Data processing, immediate (op0 100x) and register (op0 x101): general registers only
+    if word & 0x1C00_0000 == 0x1000_0000 || word & 0x0E00_0000 == 0x0A00_0000 {
+        return Written::General;
+    }
+    // Floating-point to general register moves and conversions this assembler emits
+    let to_general = [
+        fmov_to_general(0, 0),
+        fmov_double_to_general(0, 0),
+        fcvtzs_word(0, 0),
+        fcvtzs_doubleword(0, 0),
+        fcvtns_doubleword(0, 0),
+    ];
+    if to_general.contains(&(word & 0xFFFF_FC00)) {
+        return Written::General;
+    }
+    // Scalar floating-point and Advanced SIMD data processing (op0 x111) write a vector
+    // register, except the groups that may write a general one: conversions between
+    // floating-point and integer or fixed-point, and the Advanced SIMD copies (UMOV, SMOV)
+    let simd_data_processing = word & 0x0E00_0000 == 0x0E00_0000;
+    let float_integer_conversion = word & 0x5F20_FC00 == 0x1E20_0000;
+    let float_fixed_conversion = word & 0x5F20_0000 == 0x1E00_0000;
+    let simd_copy = word & 0x9FE0_8400 == 0x0E00_0400;
+    if simd_data_processing && !float_integer_conversion && !float_fixed_conversion && !simd_copy {
+        return Written::Vector;
+    }
+    Written::Either
+}
+
 impl Assembler {
-    /// The guest state access `word` is, if it is a plain one of 4, 8 or 16 bytes from `state`
+    /// The guest state access `word` is, if it is a plain one of 1, 4, 8 or 16 bytes from `state`
     fn state_access(word: u32, state: Reg) -> Option<StateAccess> {
         let (size, vector, opc, base, register, offset) = unsigned_offset_access(word)?;
         if base != state {
             return None;
         }
         let (load, bytes) = match (vector, size, opc) {
-            (false, 2 | 3, 0) => (false, 1 << size),
-            (false, 2 | 3, 1) => (true, 1 << size),
+            (false, 0 | 2 | 3, 0) => (false, 1 << size),
+            (false, 0 | 2 | 3, 1) => (true, 1 << size),
             (true, 3, 0) => (false, 8),
             (true, 3, 1) => (true, 8),
             (true, 0, 2) => (false, 16),
@@ -834,8 +912,9 @@ impl Assembler {
     /// Turns on store-to-load forwarding for the guest state at `base`: a load of state bytes a
     /// host register holds since a store or load of them becomes a register move (or nothing).
     /// Stores are all kept (the state stays current for exits, helpers and faults).
-    pub fn forward_state(&mut self, base: Reg, guest_memory: Reg) {
-        self.state = Some((base, guest_memory));
+    /// `context`: a further base register whose stores never hit the state (the JIT context)
+    pub fn forward_state(&mut self, base: Reg, guest_memory: Reg, context: Option<Reg>) {
+        self.state = Some((base, guest_memory, context));
         self.known.clear();
     }
 
@@ -859,6 +938,11 @@ impl Assembler {
         self.known.retain(|known| known.register != register);
     }
 
+    fn forget_typed(&mut self, vector: bool, register: Reg) {
+        self.known
+            .retain(|known| !(known.vector == vector && known.register == register));
+    }
+
     fn forget_bytes(&mut self, offset: u32, bytes: u32) {
         self.known
             .retain(|known| known.offset + known.bytes <= offset || offset + bytes <= known.offset);
@@ -867,7 +951,7 @@ impl Assembler {
     /// What `word` does to the known registers; Some(replacement) when it is a forwarded load
     /// (empty: drop it).
     fn track(&mut self, word: u32) -> Option<Option<u32>> {
-        let (state, guest_memory) = self.state?;
+        let (state, guest_memory, context) = self.state?;
         if let Some(access) = Self::state_access(word, state) {
             let (vector, register) = (access.vector, access.register);
             if access.load {
@@ -878,14 +962,15 @@ impl Assembler {
                             // The low word of a doubleword (little-endian host)
                             || (!vector && known.bytes == 8 && access.bytes == 4))
                 });
-                self.known
-                    .retain(|known| !(known.vector == vector && known.register == register));
-                self.known.push(Known {
-                    vector,
-                    register,
-                    offset: access.offset,
-                    bytes: access.bytes,
-                });
+                self.forget_typed(vector, register);
+                if vector || register != ZR {
+                    self.known.push(Known {
+                        vector,
+                        register,
+                        offset: access.offset,
+                        bytes: access.bytes,
+                    });
+                }
                 if let Some(held) = held {
                     self.forwarded += 1;
                     if held.register == register && held.bytes == access.bytes {
@@ -902,14 +987,16 @@ impl Assembler {
                 return None;
             }
             self.forget_bytes(access.offset, access.bytes);
-            // STR changes the destination state bytes, not its source register. The source
-            // still holds any other state bytes it already matched (register-copy aliases).
-            self.known.push(Known {
-                vector,
-                register,
-                offset: access.offset,
-                bytes: access.bytes,
-            });
+            // STRB only writes the low 8 bits of Wt (upper bits of Wt may be nonzero), so
+            // only 4/8/16-byte stores record the source register as holding the full value.
+            if access.bytes >= 4 && (vector || register != ZR) {
+                self.known.push(Known {
+                    vector,
+                    register,
+                    offset: access.offset,
+                    bytes: access.bytes,
+                });
+            }
             return None;
         }
         // Calls (BL, BLR): helpers may change any state and scratch register
@@ -917,22 +1004,82 @@ impl Assembler {
             self.known.clear();
             return None;
         }
-        // Anything else may write its first register field (Rd / Rt) in either register file
-        self.forget_register(word & 31);
-        // Loads and stores (op0 x1x0): pairs, write-back bases and exclusive status registers
-        // too; a store through anything but the guest memory or stack base may hit the state
-        if word & 0x0A00_0000 == 0x0800_0000 {
-            for field in [5, 10, 16] {
-                self.forget_register((word >> field) & 31);
-            }
-            // Bit 22 is set for loads in every form used (L, or opc's low bit); signed loads
-            // without it count as stores, which only forgets more
-            let base = (word >> 5) & 31;
-            if word & (1 << 22) == 0 && base != guest_memory && base != SP {
-                self.known.clear();
-            }
+        let non_aliasing_base =
+            |base: Reg| base == guest_memory || base == SP || context == Some(base);
+        if word & LOAD_STORE_MASK == LOAD_STORE {
+            self.track_memory_access(word, non_aliasing_base);
+            return None;
+        }
+        // Anything else may write its first register field (Rd / Rt): in the file its
+        // encoding names, or in both when it is not one of the listed groups
+        let destination = word & 31;
+        match written_register_file(word) {
+            Written::Nothing => {}
+            Written::General => self.forget_typed(false, destination),
+            Written::Vector => self.forget_typed(true, destination),
+            Written::Either => self.forget_register(destination),
         }
         None
+    }
+
+    /// A load or store other than a plain guest state access (`track`): what it loads is
+    /// forgotten, and a store through anything but guest memory, the stack or the context
+    /// may hit the state
+    fn track_memory_access(&mut self, word: u32, non_aliasing_base: impl Fn(Reg) -> bool) {
+        let base = (word >> 5) & 31;
+        let first = word & 31;
+        if let Some((_, vector, opc, base, rt, _)) = unsigned_offset_access(word) {
+            let load = if vector { opc & 1 != 0 } else { opc != 0 };
+            self.track_single_access(load, vector, rt, base, &non_aliasing_base);
+            return;
+        }
+        if word & REGISTER_OFFSET_STORE_MASK == REGISTER_OFFSET_STORE {
+            self.track_single_access(false, false, first, base, &non_aliasing_base);
+            return;
+        }
+        if word & REGISTER_OFFSET_Q_MASK == REGISTER_OFFSET_Q {
+            let load = word & LOAD_BIT != 0;
+            self.track_single_access(load, true, first, base, &non_aliasing_base);
+            return;
+        }
+        if word & GENERAL_PAIR_MASK == GENERAL_PAIR {
+            if word & PAIR_WRITE_BACK_BIT != 0 {
+                self.forget_typed(false, base);
+            }
+            if word & LOAD_BIT != 0 {
+                self.forget_typed(false, first);
+                self.forget_typed(false, (word >> 10) & 31);
+            } else if !non_aliasing_base(base) {
+                self.known.clear();
+            }
+            return;
+        }
+        // Any other form (register-offset loads, write-back, SIMD structures, exclusives,
+        // atomics): every register field it has may be written, in either register file
+        for field in [0, 5, 10, 16] {
+            self.forget_register((word >> field) & 31);
+        }
+        // Bit 22 is set for loads in every form used (L, or opc's low bit); signed loads
+        // without it count as stores, which only forgets more
+        if word & LOAD_BIT == 0 && !non_aliasing_base(base) {
+            self.known.clear();
+        }
+    }
+
+    /// One register loaded or stored (`track_memory_access`)
+    fn track_single_access(
+        &mut self,
+        load: bool,
+        vector: bool,
+        register: Reg,
+        base: Reg,
+        non_aliasing_base: &impl Fn(Reg) -> bool,
+    ) {
+        if load {
+            self.forget_typed(vector, register);
+        } else if !non_aliasing_base(base) {
+            self.known.clear();
+        }
     }
 
     pub fn emit(&mut self, word: u32) {
@@ -962,20 +1109,20 @@ impl Assembler {
 
     pub fn b_to(&mut self, label: Label) {
         self.sites.push((label, Site::B(self.code.len())));
-        self.emit(0);
+        self.code.push(0);
     }
 
     pub fn b_cond_to(&mut self, condition: u32, label: Label) {
         self.sites
             .push((label, Site::Cond(self.code.len(), condition)));
-        self.emit(0);
+        self.code.push(0);
     }
 
     /// CBZ / CBNZ (`nonzero`) of Wt (`wide` false) or Xt.
     pub fn compare_zero_to(&mut self, t: Reg, wide: bool, nonzero: bool, label: Label) {
         self.sites
             .push((label, Site::CompareZero(self.code.len(), t, wide, nonzero)));
-        self.emit(0);
+        self.code.push(0);
     }
 
     /// Loads a constant into Wd / Xd with MOVZ and the MOVKs it needs.
@@ -1045,7 +1192,7 @@ mod tests {
             (ldr_q, str_q, simd3(simd::ORR, 0, 10, 9, 9)),
         ] {
             let mut asm = Assembler::default();
-            asm.forward_state(19, 22);
+            asm.forward_state(19, 22, None);
             let original = load(9, 19, 0);
             let copied = store(9, 19, 32);
             asm.emit(original);
@@ -1057,9 +1204,32 @@ mod tests {
     }
 
     #[test]
+    fn gp_and_simd_register_files_and_branches_do_not_clobber_each_other() {
+        let mut asm = Assembler::default();
+        asm.forward_state(19, 26, Some(20));
+        asm.emit(ldr_x(0, 19, 0));
+        asm.emit(ldr_q(0, 19, 64));
+        // SIMD write to v0, FCMP, STRB to state carry, and STR_Q to CONTEXT scratch must
+        // preserve GP x0; GP write to x1 and branch placeholders must preserve both x0 and v1.
+        asm.emit(ldr_q(1, 19, 80));
+        asm.emit(simd3(simd::ADD, 2, 0, 1, 1));
+        asm.emit(fcmp(1, 1));
+        asm.emit(strb(11, 19, 0x105));
+        asm.emit(str_q(0, 20, 48));
+        asm.emit(add_imm(true, 1, 1, 1));
+        let skip = asm.label();
+        asm.b_cond_to(cond::EQ, skip);
+        asm.emit(ldr_x(9, 19, 0));
+        asm.emit(ldr_q(2, 19, 80));
+        assert_eq!(asm.forwarded, 2);
+        asm.bind(skip);
+        let _ = asm.finish();
+    }
+
+    #[test]
     fn overwriting_a_source_register_invalidates_all_its_state_aliases() {
         let mut asm = Assembler::default();
-        asm.forward_state(19, 22);
+        asm.forward_state(19, 22, None);
         asm.emit(ldr_x(9, 19, 0));
         asm.emit(str_x(9, 19, 8));
         asm.emit(add_imm(true, 9, 9, 1));
@@ -1074,7 +1244,7 @@ mod tests {
     #[test]
     fn overwriting_a_state_alias_preserves_only_the_unchanged_source() {
         let mut asm = Assembler::default();
-        asm.forward_state(19, 22);
+        asm.forward_state(19, 22, None);
         asm.emit(ldr_x(9, 19, 0));
         asm.emit(str_x(9, 19, 8));
         asm.emit(ldr_x(10, 19, 16));
@@ -1088,7 +1258,7 @@ mod tests {
     #[test]
     fn repeated_stores_to_a_state_alias_do_not_grow_the_known_set() {
         let mut asm = Assembler::default();
-        asm.forward_state(19, 22);
+        asm.forward_state(19, 22, None);
         asm.emit(ldr_x(9, 19, 0));
         for _ in 0..100 {
             asm.emit(str_x(9, 19, 8));
@@ -1123,6 +1293,7 @@ mod system_assembler {
     fn encodings_against_clang() {
         let cases: Vec<(u32, &str)> = vec![
             (ldr_w(9, 19, 0x24), "ldr w9, [x19, #0x24]"),
+            (ldr_x_literal(16, 8), "ldr x16, #8"),
             (clear_low_bits(24, 24, 4), "and w24, w24, #0xfffffff0"),
             (clear_low_bits(3, 9, 12), "and w3, w9, #0xfffff000"),
             (load_store_offset(2, true, 3, 4, 6), "ldrh w3, [x4, #6]"),

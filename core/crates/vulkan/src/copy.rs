@@ -272,10 +272,12 @@ impl CopyPipeline {
             .iter()
             .position(|&f| f == format)
             .map_or(self.pipelines[0], |index| self.pipelines[index]);
+        // The triangle writes every component of every pixel in `area`. Pixels outside the
+        // render area retain their contents, including between adjacent partial copies.
         let attachments = [vk::RenderingAttachmentInfo::default()
             .image_view(target)
             .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-            .load_op(vk::AttachmentLoadOp::LOAD)
+            .load_op(vk::AttachmentLoadOp::DONT_CARE)
             .store_op(vk::AttachmentStoreOp::STORE)];
         let mut push: Vec<u8> = delta.iter().flat_map(|value| value.to_le_bytes()).collect();
         push.extend_from_slice(&scale.to_le_bytes());
@@ -351,5 +353,189 @@ mod gather_tests {
         );
         assert_eq!(Gather::Texel.code(), 0);
         assert_eq!(Gather::All.code(), 7);
+    }
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::{vk, Clamp, CopyPipeline, Gather};
+    use crate::context::{barrier, layers, range, Context};
+
+    #[test]
+    #[ignore = "requires an available headless Vulkan device"]
+    fn partial_copy_preserves_pixels_outside_each_render_area() {
+        const SIZE: u32 = 9;
+        const FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+        const SENTINEL: [u8; 4] = [255, 0, 255, 255];
+
+        let source_color = |x, y| [(17 * x) as u8, (19 * y) as u8, 73, 137];
+        let source_bytes: Vec<u8> = (0..SIZE)
+            .flat_map(|y| (0..SIZE).flat_map(move |x| source_color(x, y)))
+            .collect();
+        let context = Context::new().expect("headless Vulkan required");
+        let source = context
+            .image(
+                SIZE,
+                SIZE,
+                FORMAT,
+                vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
+                vk::ImageAspectFlags::COLOR,
+            )
+            .unwrap();
+        let target = context
+            .image(
+                SIZE,
+                SIZE,
+                FORMAT,
+                vk::ImageUsageFlags::TRANSFER_DST
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                vk::ImageAspectFlags::COLOR,
+            )
+            .unwrap();
+        let staging = context
+            .buffer(
+                source_bytes.len() as u64,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                true,
+            )
+            .unwrap();
+        let device = context.vk();
+        let pipeline = CopyPipeline::new(device).unwrap();
+        let sizes = [vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1)];
+        // SAFETY: the coherent mapping holds the tightly packed source image, and the pool and
+        // sampler are valid for the copy's sole combined image sampler descriptor.
+        let (pool, sampler) = unsafe {
+            std::ptr::copy_nonoverlapping(
+                source_bytes.as_ptr(),
+                staging.mapped.unwrap(),
+                source_bytes.len(),
+            );
+            let pool = device
+                .create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .max_sets(1)
+                        .pool_sizes(&sizes),
+                    None,
+                )
+                .unwrap();
+            let sampler = device
+                .create_sampler(&vk::SamplerCreateInfo::default(), None)
+                .unwrap();
+            (pool, sampler)
+        };
+        let set = pipeline.set(device, pool, source.view, sampler).unwrap();
+        let copies = [
+            (3, [-2, 1], Gather::Texel),
+            (5, [-4, -2], Gather::Sample(2)),
+        ];
+        context
+            .submit_and_wait(|device, command| {
+                use vk::ImageLayout as L;
+                barrier(
+                    device,
+                    command,
+                    &source,
+                    L::UNDEFINED,
+                    L::TRANSFER_DST_OPTIMAL,
+                );
+                barrier(
+                    device,
+                    command,
+                    &target,
+                    L::UNDEFINED,
+                    L::TRANSFER_DST_OPTIMAL,
+                );
+                let region = vk::BufferImageCopy::default()
+                    .image_subresource(layers(source.aspect))
+                    .image_extent(vk::Extent3D {
+                        width: SIZE,
+                        height: SIZE,
+                        depth: 1,
+                    });
+                // SAFETY: both images are transfer destinations with matching usages and extents.
+                unsafe {
+                    device.cmd_copy_buffer_to_image(
+                        command,
+                        staging.buffer,
+                        source.image,
+                        L::TRANSFER_DST_OPTIMAL,
+                        &[region],
+                    );
+                    device.cmd_clear_color_image(
+                        command,
+                        target.image,
+                        L::TRANSFER_DST_OPTIMAL,
+                        &vk::ClearColorValue {
+                            float32: [1.0, 0.0, 1.0, 1.0],
+                        },
+                        &[range(target.aspect)],
+                    );
+                }
+                barrier(
+                    device,
+                    command,
+                    &source,
+                    L::TRANSFER_DST_OPTIMAL,
+                    L::SHADER_READ_ONLY_OPTIMAL,
+                );
+                let mut target_layout = L::TRANSFER_DST_OPTIMAL;
+                for (x, delta, gather) in copies {
+                    // Two consecutive rendering instances, as for cropped texture parts.
+                    barrier(
+                        device,
+                        command,
+                        &target,
+                        target_layout,
+                        L::COLOR_ATTACHMENT_OPTIMAL,
+                    );
+                    target_layout = L::COLOR_ATTACHMENT_OPTIMAL;
+                    pipeline.record(
+                        device,
+                        command,
+                        set,
+                        target.view,
+                        FORMAT,
+                        vk::Rect2D {
+                            offset: vk::Offset2D { x, y: 2 },
+                            extent: vk::Extent2D {
+                                width: 2,
+                                height: 3,
+                            },
+                        },
+                        delta,
+                        1.0,
+                        gather,
+                        Clamp::None,
+                    );
+                }
+            })
+            .unwrap();
+        let pixels = context
+            .read_image(&target, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .unwrap();
+        // SAFETY: both the copies and the readback have completed.
+        unsafe {
+            device.destroy_descriptor_pool(pool, None);
+            device.destroy_sampler(sampler, None);
+        }
+        pipeline.destroy(device);
+        context.destroy_buffer(&staging);
+        context.destroy_image(&target);
+        context.destroy_image(&source);
+
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let expected = match (x, y) {
+                    (3..=4, 2..=4) => source_color(x - 2, y + 1),
+                    (5..=6, 2..=4) => source_color(2 * (x - 4), 2 * (y - 2) + 1),
+                    _ => SENTINEL,
+                };
+                let offset = (4 * (y * SIZE + x)) as usize;
+                assert_eq!(pixels[offset..offset + 4], expected, "pixel ({x}, {y})");
+            }
+        }
     }
 }

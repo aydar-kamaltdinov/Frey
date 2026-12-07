@@ -12,13 +12,20 @@ fn main() {
     let target = std::env::var("TARGET").expect("TARGET");
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
-    let flavour = if target.contains("android") { "android" } else { "host" };
-    let ffmpeg = std::env::var("FREY_FFMPEG_DIR").map(PathBuf::from).unwrap_or_else(|_| {
-        manifest.join(format!("../../../../frey-private/third_party/ffmpeg-{flavour}"))
-    });
+    let flavour = if target.contains("android") {
+        "android"
+    } else {
+        "host"
+    };
+    let ffmpeg = std::env::var("FREY_FFMPEG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            manifest.join(format!(
+                "../../../../frey-private/third_party/ffmpeg-{flavour}"
+            ))
+        });
     println!("cargo:rerun-if-changed=shim/xma_shim.c");
     println!("cargo:rerun-if-env-changed=FREY_FFMPEG_DIR");
-
 
     // The C compiler cargo-ndk names for the target, else the host's
     let underscored = target.replace('-', "_");
@@ -51,12 +58,20 @@ fn main() {
     assert!(status.success(), "compiling the XMA shim with {cc}");
     let library = out.join("libfrey_xma_shim.a");
     let _ = std::fs::remove_file(&library);
-    let status = Command::new(&ar).arg("crs").arg(&library).arg(&object).status().expect("ar");
+    let status = Command::new(&ar)
+        .arg("crs")
+        .arg(&library)
+        .arg(&object)
+        .status()
+        .expect("ar");
     assert!(status.success(), "archiving the XMA shim with {ar}");
 
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=frey_xma_shim");
-    println!("cargo:rustc-link-search=native={}", ffmpeg.join("lib").display());
+    println!(
+        "cargo:rustc-link-search=native={}",
+        ffmpeg.join("lib").display()
+    );
     println!("cargo:rustc-link-lib=static=avcodec");
     println!("cargo:rustc-link-lib=static=avutil");
     if !target.contains("apple") {

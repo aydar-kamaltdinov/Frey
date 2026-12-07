@@ -36,10 +36,41 @@ pub struct Listener {
 #[derive(Default)]
 pub struct Notifications {
     /// Listeners by their guest event object
-    pub listeners: HashMap<u32, Listener>,
+    listeners: HashMap<u32, Listener>,
+    /// Total queued notifications across all listeners for O(1) `FastCalls::refresh` checks
+    queued: usize,
 }
 
 impl Notifications {
+    /// Whether any listener currently holds a queued notification.
+    #[inline]
+    pub fn has_queued(&self) -> bool {
+        self.queued != 0
+    }
+
+    /// Registers (or replaces) the listener for `event`, keeping `queued` exact.
+    pub fn insert_listener(&mut self, event: u32, listener: Listener) {
+        if let Some(old) = self.listeners.insert(event, listener) {
+            self.queued = self.queued.saturating_sub(old.queue.len());
+        }
+        if let Some(added) = self.listeners.get(&event) {
+            self.queued += added.queue.len();
+        }
+    }
+
+    /// Removes and returns the first notification matching `wanted` (0: any), plus whether
+    /// that listener's queue became empty.
+    pub fn pop_matching(&mut self, event: u32, wanted: u32) -> Option<((u32, u32), bool)> {
+        let listener = self.listeners.get_mut(&event)?;
+        let index = listener
+            .queue
+            .iter()
+            .position(|(id, _)| wanted == 0 || *id == wanted)?;
+        let item = listener.queue.remove(index)?;
+        self.queued = self.queued.saturating_sub(1);
+        Some((item, listener.queue.is_empty()))
+    }
+
     /// Queues (`id`, `parameter`) for every listener of its area and signals them
     pub fn post(
         &mut self,
@@ -53,6 +84,7 @@ impl Notifications {
                 continue;
             }
             listener.queue.push_back((id, parameter));
+            self.queued += 1;
             super::objects::set_signal_state(memory, event, 1)?;
         }
         Ok(())

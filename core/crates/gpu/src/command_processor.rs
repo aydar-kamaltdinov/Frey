@@ -38,6 +38,23 @@ fn trace_address() -> Option<u32> {
     })
 }
 
+/// FREY_LOG_SKIPPED (debugging: the first predicated packets the bin mask leaves out), read once
+fn log_skipped() -> bool {
+    static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LOG.get_or_init(|| std::env::var("FREY_LOG_SKIPPED").is_ok())
+}
+
+/// Whether registers `first..first + count` take a plain store run: no scratch register
+/// (mirrored to memory), no CP_INT_ACK (clears interrupt status), no display controller
+/// register (`Registers::plain_run`)
+fn plain_register_run(first: u32, count: u32) -> bool {
+    let end = first.saturating_add(count);
+    let scratch_end = SCRATCH_REG0 + SCRATCH_REGISTER_COUNT;
+    !(first < scratch_end && end > SCRATCH_REG0)
+        && !(first <= CP_INT_ACK && end > CP_INT_ACK)
+        && Registers::plain_run(first, count)
+}
+
 /// FREY_TRACE_REGISTER (hex), read once
 fn trace_register() -> Option<u32> {
     static REGISTER: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
@@ -167,6 +184,9 @@ const KNOWN_SHADER_PLACES: usize = 8192;
 pub struct CommandProcessor {
     /// Physical address of the type-3 packet being executed (FREY_TRACE_REGISTER output)
     trace_packet: u32,
+    /// Root ring packet address and publication time. Indirect resumes finish this
+    /// packet's descendants before the next root can replace the stamp.
+    trace_ring_root: Option<(u32, f64)>,
     /// Executes draws (the Vulkan renderer); None counts and drops them
     pub renderer: Option<Box<dyn crate::renderer::Renderer>>,
     /// The front buffer the last swap presented (VdSwap's image address; debugging dumps)
@@ -189,6 +209,8 @@ pub struct CommandProcessor {
     pub pixel_shader_hash: u64,
     /// Every distinct shader loaded so far, for listings: (pixel, words) by hash
     pub loaded_shaders: crate::fast_hash::FastMap<u64, (bool, Vec<u32>)>,
+    /// First loads traced by stage and hash. Allocated only when pipeline tracing is on.
+    traced_shader_loads: crate::fast_hash::FastSet<(u32, u64)>,
     /// Shader words → their `shader_hash` name: titles switch shaders around almost every
     /// draw, and the name (SipHash over a copy of the words, kept for the names dumps and notes
     /// use) was computed each time
@@ -294,6 +316,7 @@ impl CommandProcessor {
         });
         // A new ring starts clean: nothing from the old one may resume
         self.read_pointer = 0;
+        self.trace_ring_root = None;
         self.indirect_stack.clear();
         self.blocked_frames.clear();
         self.waiting_on = None;
@@ -384,12 +407,15 @@ impl CommandProcessor {
             return Progress::Waiting;
         }
         let size = ring.size_dwords.max(1);
-        let write_pointer = bus.registers().get(CP_RB_WPTR) % size;
+        let registers = bus.registers();
+        let trace_ring = registers.traces_ring_publication();
+        let write_pointer = registers.get(CP_RB_WPTR) % size;
         let advanced = (write_pointer + size - self.statistics.last_write_pointer % size) % size;
         self.statistics.ring_written += advanced as u64;
         self.statistics.last_write_pointer = write_pointer;
         loop {
-            let write_pointer = bus.registers().get(CP_RB_WPTR) % ring.size_dwords.max(1);
+            let raw_tail = bus.registers().get(CP_RB_WPTR);
+            let write_pointer = raw_tail % size;
             if self.read_pointer == write_pointer {
                 self.publish_read_pointer(bus);
                 return Progress::Idle;
@@ -405,6 +431,12 @@ impl CommandProcessor {
             if words > available {
                 self.publish_read_pointer(bus);
                 return Progress::Idle;
+            }
+            if trace_ring {
+                self.trace_ring_root = bus
+                    .registers()
+                    .ring_packet_published_at(ring.size_dwords, self.read_pointer, words, raw_tail)
+                    .map(|at_s| (stream.address(self.read_pointer), at_s));
             }
             match self.execute_packet(bus, stream, self.read_pointer, 0, packet) {
                 Some(next) => {
@@ -430,11 +462,9 @@ impl CommandProcessor {
 
     fn publish_read_pointer(&mut self, bus: &mut dyn GpuBus) {
         let pointer = self.read_pointer;
-        // The guest may read the pointer (register or writeback) and reuse what the CP passed
-        crate::bus::guest_sync_point();
         bus.registers().set(CP_RB_RPTR, pointer);
         if let Some(address) = self.read_pointer_writeback {
-            bus.write_physical(address, pointer);
+            bus.write_ring_read_pointer(address, pointer);
         }
     }
 
@@ -517,10 +547,26 @@ impl CommandProcessor {
         packet: Packet,
     ) -> Option<u32> {
         let words = packet.payload_words();
-        self.payload.clear();
         // The payload in one piece when it does not wrap around the ring
         let first = stream.address(index + 1);
         let contiguous = !stream.wrap || index + 1 + words <= stream.size;
+        if contiguous && self.write_registers_in_place(bus, stream.address(index), first, packet) {
+            return Some(index + 1 + words);
+        }
+        if let Packet::Type3 {
+            opcode,
+            predicated: true,
+            ..
+        } = packet
+        {
+            if self.bin_mask.0 & self.bin_select.0 == 0 && !self.skipped_payload_wanted(opcode) {
+                self.statistics.packets += 1;
+                self.statistics.type3[opcode as usize] += 1;
+                self.count_predicated(opcode, true);
+                return Some(index + 1 + words);
+            }
+        }
+        self.payload.clear();
         match bus
             .physical_bytes(first, 4 * words as usize)
             .filter(|_| contiguous)
@@ -580,12 +626,8 @@ impl CommandProcessor {
                 // Predicated packets run only in the bin passes the bin mask selects (D3D's
                 // predicated tiling replays a frame once per screen band)
                 let skipped = predicated && self.bin_mask.0 & self.bin_select.0 == 0;
-                if predicated && matches!(opcode, DRAW_INDX | DRAW_INDX_2) {
-                    *self
-                        .statistics
-                        .predicated_draws
-                        .entry((self.bin_select.0, !skipped))
-                        .or_default() += 1;
+                if predicated {
+                    self.count_predicated(opcode, skipped);
                 }
                 if matches!(opcode, DRAW_INDX | DRAW_INDX_2) && self.objects.enabled() {
                     let payload = &self.payload;
@@ -609,14 +651,9 @@ impl CommandProcessor {
                     entry.bin_mask = self.bin_mask.0;
                 }
                 if skipped {
-                    self.statistics.predicated_skipped += 1;
-                    self.statistics.predicated_skipped_by_opcode[opcode as usize & 0x7F] += 1;
                     // Debugging (env FREY_LOG_SKIPPED): the first skipped packets
                     const LOGGED_SKIPPED: u64 = 40;
-                    static LOG_SKIPPED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                    if *LOG_SKIPPED.get_or_init(|| std::env::var("FREY_LOG_SKIPPED").is_ok())
-                        && self.statistics.predicated_skipped <= LOGGED_SKIPPED
-                    {
+                    if log_skipped() && self.statistics.predicated_skipped <= LOGGED_SKIPPED {
                         eprintln!(
                             "skipped type-3 {opcode:#04x} bin mask {:016X} select {:016X} payload {:08X?}",
                             self.bin_mask.0,
@@ -690,6 +727,100 @@ impl CommandProcessor {
         Some(index + 1 + words)
     }
 
+    /// Counts a predicated packet: draws by bin select and whether they ran, packets the bin
+    /// mask left out by opcode. One place for the packets skipped with and without their
+    /// payload read (`execute_packet`).
+    fn count_predicated(&mut self, opcode: u8, skipped: bool) {
+        if matches!(opcode, DRAW_INDX | DRAW_INDX_2) {
+            *self
+                .statistics
+                .predicated_draws
+                .entry((self.bin_select.0, !skipped))
+                .or_default() += 1;
+        }
+        if skipped {
+            self.statistics.predicated_skipped += 1;
+            self.statistics.predicated_skipped_by_opcode[opcode as usize & 0x7F] += 1;
+        }
+    }
+
+    /// Whether a skipped predicated packet's payload is still read: something looks at it
+    /// (the address trace, the skipped-packet log, the per-object draw counts)
+    fn skipped_payload_wanted(&mut self, opcode: u8) -> bool {
+        trace_address().is_some()
+            || log_skipped()
+            || (matches!(opcode, DRAW_INDX | DRAW_INDX_2) && self.objects.enabled())
+    }
+
+    /// Writes a register run straight from the packet's bytes in guest memory, without
+    /// copying the payload: Type-0 runs and SET_CONSTANT / SET_CONSTANT2 that run (not left
+    /// out by the bin mask), when the bus lends memory and registers at once
+    /// (`GpuBus::shared_registers`) and no register of the run needs more than the store.
+    /// Does what the copying path does for such a packet: counts the packet (and its type-3
+    /// opcode, with the packet's address for the traces), counts the register writes. The
+    /// traces that print payload words keep the copying path. False: nothing was done.
+    fn write_registers_in_place(
+        &mut self,
+        bus: &mut dyn GpuBus,
+        header_address: u32,
+        payload_address: u32,
+        packet: Packet,
+    ) -> bool {
+        if trace_register().is_some() || trace_address().is_some() {
+            return false;
+        }
+        let words = packet.payload_words();
+        let opcode = match packet {
+            Packet::Type0 { .. } => None,
+            Packet::Type3 {
+                opcode, predicated, ..
+            } if matches!(opcode, SET_CONSTANT | SET_CONSTANT2)
+                && words > 1
+                && !(predicated && self.bin_mask.0 & self.bin_select.0 == 0) =>
+            {
+                Some(opcode)
+            }
+            _ => return false,
+        };
+        let (Some(registers), Some(bytes)) = (
+            bus.shared_registers(),
+            bus.physical_bytes(payload_address, 4 * words as usize),
+        ) else {
+            return false;
+        };
+        let (first, one_register, values) = match packet {
+            Packet::Type0 {
+                base, one_register, ..
+            } => (base, one_register, bytes),
+            _ => {
+                // SET_CONSTANT(2): the first word names the first register, the values follow
+                let target = u32::from_be_bytes(bytes[..4].try_into().expect("4 bytes"));
+                let first = if opcode == Some(SET_CONSTANT) {
+                    // An unknown constant type goes the copying path, which warns about it
+                    match CONSTANT_BASES.get((target >> CONSTANT_TYPE_SHIFT) as usize) {
+                        Some(base) => base + (target & CONSTANT_OFFSET_MASK),
+                        None => return false,
+                    }
+                } else {
+                    target & REGISTER_INDEX_MASK
+                };
+                (first, false, &bytes[4..])
+            }
+        };
+        let count = (values.len() / 4) as u32;
+        if !plain_register_run(first, if one_register { 1 } else { count }) {
+            return false;
+        }
+        registers.set_run_be_bytes(first, values, one_register);
+        self.statistics.packets += 1;
+        self.statistics.register_writes += u64::from(count);
+        if let Some(opcode) = opcode {
+            self.statistics.type3[opcode as usize] += 1;
+            self.trace_packet = header_address;
+        }
+        true
+    }
+
     /// `values` into the registers from `first` on (`one_register`: all into `first`): one
     /// store run when none of them needs more than the store, else register by register.
     fn write_registers(
@@ -714,11 +845,7 @@ impl CommandProcessor {
                 );
             }
         }
-        let scratch_end = SCRATCH_REG0 + SCRATCH_REGISTER_COUNT;
-        let special = (first < scratch_end && end > SCRATCH_REG0)
-            || (first <= CP_INT_ACK && end > CP_INT_ACK)
-            || !Registers::plain_run(first, count);
-        if special {
+        if !plain_register_run(first, count) {
             for (offset, &value) in values.iter().enumerate() {
                 let register = if one_register {
                     first
@@ -737,7 +864,6 @@ impl CommandProcessor {
         self.statistics.register_writes += 1;
         bus.registers().set(register, value);
         if let Some(address) = bus.registers().scratch_mirror(register) {
-            crate::bus::guest_sync_point();
             bus.write_physical(address, value);
         }
         if register == CP_INT_ACK {
@@ -760,44 +886,6 @@ impl CommandProcessor {
         let p = |index: usize, payload: &Vec<u32>| payload.get(index).copied().unwrap_or(0);
         let payload = std::mem::take(&mut self.payload);
         let mut proceed = true;
-        // Packets the guest cannot observe leave the synchronization count (`GUEST_SYNC`):
-        // state, constants, shaders, draws, plain NOPs, bin masks, the events that write
-        // nothing (EVENT_WRITE, EVENT_WRITE_CFL) or always the same words (EVENT_WRITE_EXT's
-        // whole-surface extents say nothing of how far the GPU got), and EVENT_WRITE_ZPD, which
-        // counts below only where it writes at once (no renderer). Every other packet may tell
-        // the guest the GPU went past earlier work or waits for the guest's writes
-        let unobserved = matches!(
-            opcode,
-            EVENT_WRITE
-                | EVENT_WRITE_CFL
-                | EVENT_WRITE_EXT
-                | EVENT_WRITE_ZPD
-                | VIZ_QUERY
-                | INVALIDATE_STATE
-                | SET_SHADER_BASES
-                | CONTEXT_UPDATE
-                | SET_STATE
-                | INDIRECT_BUFFER
-                | INDIRECT_BUFFER_PFD
-                | SET_CONSTANT
-                | SET_CONSTANT2
-                | SET_SHADER_CONSTANTS
-                | SET_BIN_MASK
-                | SET_BIN_SELECT
-                | SET_BIN_MASK_LO
-                | SET_BIN_MASK_HI
-                | SET_BIN_SELECT_LO
-                | SET_BIN_SELECT_HI
-                | IM_LOAD
-                | IM_LOAD_IMMEDIATE
-                | DRAW_INDX
-                | DRAW_INDX_2
-                | DRAW_INDX_BIN
-                | DRAW_INDX_2_BIN
-        ) || (opcode == NOP && !payload.starts_with(&crate::pm4::SWAP_MARKER));
-        if !unobserved {
-            crate::bus::guest_sync_point();
-        }
         match opcode {
             NOP if payload.starts_with(&crate::pm4::SWAP_MARKER) => {
                 self.objects.frame_end(self.frames);
@@ -917,8 +1005,6 @@ impl CommandProcessor {
                         return proceed;
                     }
                 }
-                // Written now: the guest sees the GPU got here
-                crate::bus::guest_sync_point();
                 self.warn("pm4: occlusion query counts draws, not samples (approximation)");
                 let counter = (self.statistics.draws as u32).wrapping_mul(SAMPLES_PER_DRAW);
                 for entry in 0..SAMPLE_COUNT_ENTRIES {
@@ -974,22 +1060,42 @@ impl CommandProcessor {
                 match CONSTANT_BASES.get(kind) {
                     Some(base) => {
                         let first = base + (target & CONSTANT_OFFSET_MASK);
-                        let mut values = std::mem::take(&mut self.constants_scratch);
-                        values.clear();
-                        values.extend((0..count).map(|word| bus.read_physical(address + 4 * word)));
-                        // Debugging (env FREY_TRACE_REGISTER): where in memory that register came from
-                        if let Some(register) =
-                            trace_register().filter(|&r| r >= first && r < first + count)
-                        {
-                            eprintln!(
-                                "trace register {register:04X} = {:08X} (SET_SHADER_CONSTANTS from {:08X} x{count}) draws {}",
-                                values[(register - first) as usize],
-                                address + 4 * (register - first),
-                                self.statistics.draws
+                        // In place from memory when the bus lends it with the registers
+                        // (`write_registers_in_place`); the trace prints words, so it copies
+                        let in_place = trace_register().is_none()
+                            && plain_register_run(first, count)
+                            && match (
+                                bus.physical_bytes(address, 4 * count as usize),
+                                bus.shared_registers(),
+                            ) {
+                                (Some(bytes), Some(registers)) => {
+                                    registers.set_run_be_bytes(first, bytes, false);
+                                    true
+                                }
+                                _ => false,
+                            };
+                        if in_place {
+                            self.statistics.register_writes += u64::from(count);
+                        } else {
+                            let mut values = std::mem::take(&mut self.constants_scratch);
+                            values.clear();
+                            values.extend(
+                                (0..count).map(|word| bus.read_physical(address + 4 * word)),
                             );
+                            // Debugging (env FREY_TRACE_REGISTER): where in memory that register came from
+                            if let Some(register) =
+                                trace_register().filter(|&r| r >= first && r < first + count)
+                            {
+                                eprintln!(
+                                    "trace register {register:04X} = {:08X} (SET_SHADER_CONSTANTS from {:08X} x{count}) draws {}",
+                                    values[(register - first) as usize],
+                                    address + 4 * (register - first),
+                                    self.statistics.draws
+                                );
+                            }
+                            self.write_registers(bus, first, &values, false);
+                            self.constants_scratch = values;
                         }
-                        self.write_registers(bus, first, &values, false);
-                        self.constants_scratch = values;
                     }
                     None => self.warn(format!("pm4: SET_SHADER_CONSTANTS type {kind}")),
                 }
@@ -1009,61 +1115,13 @@ impl CommandProcessor {
                 let kind = p(0, &payload) & SHADER_TYPE_MASK;
                 let address = p(0, &payload) & ADDRESS_MASK;
                 let size = p(1, &payload) & IMMEDIATE_SIZE_MASK;
-                // The loaded shader again (titles load it before each draw): compared in
-                // place, nothing to copy
-                let current = match kind {
-                    SHADER_VERTEX => &self.vertex_shader,
-                    SHADER_PIXEL => &self.pixel_shader,
-                    _ => &Vec::new(),
-                };
-                let same = current.len() == size as usize
-                    && size > 0
-                    && match bus.physical_bytes(address, 4 * size as usize) {
-                        Some(bytes) => {
-                            bytes
-                                .chunks_exact(4)
-                                .zip(current.iter())
-                                .all(|(word, &known)| {
-                                    u32::from_be_bytes(word.try_into().expect("4 bytes")) == known
-                                })
-                        }
-                        None => (0..size)
-                            .all(|i| bus.read_physical(address + 4 * i) == current[i as usize]),
-                    };
-                let known = !same
-                    && matches!(kind, SHADER_VERTEX | SHADER_PIXEL)
-                    && self.load_known_shader(bus, kind, address, size);
-                if !same && !known {
-                    let words: Vec<u32> = (0..size)
-                        .map(|i| bus.read_physical(address + 4 * i))
-                        .collect();
-                    self.store_shader(kind, words);
-                    self.remember_shader(bus, kind, address, size);
-                    let hash = if kind == SHADER_PIXEL {
-                        self.pixel_shader_hash
-                    } else {
-                        self.vertex_shader_hash
-                    };
-                    let current = if kind == SHADER_PIXEL {
-                        &self.pixel_shader
-                    } else {
-                        &self.vertex_shader
-                    };
-                    crate::shader_early::note_load(
-                        self.frames as u64,
-                        address,
-                        size,
-                        hash,
-                        kind == SHADER_PIXEL,
-                        current,
-                    );
-                }
+                self.load_shader_from_memory(bus, kind, address, size);
             }
             IM_LOAD_IMMEDIATE => {
                 let kind = p(0, &payload) & SHADER_TYPE_MASK;
                 let size = (p(1, &payload) & IMMEDIATE_SIZE_MASK) as usize;
                 let words: Vec<u32> = payload.iter().skip(2).take(size).copied().collect();
-                self.store_shader(kind, words);
+                self.store_shader(kind, words, "IM_LOAD_IMMEDIATE");
             }
             DRAW_INDX | DRAW_INDX_2 | DRAW_INDX_BIN | DRAW_INDX_2_BIN => {
                 self.statistics.draws += 1;
@@ -1207,7 +1265,7 @@ impl CommandProcessor {
         )
     }
 
-    fn store_shader(&mut self, kind: u32, words: Vec<u32>) {
+    fn store_shader(&mut self, kind: u32, words: Vec<u32>, load: &str) {
         // The same shader again (titles load it before each draw that uses it): nothing to hash
         let current = match kind {
             SHADER_VERTEX => self.vertex_shader.as_slice(),
@@ -1226,9 +1284,27 @@ impl CommandProcessor {
             }
         };
         if kind == SHADER_VERTEX || kind == SHADER_PIXEL {
+            let pixel = kind == SHADER_PIXEL;
             self.loaded_shaders
                 .entry(hash)
-                .or_insert_with(|| (kind == SHADER_PIXEL, words.clone()));
+                .or_insert_with(|| (pixel, words.clone()));
+            if crate::renderer::pipeline_trace_enabled()
+                && self.traced_shader_loads.insert((kind, hash))
+            {
+                let at_s = crate::freeze_journal::seconds();
+                let stage = if pixel { "ps" } else { "vs" };
+                let root = self
+                    .trace_ring_root
+                    .map_or_else(String::new, |(root, published)| {
+                        format!(" ring_root={root:08x} ring_published_s={published:.6}")
+                    });
+                eprintln!(
+                    "pipeline trace shader load at_s={at_s:.6} cp_frame={} stage={stage} raw={hash:016x} op={load} packet={:08x} words={}{root}",
+                    self.frames,
+                    self.trace_packet,
+                    words.len(),
+                );
+            }
         }
         match kind {
             SHADER_VERTEX => (self.vertex_shader, self.vertex_shader_hash) = (words.into(), hash),
@@ -1237,44 +1313,84 @@ impl CommandProcessor {
         }
     }
 
-    /// Makes the shader loaded from (`address`, `size`) before the current one of `kind`, if
-    /// memory still holds the bytes it was made from; false when it is not known
-    fn load_known_shader(
+    /// Loads a guest shader, checking cached bytecode before decoding it.
+    fn load_shader_from_memory(
         &mut self,
         bus: &mut dyn GpuBus,
         kind: u32,
         address: u32,
         size: u32,
-    ) -> bool {
-        let Some((bytes, words, hash)) = self.shaders_at.get(&(kind, address, size)) else {
-            return false;
+    ) {
+        let key = (kind, address, size);
+        let stage = match kind {
+            SHADER_VERTEX => Some((&mut self.vertex_shader, &mut self.vertex_shader_hash)),
+            SHADER_PIXEL => Some((&mut self.pixel_shader, &mut self.pixel_shader_hash)),
+            _ => None,
         };
-        if bus.physical_bytes(address, 4 * size as usize) != Some(bytes.as_slice()) {
-            return false;
-        }
-        match kind {
-            SHADER_VERTEX => (self.vertex_shader, self.vertex_shader_hash) = (words.clone(), *hash),
-            _ => (self.pixel_shader, self.pixel_shader_hash) = (words.clone(), *hash),
-        }
-        true
-    }
-
-    /// Remembers the current shader of `kind` as what (`address`, `size`) holds
-    /// (`load_known_shader`)
-    fn remember_shader(&mut self, bus: &mut dyn GpuBus, kind: u32, address: u32, size: u32) {
-        let (words, hash) = match kind {
-            SHADER_VERTEX => (&self.vertex_shader, self.vertex_shader_hash),
-            SHADER_PIXEL => (&self.pixel_shader, self.pixel_shader_hash),
-            _ => return,
-        };
-        let Some(bytes) = bus.physical_bytes(address, 4 * size as usize) else {
+        let Some((current, current_hash)) = stage else {
+            self.warn(format!("pm4: IM_LOAD shader type {kind}"));
             return;
         };
-        if self.shaders_at.len() >= KNOWN_SHADER_PLACES {
-            self.shaders_at.clear();
+        let bytes = bus.physical_bytes(address, size as usize * 4);
+        if let Some((known_bytes, words, hash)) = self.shaders_at.get(&key) {
+            if bytes == Some(known_bytes.as_slice()) {
+                // Consecutive draws commonly reuse the same shader. Avoid changing the
+                // reference count when this is already the bound allocation.
+                if !std::sync::Arc::ptr_eq(current, words) {
+                    *current = words.clone();
+                    *current_hash = *hash;
+                }
+                return;
+            }
         }
-        self.shaders_at
-            .insert((kind, address, size), (bytes.to_vec(), words.clone(), hash));
+        let unpack = |word: &[u8]| u32::from_be_bytes(word.try_into().expect("4 bytes"));
+        let same_size = current.len() == size as usize && size > 0;
+        let cacheable = bytes.is_some();
+        let decoded = match bytes {
+            Some(bytes) => {
+                let incoming = bytes.chunks_exact(4).map(unpack);
+                let unchanged = same_size && incoming.clone().eq(current.iter().copied());
+                (!unchanged).then(|| incoming.collect())
+            }
+            None => {
+                let unchanged = same_size
+                    && (0..size).all(|i| bus.read_physical(address + 4 * i) == current[i as usize]);
+                (!unchanged).then(|| {
+                    (0..size)
+                        .map(|i| bus.read_physical(address + 4 * i))
+                        .collect()
+                })
+            }
+        };
+        let changed = decoded.is_some();
+        if let Some(words) = decoded {
+            self.store_shader(kind, words, "IM_LOAD");
+        }
+        let (current, hash) = if kind == SHADER_VERTEX {
+            (&self.vertex_shader, self.vertex_shader_hash)
+        } else {
+            (&self.pixel_shader, self.pixel_shader_hash)
+        };
+        if cacheable {
+            if self.shaders_at.len() >= KNOWN_SHADER_PLACES {
+                self.shaders_at.clear();
+            }
+            // Build the key bytes from the decoded words. Reading guest memory twice could
+            // associate the first shader with different bytes after a concurrent guest write.
+            let encoded = current.iter().flat_map(|word| word.to_be_bytes()).collect();
+            self.shaders_at
+                .insert(key, (encoded, current.clone(), hash));
+        }
+        if changed {
+            crate::shader_early::note_load(
+                self.frames as u64,
+                address,
+                size,
+                hash,
+                kind == SHADER_PIXEL,
+                current,
+            );
+        }
     }
 
     pub fn take_interrupts(&mut self) -> Vec<u32> {
@@ -1304,6 +1420,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn shader_cache_rechecks_guest_bytes_when_a_shader_address_is_reused() {
+        #[derive(Default)]
+        struct BytecodeBus {
+            code: [u8; 8],
+            registers: Registers,
+        }
+
+        impl GpuBus for BytecodeBus {
+            fn read_physical(&mut self, address: u32) -> u32 {
+                u32::from_be_bytes(self.physical_bytes(address, 4).unwrap().try_into().unwrap())
+            }
+            fn write_physical(&mut self, address: u32, word: u32) {
+                let start = address as usize;
+                self.code[start..start + 4].copy_from_slice(&word.to_be_bytes());
+            }
+            fn registers(&mut self) -> &mut Registers {
+                &mut self.registers
+            }
+            fn physical_bytes(&self, address: u32, size: usize) -> Option<&[u8]> {
+                let start = address as usize;
+                self.code.get(start..start + size)
+            }
+        }
+
+        let mut bus = BytecodeBus::default();
+        let mut cp = CommandProcessor::default();
+        bus.write_physical(0, 0x1234_5678);
+        bus.write_physical(4, 0x9abc_def0);
+        cp.load_shader_from_memory(&mut bus, SHADER_VERTEX, 0, 1);
+        let first = cp.vertex_shader.clone();
+        cp.load_shader_from_memory(&mut bus, SHADER_VERTEX, 4, 1);
+        cp.load_shader_from_memory(&mut bus, SHADER_VERTEX, 0, 1);
+        assert!(std::sync::Arc::ptr_eq(&cp.vertex_shader, &first));
+
+        bus.write_physical(0, 0x1234_5679);
+        cp.load_shader_from_memory(&mut bus, SHADER_VERTEX, 0, 1);
+        assert_eq!(cp.vertex_shader.as_slice(), &[0x1234_5679]);
+        assert_ne!(cp.vertex_shader_hash, crate::renderer::shader_hash(&first));
+    }
+
     const RING: u32 = 0x1000;
     const RING_DWORDS: u32 = 64;
 
@@ -1326,6 +1483,46 @@ mod tests {
             vec![0xC000_0000 | ((payload.len() as u32 - 1) << 16) | ((opcode as u32) << 8)];
         words.extend_from_slice(payload);
         words
+    }
+
+    #[test]
+    fn shader_loads_keep_their_direct_or_resumed_indirect_root() {
+        let wait = |address| {
+            type3(
+                WAIT_REG_MEM,
+                &[3 | WAIT_MEMORY_SPACE, address, 1, u32::MAX, 0],
+            )
+        };
+        let mut inner = wait(0x300);
+        inner.extend(type3(IM_LOAD_IMMEDIATE, &[SHADER_PIXEL, 1, 0x1122]));
+        inner.extend(wait(0x304));
+        let outer = type3(INDIRECT_BUFFER, &[0xa00, inner.len() as u32]);
+        let mut ring = type3(IM_LOAD_IMMEDIATE, &[SHADER_VERTEX, 1, 0x3344]);
+        let direct = ring.len() as u32;
+        ring.extend(type3(INDIRECT_BUFFER, &[0x800, outer.len() as u32]));
+        let indirect_end = ring.len() as u32;
+        ring.push(0x8000_0000); // Type-2 padding, published while the root is suspended.
+        let (mut bus, mut cp) = bus_with(&ring);
+        bus.memory[0x800 / 4..0x800 / 4 + outer.len()].copy_from_slice(&outer);
+        bus.memory[0xa00 / 4..0xa00 / 4 + inner.len()].copy_from_slice(&inner);
+        bus.registers.enable_test_ring_publication(RING_DWORDS);
+        bus.registers.set(CP_RB_WPTR, 0);
+        bus.registers.publish_ring_pointer(direct);
+        assert_eq!(cp.process(&mut bus), Progress::Idle);
+        assert_eq!(cp.trace_ring_root.unwrap().0, RING);
+        assert_eq!(cp.vertex_shader.as_slice(), &[0x3344]);
+
+        bus.registers.publish_ring_pointer(indirect_end);
+        assert_eq!(cp.process(&mut bus), Progress::Waiting);
+        let indirect_root = cp.trace_ring_root.unwrap();
+        assert_eq!(indirect_root.0, RING + direct * 4);
+        bus.registers.publish_ring_pointer(indirect_end + 1);
+        bus.memory[0x300 / 4] = 1;
+        assert_eq!(cp.process(&mut bus), Progress::Waiting);
+        assert_eq!(cp.pixel_shader.as_slice(), &[0x1122]);
+        assert_eq!(cp.trace_ring_root, Some(indirect_root));
+        cp.set_ring(RING, RING_DWORDS);
+        assert!(cp.trace_ring_root.is_none());
     }
 
     #[test]
@@ -1535,6 +1732,122 @@ mod tests {
             ],
             [1, 2, 3]
         );
+    }
+
+    /// Guest memory as stored (big-endian bytes), lent in place; `lend_registers` says
+    /// whether it lends the registers with it (`GpuBus::shared_registers`)
+    struct ByteBus {
+        bytes: Vec<u8>,
+        registers: Registers,
+        lend_registers: bool,
+        register_borrows: u64,
+    }
+
+    impl GpuBus for ByteBus {
+        fn read_physical(&mut self, physical: u32) -> u32 {
+            u32::from_be_bytes(
+                self.physical_bytes(physical, 4)
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+            )
+        }
+        fn write_physical(&mut self, physical: u32, value: u32) {
+            let start = physical as usize;
+            self.bytes[start..start + 4].copy_from_slice(&value.to_be_bytes());
+        }
+        fn registers(&mut self) -> &mut Registers {
+            self.register_borrows += 1;
+            &mut self.registers
+        }
+        fn shared_registers(&self) -> Option<&Registers> {
+            self.lend_registers.then_some(&self.registers)
+        }
+        fn physical_bytes(&self, physical: u32, length: usize) -> Option<&[u8]> {
+            let start = physical as usize;
+            self.bytes.get(start..start.checked_add(length)?)
+        }
+    }
+
+    #[test]
+    fn register_runs_written_in_place_match_the_copying_path() {
+        const CONSTANTS_IN_MEMORY: u32 = 0x1800;
+        const SCRATCH_MEMORY: u32 = 0x1C00;
+        let type0 = |base: u32, values: &[u32]| {
+            let mut words = vec![((values.len() as u32 - 1) << 16) | base];
+            words.extend_from_slice(values);
+            words
+        };
+        let mut ring = type0(0x2100, &[1, 2, 3]);
+        ring.extend(type0(0x2110 | TYPE0_ONE_REGISTER, &[7, 8]));
+        ring.extend(type3(SET_CONSTANT, &[4, 10, 11, 12, 13]));
+        ring.extend(type3(SET_CONSTANT2, &[0x4404, 20, 21]));
+        ring.extend(type3(SET_SHADER_CONSTANTS, &[CONSTANTS_IN_MEMORY, 0x10, 4]));
+        // Mirrored to memory: never a plain run
+        ring.extend(type0(SCRATCH_REG0, &[0x55]));
+        // Left out by the bin mask (0 below)
+        let mut skipped = type3(SET_CONSTANT, &[0x40, 99]);
+        skipped[0] |= TYPE3_PREDICATE;
+        ring.extend(skipped);
+
+        let run = |lend_registers: bool| {
+            let mut bus = ByteBus {
+                bytes: vec![0; 0x8000],
+                registers: Registers::default(),
+                lend_registers,
+                register_borrows: 0,
+            };
+            for (index, &word) in ring.iter().enumerate() {
+                bus.write_physical(RING + 4 * index as u32, word);
+            }
+            for (index, value) in [30, 31, 32, 33].into_iter().enumerate() {
+                bus.write_physical(CONSTANTS_IN_MEMORY + 4 * index as u32, value);
+            }
+            bus.registers.set(SCRATCH_UMSK, 1);
+            bus.registers.set(SCRATCH_ADDR, SCRATCH_MEMORY);
+            bus.registers.set(CP_RB_WPTR, ring.len() as u32);
+            let mut cp = CommandProcessor::default();
+            cp.set_ring(RING, RING_DWORDS);
+            cp.bin_mask = BinRegister(0);
+            cp.process(&mut bus);
+            let registers: Vec<u32> = (0x2100..0x2112)
+                .chain(0x4000..0x4500)
+                .map(|register| bus.registers.get(register))
+                .collect();
+            let statistics = (
+                cp.statistics.packets,
+                cp.statistics.register_writes,
+                cp.statistics.type3,
+                cp.statistics.predicated_skipped,
+            );
+            let constants = (
+                bus.registers.constant_writes(),
+                bus.registers.take_constant_dirty(),
+            );
+            let scratch = bus.read_physical(SCRATCH_MEMORY);
+            (
+                registers,
+                statistics,
+                constants,
+                scratch,
+                bus.register_borrows,
+            )
+        };
+        let (copied, in_place) = (run(false), run(true));
+        assert_eq!(in_place.0, copied.0);
+        assert_eq!(in_place.1, copied.1);
+        assert_eq!(in_place.2, copied.2);
+        assert_eq!((in_place.3, copied.3), (0x55, 0x55));
+        assert!(in_place.4 < copied.4, "the runs went through `registers`");
+        let at = |register: u32| copied.0[(register - 0x4000) as usize + 0x12];
+        assert_eq!(copied.0[..4], [1, 2, 3, 0]);
+        assert_eq!(copied.0[0x10], 8);
+        assert_eq!(
+            [at(0x4004), at(0x4007), at(0x4404), at(0x4405)],
+            [10, 13, 20, 21]
+        );
+        assert_eq!([at(0x4010), at(0x4013), at(0x4040)], [30, 33, 0]);
+        assert_eq!(copied.1 .3, 1);
     }
 
     #[test]

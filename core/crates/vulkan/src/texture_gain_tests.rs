@@ -1,12 +1,12 @@
 // Copyright (C) 2026 Aydar Kamaltdinov
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Synthetic EXP_ADJUST regressions. These programs are constructed from the repository's
-//! documented instruction fields and the gpu-005 homebrew float2 position fixture; they
-//! contain no game microcode or data. Tests exercise the renderer's normal uniform cache,
-//! memory textures, resolved textures, and vertex texture fetch bindings.
+//! Synthetic texture gain and LOD regressions using the documented instruction fields
+//! and the gpu-005 homebrew float2 position fixture. Tests exercise the renderer's
+//! normal uniform cache, memory textures, resolved textures, and vertex texture fetches.
 
 use super::*;
+use crate::guest_data::half_to_f32;
 
 const WIDTH: u32 = 32;
 const HEIGHT: u32 = 16;
@@ -47,19 +47,215 @@ fn sample(constant: u32) -> u128 {
 }
 
 fn pixel_sample() -> Vec<u32> {
+    pixel_sample_program(sample(TEXTURE_SLOT))
+}
+
+fn pixel_sample_program(fetch: u128) -> Vec<u32> {
     // EXEC_END at slot 1: fetch, then ALU export.
     let clause = (2u128 << 44) | (2 << 12) | (1 << 16) | 1;
-    [
-        words(clause),
-        words(sample(TEXTURE_SLOT)),
-        words(export(1, 0)),
-    ]
-    .concat()
+    [words(clause), words(fetch), words(export(1, 0))].concat()
 }
 
 fn pixel_interpolant() -> Vec<u32> {
     let clause = (2u128 << 44) | (1 << 12) | 1;
     [words(clause), words(export(0, 0))].concat()
+}
+
+/// Run with Vulkan validation enabled. Teardown must destroy both the ready interpreter
+/// pipeline and a pipeline still held as a completed Pending result.
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn interpreter_pipeline_cache_is_destroyed_with_renderer() {
+    use crate::pipeline_pool::PipelineRef;
+
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    if renderer.interpreter.is_none() {
+        renderer.interpreter = Some(
+            crate::interpreter::Interpreter::new(renderer.context.vk())
+                .expect("interpreter shader modules"),
+        );
+    }
+    let pixel = pixel_interpolant();
+    let mut keys = [0; 2];
+    for (index, (words, stage)) in [
+        (POSITION.as_slice(), Stage::Vertex),
+        (pixel.as_slice(), Stage::Pixel),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let hash = frey_gpu::renderer::shader_hash(words);
+        let key = renderer
+            .shader(words, hash, stage, 0, (0, 0), false, renderer.control)
+            .unwrap();
+        let mut translated = renderer.shaders.remove(&key).unwrap().unwrap();
+        if translated.program.is_err() {
+            translated.program = renderer.prepare_program(
+                words,
+                stage,
+                &translated.translated,
+                (0, 0),
+                &Default::default(),
+            );
+        }
+        assert!(translated.program.is_ok(), "{:?}", translated.program);
+        renderer.shaders.insert(key, Ok(translated));
+        keys[index] = key;
+    }
+    let topology = vk::PrimitiveTopology::TRIANGLE_LIST;
+    let key = PipelineKey {
+        vertex: keys[0],
+        pixel: keys[1],
+        blend: [0; MAX_TARGETS],
+        color_mask: 0xF,
+        alpha_to_coverage: false,
+        targets: 1,
+        cull: 0,
+        topology: topology.as_raw(),
+        depth: 0,
+        formats: [
+            vk::Format::R8G8B8A8_UNORM,
+            vk::Format::UNDEFINED,
+            vk::Format::UNDEFINED,
+            vk::Format::UNDEFINED,
+        ],
+        clip_disabled: false,
+        samples: 1,
+    };
+    let make = |renderer: &mut VulkanRenderer, key: PipelineKey| {
+        let (PipelineRef::Pending(pipeline), _) = renderer
+            .interpreter_pipeline(key, topology, 0)
+            .expect("translated interpreter fixture")
+        else {
+            panic!("new interpreter pipeline must have a pending result");
+        };
+        assert_ne!(pipeline.wait().unwrap(), vk::Pipeline::null());
+    };
+    make(&mut renderer, key);
+    assert!(matches!(
+        renderer.interpreter_pipeline(key, topology, 0),
+        Some((PipelineRef::Ready(_), _))
+    ));
+    make(
+        &mut renderer,
+        PipelineKey {
+            color_mask: 0,
+            ..key
+        },
+    );
+    assert_eq!(renderer.interpreter_pipelines.len(), 2);
+    drop(renderer);
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device with large points"]
+fn point_parameter_generation_writes_coordinates_only_for_points() {
+    const POINT_ADDRESS: u32 = VERTEX_ADDRESS + 0x100;
+    const CENTER: u32 = 8;
+    const SIZE: u32 = 4;
+    const FORMAT: u32 = 15; // RG32 float render target.
+
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    // SAFETY: this query uses the physical device that owns the renderer.
+    let features = unsafe {
+        let device = &renderer.context.device;
+        device
+            .instance
+            .get_physical_device_features(device.physical)
+    };
+    if features.large_points == 0 {
+        eprintln!(
+            "large points unavailable on {}",
+            renderer.context.device.name
+        );
+        return;
+    }
+
+    let mut bus = TextureBus::new([0; 4]);
+    // PARAM_GEN_POS=4; choose one fixed-size point without a vertex point-size export.
+    let radius = SIZE / 2 * 16;
+    for (register, value) in [
+        (reg::RB_COLOR_INFO, FORMAT << 16),
+        (frey_gpu::registers::SQ_PROGRAM_CNTL, PARAM_GEN),
+        (SQ_CONTEXT_MISC, 4 << 8),
+        (PA_SU_POINT_SIZE, radius | (radius << 16)),
+        (reg::FETCH_CONSTANTS, POINT_ADDRESS | 3),
+        (reg::FETCH_CONSTANTS + 1, (2 << 2) | 2),
+    ] {
+        bus.registers.set(register, value);
+    }
+    // The Direct3D pixel-centre adjustment places the vertex at Vulkan (8, 8).
+    for out in bus.memory[POINT_ADDRESS as usize..POINT_ADDRESS as usize + 8].chunks_exact_mut(4) {
+        out.copy_from_slice(&(CENTER as f32 - 0.5).to_be_bytes());
+    }
+    // MAXv export0 = R4.zwxy, R4.zwxy. The attachment stores only the first two lanes.
+    let exec_end = (2u128 << 44) | (1 << 12) | 1;
+    let swizzle = 0xAAu128;
+    let pixel = [
+        words(exec_end),
+        words(export(4, 0) | (swizzle << 48) | (swizzle << 40)),
+    ]
+    .concat();
+    renderer
+        .draw(
+            &mut bus,
+            &Draw {
+                opcode: 0,
+                initiator: (1 << 16) | (SOURCE_AUTO << 6) | primitive::POINT_LIST,
+                payload: &[],
+                vertex_shader: &POSITION,
+                pixel_shader: &pixel,
+                vertex_hash: frey_gpu::renderer::shader_hash(&POSITION),
+                pixel_hash: frey_gpu::renderer::shader_hash(&pixel),
+            },
+        )
+        .unwrap();
+
+    let target = TargetKey {
+        base: 0,
+        pitch: WIDTH,
+        format: FORMAT,
+        samples: 1,
+    };
+    let read_target = |renderer: &mut VulkanRenderer| {
+        renderer.finish().unwrap();
+        let target = &renderer.targets[&target];
+        renderer
+            .context
+            .read_image(&target.image, target.layout)
+            .unwrap()
+    };
+    let read_pixel = |image: &[u8], x: u32, y: u32| {
+        let offset = ((y * WIDTH + x) * 8) as usize;
+        std::array::from_fn(|lane| {
+            let word = offset + lane * 4;
+            u32::from_le_bytes(image[word..word + 4].try_into().unwrap())
+        })
+    };
+    let point = read_target(&mut renderer);
+    let start = CENTER - SIZE / 2;
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let expected = [x, y].map(|index| ((index as f32 + 0.5) / SIZE as f32).to_bits());
+            assert_eq!(
+                read_pixel(&point, start + x, start + y),
+                expected,
+                "point ({x}, {y})"
+            );
+        }
+    }
+
+    // Same guest PS and PARAM_GEN register, now in the non-point variant. Overwrite
+    // the existing point so zero can only come from executing the new rectangle draw.
+    bus.registers.set(reg::FETCH_CONSTANTS, VERTEX_ADDRESS | 3);
+    bus.registers.set(reg::FETCH_CONSTANTS + 1, (6 << 2) | 2);
+    draw(&mut renderer, &mut bus, &POSITION, &pixel);
+    let rectangle = read_target(&mut renderer);
+    for y in start..start + SIZE {
+        for x in start..start + SIZE {
+            assert_eq!(read_pixel(&rectangle, x, y), [0, 0], "rectangle ({x}, {y})");
+        }
+    }
 }
 
 fn vertex_sample() -> Vec<u32> {
@@ -75,6 +271,21 @@ fn vertex_sample() -> Vec<u32> {
     program.extend_from_slice(&POSITION[6..12]);
     program.extend(words(sample(TEXTURE_SLOT)));
     program.extend(words(export(1, 0)));
+    program
+}
+
+fn vertex_memory_export(address_constant: u32, data_constant: u32) -> Vec<u32> {
+    // Replace the unused parameter allocation with ALLOC Memory. The position fetch and
+    // position allocation are unchanged. The final EXEC_END now runs three ALU instructions.
+    let allocation = (12u128 << 44) | (3 << 41);
+    let begin = (slot(&POSITION[..3]) & ((1 << 48) - 1)) | (allocation << 48);
+    let end = (slot(&POSITION[3..6]) & !(7 << 60)) | (3 << 60);
+    let export_constant = |source, destination| export(source, destination) & !(3 << 94);
+    let mut program = Vec::from(words(begin));
+    program.extend(words(end));
+    program.extend_from_slice(&POSITION[6..12]);
+    program.extend(words(export_constant(address_constant, 32))); // eA
+    program.extend(words(export_constant(data_constant, 33))); // eM0
     program
 }
 
@@ -235,6 +446,130 @@ fn assert_region(pixels: &[u8], first: u32, end: u32, expected: [u8; 4]) {
 }
 
 #[test]
+#[ignore = "requires a headless Vulkan device with FREY_MSAA=1"]
+fn pixel_history_reads_multisampled_color() {
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    let msaa_mode = 2;
+    if renderer.context.device.sample_count(msaa_mode) == 1 {
+        eprintln!("multisample pixel history requires FREY_MSAA=1 and hardware support");
+        return;
+    }
+    let mut bus = TextureBus::new([31, 79, 157, 229]);
+    bus.registers
+        .set(reg::RB_SURFACE_INFO, WIDTH | (msaa_mode << 16));
+    renderer.pixel_history_for_test = Some((WIDTH / 2, HEIGHT / 2, Some(renderer.frames)));
+    draw(&mut renderer, &mut bus, &POSITION, &pixel_sample());
+
+    let target = renderer.color_target(&mut bus).unwrap();
+    assert!(target.samples > 1);
+    assert_eq!(
+        renderer.pixel_history_last.get(&target).map(String::as_str),
+        Some("0.1216 0.3098 0.6157 0.8980 z -"),
+    );
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn pixel_history_retires_a_draw_with_memory_exports() {
+    const DESTINATION: u32 = 0x6000;
+    const ADDRESS_CONSTANT: u32 = 7;
+    const DATA_CONSTANT: u32 = 8;
+    const STREAM_BIAS: u32 = 0x4B00_0000;
+    let data = [0.25f32, -0.5, 1.25, -2.5].map(f32::to_bits);
+    let address = [
+        0x4000_0000 | (DESTINATION >> 2),
+        STREAM_BIAS,
+        STREAM_BIAS | (FORMAT_32_32_32_32_FLOAT_EXPORT << 8),
+        STREAM_BIAS,
+    ];
+    let mut bus = TextureBus::new([31, 79, 157, 229]);
+    for (constant, words) in [(ADDRESS_CONSTANT, address), (DATA_CONSTANT, data)] {
+        for (channel, word) in words.into_iter().enumerate() {
+            bus.registers
+                .set(reg::FLOAT_CONSTANTS + 4 * constant + channel as u32, word);
+        }
+    }
+    bus.registers.set(reg::RB_DEPTH_INFO, DEPTH_FLOAT | 64);
+    bus.registers
+        .set(reg::RB_DEPTHCONTROL, DEPTH_ENABLE | DEPTH_WRITE | 0x70);
+    let sentinel = [0xCD; 16];
+    let destination = DESTINATION as usize..DESTINATION as usize + sentinel.len();
+    bus.memory[destination.clone()].copy_from_slice(&sentinel);
+
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    renderer.pixel_history_for_test = Some((WIDTH / 2, HEIGHT / 2, Some(renderer.frames)));
+    let vertex = vertex_memory_export(ADDRESS_CONSTANT, DATA_CONSTANT);
+    draw(&mut renderer, &mut bus, &vertex, &pixel_sample());
+
+    // The diagnostic retired the draw's submission and read a real depth attachment.
+    let history = renderer.pixel_history_last.values().next().unwrap();
+    assert!(!history.ends_with(" z -"));
+    assert!(renderer.exports_pending.is_empty());
+    assert_eq!(renderer.exports_ready.len(), 1);
+    assert_eq!(bus.memory[destination.clone()], sentinel);
+
+    renderer.idle(&mut bus);
+    assert!(renderer.exports_ready.is_empty());
+    let expected = data
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    assert_eq!(bus.memory[destination], expected);
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn empty_sample_events_reuse_the_prefix_and_draws_keep_their_scale() {
+    let mut bus = TextureBus::new([31, 79, 157, 229]);
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    let pixel = pixel_sample();
+    let events = [0x6000, 0x6040, 0x6080, 0x60c0];
+    draw(&mut renderer, &mut bus, &POSITION, &pixel);
+    renderer.sample_count(&mut bus, events[0]);
+    renderer.sample_count(&mut bus, events[1]);
+    assert_eq!(renderer.slot.queries_ended, 0);
+    assert_eq!(renderer.slot.open_query_scale, None);
+
+    draw(&mut renderer, &mut bus, &POSITION, &pixel);
+    assert_eq!(renderer.slot.open_query_scale, Some(1));
+    bus.registers.set(reg::RB_SURFACE_INFO, WIDTH | (1 << 16));
+    renderer.sample_count(&mut bus, events[2]);
+    renderer.sample_count(&mut bus, events[3]);
+    assert_eq!(renderer.slot.query_scales, [1]);
+    assert_eq!(
+        renderer.slot.sample_events,
+        [
+            (events[0], 0, 0),
+            (events[1], 0, 0),
+            (events[2], 1, 0),
+            (events[3], 1, 0)
+        ]
+    );
+
+    renderer.finish().unwrap();
+    let writes = &renderer.sample_writes;
+    assert_eq!(writes.len(), events.len());
+    assert_eq!(&writes[..2], &[(events[0], 0, 0), (events[1], 0, 0)]);
+    assert!(writes[2].1 > 0);
+    assert_eq!(writes[2], (events[2], writes[3].1, 0));
+    assert_eq!(writes[3].0, events[3]);
+}
+
+#[test]
+fn blend_variants_ignore_only_masked_equations() {
+    let rgb = 0x405;
+    let alpha = 0x711;
+    let control = rgb | (alpha << 16);
+    assert_eq!(blend_control_for_mask(control, 0xF), control);
+    assert_eq!(blend_control_for_mask(control, 3), rgb | (1 << 16));
+    assert_eq!(blend_control_for_mask(control, 8), 1 | (alpha << 16));
+    assert_eq!(blend_control_for_mask(control, 0), 0);
+    assert_eq!(blend_control_for_mask(1 | (alpha << 16), 7), 0);
+    assert_eq!(blend_control_for_mask(rgb | (1 << 16), 8), 0);
+    assert_eq!(blend_control_for_mask(0, 8), 0);
+}
+
+#[test]
 fn exponent_adjust_is_signed_and_preserves_descriptor_constants() {
     for exponent in [-32, -1, 0, 1, 31] {
         let scale = 2f32.powi(exponent);
@@ -300,6 +635,135 @@ fn memory_texture_gain_scales_real_alpha_but_not_swizzle_zero_or_one() {
     assert_region(&target_pixels(&mut renderer), 0, HEIGHT, [64, 255, 0, 192]);
 }
 
+const MIP_COLORS: [[u8; 4]; 2] = [[16, 16, 16, 255], [240, 240, 240, 255]];
+
+fn patterned_mip_texture() -> TextureBus {
+    // Filtering adjacent columns generates mip 1 with only their mean.
+    let mut bus = TextureBus::new(MIP_COLORS[0]);
+    bus.texture(
+        TEXTURE_ADDRESS,
+        FORMAT_8_8_8_8,
+        [WIDTH, HEIGHT],
+        0,
+        IDENTITY,
+    );
+    let first = TEXTURE_ADDRESS as usize;
+    let end = first + (WIDTH * HEIGHT * 4) as usize;
+    for (texel, bytes) in bus.memory[first..end].chunks_exact_mut(4).enumerate() {
+        bytes.copy_from_slice(&MIP_COLORS[texel % 2]);
+    }
+    bus
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn texture_instruction_can_select_only_the_base_mip() {
+    let mut bus = patterned_mip_texture();
+    // SQ_TEX_4 makes the generated mip available. Both TEX instructions ask
+    // for explicit LOD 1; only the second overrides MIP_FILTER to base-only.
+    bus.registers
+        .set(reg::FETCH_CONSTANTS + TEXTURE_SLOT * 6 + 4, 1 << 6);
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    let bands = [(0, HEIGHT / 2, 3u128), (HEIGHT / 2, HEIGHT, 2u128)];
+    for (first, end, mip_filter) in bands {
+        bus.band(first, end);
+        let fetch = sample(TEXTURE_SLOT) | (mip_filter << (32 + 16)) | (16 << (64 + 2));
+        draw(
+            &mut renderer,
+            &mut bus,
+            &POSITION,
+            &pixel_sample_program(fetch),
+        );
+    }
+
+    let pixels = target_pixels(&mut renderer);
+    for (first, end, filter) in bands {
+        let expect_base = filter == 2;
+        for y in first..end {
+            for x in 0..WIDTH {
+                let at = ((y * WIDTH + x) * 4) as usize;
+                let pixel = &pixels[at..at + 4];
+                let matches = if expect_base {
+                    MIP_COLORS.iter().any(|color| pixel == color)
+                } else {
+                    pixel[..3].iter().all(|&c| (127..=129).contains(&c)) && pixel[3] == 255
+                };
+                assert!(
+                    matches,
+                    "pixel ({x},{y}) was {pixel:?}, base mip = {expect_base}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn guest_sampler_lod_bias_changes_pixels_at_implicit_and_explicit_lod() {
+    let mut bus = patterned_mip_texture();
+    // PARAM_GEN supplies R0 with fragment position. With unnormalized XY,
+    // one screen pixel spans one base texel, so implicit LOD starts at zero.
+    bus.registers
+        .set(frey_gpu::registers::SQ_PROGRAM_CNTL, PARAM_GEN);
+    let sampler_word4 = reg::FETCH_CONSTANTS + TEXTURE_SLOT * 6 + 4;
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    // Reuse each program while switching its sampler bias back and forth.
+    let lod_cases = [
+        (0, 0, false),
+        (0, 1, true),
+        (0, 0, false),
+        (0, 1, true),
+        (1, 0, true),
+        (1, -1, false),
+        (1, 0, true),
+        (1, -1, false),
+    ];
+    let band_height = HEIGHT / (2 * lod_cases.len() as u32);
+    let cases = [false, true].into_iter().flat_map(|implicit| {
+        lod_cases.map(|(instruction_lod, sampler_lod, coarse)| {
+            (implicit, instruction_lod, sampler_lod, coarse)
+        })
+    });
+    for (band, (implicit, instruction_lod, sampler_lod, _)) in cases.clone().enumerate() {
+        let mut fetch = sample(TEXTURE_SLOT);
+        if implicit {
+            fetch |= 1 << 25 | 1 << 28 | 1 << (32 + 28); // Unnormalized XY, USE_COMP_LOD.
+        }
+        // The instruction uses 4 fraction bits. The sampler constant uses
+        // 5 fraction bits and also selects the last mip level (1).
+        fetch |= (instruction_lod as u128 * 16) << (64 + 2);
+        let bias = ((sampler_lod * 32) as u32 & 0x3ff) << 12;
+        bus.registers.set(sampler_word4, (1 << 6) | bias);
+        let first = band as u32 * band_height;
+        bus.band(first, first + band_height);
+        draw(
+            &mut renderer,
+            &mut bus,
+            &POSITION,
+            &pixel_sample_program(fetch),
+        );
+    }
+    let pixels = target_pixels(&mut renderer);
+    for (band, (implicit, instruction_lod, sampler_lod, coarse)) in cases.enumerate() {
+        let first = band as u32 * band_height;
+        for y in first..first + band_height {
+            for x in 0..WIDTH {
+                let at = ((y * WIDTH + x) * 4) as usize;
+                let pixel = &pixels[at..at + 4];
+                let matches = if coarse {
+                    pixel[..3].iter().all(|&c| (127..=129).contains(&c)) && pixel[3] == 255
+                } else {
+                    MIP_COLORS.iter().any(|color| pixel == color)
+                };
+                assert!(
+                    matches,
+                    "pixel ({x},{y}) was {pixel:?}, implicit={implicit}, instruction LOD={instruction_lod}, sampler bias={sampler_lod}",
+                );
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires an available headless Vulkan device"]
 fn vertex_texture_fetch_reads_the_shared_runtime_gain_uniforms() {
@@ -313,6 +777,76 @@ fn vertex_texture_fetch_reads_the_shared_runtime_gain_uniforms() {
         &pixel_interpolant(),
     );
     assert_region(&target_pixels(&mut renderer), 0, HEIGHT, [64, 96, 128, 192]);
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn fixed_function_alpha_test_is_applied_only_to_draws_that_enable_it() {
+    let input = [31, 79, 157, 229];
+    let mut bus = TextureBus::new(input);
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    let pixel = pixel_sample();
+
+    bus.registers.set(RB_ALPHA_REF, 0.5f32.to_bits());
+    let less = (1 << 5) | ALPHA_TEST_ENABLE | 1;
+    bus.band(0, 4);
+    bus.registers.set(reg::RB_COLORCONTROL, less);
+    draw(&mut renderer, &mut bus, &POSITION, &pixel);
+    bus.band(4, 8);
+    bus.registers.set(reg::RB_COLORCONTROL, 1 << 5);
+    draw(&mut renderer, &mut bus, &POSITION, &pixel);
+    bus.band(8, 12);
+    bus.registers
+        .set(reg::RB_COLORCONTROL, less | ALPHA_FUNCTION_ALWAYS);
+    draw(&mut renderer, &mut bus, &POSITION, &pixel);
+    bus.band(12, HEIGHT);
+    bus.registers.set(reg::RB_COLORCONTROL, less);
+    draw(&mut renderer, &mut bus, &POSITION, &pixel);
+
+    let pixels = target_pixels(&mut renderer);
+    assert_region(&pixels, 0, 4, [0; 4]);
+    assert_region(&pixels, 4, 12, input);
+    assert_region(&pixels, 12, HEIGHT, [0; 4]);
+}
+
+/// A matching resolve copies every channel unchanged and the output can be sampled immediately.
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn matching_colour_resolve_preserves_bytes_for_texture_reads() {
+    use frey_gpu::texture::FORMAT_8_8_8_8;
+
+    let input = [31, 79, 157, 229];
+    let mut bus = TextureBus::new(input);
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    let pixel = pixel_sample();
+    draw(&mut renderer, &mut bus, &POSITION, &pixel);
+    for (register, value) in [
+        (reg::RB_MODECONTROL, MODE_COPY),
+        (reg::RB_COPY_CONTROL, 1 << 20),
+        (reg::RB_COPY_DEST_BASE, RESOLVE_ADDRESS),
+        (reg::RB_COPY_DEST_PITCH, WIDTH | (HEIGHT << 16)),
+        (reg::RB_COPY_DEST_INFO, FORMAT_8_8_8_8 << 7),
+    ] {
+        bus.registers.set(register, value);
+    }
+    draw(&mut renderer, &mut bus, &POSITION, &[]);
+    if env_once!("FREY_NO_COPY_IMAGE").is_none() {
+        assert_eq!(renderer.transfer_copies, 1);
+    }
+    // Repeat a resolve to the existing image. One completed write publishes one version.
+    let previous = renderer.resolved[&RESOLVE_ADDRESS].version;
+    draw(&mut renderer, &mut bus, &POSITION, &[]);
+    assert_eq!(renderer.resolved[&RESOLVE_ADDRESS].version, previous + 1);
+    bus.registers.set(reg::RB_MODECONTROL, 4);
+    bus.texture(
+        RESOLVE_ADDRESS,
+        FORMAT_8_8_8_8,
+        [WIDTH, HEIGHT],
+        0,
+        IDENTITY,
+    );
+    draw(&mut renderer, &mut bus, &POSITION, &pixel);
+    assert_region(&target_pixels(&mut renderer), 0, HEIGHT, input);
 }
 
 /// The existing resolve scales RGB only. Alpha is zero in this fixture so no assumption

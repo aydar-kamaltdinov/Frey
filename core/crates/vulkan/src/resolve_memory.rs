@@ -29,6 +29,7 @@ use frey_gpu::tiling::TILE;
 /// ones pair rows of tiles (2 bytes: 64 rows, 1 byte: 128) (`frey_gpu::tiling::tiled_offset`;
 /// checked by a test below)
 const ROW_BLOCK_MIN_BYTES: u32 = 4;
+const WATCH_PAGE_BYTES: u32 = 4096;
 
 /// Where an output (or a texture) lies in memory
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +81,53 @@ impl Layout {
             self.base
                 .wrapping_add(self.height.div_ceil(self.block_rows()) * block),
         )
+    }
+
+    /// Upper bound of the actual texel writes, excluding untouched padding at the end.
+    /// For narrow elements the last occupied byte can fall short of the last interleaved
+    /// row block. For each coordinate's position within a tile, the tiled byte address
+    /// increases with the tile index, so only the last 32 columns and rows can reach it.
+    pub fn write_end(&self) -> u32 {
+        if self.height == 0
+            || self.height.is_multiple_of(self.block_rows())
+            || self.texel_bytes >= ROW_BLOCK_MIN_BYTES
+        {
+            return self.bytes().1;
+        }
+        let width = self.pitch.next_multiple_of(TILE);
+        let mut end = 0;
+        for y in self.height.saturating_sub(TILE)..self.height {
+            for x in width.saturating_sub(TILE)..width {
+                let element = frey_gpu::tiling::tiled_offset(x, y, width, self.texel_bytes);
+                end = end.max((element + 1) * self.texel_bytes);
+            }
+        }
+        self.base.wrapping_add(end)
+    }
+
+    /// End of the guest-memory watch for a nonempty copy into this layout.
+    /// Tiled destinations are page-aligned; the bus tracks writes at page granularity.
+    pub fn copied_watch_end(
+        &self,
+        [x, y]: [u32; 2],
+        [width, height]: [u32; 2],
+        tiled: bool,
+    ) -> u32 {
+        let (last_x, last_y) = (x + width - 1, y + height - 1);
+        if !tiled {
+            return self.base + (last_y * self.pitch + last_x + 1) * self.texel_bytes;
+        }
+        let tile_y = last_y / TILE * TILE;
+        // For 1, 2 and 4-byte texels the last tile determines the page. For wider
+        // texels a tile spans several pages. Within it, the low four Y bits choose
+        // the highest page touched; Y bit 4 interleaves texels within those pages.
+        let page_y = if self.texel_bytes > 4 && y < tile_y + 16 && last_y >= tile_y + 16 {
+            tile_y + 15
+        } else {
+            last_y
+        };
+        let last = frey_gpu::tiling::tiled_offset(last_x, page_y, self.pitch, self.texel_bytes);
+        self.base + (last * self.texel_bytes + 1).next_multiple_of(WATCH_PAGE_BYTES)
     }
 
     /// `range` of the row line widened to the whole blocks of memory it lies in
@@ -192,18 +240,21 @@ pub(crate) fn overlap(a: (u32, u32), b: (u32, u32)) -> Option<(u32, u32)> {
 pub(crate) fn stale_after(
     writer: &Layout,
     written: (u32, u32),
+    writer_end: u32,
     other: &Layout,
 ) -> Option<(u32, u32)> {
     if writer.same_rows(other) {
         return overlap(other.line(), written);
     }
-    let common = overlap(other.bytes(), writer.blocks(written))?;
+    let (first, end) = writer.blocks(written);
+    let common = overlap(other.bytes(), (first, end.min(writer_end)))?;
     overlap(other.line(), other.blocks(common))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use frey_gpu::bus::GpuBus;
 
     fn layout(base: u32, pitch: u32, height: u32) -> Layout {
         Layout {
@@ -212,6 +263,98 @@ mod tests {
             height,
             texel_bytes: 4,
         }
+    }
+
+    #[test]
+    fn narrow_resolve_padding_does_not_invalidate_the_following_depth_map() {
+        let writer = Layout {
+            base: 0x1000,
+            pitch: 1120,
+            height: 720,
+            texel_bytes: 1,
+        };
+        let depth = layout(writer.base + 0xCA000, 1024, 1024);
+        let written = writer.line();
+        assert_eq!(
+            stale_after(&writer, written, writer.bytes().1, &depth),
+            Some(depth.rows(0, 32))
+        );
+        let last = (0..writer.height)
+            .flat_map(|y| (0..writer.pitch).map(move |x| (x, y)))
+            .map(|(x, y)| frey_gpu::tiling::tiled_offset(x, y, writer.pitch, 1))
+            .max()
+            .unwrap();
+        assert_eq!(writer.write_end(), writer.base + last + 1);
+        assert!(writer.write_end() <= depth.base);
+        assert_eq!(
+            stale_after(&writer, written, writer.write_end(), &depth),
+            None
+        );
+
+        let overlapping = layout(writer.write_end() - 4096, 1024, 32);
+        assert_eq!(
+            stale_after(&writer, written, writer.write_end(), &overlapping),
+            Some(overlapping.line())
+        );
+    }
+
+    #[test]
+    fn tiled_watch_ends_on_the_last_page_with_a_copied_texel() {
+        for texel_bytes in [1, 2, 4, 8, 16] {
+            for (pitch, origin, size) in [
+                (8, [0, 0], [8, 64]),
+                (45, [1, 2], [35, 86]),
+                (96, [32, 13], [64, 8]),
+                (96, [31, 33], [17, 20]),
+                (96, [48, 50], [34, 8]),
+                (1120, [0, 0], [1120, 720]),
+            ] {
+                let [x, y] = origin;
+                let [width, height] = size;
+                let output = Layout {
+                    base: 0x1000,
+                    pitch,
+                    height: y + height,
+                    texel_bytes,
+                };
+                let last = (y..y + height)
+                    .flat_map(|y| (x..x + width).map(move |x| (x, y)))
+                    .map(|(x, y)| frey_gpu::tiling::tiled_offset(x, y, pitch, texel_bytes))
+                    .max()
+                    .unwrap();
+                assert_eq!(
+                    output.copied_watch_end(origin, size, true),
+                    output.base + (last * texel_bytes + 1).next_multiple_of(WATCH_PAGE_BYTES)
+                );
+                assert_eq!(
+                    output.copied_watch_end(origin, size, false),
+                    output.base + ((y + height - 1) * pitch + x + width) * texel_bytes
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_cpu_write_in_the_tiled_tail_invalidates_the_resolve() {
+        let output = layout(0x1000, 8, 64);
+        let bytes = output.copied_watch_end([0, 0], [8, 64], true) - output.base;
+        let last = output.base + frey_gpu::tiling::tiled_offset(7, 63, 8, 4) * 4;
+        let compact_bytes = output.pitch * output.height * output.texel_bytes;
+        assert!(last >= output.base + compact_bytes.next_multiple_of(WATCH_PAGE_BYTES));
+        let mut bus = frey_gpu::replay::ReplayBus::default();
+        bus.watch_for_textures(output.base, bytes);
+        let version = bus.range_version(output.base, bytes);
+        let epoch = bus.texture_epoch();
+        bus.write_physical(last, 1);
+        let tail_version = bus.range_version(output.base, bytes);
+        let tail_epoch = bus.texture_epoch();
+        assert_ne!(tail_version, version);
+        assert_ne!(tail_epoch, epoch);
+        assert_eq!(bus.range_version(output.base, compact_bytes), version);
+
+        bus.write_physical(output.base + bytes, 2);
+        assert_eq!(bus.range_version(output.base, bytes), tail_version);
+        assert_eq!(bus.texture_epoch(), tail_epoch);
     }
 
     #[test]
@@ -313,7 +456,7 @@ mod tests {
         let later = layout(0x0677_9000, 1056, 672);
         let written = later.rows(0, 152);
         assert_eq!(
-            stale_after(&later, written, &earlier),
+            stale_after(&later, written, later.write_end(), &earlier),
             Some(earlier.rows(0, 152))
         );
     }
@@ -323,7 +466,7 @@ mod tests {
         let output = layout(0x1000_0000, 1056, 600);
         // A 1024-wide surface 3 rows of `output` on, writing its rows 0-9
         let other = layout(0x1000_0000 + 3 * output.row(), 1024, 64);
-        let stale = stale_after(&other, other.rows(0, 10), &output).unwrap();
+        let stale = stale_after(&other, other.rows(0, 10), other.write_end(), &output).unwrap();
         // Its first block lies in output's first two blocks
         assert_eq!(stale, output.rows(0, 64));
         // Far away: nothing
@@ -331,6 +474,7 @@ mod tests {
             stale_after(
                 &layout(0x2000_0000, 1024, 64),
                 (0x2000_0000, 0x2000_1000),
+                0x2000_1000,
                 &output
             ),
             None

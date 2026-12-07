@@ -97,10 +97,11 @@ pub(crate) struct Extents {
 impl Extents {
     pub(crate) fn new(context: &crate::context::Context) -> Result<Self, vk::Result> {
         let usage = vk::BufferUsageFlags::TRANSFORM_FEEDBACK_BUFFER_EXT;
-        let positions = context.readback_buffer(POSITION_BYTES, usage)?;
-        let counters = context.readback_buffer(
+        let positions = context.buffer(POSITION_BYTES, usage, true)?;
+        let counters = context.buffer(
             u64::from(CAPTURES) * COUNTER_BYTES,
             vk::BufferUsageFlags::TRANSFORM_FEEDBACK_COUNTER_BUFFER_EXT,
+            true,
         )?;
         Ok(Self {
             positions,

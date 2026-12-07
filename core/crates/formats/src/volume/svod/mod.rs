@@ -7,6 +7,10 @@
 //! `[master hash] ([hash] [0xCC data blocks]) × 0xCB`. We skip the hash blocks (integrity is the
 //! dumping tool's concern, not the emulator's) and expose the data blocks as one contiguous
 //! storage, on top of which the ordinary GDFX reader runs.
+//!
+//! Layout source: this module's `constants` (Free60 notes and the project's own dump checks).
+//! Reads join consecutive data blocks within a group; a read never includes a hash block or
+//! crosses into another data file. The logical range is checked before any backing read.
 
 pub mod constants;
 
@@ -72,7 +76,11 @@ impl ReadAt for SvodStorage {
         while done < buffer.len() {
             let position = offset + done as u64;
             let within = position % BLOCK_SIZE;
-            let chunk = ((BLOCK_SIZE - within) as usize).min(buffer.len() - done);
+            // All data blocks of one group are physically consecutive. Stop at its next
+            // hash table (also the end of the file for the final group), not every 4 KiB.
+            let group_bytes = DATA_BLOCKS_PER_GROUP * BLOCK_SIZE;
+            let contiguous = group_bytes - position % group_bytes;
+            let chunk = contiguous.min((buffer.len() - done) as u64) as usize;
             let (file, physical) = Self::locate(position / BLOCK_SIZE);
             let storage = self
                 .files
@@ -139,6 +147,121 @@ mod tests {
         let at = (DATA_BLOCKS_PER_GROUP - 1) * BLOCK_SIZE + 0xFFE;
         let bytes = storage.read_vec(at, 4).unwrap();
         assert_eq!(bytes, logical[at as usize..at as usize + 4]);
+    }
+
+    struct RecordingStorage {
+        inner: MemoryStorage,
+        reads: std::sync::Mutex<Vec<(u64, usize)>>,
+    }
+
+    impl RecordingStorage {
+        fn new(data: Vec<u8>) -> Self {
+            Self {
+                inner: MemoryStorage::new(data),
+                reads: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ReadAt for RecordingStorage {
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+
+        fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<()> {
+            self.reads.lock().unwrap().push((offset, buffer.len()));
+            self.inner.read_at(offset, buffer)
+        }
+    }
+
+    #[test]
+    fn consecutive_blocks_use_one_backing_read() {
+        let logical: Vec<u8> = (0..DATA_BLOCKS_PER_GROUP * BLOCK_SIZE)
+            .map(|i| (i / BLOCK_SIZE) as u8)
+            .collect();
+        let file = Arc::new(RecordingStorage::new(data_file(&logical)));
+        let storage = SvodStorage::new(vec![file.clone()], DATA_BLOCKS_PER_GROUP).unwrap();
+        let offset = 13;
+        let length = 64 * BLOCK_SIZE as usize;
+        assert_eq!(
+            storage.read_vec(offset, length).unwrap(),
+            logical[offset as usize..offset as usize + length]
+        );
+        assert_eq!(
+            *file.reads.lock().unwrap(),
+            [(2 * BLOCK_SIZE + offset, length)]
+        );
+    }
+
+    #[test]
+    fn large_reads_stop_at_each_hash_table() {
+        let group_bytes = DATA_BLOCKS_PER_GROUP * BLOCK_SIZE;
+        let logical: Vec<u8> = (0..3 * group_bytes)
+            .map(|i| (i / BLOCK_SIZE) as u8)
+            .collect();
+        let file = Arc::new(RecordingStorage::new(data_file(&logical)));
+        let storage = SvodStorage::new(vec![file.clone()], 3 * DATA_BLOCKS_PER_GROUP).unwrap();
+        let offset = group_bytes - 17;
+        let length = group_bytes as usize + 34;
+        assert_eq!(
+            storage.read_vec(offset, length).unwrap(),
+            logical[offset as usize..offset as usize + length]
+        );
+        assert_eq!(
+            *file.reads.lock().unwrap(),
+            [
+                (2 * BLOCK_SIZE + offset, 17),
+                (2 * BLOCK_SIZE + GROUP_SIZE, group_bytes as usize),
+                (2 * BLOCK_SIZE + 2 * GROUP_SIZE, 17),
+            ]
+        );
+    }
+
+    /// A sparse data file: only the tail/head of two files is needed to test their boundary.
+    struct FilledStorage {
+        value: u8,
+        reads: std::sync::Mutex<Vec<(u64, usize)>>,
+    }
+
+    impl ReadAt for FilledStorage {
+        fn len(&self) -> u64 {
+            MASTER_HASH_BLOCKS * BLOCK_SIZE + GROUPS_PER_FILE * GROUP_SIZE
+        }
+
+        fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<()> {
+            check_range(offset, buffer.len(), self.len())?;
+            self.reads.lock().unwrap().push((offset, buffer.len()));
+            buffer.fill(self.value);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn reads_split_at_data_file_boundaries_and_respect_logical_eof() {
+        let first = Arc::new(FilledStorage {
+            value: b'A',
+            reads: std::sync::Mutex::new(Vec::new()),
+        });
+        let second = Arc::new(FilledStorage {
+            value: b'B',
+            reads: std::sync::Mutex::new(Vec::new()),
+        });
+        let storage = SvodStorage::new(
+            vec![first.clone(), second.clone()],
+            DATA_BLOCKS_PER_FILE + 1,
+        )
+        .unwrap();
+        let offset = DATA_BLOCKS_PER_FILE * BLOCK_SIZE - 7;
+        assert_eq!(storage.read_vec(offset, 16).unwrap(), b"AAAAAAABBBBBBBBB");
+        assert_eq!(*first.reads.lock().unwrap(), [(first.len() - 7, 7)]);
+        assert_eq!(*second.reads.lock().unwrap(), [(2 * BLOCK_SIZE, 9)]);
+
+        // EOF is the descriptor's size, even when the backing file contains more bytes.
+        assert!(storage.read_vec(storage.len() - 1, 2).is_err());
+        assert!(storage.read_vec(u64::MAX, 1).is_err());
+        assert!(storage.read_vec(storage.len(), 0).unwrap().is_empty());
+        assert_eq!(first.reads.lock().unwrap().len(), 1);
+        assert_eq!(second.reads.lock().unwrap().len(), 1);
     }
 
     #[test]

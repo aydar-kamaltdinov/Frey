@@ -54,9 +54,8 @@ pub struct Device {
     pub memory_properties: vk::PhysicalDeviceMemoryProperties,
     /// The device's name, for logs.
     pub name: String,
-    /// Mesa Turnip (`VK_DRIVER_ID_MESA_TURNIP`). Image copies stay draws on other drivers:
-    /// the proprietary Adreno driver mapped fresh GPU memory for every `vkCmdCopyImage`.
-    pub turnip: bool,
+    /// Which driver this is (driver-specific costs, e.g. `transfer_copy`)
+    pub driver_id: vk::DriverId,
     /// What a saved pipeline cache must match (`pipeline_cache`): the driver's cache UUID
     /// and version, the vendor and device
     pub pipeline_cache_uuid: [u8; 16],
@@ -71,16 +70,15 @@ pub struct Device {
     pub precise_occlusion: bool,
     /// Depth clamping instead of clipping (draws with Xenos clipping disabled)
     pub depth_clamp: bool,
-    /// Clip distances in vertex shaders: depth clipped before polygon offset, as on Xenos
-    /// (`shader::UNBIASED_Z_CLIP`)
+    /// Vertex clip distances for draws that clip depth before polygon offset.
     pub clip_distance: bool,
     /// The largest anisotropy of a sampler (the device's limit), 0 without the feature
     pub max_anisotropy: f32,
     /// The largest absolute LOD bias of a sampler (the device's limit)
     pub max_lod_bias: f32,
-    /// Tessellation shaders (the device's feature; env FREY_HW_TESSELLATION=0 off): quad
-    /// patches tessellated by the GPU's tessellator (`tessellation`) instead of grid index
-    /// lists made on the CPU
+    /// Move the sampler LOD bias into the sampling operation when unavailable natively.
+    pub(crate) sampler_lod_bias_in_shader: Option<f32>,
+    /// Hardware tessellation enabled for comparisons (`FREY_HW_TESSELLATION=1`).
     pub tessellation: bool,
     /// Graphics pipeline libraries with fast linking are on (`pipeline_library`)
     pub pipeline_library: bool,
@@ -219,8 +217,7 @@ impl Device {
                 physical,
                 &mut vk::PhysicalDeviceProperties2::default().push_next(&mut driver_props),
             );
-            let turnip = driver_props.driver_id == vk::DriverId::MESA_TURNIP;
-            eprintln!("driver id: {:?} (turnip={turnip})", driver_props.driver_id);
+            eprintln!("driver id: {:?}", driver_props.driver_id);
             let device_extensions = instance.enumerate_device_extension_properties(physical)?;
             // Capabilities worth knowing for later work, logged once
             eprintln!(
@@ -256,10 +253,27 @@ impl Device {
                 has_extension(&device_extensions, c"VK_KHR_present_wait"),
             );
             let mut device_extension_names: Vec<*const c_char> = Vec::new();
-            // A portability driver must have its subset enabled
-            if has_extension(&device_extensions, PORTABILITY_SUBSET) {
+            // Portability devices opt into these otherwise-core features explicitly.
+            let portability_subset = has_extension(&device_extensions, PORTABILITY_SUBSET);
+            let mut portability_features =
+                vk::PhysicalDevicePortabilitySubsetFeaturesKHR::default();
+            if portability_subset {
                 device_extension_names.push(PORTABILITY_SUBSET.as_ptr());
+                let mut queried = vk::PhysicalDevicePortabilitySubsetFeaturesKHR::default();
+                let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut queried);
+                instance.get_physical_device_features2(physical, &mut features);
+                let swizzle = queried.image_view_format_swizzle == vk::TRUE;
+                let lod_bias = queried.sampler_mip_lod_bias == vk::TRUE;
+                portability_features = portability_features
+                    .image_view_format_swizzle(swizzle)
+                    .sampler_mip_lod_bias(lod_bias);
+                eprintln!(
+                    "Vulkan portability features: image view swizzle={swizzle}, sampler LOD bias={lod_bias}"
+                );
             }
+            let sampler_lod_bias_in_shader = (portability_subset
+                && portability_features.sampler_mip_lod_bias == vk::FALSE)
+                .then_some(properties.limits.max_sampler_lod_bias);
             // Graphics pipeline libraries with fast linking (Turnip; Qualcomm's driver has none):
             // each shader compiles on its own when it comes and draws link pairs in a moment
             // (`pipeline_library`). Off with FREY_NO_PIPELINE_LIBRARY=1
@@ -306,10 +320,18 @@ impl Device {
                 let mut eds3 = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
                 let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut eds3);
                 instance.get_physical_device_features2(physical, &mut features2);
+                let blend_enable = eds3.extended_dynamic_state3_color_blend_enable == vk::TRUE;
+                let blend_equation = eds3.extended_dynamic_state3_color_blend_equation == vk::TRUE;
+                let write_mask = eds3.extended_dynamic_state3_color_write_mask == vk::TRUE;
+                if std::env::var("FREY_PIPELINE_TRACE").is_ok_and(|value| value == "1") {
+                    eprintln!(
+                        "pipeline trace EDS3 features blend_enable={blend_enable} blend_equation={blend_equation} color_write_mask={write_mask}",
+                    );
+                }
                 let blend = std::env::var_os("FREY_NO_DYNAMIC_BLEND").is_none()
-                    && eds3.extended_dynamic_state3_color_blend_enable == vk::TRUE
-                    && eds3.extended_dynamic_state3_color_blend_equation == vk::TRUE
-                    && eds3.extended_dynamic_state3_color_write_mask == vk::TRUE;
+                    && blend_enable
+                    && blend_equation
+                    && write_mask;
                 let alpha_to_coverage =
                     eds3.extended_dynamic_state3_alpha_to_coverage_enable == vk::TRUE;
                 let depth_clamp = supported.depth_clamp != 0
@@ -535,18 +557,20 @@ impl Device {
             let mut vulkan13 = vk::PhysicalDeviceVulkan13Features::default()
                 .dynamic_rendering(true)
                 .synchronization2(true);
-            // On wherever the driver has tessellation shaders (checked here, at start);
-            // FREY_HW_TESSELLATION=0 keeps the CPU's grid index lists
-            let tessellation_off = std::env::var("FREY_HW_TESSELLATION").as_deref() == Ok("0");
-            let tessellation = !tessellation_off && supported.tessellation_shader != 0;
+            // Quad patches use explicit grid indices. Vulkan's hardware subdivision and
+            // primitive order are implementation-dependent even with equal tessellation levels.
+            let hardware_tessellation_requested =
+                std::env::var("FREY_HW_TESSELLATION").as_deref() == Ok("1");
+            let tessellation =
+                hardware_tessellation_requested && supported.tessellation_shader != 0;
             eprintln!(
                 "hardware tessellation: {}",
                 if tessellation {
                     "on"
-                } else if tessellation_off {
-                    "off (FREY_HW_TESSELLATION=0)"
-                } else {
+                } else if supported.tessellation_shader == 0 {
                     "off (not supported)"
+                } else {
+                    "off (using grid indices)"
                 }
             );
             // Pixel shader stores: probes (debugging) write their logs with them
@@ -561,8 +585,9 @@ impl Device {
                 .independent_blend(supported.independent_blend != 0)
                 // Sample counts of ZPASS_DONE queries (HDR exposure measures brightness so)
                 .occlusion_query_precise(supported.occlusion_query_precise != 0)
+                .large_points(supported.large_points != 0)
                 .depth_clamp(supported.depth_clamp != 0)
-                // Depth clipped before polygon offset (`shader::UNBIASED_Z_CLIP`)
+                // Clip the original vertex depth on draws with polygon offset.
                 .shader_clip_distance(supported.shader_clip_distance != 0)
                 // Anisotropic filtering where the title's samplers ask for it (SQ_TEX_3)
                 .sampler_anisotropy(supported.sampler_anisotropy != 0)
@@ -597,6 +622,9 @@ impl Device {
                 .enabled_extension_names(&device_extension_names)
                 .enabled_features(&features)
                 .push_next(&mut vulkan13);
+            if portability_subset {
+                device_info = device_info.push_next(&mut portability_features);
+            }
             if pipeline_library {
                 device_info = device_info.push_next(&mut library_features);
             }
@@ -668,7 +696,7 @@ impl Device {
                 queue_family,
                 memory_properties,
                 name,
-                turnip,
+                driver_id: driver_props.driver_id,
                 pipeline_cache_uuid: properties.pipeline_cache_uuid,
                 driver_version: properties.driver_version,
                 vendor_id: properties.vendor_id,
@@ -680,6 +708,7 @@ impl Device {
                 clip_distance,
                 max_anisotropy,
                 max_lod_bias: properties.limits.max_sampler_lod_bias,
+                sampler_lod_bias_in_shader,
                 tessellation,
                 quad_operations,
                 pipeline_library,

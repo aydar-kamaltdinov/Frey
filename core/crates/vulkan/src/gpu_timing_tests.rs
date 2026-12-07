@@ -5,6 +5,7 @@
 //! their existing fences. No title data or shaders are needed: color clears exercise
 //! GPU work and exact readback while in-flight slots and their query pools recycle.
 
+use super::submission::SUBMISSION_SLOTS;
 use super::*;
 
 #[derive(Default)]
@@ -48,7 +49,7 @@ fn timestamp_intervals_complete_after_existing_fences_and_slot_reuse() {
     let mut bus = ClearBus::default();
     let mut slots = std::collections::HashSet::new();
     let mut reused = false;
-    for index in 0..FRAMES_IN_FLIGHT * 2 + 1 {
+    for index in 0..SUBMISSION_SLOTS * 2 + 1 {
         reused |= !slots.insert(renderer.slot.command_pool);
         let clear = if index % 2 == 0 {
             0xFF12_3456
@@ -59,9 +60,12 @@ fn timestamp_intervals_complete_after_existing_fences_and_slot_reuse() {
         renderer
             .clear_rect(&mut bus, target, rect, true, false)
             .unwrap();
+        if index % 2 == 0 {
+            renderer.rec.early_commands(|_, _| {});
+        }
         renderer.flush().unwrap();
     }
-    assert_eq!(slots.len(), FRAMES_IN_FLIGHT);
+    assert_eq!(slots.len(), SUBMISSION_SLOTS);
     assert!(
         reused,
         "the query pools must be reset and written a second time"
@@ -69,7 +73,7 @@ fn timestamp_intervals_complete_after_existing_fences_and_slot_reuse() {
     renderer.finish().unwrap();
     let (count, total_ns, longest_ns, unavailable, failed) = renderer.gpu_timing.completed();
     assert_eq!(count, renderer.submissions);
-    assert!(count > FRAMES_IN_FLIGHT as u64);
+    assert!(count > SUBMISSION_SLOTS as u64);
     assert!(total_ns.is_finite() && total_ns > 0.0);
     assert!(longest_ns.is_finite() && longest_ns > 0.0 && longest_ns <= total_ns);
     assert_eq!((unavailable, failed), (0, 0));
@@ -90,8 +94,10 @@ fn timestamp_intervals_complete_after_existing_fences_and_slot_reuse() {
     }
     eprintln!(
         "{}",
-        renderer
-            .gpu_timing
-            .report(&renderer.context.device, renderer.in_flight.len())
+        renderer.gpu_timing.report(
+            &renderer.context.device,
+            renderer.in_flight.len(),
+            renderer.frames
+        )
     );
 }

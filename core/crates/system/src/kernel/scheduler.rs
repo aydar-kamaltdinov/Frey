@@ -110,6 +110,99 @@ pub struct WakeHold {
     pub until: u64,
 }
 
+/// Why the scheduler checked waits. A check after a kernel call may also find a timer
+/// or a signal written by a different thread. Only a matching file event ties it to I/O.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum WakeCheck {
+    Scheduler,
+    GuestCall {
+        thread: u32,
+        site: u32,
+        caller: u32,
+        event: Option<u32>,
+    },
+    FileCompletion {
+        thread: u32,
+        site: u32,
+        caller: u32,
+        event: Option<u32>,
+    },
+}
+
+impl WakeCheck {
+    fn describe(self, selected: Option<u32>) -> String {
+        match self {
+            Self::Scheduler => "scheduler pass".into(),
+            Self::GuestCall {
+                thread,
+                site,
+                caller,
+                event,
+            } => {
+                if selected.is_some() && selected == event {
+                    format!("matching event set by guest thread {thread} call {site:08X} (caller {caller:08X})")
+                } else {
+                    format!(
+                        "check after guest thread {thread} call {site:08X} (caller {caller:08X})"
+                    )
+                }
+            }
+            Self::FileCompletion {
+                thread,
+                site,
+                caller,
+                event,
+            } => {
+                let kind = if selected.is_some() && selected == event {
+                    "matching file completion by"
+                } else {
+                    "check after file completion by"
+                };
+                format!("{kind} guest thread {thread} call {site:08X} (caller {caller:08X})")
+            }
+        }
+    }
+}
+
+/// The existing freeze journal records guest waits in this interval, excluding idle waits.
+const JOURNAL_WAIT_TICKS: std::ops::Range<u64> = 500_000..20_000_000;
+
+fn describe_wait(
+    memory: &mut GuestMemory,
+    wait: &Wait,
+    since: u64,
+    result: u32,
+    check: WakeCheck,
+) -> String {
+    let selected = if wait.kind == WaitKind::Any && result != status::TIMEOUT {
+        wait.objects.get(result as usize).copied()
+    } else {
+        None
+    };
+    let outcome = if let Some(object) = selected {
+        match objects::object_type(memory, object) {
+            Ok(kind) => format!("{kind:?} {object:08X} (index {result})"),
+            Err(_) => format!("object {object:08X} (index {result})"),
+        }
+    } else if result == status::TIMEOUT {
+        "deadline expired".into()
+    } else if wait.kind == WaitKind::Delay {
+        "delay elapsed".into()
+    } else {
+        format!("all {} objects signaled", wait.objects.len())
+    };
+    let deadline = wait.deadline.map_or_else(
+        || "no deadline".into(),
+        |end| {
+            format!(
+                "deadline {:.1} ms from entry",
+                end.saturating_sub(since) as f64 / 10_000.0
+            )
+        },
+    );
+    format!("{outcome}, {deadline}, {}", check.describe(selected))
+}
+
 /// How long at most a woken thread waits for its waker's quantum to end: 1 ms
 pub const WAKE_HOLD_TICKS: u64 = 10_000;
 
@@ -322,15 +415,16 @@ impl Scheduler {
 
     /// Wakes every waiting thread whose wait is now satisfied; the result goes to its r3.
     pub fn wake(&mut self, memory: &mut GuestMemory, now: u64) -> Result<(), MemoryFault> {
-        self.wake_held(memory, now, None)
+        self.wake_held(memory, now, None, WakeCheck::Scheduler)
     }
 
     /// [`Scheduler::wake`]; threads it readies wait for `hold` (`WakeHold`) when given
-    pub fn wake_held(
+    pub(crate) fn wake_held(
         &mut self,
         memory: &mut GuestMemory,
         now: u64,
         hold: Option<WakeHold>,
+        check: WakeCheck,
     ) -> Result<(), MemoryFault> {
         let contended = self.contended.clone();
         for (index, thread) in self.threads.iter_mut().enumerate() {
@@ -347,21 +441,18 @@ impl Scheduler {
             if let Some(result) =
                 evaluate_marking(memory, wait, thread.block.kthread, now, &contended)?
             {
-                thread.state.gpr[3] = result as u64;
-                thread.status = ThreadStatus::Ready;
-                thread.held_for = hold.filter(|hold| hold.waker != index);
                 if let Some((since, call, caller)) = thread.waiting_since.take() {
                     let entry = self
                         .wait_profile
                         .entry((thread.block.id, call, caller))
                         .or_default();
                     let ticks = now.saturating_sub(since);
-                    // The freeze journal: guest waits of 50 ms to 2 s (longer: idle threads)
-                    if (500_000..20_000_000).contains(&ticks) {
+                    if JOURNAL_WAIT_TICKS.contains(&ticks) {
                         let end = frey_gpu::freeze_journal::seconds();
                         let id = thread.block.id;
                         frey_gpu::freeze_journal::note(end - ticks as f64 / 1e7, end, || {
-                            format!("guest thread {id} waited at {call:08X} (caller {caller:08X}), status {result:X}")
+                            let details = describe_wait(memory, wait, since, result, check);
+                            format!("guest thread {id} waited at {call:08X} (caller {caller:08X}), status {result:X}, {details}")
                         });
                     }
                     if (LONG_WAIT_TICKS..LONG_WAIT_TICKS_MAX).contains(&ticks) {
@@ -389,6 +480,9 @@ impl Scheduler {
                         entry.late_over_10ms += u64::from(late > 100_000);
                     }
                 }
+                thread.state.gpr[3] = result as u64;
+                thread.status = ThreadStatus::Ready;
+                thread.held_for = hold.filter(|hold| hold.waker != index);
             }
         }
         // The waits left: their objects stay marked, the rest are free for fast calls again
@@ -460,11 +554,28 @@ impl Scheduler {
             .is_some_and(|hold| now < hold.until && self.threads[hold.waker].quanta == hold.quanta)
     }
 
-    /// When the earliest hold of a ready thread runs out (`WakeHold`)
-    pub fn earliest_hold_end(&self, now: u64) -> Option<u64> {
+    /// When the earliest hold of a ready thread on `worker` runs out (`WakeHold`)
+    pub fn earliest_hold_end_for(&self, worker: usize, workers: usize, now: u64) -> Option<u64> {
         (0..self.threads.len())
-            .filter(|&index| self.threads[index].runnable() && self.held(index, now))
+            .filter(|&index| {
+                let thread = &self.threads[index];
+                thread.runnable() && thread.runs_on(worker, workers) && self.held(index, now)
+            })
             .filter_map(|index| self.threads[index].held_for.map(|hold| hold.until))
+            .min()
+    }
+
+    /// When the earliest `poll_until` of a ready thread on `worker` expires
+    pub fn earliest_poll_end_for(&self, worker: usize, workers: usize, now: u64) -> Option<u64> {
+        self.threads
+            .iter()
+            .filter(|thread| {
+                thread.runnable()
+                    && !thread.running
+                    && thread.poll_until > now
+                    && thread.runs_on(worker, workers)
+            })
+            .map(|thread| thread.poll_until)
             .min()
     }
 
@@ -478,11 +589,13 @@ impl Scheduler {
         })
     }
 
-    /// The earliest deadline among waiting, unsuspended threads.
+    /// The earliest deadline among waiting, unsuspended threads whose registers are back in
+    /// the scheduler (`!thread.running`: while still out on a worker, `wake_held` cannot
+    /// complete the wait anyway, and `finish` schedules a wake check as soon as it returns).
     pub fn earliest_deadline(&self) -> Option<u64> {
         self.threads
             .iter()
-            .filter(|thread| thread.suspend_count == 0)
+            .filter(|thread| thread.suspend_count == 0 && !thread.running)
             .filter_map(|thread| match &thread.status {
                 ThreadStatus::Waiting(wait) => wait.deadline,
                 _ => None,
@@ -520,6 +633,38 @@ mod tests {
             evaluate(&mut memory, &wait(WaitKind::Any, None), THREAD, 0).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn wait_trace_identifies_the_selected_object_and_matching_file_completion() {
+        let mut memory = GuestMemory::new();
+        initialize(&mut memory, A, ObjectType::NotificationEvent, 0).unwrap();
+        initialize(&mut memory, B, ObjectType::SynchronizationEvent, 1).unwrap();
+        let wait = wait(WaitKind::Any, Some(2_000_000));
+        let check = WakeCheck::FileCompletion {
+            thread: 19,
+            site: 0x1000,
+            caller: 0x2000,
+            event: Some(B),
+        };
+        let result = evaluate(&mut memory, &wait, THREAD, 0).unwrap().unwrap();
+        let trace = describe_wait(&mut memory, &wait, 0, result, check);
+        assert!(trace.contains("SynchronizationEvent A0001100 (index 1)"));
+        assert!(trace.contains("deadline 200.0 ms from entry"));
+        assert!(trace.contains("matching file completion by guest thread 19"));
+        assert_eq!(objects::signal_state(&mut memory, B).unwrap(), 0);
+
+        let timeout = describe_wait(&mut memory, &wait, 0, status::TIMEOUT, check);
+        assert!(timeout.contains("deadline expired"));
+        assert!(timeout.contains("check after file completion"));
+        let unrelated = WakeCheck::GuestCall {
+            thread: 21,
+            site: 0x3000,
+            caller: 0x4000,
+            event: Some(A),
+        };
+        let trace = describe_wait(&mut memory, &wait, 0, result, unrelated);
+        assert!(trace.contains("check after guest thread 21 call 00003000"));
     }
 
     #[test]

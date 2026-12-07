@@ -7,4 +7,5 @@ authors.workspace = true
 description = "Xenos GPU of the Frey core: registers, PM4 command processor, frame state"
 
 [dependencies]
+frey-hash = { path = "../hash" }
 lz4_flex = "0.11"

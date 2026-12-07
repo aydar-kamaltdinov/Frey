@@ -140,71 +140,103 @@ const CHANNEL_SURROUND_RIGHT: usize = 5;
 /// Center and surround channels go into both sides at -3 dB
 const SIDE_MIX: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
-/// XAudioSubmitRenderDriverFrame(driver, samples): the frame, mixed down to stereo PCM16,
-/// to the host's output. Debugging (env FREY_AUDIO_DUMP=<file>): its raw bytes are appended.
-pub fn x_audio_submit_render_driver_frame(call: &mut Call) -> Result<Outcome, Failure> {
+pub(crate) fn audio_dump_path() -> &'static Option<String> {
     static DUMP: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    let dump = DUMP.get_or_init(|| std::env::var("FREY_AUDIO_DUMP").ok());
-    call.kernel.audio.frames_submitted += 1;
-    let output = call.kernel.audio.output.clone();
+    DUMP.get_or_init(|| std::env::var("FREY_AUDIO_DUMP").ok())
+}
+
+/// Mixes 6x256 big-endian float32 guest samples into stereo PCM16 on the stack and pushes
+/// them to `output` without touching the kernel lock or heap.
+pub(crate) fn submit_render_driver_frame(
+    memory: &mut crate::memory::GuestMemory,
+    output: &crate::kernel::audio::AudioOutput,
+    samples: u32,
+) -> Result<(), frey_cpu::memory::MemoryFault> {
+    let dump = audio_dump_path();
     if !output.wanted() && dump.is_none() {
-        return Ok(Outcome::Return(status::SUCCESS as u64));
+        return Ok(());
     }
-    let samples = call.argument_u32(1);
     const FRAME_BYTES: usize = FRAME_CHANNELS as usize * FRAME_SAMPLES as usize * 4;
     let mut raw = [0u8; FRAME_BYTES];
-    call.memory.read(samples, &mut raw)?;
-    let mut frame = [[0f32; FRAME_SAMPLES as usize]; FRAME_CHANNELS as usize];
-    for (channel, values) in frame.iter_mut().enumerate() {
-        let offset = channel * FRAME_SAMPLES as usize * 4;
-        for (index, value) in values.iter_mut().enumerate() {
-            let at = offset + index * 4;
-            *value = f32::from_be_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]);
-        }
-    }
+    memory.read(samples, &mut raw)?;
     if let Some(path) = dump {
-        let bytes: Vec<u8> = frame
-            .iter()
-            .flatten()
-            .flat_map(|v| v.to_bits().to_be_bytes())
-            .collect();
         use std::io::Write;
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
         {
-            let _ = file.write_all(&bytes);
+            let _ = file.write_all(&raw);
         }
     }
+    if !output.wanted() {
+        return Ok(());
+    }
+    let ch_stride = FRAME_SAMPLES as usize * 4;
+    let sample_at = |ch: usize, i: usize| {
+        let at = ch * ch_stride + i * 4;
+        f32::from_be_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]])
+    };
     let pcm = |value: f32| (value.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-    output.push((0..FRAME_SAMPLES as usize).flat_map(|i| {
-        let center = frame[CHANNEL_CENTER][i] * SIDE_MIX;
-        let left =
-            frame[CHANNEL_FRONT_LEFT][i] + center + frame[CHANNEL_SURROUND_LEFT][i] * SIDE_MIX;
-        let right =
-            frame[CHANNEL_FRONT_RIGHT][i] + center + frame[CHANNEL_SURROUND_RIGHT][i] * SIDE_MIX;
-        [pcm(left), pcm(right)]
-    }));
+    let mut stereo = [0i16; FRAME_SAMPLES as usize * 2];
+    for i in 0..FRAME_SAMPLES as usize {
+        let center = sample_at(CHANNEL_CENTER, i) * SIDE_MIX;
+        let left = sample_at(CHANNEL_FRONT_LEFT, i)
+            + center
+            + sample_at(CHANNEL_SURROUND_LEFT, i) * SIDE_MIX;
+        let right = sample_at(CHANNEL_FRONT_RIGHT, i)
+            + center
+            + sample_at(CHANNEL_SURROUND_RIGHT, i) * SIDE_MIX;
+        stereo[2 * i] = pcm(left);
+        stereo[2 * i + 1] = pcm(right);
+    }
+    output.push_slice(&stereo);
+    Ok(())
+}
+
+/// XAudioSubmitRenderDriverFrame(driver, samples): the frame, mixed down to stereo PCM16,
+/// to the host's output. Debugging (env FREY_AUDIO_DUMP=<file>): its raw bytes are appended.
+pub fn x_audio_submit_render_driver_frame(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel.audio.frames_submitted += 1;
+    let output = call.kernel.audio.output.clone();
+    submit_render_driver_frame(call.memory, &output, call.argument_u32(1))?;
     Ok(Outcome::Return(status::SUCCESS as u64))
 }
 
 /// XAudioGetVoiceCategoryVolumeChangeMask(driver, DWORD* mask): volumes never change yet
 pub fn x_audio_get_voice_category_volume_change_mask(call: &mut Call) -> Result<Outcome, Failure> {
-    let mask_out = call.argument_u32(1);
-    if mask_out != 0 {
-        call.memory.write_u32(mask_out, 0)?;
-    }
+    write_volume_change_mask(call.memory, call.argument_u32(1))?;
     Ok(Outcome::Return(status::SUCCESS as u64))
+}
+
+/// XAudioGetVoiceCategoryVolumeChangeMask's answer into `out` (no change; nothing if null).
+/// Shared with the workers' fast form (`system::fast_calls`)
+pub(crate) fn write_volume_change_mask(
+    memory: &mut crate::memory::GuestMemory,
+    out: u32,
+) -> Result<(), frey_cpu::memory::MemoryFault> {
+    if out != 0 {
+        memory.write_u32(out, 0)?;
+    }
+    Ok(())
 }
 
 /// XAudioGetVoiceCategoryVolume(category, float* volume): full volume
 pub fn x_audio_get_voice_category_volume(call: &mut Call) -> Result<Outcome, Failure> {
-    let volume_out = call.argument_u32(1);
-    if volume_out != 0 {
-        call.memory.write_u32(volume_out, 1.0f32.to_bits())?;
-    }
+    write_category_volume(call.memory, call.argument_u32(1))?;
     Ok(Outcome::Return(status::SUCCESS as u64))
+}
+
+/// XAudioGetVoiceCategoryVolume's answer into `out` (full volume; nothing if null). Shared
+/// with the workers' fast form (`system::fast_calls`)
+pub(crate) fn write_category_volume(
+    memory: &mut crate::memory::GuestMemory,
+    out: u32,
+) -> Result<(), frey_cpu::memory::MemoryFault> {
+    if out != 0 {
+        memory.write_u32(out, 1.0f32.to_bits())?;
+    }
+    Ok(())
 }
 
 /// XAudioQueryDriverPerformance(driver, PERFORMANCE*): no statistics (zeroed, 0x20 bytes assumed)
@@ -222,9 +254,20 @@ const SPEAKER_CONFIG: u32 = 0;
 
 /// XAudioGetSpeakerConfig(DWORD* config) → S_OK
 pub fn x_audio_get_speaker_config(call: &mut Call) -> Result<Outcome, Failure> {
-    let out = call.argument_u32(0);
-    call.memory.write_u32(out, SPEAKER_CONFIG)?;
+    write_speaker_config(call.memory, call.argument_u32(0))?;
     Ok(Outcome::Return(0))
+}
+
+/// XAudioGetSpeakerConfig's answer into `out` (`SPEAKER_CONFIG`; nothing if null). Shared
+/// with the workers' fast form (`system::fast_calls`)
+pub(crate) fn write_speaker_config(
+    memory: &mut crate::memory::GuestMemory,
+    out: u32,
+) -> Result<(), frey_cpu::memory::MemoryFault> {
+    if out != 0 {
+        memory.write_u32(out, SPEAKER_CONFIG)?;
+    }
+    Ok(())
 }
 
 /// Debugging (env FREY_XMA_DUMP=<frames>): every that many audio frames, the words of the

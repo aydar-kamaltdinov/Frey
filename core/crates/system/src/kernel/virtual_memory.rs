@@ -8,6 +8,9 @@
 //!
 //! Reservations are aligned to 64 KiB, like NT's allocation granularity. Committed pages are
 //! mapped in `GuestMemory`; reserved-only pages stay unmapped so stray accesses fault.
+//! Reservations are disjoint, aligned half-open intervals. Fixed reservations can span an
+//! automatic-allocation range boundary, so gap searches also inspect the preceding region.
+//! Source: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntallocatevirtualmemory
 
 use std::collections::BTreeMap;
 
@@ -128,21 +131,43 @@ impl VirtualMemory {
             .is_some_and(|(&start, region)| base < start + region.size)
     }
 
+    /// Regions intersecting `[low, high)`, including one that starts below `low`.
+    /// Disjoint reservations mean only the immediate predecessor can cross that boundary.
+    fn regions_in_range(
+        &self,
+        low: u32,
+        high: u32,
+    ) -> impl DoubleEndedIterator<Item = (&u32, &Region)> {
+        let preceding = self
+            .regions
+            .range(..low)
+            .next_back()
+            .filter(|(&start, region)| start + region.size > low);
+        preceding.into_iter().chain(self.regions.range(low..high))
+    }
+
     fn find_from_bottom(&self, low: u32, high: u32, size: u32) -> Option<u32> {
+        if size > high.checked_sub(low)? {
+            return None;
+        }
         let mut candidate = low;
-        for (&start, region) in self.regions.range(low..high) {
-            if start >= candidate + size {
-                break;
+        for (&start, region) in self.regions_in_range(low, high) {
+            if candidate.checked_add(size)? <= start {
+                return Some(candidate);
             }
-            candidate = candidate.max((start + region.size).next_multiple_of(SIZE_64K));
+            // Bases and sizes are allocation-granularity aligned, including fixed regions.
+            candidate = candidate.max(start + region.size);
         }
         (candidate.checked_add(size)? <= high).then_some(candidate)
     }
 
     fn find_from_top(&self, low: u32, high: u32, size: u32) -> Option<u32> {
-        // Walk the gaps from the top: above each reservation, then below the lowest one
+        if size > high.checked_sub(low)? {
+            return None;
+        }
+        // Walk the gaps from the top: above each reservation, then below the lowest one.
         let mut gap_end = high;
-        for (&start, region) in self.regions.range(low..high).rev() {
+        for (&start, region) in self.regions_in_range(low, high).rev() {
             let gap_start = start + region.size;
             if let Some(base) = gap_end.checked_sub(size).map(|b| b & !(SIZE_64K - 1)) {
                 if base >= gap_start {
@@ -254,6 +279,73 @@ mod tests {
         let b = vm.reserve(0, 0x1_0000, PageSize::Large, true).unwrap();
         assert_eq!(a, HARDWARE_WINDOWS_BASE - 0x1_0000);
         assert_eq!(b, a - 0x1_0000);
+    }
+
+    #[test]
+    fn bottom_up_skips_fixed_reservations_crossing_the_range_start() {
+        for (low, page_size) in [
+            (LOWEST_ALLOCATION, PageSize::Small),
+            (VIRTUAL_64K_BASE, PageSize::Large),
+        ] {
+            let mut vm = VirtualMemory::default();
+            // A nonzero request below the boundary rounds down to the preceding granule.
+            vm.reserve(low - 1, 2 * SIZE_64K, PageSize::Small, false)
+                .unwrap();
+            let allocated = vm.reserve(0, SIZE_64K, page_size, false).unwrap();
+            assert_eq!(allocated, low + SIZE_64K);
+            assert_eq!(vm.reserved_bytes(), 3 * SIZE_64K as u64);
+        }
+    }
+
+    #[test]
+    fn a_fixed_reservation_spanning_the_whole_range_leaves_no_gap() {
+        for page_size in [PageSize::Small, PageSize::Large] {
+            let (low, high) = page_size.range();
+            for top_down in [false, true] {
+                let mut vm = VirtualMemory::default();
+                let start = low - SIZE_64K;
+                let occupied = high - start;
+                vm.reserve(start + 1, occupied, PageSize::Small, false)
+                    .unwrap();
+                assert_eq!(
+                    vm.reserve(0, SIZE_64K, page_size, top_down),
+                    Err(VirtualError::NoSpace),
+                );
+                assert_eq!(vm.reserved_bytes(), occupied as u64);
+            }
+        }
+    }
+
+    #[test]
+    fn an_adjacent_reservation_does_not_hide_a_gap() {
+        let mut vm = VirtualMemory::default();
+        vm.reserve(
+            VIRTUAL_64K_BASE - SIZE_64K,
+            SIZE_64K,
+            PageSize::Small,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            vm.reserve(0, SIZE_64K, PageSize::Large, false),
+            Ok(VIRTUAL_64K_BASE),
+        );
+    }
+
+    #[test]
+    fn oversized_aligned_requests_fail_without_arithmetic_overflow() {
+        for page_size in [PageSize::Small, PageSize::Large] {
+            for top_down in [false, true] {
+                let mut vm = VirtualMemory::default();
+                vm.reserve(LOWEST_ALLOCATION, SIZE_64K, PageSize::Small, false)
+                    .unwrap();
+                assert_eq!(
+                    vm.reserve(0, u32::MAX - (SIZE_64K - 1), page_size, top_down),
+                    Err(VirtualError::NoSpace),
+                );
+                assert_eq!(vm.reserved_bytes(), SIZE_64K as u64);
+            }
+        }
     }
 
     #[test]

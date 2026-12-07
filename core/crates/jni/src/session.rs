@@ -17,6 +17,7 @@ use frey_formats::game;
 use frey_formats::storage::{FileStorage, ReadAt};
 use frey_formats::volume::Volume;
 use frey_formats::xex::Xex;
+use frey_system::kernel::graphics::Graphics;
 use frey_system::kernel::input::Controls;
 use frey_system::{Stop, System};
 
@@ -43,16 +44,19 @@ pub struct Session {
     display: Arc<Mutex<Option<Display>>>,
     /// The controller as the app last set it (any thread); copied to pad 0 between slices
     controls: Arc<Mutex<Controls>>,
-    /// Frames the GPU presented (swap markers executed), readable from any thread.
+    /// Guest swap markers processed, readable from any thread.
     presented: Arc<AtomicU64>,
     /// A RenderDoc capture asked for from the UI thread, taken by `run`
     capture: Arc<std::sync::atomic::AtomicBool>,
     /// RenderDoc capture requests: refused (RenderDoc not in the process), taken
     captures: [u32; 2],
-    /// Swaps counted when the last frame was shown.
-    shown_swaps: u64,
+    /// Last VdSwap request seen by a UI poll while native presentation was active.
+    native_swaps_seen: u64,
+    /// Last completed guest swap handed to the CPU display.
+    cpu_frame_shown: u64,
     last_shown: Option<Instant>,
-    frames_shown: u64,
+    native_swap_observations: u64,
+    cpu_frames_queued: u64,
     /// Shown frames that were (almost) all black after the first lit one: running time and
     /// the swap count then (the latest `BLACK_FRAMES_LISTED`), and how many in all
     black_frames: std::collections::VecDeque<(Duration, u64)>,
@@ -88,6 +92,56 @@ const HISTORY_LINES: usize = 1200;
 /// Interval between lightweight per-second history samples recorded during `Session::run`.
 const HISTORY_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Keep polling an executed swap until the picture with its own sequence is ready.
+fn next_cpu_frame<T>(
+    shown: &mut u64,
+    executed: u64,
+    read: impl FnOnce(u64) -> Option<(u64, T)>,
+) -> Option<(u64, T)> {
+    if executed <= *shown {
+        return None;
+    }
+    let (sequence, frame) = read(*shown)?;
+    if sequence <= *shown {
+        return None;
+    }
+    *shown = sequence;
+    Some((sequence, frame))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_cpu_frame;
+
+    #[test]
+    fn an_older_readback_does_not_consume_a_newer_executed_swap() {
+        let mut shown = 6;
+        // Swap 8's marker executed, but only swap 7's readback has retired.
+        let executed = 8;
+        let older = next_cpu_frame(&mut shown, executed, |after| {
+            assert_eq!(after, 6);
+            Some((7, [7u8; 4]))
+        });
+        assert_eq!(older, Some((7, [7; 4])));
+        assert_eq!(shown, 7);
+
+        assert_eq!(
+            next_cpu_frame(&mut shown, executed, |_| Some((7, [7; 4]))),
+            None
+        );
+        let newer = next_cpu_frame(&mut shown, executed, |after| {
+            assert_eq!(after, 7);
+            Some((8, [8u8; 4]))
+        });
+        assert_eq!(newer, Some((8, [8; 4])));
+        assert_eq!(shown, 8);
+        assert_eq!(
+            next_cpu_frame::<[u8; 4]>(&mut shown, executed, |_| panic!("duplicate readback")),
+            None
+        );
+    }
+}
+
 fn load(path: &Path) -> Result<(Xex, Option<Arc<dyn Volume>>), String> {
     let error = |e: frey_formats::Error| e.to_string();
     if let Some(dump) = game::open(path).map_err(error)? {
@@ -122,26 +176,29 @@ impl Session {
         let _ = system.start_live(frey_system::live::DEFAULT_PORT, "");
         let renderer = frey_vulkan::renderer::VulkanRenderer::new()?;
         let name = renderer.device_name().to_string();
-        system.kernel.graphics.processor().renderer = Some(match recording_spec() {
-            Some((path, when, frames)) => {
-                let after = match when {
-                    When::Seconds(seconds) => Duration::from_secs_f64(seconds),
-                    _ => Duration::ZERO,
-                };
-                let recorder = frey_gpu::replay::RecordingRenderer::new(
-                    Box::new(renderer),
-                    &path,
-                    after,
-                    frames,
-                );
-                Box::new(match when {
-                    When::File(trigger) => recorder.when_file(&trigger),
-                    When::Frames(frame) => recorder.after_frames(frame),
-                    When::Seconds(_) => recorder,
-                })
-            }
-            None => Box::new(renderer),
-        });
+        system
+            .kernel
+            .graphics
+            .attach_renderer(match recording_spec() {
+                Some((path, when, frames)) => {
+                    let after = match when {
+                        When::Seconds(seconds) => Duration::from_secs_f64(seconds),
+                        _ => Duration::ZERO,
+                    };
+                    let recorder = frey_gpu::replay::RecordingRenderer::new(
+                        Box::new(renderer),
+                        &path,
+                        after,
+                        frames,
+                    );
+                    Box::new(match when {
+                        When::File(trigger) => recorder.when_file(&trigger),
+                        When::Frames(frame) => recorder.after_frames(frame),
+                        When::Seconds(_) => recorder,
+                    })
+                }
+                None => Box::new(renderer),
+            });
         if frey_system::gpu_thread::wanted() {
             system.start_gpu_thread();
         }
@@ -159,9 +216,11 @@ impl Session {
             capture: Arc::default(),
             captures: [0; 2],
             controls,
-            shown_swaps: 0,
+            native_swaps_seen: 0,
+            cpu_frame_shown: 0,
             last_shown: None,
-            frames_shown: 0,
+            native_swap_observations: 0,
+            cpu_frames_queued: 0,
             black_frames: Default::default(),
             black_frame_count: 0,
             recent_frames: Default::default(),
@@ -302,17 +361,17 @@ impl Session {
     }
 
     fn show_new_frame(&mut self) {
-        let swaps = self.system.kernel.graphics.swaps_requested;
         // The renderer presents into the window itself (or has not tried it yet): no frame
         // is read back and copied here
         if !frey_vulkan::present::cpu_path_allowed() {
-            if swaps != self.shown_swaps {
-                self.shown_swaps = swaps;
-                self.frames_shown += 1;
+            let swaps = self.system.kernel.graphics.swaps_requested;
+            if swaps != self.native_swaps_seen {
+                self.native_swaps_seen = swaps;
+                self.native_swap_observations += 1;
             }
             return;
         }
-        if swaps == self.shown_swaps || self.lock_display().is_none() {
+        if self.lock_display().is_none() {
             return;
         }
         let interval = Duration::from_secs(1) / MAX_SHOWN_PER_SECOND;
@@ -322,18 +381,19 @@ impl Session {
         {
             return;
         }
-        // The swap counts as shown once its picture arrived: the GPU thread hands frames over
-        // asynchronously, and a request answered None was retried only at the next swap (a
-        // last frame without one after it was never shown)
-        if let Some(frame) = self.front_buffer() {
-            self.shown_swaps = swaps;
+        let graphics = &self.system.kernel.graphics;
+        let frame = next_cpu_frame(&mut self.cpu_frame_shown, graphics.frames(), |after| {
+            Self::front_buffer(graphics, Some(after))
+        });
+        if let Some((sequence, frame)) = frame {
             self.last_shown = Some(Instant::now());
-            self.frames_shown += 1;
-            self.note_black(&frame, swaps);
+            self.note_black(&frame, sequence);
             let frame = Arc::new(frame);
-            if let Some(display) = self.lock_display().as_ref() {
+            let queued = self.lock_display().as_ref().is_some_and(|display| {
                 display.show(&frame);
-            }
+                true
+            });
+            self.cpu_frames_queued += u64::from(queued);
             // Frames the display has let go of: their vectors go back to the GPU thread
             self.recent_frames.push_back(frame);
             while self.recent_frames.len() > RECENT_FRAMES {
@@ -350,7 +410,7 @@ impl Session {
 
     /// Counts a shown frame that is black on a grid of points, once frames have been lit
     /// (boot and fades before the first picture do not count): a flash of black in play
-    fn note_black(&mut self, frame: &Frame, swaps: u64) {
+    fn note_black(&mut self, frame: &Frame, sequence: u64) {
         let (width, height) = (frame.width as usize, frame.height as usize);
         if width == 0 || height == 0 || frame.rgba.len() < width * height * 4 {
             return;
@@ -370,7 +430,7 @@ impl Session {
             if self.black_frames.len() == BLACK_FRAMES_LISTED {
                 self.black_frames.pop_front();
             }
-            self.black_frames.push_back((self.running_time, swaps));
+            self.black_frames.push_back((self.running_time, sequence));
         }
     }
 
@@ -396,21 +456,25 @@ impl Session {
         if !trigger.exists() || std::fs::remove_file(&trigger).is_err() {
             return;
         }
-        let frame = self.system.kernel.graphics.frames();
+        let graphics = &self.system.kernel.graphics;
+        let frame = graphics.frames();
         // Frames shown straight through the swapchain are not read back: the front buffer's
         // resolve output is read from the renderer instead
-        let picture = self.front_buffer().or_else(|| {
-            let mut processor = self.system.kernel.graphics.processor();
+        let picture = Self::front_buffer(graphics, None).or_else(|| {
+            let mut processor = graphics.processor();
             let address = processor.last_front_buffer;
             let (width, height, rgba) = processor.renderer.as_mut()?.capture(address)?;
             eprintln!("present dump: front buffer {address:08X} read from its resolve output");
-            Some(Frame {
-                width,
-                height,
-                rgba,
-            })
+            Some((
+                frame,
+                Frame {
+                    width,
+                    height,
+                    rgba,
+                },
+            ))
         });
-        let Some(picture) = picture else {
+        let Some((frame, picture)) = picture else {
             eprintln!("present dump at frame {frame}: no frame readable");
             return;
         };
@@ -430,18 +494,28 @@ impl Session {
         }
     }
 
-    fn front_buffer(&mut self) -> Option<Frame> {
-        let graphics = &self.system.kernel.graphics;
-        let (width, height, rgba) = match &graphics.gpu_thread {
+    fn front_buffer(graphics: &Graphics, after: Option<u64>) -> Option<(u64, Frame)> {
+        let (info, rgba) = match &graphics.gpu_thread {
             // Handed over by the GPU thread (its lock may be held for a while)
             Some(thread) => thread.latest_frame()?,
-            None => graphics.processor().renderer.as_mut()?.latest_frame()?,
+            None => {
+                let mut rgba = Vec::new();
+                let info = graphics
+                    .processor()
+                    .renderer
+                    .as_mut()?
+                    .latest_frame_after(after, &mut rgba)?;
+                (info, rgba)
+            }
         };
-        Some(Frame {
-            width,
-            height,
-            rgba,
-        })
+        Some((
+            info.sequence,
+            Frame {
+                width: info.width,
+                height: info.height,
+                rgba,
+            },
+        ))
     }
 
     /// Where the run stands: the GPU's wait, each thread's place and status, the hottest code
@@ -527,10 +601,13 @@ impl Session {
         let mut lines = vec![
             format!("renderer: {}", self.renderer),
             format!(
-                "frames: {} presented, {} shown, {:.1} presented/s",
+                "guest swaps: {} processed, {:.1}/s",
                 graphics.frames(),
-                self.frames_shown,
                 graphics.frames() as f64 / seconds
+            ),
+            format!(
+                "UI updates: {} native swap observations, {} CPU fallback frames queued",
+                self.native_swap_observations, self.cpu_frames_queued,
             ),
             frey_system::system::display_sync::summary(),
             format!(

@@ -132,6 +132,7 @@ dependencies = [
 name = "frey-cpu"
 version = "0.0.1"
 dependencies = [
+ "frey-hash",
  "libc",
 ]
 
@@ -149,11 +150,16 @@ dependencies = [
 name = "frey-gpu"
 version = "0.0.1"
 dependencies = [
+ "frey-hash",
  "lz4_flex",
 ]
 
 [[package]]
 name = "frey-hardware-stub"
+version = "0.0.1"
+
+[[package]]
+name = "frey-hash"
 version = "0.0.1"
 
 [[package]]

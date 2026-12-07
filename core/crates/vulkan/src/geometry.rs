@@ -3,18 +3,21 @@
 
 //! Index buffer decoding, primitive restart expansion, quad/rectangle list expansion,
 //! and quad-patch tessellation grid generation for Xenos draw calls.
+//!
+//! Sources: the renderer's existing primitive conventions and R6xx tessellation register
+//! descriptions (see `patch_cells`). Invariant: guest tessellation levels always produce
+//! 1..=MAX_PATCH_SEGMENTS segments, including non-finite IEEE-754 values.
 
-use crate::renderer::reg;
 use ash::vk;
 use frey_gpu::bus::GpuBus;
 use frey_gpu::renderer::Draw;
 
-use crate::renderer::{
-    float_to_half, half_to_f32, primitive, read_swapped_words_into, MAX_PATCH_SEGMENTS,
-    MULTI_PRIM_IB_ENABLE, QUAD_PATCH_EDGES, SOURCE_AUTO, SOURCE_DMA, SOURCE_IMMEDIATE,
-    TESS_MODE_ADAPTIVE, TESS_MODE_MASK, VGT_HOS_CNTL, VGT_HOS_MAX_TESS_LEVEL,
-    VGT_HOS_MIN_TESS_LEVEL, VGT_MULTI_PRIM_IB_RESET_INDEX,
+use crate::geometry_state::{
+    primitive, reg, MAX_PATCH_SEGMENTS, MULTI_PRIM_IB_ENABLE, QUAD_PATCH_EDGES, SOURCE_AUTO,
+    SOURCE_DMA, SOURCE_IMMEDIATE, TESS_MODE_ADAPTIVE, TESS_MODE_MASK, VGT_HOS_CNTL,
+    VGT_HOS_MAX_TESS_LEVEL, VGT_HOS_MIN_TESS_LEVEL, VGT_MULTI_PRIM_IB_RESET_INDEX,
 };
+use crate::guest_data::{float_to_half, half_to_f32, read_swapped_words_into};
 use crate::shader;
 
 /// Debug flags read during index/patch expansion.
@@ -30,7 +33,11 @@ pub(crate) struct IndexDebug<'a> {
 /// patches, 16 segments each, plus the edge). Approximation: a fractional level (adaptive
 /// mode) rounds up, and a patch takes one count for all four edges.
 pub(crate) fn patch_segments(level: f32) -> u32 {
-    (level.max(0.0).ceil() as u32 + 1).clamp(1, MAX_PATCH_SEGMENTS)
+    // Clamp before integer conversion: a positive infinity or a large finite level
+    // saturates an f32-to-u32 cast, and adding one would overflow before the clamp.
+    // `max` keeps the existing NaN policy (the minimum level, zero).
+    let level = level.max(0.0).ceil().min((MAX_PATCH_SEGMENTS - 1) as f32);
+    level as u32 + 1
 }
 
 /// Writes the final index list into `source` (reusing `words` as scratch) and returns its
@@ -57,10 +64,13 @@ pub(crate) fn read_indices(
     source: &mut Vec<u32>,
 ) -> Result<(), String> {
     let count = draw.count();
-    source.clear();
     match draw.source_select() {
-        SOURCE_AUTO => source.extend(0..count),
+        SOURCE_AUTO => {
+            source.clear();
+            source.extend(0..count);
+        }
         SOURCE_IMMEDIATE => {
+            source.clear();
             if draw.index_32() {
                 source.extend(draw.payload.iter().take(count as usize).copied())
             } else {
@@ -85,10 +95,10 @@ pub(crate) fn read_indices(
             // the two indices of a word
             let skip = (base & 3) as usize;
             let length = (count * size) as usize;
-            read_swapped_words_into(bus, base & !3, (skip + length).div_ceil(4), swap, words);
             if size == 4 {
-                source.extend(words.iter().take(count as usize).copied());
+                read_swapped_words_into(bus, base, count as usize, swap, source);
             } else {
+                read_swapped_words_into(bus, base & !3, (skip + length).div_ceil(4), swap, words);
                 // Two indices per word, the lower address in the low half: on the
                 // little-endian host the words are the indices as u16 in order
                 // SAFETY: u32 words viewed as twice as many u16 (no padding, aligned)
@@ -96,6 +106,7 @@ pub(crate) fn read_indices(
                     std::slice::from_raw_parts(words.as_ptr().cast::<u16>(), words.len() * 2)
                 };
                 let first = skip / 2;
+                source.clear();
                 source.extend(
                     halves[first..first + count as usize]
                         .iter()
@@ -260,9 +271,11 @@ fn indices_from_source(
             vk::PrimitiveTopology::TRIANGLE_LIST
         }
         other => {
-            // Debugging aid: the first few draws of an unknown type, with their indices
+            // Log a few unknown draws by default, or all of them when explicitly tracing.
             static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+            if dbg.log_unknown_primitives
+                || SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8
+            {
                 let r = bus.registers();
                 eprintln!(
                     "primitive {other}: vs {:016x} count {count} indices {:?} mode {:08X} vgt {:08X?}",
@@ -465,6 +478,35 @@ pub(crate) fn patch_cells(bus: &mut dyn GpuBus, source: &[u32]) -> Vec<(u32, u32
     }
 }
 
+/// The packed patch and segment fields to add to the compact grid's local indices, and
+/// the highest effective index. The full list is used when the result cannot fit in i32.
+pub(crate) fn patch_grid_vertex_offset(patch: u32, segments: u32) -> Option<(i32, u32)> {
+    let base = shader::quad_patch_vertex(patch, segments, 0, 0);
+    let maximum = shader::quad_patch_vertex(patch, segments, segments, segments);
+    i32::try_from(maximum).ok()?;
+    Some((base as i32, maximum))
+}
+
+fn quad_grid_cells(
+    segments: u32,
+    vertex: impl Fn(u32, u32) -> u32 + Copy,
+) -> impl Iterator<Item = [u32; 6]> {
+    (0..segments).flat_map(move |j| {
+        (0..segments).map(move |i| {
+            let (a, b) = (vertex(j, i), vertex(j, i + 1));
+            let (c, d) = (vertex(j + 1, i + 1), vertex(j + 1, i));
+            [a, b, c, a, c, d]
+        })
+    })
+}
+
+/// The shared 16-bit indices contain only the six-bit column and row. The draw supplies
+/// the packed patch number and segment count through Vulkan's signed vertex offset.
+pub(crate) fn quad_grid_template(segments: u32) -> impl Iterator<Item = [u16; 6]> {
+    quad_grid_cells(segments, |j, i| shader::quad_patch_vertex(0, 1, j, i))
+        .map(|cell| cell.map(|index| index as u16))
+}
+
 /// The index list of quad patches `patches` into `source`: with `quad`, each grid square as
 /// two triangles, (0,0) (1,0) (1,1) and (0,0) (1,1) (0,1), the corner order of an
 /// untessellated patch (`shader::quad_patch_vertex`); else three corners a patch
@@ -473,12 +515,8 @@ pub(crate) fn patch_grid(patches: &[(u32, u32)], quad: bool, source: &mut Vec<u3
     if quad {
         for &(p, segments) in patches {
             let vertex = |j, i| shader::quad_patch_vertex(p, segments, j, i);
-            for j in 0..segments {
-                for i in 0..segments {
-                    let (a, b) = (vertex(j, i), vertex(j, i + 1));
-                    let (c, d) = (vertex(j + 1, i + 1), vertex(j + 1, i));
-                    source.extend([a, b, c, a, c, d]);
-                }
+            for cell in quad_grid_cells(segments, vertex) {
+                source.extend_from_slice(&cell);
             }
         }
     } else {
@@ -487,5 +525,63 @@ pub(crate) fn patch_grid(patches: &[(u32, u32)], quad: bool, source: &mut Vec<u3
                 .iter()
                 .flat_map(|&(p, _)| (0..3).map(move |k| p.wrapping_mul(3).wrapping_add(k))),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quad_grid_template_preserves_the_ordered_packed_indices() {
+        let mut reference = Vec::new();
+        for segments in 1..=MAX_PATCH_SEGMENTS {
+            let template: Vec<_> = quad_grid_template(segments).flatten().collect();
+            assert_eq!(template.len() as u32, segments * segments * 6);
+            for (position, cell) in template.chunks_exact(6).enumerate() {
+                let row = position as u16 / segments as u16;
+                let column = position as u16 % segments as u16;
+                let a = row * 64 + column;
+                assert_eq!(cell, [a, a + 1, a + 65, a, a + 65, a + 64]);
+            }
+            for patch in [0, 1, 127, 0x3fff, 0x4000, 0x7fff, 0x8000, u32::MAX] {
+                patch_grid(&[(patch, segments)], true, &mut reference);
+                let maximum = reference.iter().copied().max().unwrap();
+                match patch_grid_vertex_offset(patch, segments) {
+                    Some((offset, effective_maximum)) => {
+                        assert_eq!(maximum, effective_maximum);
+                        assert!(i32::try_from(maximum).is_ok());
+                        assert!(template
+                            .iter()
+                            .map(|&index| u32::from(index) + offset as u32)
+                            .eq(reference.iter().copied()));
+                    }
+                    None => assert!(i32::try_from(maximum).is_err()),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn patch_levels_round_up_and_saturate_without_overflow() {
+        for (level, expected) in [
+            (-1.0, 1),
+            (-0.0, 1),
+            (0.0, 1),
+            (0.25, 2),
+            (1.0, 2),
+            (1.25, 3),
+            ((MAX_PATCH_SEGMENTS - 2) as f32, MAX_PATCH_SEGMENTS - 1),
+            ((MAX_PATCH_SEGMENTS - 2) as f32 + 0.25, MAX_PATCH_SEGMENTS),
+            ((MAX_PATCH_SEGMENTS - 1) as f32, MAX_PATCH_SEGMENTS),
+            (MAX_PATCH_SEGMENTS as f32, MAX_PATCH_SEGMENTS),
+            (u32::MAX as f32, MAX_PATCH_SEGMENTS),
+            (f32::MAX, MAX_PATCH_SEGMENTS),
+            (f32::INFINITY, MAX_PATCH_SEGMENTS),
+            (f32::NEG_INFINITY, 1),
+            (f32::NAN, 1),
+        ] {
+            assert_eq!(patch_segments(level), expected, "level {level}");
+        }
     }
 }

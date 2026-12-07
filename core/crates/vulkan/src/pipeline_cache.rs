@@ -22,7 +22,7 @@ const MAGIC: [u8; 8] = *b"FREYPC01";
 const HEADER_BYTES: usize = 8 + 4 + 16 + 4 + 8;
 /// Changed when the shader translator's output changes, so the old pipelines are dropped
 /// instead of accumulating
-const FORMAT_VERSION: u32 = 4;
+const FORMAT_VERSION: u32 = 5;
 /// Larger files are not loaded (and start over)
 const MAX_BYTES: usize = 64 << 20;
 /// New pipelines are saved at most this often (and when the renderer goes)

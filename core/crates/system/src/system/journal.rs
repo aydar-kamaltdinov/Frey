@@ -109,7 +109,7 @@ impl Ring {
 impl System {
     /// After a stop on a fault: the merged journal, the threads and the faulting thread's
     /// registers and pointed-at memory (stderr)
-    pub(super) fn print_journal(&mut self, rings: &[Ring], stop: &Stop) {
+    pub(super) fn print_journal<'a>(&mut self, rings: impl Iterator<Item = &'a Ring>, stop: &Stop) {
         let Stop::Cpu {
             exit: frey_cpu::interpreter::Exit::MemoryFault(fault),
             pc,
@@ -119,7 +119,6 @@ impl System {
             return;
         };
         let mut entries: Vec<Entry> = rings
-            .iter()
             .flat_map(|ring| ring.entries.iter().copied())
             .collect();
         entries.sort_by_key(|entry| entry.nanos);

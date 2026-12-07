@@ -22,11 +22,23 @@ pub(super) fn may_signal_waiters(import: &Import) -> bool {
                 | "MmQueryAddressProtect"
                 | "XexGetProcedureAddress"
                 | "VdGetCurrentDisplayGamma"
+                | "XAudioGetVoiceCategoryVolumeChangeMask"
+                | "XAudioGetVoiceCategoryVolume"
+                | "XAudioGetSpeakerConfig"
+                | "XAudioSubmitRenderDriverFrame"
         )
     } else if import.library.eq_ignore_ascii_case("xam.xex") {
         !matches!(
             name,
-            "XamUserGetDeviceContext" | "XamVoiceIsActiveProcess" | "XamUserGetXUID"
+            "XamUserGetDeviceContext"
+                | "XamVoiceIsActiveProcess"
+                | "XamUserGetXUID"
+                | "XamInputGetCapabilities"
+                | "XamInputGetCapabilitiesEx"
+                | "XamInputGetState"
+                | "XamInputSetState"
+                | "XamInputGetKeystroke"
+                | "XamInputGetKeystrokeEx"
         )
     } else {
         true

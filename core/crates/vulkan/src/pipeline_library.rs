@@ -15,12 +15,12 @@
 //! is linked from ready parts in a moment. Qualcomm's driver has no libraries (it compiles every
 //! vertex + pixel pair whole: 60-300 ms on Adreno 830); Turnip has them.
 //!
-//! Parts are built on whichever thread first needs them (a pipeline thread right after the
-//! translation, or the GPU thread at a link): others needing the same part wait for that build.
+//! Pipeline workers build the parts and link them. Other links needing the same part share
+//! that build.
 
 use frey_gpu::fast_hash::FastMap as HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use ash::vk;
 
@@ -39,6 +39,7 @@ enum ShaderPartState {
 /// a `frey-pipelines` worker thread while another thread compiles the vertex/pixel shader.
 pub(crate) struct ShaderPart {
     started: AtomicBool,
+    job: OnceLock<Weak<Pending>>,
     state: Mutex<ShaderPartState>,
 }
 
@@ -46,6 +47,7 @@ impl Default for ShaderPart {
     fn default() -> Self {
         Self {
             started: AtomicBool::new(false),
+            job: OnceLock::new(),
             state: Mutex::new(ShaderPartState::Pending(Vec::new())),
         }
     }
@@ -66,7 +68,7 @@ impl ShaderPart {
             return;
         }
         let part = self.clone();
-        let _ = pool.make(
+        let job = pool.make(
             move || {
                 let result = build();
                 part.finish(result);
@@ -74,6 +76,7 @@ impl ShaderPart {
             },
             describe,
         );
+        let _ = self.job.set(Arc::downgrade(&job));
     }
 
     fn finish(&self, result: Result<vk::Pipeline, vk::Result>) {
@@ -139,7 +142,7 @@ type OutputKey = (
     [u32; crate::renderer::MAX_TARGETS],
     u32,
     u32,
-    [u32; crate::renderer::MAX_TARGETS],
+    [vk::Format; crate::renderer::MAX_TARGETS],
     bool,
     u32,
 );
@@ -208,12 +211,8 @@ struct LinkStats {
 /// A part a link got in less than this was ready; longer, it was built or waited for
 const READY_NANOS: u64 = 200_000;
 
-/// Flags of every part: a library. Not RETAIN_LINK_TIME_OPTIMIZATION_INFO: nothing links
-/// optimized (fast links only), and keeping it cost the driver 4% of every part's build
-/// (Turnip, 138 Fable II parts on the phone)
-fn part_flags() -> vk::PipelineCreateFlags {
-    vk::PipelineCreateFlags::LIBRARY_KHR
-}
+/// The creation flags of every part: a pipeline library, linked as it is
+const PART_FLAGS: vk::PipelineCreateFlags = vk::PipelineCreateFlags::LIBRARY_KHR;
 
 impl Libraries {
     pub(crate) fn new(
@@ -368,7 +367,7 @@ impl Libraries {
                 .flags(vk::GraphicsPipelineLibraryFlagsEXT::VERTEX_INPUT_INTERFACE);
             self.create(
                 vk::GraphicsPipelineCreateInfo::default()
-                    .flags(part_flags())
+                    .flags(PART_FLAGS)
                     .vertex_input_state(&vertex_input)
                     .input_assembly_state(&assembly)
                     .dynamic_state(&dynamic)
@@ -438,7 +437,7 @@ impl Libraries {
         let mut library = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
             .flags(vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS);
         let info = vk::GraphicsPipelineCreateInfo::default()
-            .flags(part_flags())
+            .flags(PART_FLAGS)
             .stages(&stage)
             .viewport_state(&viewport)
             .rasterization_state(&raster)
@@ -452,6 +451,10 @@ impl Libraries {
             info
         };
         self.create_shader_part(info, false, key)
+    }
+
+    fn vertex_clamp(&self, clip_disabled: bool) -> bool {
+        !self.eds3.depth_clamp && clip_disabled && self.depth_clamp
     }
 
     fn vertex_part_slot(&self, key: u64, clamp: bool) -> Arc<ShaderPart> {
@@ -471,7 +474,7 @@ impl Libraries {
         clip_disabled: bool,
         tessellated: bool,
     ) -> Arc<ShaderPart> {
-        let clamp = !self.eds3.depth_clamp && clip_disabled && self.depth_clamp;
+        let clamp = self.vertex_clamp(clip_disabled);
         let slot = self.vertex_part_slot(key, clamp);
         let libs = self.clone();
         slot.ensure_built(
@@ -518,7 +521,7 @@ impl Libraries {
             .flags(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_SHADER);
         self.create_shader_part(
             vk::GraphicsPipelineCreateInfo::default()
-                .flags(part_flags())
+                .flags(PART_FLAGS)
                 .stages(&stage)
                 .depth_stencil_state(&depth_stencil)
                 .multisample_state(&multisample)
@@ -529,6 +532,10 @@ impl Libraries {
             true,
             key,
         )
+    }
+
+    fn fragment_coverage(&self, alpha_to_coverage: bool) -> bool {
+        !self.eds3.alpha_to_coverage && alpha_to_coverage
     }
 
     fn fragment_part_slot(&self, key: u64, a2c: bool, samples: u32) -> Arc<ShaderPart> {
@@ -548,7 +555,7 @@ impl Libraries {
         alpha_to_coverage: bool,
         samples: u32,
     ) -> Arc<ShaderPart> {
-        let a2c = !self.eds3.alpha_to_coverage && alpha_to_coverage;
+        let a2c = self.fragment_coverage(alpha_to_coverage);
         let samples = samples.max(1);
         let slot = self.fragment_part_slot(key, a2c, samples);
         let libs = self.clone();
@@ -561,7 +568,7 @@ impl Libraries {
     }
 
     fn output(&self, key: &PipelineKey) -> Result<vk::Pipeline, String> {
-        let a2c = !self.eds3.alpha_to_coverage && key.alpha_to_coverage;
+        let a2c = self.fragment_coverage(key.alpha_to_coverage);
         let samples = key.samples.max(1);
         let map_key = (
             key.blend,
@@ -589,7 +596,7 @@ impl Libraries {
             let multisample = Self::multisample(a2c, samples);
             let formats = crate::renderer::color_formats(key, self.eds3.color_slots(key.targets));
             let mut rendering = vk::PipelineRenderingCreateInfo::default()
-                .color_attachment_formats(&formats)
+                .color_attachment_formats(formats)
                 .depth_attachment_format(DEPTH_FORMAT)
                 .stencil_attachment_format(DEPTH_FORMAT);
             let mut library = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
@@ -604,7 +611,7 @@ impl Libraries {
             }
             let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
             let mut info = vk::GraphicsPipelineCreateInfo::default()
-                .flags(part_flags())
+                .flags(PART_FLAGS)
                 .color_blend_state(&blend)
                 .multisample_state(&multisample)
                 .push_next(&mut rendering)
@@ -614,6 +621,33 @@ impl Libraries {
             }
             self.create(info)
         })
+        .map_err(|e| e.to_string())
+    }
+
+    fn link_parts(
+        &self,
+        key: &PipelineKey,
+        topology: vk::PrimitiveTopology,
+        vertex_part: &ShaderPart,
+        pixel_part: &ShaderPart,
+    ) -> Result<vk::Pipeline, String> {
+        let vertex_input = self.vertex_input(topology).map_err(|e| e.to_string())?;
+        let v = vertex_part
+            .get_ready()
+            .ok_or("vertex library is unavailable")?
+            .map_err(|e| e.to_string())?;
+        let p = pixel_part
+            .get_ready()
+            .ok_or("fragment library is unavailable")?
+            .map_err(|e| e.to_string())?;
+        let output = self.output(key)?;
+        let libraries = [vertex_input, v, p, output];
+        let mut library_info = vk::PipelineLibraryCreateInfoKHR::default().libraries(&libraries);
+        self.create(
+            vk::GraphicsPipelineCreateInfo::default()
+                .layout(self.layout)
+                .push_next(&mut library_info),
+        )
         .map_err(|e| e.to_string())
     }
 
@@ -628,27 +662,7 @@ impl Libraries {
         had_wait: bool,
     ) -> (Result<vk::Pipeline, String>, u64) {
         let began = std::time::Instant::now();
-        let result = (|| -> Result<vk::Pipeline, String> {
-            let vertex_input = self.vertex_input(topology).map_err(|e| e.to_string())?;
-            let v = vertex_part
-                .get_ready()
-                .expect("vertex part ready")
-                .map_err(|e| e.to_string())?;
-            let p = pixel_part
-                .get_ready()
-                .expect("pixel part ready")
-                .map_err(|e| e.to_string())?;
-            let output = self.output(key)?;
-            let libraries = [vertex_input, v, p, output];
-            let mut library_info =
-                vk::PipelineLibraryCreateInfoKHR::default().libraries(&libraries);
-            self.create(
-                vk::GraphicsPipelineCreateInfo::default()
-                    .layout(self.layout)
-                    .push_next(&mut library_info),
-            )
-            .map_err(|e| e.to_string())
-        })();
+        let result = self.link_parts(key, topology, vertex_part, pixel_part);
         let link_nanos = began.elapsed().as_nanos() as u64;
         let mut stats = self.stats.lock().unwrap_or_else(|p| p.into_inner());
         stats.links += 1;
@@ -663,10 +677,9 @@ impl Libraries {
         (result, link_nanos)
     }
 
-    /// Non-blocking dependency-driven link: ensures both shader parts are compiling on `pool`,
-    /// and runs the fast link immediately when the last unready part completes (or inline if
-    /// both parts are already ready), so no `frey-pipelines` worker thread ever blocks waiting
-    /// on another shader part.
+    /// Ensures both shader parts are compiling on `pool`. The last part's worker links the
+    /// pipeline once both are ready. If both parts finish before registration ends, enqueue
+    /// the link on the pool so the emulation thread can continue preparing draws.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn link_async(
         self: &Arc<Self>,
@@ -688,7 +701,7 @@ impl Libraries {
             key.alpha_to_coverage,
             key.samples,
         );
-        let pending = Arc::new(Pending::default());
+        let pending = Arc::new(Pending::link());
         struct LinkTask {
             remaining: AtomicUsize,
             had_wait: AtomicBool,
@@ -703,19 +716,24 @@ impl Libraries {
             requested_at: std::time::Instant,
         }
         impl LinkTask {
+            fn link(&self, waited_nanos: u64) -> (Result<vk::Pipeline, String>, u64) {
+                self.libraries.link_ready(
+                    &self.key,
+                    self.topology,
+                    &self.v_part,
+                    &self.p_part,
+                    waited_nanos,
+                    self.had_wait.load(Ordering::Acquire),
+                )
+            }
+
             fn release(&self) {
                 if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
                     let waited_nanos = self.requested_at.elapsed().as_nanos() as u64;
-                    let had_wait = self.had_wait.load(Ordering::Acquire);
-                    let (result, link_nanos) = self.libraries.link_ready(
-                        &self.key,
-                        self.topology,
-                        &self.v_part,
-                        &self.p_part,
-                        waited_nanos,
-                        had_wait,
-                    );
+                    self.pending.trace_link_begin();
+                    let (result, link_nanos) = self.link(waited_nanos);
                     self.pending.set(result);
+                    self.pending.trace_link_finished(&self.describe);
                     self.pool_stats.record(link_nanos, self.describe.clone());
                 }
             }
@@ -742,8 +760,17 @@ impl Libraries {
                 task.had_wait.store(true, Ordering::Release);
             }
         }
-        task.release();
-        pending
+        if task.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let waited_nanos = requested_at.elapsed().as_nanos() as u64;
+            let describe = task.describe.clone();
+            pool.queue_link(pending, move || task.link(waited_nanos).0, describe)
+        } else {
+            pool.prioritize_dependencies(
+                &pending,
+                [&v_part, &p_part].map(|part| part.job.get().cloned().unwrap_or_default()),
+            );
+            pending
+        }
     }
 
     /// Links and their parts, for the report
@@ -875,5 +902,95 @@ impl Libraries {
                 unsafe { self.device.destroy_pipeline(pipeline, None) };
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ash::vk::Handle;
+
+    #[test]
+    fn already_built_shader_parts_link_on_a_worker() {
+        static PARTS: AtomicUsize = AtomicUsize::new(0);
+        // A Vulkan dispatch stub whose handles tell worker builds from the caller's.
+        unsafe extern "system" fn create_pipelines(
+            _device: vk::Device,
+            _cache: vk::PipelineCache,
+            count: u32,
+            infos: *const vk::GraphicsPipelineCreateInfo<'_>,
+            _allocator: *const vk::AllocationCallbacks<'_>,
+            pipelines: *mut vk::Pipeline,
+        ) -> vk::Result {
+            let worker = std::thread::current()
+                .name()
+                .is_some_and(|name| name.starts_with("frey-pipelines-"));
+
+            for index in 0..count as usize {
+                // SAFETY: ash passes count creation infos and result handles.
+                let flags = unsafe { (*infos.add(index)).flags };
+                if flags.contains(vk::PipelineCreateFlags::LIBRARY_KHR) {
+                    if flags != PART_FLAGS {
+                        return vk::Result::ERROR_INITIALIZATION_FAILED;
+                    }
+                    PARTS.fetch_add(1, Ordering::Relaxed);
+                }
+                let handle = vk::Pipeline::from_raw(if worker { 1 } else { 2 });
+                unsafe { pipelines.add(index).write(handle) };
+            }
+            vk::Result::SUCCESS
+        }
+
+        // SAFETY: this test only calls vkCreateGraphicsPipelines with the local stub above.
+        let device = unsafe {
+            ash::Device::load_with(
+                |name| match name.to_bytes() {
+                    b"vkCreateGraphicsPipelines" => create_pipelines as *const core::ffi::c_void,
+                    _ => std::ptr::null(),
+                },
+                vk::Device::null(),
+            )
+        };
+        let libraries = Arc::new(Libraries::new(
+            device,
+            vk::PipelineLayout::null(),
+            vk::PipelineCache::null(),
+            false,
+            Default::default(),
+            None,
+            None,
+        ));
+        let mut pool = PipelinePool::new();
+        let topology = vk::PrimitiveTopology::TRIANGLE_LIST;
+        let key = PipelineKey {
+            vertex: 3,
+            pixel: 4,
+            blend: [0; crate::renderer::MAX_TARGETS],
+            color_mask: 0,
+            alpha_to_coverage: false,
+            targets: 0,
+            cull: 0,
+            topology: topology.as_raw(),
+            depth: 0,
+            formats: [vk::Format::UNDEFINED; crate::renderer::MAX_TARGETS],
+            clip_disabled: false,
+            samples: 1,
+        };
+        let module = vk::ShaderModule::null();
+        let vertex = libraries.prebuild_vertex_shader(&pool, key.vertex, module, false, false);
+        let pixel = libraries.prebuild_fragment_shader(&pool, key.pixel, module, false, 1);
+        for part in [vertex, pixel] {
+            if let Some(job) = part.job.get().and_then(Weak::upgrade) {
+                assert_eq!(job.wait().unwrap().as_raw(), 1);
+            }
+            assert_eq!(part.get_ready(), Some(Ok(vk::Pipeline::from_raw(1))));
+        }
+        let linked =
+            libraries.link_async(&pool, key, topology, module, module, false, "link".into());
+        assert_eq!(linked.wait().unwrap().as_raw(), 1);
+        assert_eq!(PARTS.load(Ordering::Relaxed), 4);
+        pool.finish();
+        assert_eq!(pool.statistics().made, 3);
+        assert_eq!(libraries.stats.lock().unwrap().links, 1);
     }
 }

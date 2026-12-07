@@ -11,7 +11,7 @@
 
 pub mod names;
 pub mod status;
-mod xam;
+pub(crate) mod xam;
 pub(crate) mod xboxkrnl;
 
 pub(crate) use xboxkrnl::critical_section::initialize_section as critical_section_initialize;

@@ -408,7 +408,11 @@ pub fn ke_release_mutant(call: &mut Call) -> Result<Outcome, Failure> {
 pub fn nt_close(call: &mut Call) -> Result<Outcome, Failure> {
     let handle = call.argument_u32(0);
     let object = call.kernel.handles.object(handle);
-    let closed = call.kernel.handles.close(handle);
+    let closed = {
+        let contended = call.kernel.scheduler.contended.clone();
+        let _held = contended.lock().unwrap_or_else(|p| p.into_inner());
+        call.kernel.handles.close(handle)
+    };
     if closed {
         if let Some(object) = object {
             if !call.kernel.handles.has_object(object) {

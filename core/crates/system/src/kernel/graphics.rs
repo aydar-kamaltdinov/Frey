@@ -58,6 +58,11 @@ pub struct Graphics {
 }
 
 impl Graphics {
+    /// Hands the command processor its renderer
+    pub fn attach_renderer(&mut self, renderer: Box<dyn frey_gpu::renderer::Renderer>) {
+        self.processor().renderer = Some(renderer);
+    }
+
     /// The command processor, locked (waits while the GPU thread is processing)
     pub fn processor(&self) -> MutexGuard<'_, CommandProcessor> {
         self.processor.lock().unwrap_or_else(|e| e.into_inner())

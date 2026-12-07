@@ -1,19 +1,18 @@
 // Copyright (C) 2026 Aydar Kamaltdinov
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Quad patches on the GPU's tessellator where the driver has tessellation shaders
-//! (`Device::tessellation`; env FREY_HW_TESSELLATION=0 keeps the CPU's grids).
+//! Experimental hardware subdivision for quad patches (`FREY_HW_TESSELLATION=1`).
 //!
-//! Without it the CPU makes each quad patch's grid as an index list (`geometry::patch_grid`):
-//! Fable II's terrain is ~3.1M indices a frame read by the GPU from ~11k patch values. With
-//! it a draw has one index a patch, its cell (number << 5 | segments a side - 1,
+//! The default path specifies every triangle in an index list (`geometry::patch_grid`) so
+//! drivers receive the same topology and primitive order. Hardware subdivision uses a single
+//! index per patch, its cell (number << 5 | segments a side - 1,
 //! `geometry::patch_cells`); the fixed vertex stage passes the cell on (`tessellation/
 //! patch.vert`), the control stage cuts every edge and the inside into the cell's segments,
 //! equally spaced (`patch.tesc`), and the title's vertex shader runs as the evaluation stage
 //! with R0 = (patch number, u, v, 0) from the cell and the tessellation coordinate
-//! (`shader::PATCH_HARDWARE`) — the same grid points and (u, v) as the CPU's lists.
-//! Sources: Vulkan spec "Tessellation" (quads, equal spacing, the upper-left domain origin
-//! that makes the grid's counter-clockwise corners clockwise, `shader.rs`).
+//! (`shader::PATCH_HARDWARE`). Vulkan leaves the rectangular domain subdivision and the
+//! order of generated primitives and vertices implementation-dependent.
+//! Source: Vulkan specification, "Quad Tessellation".
 //!
 //! Turnip renders any pass that contains these stages in system memory. `FREY_TESS_PASS=1`
 //! puts these draws in their own pass (`PassEnd::Tessellation` in `renderer`). Fable II

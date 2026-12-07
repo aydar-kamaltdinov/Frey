@@ -42,11 +42,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<ImportLibrary>> {
     let table_size = bytes.u32_be(IMPORT_STRING_TABLE_SIZE)? as usize;
     let count = bytes.u32_be(IMPORT_LIBRARY_COUNT)? as usize;
     let table = bytes.slice(IMPORT_STRING_TABLE, table_size)?;
-    let names: Vec<String> = table
-        .split(|&byte| byte == 0)
-        .filter(|name| !name.is_empty())
-        .map(|name| String::from_utf8_lossy(name).into_owned())
-        .collect();
+    let names = library_names(table);
     let mut libraries = Vec::with_capacity(count);
     let mut at = IMPORT_STRING_TABLE + table_size;
     for _ in 0..count {
@@ -73,6 +69,24 @@ pub fn parse(data: &[u8]) -> Result<Vec<ImportLibrary>> {
         at += size;
     }
     Ok(libraries)
+}
+
+/// The names of the string table: each ends with a zero and the next one starts at the next
+/// multiple of `IMPORT_NAME_ALIGNMENT`. The bytes in between are padding and need not be
+/// zero: the headers a title update's delta patch makes keep stray bytes there (Gears of War
+/// 2 TU6 has "xboxkrnl.exe\0\0t\0xam.xex\0"), which must not count as a name.
+fn library_names(table: &[u8]) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut at = 0;
+    while at < table.len() {
+        let rest = &table[at..];
+        let length = rest.iter().position(|&byte| byte == 0).unwrap_or(rest.len());
+        if length > 0 {
+            names.push(String::from_utf8_lossy(&rest[..length]).into_owned());
+        }
+        at += (length + 1).next_multiple_of(IMPORT_NAME_ALIGNMENT);
+    }
+    names
 }
 
 /// Reads one library's import records from the decoded image based at `image_base`.
@@ -139,5 +153,11 @@ mod tests {
             }
         );
         assert_eq!(imports[1].kind, ImportKind::Thunk);
+    }
+
+    #[test]
+    fn padding_between_names_is_not_a_name() {
+        let names = library_names(b"xboxkrnl.exe\0\0t\0xam.xex\0");
+        assert_eq!(names, ["xboxkrnl.exe", "xam.xex"]);
     }
 }

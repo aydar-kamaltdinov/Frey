@@ -15,6 +15,8 @@ mod arithmetic;
 pub(crate) use arithmetic::mask64;
 mod branch;
 mod cache;
+mod dispatch;
+pub(crate) use dispatch::InstructionDispatch;
 mod float;
 mod handlers;
 mod integer;
@@ -100,9 +102,7 @@ const INSTRUCTION_BYTES: u32 = 4;
 /// The interpreter for one memory type. Generic so that the memory's accessors inline into the
 /// handlers (decision F8: no virtual call per load, store or instruction fetch).
 pub struct Interpreter<M: Memory> {
-    decoder: Decoder,
-    /// Handler of each table row, by row index
-    handlers: Vec<Option<Handler<M>>>,
+    dispatch: InstructionDispatch<M>,
     cache: cache::DecodeCache<M>,
 }
 
@@ -114,38 +114,24 @@ impl<M: Memory> Default for Interpreter<M> {
 
 impl<M: Memory> Interpreter<M> {
     pub fn new() -> Self {
-        let decoder = Decoder::new();
-        let table = handlers::handlers::<M>();
-        let handlers = (0..decoder.row_count())
-            .map(|index| {
-                let mnemonic = decoder.row(index as u16).mnemonic;
-                table
-                    .iter()
-                    .find(|(name, _)| *name == mnemonic)
-                    .map(|(_, handler)| *handler)
-            })
-            .collect();
         Self {
-            decoder,
-            handlers,
+            dispatch: InstructionDispatch::new(),
             cache: cache::DecodeCache::new(),
         }
     }
 
     pub fn decoder(&self) -> &Decoder {
-        &self.decoder
+        self.dispatch.decoder()
     }
 
     /// For the JIT: the mnemonic and handler of `word`, if it decodes to a row with one.
     pub(crate) fn lookup(&self, word: u32) -> Option<(&'static str, Handler<M>)> {
-        let instruction = self.decoder.decode(word)?;
-        let handler = self.handlers[instruction.index as usize]?;
-        Some((instruction.opcode.mnemonic, handler))
+        self.dispatch.lookup(word)
     }
 
     /// Whether table row `index` has a handler.
     pub fn is_implemented(&self, index: u16) -> bool {
-        self.handlers[index as usize].is_some()
+        self.dispatch.handler(index).is_some()
     }
 
     /// Runs up to `max_steps` instructions; returns how many retired and the exit, if any.
@@ -357,13 +343,26 @@ impl<M: Memory> Interpreter<M> {
     /// Fetches and decodes the instruction at `pc` and caches it.
     #[cold]
     fn decode_at(&mut self, pc: u32, memory: &mut M) -> Result<(Handler<M>, u32), Exit> {
-        let word = memory.read_u32(pc).map_err(Exit::MemoryFault)?;
-        let instruction = self.decoder.decode(word).ok_or(Exit::Undefined { word })?;
-        let handler = self.handlers[instruction.index as usize].ok_or(Exit::Unimplemented {
-            mnemonic: &instruction.opcode.mnemonic,
-            word,
-        })?;
-        memory.watch_code(pc);
+        let word = loop {
+            let epoch = memory.code_epoch();
+            let fetched = memory.watch_code(pc).and_then(|()| memory.read_u32(pc));
+            if memory.code_epoch() == epoch {
+                self.cache.sync(epoch);
+                break fetched.map_err(Exit::MemoryFault)?;
+            }
+            // Invalidation also clears the page watch. Retry both the watch and the fetch.
+        };
+        let instruction = self
+            .decoder()
+            .decode(word)
+            .ok_or(Exit::Undefined { word })?;
+        let handler = self
+            .dispatch
+            .handler(instruction.index)
+            .ok_or(Exit::Unimplemented {
+                mnemonic: &instruction.opcode.mnemonic,
+                word,
+            })?;
         self.cache.insert(pc, handler, word);
         Ok((handler, word))
     }

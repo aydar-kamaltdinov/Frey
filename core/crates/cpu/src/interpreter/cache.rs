@@ -12,7 +12,9 @@ use super::Handler;
 use crate::memory::Memory;
 
 pub(super) const PAGE_SHIFT: u32 = 12;
-const PAGE_COUNT: usize = 1 << (32 - PAGE_SHIFT);
+const L2_BITS: usize = 10;
+const L1_COUNT: usize = 1 << (32 - PAGE_SHIFT as usize - L2_BITS);
+const L2_COUNT: usize = 1 << L2_BITS;
 pub(super) const SLOTS: usize = 1 << (PAGE_SHIFT - 2);
 
 /// A decoded slot: the handler (`None` = not decoded yet) and the instruction word.
@@ -21,8 +23,12 @@ pub(super) type Slot<M> = (Option<Handler<M>>, u32);
 /// Fixed sizes, so masked indices need no bounds checks
 pub(super) type Page<M> = [Slot<M>; SLOTS];
 
+type Chunk<M> = [Option<Box<Page<M>>>; L2_COUNT];
+
 pub(super) struct DecodeCache<M: Memory> {
-    pages: Box<[Option<Box<Page<M>>>; PAGE_COUNT]>,
+    /// Two-level page directory (1024 × 1024 pages): 8 KiB initial footprint per worker
+    /// instead of a flat 8 MiB table across all 4 GiB of guest address space.
+    chunks: Box<[Option<Box<Chunk<M>>>; L1_COUNT]>,
     /// Pages with decoded slots, for a cheap flush
     filled: Vec<u32>,
     /// The memory's code epoch the contents belong to
@@ -33,12 +39,7 @@ pub(super) struct DecodeCache<M: Memory> {
 impl<M: Memory> DecodeCache<M> {
     pub fn new() -> Self {
         Self {
-            pages: (0..PAGE_COUNT)
-                .map(|_| None)
-                .collect::<Vec<_>>()
-                .into_boxed_slice()
-                .try_into()
-                .unwrap_or_else(|_| unreachable!()),
+            chunks: Box::new(std::array::from_fn(|_| None)),
             filled: Vec::new(),
             epoch: 0,
             flushes: 0,
@@ -55,7 +56,10 @@ impl<M: Memory> DecodeCache<M> {
     #[cold]
     fn flush(&mut self, epoch: u64) {
         for page in self.filled.drain(..) {
-            self.pages[page as usize] = None;
+            let page = page as usize;
+            if let Some(chunk) = self.chunks[page >> L2_BITS].as_deref_mut() {
+                chunk[page & (L2_COUNT - 1)] = None;
+            }
         }
         self.epoch = epoch;
         self.flushes += 1;
@@ -63,7 +67,7 @@ impl<M: Memory> DecodeCache<M> {
 
     #[inline(always)]
     pub fn get(&self, pc: u32) -> Option<(Handler<M>, u32)> {
-        let page = self.pages[(pc >> PAGE_SHIFT) as usize].as_deref()?;
+        let page = self.page(pc)?;
         let (handler, word) = page[(pc >> 2) as usize & (SLOTS - 1)];
         Some((handler?, word))
     }
@@ -71,12 +75,16 @@ impl<M: Memory> DecodeCache<M> {
     /// The decoded slots of the page holding `pc`, if any were decoded
     #[inline(always)]
     pub fn page(&self, pc: u32) -> Option<&Page<M>> {
-        self.pages[(pc >> PAGE_SHIFT) as usize].as_deref()
+        let index = (pc >> PAGE_SHIFT) as usize;
+        let chunk = self.chunks[index >> L2_BITS].as_deref()?;
+        chunk[index & (L2_COUNT - 1)].as_deref()
     }
 
     pub fn insert(&mut self, pc: u32, handler: Handler<M>, word: u32) {
         let index = (pc >> PAGE_SHIFT) as usize;
-        let page = self.pages[index].get_or_insert_with(|| {
+        let chunk = self.chunks[index >> L2_BITS]
+            .get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
+        let page = chunk[index & (L2_COUNT - 1)].get_or_insert_with(|| {
             self.filled.push(index as u32);
             Box::new([(None, 0); SLOTS])
         });

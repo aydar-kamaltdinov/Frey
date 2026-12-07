@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use frey_cpu::interpreter::{Exit, Interpreter};
-use frey_cpu::jit::{Jit, SharedCodeCache};
+use frey_cpu::jit::Jit;
 use frey_cpu::memory::Memory;
 use frey_cpu::state::ThreadState;
 use frey_formats::xex::Xex;
@@ -22,6 +22,7 @@ use crate::system_data::SystemData;
 
 pub mod display_sync;
 pub(crate) mod fast_calls;
+mod import_trace;
 mod journal;
 pub mod parallel;
 pub(crate) mod spin_trace;
@@ -146,25 +147,14 @@ pub struct System {
     turns: u64,
     /// The last turn ended in a yield (`run_thread`)
     yielded: bool,
-    /// Debugging: an import whose calls are logged with their arguments (env `FREY_TRACE_IMPORT`)
-    trace_import: Option<String>,
+    trace: import_trace::Trace,
     /// Per thread id: quanta run, instructions, host nanoseconds of its scheduler turns (the
     /// quantum plus the scheduler work around it) — where wall time goes
     pub thread_time: crate::address_map::AddressMap<(u64, u64, u64)>,
     /// Host nanoseconds in the command processor and renderer (when they had work)
     pub graphics_nanos: u64,
-    /// With `FREY_TRACE_IMPORT=*`: tracing of every import starts once a file whose name
-    /// contains this text is opened (env `FREY_TRACE_AFTER`; empty: from the start)
-    trace_after: Option<String>,
-    /// Imports left out of `*` tracing (env `FREY_TRACE_SKIP`, comma-separated names): the
-    /// frequent ones that would use up the trace limit
-    trace_skip: Vec<String>,
     /// Debug-print traps seen (`debug_print`)
     debug_prints: usize,
-    /// Calls traced so far in `*` mode
-    traced: u64,
-    /// The call being made is traced: its result is logged too
-    tracing_call: bool,
     /// Where host threads running guest code spent their time (`parallel`)
     pub worker_time: parallel::WorkerTime,
     /// When workers last serviced graphics and checked waits (`parallel`)
@@ -173,13 +163,10 @@ pub struct System {
     /// no check means no deadline is noticed
     pub housekeeping_gap: (u64, f32),
     housekeeping_seen: u64,
-    /// The workers' event rings, kept across runs (`journal`)
-    journal: Vec<journal::Ring>,
     /// Pad 0 as the host last set it, read while workers run (`run_for`)
     pub controls: Option<std::sync::Arc<std::sync::Mutex<crate::kernel::input::Controls>>>,
-    /// The workers' JITs between runs (`parallel`)
-    shared_jit: Option<SharedCodeCache<GuestMemory>>,
-    worker_cpus: Vec<parallel::WorkerCpu>,
+    /// Host worker threads and their state between runs
+    workers: parallel::Workers,
     /// Kernel calls made under the workers' lock, by call site: (calls, nanoseconds held)
     pub locked_call_time: frey_gpu::fast_hash::FastMap<u32, (u64, u64)>,
     /// The longest hold of the workers' lock per call site, and the latest holds over
@@ -187,19 +174,12 @@ pub struct System {
     /// while one is held no other worker reaches the kernel
     pub longest_hold: frey_gpu::fast_hash::FastMap<u32, (u64, f32)>,
     pub long_holds: std::collections::VecDeque<(u32, u64, f32)>,
-    /// The host threads the workers run on, started with the first run (`worker_pool`)
-    worker_pool: Option<worker_pool::WorkerPool>,
-    /// Cached fast-call tables kept across worker runs (`fast_calls::FastCalls::refresh`)
-    fast_calls: Option<fast_calls::FastCalls>,
     /// The live view's server, when started (`start_live`)
     pub live: Option<crate::live::Live>,
 }
 
 /// Presented frame times kept for reports
 const PRESENT_LOG_LIMIT: usize = 1 << 20;
-
-/// Calls logged per traced import
-const TRACE_LIMIT: u64 = 100_000;
 
 /// `FREY_WATCH_OBJECT=<hex pc>,<hex offset>,<hex length>[,<hex register>]`
 fn watch_object() -> Option<(u32, u32, u32, u32)> {
@@ -219,7 +199,6 @@ fn watch_object() -> Option<(u32, u32, u32, u32)> {
     })
 }
 
-/// The trace limit: `FREY_TRACE_LIMIT` or [`TRACE_LIMIT`]
 /// Words printed at each register of a traced instruction (`FREY_TRACE_WORDS`, default 1)
 fn traced_words() -> u32 {
     static WORDS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -228,16 +207,6 @@ fn traced_words() -> u32 {
             .ok()
             .and_then(|text| text.parse().ok())
             .unwrap_or(1)
-    })
-}
-
-fn trace_limit() -> u64 {
-    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        std::env::var("FREY_TRACE_LIMIT")
-            .ok()
-            .and_then(|text| text.parse().ok())
-            .unwrap_or(TRACE_LIMIT)
     })
 }
 
@@ -511,19 +480,7 @@ impl System {
                 missing.join(", ")
             );
         }
-        let shared_jit = if parallel::enabled() {
-            let cache = SharedCodeCache::new(memory.view(), true);
-            if std::env::var("FREY_NO_PRECOMPILE").as_deref() != Ok("1") {
-                if !image.pdata_functions.is_empty() {
-                    cache.precompile(&image.pdata_functions);
-                } else {
-                    cache.precompile(&[image.entry_point]);
-                }
-            }
-            Some(cache)
-        } else {
-            None
-        };
+        let workers = parallel::Workers::for_image(&memory, &image);
         Ok(Self {
             memory,
             data,
@@ -533,30 +490,18 @@ impl System {
             imports,
             import_by_site,
             retired_instructions: 0,
-            trace_import: std::env::var("FREY_TRACE_IMPORT").ok(),
+            trace: import_trace::Trace::from_env(),
             thread_time: Default::default(),
             graphics_nanos: 0,
-            trace_after: std::env::var("FREY_TRACE_AFTER")
-                .ok()
-                .filter(|text| !text.is_empty()),
             debug_prints: 0,
-            trace_skip: std::env::var("FREY_TRACE_SKIP")
-                .map(|text| text.split(',').map(str::to_string).collect())
-                .unwrap_or_default(),
-            traced: 0,
-            tracing_call: false,
             worker_time: Default::default(),
             last_housekeeping: 0,
             housekeeping_gap: (0, 0.0),
             housekeeping_seen: 0,
-            journal: Vec::new(),
-            shared_jit,
-            worker_cpus: Vec::new(),
+            workers,
             locked_call_time: Default::default(),
             longest_hold: Default::default(),
             long_holds: Default::default(),
-            worker_pool: None,
-            fast_calls: None,
             controls: None,
             live: None,
             samples: Default::default(),
@@ -1039,7 +984,7 @@ impl System {
     fn log_traced_pcs(&mut self, thread_id: u32) {
         // At most FREY_TRACE_LIMIT lines (shared with import tracing)
         for record in frey_cpu::jit::trace::take_traces() {
-            if self.traced >= trace_limit() {
+            if !self.trace.note_instruction() {
                 continue;
             }
             // Debugging (env FREY_WATCH_OBJECT=<hex pc>,<hex offset>,<hex length>): writes to
@@ -1057,7 +1002,6 @@ impl System {
                     }
                 }
             }
-            self.traced += 1;
             // Debugging (env FREY_TRACE_PEEK=<reg>:<hex offset>[:<hex offset>...],...): at each
             // traced instruction the four floats at register + offsets (a pointer at each
             // offset but the last)
@@ -1247,6 +1191,7 @@ impl System {
                 nanos as f64 / 1e3 / count.max(1) as f64
             ));
         }
+        lines.extend(fast_calls::mutant_report());
         lines
     }
 
@@ -1254,7 +1199,7 @@ impl System {
         let thread_id = self.kernel.scheduler.threads[index].block.id;
         if let Some(function) = self.kernel.internal_calls.get(&call_site).copied() {
             self.wake_pending = true;
-            return self.finish_call(index, state, call_site, None, function);
+            return self.finish_call(index, state, call_site, None, function, false);
         }
         let Some(&slot) = self.import_by_site.get(&call_site) else {
             self.wake_pending = true;
@@ -1275,36 +1220,10 @@ impl System {
         }
         entry.calls += 1;
         let (calls, function) = (entry.calls, entry.function);
-        let all = self.trace_import.as_deref() == Some("*");
-        if all {
-            if let Some(text) = &self.trace_after {
-                let opened = self.kernel.files.log.iter().rev().take(1).any(|line| {
-                    line.starts_with("open") && line.to_ascii_lowercase().contains(text.as_str())
-                });
-                if opened {
-                    self.trace_after = None;
-                }
-            }
-        }
-        let skipped = all
-            && self.imports[slot]
-                .import
-                .name
-                .is_some_and(|name| self.trace_skip.iter().any(|skip| skip == name));
-        let traced_all =
-            all && !skipped && self.trace_after.is_none() && self.traced < trace_limit();
-        if traced_all {
-            self.traced += 1;
-        }
-        // FREY_TRACE_IMPORT=<name>[,<name>...]: those imports (or * for all)
-        let named = self.trace_import.as_deref().is_some_and(|list| {
-            self.imports[slot]
-                .import
-                .name
-                .is_some_and(|name| list.split(',').any(|item| item == name))
-        });
-        if traced_all || (named && calls <= trace_limit()) {
-            self.tracing_call = true;
+        let traced = self
+            .trace
+            .select_import(entry.import.name, calls, &self.kernel.files.log);
+        if traced {
             let name = self.imports[slot].import.display_name();
             let callers: Vec<String> = self
                 .guest_callers(state)
@@ -1335,7 +1254,7 @@ impl System {
                 thread: thread_id,
             });
         };
-        let after = self.finish_call(index, state, call_site, Some(slot), function);
+        let after = self.finish_call(index, state, call_site, Some(slot), function, traced);
         if signals_before.is_some_and(|before| before != crate::kernel::objects::signals()) {
             self.wake_pending = true;
         }
@@ -1392,6 +1311,7 @@ impl System {
         call_site: u32,
         slot: Option<usize>,
         function: hle::Function,
+        traced: bool,
     ) -> AfterCall {
         let thread_id = self.kernel.scheduler.threads[index].block.id;
         // Only failures need the import's description; it is cloned there, not per call
@@ -1411,7 +1331,7 @@ impl System {
             image: &self.image,
         };
         let outcome = function(&mut call);
-        if std::mem::take(&mut self.tracing_call) {
+        if traced {
             let result = match &outcome {
                 Ok(Outcome::Return(value)) | Ok(Outcome::Yield(value)) => format!("{value:#x}"),
                 Ok(other) => format!("{other:?}"),
@@ -1449,6 +1369,14 @@ impl System {
                     .and_then(|frame| self.memory.read_u32(frame.wrapping_sub(8)))
                     .unwrap_or(0);
                 let since = (self.kernel.clock.system_time(), state.lr as u32, caller);
+                if !wait.objects.is_empty() {
+                    self.kernel
+                        .scheduler
+                        .contended
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .extend(wait.objects.iter().copied());
+                }
                 let thread = &mut self.kernel.scheduler.threads[index];
                 thread.status = ThreadStatus::Waiting(wait);
                 thread.waiting_since = Some(since);
@@ -1490,7 +1418,7 @@ impl Drop for System {
 mod audit_deep {
     use super::*;
 
-    fn empty_system() -> System {
+    pub(super) fn empty_system() -> System {
         System {
             memory: GuestMemory::new(),
             data: Default::default(),
@@ -1507,32 +1435,24 @@ mod audit_deep {
             wake_pending: false,
             turns: 0,
             yielded: false,
-            trace_import: None,
+            trace: Default::default(),
             thread_time: Default::default(),
             graphics_nanos: 0,
-            trace_after: None,
-            trace_skip: Vec::new(),
             debug_prints: 0,
-            traced: 0,
-            tracing_call: false,
             worker_time: Default::default(),
             last_housekeeping: 0,
             housekeeping_gap: (0, 0.0),
             housekeeping_seen: 0,
-            journal: Vec::new(),
-            shared_jit: None,
-            worker_cpus: Vec::new(),
+            workers: Default::default(),
             locked_call_time: Default::default(),
             longest_hold: Default::default(),
             long_holds: Default::default(),
-            worker_pool: None,
-            fast_calls: None,
             controls: None,
             live: None,
         }
     }
 
-    fn import_test_system() -> (System, ThreadState) {
+    pub(super) fn import_test_system() -> (System, ThreadState) {
         let mut system = empty_system();
         system.kernel.tls = crate::kernel::tls::Tls::new(Default::default());
         create_thread(
@@ -1669,7 +1589,7 @@ mod audit_deep {
         assert_eq!(system.memory.read_u32(slot).unwrap(), 0);
     }
 
-    fn add_test_import(system: &mut System, name: &'static str) -> u32 {
+    pub(super) fn add_test_import(system: &mut System, name: &'static str) -> u32 {
         let slot = system.imports.len();
         let site = 0x1000 + 4 * slot as u32;
         system.import_by_site.insert(site, slot);
@@ -1688,7 +1608,7 @@ mod audit_deep {
     #[test]
     fn pure_queries_still_execute_and_trace_without_requesting_a_wake() {
         let (mut system, mut state) = import_test_system();
-        system.trace_import = Some("*".into());
+        system.trace = import_trace::Trace::everything_for_test();
         let frequency = add_test_import(&mut system, "KeQueryPerformanceFrequency");
         assert!(matches!(
             system.call_import(0, &mut state, frequency),
@@ -1788,6 +1708,36 @@ mod audit_deep {
                 ThreadStatus::Ready
             ));
         }
+    }
+
+    #[test]
+    fn a_stopped_import_does_not_trace_a_later_internal_call() {
+        let (mut system, mut state) = import_test_system();
+        system.trace = import_trace::Trace::everything_for_test();
+        let missing = add_test_import(&mut system, "UnimplementedForTraceTest");
+        let internal = 0x3000;
+        system.kernel.internal_calls.insert(
+            internal,
+            hle::find("xboxkrnl.exe", "KeGetCurrentProcessType").unwrap(),
+        );
+        assert!(matches!(
+            system.call_import(0, &mut state, missing),
+            AfterCall::Stop(Stop::UnimplementedImport { .. })
+        ));
+        assert!(system
+            .kernel
+            .log
+            .iter()
+            .any(|line| line.starts_with("trace ")));
+        assert!(matches!(
+            system.call_import(0, &mut state, internal),
+            AfterCall::Continue
+        ));
+        assert!(!system
+            .kernel
+            .log
+            .iter()
+            .any(|line| line.starts_with("  ->")));
     }
 
     #[test]

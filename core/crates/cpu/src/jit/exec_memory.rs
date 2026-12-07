@@ -14,9 +14,57 @@
 
 use std::ptr::NonNull;
 
-/// Bytes reserved for generated code; blocks are appended until it is full, then all are
-/// dropped and translation starts over.
-pub const CODE_CAPACITY: usize = 64 << 20;
+/// Bytes reserved for single-part generated code (`ExecMemory::new`). Blocks are appended
+/// until it is full, then translation starts over. Main paths grow from the start and
+/// slow paths from the end; 128 MiB is the most a direct `B` (`±128 MiB`) spans from the
+/// first main-path word to the last slow-path word. Pages are only backed once written.
+pub const CODE_CAPACITY: usize = 128 << 20;
+const _: () = assert!(
+    CODE_CAPACITY <= 1 << 27,
+    "B between the halves would be out of range"
+);
+
+/// Total executable mapping reserved for the shared code ring (`ExecMemory::ring`).
+/// Fable II's steady-state working set (`~145–160 MiB` of main + slow paths) exceeded 128 MiB
+/// and caused repeated 4 MiB part evictions during gameplay. With a 256 MiB mapping:
+/// - `[0 .. RING_VENEER_BYTES)` holds the lower 16-byte far-branch veneer pool (`L`),
+/// - `[RING_VENEER_BYTES .. RING_CAPACITY - RING_VENEER_BYTES)` holds `RING_PARTS` contiguous
+///   code parts (`252 MiB`), and
+/// - `[RING_CAPACITY - RING_VENEER_BYTES .. RING_CAPACITY)` holds the upper veneer pool (`U`).
+/// Every link site in the lower half `[2 MiB .. 128 MiB)` reaches every veneer in `L` via a
+/// single atomic `B imm26`, and every link site in the upper half `[128 MiB .. 254 MiB)`
+/// reaches every veneer in `U` via a single atomic `B imm26`.
+pub const RING_CAPACITY: usize = 256 << 20;
+pub const RING_VENEER_BYTES: usize = 2 << 20;
+pub const VENEER_BYTES: usize = 16;
+pub const RING_VENEERS_PER_HALF: usize = RING_VENEER_BYTES / VENEER_BYTES;
+
+/// Independently reclaimable parts in the shared 256 MiB arena (`~3.94 MiB` per part).
+pub const RING_PARTS: usize = 64;
+pub const RING_PART_BYTES: usize = (RING_CAPACITY - 2 * RING_VENEER_BYTES) / RING_PARTS;
+
+const _: () = {
+    const B_MIN_BYTES: isize = -(1isize << 27);
+    const B_MAX_BYTES: isize = (1isize << 27) - 4;
+    assert!(RING_CAPACITY.is_power_of_two());
+    assert!(RING_PARTS.is_power_of_two());
+    assert!(RING_VENEER_BYTES.is_multiple_of(2 << 20));
+    assert!((RING_CAPACITY - 2 * RING_VENEER_BYTES).is_multiple_of(RING_PARTS));
+    assert!(RING_PART_BYTES.is_multiple_of(64 << 10));
+    assert!(RING_PART_BYTES <= 1 << 27, "intra-part B out of range");
+    // Lower half `[RING_VENEER_BYTES .. RING_CAPACITY / 2 - 4]` -> lower pool `[0 .. RING_VENEER_BYTES - VENEER_BYTES]`
+    let lower_min = 0isize - (RING_CAPACITY / 2 - 4) as isize;
+    let lower_max = (RING_VENEER_BYTES - VENEER_BYTES) as isize - RING_VENEER_BYTES as isize;
+    assert!(lower_min >= B_MIN_BYTES && lower_max <= B_MAX_BYTES);
+    // Upper half `[RING_CAPACITY / 2 .. RING_CAPACITY - RING_VENEER_BYTES - 4]` -> upper pool
+    let upper_min = (RING_CAPACITY - RING_VENEER_BYTES) as isize
+        - (RING_CAPACITY - RING_VENEER_BYTES - 4) as isize;
+    let upper_max = (RING_CAPACITY - VENEER_BYTES) as isize - (RING_CAPACITY / 2) as isize;
+    assert!(upper_min >= B_MIN_BYTES && upper_max <= B_MAX_BYTES);
+};
+
+/// Each main or slow path starts on this byte boundary.
+pub(super) const PATH_ALIGNMENT: usize = 16;
 
 #[cfg(target_os = "macos")]
 extern "C" {
@@ -83,8 +131,14 @@ pub struct ExecMemory {
     /// Where code is written (the same as `base` except with two views).
     write: NonNull<u8>,
     capacity: usize,
-    /// The main paths fill the first half from its start, the slow paths the second half
-    /// (`append_cold`): within 64 MiB of each other, so a B reaches across
+    /// Byte offset from `base` to part 0 (`0` for single-part, `RING_VENEER_BYTES` for ring).
+    code_offset: usize,
+    /// Bytes per code part.
+    part_bytes: usize,
+    /// Contiguous code parts starting at `base + code_offset`; code goes into `part`.
+    parts: usize,
+    part: usize,
+    /// Aligned bytes occupied by main and slow paths at opposite ends of the current part.
     used: usize,
     cold_used: usize,
     mode: Mode,
@@ -121,7 +175,10 @@ fn map(
 
 impl ExecMemory {
     pub fn new() -> Option<Self> {
-        let capacity = CODE_CAPACITY;
+        Self::with_capacity(CODE_CAPACITY)
+    }
+
+    fn with_capacity(capacity: usize) -> Option<Self> {
         #[cfg(target_os = "macos")]
         {
             let base = map(
@@ -134,6 +191,10 @@ impl ExecMemory {
                 base,
                 write: base,
                 capacity,
+                code_offset: 0,
+                part_bytes: capacity,
+                parts: 1,
+                part: 0,
                 used: 0,
                 cold_used: 0,
                 mode: Mode::MapJit,
@@ -159,6 +220,10 @@ impl ExecMemory {
                     base,
                     write: base,
                     capacity,
+                    code_offset: 0,
+                    part_bytes: capacity,
+                    parts: 1,
+                    part: 0,
                     used: 0,
                     cold_used: 0,
                     mode: Mode::Protect { page },
@@ -197,6 +262,10 @@ impl ExecMemory {
             base,
             write: base,
             capacity,
+            code_offset: 0,
+            part_bytes: capacity,
+            parts: 1,
+            part: 0,
             used: 0,
             cold_used: 0,
             mode: Mode::Huge,
@@ -242,6 +311,10 @@ impl ExecMemory {
                     base,
                     write,
                     capacity,
+                    code_offset: 0,
+                    part_bytes: capacity,
+                    parts: 1,
+                    part: 0,
                     used: 0,
                     cold_used: 0,
                     mode: Mode::DualView,
@@ -262,76 +335,132 @@ impl ExecMemory {
         !matches!(self.mode, Mode::Protect { .. })
     }
 
-    /// Room left for main paths
-    pub fn remaining(&self) -> usize {
-        self.capacity / 2 - self.used
+    /// The 256 MiB shared ring of `RING_PARTS` parts with lower and upper veneer pools.
+    pub fn ring() -> Option<Self> {
+        Self::with_capacity(RING_CAPACITY)?.into_shared_ring()
     }
 
-    /// Room left for slow paths
-    pub fn cold_remaining(&self) -> usize {
-        self.capacity / 2 - self.cold_used
+    fn into_shared_ring(mut self) -> Option<Self> {
+        // Appending a block can share a page with code already running on another worker.
+        // A single mapping with process-wide write protection changes is only safe for
+        // synchronous JIT compilation.
+        if !self.supports_concurrent_patch() {
+            return None;
+        }
+        debug_assert_eq!(self.capacity, RING_CAPACITY);
+        self.code_offset = RING_VENEER_BYTES;
+        self.part_bytes = RING_PART_BYTES;
+        self.parts = RING_PARTS;
+        Some(self)
     }
 
-    /// Drops all code (the caller forgets every block pointing into it).
-    pub fn clear(&mut self) {
+    /// Bytes available to main and slow paths together in one part.
+    pub fn part_bytes(&self) -> usize {
+        self.part_bytes
+    }
+
+    /// Start of the executable address range for one part.
+    pub fn part_start(&self, part: usize) -> usize {
+        self.base.as_ptr() as usize + self.code_offset + part * self.part_bytes
+    }
+
+    /// Whether an executable address lies in the upper half of the mapping (uses upper veneers).
+    pub fn is_upper_half(&self, address: usize) -> bool {
+        let offset = address - self.base.as_ptr() as usize;
+        offset >= self.capacity / 2
+    }
+
+    /// Number of 16-byte veneers available in each half's pool (`0` outside ring mode).
+    pub fn veneer_capacity(&self) -> usize {
+        if self.code_offset == RING_VENEER_BYTES {
+            RING_VENEERS_PER_HALF
+        } else {
+            0
+        }
+    }
+
+    /// Executable address of 16-byte veneer `slot` in the lower (`false`) or upper (`true`) pool.
+    pub fn veneer_address(&self, upper: bool, slot: usize) -> usize {
+        assert!(slot < self.veneer_capacity());
+        let pool_offset = if upper {
+            self.capacity - RING_VENEER_BYTES
+        } else {
+            0
+        };
+        self.base.as_ptr() as usize + pool_offset + slot * VENEER_BYTES
+    }
+
+    /// Writes a 16-byte far-branch veneer and synchronizes instruction caches before any
+    /// link site branches to it.
+    pub fn write_veneer(&mut self, address: usize, words: &[u32; 4]) {
+        let offset = address - self.base.as_ptr() as usize;
+        let in_lower = offset + VENEER_BYTES <= self.code_offset;
+        let upper_start = self.capacity - self.code_offset;
+        let in_upper = offset >= upper_start && offset + VENEER_BYTES <= self.capacity;
+        assert!(
+            self.code_offset == RING_VENEER_BYTES
+                && (in_lower || in_upper)
+                && offset.is_multiple_of(VENEER_BYTES)
+        );
+        self.write_code(address, words);
+    }
+
+    /// The part code now goes into
+    pub fn part(&self) -> usize {
+        self.part
+    }
+
+    /// Code goes into `part` from its start on: whatever it held is overwritten (the caller
+    /// made sure nothing runs or points there any more)
+    pub fn begin_part(&mut self, part: usize) {
+        assert!(part < self.parts);
+        self.part = part;
         self.used = 0;
         self.cold_used = 0;
     }
 
-    /// Where the next `append` will run
-    pub fn next_address(&self) -> u64 {
-        // SAFETY: an address inside (or one past) the reservation, not dereferenced
-        unsafe { self.base.as_ptr().add(self.used) as u64 }
+    /// Exact execution addresses, including space for alignment between blocks.
+    pub fn block_addresses(&self, hot_bytes: usize, cold_bytes: usize) -> Option<(u64, u64)> {
+        let hot = self.part_start(self.part) + self.used;
+        let end = self.part_start(self.part) + self.part_bytes - self.cold_used;
+        let cold = end.checked_sub(cold_bytes.checked_next_multiple_of(PATH_ALIGNMENT)?)?;
+        (hot.checked_add(hot_bytes.checked_next_multiple_of(PATH_ALIGNMENT)?)? <= cold)
+            .then_some((hot as u64, cold as u64))
     }
 
-    /// Where the next `append_cold` will run
-    pub fn next_cold_address(&self) -> u64 {
-        // SAFETY: as in `next_address`
-        unsafe { self.base.as_ptr().add(self.capacity / 2 + self.cold_used) as u64 }
+    /// Drops all code (the caller forgets every block pointing into it).
+    pub fn clear(&mut self) {
+        self.part = 0;
+        self.used = 0;
+        self.cold_used = 0;
     }
 
-    /// `append` into the slow path half
-    pub fn append_cold(&mut self, code: &[u32]) -> Option<*const u8> {
-        let bytes = code.len() * 4;
-        if bytes > self.cold_remaining() {
-            return None;
+    /// Install both relocated paths only after checking the complete span. The
+    /// compiler owns this part exclusively until it publishes the block entry.
+    pub fn install(&mut self, bases: (u64, u64), hot: &[u32], cold: &[u32]) {
+        let hot_bytes = std::mem::size_of_val(hot);
+        let cold_bytes = std::mem::size_of_val(cold);
+        assert_eq!(self.block_addresses(hot_bytes, cold_bytes), Some(bases));
+        self.write_code(bases.0 as usize, hot);
+        self.write_code(bases.1 as usize, cold);
+        self.used += hot_bytes.next_multiple_of(PATH_ALIGNMENT);
+        self.cold_used += cold_bytes.next_multiple_of(PATH_ALIGNMENT);
+    }
+
+    fn write_code(&self, address: usize, code: &[u32]) {
+        if code.is_empty() {
+            return;
         }
-        let offset = self.capacity / 2 + self.cold_used;
-        // SAFETY: inside both views, past everything handed out before in this half
-        let (run, write) = unsafe {
-            (
-                self.base.as_ptr().add(offset),
-                self.write.as_ptr().add(offset),
-            )
-        };
-        self.begin_write(write, bytes);
-        // SAFETY: the range is in the mapping and writable now
-        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr().cast::<u8>(), write, bytes) };
-        self.end_write(run, write, bytes);
-        self.cold_used = (self.cold_used + bytes).next_multiple_of(16);
-        Some(run.cast_const())
-    }
-
-    /// Copies `code` (whole instructions) in and returns where it runs; None when full.
-    pub fn append(&mut self, code: &[u32]) -> Option<*const u8> {
-        let bytes = code.len() * 4;
-        if bytes > self.remaining() {
-            return None;
+        let bytes = std::mem::size_of_val(code);
+        let offset = address - self.base.as_ptr() as usize;
+        // SAFETY: block_addresses / write_veneer checked the aligned span inside both mappings.
+        unsafe {
+            let run = self.base.as_ptr().add(offset);
+            let write = self.write.as_ptr().add(offset);
+            self.begin_write(write, bytes);
+            std::ptr::copy_nonoverlapping(code.as_ptr().cast::<u8>(), write, bytes);
+            self.end_write(run, write, bytes);
         }
-        let offset = self.used;
-        // SAFETY: inside both views, past everything handed out before
-        let (run, write) = unsafe {
-            (
-                self.base.as_ptr().add(offset),
-                self.write.as_ptr().add(offset),
-            )
-        };
-        self.begin_write(write, bytes);
-        // SAFETY: the range is in the mapping and writable now
-        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr().cast::<u8>(), write, bytes) };
-        self.end_write(run, write, bytes);
-        self.used = (self.used + bytes).next_multiple_of(16);
-        Some(run.cast_const())
     }
 
     /// Replaces a published instruction while this backend is outside generated code (block
@@ -341,14 +470,20 @@ impl ExecMemory {
         let offset = address as usize - self.base.as_ptr() as usize;
         let bytes = super::arm64::INSTRUCTION_BYTES;
         assert_eq!(offset % bytes, 0);
-        let limit = if offset < self.capacity / 2 {
-            self.used
-        } else {
-            self.capacity / 2 + self.cold_used
-        };
-        assert!(offset.checked_add(bytes).is_some_and(|end| end <= limit));
-        // SAFETY: the checked offset is inside both mappings, and no JIT code runs
-        // while the backend compiles, invalidates or links blocks.
+        // Into code written before: the current part up to what it holds, other parts whole
+        // (their code stays until the part is begun again)
+        let code_end = self.code_offset + self.parts * self.part_bytes;
+        let last = offset
+            .checked_add(bytes)
+            .expect("instruction address overflow");
+        assert!(offset >= self.code_offset && last <= code_end);
+        let start = self.code_offset + self.part * self.part_bytes;
+        let end = start + self.part_bytes;
+        if (start..end).contains(&offset) {
+            assert!(last <= start + self.used || (offset >= end - self.cold_used && last <= end));
+        }
+        // SAFETY: the checked offset is inside both mappings, and single-word B patches are
+        // concurrently safe on DualView/Huge/MapJit.
         let write = unsafe { self.write.as_ptr().add(offset) };
         self.begin_write(write, bytes);
         unsafe { write.cast::<u32>().write(instruction) };
@@ -407,7 +542,7 @@ impl ExecMemory {
 
 impl Drop for ExecMemory {
     fn drop(&mut self) {
-        // SAFETY: the mappings made in `new`
+        // SAFETY: the mappings made in `new` / `with_capacity`
         unsafe {
             libc::munmap(self.base.as_ptr().cast(), self.capacity);
             if self.write != self.base {
@@ -420,7 +555,63 @@ impl Drop for ExecMemory {
 #[cfg(test)]
 impl ExecMemory {
     pub(super) fn audit_exhaust(&mut self) {
-        self.used = self.capacity / 2;
-        self.cold_used = self.capacity / 2;
+        self.used = self.part_bytes / 2;
+        self.cold_used = self.part_bytes / 2;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn main_and_slow_paths_share_the_entire_part_without_overlap() {
+        let Some(mut code) = ExecMemory::ring() else {
+            return;
+        };
+        code.begin_part(2);
+        let bytes = code.part_bytes();
+        let base = code.part_start(2) as u64;
+        // The main path already occupies all but 64 bytes.
+        code.used = bytes - 64;
+        let start = base + code.used as u64;
+        let bases = code.block_addresses(4, 20).unwrap();
+        assert_eq!(bases, (start, start + 32));
+        code.install(bases, &[1], &[2; 5]);
+        assert!(
+            code.block_addresses(4, 4).is_none(),
+            "each side needs its own alignment"
+        );
+        let tail = code.block_addresses(0, 16).unwrap();
+        assert_eq!(tail, (start + 16, start + 16));
+        code.install(tail, &[], &[3; 4]);
+        assert!(code.block_addresses(1, 0).is_none());
+        // SAFETY: the mapped words were installed above; no workers execute them.
+        unsafe {
+            assert_eq!(*(bases.0 as *const u32), 1);
+            assert_eq!(*(bases.1 as *const u32), 2);
+            assert_eq!(*(tail.1 as *const u32), 3);
+        }
+        code.begin_part(2);
+        assert_eq!(
+            code.block_addresses(bytes, 0),
+            Some((base, base + bytes as u64))
+        );
+        assert_eq!(code.block_addresses(0, bytes), Some((base, base)));
+        assert!(code.block_addresses(usize::MAX, 0).is_none());
+    }
+
+    #[test]
+    fn shared_ring_requires_writes_that_do_not_remove_execute_permission() {
+        let Some(mut memory) = ExecMemory::new() else {
+            return; // This host cannot allocate executable memory.
+        };
+        // Model the fallback selected when the host denies separate writable and executable
+        // views. The policy is tested without actually changing a running page's protection.
+        memory.mode = Mode::Protect { page: 4096 };
+        assert!(
+            memory.into_shared_ring().is_none(),
+            "process-wide page protection cannot be used by the shared compiler"
+        );
     }
 }

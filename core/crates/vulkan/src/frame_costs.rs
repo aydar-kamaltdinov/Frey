@@ -65,10 +65,12 @@ pub(crate) struct Counters {
     pub draws: u64,
     /// The recording thread's busy time
     pub recording: u64,
-    /// The GPU thread's waits for the GPU at submissions (inside `busy`), the recording
-    /// thread's waits for pipelines being made, GPU work that finished (timestamps; nanoseconds)
-    pub gpu_waits: u64,
+    /// The command processor's waits for the recorder to submit and for submitted fences.
+    pub submission_waits: u64,
+    pub fence_waits: u64,
+    /// The recorder's waits for pipeline compilation.
     pub pipeline_waits: u64,
+    /// Completed device timestamp intervals, in nanoseconds.
     pub gpu_work: u64,
 }
 
@@ -104,10 +106,11 @@ impl FrameCosts {
         self.long_frames += 1;
         let ms = |nanos: u64| nanos as f64 / 1e6;
         let line = format!(
-            "frame {frame}: {interval:.0} ms; outside the renderer (commands, waiting for the title) {:.1} ms; renderer {:.1} ms (of it waiting for the GPU {:.1} ms), shaders {} ({:.1} ms), pipelines {} ({:.1} ms), texture uploads {} ({:.1} ms), resolve outputs made {}, submissions {}, draws {}, recording thread {:.1} ms (of it waiting for pipelines {:.1} ms), GPU work finished {:.1} ms",
+            "frame {frame}: {interval:.0} ms; outside the renderer (commands, waiting for the title) {:.1} ms; renderer {:.1} ms (submission wait {:.1} ms, fence wait {:.1} ms), shaders {} ({:.1} ms), pipelines {} ({:.1} ms), texture uploads {} ({:.1} ms), resolve outputs made {}, submissions {}, draws {}, recording thread {:.1} ms (of it waiting for pipelines {:.1} ms), completed device intervals {:.1} ms",
             (interval - ms(now.busy - before.busy)).max(0.0),
             ms(now.busy - before.busy),
-            ms(now.gpu_waits - before.gpu_waits),
+            ms(now.submission_waits - before.submission_waits),
+            ms(now.fence_waits - before.fence_waits),
             now.shaders - before.shaders,
             ms(now.shader_nanos - before.shader_nanos),
             now.pipelines - before.pipelines,
@@ -154,11 +157,12 @@ impl FrameCosts {
         let per_frame = |nanos: u64| nanos as f64 / 1e6 / count;
         let interval = elapsed.as_secs_f64() * 1e3 / count;
         let renderer = per_frame(now.busy - before.busy);
-        let waiting = per_frame(now.gpu_waits - before.gpu_waits);
         frey_gpu::freeze_journal::set_second(format!(
-            "GPU thread a frame: commands and waiting for the title {:.1} ms, renderer {:.1} ms (of it waiting for the GPU {waiting:.1} ms); recording thread {:.1} ms; own GPU work {:.1} ms",
+            "GPU thread a frame: commands and waiting for the title {:.1} ms, renderer {:.1} ms (submission wait {:.1} ms, fence wait {:.1} ms); recording thread {:.1} ms; summed device intervals {:.1} ms",
             (interval - renderer).max(0.0),
             renderer,
+            per_frame(now.submission_waits - before.submission_waits),
+            per_frame(now.fence_waits - before.fence_waits),
             per_frame(now.recording - before.recording),
             per_frame(now.gpu_work - before.gpu_work),
         ));
@@ -199,6 +203,8 @@ mod tests {
             Counters {
                 draws: 25,
                 pipelines: 2,
+                submission_waits: 11_200_000,
+                fence_waits: 3_400_000,
                 ..Default::default()
             },
             3,
@@ -207,7 +213,10 @@ mod tests {
         assert_eq!(costs.long_frames, 1);
         let line = costs.described.back().unwrap();
         assert!(
-            line.contains("frame 3") && line.contains("pipelines 2") && line.contains("draws 15"),
+            line.contains("frame 3")
+                && line.contains("pipelines 2")
+                && line.contains("draws 15")
+                && line.contains("submission wait 11.2 ms, fence wait 3.4 ms"),
             "{line}"
         );
     }

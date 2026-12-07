@@ -46,10 +46,33 @@ class CoverStore(
         private const val READ_TIMEOUT_MS = 4000
         private const val DOWNLOAD_DEADLINE_MS = 12_000L
         private const val BUFFER_SIZE = 16 * 1024
+        /** Host of the covers and of the address their images are moved to */
+        private const val COVER_HOST = "xboxunity.net"
+        /** Redirects followed for one download (the image address answers with one) */
+        private const val MAX_REDIRECTS = 1
+        private val REDIRECTS = setOf(301, 302, 303, 307, 308)
         private val TITLE_ID = Regex("[0-9A-Fa-f]{8}")
         private val COVER_ID = Regex("[0-9]{1,12}")
 
-        private fun download(url: String, limit: Int, cancelled: () -> Boolean): ByteArray {
+        /**
+         * Where a redirect of XboxUnity's leads, over HTTPS, or null when it leaves XboxUnity.
+         * Since 2026 Cover.php answers 301 with a Location missing a slash
+         * ("http:/assets.xboxunity.net/web/Covers/<title>/<cover>/Cover.jpg"); the image is
+         * served at that address over HTTPS too. Without following it no new cover downloaded.
+         */
+        internal fun coverRedirect(location: String?): String? {
+            val address = location?.trim() ?: return null
+            val rest = Regex("^https?:/+(.*)$", RegexOption.IGNORE_CASE).find(address)?.groupValues?.get(1)
+                ?: return null
+            val host = rest.substringBefore('/').substringBefore('?').lowercase(Locale.ROOT)
+            val ours = host == COVER_HOST || host.endsWith(".$COVER_HOST")
+            return if (ours) "https://$rest" else null
+        }
+
+        private fun download(url: String, limit: Int, cancelled: () -> Boolean): ByteArray =
+            download(url, limit, cancelled, MAX_REDIRECTS)
+
+        private fun download(url: String, limit: Int, cancelled: () -> Boolean, redirects: Int): ByteArray {
             if (cancelled()) throw CancellationException()
             val connection = URL(url).openConnection() as HttpsURLConnection
             connection.connectTimeout = CONNECT_TIMEOUT_MS
@@ -57,6 +80,11 @@ class CoverStore(
             connection.instanceFollowRedirects = false
             val deadline = SystemClock.elapsedRealtime() + DOWNLOAD_DEADLINE_MS
             try {
+                if (connection.responseCode in REDIRECTS && redirects > 0) {
+                    val location = connection.getHeaderField("Location")
+                    val next = checkNotNull(coverRedirect(location)) { "redirect outside $COVER_HOST: $location" }
+                    return download(next, limit, cancelled, redirects - 1)
+                }
                 check(connection.responseCode == 200) { "HTTP ${connection.responseCode}" }
                 check(connection.contentLengthLong <= limit) { "Response exceeds the size limit" }
                 return connection.inputStream.use { input ->

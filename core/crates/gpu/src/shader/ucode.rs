@@ -126,9 +126,10 @@ impl Cf {
     }
 
     // EXEC family (`instr_cf_exec_t`)
-    /// First ALU/FETCH slot
+    /// First ALU/FETCH slot, in the low field before the count at bit 12.
+    /// Fable II's Xenos shaders use slots beyond the A2xx 9-bit range.
     pub fn exec_address(self) -> u32 {
-        self.bits(0, 9)
+        self.bits(0, 12)
     }
     pub fn exec_count(self) -> u32 {
         self.bits(12, 3)
@@ -196,6 +197,27 @@ pub fn cf_pair(slot: Slot) -> [Cf; 2] {
         Cf((slot.0 & LOW_48) as u64),
         Cf(((slot.0 >> 48) & LOW_48) as u64),
     ]
+}
+
+/// The two 48-bit clauses per slot precede the ALU/FETCH instructions. The earliest
+/// instruction named by an EXEC up to the first end clause bounds the control region.
+/// Include the end clause even if a malformed reference points inside that region.
+pub fn control_flow(slots: &[Slot]) -> Vec<Cf> {
+    let mut clauses = slots.iter().copied().flat_map(cf_pair);
+    let mut prefix = Vec::new();
+    let mut first_instruction = slots.len();
+    while let Some(clause) = clauses.next() {
+        let opcode = clause.opcode();
+        if opcode.is_exec() && clause.exec_count() > 0 {
+            first_instruction = first_instruction.min(clause.exec_address() as usize);
+        }
+        prefix.push(clause);
+        if opcode.is_end() {
+            prefix.extend(clauses.take((2 * first_instruction).saturating_sub(prefix.len())));
+            break;
+        }
+    }
+    prefix
 }
 
 // ALU (`instr_alu_t`)
@@ -569,6 +591,15 @@ mod tests {
         assert_eq!(first.exec_address(), 3);
         assert_eq!(second.opcode(), CfOpcode::ExecEnd);
         assert_eq!(second.exec_address(), 5);
+    }
+
+    #[test]
+    fn exec_addresses_extend_past_the_first_512_slots() {
+        let clause = Cf(2 << 44 | 1 << 15 | 3 << 12 | 0x201);
+        assert_eq!(clause.opcode(), CfOpcode::ExecEnd);
+        assert_eq!(clause.exec_address(), 0x201);
+        assert_eq!(clause.exec_count(), 3);
+        assert!(clause.exec_yield());
     }
 
     #[test]

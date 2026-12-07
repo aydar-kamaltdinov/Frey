@@ -19,7 +19,6 @@ use frey_gpu::renderer::{Draw, Renderer};
 use frey_gpu::replay::{Call, Replay};
 
 fn save(renderer: &mut dyn Renderer, path: &str) -> bool {
-    renderer.finish();
     let Some((width, height, rgba)) = renderer.latest_frame() else {
         return false;
     };
@@ -46,9 +45,6 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // One recorded frame must give the same picture every run: no draw is left out while its
-    // pipeline compiles (which draws were depended on the pipeline threads' timing)
-    renderer.wait_for_pipelines();
     let frames_dir = std::env::var("FREY_REPLAY_FRAMES").ok();
     if let Some(directory) = &frames_dir {
         let _ = std::fs::create_dir_all(directory);
@@ -145,6 +141,7 @@ fn main() -> ExitCode {
                 rendering += began.elapsed();
             }
             Call::SampleCount { address } => {
+                let began = Instant::now();
                 renderer.sample_count(&mut replay.bus, address);
                 // Debugging (env FREY_REPLAY_IDLE): the command processor idle after each
                 // sample count, as live runs are while the title polls for the count (idle
@@ -152,6 +149,7 @@ fn main() -> ExitCode {
                 if std::env::var_os("FREY_REPLAY_IDLE").is_some() {
                     renderer.idle(&mut replay.bus);
                 }
+                rendering += began.elapsed();
             }
             Call::FrameEnd { front_buffer } => {
                 let began = Instant::now();
@@ -159,6 +157,7 @@ fn main() -> ExitCode {
                 rendering += began.elapsed();
                 frames += 1;
                 if let Some(directory) = &frames_dir {
+                    renderer.finish();
                     save(&mut renderer, &format!("{directory}/frame-{frames:03}.png"));
                     // FREY_REPLAY_RESOLVES: every resolve output after each frame too
                     // (`=<frame>`: that frame only)
@@ -190,8 +189,12 @@ fn main() -> ExitCode {
             }
         }
     }
+    // A final fence may still own timestamps for the last frame.
+    let began = Instant::now();
+    renderer.finish();
+    rendering += began.elapsed();
     println!(
-        "replayed {frames} frames, {draws} draws in {:.2} s ({:.2} s in the renderer, {:.2} µs a draw)",
+        "replayed {frames} frames, {draws} draws in {:.2} s ({:.2} s in renderer calls including waits, {:.2} µs a draw)",
         started.elapsed().as_secs_f64(),
         rendering.as_secs_f64(),
         rendering.as_secs_f64() * 1e6 / draws.max(1) as f64

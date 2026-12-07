@@ -10,6 +10,7 @@
 
 pub mod map;
 mod pages;
+pub use pages::watch_costs_report;
 pub mod xma;
 pub mod xma_decoder;
 mod xma_frames;
@@ -424,11 +425,11 @@ impl GuestMemory {
             found
         };
         let (start, needs_zero) = allocated?;
-        self.touch_pages(start..start + pages);
         if needs_zero {
             let bytes = start << PAGE_SHIFT..(start + pages) << PAGE_SHIFT;
             self.physical[bytes].fill(0);
         }
+        self.touch_pages(start..start + pages);
         Some((start << PAGE_SHIFT) as u32)
     }
 
@@ -903,6 +904,10 @@ impl GpuBus for GuestMemory {
         &mut self.gpu_registers
     }
 
+    fn shared_registers(&self) -> Option<&Registers> {
+        Some(&self.gpu_registers)
+    }
+
     fn read_bytes(&mut self, physical: u32, out: &mut [u8]) {
         let start = gpu_address(physical);
         let end = (start + out.len()).min(PHYSICAL_SIZE);
@@ -943,6 +948,10 @@ impl GpuBus for GuestMemory {
         Some(self.pages_state.texture_epoch())
     }
 
+    fn tracked_range_version(&self, physical: u32, length: u32) -> Option<u32> {
+        self.pages_state.tracked_range_version(gpu_address(physical), length)
+    }
+
     fn range_version(&self, physical: u32, length: u32) -> Option<u32> {
         let start = gpu_address(physical).min(PHYSICAL_SIZE);
         let end = (start + length.max(1) as usize).min(PHYSICAL_SIZE);
@@ -958,8 +967,8 @@ impl GpuBus for GuestMemory {
         let end = (start + data.len()).min(PHYSICAL_SIZE);
         let first = start >> PAGE_SHIFT;
         let last = (end.max(start + 1) - 1) >> PAGE_SHIFT;
-        self.touch_pages(first..last + 1);
         self.physical[start..end].copy_from_slice(&data[..end - start]);
+        self.touch_pages(first..last + 1);
     }
 }
 
@@ -1102,15 +1111,19 @@ impl Memory for GuestMemory {
         }
     }
 
-    fn watch_code(&mut self, address: u32) {
-        if let Ok(start) = self.translate(address, false) {
-            self.pages_state.mark_code(start >> PAGE_SHIFT);
-        }
+    fn watch_code(&mut self, address: u32) -> Result<(), MemoryFault> {
+        let start = self.translate(address, false)?;
+        self.pages_state.mark_code(start >> PAGE_SHIFT);
+        Ok(())
     }
 
     #[inline(always)]
     fn code_epoch(&self) -> u64 {
         self.pages_state.code_epoch()
+    }
+
+    fn code_epoch_counter(&self) -> Option<Arc<std::sync::atomic::AtomicU64>> {
+        Some(self.pages_state.code_epoch_counter())
     }
 
     fn fast_tables(&mut self) -> Option<FastTables> {
@@ -1215,7 +1228,11 @@ impl Memory for GuestMemory {
             let value = u32::from_be_bytes(data.try_into().unwrap());
             // The ring's packets were written before: published with the register
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-            self.gpu_registers.set(register, value);
+            if register == frey_gpu::registers::CP_RB_WPTR {
+                self.gpu_registers.publish_ring_pointer(value);
+            } else {
+                self.gpu_registers.set(register, value);
+            }
             // Debugging (env FREY_TRACE_GPU_WRITE=<hex register>): CPU writes of that register
             if trace_gpu_write() == Some(register) {
                 eprintln!("gpu register {register:04X} written {value:08X} by the CPU");
@@ -1322,7 +1339,7 @@ mod tests {
         let mut memory = GuestMemory::new();
         memory.map(0x8200_0000, SIZE_64K).unwrap();
         memory.write_u32(0x8200_0000, 0x6000_0000).unwrap();
-        memory.watch_code(0x8200_0000);
+        memory.watch_code(0x8200_0000).unwrap();
         let epoch = memory.code_epoch();
         // Another page: no change
         memory.write_u32(0x8200_2000, 1).unwrap();

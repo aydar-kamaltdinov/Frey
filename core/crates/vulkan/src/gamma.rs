@@ -110,6 +110,7 @@ impl GammaPipeline {
         set: vk::DescriptorSet,
         target: vk::Image,
         target_view: vk::ImageView,
+        target_layout: vk::ImageLayout,
         width: u32,
         height: u32,
     ) {
@@ -122,7 +123,7 @@ impl GammaPipeline {
             command,
             target,
             vk::ImageAspectFlags::COLOR,
-            vk::ImageLayout::UNDEFINED,
+            target_layout,
             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
         );
         let attachments = [vk::RenderingAttachmentInfo::default()

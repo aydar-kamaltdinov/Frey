@@ -98,7 +98,7 @@ impl WorkerPool {
 
     /// Runs `jobs` (at most one a thread), job `n` on thread `n`, and waits for all of them.
     /// Panics after they all finished if one panicked.
-    pub(super) fn run<'scope>(&self, jobs: Vec<Box<dyn FnOnce() + Send + 'scope>>) {
+    pub(super) fn run<'scope>(&mut self, jobs: Vec<Box<dyn FnOnce() + Send + 'scope>>) {
         assert!(
             jobs.len() <= self.slots.len(),
             "more jobs than worker threads"
@@ -121,7 +121,8 @@ impl WorkerPool {
         let wait = Wait(&self.progress);
         for (slot, job) in self.slots.iter().zip(jobs) {
             // SAFETY: only the lifetime changes. The job is run and dropped by its thread
-            // before `wait` lets this call return, so nothing it borrows is used afterwards.
+            // before `wait` lets this call return. The mutable borrow prevents another run
+            // from replacing the job or resetting the progress counter while it is live.
             let job: Job =
                 unsafe { std::mem::transmute::<Box<dyn FnOnce() + Send + 'scope>, Job>(job) };
             *locked(&slot.order) = Some(Order::Run(job));
@@ -152,14 +153,15 @@ mod tests {
 
     #[test]
     fn jobs_borrow_from_the_caller_and_finish_before_run_returns() {
-        let pool = WorkerPool::new(3);
+        let mut pool = WorkerPool::new(3);
         let sums: Vec<AtomicUsize> = (0..3).map(|_| AtomicUsize::new(0)).collect();
         for round in 1..=50 {
             let jobs: Vec<Box<dyn FnOnce() + Send + '_>> = sums
                 .iter()
                 .map(|sum| {
-                    Box::new(move || drop(sum.fetch_add(round, Ordering::Relaxed)))
-                        as Box<dyn FnOnce() + Send + '_>
+                    Box::new(move || {
+                        let _ = sum.fetch_add(round, Ordering::Relaxed);
+                    }) as Box<dyn FnOnce() + Send + '_>
                 })
                 .collect();
             pool.run(jobs);
@@ -171,7 +173,7 @@ mod tests {
 
     #[test]
     fn the_same_threads_serve_every_run() {
-        let pool = WorkerPool::new(2);
+        let mut pool = WorkerPool::new(2);
         let ids = Mutex::new(Vec::new());
         for _ in 0..4 {
             let jobs: Vec<Box<dyn FnOnce() + Send + '_>> = (0..2)
@@ -190,21 +192,22 @@ mod tests {
 
     #[test]
     fn a_panicking_job_fails_the_run_after_the_others_finished() {
-        let pool = WorkerPool::new(2);
+        let mut pool = WorkerPool::new(2);
         let done = AtomicUsize::new(0);
         let result = catch_unwind(AssertUnwindSafe(|| {
             pool.run(vec![
                 Box::new(|| panic!("job failed")) as Box<dyn FnOnce() + Send + '_>,
-                Box::new(|| drop(done.fetch_add(1, Ordering::Relaxed))),
+                Box::new(|| {
+                    let _ = done.fetch_add(1, Ordering::Relaxed);
+                }),
             ]);
         }));
         assert!(result.is_err());
         assert_eq!(done.load(Ordering::Relaxed), 1);
         // The pool still serves
-        pool.run(vec![
-            Box::new(|| drop(done.fetch_add(1, Ordering::Relaxed)))
-                as Box<dyn FnOnce() + Send + '_>,
-        ]);
+        pool.run(vec![Box::new(|| {
+            let _ = done.fetch_add(1, Ordering::Relaxed);
+        }) as Box<dyn FnOnce() + Send + '_>]);
         assert_eq!(done.load(Ordering::Relaxed), 2);
     }
 }

@@ -1,0 +1,9 @@
+[package]
+name = "frey-hash"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "The Frey core's fast hasher for maps keyed by guest values (FastMap, FastSet)"
+
+[dependencies]

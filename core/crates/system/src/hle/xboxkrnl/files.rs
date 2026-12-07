@@ -397,9 +397,20 @@ pub fn execute_prepared_read(
     memory: &mut crate::memory::GuestMemory,
 ) -> Result<(), Failure> {
     let mut bytes = vec![0; read.count];
-    read.storage
-        .read_at(read.position, &mut bytes)
-        .map_err(|error| Failure::Unsupported(format!("disc read failed: {error}")))?;
+    const JOURNAL_READ_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(5);
+    let began = std::time::Instant::now();
+    let result = read.storage.read_at(read.position, &mut bytes);
+    let elapsed = began.elapsed();
+    if elapsed >= JOURNAL_READ_THRESHOLD {
+        let end = frey_gpu::freeze_journal::seconds();
+        frey_gpu::freeze_journal::note(end - elapsed.as_secs_f64(), end, || {
+            format!(
+                "host storage read of {} bytes at file offset {:#x}",
+                read.count, read.position
+            )
+        });
+    }
+    result.map_err(|error| Failure::Unsupported(format!("disc read failed: {error}")))?;
     match read.target {
         // A read of nothing leaves the buffer alone: Gears of War 3 reads 0 bytes into a null
         // buffer after START (829803E0) and the empty write faulted at address 0

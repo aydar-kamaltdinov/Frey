@@ -18,14 +18,14 @@
 //! saturating operations set VSCR[SAT] as it does. Memory accesses take the page table fast
 //! path; the slow path is the interpreter's handler (its address computation is the same).
 
-use super::{arm64, host, Emitter, Slow, PAGE_SHIFT};
+use super::{arm64, host, vr, Emitter, Slow, PAGE_SHIFT};
 use crate::isa::fields::{field, ra, rb, rc, rt, sign_extend, va128, vb128, vd128};
 use crate::state::ThreadState;
 use arm64::{simd, Narrow, Reg};
+use std::mem::offset_of;
 
 /// XZR as the index register of a register-offset access: no offset
 const ZERO: Reg = 31;
-use std::mem::offset_of;
 
 /// Host vector registers (caller-saved, free between guest instructions). TBL takes B and A
 /// as a consecutive pair: B in `TABLE`, A in `TABLE + 1`.
@@ -115,10 +115,6 @@ static DESCENDING: [u8; 16] = [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1
 const VSCR_SATURATED: u64 = 1;
 /// Bytes of a vector; full-vector accesses ignore the low four address bits
 const VECTOR_BYTES: u32 = 16;
-
-fn vr(register: usize) -> u32 {
-    (offset_of!(ThreadState, vr) + 16 * register) as u32
-}
 
 fn vscr() -> u32 {
     offset_of!(ThreadState, vscr) as u32
@@ -290,14 +286,6 @@ fn float_op(mnemonic: &str, word: u32) -> Option<(usize, FloatOp)> {
 }
 
 impl Emitter<'_> {
-    fn load_vr(&mut self, host: Reg, register: usize) {
-        self.emit(arm64::ldr_q(host, host::STATE, vr(register)));
-    }
-
-    fn store_vr(&mut self, host: Reg, register: usize) {
-        self.emit(arm64::str_q(host, host::STATE, vr(register)));
-    }
-
     /// Reverses the 16 bytes of `v` (guest memory order ↔ register).
     fn reverse_vector(&mut self, v: Reg) {
         self.emit(arm64::simd2(simd::REV64, 0, v, v));
@@ -313,15 +301,18 @@ impl Emitter<'_> {
     /// VSCR[SAT] |= (WRAPPED != 0) (clobbers WRAPPED, A, B).
     fn saturated_if_nonzero(&mut self) {
         use host::*;
-        let done = self.asm.label();
+        let done = self.begin_conditional();
         self.emit(arm64::umaxv_bytes(WRAPPED, WRAPPED));
         self.emit(arm64::fmov_to_general(A, WRAPPED));
+        let known = self.asm.snapshot();
         self.asm.compare_zero_to(A, false, false, done);
         self.emit(arm64::ldr_w(A, STATE, vscr()));
         self.asm.load_constant(false, B, VSCR_SATURATED);
         self.emit(arm64::logic_reg(false, arm64::Logic::Orr, false, A, A, B));
         self.emit(arm64::str_w(A, STATE, vscr()));
-        self.asm.bind(done);
+        self.end_conditional(done);
+        let known: Vec<_> = known.into_iter().filter(|k| !k.covers(vscr(), 4)).collect();
+        self.asm.restore(known, &[(false, A), (false, B)]);
     }
 
     /// Translates a vector instruction natively; false when it is not one of those.
@@ -341,33 +332,44 @@ impl Emitter<'_> {
         };
         let (d, a, b) = fields;
         if let Some(lanes) = lanes(mnemonic) {
-            self.load_vr(TABLE, a);
-            self.load_vr(SECOND, b);
-            self.emit(arm64::simd3(lanes.op, lanes.size, RESULT, TABLE, SECOND));
+            let va = self.src_vr(a, TABLE);
+            let vb = self.src_vr(b, SECOND);
             if let Some(wrapped) = lanes.wrapped {
-                self.emit(arm64::simd3(wrapped, lanes.size, WRAPPED, TABLE, SECOND));
+                self.emit(arm64::simd3(lanes.op, lanes.size, RESULT, va, vb));
+                self.emit(arm64::simd3(wrapped, lanes.size, WRAPPED, va, vb));
                 self.saturation();
+                let vd = self.dst_vr(d, RESULT);
+                self.move_vr(vd, RESULT);
+                self.commit_vr(vd, d);
+            } else {
+                let vd = self.dst_vr(d, RESULT);
+                self.emit(arm64::simd3(lanes.op, lanes.size, vd, va, vb));
+                self.commit_vr(vd, d);
             }
-            self.store_vr(RESULT, d);
             return true;
         }
         if let Some((op, invert)) = logic(mnemonic) {
-            self.load_vr(TABLE, a);
-            self.load_vr(SECOND, b);
-            self.emit(arm64::simd3(op, 0, RESULT, TABLE, SECOND));
-            if invert {
-                self.emit(arm64::simd2(simd::NOT, 0, RESULT, RESULT));
+            let va = self.src_vr(a, TABLE);
+            let vb = if b == a { va } else { self.src_vr(b, SECOND) };
+            let vd = self.dst_vr(d, RESULT);
+            if op == simd::ORR && !invert && va == vb {
+                self.move_vr(vd, va);
+            } else {
+                self.emit(arm64::simd3(op, 0, vd, va, vb));
+                if invert {
+                    self.emit(arm64::simd2(simd::NOT, 0, vd, vd));
+                }
             }
-            self.store_vr(RESULT, d);
+            self.commit_vr(vd, d);
             return true;
         }
         if let Some((kind, size)) = shift(mnemonic) {
             // The count is the element's low log2(bits) bits; NEON shifts right by negative
             // counts (of the lane's low byte)
-            self.load_vr(TABLE, a);
-            self.load_vr(SECOND, b);
+            let va = self.src_vr(a, TABLE);
+            let vb = self.src_vr(b, SECOND);
             self.emit(arm64::movi(size, TEMP, (8 << size) - 1));
-            self.emit(arm64::simd3(simd::AND, 0, SECOND, SECOND, TEMP));
+            self.emit(arm64::simd3(simd::AND, 0, SECOND, vb, TEMP));
             let op = match kind {
                 Shift::Left => simd::USHL,
                 Shift::Right => {
@@ -379,16 +381,18 @@ impl Emitter<'_> {
                     simd::SSHL
                 }
             };
-            self.emit(arm64::simd3(op, size, RESULT, TABLE, SECOND));
-            self.store_vr(RESULT, d);
+            let vd = self.dst_vr(d, RESULT);
+            self.emit(arm64::simd3(op, size, vd, va, SECOND));
+            self.commit_vr(vd, d);
             return true;
         }
         if let Some((op, size)) = compare(mnemonic) {
             // All ones where true; the record form sets CR6: 8 all true, 2 none
-            self.load_vr(TABLE, a);
-            self.load_vr(SECOND, b);
-            self.emit(arm64::simd3(op, size, RESULT, TABLE, SECOND));
-            self.store_vr(RESULT, d);
+            let va = self.src_vr(a, TABLE);
+            let vb = self.src_vr(b, SECOND);
+            let vd = self.dst_vr(d, RESULT);
+            self.emit(arm64::simd3(op, size, vd, va, vb));
+            self.commit_vr(vd, d);
             let record = if mnemonic.trim_end_matches('.').ends_with("128") {
                 mnemonic.ends_with('.')
             } else {
@@ -396,9 +400,9 @@ impl Emitter<'_> {
             };
             if record {
                 use host::*;
-                self.emit(arm64::uminv_bytes(TEMP, RESULT));
+                self.emit(arm64::uminv_bytes(TEMP, vd));
                 self.emit(arm64::fmov_to_general(A, TEMP));
-                self.emit(arm64::umaxv_bytes(TEMP, RESULT));
+                self.emit(arm64::umaxv_bytes(TEMP, vd));
                 self.emit(arm64::fmov_to_general(B, TEMP));
                 // all: min byte 0xFF; none: max byte 0
                 self.emit(arm64::cmp_imm(false, A, 0xFF));
@@ -415,22 +419,22 @@ impl Emitter<'_> {
             self.flush_constants();
             match op {
                 FloatOp::Binary(op, x, y) => {
-                    self.load_vr(TABLE, x);
-                    self.load_vr(SECOND, y);
-                    self.flush(TABLE);
-                    self.flush(SECOND);
+                    let vx = self.src_vr(x, TABLE);
+                    let vy = self.src_vr(y, SECOND);
+                    self.flush_to(TABLE, vx);
+                    self.flush_to(SECOND, vy);
                     self.emit(arm64::simd3(op, 0, RESULT, TABLE, SECOND));
                     self.flush(RESULT);
                     // NaNs in VMX operand order: vA, then vB
                     self.vector_nan_priority(&[SECOND, TABLE]);
                 }
                 FloatOp::MultiplyAdd(x, y, z) => {
-                    self.load_vr(TABLE, x);
-                    self.load_vr(SECOND, y);
-                    self.load_vr(THIRD, z);
-                    self.flush(TABLE);
-                    self.flush(SECOND);
-                    self.flush(THIRD);
+                    let vx = self.src_vr(x, TABLE);
+                    let vy = self.src_vr(y, SECOND);
+                    let vz = self.src_vr(z, THIRD);
+                    self.flush_to(TABLE, vx);
+                    self.flush_to(SECOND, vy);
+                    self.flush_to(THIRD, vz);
                     self.emit(arm64::simd3(simd::ORR, 0, RESULT, THIRD, THIRD));
                     self.emit(arm64::simd3(simd::FMLA, 0, RESULT, TABLE, SECOND));
                     self.flush(RESULT);
@@ -440,15 +444,27 @@ impl Emitter<'_> {
                 FloatOp::Dot(count, x, y) => {
                     // Flushed factors, products rounded each, summed element 0 first (host
                     // lane 3: elements are stored from the top lane down), the sum flushed
-                    self.load_vr(TABLE, x);
-                    self.load_vr(SECOND, y);
-                    self.flush(TABLE);
-                    self.flush(SECOND);
-                    // Products with VMX NaN order (interpreter `ordered`), kept in THIRD
+                    let vx = self.src_vr(x, TABLE);
+                    let vy = self.src_vr(y, SECOND);
+                    self.flush_to(TABLE, vx);
+                    self.flush_to(SECOND, vy);
+                    // Products in RESULT
                     self.emit(arm64::simd3(simd::FMUL, 0, RESULT, TABLE, SECOND));
-                    // A product that overflowed from finite factors is a NaN (interpreter
-                    // `overflow_as_nan`). x - x is a NaN exactly for an infinite or NaN x:
-                    // THIRD = lanes whose product is not finite while both factors are
+                    // (p - p) == (p - p) is true in every lane iff all 4 products are finite
+                    // (no NaN operands, no 0 * Inf, no finite * finite overflow to ±Inf).
+                    self.emit(arm64::simd3(simd::FSUB, 0, THIRD, RESULT, RESULT));
+                    self.emit(arm64::simd3(simd::FCMEQ, 0, THIRD, THIRD, THIRD));
+                    let sum_lanes = self.begin_conditional();
+                    self.emit(arm64::uminv_bytes(TEMP, THIRD));
+                    self.emit(arm64::fmov_to_general(host::A, TEMP));
+                    self.emit(arm64::simd3(simd::ORR, 0, THIRD, RESULT, RESULT));
+                    let known = self.asm.snapshot();
+                    self.asm.compare_zero_to(host::A, false, true, sum_lanes);
+                    // Cold path for NaN / Inf / overflow lanes, products with VMX NaN order
+                    // (interpreter `ordered`) kept in THIRD. A product that overflowed from
+                    // finite factors is a NaN (interpreter `overflow_as_nan`). x - x is a NaN
+                    // exactly for an infinite or NaN x: THIRD = lanes whose product is not
+                    // finite while both factors are
                     self.emit(arm64::simd3(simd::FSUB, 0, THIRD, RESULT, RESULT));
                     self.emit(arm64::simd3(simd::FCMEQ, 0, THIRD, THIRD, THIRD));
                     self.emit(arm64::simd2(simd::NOT, 0, THIRD, THIRD));
@@ -464,6 +480,19 @@ impl Emitter<'_> {
                     self.nan_override(SECOND);
                     self.nan_override(TABLE);
                     self.emit(arm64::simd3(simd::ORR, 0, THIRD, RESULT, RESULT));
+                    self.end_conditional(sum_lanes);
+                    self.asm.restore(
+                        known,
+                        &[
+                            (true, RESULT),
+                            (true, TABLE),
+                            (true, SECOND),
+                            (true, THIRD),
+                            (true, TEMP),
+                            (true, WRAPPED),
+                            (false, host::A),
+                        ],
+                    );
                     // FADD of quiet NaNs keeps the first (the sum so far)
                     self.emit(arm64::dup_scalar_word(RESULT, THIRD, 3));
                     for element in 1..count {
@@ -474,30 +503,37 @@ impl Emitter<'_> {
                     self.emit(arm64::dup_element(2, RESULT, RESULT, 0));
                 }
             }
-            self.store_vr(RESULT, destination);
+            let vd = self.dst_vr(destination, RESULT);
+            self.move_vr(vd, RESULT);
+            self.commit_vr(vd, destination);
             return true;
         }
         if let Some((op, size)) = pack(mnemonic) {
             // Guest: A's elements then B's; host lanes reversed: B narrowed into the lower half
-            self.load_vr(TABLE, a);
-            self.load_vr(SECOND, b);
-            self.emit(arm64::narrow(op, false, size, RESULT, SECOND));
-            self.emit(arm64::narrow(op, true, size, RESULT, TABLE));
+            let va = self.src_vr(a, TABLE);
+            let vb = self.src_vr(b, SECOND);
+            self.emit(arm64::narrow(op, false, size, RESULT, vb));
+            self.emit(arm64::narrow(op, true, size, RESULT, va));
             if op != Narrow::Truncate {
-                self.pack_saturation(op, size);
+                self.pack_saturation(op, size, va, vb);
             }
-            self.store_vr(RESULT, d);
+            let vd = self.dst_vr(d, RESULT);
+            self.move_vr(vd, RESULT);
+            self.commit_vr(vd, d);
             return true;
         }
         match mnemonic {
             "vsel" | "vsel128" => {
                 // vD = (A & !C) | (B & C); VMX128's mask is VD
                 let mask = if mnemonic == "vsel" { rc(word) } else { d };
-                self.load_vr(RESULT, mask);
-                self.load_vr(TABLE, a);
-                self.load_vr(SECOND, b);
-                self.emit(arm64::simd3(simd::BSL, 0, RESULT, SECOND, TABLE));
-                self.store_vr(RESULT, d);
+                let vmask = self.src_vr(mask, RESULT);
+                let va = self.src_vr(a, TABLE);
+                let vb = self.src_vr(b, SECOND);
+                self.move_vr(RESULT, vmask);
+                self.emit(arm64::simd3(simd::BSL, 0, RESULT, vb, va));
+                let vd = self.dst_vr(d, RESULT);
+                self.move_vr(vd, RESULT);
+                self.commit_vr(vd, d);
             }
             "vperm" | "vperm128" => {
                 let control = if mnemonic == "vperm" {
@@ -505,22 +541,30 @@ impl Emitter<'_> {
                 } else {
                     field(word, 6, 3) as usize
                 };
-                self.load_vr(TABLE, b);
-                self.load_vr(TABLE + 1, a);
-                self.load_vr(THIRD, control);
+                let vb = self.src_vr(b, TABLE);
+                let va = self.src_vr(a, TABLE + 1);
+                let vc = self.src_vr(control, THIRD);
+                self.move_vr(TABLE, vb);
+                self.move_vr(TABLE + 1, va);
                 self.emit(arm64::movi(0, TEMP, 31));
-                self.emit(arm64::simd3(simd::BIC, 0, THIRD, TEMP, THIRD));
-                self.emit(arm64::tbl2(RESULT, TABLE, THIRD));
-                self.store_vr(RESULT, d);
+                self.emit(arm64::simd3(simd::BIC, 0, THIRD, TEMP, vc));
+                let vd = self.dst_vr(d, RESULT);
+                self.emit(arm64::tbl2(vd, TABLE, THIRD));
+                self.commit_vr(vd, d);
             }
             "vsldoi" | "vsldoi128" => {
                 let shift = field(word, 6, 4);
-                self.load_vr(TABLE, a);
-                if shift != 0 {
-                    self.load_vr(SECOND, b);
-                    self.emit(arm64::ext(TABLE, SECOND, TABLE, VECTOR_BYTES - shift));
+                let va = self.src_vr(a, TABLE);
+                if shift == 0 {
+                    let vd = self.dst_vr(d, RESULT);
+                    self.move_vr(vd, va);
+                    self.commit_vr(vd, d);
+                } else {
+                    let vb = self.src_vr(b, SECOND);
+                    let vd = self.dst_vr(d, RESULT);
+                    self.emit(arm64::ext(vd, vb, va, VECTOR_BYTES - shift));
+                    self.commit_vr(vd, d);
                 }
-                self.store_vr(TABLE, d);
             }
             "vmrghb" | "vmrghh" | "vmrghw" | "vmrghw128" | "vmrglb" | "vmrglh" | "vmrglw"
             | "vmrglw128" => {
@@ -535,10 +579,11 @@ impl Emitter<'_> {
                 } else {
                     simd::ZIP1
                 };
-                self.load_vr(TABLE, a);
-                self.load_vr(SECOND, b);
-                self.emit(arm64::simd3(op, size, RESULT, SECOND, TABLE));
-                self.store_vr(RESULT, d);
+                let va = self.src_vr(a, TABLE);
+                let vb = self.src_vr(b, SECOND);
+                let vd = self.dst_vr(d, RESULT);
+                self.emit(arm64::simd3(op, size, vd, vb, va));
+                self.commit_vr(vd, d);
             }
             "vupkhsb" | "vupkhsb128" | "vupklsb" | "vupklsb128" | "vupkhsh" | "vupklsh" => {
                 // Guest high elements are the host's upper half
@@ -554,9 +599,10 @@ impl Emitter<'_> {
                 } else {
                     (rt(word), rb(word))
                 };
-                self.load_vr(SECOND, b);
-                self.emit(arm64::sign_extend_long(upper, size, RESULT, SECOND));
-                self.store_vr(RESULT, d);
+                let vb = self.src_vr(b, SECOND);
+                let vd = self.dst_vr(d, RESULT);
+                self.emit(arm64::sign_extend_long(upper, size, vd, vb));
+                self.commit_vr(vd, d);
             }
             "vspltb" | "vsplth" | "vspltw" | "vspltw128" => {
                 let size = match mnemonic.trim_end_matches("128") {
@@ -571,14 +617,10 @@ impl Emitter<'_> {
                     (rt(word), rb(word))
                 };
                 let element = field(word, 16, 5) & (count - 1);
-                self.load_vr(SECOND, b);
-                self.emit(arm64::dup_element(
-                    size,
-                    RESULT,
-                    SECOND,
-                    count - 1 - element,
-                ));
-                self.store_vr(RESULT, d);
+                let vb = self.src_vr(b, SECOND);
+                let vd = self.dst_vr(d, RESULT);
+                self.emit(arm64::dup_element(size, vd, vb, count - 1 - element));
+                self.commit_vr(vd, d);
             }
             "vspltisb" | "vspltish" | "vspltisw" | "vspltisw128" => {
                 let size = match mnemonic.trim_end_matches("128") {
@@ -593,27 +635,31 @@ impl Emitter<'_> {
                 };
                 let value = sign_extend(field(word, 16, 5), 5) as u32;
                 self.asm.load_constant(false, host::A, value as u64);
-                self.emit(arm64::dup_general(size, RESULT, host::A));
-                self.store_vr(RESULT, d);
+                let vd = self.dst_vr(d, RESULT);
+                self.emit(arm64::dup_general(size, vd, host::A));
+                self.commit_vr(vd, d);
             }
             "vpermwi128" => {
                 let control = crate::isa::fields::vperm128(word) as usize;
-                self.load_vr(TABLE, b);
+                let vb = self.src_vr(b, TABLE);
                 self.load_constant_vector(THIRD, &permute_words_table()[control]);
-                self.emit(arm64::tbl1(RESULT, TABLE, THIRD));
-                self.store_vr(RESULT, d);
+                let vd = self.dst_vr(d, RESULT);
+                self.emit(arm64::tbl1(vd, vb, THIRD));
+                self.commit_vr(vd, d);
             }
             "vrlimi128" => {
                 let (mask, rotate) = (ra(word) & 0xF, field(word, 6, 2) as usize);
                 let (indices, select) = &rotate_insert_table()[mask][rotate];
-                self.load_vr(TABLE, b);
+                let vb = self.src_vr(b, TABLE);
+                let vd_old = self.src_vr(d, RESULT);
                 self.load_constant_vector(THIRD, indices);
-                self.emit(arm64::tbl1(SECOND, TABLE, THIRD));
-                self.load_vr(RESULT, d);
+                self.emit(arm64::tbl1(SECOND, vb, THIRD));
                 self.load_constant_vector(TEMP, select);
                 // TEMP = select ? rotated : d
-                self.emit(arm64::simd3(simd::BSL, 0, TEMP, SECOND, RESULT));
-                self.store_vr(TEMP, d);
+                self.emit(arm64::simd3(simd::BSL, 0, TEMP, SECOND, vd_old));
+                let vd = self.dst_vr(d, RESULT);
+                self.move_vr(vd, TEMP);
+                self.commit_vr(vd, d);
             }
             "stvlx" | "stvlxl" | "stvrx" | "stvrxl" | "stvlx128" | "stvlxl128" | "stvrx128"
             | "stvrxl128" => {
@@ -623,36 +669,39 @@ impl Emitter<'_> {
             "vcfsx" => {
                 // Signed words / 2^UIMM (exact to single, as SCVTF's fixed point)
                 let scale = ra(word) as u32;
-                self.load_vr(TABLE, b);
-                self.emit(arm64::scvtf_vector(RESULT, TABLE, scale));
-                self.store_vr(RESULT, d);
+                let vb = self.src_vr(b, TABLE);
+                let vd = self.dst_vr(d, RESULT);
+                self.emit(arm64::scvtf_vector(vd, vb, scale));
+                self.commit_vr(vd, d);
             }
             "vcfux" => {
                 // Unsigned words / 2^UIMM (exact to single, as UCVTF's fixed point)
                 let scale = ra(word) as u32;
-                self.load_vr(TABLE, b);
-                self.emit(arm64::ucvtf_vector(RESULT, TABLE, scale));
-                self.store_vr(RESULT, d);
+                let vb = self.src_vr(b, TABLE);
+                let vd = self.dst_vr(d, RESULT);
+                self.emit(arm64::ucvtf_vector(vd, vb, scale));
+                self.commit_vr(vd, d);
             }
             "vctsxs" | "vcfpsxws128" => {
                 // Floats × 2^UIMM truncated and saturated (FCVTZS; NaN gives 0); VSCR[SAT]
                 // where the value is NaN or outside [-2^31, 2^31) before scaling back
                 // VMX128 uses the same unsigned 5-bit scale, with VD/VB decoded above.
                 let scale = ra(word) as u32;
-                self.load_vr(TABLE, b);
-                self.emit(arm64::fcvtzs_vector(RESULT, TABLE, scale));
+                let vb = self.src_vr(b, TABLE);
                 let limit = ((127 + 31 - scale) << 23) as u64;
                 self.asm.load_constant(false, host::A, limit);
                 self.emit(arm64::dup_general(2, SECOND, host::A));
                 self.asm.load_constant(false, host::A, limit | 1 << 31);
                 self.emit(arm64::dup_general(2, THIRD, host::A));
                 // In range: x >= -2^(31-s) and 2^(31-s) > x
-                self.emit(arm64::simd3(simd::FCMGE, 0, TEMP, TABLE, THIRD));
-                self.emit(arm64::simd3(simd::FCMGT, 0, WRAPPED, SECOND, TABLE));
+                self.emit(arm64::simd3(simd::FCMGE, 0, TEMP, vb, THIRD));
+                self.emit(arm64::simd3(simd::FCMGT, 0, WRAPPED, SECOND, vb));
                 self.emit(arm64::simd3(simd::AND, 0, WRAPPED, WRAPPED, TEMP));
                 self.emit(arm64::simd2(simd::NOT, 0, WRAPPED, WRAPPED));
-                self.store_vr(RESULT, d);
                 self.saturated_if_nonzero();
+                let vd = self.dst_vr(d, RESULT);
+                self.emit(arm64::fcvtzs_vector(vd, vb, scale));
+                self.commit_vr(vd, d);
             }
             "lvsl" | "lvsr" | "lvsl128" | "lvsr128" => {
                 // Guest element j: sh + j (lvsl) or 16 - sh + j (lvsr); host lane i is
@@ -666,8 +715,9 @@ impl Emitter<'_> {
                 }
                 self.emit(arm64::dup_general(0, SECOND, A));
                 self.load_constant_vector(TABLE, &DESCENDING);
-                self.emit(arm64::simd3(simd::ADD, 0, RESULT, TABLE, SECOND));
-                self.store_vr(RESULT, d);
+                let vd = self.dst_vr(d, RESULT);
+                self.emit(arm64::simd3(simd::ADD, 0, vd, TABLE, SECOND));
+                self.commit_vr(vd, d);
             }
             "lvlx" | "lvlxl" | "lvrx" | "lvrxl" | "lvlx128" | "lvlxl128" | "lvrx128"
             | "lvrxl128" => {
@@ -691,13 +741,13 @@ impl Emitter<'_> {
 
     /// VSCR[SAT] for packs: a lane saturated exactly when widening its result back (with the
     /// result's signedness) does not give the source element (clobbers TEMP, WRAPPED).
-    fn pack_saturation(&mut self, op: Narrow, size: u32) {
+    fn pack_saturation(&mut self, op: Narrow, size: u32, va: Reg, vb: Reg) {
         let signed = op == Narrow::SignedSaturate;
-        // Lower half from B (SECOND), upper half from A (TABLE)
+        // Lower half from B (vb), upper half from A (va)
         self.widen(signed, false, size, TEMP, RESULT);
-        self.emit(arm64::simd3(simd::EOR, 0, TEMP, TEMP, SECOND));
+        self.emit(arm64::simd3(simd::EOR, 0, TEMP, TEMP, vb));
         self.widen(signed, true, size, WRAPPED, RESULT);
-        self.emit(arm64::simd3(simd::EOR, 0, WRAPPED, WRAPPED, TABLE));
+        self.emit(arm64::simd3(simd::EOR, 0, WRAPPED, WRAPPED, va));
         self.emit(arm64::simd3(simd::ORR, 0, WRAPPED, WRAPPED, TEMP));
         self.saturated_if_nonzero();
     }
@@ -709,8 +759,9 @@ impl Emitter<'_> {
         self.emit(if signed { word } else { word | 1 << 29 });
     }
 
-    /// `FLUSH_MASK` and `SMALLEST_NORMAL` for `flush` (VSCR[NJ] read now: mtvscr may change it)
-    fn flush_constants(&mut self) {
+    /// `FLUSH_MASK` and `SMALLEST_NORMAL` from `VSCR[NJ]`, always emitted (VSCR[NJ] read now:
+    /// mtvscr may change it)
+    pub(super) fn emit_flush_constants(&mut self) {
         use host::*;
         self.emit(arm64::ldr_w(A, STATE, vscr()));
         self.emit(arm64::ubfx(false, A, A, VSCR_NON_JAVA_BIT, 1));
@@ -723,29 +774,47 @@ impl Emitter<'_> {
         self.emit(arm64::dup_general(2, SMALLEST_NORMAL, A));
     }
 
-    /// Non-Java mode: denormal lanes of `v` become zero of their sign (clobbers TEMP)
-    fn flush(&mut self, v: Reg) {
-        // |v| bits below the smallest normal (zero included: unchanged by clearing)
-        self.emit(arm64::simd3(simd::AND, 0, TEMP, v, FLUSH_MASK));
+    /// `FLUSH_MASK` and `SMALLEST_NORMAL` for `flush`, cached across consecutive VMX float ops
+    /// in the block until a helper call (`mtvscr`) or loop head
+    fn flush_constants(&mut self) {
+        if !self.in_stub && self.vscr_flush_ready {
+            return;
+        }
+        self.emit_flush_constants();
+        if !self.in_stub {
+            self.vscr_flush_ready = true;
+        }
+    }
+
+    /// Non-Java mode: copies `src` to `dst` with denormal lanes flushed to signed zero
+    /// (clobbers TEMP; leaves `src` intact when `dst != src`)
+    fn flush_to(&mut self, dst: Reg, src: Reg) {
+        // |src| bits below the smallest normal (zero included: unchanged by clearing)
+        self.emit(arm64::simd3(simd::AND, 0, TEMP, src, FLUSH_MASK));
         self.emit(arm64::simd3(simd::CMHI, 2, TEMP, SMALLEST_NORMAL, TEMP));
         self.emit(arm64::simd3(simd::AND, 0, TEMP, TEMP, FLUSH_MASK));
-        self.emit(arm64::simd3(simd::BIC, 0, v, v, TEMP));
+        self.emit(arm64::simd3(simd::BIC, 0, dst, src, TEMP));
+    }
+
+    /// Non-Java mode: denormal lanes of `v` become zero of their sign (clobbers TEMP)
+    fn flush(&mut self, v: Reg) {
+        self.flush_to(v, v);
     }
 
     /// The propagating binary/FMLA operations can have no NaN operands when every result
     /// lane is numeric. Only a result containing a NaN needs the operand-priority repair.
     /// UMINV makes one NaN lane sufficient; flushing above preserves NaN classification.
     fn vector_nan_priority(&mut self, operands: &[Reg]) {
-        let done = self.asm.label();
+        let done = self.begin_conditional();
         self.emit(arm64::simd3(simd::FCMEQ, 0, TEMP, RESULT, RESULT));
         self.emit(arm64::uminv_bytes(TEMP, TEMP));
         self.emit(arm64::fmov_to_general(host::A, TEMP));
-        self.asm.compare_zero_to(host::A, false, true, done);
         let known = self.asm.snapshot();
+        self.asm.compare_zero_to(host::A, false, true, done);
         for &operand in operands {
             self.nan_override(operand);
         }
-        self.asm.bind(done);
+        self.end_conditional(done);
         // nan_override quiets all lanes of its host operand, including numeric lanes.
         // A cached state load in those registers is invalid on one way into this join.
         let mut changed = vec![
@@ -832,15 +901,19 @@ impl Emitter<'_> {
             self.emit(arm64::simd3(simd::ADD, 0, THIRD, THIRD, SECOND));
         }
         self.emit(arm64::tbl1(RESULT, TABLE, THIRD));
-        self.store_vr(RESULT, register);
         self.bind_join(join);
-        self.slow.push(Slow::Handler {
+        let vd = self.dst_vr(register, RESULT);
+        self.move_vr(vd, RESULT);
+        self.commit_vr(vd, register);
+        self.slow.push(Slow::HandlerKeeping {
             entry,
             join,
             handler,
             word,
             pc,
             index,
+            known: Vec::new(),
+            result: Some(vr(register)),
         });
     }
 
@@ -866,6 +939,7 @@ impl Emitter<'_> {
             return;
         }
         self.effective_address(super::Form::Indexed, word);
+        let vsrc = self.src_vr(register, TABLE);
         self.emit(arm64::ubfx(false, VALUE, ADDRESS, 0, 4));
         self.emit(arm64::lsr(false, ADDRESS, ADDRESS, 4));
         self.emit(arm64::lsl(false, ADDRESS, ADDRESS, 4));
@@ -885,7 +959,6 @@ impl Emitter<'_> {
             self.emit(arm64::add_reg(true, B, C, B, PAGE_SHIFT));
             PHYSICAL
         };
-        self.load_vr(TABLE, register);
         self.load_constant_vector(THIRD, &ASCENDING);
         // TBL indices: lane + sh (- 16 for stvrx)
         self.emit(arm64::dup_general(0, SECOND, VALUE));
@@ -894,7 +967,7 @@ impl Emitter<'_> {
             self.emit(arm64::movi(0, TEMP, 16));
             self.emit(arm64::simd3(simd::SUB, 0, SECOND, SECOND, TEMP));
         }
-        self.emit(arm64::tbl1(RESULT, TABLE, SECOND));
+        self.emit(arm64::tbl1(RESULT, vsrc, SECOND));
         // Only the bytes the instruction covers are stored: [sh, 16) of the block for stvlx,
         // [0, sh) for stvrx (none when sh = 0), as the interpreter. Loading the whole block,
         // merging and storing it back undid other threads' stores to the rest of the block
@@ -913,7 +986,7 @@ impl Emitter<'_> {
         }
         // By the count's bits: 16, 8, 4, 2, 1 bytes (16 only when the block is whole)
         for (bit, bytes) in [(4u32, 16u32), (3, 8), (2, 4), (1, 2), (0, 1)] {
-            let skip = self.asm.label();
+            let skip = self.begin_conditional();
             self.emit(arm64::ubfx(false, A, VALUE, bit, 1));
             self.asm.compare_zero_to(A, false, false, skip);
             if bytes == 16 {
@@ -933,7 +1006,7 @@ impl Emitter<'_> {
                 self.emit(arm64::add_imm(true, C, C, bytes));
                 self.emit(arm64::add_imm(true, D, D, bytes));
             }
-            self.asm.bind(skip);
+            self.end_conditional(skip);
         }
         self.bind_join(join);
         self.slow.push(Slow::Handler {
@@ -960,12 +1033,12 @@ impl Emitter<'_> {
     ) {
         use host::*;
         // Vector element/unaligned stores are bulk data writes, never lock releases.
-        let _ = store;
         if !self.fast {
             self.fallback_handler(handler, word, pc, index);
             return;
         }
         self.effective_address(super::Form::Indexed, word);
+        let store_vr_src = store.then(|| self.src_vr(register, RESULT));
         // Aligned to the access: it never crosses a page
         self.emit(arm64::clear_low_bits(
             ADDRESS,
@@ -1004,8 +1077,8 @@ impl Emitter<'_> {
             self.emit(arm64::add_reg(true, T1, T2, T1, PAGE_SHIFT));
             PHYSICAL
         };
-        if store {
-            self.load_vr(RESULT, register);
+        if let Some(vsrc) = store_vr_src {
+            self.move_vr(RESULT, vsrc);
             self.reverse_vector(RESULT);
             if bytes == VECTOR_BYTES {
                 if self.fastmem {
@@ -1035,7 +1108,9 @@ impl Emitter<'_> {
         self.asm.restore(known.clone(), &[]);
         if !store {
             // Both ways: RESULT holds the loaded vector (the slow path read it from the state)
-            self.store_vr(RESULT, register);
+            let vd = self.dst_vr(register, RESULT);
+            self.move_vr(vd, RESULT);
+            self.commit_vr(vd, register);
         }
         self.slow.push(Slow::HandlerKeeping {
             entry,

@@ -13,6 +13,8 @@ use frey_gpu::fast_hash::FastMap;
 
 /// Cases of the same memory under another key listed in the report
 const LISTED_ALIASES: usize = 24;
+/// Entries uploaded again listed in the report
+const LISTED_REWRITES: usize = 16;
 
 /// The cache key (`renderer` `textures`): address, swizzle | dimension << 12,
 /// [fetch words 0-2, mip key (mip_address | levels << 4 | packed_tail)]
@@ -31,6 +33,8 @@ pub struct TextureCacheLog {
     made: u64,
     replaced_changed: u64,
     replaced_rewritten: u64,
+    /// Per entry uploaded again: times, its bytes
+    rewrites: FastMap<Key, (u64, u32)>,
     /// Entries and their guest bytes held now
     held: u64,
     held_bytes: u64,
@@ -131,8 +135,11 @@ impl TextureCacheLog {
     }
 
     /// The entry under `key` uploaded again in place: the guest wrote its memory
+    /// The entry under `key` is uploaded again: its memory was written
     pub fn rewritten(&mut self, key: Key, bytes: u32) {
         self.replaced_rewritten += 1;
+        let entry = self.rewrites.entry(key).or_insert((0, bytes));
+        entry.0 += 1;
         if every_event() {
             eprintln!("texture cache: uploaded again {key:08X?} (memory written), {bytes} bytes");
         }
@@ -172,6 +179,15 @@ impl TextureCacheLog {
             self.replaced_changed,
             self.replaced_rewritten
         );
+        let mut rewrites: Vec<_> = self.rewrites.iter().collect();
+        rewrites.sort_by_key(|(_, entry)| std::cmp::Reverse(entry.0 * entry.1 as u64));
+        text += &format!(
+            "\n  textures uploaded again: {} entries; most bytes uploaded (address, format word, bytes: times):",
+            rewrites.len()
+        );
+        for (key, (times, bytes)) in rewrites.iter().take(LISTED_REWRITES) {
+            text += &format!("\n    {:08X} {:08X} {bytes}: {times}", key.0, key.2[0]);
+        }
         text += &format!(
             "\n  texture cache, same memory (address, format, size) under another key: {} entries, {} MiB; keys differed in swizzle {:03X}, words {:08X} {:08X} {:08X}, mip {:08X}",
             self.aliases,

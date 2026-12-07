@@ -45,6 +45,12 @@ const PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
 /// Change events kept, and plot points per item
 const CHANGES_KEPT: usize = 20_000;
 const HISTORY_KEPT: usize = 3_000;
+/// Stick pushes `/press` takes by name, held as bits from `STICK_FIRST` on (frey-run turns
+/// them into full pushes of the left and right sticks: its `STICK_PUSH`)
+pub const STICK_NAMES: [&str; 8] = [
+    "LSUP", "LSDOWN", "LSLEFT", "LSRIGHT", "RSUP", "RSDOWN", "RSLEFT", "RSRIGHT",
+];
+pub const STICK_FIRST: u32 = 18;
 /// How long a `/press` holds its buttons unless `ms` says
 const PRESS_HOLD: Duration = Duration::from_millis(150);
 /// Gamma curve points sent per channel
@@ -87,7 +93,7 @@ struct Shared {
     next_change: u64,
     snapshot: Snapshot,
     /// Buttons pressed through `/press`, held until the instant
-    presses: Vec<(u16, Instant)>,
+    presses: Vec<(u32, Instant)>,
     /// Set when the view is dropped: both threads end
     stopped: bool,
 }
@@ -198,8 +204,9 @@ impl Live {
         };
     }
 
-    /// The buttons `/press` holds now (XINPUT bits)
-    pub fn held_buttons(&self) -> u16 {
+    /// The buttons `/press` holds now: XINPUT bits, and the stick pushes of `STICK_NAMES`
+    /// from bit `STICK_FIRST` on (as frey-run's `FREY_PRESS` script)
+    pub fn held_buttons(&self) -> u32 {
         let now = Instant::now();
         let mut shared = self.state.lock();
         shared.presses.retain(|(_, until)| *until > now);
@@ -433,9 +440,16 @@ fn answer(mut stream: TcpStream, server: &mut Server) -> std::io::Result<()> {
         }
         "/press" => {
             let names = parameter("button").unwrap_or_default();
-            let buttons: Option<Vec<u16>> = names
+            let buttons: Option<Vec<u32>> = names
                 .split(',')
-                .map(crate::kernel::input::button_named)
+                .map(|name| {
+                    let upper = name.to_ascii_uppercase();
+                    STICK_NAMES
+                        .iter()
+                        .position(|stick| *stick == upper)
+                        .map(|index| 1 << (STICK_FIRST + index as u32))
+                        .or_else(|| crate::kernel::input::button_named(name).map(u32::from))
+                })
                 .collect();
             let hold = parameter("ms")
                 .and_then(|ms| ms.parse().ok())

@@ -26,13 +26,16 @@ pub(crate) enum Wait {
     RecorderSync = 2,
     /// The reset of a slot's pools (ticket `detail`)
     PoolReset = 3,
+    /// The recording thread to submit batch `detail` to the GPU queue
+    QueueSubmit = 4,
 }
 
-const WAIT_NAMES: [&str; 4] = [
+const WAIT_NAMES: [&str; 5] = [
     "nothing",
     "the fence of submission",
     "the recording thread",
     "a pool reset, ticket",
+    "the recording thread to queue submission",
 ];
 
 /// What the recording thread is doing

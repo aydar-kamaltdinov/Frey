@@ -24,7 +24,7 @@ pub fn tiled_offset_32(x: u32, y: u32, width: u32) -> u32 {
 
 /// Element index of element (`x`, `y`) in a tiled surface `width` elements wide whose elements
 /// are `bytes` long (1, 2, 4, 8, 16).
-pub fn tiled_offset(x: u32, y: u32, width: u32, bytes: u32) -> u32 {
+pub const fn tiled_offset(x: u32, y: u32, width: u32, bytes: u32) -> u32 {
     let log_bytes = bytes.trailing_zeros();
     let aligned_width = width.next_multiple_of(TILE);
     let macro_tile = ((x >> 5) + (y >> 5) * (aligned_width >> 5)) << (log_bytes + 7);
@@ -50,17 +50,63 @@ pub fn tiled_size(width: u32, height: u32, bytes: u32) -> u32 {
 /// Bytes from the base through the last element [`tiled_offset`] places for a tiled surface of
 /// `width × height` elements of `bytes` bytes: at least [`tiled_size`], more for 1- and 2-byte
 /// elements, whose 32-row bands reach past 32 padded rows (an 8-bit 32×32 surface ends at
-/// element 2559). The last element lies in the last 32×32 tile, so only that tile is searched
+/// element 2559). The last tile's swizzle phase determines the extra bytes.
 pub fn tiled_extent(width: u32, height: u32, bytes: u32) -> u32 {
-    let (padded_width, padded_height) =
-        (width.next_multiple_of(TILE), height.next_multiple_of(TILE));
-    let mut last = 0;
-    for y in padded_height.saturating_sub(TILE)..padded_height {
-        for x in padded_width.saturating_sub(TILE)..padded_width {
-            last = last.max(tiled_offset(x, y, width, bytes));
-        }
+    if width == 0 || height == 0 {
+        return bytes;
     }
-    tiled_size(width, height, bytes).max((last + 1) * bytes)
+    let size = tiled_size(width, height, bytes);
+    let log_bytes = bytes.trailing_zeros();
+    if !bytes.is_power_of_two() || log_bytes >= TILE_TAILS.len() as u32 {
+        return size.max(last_tile_end(width, height, bytes));
+    }
+
+    // In tiled_offset, one macro tile advances the intermediate byte offset by
+    // 128 * bytes. Bits below 512 can interact with the local swizzle. Every full
+    // 512-byte group adds 4096 to the final address without changing local offsets.
+    let columns = width.div_ceil(TILE);
+    let rows = height.div_ceil(TILE);
+    let last_tile = columns * rows - 1;
+    let tiles_per_group = 1 << 2u32.saturating_sub(log_bytes);
+    let tile_phase = last_tile % tiles_per_group;
+    let group_base = ((last_tile - tile_phase) << (log_bytes + 7)) << 3;
+    size.max(group_base + TILE_TAILS[log_bytes as usize][tile_phase as usize])
+}
+
+/// Exclusive ends of one tile in each of the first four phases, by element size.
+/// Increasing x/y by a tile changes no swizzle selector other than the macro offset.
+const TILE_TAILS: [[u32; 4]; 5] = {
+    let mut tails = [[0; 4]; 5];
+    let mut log_bytes = 0;
+    while log_bytes < tails.len() {
+        let bytes = 1 << log_bytes;
+        let mut phase = 0;
+        while phase < tails[log_bytes].len() {
+            tails[log_bytes][phase] = last_tile_end((phase as u32 + 1) * TILE, TILE, bytes);
+            phase += 1;
+        }
+        log_bytes += 1;
+    }
+    tails
+};
+
+const fn last_tile_end(width: u32, height: u32, bytes: u32) -> u32 {
+    let padded_width = width.next_multiple_of(TILE);
+    let padded_height = height.next_multiple_of(TILE);
+    let mut last = 0;
+    let mut y = padded_height.saturating_sub(TILE);
+    while y < padded_height {
+        let mut x = padded_width.saturating_sub(TILE);
+        while x < padded_width {
+            let index = tiled_offset(x, y, width, bytes);
+            if index > last {
+                last = index;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    (last + 1) * bytes
 }
 
 /// Bytes a tiled 32-bit surface occupies.
@@ -99,6 +145,28 @@ mod tests {
         // An 8-bit 64×32 surface reaches past its 64×32 bytes
         assert_eq!(tiled_extent(64, 32, 1), 3072);
         assert_eq!(tiled_extent(64, 32, 4), tiled_size(64, 32, 4));
+    }
+
+    #[test]
+    fn macro_phases_match_a_full_scan_of_the_last_tile() {
+        for bytes in [1, 2, 4, 8, 16] {
+            for columns in 1..=13 {
+                for rows in 1..=9 {
+                    for (dx, dy) in [(0, 0), (1, 30), (31, 9)] {
+                        let width = columns * TILE - dx;
+                        let height = rows * TILE - dy;
+                        assert_eq!(
+                            tiled_extent(width, height, bytes),
+                            tiled_size(width, height, bytes)
+                                .max(last_tile_end(width, height, bytes)),
+                            "{width}x{height}, {bytes} bytes",
+                        );
+                    }
+                }
+            }
+            assert_eq!(tiled_extent(0, TILE, bytes), bytes);
+            assert_eq!(tiled_extent(TILE, 0, bytes), bytes);
+        }
     }
 
     #[test]

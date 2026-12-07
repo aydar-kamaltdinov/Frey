@@ -9,16 +9,25 @@ use frey_cpu::memory::Memory;
 
 use super::super::{Call, Failure, Outcome};
 
-const ERROR_SUCCESS: u64 = 0;
-const ERROR_DEVICE_NOT_CONNECTED: u64 = 0x48F;
+pub(crate) const ERROR_SUCCESS: u64 = 0;
+pub(crate) const ERROR_DEVICE_NOT_CONNECTED: u64 = 0x48F;
 /// No keystroke queued (ERROR_EMPTY)
 const ERROR_EMPTY: u64 = 0x10D2;
-/// XINPUT_CAPABILITIES: Type, SubType, Flags, XINPUT_GAMEPAD (12 bytes), vibration (4 bytes)
-const CAPABILITIES_SIZE: u32 = 20;
-const DEVICE_TYPE_GAMEPAD: u8 = 1;
-const DEVICE_SUBTYPE_GAMEPAD: u8 = 1;
-/// Capabilities report the full range of every control
-const ALL_BUTTONS: u16 = 0xF3FF;
+/// XINPUT_CAPABILITIES (20 bytes, big-endian): Type=1, SubType=1, Flags=0,
+/// Buttons=0xF3FF, Triggers=0xFF/0xFF, Thumbs=[-64; 4] (0xFFC0), Vibration=0xFFFF/0xFFFF
+const CAPABILITIES_BYTES: [u8; 20] = [
+    1, 1, 0, 0,
+    0xF3, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xC0, 0xFF, 0xC0, 0xFF, 0xC0, 0xFF, 0xC0,
+    0xFF, 0xFF, 0xFF, 0xFF,
+];
+
+pub(crate) fn write_capabilities(
+    memory: &mut crate::memory::GuestMemory,
+    out: u32,
+) -> Result<(), frey_cpu::memory::MemoryFault> {
+    memory.write_bytes(out, &CAPABILITIES_BYTES)
+}
 
 fn pad(call: &Call, user: u32) -> Option<crate::kernel::input::Pad> {
     call.kernel
@@ -82,19 +91,7 @@ pub fn xam_input_get_capabilities(call: &mut Call) -> Result<Outcome, Failure> {
     if pad(call, user).is_none() {
         return Ok(Outcome::Return(ERROR_DEVICE_NOT_CONNECTED));
     }
-    call.memory
-        .write_bytes(out, &[0; CAPABILITIES_SIZE as usize])?;
-    call.memory.write_u8(out, DEVICE_TYPE_GAMEPAD)?;
-    call.memory.write_u8(out + 1, DEVICE_SUBTYPE_GAMEPAD)?;
-    write_gamepad(
-        call,
-        out + 4,
-        ALL_BUTTONS,
-        [0xFF, 0xFF],
-        [-64, -64, -64, -64],
-    )?;
-    call.memory.write_u16(out + 16, 0xFFFF)?;
-    call.memory.write_u16(out + 18, 0xFFFF)?;
+    write_capabilities(call.memory, out)?;
     Ok(Outcome::Return(ERROR_SUCCESS))
 }
 

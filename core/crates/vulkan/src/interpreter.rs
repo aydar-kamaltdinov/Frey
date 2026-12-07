@@ -24,6 +24,28 @@ const VERTEX_SPIRV: &[u8] = include_bytes!("interpreter/vertex.spv");
 const PIXEL_SPIRV: &[u8] = include_bytes!("interpreter/pixel.spv");
 const PIXEL_DEPTH_SPIRV: &[u8] = include_bytes!("interpreter/pixel_depth.spv");
 
+pub(crate) const SHOW_DISABLED: [i32; 3] = [-1, -1, 0.0625f32.to_bits() as i32];
+
+/// The specialization constants used by the interpreter's pixel shader.
+pub(crate) fn show_constants(selector: &str, scale: f32) -> Option<[i32; 3]> {
+    let (name, component) = match selector.split_once('.') {
+        Some((name, "x")) => (name, 0),
+        Some((name, "y")) => (name, 1),
+        Some((name, "z")) => (name, 2),
+        Some((name, "w")) => (name, 3),
+        Some(_) => return None,
+        None => (selector, -1),
+    };
+    const COLOR_EXPORT: i32 = 64;
+    let register = if name == "e0" {
+        COLOR_EXPORT
+    } else {
+        let register: i32 = name.strip_prefix('r')?.parse().ok()?;
+        (0..COLOR_EXPORT).contains(&register).then_some(register)?
+    };
+    Some([register, component, scale.to_bits() as i32])
+}
+
 /// The interpreter's shader modules
 #[derive(Clone, Copy)]
 pub(crate) struct Interpreter {
@@ -99,7 +121,8 @@ const EXPORT_DEPTH: u32 = 61;
 /// A shader prepared for the interpreter
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Program {
-    /// Entries of `ENTRY_WORDS` words, the last a stop
+    /// Entries of `ENTRY_WORDS` words. Pixel programs have a PARAM_GEN header before
+    /// their instructions. The last instruction is a stop in both stages.
     pub words: Vec<u32>,
     /// The pixel shader exports depth (`Interpreter::pixel_depth`)
     pub writes_depth: bool,
@@ -395,18 +418,31 @@ pub(crate) fn lower(
     layout: &Layout,
     control: &crate::shader::ControlConstants,
 ) -> Result<Program, String> {
-    use frey_gpu::shader::ucode::CfOpcode;
+    use frey_gpu::shader::{disasm::Stage, ucode::CfOpcode};
     if control.patch != 0 {
         return Err("patch draw".into());
     }
     let slots = frey_gpu::shader::disasm::slots(words);
-    let cfs = crate::shader::control_flow(&slots);
+    let cfs = crate::shader_analysis::control_flow(&slots);
     if !cfs.iter().any(|clause| clause.opcode().is_end()) {
         return Err("no EXEC_END".into());
     }
     let jumps = cfs
         .iter()
         .any(|clause| clause.opcode() == CfOpcode::CondJmp);
+    let mut out = Program::default();
+    if stage == Stage::Pixel {
+        let param_gen = control.param_gen;
+        if param_gen & crate::shader::PARAM_GEN_POINT_COORD != 0 {
+            return Err("generated point coordinates".into());
+        }
+        if param_gen != 0 && !(1..=64).contains(&(param_gen & 0xFF)) {
+            return Err("PARAM_GEN position register outside the interpreter register file".into());
+        }
+        // The fragment shader reads the draw's generated input before executing instructions.
+        out.words.resize(ENTRY_WORDS, 0);
+        out.words[0] = param_gen;
+    }
     let mut lowering = Lowering {
         stage,
         layout,
@@ -415,7 +451,7 @@ pub(crate) fn lower(
         jumps,
         loop_index: 0,
         last_fetch: None,
-        out: Program::default(),
+        out,
         entries: 0,
     };
     lowering.clauses(&cfs, 0, cfs.len())?;
@@ -463,9 +499,119 @@ mod tests {
     }
 
     #[test]
+    fn pixel_program_keeps_param_gen_in_one_entry_before_its_instructions() {
+        use crate::shader::{
+            ControlConstants, NULL_PIXEL_SHADER, PARAM_GEN_OPENGL_CENTER, PARAM_GEN_POINT_COORD,
+        };
+        let stage = frey_gpu::shader::disasm::Stage::Pixel;
+        let layout = Layout {
+            vertex_slots: &[],
+            textures: &[],
+            volumes: 0,
+            cubes: 0,
+        };
+        for param_gen in [0, 1, 4 | PARAM_GEN_OPENGL_CENTER, 64] {
+            let control = ControlConstants {
+                param_gen,
+                ..ControlConstants::default()
+            };
+            let program = lower(&NULL_PIXEL_SHADER, stage, &layout, &control).unwrap();
+            assert_eq!(program.words[0], param_gen);
+            assert_eq!(program.words.len() % ENTRY_WORDS, 0);
+            assert!(program.words.len() >= 2 * ENTRY_WORDS);
+            assert_eq!(program.words[program.words.len() - ENTRY_WORDS], KIND_STOP);
+        }
+        for param_gen in [65, 4 | PARAM_GEN_POINT_COORD] {
+            let control = ControlConstants {
+                param_gen,
+                ..ControlConstants::default()
+            };
+            assert!(lower(&NULL_PIXEL_SHADER, stage, &layout, &control).is_err());
+        }
+    }
+
+    #[test]
     fn embedded_modules_are_spirv() {
         for bytes in [VERTEX_SPIRV, PIXEL_SPIRV, PIXEL_DEPTH_SPIRV] {
             assert_eq!(words(bytes)[0], 0x0723_0203, "SPIR-V magic");
         }
+    }
+
+    #[test]
+    fn show_selector_accepts_registers_and_color_export_with_one_optional_component() {
+        let scale = 2.0f32;
+        for (selector, register, component) in [
+            ("r0", 0, -1),
+            ("r63.x", 63, 0),
+            ("r1.y", 1, 1),
+            ("e0.z", 64, 2),
+            ("e0.w", 64, 3),
+        ] {
+            assert_eq!(
+                show_constants(selector, scale),
+                Some([register, component, scale.to_bits() as i32]),
+                "{selector}"
+            );
+        }
+        for selector in ["r-1", "r64", "r65", "r0.", "r0.xy", "r0.a", "e1"] {
+            assert_eq!(show_constants(selector, scale), None, "{selector}");
+        }
+    }
+
+    #[test]
+    fn pixel_show_specializations_validate_without_eliminating_branches() {
+        use std::process::Command;
+        for tool in ["spirv-opt", "spirv-val"] {
+            match Command::new(tool).arg("--version").output() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                result => assert!(result.unwrap().status.success(), "{tool} --version"),
+            }
+        }
+        let directory =
+            std::env::temp_dir().join(format!("frey-interpreter-show-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let input = directory.join("input.spv");
+        let specialized = directory.join("specialized.spv");
+        for (name, shader) in [("pixel", PIXEL_SPIRV), ("pixel_depth", PIXEL_DEPTH_SPIRV)] {
+            std::fs::write(&input, shader).unwrap();
+            for values in [
+                "0:-1 1:-1",
+                "0:0 1:-1",
+                "0:63 1:3",
+                "0:64 1:2",
+                "0:65 1:4",
+                "0:-2 1:-2",
+            ] {
+                let output = Command::new("spirv-opt")
+                    .args([
+                        "--target-env=vulkan1.1",
+                        "--set-spec-const-default-value",
+                        values,
+                        "--freeze-spec-const",
+                        "--fold-spec-const-op-composite",
+                    ])
+                    .arg(&input)
+                    .arg("-o")
+                    .arg(&specialized)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "spirv-opt {name} {values}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let output = Command::new("spirv-val")
+                    .args(["--target-env", "vulkan1.1"])
+                    .arg(&specialized)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "spirv-val {name} {values}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

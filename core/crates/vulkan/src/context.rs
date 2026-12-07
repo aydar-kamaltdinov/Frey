@@ -21,6 +21,7 @@ pub struct Context {
     image_memory: std::sync::Mutex<ImageMemory>,
     /// Blocks allocated ahead on a thread of their own (`spare_blocks`)
     spare: std::sync::Arc<SpareBlocks>,
+    spare_worker: Option<std::thread::JoinHandle<()>>,
 }
 
 /// Image memory blocks allocated ahead: allocating device memory costs time in proportion
@@ -192,17 +193,19 @@ impl Context {
                 }
             }
         }
-        {
+        let spare_worker = {
             let (device, spare) = (device.clone(), spare.clone());
-            let _ = std::thread::Builder::new()
+            std::thread::Builder::new()
                 .name("frey-image-memory".into())
-                .spawn(move || spare_blocks(&device, &spare));
-        }
+                .spawn(move || spare_blocks(&device, &spare))
+                .ok()
+        };
         Ok(Self {
             device,
             pool,
             image_memory: Default::default(),
             spare,
+            spare_worker,
         })
     }
 
@@ -313,47 +316,11 @@ impl Context {
         }
     }
 
-    /// A host-visible, mapped buffer the CPU reads (GPU results): cached memory where the
-    /// device has coherent cached memory (Adreno), else plain coherent memory. Uncached
-    /// memory reads a word at a time from DRAM: copying a 1280x720 frame out of it took
-    /// several percent of the GPU thread on the phone.
-    pub fn readback_buffer(
-        &self,
-        size: u64,
-        usage: vk::BufferUsageFlags,
-    ) -> Result<Buffer, vk::Result> {
-        let cached = vk::MemoryPropertyFlags::HOST_VISIBLE
-            | vk::MemoryPropertyFlags::HOST_COHERENT
-            | vk::MemoryPropertyFlags::HOST_CACHED;
-        // SAFETY: object creation with valid infos; the memory is bound once
-        unsafe {
-            let buffer = self.vk().create_buffer(
-                &vk::BufferCreateInfo::default().size(size).usage(usage),
-                None,
-            )?;
-            let requirements = self.vk().get_buffer_memory_requirements(buffer);
-            let memory = match self.allocate(requirements, cached) {
-                Ok(memory) => memory,
-                Err(_) => self.allocate(
-                    requirements,
-                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-                )?,
-            };
-            self.vk().bind_buffer_memory(buffer, memory, 0)?;
-            let mapped = self
-                .vk()
-                .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?
-                .cast::<u8>();
-            Ok(Buffer {
-                buffer,
-                memory,
-                size,
-                mapped: Some(mapped),
-            })
-        }
-    }
-
-    /// A buffer; host-visible and mapped when `host` (coherent memory).
+    /// A buffer; host-visible and mapped when `host`. Host memory is coherent and, where the
+    /// device has a coherent cached type (Adreno with I/O coherency, Apple), also cached:
+    /// uncached memory reads a word at a time from DRAM (copying a 1280x720 frame out of it
+    /// took several percent of the GPU thread on the phone), and the GPU reads uploads in
+    /// cached memory through the same coherent path.
     pub fn buffer(
         &self,
         size: u64,
@@ -365,30 +332,70 @@ impl Context {
         } else {
             vk::MemoryPropertyFlags::DEVICE_LOCAL
         };
-        // SAFETY: object creation with valid infos; the memory is bound once
-        unsafe {
-            let buffer = self.vk().create_buffer(
+        self.create_buffer(size, usage, flags, host)
+    }
+
+    /// Creates, allocates, binds and optionally maps one buffer. A failed step releases
+    /// everything acquired by the preceding steps before returning the error.
+    fn create_buffer(
+        &self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        flags: vk::MemoryPropertyFlags,
+        prefer_cached: bool,
+    ) -> Result<Buffer, vk::Result> {
+        let device = self.vk();
+        // SAFETY: the create info describes this buffer's byte count and usage.
+        let buffer = unsafe {
+            device.create_buffer(
                 &vk::BufferCreateInfo::default().size(size).usage(usage),
                 None,
-            )?;
-            let requirements = self.vk().get_buffer_memory_requirements(buffer);
-            let memory = self.allocate(requirements, flags)?;
-            self.vk().bind_buffer_memory(buffer, memory, 0)?;
-            let mapped = if host {
-                Some(
-                    self.vk()
-                        .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?
-                        .cast::<u8>(),
-                )
-            } else {
-                None
-            };
-            Ok(Buffer {
-                buffer,
-                memory,
-                size,
-                mapped,
-            })
+            )
+        }?;
+        // SAFETY: buffer has just been created on this device.
+        let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
+        let memory = if prefer_cached {
+            self.allocate(requirements, flags | vk::MemoryPropertyFlags::HOST_CACHED)
+                .or_else(|_| self.allocate(requirements, flags))
+        } else {
+            self.allocate(requirements, flags)
+        };
+        let memory = match memory {
+            Ok(memory) => memory,
+            Err(error) => {
+                // SAFETY: the buffer was never submitted and has no bound memory.
+                unsafe { device.destroy_buffer(buffer, None) };
+                return Err(error);
+            }
+        };
+        let mut owned = Buffer {
+            buffer,
+            memory,
+            size,
+            mapped: None,
+        };
+        let bind = || {
+            // SAFETY: the memory satisfies this buffer's requirements and is bound only once.
+            unsafe {
+                device.bind_buffer_memory(buffer, memory, 0)?;
+                if flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE) {
+                    device
+                        .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+                        .map(|mapped| Some(mapped.cast()))
+                } else {
+                    Ok(None)
+                }
+            }
+        };
+        match bind() {
+            Ok(mapped) => {
+                owned.mapped = mapped;
+                Ok(owned)
+            }
+            Err(error) => {
+                self.destroy_buffer(&owned);
+                Err(error)
+            }
         }
     }
 
@@ -845,6 +852,16 @@ impl Context {
 
 impl Drop for Context {
     fn drop(&mut self) {
+        {
+            let mut ready = self.spare.ready.lock().unwrap_or_else(|p| p.into_inner());
+            ready.2 = true;
+        }
+        self.spare.changed.notify_all();
+        if let Some(worker) = self.spare_worker.take() {
+            // The worker also owns the device. Join it before Vulkan objects are destroyed or
+            // a caller returns from dropping its last context.
+            let _ = worker.join();
+        }
         // SAFETY: the pool's buffers are all freed or finished
         unsafe {
             let _ = self.vk().device_wait_idle();
@@ -854,12 +871,9 @@ impl Drop for Context {
                 self.vk().free_memory(block.memory, None);
             }
             let mut ready = self.spare.ready.lock().unwrap_or_else(|p| p.into_inner());
-            ready.2 = true;
             for (_, memory) in ready.0.drain(..) {
                 self.vk().free_memory(memory, None);
             }
-            drop(ready);
-            self.spare.changed.notify_all();
         }
     }
 }
@@ -1019,7 +1033,7 @@ pub fn barrier(
 /// `barrier` by handle.
 /// The stages using an image in `layout`, what they read and what they write; None for
 /// layouts whose users are not known here (GENERAL, PRESENT_SRC, ...)
-fn layout_scope(
+pub(crate) fn layout_scope(
     layout: vk::ImageLayout,
 ) -> Option<(vk::PipelineStageFlags2, vk::AccessFlags2, vk::AccessFlags2)> {
     use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
@@ -1160,5 +1174,20 @@ fn spare_blocks(device: &Device, spare: &SpareBlocks) {
             return;
         }
         ready.0.push((index, memory));
+    }
+}
+
+#[cfg(test)]
+mod spare_worker_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs a Vulkan device"]
+    fn dropping_a_context_releases_the_spare_allocator_device_reference() {
+        let context = Context::new().expect("Vulkan device");
+        assert!(context.spare_worker.is_some());
+        let device = std::sync::Arc::downgrade(&context.device);
+        drop(context);
+        assert!(device.upgrade().is_none());
     }
 }

@@ -6,6 +6,7 @@
 //! maximum metadata must describe those final lists, after offsets and dropped runs.
 
 use super::*;
+use crate::guest_data::ENDIAN_8_IN_32;
 
 struct IndexBus {
     registers: frey_gpu::registers::Registers,
@@ -304,4 +305,39 @@ fn other_topologies_keep_final_list_maximum_including_quad_truncation() {
     let (_, maximum, indices) = immediate(primitive::POINT_LIST, &[], None, 0);
     assert!(indices.is_empty());
     assert_eq!(maximum, None);
+}
+
+#[test]
+fn wide_dma_decodes_into_the_reserved_output_without_touching_scratch() {
+    for lend in [false, true] {
+        let mut bus = IndexBus::new(None, 0);
+        bus.lend = lend;
+        bus.bytes = vec![0, 0, 0, 11, 0, 0, 0, 13];
+        let draw = Draw {
+            opcode: 0,
+            initiator: 2 << 16 | 1 << 11 | SOURCE_DMA << 6 | primitive::LINE_LIST,
+            payload: &[0x1000, ENDIAN_8_IN_32 << 30],
+            vertex_shader: &[],
+            pixel_shader: &[],
+            vertex_hash: 0,
+            pixel_hash: 0,
+        };
+        let mut scratch = vec![99];
+        let mut output = Vec::with_capacity(64);
+        let allocation = output.as_ptr();
+        crate::geometry::read_indices(&mut bus, &draw, &mut scratch, &mut output).unwrap();
+        assert_eq!(output, [11, 13]);
+        assert_eq!(output.as_ptr(), allocation);
+        assert_eq!(scratch, [99]);
+    }
+}
+
+#[test]
+fn highest_emitted_index_cannot_wrap_the_upload_span_to_zero() {
+    // An ordinary index plus VGT_INDX_OFFSET can reach u32::MAX without restart.
+    let (_, maximum, indices) = immediate(primitive::TRIANGLE_LIST, &[0, 1, 2], None, u32::MAX);
+    assert_eq!(indices, [u32::MAX, 0, 1]);
+    assert_eq!(vertex_upload_count(maximum), u32::MAX);
+    assert_eq!(vertex_upload_count(Some(0)), 1);
+    assert_eq!(vertex_upload_count(None), 0);
 }

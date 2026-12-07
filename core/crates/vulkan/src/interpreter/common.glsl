@@ -19,12 +19,24 @@
 // --- Interface (matches `shader.rs`) -------------------------------------------------------
 
 const uint STAGE_CONSTANTS = 256u;
-const uint ALPHA_TEST_VECTOR = 512u;
-const uint TEXTURE_GAIN_FIRST = 513u;
-const uint UNIFORM_VECTORS = 545u;
-const uint SLOT_IN_CACHE = 0x80000000u;
+const uint TEXTURE_CONSTANTS = 32u;
+// Bit SLOTS_IN_CACHE_SHIFT + slot of push.program.w (the vertex flags): the slot reads the
+// vertex cache; the top VERTEX_SLOTS (8) bits of the word
+const uint SLOTS_IN_CACHE_SHIFT = 24u;
 
+#ifdef PIXEL_STAGE
+const uint ALPHA_TEST_VECTOR = 0u;
+const uint COLOR_BIAS_VECTOR = 1u;
+const uint TEXTURE_GAIN_FIRST = 2u;
+const uint STAGE_CONSTANT_FIRST = TEXTURE_GAIN_FIRST + TEXTURE_CONSTANTS;
+const uint UNIFORM_VECTORS = STAGE_CONSTANT_FIRST + STAGE_CONSTANTS;
+layout(set = 0, binding = 5) uniform Constants { vec4 c[UNIFORM_VECTORS]; } constants;
+#else
+const uint STAGE_CONSTANT_FIRST = 0u;
+const uint TEXTURE_GAIN_FIRST = 2u * STAGE_CONSTANTS + 1u;
+const uint UNIFORM_VECTORS = TEXTURE_GAIN_FIRST + TEXTURE_CONSTANTS;
 layout(set = 0, binding = 0) uniform Constants { vec4 c[UNIFORM_VECTORS]; } constants;
+#endif
 layout(set = 0, binding = 4) readonly buffer Programs { uint words[]; } programs;
 
 layout(push_constant) uniform Push {
@@ -32,7 +44,7 @@ layout(push_constant) uniform Push {
     vec4 zt;          // (Az, Bz, xy as is, z as is)
     uvec4 slots[2];   // vertex buffer bases
     vec4 point;       // (point size, polygon offset, -, -)
-    uvec4 program;    // interpreter: (vertex entry, pixel entry, -, -); compute interpreter: (first output vec4, first vertex, vertex entry, -)
+    uvec4 program;    // interpreter: (vertex entry, pixel entry, round mode, vertex flags); compute interpreter: (first output vec4, first vertex, vertex entry, -)
 } push;
 
 layout(set = 1, binding = 2) uniform sampler2D t0;
@@ -101,13 +113,12 @@ vec4 lmulv(vec4 a, vec4 b) {
     return vec4(zero.x ? 0.0 : p.x, zero.y ? 0.0 : p.y, zero.z ? 0.0 : p.z, zero.w ? 0.0 : p.w);
 }
 
-vec4 constantAt(uint index, bool relative, bool pixel) {
-    uint base = pixel ? STAGE_CONSTANTS : 0u;
+vec4 constantAt(uint index, bool relative) {
     if (relative) {
         int i = clamp(address + int(index), 0, int(STAGE_CONSTANTS) - 1);
-        return constants.c[uint(i) + base];
+        return constants.c[uint(i) + STAGE_CONSTANT_FIRST];
     }
-    return constants.c[index + base];
+    return constants.c[index + STAGE_CONSTANT_FIRST];
 }
 
 vec4 swizzled(vec4 v, uint swizzle) {
@@ -120,7 +131,7 @@ vec4 swizzled(vec4 v, uint swizzle) {
 }
 
 // Source 1, 2 or 3 of an ALU instruction (`Alu::source`, relative constants as `source`)
-vec4 aluSource(uint number, bool pixel) {
+vec4 aluSource(uint number) {
     uint swizzleBit = number == 1u ? 48u : number == 2u ? 40u : 32u;
     uint negateBit = number == 1u ? 58u : number == 2u ? 57u : 56u;
     uint registerBit = number == 1u ? 80u : number == 2u ? 72u : 64u;
@@ -142,7 +153,7 @@ vec4 aluSource(uint number, bool pixel) {
             // RELATIVE_FIRST_CONSTANT 63, RELATIVE_SECOND_CONSTANT 62 (`shader.rs`)
             relative = earlier == 0u ? bit(63u) : earlier == 1u ? bit(62u) : false;
         }
-        value = swizzled(constantAt(bits(registerBit, 8u), relative, pixel), bits(swizzleBit, 8u));
+        value = swizzled(constantAt(bits(registerBit, 8u), relative), bits(swizzleBit, 8u));
     }
     if (bit(negateBit)) value = -value;
     return value;
@@ -294,7 +305,7 @@ void killIf(bool condition);
 float select1(bool condition) { return condition ? 1.0 : 0.0; }
 
 // One ALU instruction (`alu_body`)
-void alu(bool pixel, bool live) {
+void alu(bool live) {
     uint vectorDest = bits(0u, 6u);
     uint scalarDest = bits(8u, 6u);
     bool export_ = bit(15u);
@@ -309,9 +320,9 @@ void alu(bool pixel, bool live) {
     bool vectorActive = vectorMask != 0u || (vectorOpcode >= 24u && vectorOpcode <= 27u)
         || (vectorOpcode >= 20u && vectorOpcode <= 23u);
     bool scalarActive = scalarOpcode != 63u;
-    vec4 a = aluSource(1u, pixel);
-    vec4 b = aluSource(2u, pixel);
-    vec4 c = aluSource(3u, pixel);
+    vec4 a = aluSource(1u);
+    vec4 b = aluSource(2u);
+    vec4 c = aluSource(3u);
 
     vec4 vector = vec4(0.0);
     if (vectorActive) {
@@ -368,7 +379,7 @@ void alu(bool pixel, bool live) {
             bool negate = bit(56u);
             uint reg = (scalarOpcode & 1u) | (bits(93u, 1u) << 1u) | (((swizzle >> 2u) & 3u) << 2u)
                 | (((swizzle >> 4u) & 3u) << 4u);
-            float ca = constantAt(constantIndex, false, pixel)[constantChannel];
+            float ca = constantAt(constantIndex, false)[constantChannel];
             float rb = r[reg][swizzle & 3u];
             if (scalarOpcode >= 46u) scalar = negate ? rb - ca : ca - rb;
             else {
@@ -496,7 +507,7 @@ void run(uint first, bool pixel) {
         if (kind != KIND_ALU && kind != KIND_JUMP && kind != KIND_END_CLAUSE && bit(63u))
             live = live && (predicate == bit(95u));
         switch (kind) {
-        case KIND_ALU: alu(pixel, live); break;
+        case KIND_ALU: alu(live); break;
         case KIND_VERTEX_FETCH: vertexFetchEntry(entry, live); break;
         case KIND_TEXTURE_FETCH: textureFetch(programs.words[at + 4u], !pixel, false, live); break;
         case KIND_WEIGHTS: textureFetch(programs.words[at + 4u], !pixel, true, live); break;

@@ -371,16 +371,15 @@ fn cf(text: &mut String, cf: Cf) {
     text.push('\n');
 }
 
-/// The listing of a shader. The CF program ends where the first EXEC's instructions begin.
+/// Lists the control clauses and the ALU/FETCH instructions they name.
 pub fn disassemble(words: &[u32], stage: Stage) -> String {
     let slots = slots(words);
-    let mut text = String::new();
-    let cfs: Vec<Cf> = slots.iter().flat_map(|slot| cf_pair(*slot)).collect();
-    let Some(first_exec) = cfs.iter().find(|cf| cf.opcode().is_exec()) else {
+    let clauses = control_flow(&slots);
+    if !clauses.iter().any(|clause| clause.opcode().is_exec()) {
         return "no EXEC clause\n".into();
-    };
-    let cf_count = (2 * first_exec.exec_address() as usize).min(cfs.len());
-    for &clause in &cfs[..cf_count] {
+    }
+    let mut text = String::new();
+    for clause in clauses {
         cf(&mut text, clause);
         if clause.opcode().is_exec() {
             let mut sequence = clause.exec_sequence();
@@ -400,4 +399,44 @@ pub fn disassemble(words: &[u32], stage: Stage) -> String {
         }
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_exec_does_not_hide_the_following_clause() {
+        let mut words = [0; 9];
+        let exec = 1u128 << 44;
+        let end = 2u128 << 44 | 1 << 12 | 2;
+        let clauses = exec | end << 48;
+        words[0] = clauses as u32;
+        words[1] = (clauses >> 32) as u32;
+        words[2] = (clauses >> 64) as u32;
+        words[6] = 0xf << 16 | 1 << 15 | 62;
+
+        let text = disassemble(&words, Stage::Vertex);
+        assert!(text.contains("EXECEND ADDR(0x2) CNT(0x1)"));
+        assert!(text.contains("export62"));
+    }
+
+    #[test]
+    fn exec_end_disassembles_the_export_beyond_slot_511() {
+        const EXPORT_SLOT: usize = 0x201;
+        let mut words = vec![0; 3 * (EXPORT_SLOT + 1)];
+        // Pack EXEC at slot 2 and EXEC_END at EXPORT_SLOT into two 48-bit clauses.
+        let exec = 1u128 << 44 | 1 << 12 | 2;
+        let end = 2u128 << 44 | 1 << 12 | EXPORT_SLOT as u128;
+        let clauses = exec | end << 48;
+        words[0] = clauses as u32;
+        words[1] = (clauses >> 32) as u32;
+        words[2] = (clauses >> 64) as u32;
+        // ADDv writing export 62: position.
+        words[3 * EXPORT_SLOT] = 0xf << 16 | 1 << 15 | 62;
+
+        let text = disassemble(&words, Stage::Vertex);
+        assert!(text.contains("EXECEND ADDR(0x201) CNT(0x1)"));
+        assert!(text.contains("export62"));
+    }
 }

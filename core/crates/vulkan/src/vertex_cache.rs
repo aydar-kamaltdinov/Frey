@@ -24,6 +24,42 @@ pub const WORDS: u32 = 64 << 20;
 /// Places start at multiples of this many words
 const ALIGN_WORDS: u32 = 64;
 
+/// Whether an upload confined to one submission can serve this buffer's observed uses.
+#[derive(Default)]
+pub(crate) struct RewriteHistory {
+    last_write_frame: u64,
+    rewrite_streak: u32,
+    volatile_until: u64,
+}
+
+impl RewriteHistory {
+    pub(crate) fn reused(&mut self, frame: u64, first_hit_in_frame: bool, later_submission: bool) {
+        if later_submission || (first_hit_in_frame && self.last_write_frame != frame) {
+            self.rewrite_streak = 0;
+        }
+    }
+
+    pub(crate) fn is_volatile(&mut self, frame: u64, rewritten: bool) -> bool {
+        const MAX_FRAME_GAP: u64 = 64;
+        const REWRITES: u32 = 4;
+        const RETRY_AFTER_FRAMES: u64 = 300;
+
+        if rewritten && self.last_write_frame != frame {
+            self.rewrite_streak = if frame.saturating_sub(self.last_write_frame) <= MAX_FRAME_GAP {
+                self.rewrite_streak + 1
+            } else {
+                1
+            };
+            self.last_write_frame = frame;
+            if self.rewrite_streak >= REWRITES {
+                self.volatile_until = frame + RETRY_AFTER_FRAMES;
+                self.rewrite_streak = 0;
+            }
+        }
+        frame < self.volatile_until
+    }
+}
+
 /// A cached copy; `data` is what its user keeps with it (nothing for vertex buffers)
 #[derive(Clone, Copy, Debug)]
 pub struct Entry<T = ()> {
@@ -36,6 +72,13 @@ pub struct Entry<T = ()> {
     /// The last submission reading it
     pub last_used: u64,
     pub data: T,
+}
+
+impl<T> Entry<T> {
+    /// The eviction order is updated lazily when this entry reaches its front.
+    pub(crate) fn touch(&mut self, submission: u64) {
+        self.last_used = self.last_used.max(submission);
+    }
 }
 
 /// Places in one GPU buffer of `words` words, by key `K` (`index_cache` keeps prepared index
@@ -64,8 +107,9 @@ pub struct PlaceCache<K, T = ()> {
 /// Evicted keys kept for `take_evicted` between calls (more are only counted)
 const EVICTED_KEYS_KEPT: usize = 64;
 
-/// The vertex buffer cache, by (guest address, endian swap)
-pub type VertexCache = PlaceCache<(u32, u32)>;
+/// The vertex buffer cache, by (guest address, endian swap); each entry keeps the frame of
+/// its last hit (`u32::MAX`: none yet)
+pub type VertexCache = PlaceCache<(u32, u32), u32>;
 
 /// Words a place of `words` takes
 fn aligned(words: u32) -> u32 {
@@ -98,11 +142,15 @@ impl<K: std::hash::Hash + Eq + Copy, T: Copy> PlaceCache<K, T> {
         std::mem::take(&mut self.evicted_keys)
     }
 
-    /// The data kept with `key`'s entry
+    /// Lets a read update last use and metadata through the same lookup. Only the
+    /// cache changes the place and size.
+    pub(crate) fn entry_mut(&mut self, key: K) -> Option<&mut Entry<T>> {
+        self.entries.get_mut(&key).map(|(entry, _, _)| entry)
+    }
+
+    /// The data kept with `key`'s entry.
     pub fn data_mut(&mut self, key: K) -> Option<&mut T> {
-        self.entries
-            .get_mut(&key)
-            .map(|(entry, _, _)| &mut entry.data)
+        self.entry_mut(key).map(|entry| &mut entry.data)
     }
 
     pub fn get(&self, key: K) -> Option<Entry<T>> {
@@ -114,8 +162,8 @@ impl<K: std::hash::Hash + Eq + Copy, T: Copy> PlaceCache<K, T> {
     /// order at every touch (a removal and an insertion in a tree) was ~5 % of the renderer
     /// with thousands of draws a frame and several submissions each
     pub fn touch(&mut self, key: K, submission: u64) {
-        if let Some((entry, _, _)) = self.entries.get_mut(&key) {
-            entry.last_used = entry.last_used.max(submission);
+        if let Some(entry) = self.entry_mut(key) {
+            entry.touch(submission);
         }
     }
 
@@ -223,8 +271,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn submission_local_reuse_and_cross_submission_reuse_have_different_lifetimes() {
+        let mut local = RewriteHistory::default();
+        let mut shared = RewriteHistory::default();
+        for frame in 1..=4 {
+            assert_eq!(local.is_volatile(frame, true), frame == 4);
+            assert!(!shared.is_volatile(frame, true));
+            // First hit since replacement, still in the writing submission.
+            local.reused(frame, true, false);
+            shared.reused(frame, true, false);
+            // Only this copy is read again after a submission boundary.
+            shared.reused(frame, false, true);
+        }
+        assert!(local.is_volatile(303, false));
+        assert!(!local.is_volatile(304, false));
+    }
+
+    #[test]
     fn changed_buffer_moves_and_its_place_returns_after_retirement() {
-        let mut cache: VertexCache = VertexCache::new();
+        let mut cache: PlaceCache<(u32, u32)> = PlaceCache::new();
         let a = cache.allocate(100, 0).unwrap();
         cache.insert(
             (1, 0),
@@ -258,7 +323,7 @@ mod tests {
     #[test]
     fn a_full_cache_evicts_only_the_least_recently_used_entries_it_needs() {
         let entries = 100u32;
-        let mut cache: VertexCache = PlaceCache::with_words(ALIGN_WORDS * entries);
+        let mut cache: PlaceCache<(u32, u32)> = PlaceCache::with_words(ALIGN_WORDS * entries);
         for key in 0..entries {
             let offset = cache.allocate(ALIGN_WORDS, 0).unwrap();
             cache.insert(
@@ -291,7 +356,7 @@ mod tests {
 
     #[test]
     fn full_cache_evicts_idle_entries_oldest_first() {
-        let mut cache: VertexCache = VertexCache::new();
+        let mut cache: PlaceCache<(u32, u32)> = PlaceCache::new();
         let half = WORDS / 2;
         let a = cache.allocate(half, 0).unwrap();
         cache.insert(
@@ -323,7 +388,7 @@ mod tests {
     #[test]
     fn a_touched_entry_is_evicted_after_untouched_ones() {
         // Touches only mark the entry; eviction files it again at its last use
-        let mut cache: VertexCache = VertexCache::new();
+        let mut cache: PlaceCache<(u32, u32)> = PlaceCache::new();
         let half = WORDS / 2;
         let entry = |offset, last_used| Entry {
             offset,

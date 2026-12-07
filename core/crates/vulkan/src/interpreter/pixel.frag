@@ -3,19 +3,21 @@
 
 #version 450
 // Xenos pixel shader interpreter (see common.glsl). Inputs: interpolant n in register n;
-// exports 0-3 colours, 61 depth (`shader.rs`). The render targets' formats come in as
-// specialization constants (the pipeline is per fixed state).
+// exports 0-3 colours, 61 depth (`shader.rs`). Target masks and RGB exponents use
+// the translated pixel shader's uniform layout.
 
 #define PIXEL_STAGE 1
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
-layout(constant_id = 0) const uint FLOAT10_TARGETS = 0u;
-layout(constant_id = 1) const uint UNORM_TARGETS = 0u;
 // Debugging (FREY_PS_SHOW, as the translator's `show_register`): register shown as colour 0
-layout(constant_id = 2) const int SHOW_REGISTER = -1;
-layout(constant_id = 3) const int SHOW_COMPONENT = -1;
-layout(constant_id = 4) const float SHOW_SCALE = 0.0625;
+layout(constant_id = 0) const int SHOW_REGISTER = -1;
+layout(constant_id = 1) const int SHOW_COMPONENT = -1;
+layout(constant_id = 2) const float SHOW_SCALE = 0.0625;
+const int SHOW_COLOR_EXPORT = r.length();
+// Vulkan validates the index after specialization, even in an unreachable branch.
+const uint SHOW_REGISTER_INDEX = uint(SHOW_REGISTER) % uint(r.length());
+const uint PARAM_GEN_OPENGL_CENTER = 1u << 16u;
 // WRITES_DEPTH (a separate module): gl_FragDepth anywhere turns early depth tests off
 
 layout(location = 0) in vec4 i0;
@@ -78,31 +80,45 @@ void main() {
     r[13] = i13;
     r[14] = i14;
     r[15] = i15;
+    // The first entry is the header written by interpreter::lower. Match param_gen_value
+    // in the translator, including the D3D pixel centre and back-facing X sign.
+    uint paramGen = programs.words[push.program.y * ENTRY_WORDS];
+    if (paramGen != 0u) {
+        float shift = (paramGen & PARAM_GEN_OPENGL_CENTER) != 0u ? 0.0 : 0.5;
+        vec2 position = gl_FragCoord.xy - vec2(shift);
+        float x = gl_FrontFacing ? position.x : -position.x;
+        r[(paramGen & 0xFFu) - 1u] = vec4(x, position.y, 0.0, 0.0);
+    }
     for (uint i = 0u; i < 4u; i++) color[i] = vec4(0.0);
-    run(push.program.y, true);
-    if (SHOW_REGISTER >= 0 && (colorsWritten & 1u) != 0u) {
-        // 64: export 0 as written so far
-        vec4 v = SHOW_REGISTER == 64 ? color[0] : r[SHOW_REGISTER];
+    run(push.program.y + 1u, true);
+    if (SHOW_REGISTER >= 0 && SHOW_REGISTER <= SHOW_COLOR_EXPORT
+            && SHOW_COMPONENT >= -1 && SHOW_COMPONENT < 4 && (colorsWritten & 1u) != 0u) {
+        vec4 v = SHOW_REGISTER == SHOW_COLOR_EXPORT ? color[0] : r[SHOW_REGISTER_INDEX];
         if (SHOW_COMPONENT == 0) v = v.xxxx;
         else if (SHOW_COMPONENT == 1) v = v.yyyy;
         else if (SHOW_COMPONENT == 2) v = v.zzzz;
         else if (SHOW_COMPONENT == 3) v = v.wwww;
         color[0] = vec4(v.xyz * SHOW_SCALE, 1.0);
     }
-    // Alpha test (`alpha_test`)
-    if ((colorsWritten & 1u) != 0u) {
-        vec4 test = constants.c[ALPHA_TEST_VECTOR];
-        uint function = uint(test.x);
+    // Alpha test (`alpha_test`): ALWAYS bypasses comparison, including a NaN alpha.
+    vec4 test = constants.c[ALPHA_TEST_VECTOR];
+    uint function = uint(test.x);
+    if ((colorsWritten & 1u) != 0u && function != 7u) {
         float reference = test.y, alpha = color[0].w;
         bool pass = ((function & 1u) != 0u && reference > alpha) || ((function & 2u) != 0u && alpha == reference)
             || ((function & 4u) != 0u && alpha > reference);
         killed = killed || !pass;
     }
     if (killed) discard;
+    uint float10Targets = uint(test.z);
+    uint unormTargets = uint(test.w);
+    vec4 colorBias = constants.c[COLOR_BIAS_VECTOR];
     for (uint t = 0u; t < 4u; t++) {
-        if ((colorsWritten & (1u << t)) != 0u) {
-            if ((FLOAT10_TARGETS & (1u << t)) != 0u) color[t] = clamp(color[t], vec4(0.0), vec4(31.875, 31.875, 31.875, 1.0));
-            else if ((UNORM_TARGETS & (1u << t)) != 0u) color[t] = clamp(color[t], vec4(0.0), vec4(1.0));
+        uint target = 1u << t;
+        if ((colorsWritten & target) != 0u) {
+            color[t] *= vec4(vec3(colorBias[t]), 1.0);
+            if ((float10Targets & target) != 0u) color[t] = clamp(color[t], vec4(0.0), vec4(31.875, 31.875, 31.875, 1.0));
+            else if ((unormTargets & target) != 0u) color[t] = clamp(color[t], vec4(0.0), vec4(1.0));
         }
     }
     color0 = color[0];

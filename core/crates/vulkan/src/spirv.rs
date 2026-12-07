@@ -183,6 +183,7 @@ pub mod value {
     pub const BUILT_IN_POINT_SIZE: u32 = 1;
     pub const BUILT_IN_CLIP_DISTANCE: u32 = 3;
     pub const BUILT_IN_FRAG_COORD: u32 = 15;
+    pub const BUILT_IN_POINT_COORD: u32 = 16;
     pub const BUILT_IN_FRONT_FACING: u32 = 17;
     pub const BUILT_IN_FRAG_DEPTH: u32 = 22;
     pub const BUILT_IN_VERTEX_INDEX: u32 = 42;
@@ -473,6 +474,27 @@ impl Module {
         instruction(&mut self.globals, op::CONSTANT, &[type_id, id, bits]);
         self.constants.insert((type_id, bits), id);
         id
+    }
+
+    /// The float constants made so far: (id, value)
+    pub fn float_constants(&self) -> impl Iterator<Item = (Id, f32)> + '_ {
+        let float = self.float_ty;
+        self.constants
+            .iter()
+            .filter(move |((type_id, _), _)| Some(*type_id) == float)
+            .map(|(&(_, bits), &id)| (id, f32::from_bits(bits)))
+    }
+
+    /// The composite constants made so far: (id, constituents)
+    pub fn composite_constants(&self) -> impl Iterator<Item = (Id, &[Id])> + '_ {
+        self.composite_constants
+            .iter()
+            .map(|((_, constituents), &id)| (id, constituents.as_slice()))
+    }
+
+    /// The GLSL.std.450 import's id, when it was declared
+    pub fn glsl_import(&self) -> Option<Id> {
+        self.glsl
     }
 
     pub fn float_constant(&mut self, value: f32) -> Id {

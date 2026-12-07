@@ -23,6 +23,8 @@ use ash::vk;
 
 use crate::device::Device;
 
+mod trace;
+
 /// Told the swapchain's nominal refresh duration (nanoseconds, 0: presenting stopped) and the
 /// `VK_GOOGLE_display_timing` `actualPresentTime` (CLOCK_MONOTONIC nanoseconds) of each
 /// presented frame that reached the screen.
@@ -104,10 +106,6 @@ pub(crate) struct Presenter {
     spare: Vec<vk::Semaphore>,
     /// The swapchain no longer matches the window (resized, rotated): made again next frame
     pub stale: bool,
-    /// Frames presented and dropped for want of a free image, swapchains made (report)
-    pub presented: u64,
-    pub dropped: u64,
-    pub remakes: u64,
     /// The swapchain keeps images upright while the display is rotated: the system reports
     /// it suboptimal on every frame, which making it again would not change (it did, every
     /// frame, with the queue idle each time: 5 % of the GPU thread in an NFS race)
@@ -121,6 +119,7 @@ pub(crate) struct Presenter {
     timing: Option<ash::google::display_timing::Device>,
     /// Next present id (display timing reports frames by it)
     present_id: u32,
+    trace: Option<trace::Trace>,
 }
 
 impl Presenter {
@@ -162,15 +161,13 @@ impl Presenter {
             rendered: Vec::new(),
             spare: Vec::new(),
             stale: true,
-            presented: 0,
-            remakes: 0,
             rotated: false,
             mode: vk::PresentModeKHR::FIFO,
             timing: device.display_timing.then(|| {
                 ash::google::display_timing::Device::new(&device.instance, &device.device)
             }),
             present_id: 1,
-            dropped: 0,
+            trace: None,
         };
         presenter
             .remake(
@@ -277,6 +274,8 @@ impl Presenter {
                 self.swapchains.destroy_swapchain(old, None);
             }
             self.swapchain = swapchain;
+            self.trace = None;
+            self.trace = trace::Trace::start(self.timing.is_some());
             self.mode = mode;
             if let Some(timing) = &self.timing {
                 let nominal = timing
@@ -305,15 +304,13 @@ impl Presenter {
                 }
             }
             self.stale = false;
-            self.remakes += 1;
             self.rotated = transform != capabilities.current_transform;
             !self.images.is_empty()
         }
     }
 
-    /// The next free swapchain image and the semaphore signalled when it is ready; None when
-    /// none is free right now (the frame is dropped) or the swapchain went stale.
-    pub fn acquire(&mut self, device: &Device) -> Option<Pending> {
+    /// The next swapchain image and the semaphore signalled when it is ready.
+    pub fn acquire(&mut self, device: &Device) -> Result<Pending, vk::Result> {
         let acquired = match self.spare.pop() {
             Some(semaphore) => semaphore,
             // SAFETY: object creation with a valid info
@@ -321,8 +318,7 @@ impl Presenter {
                 device
                     .device
                     .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
-            }
-            .ok()?,
+            }?,
         };
         // SAFETY: our swapchain; timeout 0 never waits
         let result = unsafe {
@@ -332,7 +328,7 @@ impl Presenter {
         match result {
             Ok((index, suboptimal)) => {
                 self.stale |= suboptimal && !self.rotated;
-                Some(Pending {
+                Ok(Pending {
                     index,
                     acquired,
                     rendered: self.rendered[index as usize],
@@ -342,16 +338,20 @@ impl Presenter {
                 self.spare.push(acquired);
                 if error == vk::Result::ERROR_OUT_OF_DATE_KHR {
                     self.stale = true;
-                } else {
-                    self.dropped += 1;
                 }
-                None
+                Err(error)
             }
         }
     }
 
-    /// Presents the image whose blit signals `pending.rendered`.
-    pub fn present(&mut self, device: &Device, pending: &Pending) {
+    /// Queues the image whose blit signals `pending.rendered` and reports acceptance.
+    pub fn present(
+        &mut self,
+        device: &Device,
+        pending: &Pending,
+        frame: u64,
+        submission: u64,
+    ) -> bool {
         let (swapchains, indices, waits) = ([self.swapchain], [pending.index], [pending.rendered]);
         // Zero keeps the window on an automatic timestamp. A future time would hold the
         // image, and Android does not clear a timestamp that was set earlier.
@@ -367,8 +367,15 @@ impl Presenter {
         if self.timing.is_some() {
             info = info.push_next(&mut times_info);
         }
+        let request = self
+            .trace
+            .as_mut()
+            .and_then(|trace| trace.request(self.present_id, frame, submission));
         // SAFETY: an image acquired from our swapchain, its blit submitted with the semaphore
         let result = unsafe { self.swapchains.queue_present(device.queue, &info) };
+        if let (Some(trace), Some(request)) = (&mut self.trace, request) {
+            trace.result(request, result);
+        }
         if self.timing.is_some() {
             self.present_id = self.present_id.wrapping_add(1);
             self.report_displayed();
@@ -376,9 +383,12 @@ impl Presenter {
         match result {
             Ok(suboptimal) => {
                 self.stale |= suboptimal && !self.rotated;
-                self.presented += 1;
+                true
             }
-            Err(_) => self.stale = true,
+            Err(_) => {
+                self.stale = true;
+                false
+            }
         }
     }
 
@@ -392,6 +402,9 @@ impl Presenter {
         };
         let listener = LISTENERS.get().map(|(_, on_displayed)| *on_displayed);
         for frame in past {
+            if let Some(trace) = &self.trace {
+                trace.timing(frame);
+            }
             if frame.actual_present_time > 0 {
                 if let Some(on_displayed) = listener {
                     on_displayed(frame.actual_present_time);

@@ -71,3 +71,12 @@ pub fn ps_cam_device_request(call: &mut Call) -> Result<Outcome, Failure> {
         super::super::status::DEVICE_NOT_CONNECTED as u64,
     ))
 }
+
+/// KeSetCurrentProcessType(type): the thread moves to another process type (title or system).
+/// Only the title's process exists here and KeGetCurrentProcessType always answers it; the
+/// change is noted once and not kept
+pub fn ke_set_current_process_type(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel
+        .note_once("KeSetCurrentProcessType: the type is not kept (one title process)");
+    Ok(Outcome::Return(0))
+}

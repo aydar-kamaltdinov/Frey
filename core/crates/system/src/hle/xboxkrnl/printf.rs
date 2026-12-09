@@ -1,7 +1,8 @@
 // Copyright (C) 2026 Aydar Kamaltdinov
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! The kernel's C runtime formatting (sprintf, _snprintf, vsprintf, _vsnprintf). Variadic
+//! The kernel's C runtime formatting (sprintf, _snprintf, vsprintf, _vsnprintf, their wide
+//! forms, and _vscprintf / _vscwprintf, which only count). Variadic
 //! arguments take one 8-byte slot each (64-bit registers): r3-r10, then the caller's stack
 //! (`Call::stack_argument`); a va_list points at such slots in memory. Floating-point values
 //! come as the bits of a double in their slot. Formats: flags `-+ #0`, width and precision
@@ -94,6 +95,14 @@ pub fn vsnprintf(call: &mut Call) -> Result<Outcome, Failure> {
     write_counted(call, buffer, count, &text)
 }
 
+/// _vscprintf(format, va_list) → the characters the text would have (the terminator not
+/// counted); nothing is written
+pub fn vscprintf(call: &mut Call) -> Result<Outcome, Failure> {
+    let (format, list) = (call.argument_u32(0), call.argument_u32(1));
+    let text = format_guest(call, format, Arguments::List(list))?;
+    Ok(Outcome::Return(text.len() as u64))
+}
+
 /// The whole text and its terminator; the length
 fn write_all(call: &mut Call, buffer: u32, text: &[u8]) -> Result<Outcome, Failure> {
     call.memory.write_bytes(buffer, text)?;
@@ -148,6 +157,27 @@ pub fn vswprintf(call: &mut Call) -> Result<Outcome, Failure> {
         call.argument_u32(2),
     );
     let text = format_wide(call, format, Arguments::List(list))?;
+    write_wide_all(call, buffer, &text)
+}
+
+/// swprintf(buffer, format, ...) → characters written (the terminator not counted): the
+/// older Microsoft form without a count
+pub fn swprintf(call: &mut Call) -> Result<Outcome, Failure> {
+    let (buffer, format) = (call.argument_u32(0), call.argument_u32(1));
+    let text = format_wide(call, format, Arguments::Call(2))?;
+    write_wide_all(call, buffer, &text)
+}
+
+/// _vscwprintf(format, va_list) → the wide characters the text would have (the terminator not
+/// counted); nothing is written
+pub fn vscwprintf(call: &mut Call) -> Result<Outcome, Failure> {
+    let (format, list) = (call.argument_u32(0), call.argument_u32(1));
+    let text = format_wide(call, format, Arguments::List(list))?;
+    Ok(Outcome::Return(text.len() as u64))
+}
+
+/// The whole wide text and its terminator; the length in characters
+fn write_wide_all(call: &mut Call, buffer: u32, text: &[u16]) -> Result<Outcome, Failure> {
     for (index, unit) in text.iter().chain([&0]).enumerate() {
         call.memory.write_u16(buffer + 2 * index as u32, *unit)?;
     }

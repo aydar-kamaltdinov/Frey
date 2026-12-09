@@ -6,10 +6,7 @@
 use ash::vk;
 use frey_gpu::bus::GpuBus;
 
-use super::{
-    debug, PassEnd, Resolved, VulkanRenderer, DEPTH_FLOAT, PA_SC_WINDOW_OFFSET,
-    PA_SC_WINDOW_SCISSOR_BR, PA_SC_WINDOW_SCISSOR_TL,
-};
+use super::{debug, PassEnd, Resolved, VulkanRenderer, DEPTH_FLOAT};
 use crate::geometry_state::reg;
 use crate::resolve_memory::{Layout, Ranges};
 use crate::slot_descriptors::ImageBindings;
@@ -32,7 +29,8 @@ impl VulkanRenderer {
         let pitch = bus.registers().get(reg::RB_SURFACE_INFO) & 0x3FFF;
         let samples = self.surface_samples(bus);
         let base = bus.registers().get(reg::RB_DEPTH_INFO) & 0xFFF;
-        let depth_key = (base, pitch, samples);
+        let msaa = (bus.registers().get(reg::RB_SURFACE_INFO) >> 16) & 3;
+        let depth_key = (base, pitch, samples, msaa);
         if dest_base == 0 || dest_width == 0 || dest_height == 0 {
             return Ok(());
         }
@@ -40,12 +38,15 @@ impl VulkanRenderer {
             self.ignored_note("depth resolve of a depth target never drawn skipped");
             return Ok(());
         }
-        let (width, height) = (dest_width.min(pitch), dest_height.min(TARGET_HEIGHT));
+        // The destination's own size, as for colour: the EDRAM surface may be narrower, a tile of
+        // it (Far Cry 3 renders its 1280-wide depth in two tiles of an 880-wide surface; cut to
+        // the surface, the band beside the first fell outside it)
+        let (width, height) = (dest_width, dest_height.min(TARGET_HEIGHT));
         let (top_left, bottom_right) = (
-            scissor_point(bus.registers().get(PA_SC_WINDOW_SCISSOR_TL)),
-            scissor_point(bus.registers().get(PA_SC_WINDOW_SCISSOR_BR)),
+            scissor_point(bus.registers().get(reg::PA_SC_WINDOW_SCISSOR_TL)),
+            scissor_point(bus.registers().get(reg::PA_SC_WINDOW_SCISSOR_BR)),
         );
-        let (wx, wy) = window_offset(bus.registers().get(PA_SC_WINDOW_OFFSET));
+        let (wx, wy) = window_offset(bus.registers().get(reg::PA_SC_WINDOW_OFFSET));
         let source_x = rect.offset.x as u32;
         let source_y = rect.offset.y as u32;
         // The image is the whole destination; the copy is this band of it
@@ -73,6 +74,9 @@ impl VulkanRenderer {
         if samples > 1 {
             self.resolve_msaa_depth(depth_key, resolve_rect, source_layout)?;
         } else {
+            self.depth_rows(depth_key, source_y.saturating_add(height))?;
+            // What another image holds of the depth's tiles comes into it first
+            self.claim_depth_read(depth_key, resolve_rect)?;
             self.depth_target(bus, pitch, samples, source_layout)?;
         }
         // A band of a larger depth output (`Layout::place`), as colour bands are
@@ -84,22 +88,22 @@ impl VulkanRenderer {
         };
         let band = self.resolved.iter().find_map(|(&start, r)| {
             (r.image.format == vk::Format::R32_SFLOAT)
-                .then(|| r.memory.place(&written))
+                .then(|| r.memory.place(&written, crop[0] + width))
                 .flatten()
-                .map(|band_y| (start, band_y))
+                .map(|(band_x, band_y)| (start, band_x, band_y))
         });
         if debug().log_resolves && self.log.len() < 4000 {
             self.log.push(format!(
                 "depth resolve dest {address:08X} {dest_width}x{dest_height} band {band:X?} source ({source_x},{source_y}) copy {width}x{height} scissor {top_left:?}-{bottom_right:?} window ({wx},{wy}) depth base {base:03X} pitch {pitch}"
             ));
         }
-        let (address, dest_y) = band.unwrap_or((address, 0));
-        let dest_y = dest_y + crop[1];
+        let (address, dest_x, dest_y) = band.unwrap_or((address, 0, 0));
+        let (dest_x, dest_y) = (dest_x + crop[0], dest_y + crop[1]);
         let (width, height) = match band {
             Some(_) => {
                 let image = &self.resolved[&address].image;
                 (
-                    width.min(image.width.saturating_sub(crop[0])),
+                    width.min(image.width.saturating_sub(dest_x)),
                     height.min(image.height.saturating_sub(dest_y)),
                 )
             }
@@ -151,7 +155,7 @@ impl VulkanRenderer {
         }
         let area = vk::Rect2D {
             offset: vk::Offset2D {
-                x: crop[0] as i32,
+                x: dest_x as i32,
                 y: dest_y as i32,
             },
             extent: vk::Extent2D { width, height },

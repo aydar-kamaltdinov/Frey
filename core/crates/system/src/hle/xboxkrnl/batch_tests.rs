@@ -91,6 +91,35 @@ fn vswprintf_formats_wide_and_narrow_strings() {
 }
 
 #[test]
+fn vscwprintf_counts_without_writing() {
+    let (format, list, wide) = (MEMORY + 0x1000, MEMORY + 0x2000, MEMORY + 0x3000);
+    let (outcome, mut memory) = run(
+        super::printf::vscwprintf,
+        &[format as u64, list as u64],
+        |m| {
+            write_wide(m, format, "%s-%04d");
+            write_wide(m, wide, "Cry");
+            m.write_u64(list, wide as u64).unwrap();
+            m.write_u64(list + 8, 7).unwrap();
+        },
+    );
+    assert_eq!(returned(outcome), 8);
+    assert_eq!(memory.read_u16(MEMORY).unwrap(), 0);
+}
+
+#[test]
+fn swprintf_formats_its_own_arguments() {
+    let (buffer, format) = (MEMORY, MEMORY + 0x1000);
+    let (outcome, mut memory) = run(
+        super::printf::swprintf,
+        &[buffer as u64, format as u64, 3, 'x' as u64],
+        |m| write_wide(m, format, "%d%c"),
+    );
+    assert_eq!(returned(outcome), 2);
+    assert_eq!(read_wide(&mut memory, buffer), "3x");
+}
+
+#[test]
 fn rtl_compare_string_n_compares_bytes_then_lengths() {
     let (a, b) = (MEMORY, MEMORY + 0x100);
     let compare = |first: &'static [u8], second: &'static [u8], insensitive: u64| {
@@ -186,4 +215,79 @@ fn a_bug_check_stops_the_title_with_its_code() {
         }
         other => panic!("{:?}", other.err()),
     }
+}
+
+#[test]
+fn physical_memory_fits_an_inclusive_highest_address() {
+    // Far Cry 3 asks for pieces of a freed block back at exactly [low, low + size - 1]
+    const READ_WRITE: u64 = 4;
+    let (low, size) = (0x1_0000u64, 0x1000u64);
+    let (outcome, _) = run(
+        super::physical::mm_allocate_physical_memory_ex,
+        &[0, size, READ_WRITE, low, low + size - 1, 0],
+        |_| {},
+    );
+    assert_eq!(
+        returned(outcome),
+        u64::from(crate::memory::map::physical_to_window(
+            low as u32,
+            crate::memory::map::PHYSICAL_4K_BASE
+        ))
+    );
+}
+
+/// An audio client the title unregistered while its thread waited for a frame is called back
+/// no more: the thread ends on waking, before the callback (Far Cry 3 freed the client's
+/// context and reused it; a thread ended by status alone, or checked only before its wait,
+/// called back with the freed context)
+#[test]
+fn an_unregistered_audio_client_ends_before_its_next_callback() {
+    const DRIVER: u32 = 0x4155_002E;
+    const CLIENT_BLOCK: u32 = MEMORY + 0x100;
+    let mut memory = GuestMemory::new();
+    memory.map(MEMORY, 0x10000).unwrap();
+    let mut data = Default::default();
+    let mut kernel: crate::kernel::Kernel = Default::default();
+    let image = Default::default();
+    kernel.audio.render_clients.insert(DRIVER, CLIENT_BLOCK);
+    let mut call = |kernel: &mut crate::kernel::Kernel,
+                    function: fn(&mut Call) -> Result<Outcome, Failure>,
+                    registers: &[(usize, u64)]| {
+        let mut state = ThreadState::default();
+        for &(register, value) in registers {
+            state.gpr[register] = value;
+        }
+        function(&mut Call {
+            state: &mut state,
+            memory: &mut memory,
+            data: &mut data,
+            kernel,
+            image: &image,
+        })
+    };
+    let client_thread = [(31, u64::from(CLIENT_BLOCK))];
+    let waiting = call(&mut kernel, super::xaudio::wait_for_frame, &client_thread);
+    assert!(matches!(waiting, Ok(Outcome::Wait(_))));
+    let woken = call(
+        &mut kernel,
+        super::xaudio::end_if_unregistered,
+        &client_thread,
+    );
+    assert!(matches!(woken, Ok(Outcome::Return(_))));
+
+    let waiting = call(&mut kernel, super::xaudio::wait_for_frame, &client_thread);
+    assert!(matches!(waiting, Ok(Outcome::Wait(_))));
+    let unregistered = call(
+        &mut kernel,
+        super::xaudio::x_audio_unregister_render_driver_client,
+        &[(3, u64::from(DRIVER))],
+    );
+    assert_eq!(returned(unregistered), 0);
+    // Unregistered during that wait: on waking it ends instead of calling back
+    let woken = call(
+        &mut kernel,
+        super::xaudio::end_if_unregistered,
+        &client_thread,
+    );
+    assert!(matches!(woken, Ok(Outcome::ExitThread(0))));
 }

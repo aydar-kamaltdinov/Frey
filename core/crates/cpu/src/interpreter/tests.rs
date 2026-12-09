@@ -17,6 +17,7 @@ fn run(
     words: &[u32],
     setup: impl FnOnce(&mut ThreadState, &mut FlatMemory),
 ) -> (ThreadState, FlatMemory) {
+    let _engines = crate::test_engines::shared();
     let mut interpreter = Interpreter::new();
     let mut memory = FlatMemory::new(BASE, SIZE);
     for (index, word) in words.iter().enumerate() {
@@ -85,6 +86,7 @@ fn retries_a_first_instruction_fetch_invalidated_by_a_write() {
         watched: false,
         rewrite_on_read: true,
     };
+    let _engines = crate::test_engines::shared();
     let mut interpreter = Interpreter::new();
     let mut state = ThreadState {
         pc: BASE,
@@ -167,6 +169,7 @@ fn compare_word_ignores_the_high_half() {
 fn branch_and_link_then_return() {
     // bl +8 ; (skipped) ; blr target returns past the skipped word
     let words = [0x4800_0009, 0x3860_0001, 0x4E80_0020];
+    let _engines = crate::test_engines::shared();
     let mut interpreter = Interpreter::new();
     let mut memory = FlatMemory::new(BASE, SIZE);
     for (index, word) in words.iter().enumerate() {
@@ -266,6 +269,7 @@ fn single_load_converts_to_double() {
 
 #[test]
 fn system_call_stops_past_the_instruction() {
+    let _engines = crate::test_engines::shared();
     let mut interpreter = Interpreter::new();
     let mut memory = FlatMemory::new(BASE, SIZE);
     memory.write_u32(BASE, 0x4400_0002).unwrap();
@@ -282,6 +286,7 @@ fn system_call_stops_past_the_instruction() {
 
 #[test]
 fn unimplemented_rows_name_themselves() {
+    let _engines = crate::test_engines::shared();
     let mut interpreter = Interpreter::new();
     let mut memory = FlatMemory::new(BASE, SIZE);
     // vpkd3d128 v0,v0,6,1,0 (type 6 has no implementation yet)
@@ -380,6 +385,7 @@ fn audit_frey_reservation_detects_another_threads_aba_write() {
     memory.write_u32(BASE + 4, 0x7C60_212D).unwrap(); // stwcx. r3,0,r4
     memory.write_u32(BASE + 0x100, 0x90C4_0000).unwrap(); // stw r6,0(r4)
     memory.write_u32(DATA, 41).unwrap();
+    let _engines = crate::test_engines::shared();
     let mut interpreter = Interpreter::new();
     let mut first = ThreadState {
         pc: BASE,
@@ -404,4 +410,81 @@ fn audit_frey_reservation_detects_another_threads_aba_write() {
         0,
         "a store from another emulated thread must invalidate the reservation even after ABA"
     );
+}
+
+/// Non-Java mode flushes the denormal operands of every VMX float instruction, compares
+/// included (AltiVec PEM 3.2.1): a denormal compares as ±0 there and as itself in Java mode.
+/// Extended opcodes from the PEM's VXR table (vcmpeqfp 198, vcmpgefp 454, vcmpgtfp 710,
+/// vcmpbfp 966; Rc in bit 21)
+#[test]
+fn float_compares_read_denormals_as_zero_in_non_java_mode() {
+    const PRIMARY: u32 = 4;
+    const VSCR_NON_JAVA: u32 = 1 << 16;
+    const RECORD: u32 = 1 << 10;
+    let compare = |extended: u32| (PRIMARY << 26) | (3 << 21) | (1 << 16) | (2 << 11) | extended;
+    let decoder = crate::isa::decode::Decoder::new();
+    let splat = |word: u32| (0..4).fold(0u128, |value, _| (value << 32) | u128::from(word));
+    // v1 = smallest positive denormal, v2 = +0
+    const DENORMAL: u32 = 1;
+    let cases = [
+        ("vcmpeqfp", 198, false, true),
+        ("vcmpgefp", 454, true, true),
+        ("vcmpgtfp", 710, true, false),
+        // In bounds |v1| <= v2 only when v1 reads as 0: bit 31 (above) set otherwise
+        ("vcmpbfp", 966, true, false),
+    ];
+    for (mnemonic, extended, java, non_java) in cases {
+        let word = compare(extended) | RECORD;
+        let decoded = decoder.decode(word).expect("compare decodes");
+        assert_eq!(decoded.opcode.mnemonic, mnemonic);
+        for (vscr, expected) in [(0, java), (VSCR_NON_JAVA, non_java)] {
+            let (state, _) = run(&[word], |state, _| {
+                state.vscr = vscr;
+                state.vr[1] = splat(DENORMAL);
+                state.vr[2] = 0;
+            });
+            let truth = if mnemonic == "vcmpbfp" {
+                state.vr[3] != 0
+            } else {
+                state.vr[3] == u128::MAX
+            };
+            assert_eq!(truth, expected, "{mnemonic} vscr {vscr:#x}");
+        }
+    }
+}
+
+/// Non-Java mode detects underflow before rounding (AltiVec PEM 3.2.4.6): (1 - 2^-24) * 2^-126
+/// lies halfway between the largest denormal and 2^-126 and rounds (ties to even) up to
+/// 2^-126; that is the result in Java mode, and zero in non-Java mode. vmulfp128 v3,v1,v2
+/// (VX128 form: primary 5, extended 0x090) and vmaddfp v3,v1,v4,v5 (VA form, xo 46) adding 0
+#[test]
+fn non_java_mode_flushes_results_tiny_before_rounding() {
+    const VSCR_NON_JAVA: u32 = 1 << 16;
+    const BELOW_ONE: u32 = 0x3F7F_FFFF;
+    const SMALLEST_NORMAL: u32 = 0x0080_0000;
+    let decoder = crate::isa::decode::Decoder::new();
+    let multiply = (5 << 26) | (3 << 21) | (1 << 16) | (2 << 11) | 0x090;
+    let multiply_add = (4 << 26) | (3 << 21) | (1 << 16) | (5 << 11) | (4 << 6) | 46;
+    assert_eq!(
+        decoder.decode(multiply).unwrap().opcode.mnemonic,
+        "vmulfp128"
+    );
+    assert_eq!(
+        decoder.decode(multiply_add).unwrap().opcode.mnemonic,
+        "vmaddfp"
+    );
+    let splat = |word: u32| (0..4).fold(0u128, |value, _| (value << 32) | u128::from(word));
+    for word in [multiply, multiply_add] {
+        for (vscr, expected) in [(0, SMALLEST_NORMAL), (VSCR_NON_JAVA, 0)] {
+            let (state, _) = run(&[word], |state, _| {
+                state.vscr = vscr;
+                state.vr[1] = splat(BELOW_ONE);
+                state.vr[2] = splat(SMALLEST_NORMAL);
+                state.vr[4] = splat(SMALLEST_NORMAL);
+                state.vr[5] = 0;
+            });
+            let expected = splat(expected);
+            assert_eq!(state.vr[3], expected, "{word:08X} vscr {vscr:#x}");
+        }
+    }
 }

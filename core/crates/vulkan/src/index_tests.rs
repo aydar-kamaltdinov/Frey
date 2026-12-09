@@ -6,6 +6,7 @@
 //! maximum metadata must describe those final lists, after offsets and dropped runs.
 
 use super::*;
+use crate::geometry_state::reg;
 use crate::guest_data::ENDIAN_8_IN_32;
 
 struct IndexBus {
@@ -20,7 +21,7 @@ impl IndexBus {
         registers.set(reg::VGT_INDX_OFFSET, offset);
         if let Some(reset) = reset {
             registers.set(reg::PA_SU_SC_MODE_CNTL, MULTI_PRIM_IB_ENABLE);
-            registers.set(VGT_MULTI_PRIM_IB_RESET_INDEX, reset);
+            registers.set(reg::VGT_MULTI_PRIM_IB_RESET_INDEX, reset);
         }
         Self {
             registers,

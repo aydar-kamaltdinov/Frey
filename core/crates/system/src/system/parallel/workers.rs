@@ -157,8 +157,7 @@ impl System {
             .unwrap_or_else(|poison| poison.into_inner())
             .stop;
 
-        self.kernel.audio.frames_submitted +=
-            self.kernel.audio.output.take_fast_frames_submitted();
+        self.kernel.audio.frames_submitted += self.kernel.audio.output.take_fast_frames_submitted();
         for (state, worker_time) in session.states.iter().zip(&worker_times) {
             session.fast.book(&state.counts, self);
             time.merge(worker_time);

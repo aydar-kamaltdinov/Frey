@@ -30,9 +30,38 @@ pub(crate) struct RewriteHistory {
     last_write_frame: u64,
     rewrite_streak: u32,
     volatile_until: u64,
+    /// Words uploaded for single draws since the cached copy was found written over
+    /// (`rents`)
+    rented: u64,
 }
 
 impl RewriteHistory {
+    /// Whether a draw that reads `part` words of a buffer whose cached copy was written over
+    /// uploads just those, instead of a new copy of `price` words being made. Parts are
+    /// uploaded until they have cost as much as the copy would have: never more than twice
+    /// the cheaper of the two ways, whatever the title does next. Doom 3 appends a quad to a
+    /// vertex buffer and draws it, six times a frame: each time the 11 000 words before the
+    /// quad were copied again with it.
+    pub(crate) fn rents(&mut self, part: u32, price: u32) -> bool {
+        let rented = self.rented + u64::from(part);
+        if rented >= u64::from(price) {
+            return false;
+        }
+        self.rented = rented;
+        true
+    }
+
+    /// Whether parts are being uploaded for a copy found written over: the requests that
+    /// follow find the same stale copy, not a new rewrite (`is_volatile`)
+    pub(crate) fn renting(&self) -> bool {
+        self.rented > 0
+    }
+
+    /// A new copy went into the cache
+    pub(crate) fn copied(&mut self) {
+        self.rented = 0;
+    }
+
     pub(crate) fn reused(&mut self, frame: u64, first_hit_in_frame: bool, later_submission: bool) {
         if later_submission || (first_hit_in_frame && self.last_write_frame != frame) {
             self.rewrite_streak = 0;
@@ -285,6 +314,24 @@ mod tests {
         }
         assert!(local.is_volatile(303, false));
         assert!(!local.is_volatile(304, false));
+    }
+
+    /// Parts are uploaded until they have cost a whole copy; a new copy starts the count
+    /// again
+    #[test]
+    fn parts_of_a_stale_copy_are_uploaded_until_they_cost_a_copy() {
+        let mut history = RewriteHistory::default();
+        // A quad of 32 words appended to 11 000: 343 draws before a copy is due
+        let rented = (0..1000).take_while(|_| history.rents(32, 11_000)).count();
+        assert_eq!(rented, 343);
+        assert!(!history.rents(32, 11_000));
+        assert!(history.renting());
+        history.copied();
+        assert!(!history.renting());
+        assert!(history.rents(32, 11_000));
+        // A draw that reads most of the buffer takes the copy at once
+        let mut whole = RewriteHistory::default();
+        assert!(!whole.rents(11_000, 11_000));
     }
 
     #[test]

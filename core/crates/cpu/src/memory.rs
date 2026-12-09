@@ -35,6 +35,11 @@ pub trait Memory {
     fn read(&mut self, address: u32, buffer: &mut [u8]) -> Result<(), MemoryFault>;
     fn write(&mut self, address: u32, data: &[u8]) -> Result<(), MemoryFault>;
 
+    /// A store of generated code faulted at guest address `address` and was then done by
+    /// its slow path; `entered` is when the fault handler was entered
+    /// (`fastmem::monotonic_nanos`). Fastmem memory opens the view the store came through
+    fn store_faulted(&mut self, _address: u32, _entered: u64) {}
+
     fn read_u8(&mut self, address: u32) -> Result<u8, MemoryFault> {
         let mut bytes = [0; 1];
         self.read(address, &mut bytes)?;

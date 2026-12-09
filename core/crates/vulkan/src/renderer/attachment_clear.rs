@@ -6,11 +6,12 @@
 
 use ash::vk;
 use frey_gpu::bus::GpuBus;
+use frey_gpu::edram::tiles::Planes;
 
 use super::{
-    attachment_sync, clear_color_for_format, debug, reg, PassEnd, Target, TargetKey,
-    VulkanRenderer, COLOR_INFO_REGISTERS, DEPTH_FLOAT, DEPTH_LAYOUT, DEPTH_STENCIL, MAX_TARGETS,
-    RB_DEPTH_CLEAR,
+    attachment_sync, clear_color_for_format, debug, edram_claims, rect_bottom, reg, DepthKey,
+    PassEnd, Target, TargetKey, VulkanRenderer, DEPTH_FLOAT, DEPTH_LAYOUT, DEPTH_STENCIL,
+    MAX_TARGETS,
 };
 
 /// A colour clear of a resolve not recorded yet (`VulkanRenderer::pending_clears`)
@@ -111,16 +112,18 @@ fn partition_for_pass(clears: &mut Vec<PendingClear>, key: TargetKey, area: (u32
 /// A depth and stencil clear of a resolve not recorded yet
 /// (`VulkanRenderer::pending_depth_clears`), on the depth target `key` (base, pitch)
 pub(super) struct PendingDepthClear {
-    pub(super) key: (u32, u32, u32),
+    pub(super) key: DepthKey,
     pub(super) rect: vk::Rect2D,
     pub(super) depth: f32,
     pub(super) stencil: u32,
+    /// Depth, stencil or both
+    pub(super) aspects: vk::ImageAspectFlags,
 }
 
 impl PendingDepthClear {
     pub(super) fn attachment(&self) -> vk::ClearAttachment {
         vk::ClearAttachment {
-            aspect_mask: DEPTH_STENCIL,
+            aspect_mask: self.aspects,
             color_attachment: 0,
             clear_value: vk::ClearValue {
                 depth_stencil: vk::ClearDepthStencilValue {
@@ -156,6 +159,66 @@ impl PendingDepthClear {
     }
 }
 
+impl PendingDepthClear {
+    /// A band below the render area cannot affect any pixel of this pass
+    pub(super) fn below(&self, height: u32) -> bool {
+        i64::from(self.rect.offset.y) >= i64::from(height)
+    }
+}
+
+/// Whether a clear of depth target `key` waits that reaches rows above `height`
+pub(super) fn depth_clear_in_pass(
+    clears: &[PendingDepthClear],
+    key: DepthKey,
+    height: u32,
+) -> bool {
+    clears
+        .iter()
+        .any(|clear| clear.key == key && !clear.below(height))
+}
+
+/// Cuts the depth clears of `key` at the bottom of a pass of `area` (width, height): the part
+/// below waits for a taller pass. False when one does not fit the pass's width
+pub(super) fn partition_depth_for_pass(
+    clears: &mut Vec<PendingDepthClear>,
+    key: DepthKey,
+    area: (u32, u32),
+) -> bool {
+    let (width, height) = area;
+    let mut i = 0;
+    while i < clears.len() {
+        let clear = &mut clears[i];
+        i += 1;
+        if clear.key != key || clear.below(height) {
+            continue;
+        }
+        let rect = clear.rect;
+        if rect.offset.x < 0
+            || rect.offset.y < 0
+            || i64::from(rect.offset.x) + i64::from(rect.extent.width) > i64::from(width)
+        {
+            return false;
+        }
+        let upper = height - rect.offset.y as u32;
+        if rect.extent.height > upper {
+            clear.rect.extent.height = upper;
+            let mut lower_rect = rect;
+            lower_rect.offset.y = height as i32;
+            lower_rect.extent.height -= upper;
+            let lower = PendingDepthClear {
+                key,
+                rect: lower_rect,
+                depth: clear.depth,
+                stencil: clear.stencil,
+                aspects: clear.aspects,
+            };
+            clears.insert(i, lower);
+            i += 1;
+        }
+    }
+    true
+}
+
 pub(super) fn color_clear_in_pass(
     clears: &[PendingClear],
     colors: &[Option<TargetKey>; MAX_TARGETS],
@@ -167,157 +230,23 @@ pub(super) fn color_clear_in_pass(
 }
 
 /// Clears the normal preparation of an already-open pass may settle. Deferred work for
-/// other images remains queued until one of those images is used.
+/// other images remains queued until one of those images is used, and the part of a clear
+/// below the pass until a taller pass.
 pub(super) fn has_pending_attachment_clear(
     colors: &[Option<TargetKey>; MAX_TARGETS],
-    depth: (u32, u32, u32),
+    depth: DepthKey,
     pass_height: u32,
     color_clears: &[PendingClear],
     depth_clears: &[PendingDepthClear],
-    depth_as_color: Option<(TargetKey, (u32, u32, u32))>,
 ) -> bool {
     color_clear_in_pass(color_clears, colors, pass_height)
-        || depth_clears.iter().any(|clear| clear.key == depth)
-        || depth_as_color
-            .is_some_and(|(color, target)| colors.contains(&Some(color)) || target == depth)
+        || depth_clear_in_pass(depth_clears, depth, pass_height)
 }
 
 impl VulkanRenderer {
-    /// Clears the colour target to 0, whole, and the target without MSAA twice as wide at the
-    /// same EDRAM place if there is one (a 4x MSAA surface covers the same memory: Beyond Good
-    /// & Evil HD clears its 320×180 glow buffer as a 160-wide 4x surface)
-    pub(super) fn clear_color_target(&mut self, bus: &mut dyn GpuBus) -> Result<(), String> {
-        let key = self.color_target(bus)?;
-        let wide = TargetKey {
-            pitch: key.pitch * 2,
-            samples: 1,
-            ..key
-        };
-        self.clear_whole(key)?;
-        if self.targets.contains_key(&wide) {
-            self.clear_whole(wide)?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn clear_whole(&mut self, key: TargetKey) -> Result<(), String> {
-        if self
-            .pending_depth_as_color
-            .as_ref()
-            .is_some_and(|pending| pending.key == key)
-        {
-            self.flush_depth_as_color()?;
-        }
-        // Any deferred clears of this image precede, and are covered by, this one.
-        // An operation that consumed them would already have recorded them.
-        self.pending_clears.retain(|clear| clear.key != key);
-        // Nothing written since its creation or last clear: already all zero (a new target is
-        // cleared when made, then the title's own clear came before any draw: two clears in a
-        // row with no barrier between them). Not with FREY_NEW_IMAGE_VALUE (new images are
-        // not zero then)
-        if self
-            .targets
-            .get(&key)
-            .is_some_and(|target| target.drawn_height == 0)
-            && env_once!("FREY_NEW_IMAGE_VALUE").is_none()
-        {
-            self.whole_clears_skipped += 1;
-            return Ok(());
-        }
-        // While a pass is open on other targets (the wide twin of a 4x MSAA surface at the same
-        // EDRAM place: Fable II clears its 280- and 560-wide ones while drawing into the other):
-        // pending like a resolve's clear, done before the target's next use (a pass on it
-        // takes it inside, a layout change or the submission flushes it), not ending this pass
-        if let (Some((bound, _)), Some(target)) = (self.pass, self.targets.get(&key)) {
-            let (width, height, drawn_height) =
-                (target.image.width, target.image.height, target.drawn_height);
-            // An attachment of the open pass whose area covers every row ever drawn to it
-            // (rows below `drawn_height` are still 0 from creation/clear): cleared inside it
-            let area_width = bound
-                .iter()
-                .flatten()
-                .map(|target| target.pitch)
-                .min()
-                .unwrap_or(0);
-            let attachment = bound.iter().flatten().position(|attached| *attached == key);
-            if let Some(attachment) = attachment {
-                let clear_height = self.pass_height.min(height);
-                if area_width >= width && clear_height >= drawn_height {
-                    let clear = PendingClear {
-                        key,
-                        rect: vk::Rect2D {
-                            offset: vk::Offset2D::default(),
-                            extent: vk::Extent2D {
-                                width,
-                                height: clear_height,
-                            },
-                        },
-                        color: [0.0; 4],
-                    };
-                    let (attachment, rectangle) =
-                        (clear.attachment(attachment as u32), clear.area());
-                    // SAFETY: inside the open pass, the rectangle within its area; an
-                    // attachment clear leaves the bound graphics state as it is
-                    self.rec.preserve_graphics(move |device, command| unsafe {
-                        device.cmd_clear_attachments(command, &[attachment], &[rectangle])
-                    });
-                    if let Some(target) = self.targets.get_mut(&key) {
-                        target.drawn_height = 0;
-                        target.has_float10 = false;
-                    }
-                    self.whole_clears_in_pass += 1;
-                    return Ok(());
-                }
-            } else {
-                self.pending_clears.push(PendingClear {
-                    key,
-                    rect: vk::Rect2D {
-                        offset: vk::Offset2D::default(),
-                        extent: vk::Extent2D { width, height },
-                    },
-                    color: [0.0; 4],
-                });
-                self.whole_clears_deferred += 1;
-                return Ok(());
-            }
-        }
-        if key.samples > 1 {
-            let (width, height) = {
-                let target = self.target(key)?;
-                (target.image.width, target.image.height)
-            };
-            return self.clear_color_now(PendingClear {
-                key,
-                rect: vk::Rect2D {
-                    offset: vk::Offset2D::default(),
-                    extent: vk::Extent2D { width, height },
-                },
-                color: [0.0; 4],
-            });
-        }
-        self.end_pass(PassEnd::ClearWhole);
-        self.transition(key, vk::ImageLayout::TRANSFER_DST_OPTIMAL)?;
-        let image = self.targets[&key].image.image;
-        if let Some(target) = self.targets.get_mut(&key) {
-            target.drawn_height = 0;
-            target.has_float10 = false;
-        }
-        // SAFETY: the single-sampled image is in TRANSFER_DST layout
-        self.rec.commands(move |device, command| unsafe {
-            device.cmd_clear_color_image(
-                command,
-                image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &vk::ClearColorValue { float32: [0.0; 4] },
-                &[crate::context::range(vk::ImageAspectFlags::COLOR)],
-            )
-        });
-        Ok(())
-    }
-
     /// A resolve's clears over `rect` of colour target `target_key` and of the depth target
     /// at RB_DEPTH_INFO's base as wide (`clear_color`, `clear_depth`; RB_COLOR_CLEAR,
-    /// RB_DEPTH_CLEAR)
+    /// reg::RB_DEPTH_CLEAR)
     pub(super) fn clear_rect(
         &mut self,
         bus: &mut dyn GpuBus,
@@ -331,7 +260,7 @@ impl VulkanRenderer {
         }
         if clear_depth {
             // D24S8 clear value: depth in the top 24 bits
-            let value = bus.registers().get(RB_DEPTH_CLEAR);
+            let value = bus.registers().get(reg::RB_DEPTH_CLEAR);
             let floating = bus.registers().get(reg::RB_DEPTH_INFO) & DEPTH_FLOAT != 0;
             let depth = crate::depth_color::clear_depth(value, floating);
             if debug().log_resolves && self.log.len() < 4000 {
@@ -341,31 +270,43 @@ impl VulkanRenderer {
                     target_key.pitch, rect
                 ));
             }
-            // The target made if it is new; the clear waits for the next pass on it
             let base = bus.registers().get(reg::RB_DEPTH_INFO) & 0xFFF;
             let samples = target_key.samples.max(1);
-            let key = (base, target_key.pitch, samples);
-            if !self.depth_targets.contains_key(&key) {
-                self.depth_target_with_pending_clears(
-                    bus,
-                    target_key.pitch,
-                    samples,
-                    DEPTH_LAYOUT,
-                )?;
+            let key = (base, target_key.pitch, samples, target_key.msaa);
+            // Whole tiles are noted as cleared for whichever image uses them next. The image
+            // named here, when there is one, is cleared as well: another surface may take the
+            // tiles in between, whose bits never come back to this one (`carries`), and the
+            // clear must not be lost with them
+            let on_image = samples > 1
+                || self.clear_edram(
+                    edram_claims::Holder::Depth(key),
+                    edram_claims::depth_surface(key),
+                    rect,
+                    Planes::WORD,
+                    value,
+                )?
+                || self.depth_targets.contains_key(&key);
+            if on_image {
+                // The target made if it is new; the clear waits for the next pass on it
+                if !self.depth_targets.contains_key(&key) {
+                    self.depth_layout_rows(key, rect_bottom(rect), DEPTH_LAYOUT)?;
+                }
+                if let Some(target) = self.depth_targets.get_mut(&key) {
+                    target.float_depth = floating;
+                }
+                self.pending_depth_clears.push(PendingDepthClear {
+                    key,
+                    rect,
+                    depth,
+                    stencil: value & 0xFF,
+                    aspects: DEPTH_STENCIL,
+                });
             }
-            // The clear comes after colour drawn there: the colour is no longer the bits
-            self.colour_over_depth.remove(&key);
-            self.pending_depth_clears.push(PendingDepthClear {
-                key,
-                rect,
-                depth,
-                stencil: value & 0xFF,
-            });
         }
         if clear_color {
             let value = bus.registers().get(reg::RB_COLOR_CLEAR);
             let source = (bus.registers().get(reg::RB_COPY_CONTROL) & 3) as usize;
-            let raw_format = (bus.registers().get(COLOR_INFO_REGISTERS[source]) >> 16) & 0xF;
+            let raw_format = (bus.registers().get(reg::COLOR_INFO_REGISTERS[source]) >> 16) & 0xF;
             let color = clear_color_for_format(raw_format, value);
             if debug().log_resolves && self.log.len() < 4000 {
                 self.log.push(format!(
@@ -373,12 +314,29 @@ impl VulkanRenderer {
                     target_key.base, target_key.pitch
                 ));
             }
-            // Most resolves go on drawing to the target: the clear waits for that pass
-            self.pending_clears.push(PendingClear {
-                key: target_key,
-                rect,
-                color,
-            });
+            // A 64-bit sample's two words differ in general: its tiles are not one word
+            let on_image = target_key.samples > 1
+                || crate::xenos_formats::is_64bit_color_format(raw_format)
+                || self.clear_edram(
+                    edram_claims::Holder::Colour(target_key),
+                    self.colour_surface_of(target_key),
+                    rect,
+                    Planes::WORD,
+                    value,
+                )?
+                || self.targets.contains_key(&target_key);
+            if on_image {
+                if crate::xenos_formats::is_64bit_color_format(raw_format) {
+                    self.claim_colour_write(target_key, rect)?;
+                }
+                // Most resolves go on drawing to the target: the clear waits for that pass
+                self.target_rows(target_key, rect_bottom(rect))?;
+                self.pending_clears.push(PendingClear {
+                    key: target_key,
+                    rect,
+                    color,
+                });
+            }
         }
         Ok(())
     }
@@ -386,7 +344,11 @@ impl VulkanRenderer {
     /// A pending clear in a rendering pass of its own
     pub(super) fn clear_color_now(&mut self, clear: PendingClear) -> Result<(), String> {
         self.end_pass(PassEnd::ClearColor);
-        self.transition(clear.key, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)?;
+        self.transition_rows(
+            clear.key,
+            rect_bottom(clear.rect),
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        )?;
         let target = self.targets.get_mut(&clear.key).expect("made");
         clear.recorded_on(target);
         let image = &target.image;
@@ -430,17 +392,34 @@ impl VulkanRenderer {
     }
 
     /// A pending depth clear in a rendering pass of its own
-    pub(super) fn clear_depth_now(&mut self, clear: PendingDepthClear) {
+    #[track_caller]
+    pub(super) fn clear_depth_now(&mut self, clear: PendingDepthClear) -> Result<(), String> {
         self.end_pass(PassEnd::ClearDepth);
-        let view = self.depth_layout(clear.key, DEPTH_LAYOUT);
+        let view = self.depth_layout_rows(clear.key, rect_bottom(clear.rect), DEPTH_LAYOUT)?;
         let target = self.depth_targets.get_mut(&clear.key).expect("made");
         let image = &target.image;
-        let whole = clear.rect.offset.x == 0
+        let whole = clear.aspects == DEPTH_STENCIL
+            && clear.rect.offset.x == 0
             && clear.rect.offset.y == 0
             && clear.rect.extent.width >= image.width
             && clear.rect.extent.height >= image.height;
         let dependency = target.rendering_access(!whole);
         self.clear_passes[0] += 1;
+        if debug().log_edram == Some(self.frames) {
+            eprintln!(
+                "edram depth clear pass: draw {} {:?} rect {:?} aspects {:?} from {}",
+                self.draws,
+                clear.key,
+                (
+                    clear.rect.offset.x,
+                    clear.rect.offset.y,
+                    clear.rect.extent.width,
+                    clear.rect.extent.height
+                ),
+                clear.aspects,
+                std::panic::Location::caller(),
+            );
+        }
         let (rect, attachment, area) = (clear.rect, clear.attachment(), clear.area());
         self.rec.commands(move |device, command| {
             attachment_sync::record(device, command, &[dependency]);
@@ -470,20 +449,12 @@ impl VulkanRenderer {
                 device.cmd_end_rendering(command);
             }
         });
+        Ok(())
     }
 
     /// Clears now what is pending for depth target `key` (all: None), in the order asked for
-    pub(super) fn flush_depth_clears(
-        &mut self,
-        key: Option<(u32, u32, u32)>,
-    ) -> Result<(), String> {
-        if self
-            .pending_depth_as_color
-            .as_ref()
-            .is_some_and(|pending| key.is_none_or(|k| pending.depth_key == k))
-        {
-            self.flush_depth_as_color()?;
-        }
+    #[track_caller]
+    pub(super) fn flush_depth_clears(&mut self, key: Option<DepthKey>) -> Result<(), String> {
         let mut index = 0;
         while index < self.pending_depth_clears.len() {
             if key.is_some_and(|key| self.pending_depth_clears[index].key != key) {
@@ -491,7 +462,7 @@ impl VulkanRenderer {
                 continue;
             }
             let clear = self.pending_depth_clears.remove(index);
-            self.clear_depth_now(clear);
+            self.clear_depth_now(clear)?;
         }
         Ok(())
     }
@@ -508,6 +479,53 @@ impl VulkanRenderer {
             self.clear_color_now(clear)?;
         }
         Ok(())
+    }
+
+    /// Clears waiting for the targets of the open pass, inside its `area` (width, height): done
+    /// in the pass, which stays open. Ending it to clear as the next one begins has a tiling
+    /// GPU store every attachment and load it again
+    pub(super) fn clear_inside_open_pass(
+        &mut self,
+        bound: &[Option<TargetKey>; MAX_TARGETS],
+        depth_key: DepthKey,
+        area: (u32, u32),
+    ) {
+        let mut clears: Vec<(vk::ClearAttachment, vk::ClearRect)> = Vec::new();
+        // The part of a clear below the pass waits for a taller one
+        partition_depth_for_pass(&mut self.pending_depth_clears, depth_key, area);
+        for (attachment, target) in bound.iter().flatten().enumerate() {
+            partition_for_pass(&mut self.pending_clears, *target, area);
+            let mut index = 0;
+            while index < self.pending_clears.len() {
+                let clear = &self.pending_clears[index];
+                if clear.key != *target || !clear.inside(area) {
+                    index += 1;
+                    continue;
+                }
+                let clear = self.pending_clears.remove(index);
+                if let Some(image) = self.targets.get_mut(target) {
+                    clear.recorded_on(image);
+                }
+                clears.push((clear.attachment(attachment as u32), clear.area()));
+            }
+        }
+        self.pending_depth_clears.retain(|clear| {
+            let mine = clear.key == depth_key && clear.inside(area);
+            if mine {
+                clears.push((clear.attachment(), clear.area()));
+            }
+            !mine
+        });
+        if clears.is_empty() {
+            return;
+        }
+        self.clears_inside_open_pass += clears.len() as u64;
+        self.rec.preserve_graphics(move |device, command| {
+            for (attachment, rectangle) in clears {
+                // SAFETY: inside the open pass, the rectangle within its area
+                unsafe { device.cmd_clear_attachments(command, &[attachment], &[rectangle]) };
+            }
+        });
     }
 
     /// Before a draw pass on `bound`: clears that cannot go inside it happen now

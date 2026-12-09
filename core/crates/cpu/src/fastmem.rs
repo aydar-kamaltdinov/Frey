@@ -464,6 +464,31 @@ thread_local! {
     static ACTIVE_SITES: std::cell::Cell<*const FaultSites> = const { std::cell::Cell::new(std::ptr::null()) };
 }
 
+thread_local! {
+    /// This thread's last fault sent to a slow path, until taken: when the handler was
+    /// entered (`monotonic_nanos`) and the guest address (`take_last_fault`)
+    static LAST_FAULT: std::cell::Cell<Option<(u64, u32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The monotonic clock the handler stamps faults with, in nanoseconds
+pub fn monotonic_nanos() -> u64 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: a plain clock read into a local (async-signal-safe)
+    unsafe {
+        let mut time: libc::timespec = std::mem::zeroed();
+        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time);
+        time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    0
+}
+
+/// This thread's last fault sent to a slow path, once: (handler entry in `monotonic_nanos`,
+/// guest address). A store's slow path takes it to open the view the store came through
+pub fn take_last_fault() -> Option<(u64, u32)> {
+    LAST_FAULT.with(|last| last.take())
+}
+
 /// The fault sites the signal handler consults on this thread (the JIT sets them as it runs).
 pub fn set_active_sites(sites: *const FaultSites) {
     ACTIVE_SITES.with(|active| active.set(sites));
@@ -499,6 +524,7 @@ extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *mut c_v
     unsafe {
         #[cfg(target_arch = "aarch64")]
         {
+            let entered = monotonic_nanos();
             let context = &mut *context.cast::<libc::ucontext_t>();
             let pc = context.uc_mcontext.pc as usize;
             let sites = ACTIVE_SITES.with(|active| active.get());
@@ -510,6 +536,7 @@ extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *mut c_v
                         .wrapping_sub(BASE.load(std::sync::atomic::Ordering::Relaxed));
                     FAULTS_BY_REGION[(guest >> 28) & 15]
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    LAST_FAULT.with(|last| last.set(Some((entered, guest as u32))));
                     return;
                 }
             }

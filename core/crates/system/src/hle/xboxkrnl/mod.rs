@@ -32,7 +32,7 @@ mod tls;
 mod video;
 pub(crate) mod xaudio;
 mod xconfig;
-mod xma;
+pub(crate) mod xma;
 
 use super::Function;
 
@@ -46,6 +46,14 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     (
         "KeGetCurrentProcessType",
         process::ke_get_current_process_type,
+    ),
+    (
+        "KeSetCurrentProcessType",
+        process::ke_set_current_process_type,
+    ),
+    (
+        "VdSetDisplayModeOverride",
+        video::vd_set_display_mode_override,
     ),
     (
         "RtlInitializeCriticalSection",
@@ -164,6 +172,9 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ("_vsnprintf", printf::vsnprintf),
     ("vswprintf", printf::vswprintf),
     ("_snwprintf", printf::snwprintf),
+    ("swprintf", printf::swprintf),
+    ("_vscprintf", printf::vscprintf),
+    ("_vscwprintf", printf::vscwprintf),
     ("PsCamDeviceRequest", process::ps_cam_device_request),
     ("EtxProducerRegister", process::etx_producer),
     ("EtxProducerUnregister", process::etx_producer),
@@ -211,6 +222,10 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
         threads::ke_query_base_priority_thread,
     ),
     ("KeSetAffinityThread", threads::ke_set_affinity_thread),
+    (
+        "KeSetDisableBoostThread",
+        threads::ke_set_disable_boost_thread,
+    ),
     ("NtYieldExecution", threads::nt_yield_execution),
     ("KeWaitForSingleObject", sync::ke_wait_for_single_object),
     (
@@ -248,6 +263,11 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
         sync::ob_reference_object_by_handle,
     ),
     ("ObDereferenceObject", sync::ob_dereference_object),
+    ("ObOpenObjectByPointer", sync::ob_open_object_by_pointer),
+    (
+        "ObLookupThreadByThreadId",
+        threads::ob_lookup_thread_by_thread_id,
+    ),
     ("NtDuplicateObject", sync::nt_duplicate_object),
     ("NtCreateTimer", timers::nt_create_timer),
     ("NtSetTimerEx", timers::nt_set_timer_ex),

@@ -35,12 +35,21 @@ use crate::isa::fields::{
     simm16, spr, uimm16,
 };
 use crate::state::ThreadState;
+use std::collections::HashMap;
 use std::mem::offset_of;
 
 mod float;
+mod flushed_vectors;
 mod vector;
 
+use flushed_vectors::FlushedVectors;
+
 pub const MAX_BLOCK_INSTRUCTIONS: usize = 64;
+/// How far a block reaches for the end of a loop of its own (`loop_heads`): one ending past
+/// `MAX_BLOCK_INSTRUCTIONS` makes the block that long. Cut at 64, Far Cry 3's 84-instruction
+/// job loop (83524564) left its block every iteration through the dispatcher, all its
+/// registers stored and loaded again
+const MAX_LOOP_BLOCK_INSTRUCTIONS: usize = 256;
 
 thread_local! {
     /// Exits to blocks translated later are linked to them then (`jump_to_block`); off with
@@ -64,6 +73,27 @@ thread_local! {
     static SIDE_EXITS: bool = std::env::var("FREY_JIT_NO_SIDE_EXITS").is_err();
     /// State load/store forwarding in the assembler (`FREY_JIT_NO_FORWARD=1` turns it off)
     static FORWARD_STATE: bool = std::env::var("FREY_JIT_NO_FORWARD").is_err();
+    /// VMX non-Java flushing by FPCR.FZ in loop blocks (`Flush::Hardware`); off with
+    /// FREY_JIT_SOFTWARE_FLUSH=1
+    static HARDWARE_FLUSH: bool = std::env::var("FREY_JIT_SOFTWARE_FLUSH").is_err();
+}
+
+/// Length of `Emitter::emit_write_flush_to_zero` (branches over it count on it)
+const WRITE_FLUSH_TO_ZERO_INSTRUCTIONS: usize = 4;
+
+/// How a block flushes VMX float denormals in non-Java mode (VSCR[NJ], AltiVec PEM 3.2.1)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Flush {
+    /// Instructions of its own around each operand and result (`vector::flush_to`), with
+    /// FPCR.FZ clear: the block has no float instructions, or scalar ones (which must not
+    /// flush), or is not worth FPCR writes
+    Software,
+    /// FPCR.FZ = VSCR[NJ] while the block runs (set at its entry, cleared before helper
+    /// calls and set again after): the host flushes inputs and outputs itself, underflow
+    /// detected before rounding as the PEM's (3.2.4.6). For loop blocks with VMX float
+    /// operations and no scalar float or interpreter calls: an FPCR write costs ~30 ns on the
+    /// phone, the flushes ~45 % of Far Cry 3's job loop
+    Hardware,
 }
 const PAGE_SHIFT: u32 = 12;
 const PAGE_BYTES: u32 = 1 << PAGE_SHIFT;
@@ -111,10 +141,15 @@ mod host {
 }
 
 /// Stack frame: FP/LR and x19-x28.
-const FRAME_BYTES: i32 = 96;
+/// The general registers' save area, then the callee-saved vector halves d8-d15 the VR
+/// cache uses (`VR_CACHE_REGISTERS`)
+const GENERAL_SAVE_BYTES: i32 = 96;
+const FRAME_BYTES: i32 = GENERAL_SAVE_BYTES + 64;
+/// d8-d15, saved in pairs above the general registers
+const SAVED_VECTOR_PAIRS: [(Reg, Reg); 4] = [(8, 9), (10, 11), (12, 13), (14, 15)];
 /// Instructions of the prologue: a block chained to is entered after it (the first block of
 /// a run made the frame and loaded the registers, and every block's frame is the same).
-const PROLOGUE_INSTRUCTIONS: usize = 16;
+const PROLOGUE_INSTRUCTIONS: usize = 16 + SAVED_VECTOR_PAIRS.len();
 pub const PROLOGUE_BYTES: u32 = 4 * PROLOGUE_INSTRUCTIONS as u32;
 /// Entries of the lookup cache, log2 (a slot is 16 bytes: guest pc, entry)
 pub const LOOKUP_BITS: u32 = 16;
@@ -148,6 +183,17 @@ fn fpr(register: usize) -> u32 {
 pub(super) fn vr(register: usize) -> u32 {
     (offset_of!(ThreadState, vr) + 16 * register) as u32
 }
+/// Reservation sizes (lwarx / ldarx)
+const WORD_BYTES: u32 = 4;
+const DOUBLEWORD_BYTES: u32 = 8;
+/// Bits of a word rotate amount (rlwnm: RB's low five)
+const WORD_ROTATE_BITS: u32 = 5;
+/// TO bits of tw / td (IBM bits 6-10 from the left: LT, GT, EQ, LTU, GTU)
+const TRAP_LESS: u32 = 16;
+const TRAP_GREATER: u32 = 8;
+const TRAP_EQUAL: u32 = 4;
+const TRAP_LESS_UNSIGNED: u32 = 2;
+const TRAP_GREATER_UNSIGNED: u32 = 1;
 fn carry() -> u32 {
     (offset_of!(ThreadState, xer) + offset_of!(crate::state::Xer, ca)) as u32
 }
@@ -409,6 +455,15 @@ enum Slow {
         known: Vec<arm64::Known>,
         result: Option<u32>,
     },
+    /// A VMX float result holding a NaN: the guest's operand priority applied to it
+    /// (`vector_nan_priority`), then back to `join`. Out of line: NaNs are rare, and inline
+    /// this took ~40% of a float-heavy block's code (Far Cry 3's job loops)
+    NanRepair {
+        entry: Label,
+        join: Label,
+        /// The operands' host registers, lowest priority first
+        operands: Vec<Reg>,
+    },
     /// A conditional branch taken in the middle of a block: pc = `target`, the instructions
     /// up to it retired, then on to the target's block like a block end
     SideExit {
@@ -443,9 +498,13 @@ const CACHE_REGISTERS: [Reg; 6] = [7, 8, 17, 0, 1, 2];
 /// registers. With six, a fifth of the samples in Fable II's guest code were GPR loads and
 /// stores of the state
 const FASTMEM_CACHE_REGISTERS: [Reg; 8] = [7, 8, 17, 0, 1, 2, host::T0, host::T2];
-/// Caller-saved AArch64 NEON/FP registers (`v16..v31`), partitioned between VMX128 VRs and
-/// scalar FPRs: zero prologue/epilogue save/restore overhead under AAPCS64.
-const VR_CACHE_REGISTERS: [Reg; 10] = [16, 17, 18, 19, 20, 21, 22, 23, 24, 25];
+/// AArch64 NEON/FP registers for VMX128 VRs: caller-saved `v16..v25`, and `v8..v15`, whose
+/// low halves the prologue saves (AAPCS64; values never live across a helper call, the cache
+/// is written back first). With ten, a third of Far Cry 3's job loop was VR loads, stores and
+/// moves of the state
+const VR_CACHE_REGISTERS: [Reg; 18] = [
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 8, 9, 10, 11, 12, 13, 14, 15,
+];
 const FPR_CACHE_REGISTERS: [Reg; 6] = [26, 27, 28, 29, 30, 31];
 
 fn cache_registers(fastmem: bool) -> &'static [Reg] {
@@ -585,6 +644,10 @@ struct Emitter<'a> {
     cache: Vec<Cached>,
     /// Whether `FLUSH_MASK` (`v6`) and `SMALLEST_NORMAL` (`v7`) already hold `VSCR[NJ]`
     pub(super) vscr_flush_ready: bool,
+    /// Guest VRs whose value a float operation of this block made, flushed under the VSCR
+    /// mode the flush constants hold: their non-Java flush is done already. Known for as long
+    /// as `vscr_flush_ready`; any other write of a VR forgets it (`commit_vr`)
+    pub(super) flushed_vrs: FlushedVectors,
     /// Emitting slow paths: stores go straight to the state
     pub(super) in_stub: bool,
     /// Main-path code nested between a local branch and its label (`begin_conditional`): only
@@ -603,6 +666,27 @@ struct Emitter<'a> {
     /// First pass over a block with loops: each cache use, (guest pc, register, written)
     /// (`LoopHead::bound`)
     uses: Option<Vec<CacheUse>>,
+    /// Where each guest register is used (pcs), known from a first pass over a block with
+    /// loops: the cache evicts the register used again furthest ahead (`next_use`), never an
+    /// operand of the instruction at hand. Evicting by age alone, Far Cry 3's
+    /// `vmulfp128 v41,v51,v41` stored v41 to load v51 and loaded it back at once in another
+    /// register, every iteration
+    planned: HashMap<usize, Vec<u32>>,
+    /// Loop heads keep what is known of the VRs flushed and the flush constants on the way in
+    /// (`LoopHead::flushed`): each branch back must bring at least as much
+    keep_flushed_at_heads: bool,
+    /// A branch back brought less than its head assumed (`keep_flushed_at_heads`): the
+    /// translation is not used, the block is translated again without the assumption
+    head_assumption_broken: bool,
+    /// How VMX float denormals are flushed (`Flush`)
+    flush: Flush,
+    /// The block has float instructions (scalar or VMX): FPCR.FZ must be clear at its entry
+    /// unless it flushes by hardware (`Flush`); left set by a block before, it is cleared
+    touches_float: bool,
+    /// Counted for the choice of `Flush` (first pass): software flushes emitted, interpreter
+    /// handlers called inside loops
+    flushes: usize,
+    fallbacks: usize,
     slow: Vec<Slow>,
     /// Statistics: host words of memory access fast paths and their number; main path length
     memory_words: usize,
@@ -611,6 +695,7 @@ struct Emitter<'a> {
 }
 
 /// A loop of the block: `head` its first instruction, `last` the furthest branch back to it
+#[derive(Clone)]
 struct LoopHead {
     head: u32,
     last: u32,
@@ -621,6 +706,12 @@ struct LoopHead {
     /// pass over the block: with nothing cached at the head, every iteration loaded its
     /// registers from the state and stored them back
     bound: Vec<(Reg, usize, bool)>,
+    /// What the loop's code assumes on the way in at the head (`Emitter::keep_flushed_at_heads`):
+    /// the VRs flushed already (`FlushedVectors`) and whether the flush constants are made.
+    /// Forgotten at the head, Far Cry 3's job loop flushed its loop-invariant float results
+    /// again in every iteration (16 operands of 84 instructions)
+    flushed: FlushedVectors,
+    flush_ready: bool,
 }
 
 /// The targets of the block's own backward conditional branches (bc without LK, to an
@@ -637,7 +728,7 @@ fn loop_heads(
     if !SIDE_EXITS.with(|on| *on) {
         return heads;
     }
-    for index in 0..MAX_BLOCK_INSTRUCTIONS {
+    for index in 0..MAX_LOOP_BLOCK_INSTRUCTIONS {
         let pc = start.wrapping_add(4 * index as u32);
         if index > 0 && (pc ^ start) >> PAGE_SHIFT != 0 {
             break;
@@ -654,6 +745,8 @@ fn loop_heads(
                         last: pc,
                         label: None,
                         bound: Vec::new(),
+                        flushed: FlushedVectors::default(),
+                        flush_ready: false,
                     }),
                 }
             }
@@ -662,6 +755,15 @@ fn loop_heads(
         }
     }
     heads
+}
+
+/// Instructions the block at `start` may hold: `MAX_BLOCK_INSTRUCTIONS`, or up to the furthest
+/// branch back of its loops (`MAX_LOOP_BLOCK_INSTRUCTIONS` at most, `loop_heads`)
+fn block_limit(start: u32, heads: &[LoopHead]) -> usize {
+    heads
+        .iter()
+        .map(|head| (head.last.wrapping_sub(start) / 4) as usize + 1)
+        .fold(MAX_BLOCK_INSTRUCTIONS, usize::max)
 }
 
 /// Translates the block at `pc`. `fetch` reads instruction words, `decode` describes them
@@ -678,11 +780,22 @@ pub fn translate(
     linked: &dyn Fn(u32) -> Option<u64>,
 ) -> Option<Translation> {
     let mut heads = loop_heads(start, &mut fetch, &decode);
+    let limit = block_limit(start, &heads);
+    let floats = float_instructions(start, limit, &mut fetch, &decode);
+    let mut options = PassOptions {
+        loop_heads: Vec::new(),
+        count_uses: false,
+        planned: HashMap::new(),
+        keep_flushed_at_heads: false,
+        flush: Flush::Software,
+        touches_float: floats.any,
+    };
     // FPRs and VRs are always cached, so loops bind registers even with the GPR cache off
     if !heads.is_empty() && LOOP_BINDING.with(|on| *on) {
-        // A first pass counts the registers each loop uses (`LoopHead::bound`)
+        // A first pass counts the registers each loop uses (`LoopHead::bound`), the flushes
+        // and the interpreter calls (`Flush`)
         let first_heads = loop_heads(start, &mut fetch, &decode);
-        let (_, uses) = translate_pass(
+        let first = translate_pass(
             start,
             &mut fetch,
             &decode,
@@ -691,12 +804,44 @@ pub fn translate(
             fastmem,
             count_yield_hints,
             linked,
-            first_heads,
-            true,
+            PassOptions {
+                loop_heads: first_heads,
+                count_uses: true,
+                ..options.clone()
+            },
         );
+        let uses = first.uses.unwrap_or_default();
         for head in &mut heads {
-            head.bound = loop_registers(head, uses.as_deref().unwrap_or_default(), fastmem);
+            head.bound = loop_registers(head, &uses, fastmem);
         }
+        options.planned = operands_by_pc(&uses);
+        if first.flushes > 0
+            && first.fallbacks == 0
+            && !floats.scalar
+            && HARDWARE_FLUSH.with(|on| *on)
+        {
+            options.flush = Flush::Hardware;
+        }
+    }
+    // Loop heads keeping what is known flushed; a branch back bringing less (a VR written or
+    // the constants lost in the loop) makes the block translate again without that
+    let kept = translate_pass(
+        start,
+        &mut fetch,
+        &decode,
+        helpers,
+        fast,
+        fastmem,
+        count_yield_hints,
+        linked,
+        PassOptions {
+            loop_heads: heads.clone(),
+            keep_flushed_at_heads: !heads.is_empty(),
+            ..options.clone()
+        },
+    );
+    if kept.translation.is_some() || heads.is_empty() {
+        return kept.translation;
     }
     translate_pass(
         start,
@@ -707,10 +852,90 @@ pub fn translate(
         fastmem,
         count_yield_hints,
         linked,
-        heads,
-        false,
+        PassOptions {
+            loop_heads: heads,
+            ..options
+        },
     )
-    .0
+    .translation
+}
+
+/// Which float instructions a block may hold (`Flush`, `Emitter::touches_float`)
+struct FloatInstructions {
+    /// Any: scalar float, its loads and stores, FPSCR moves, or any VMX instruction (more
+    /// than the float ones: only costs a check of FPCR.FZ at the block's entry)
+    any: bool,
+    /// Scalar float ones (which must not flush: no `Flush::Hardware`)
+    scalar: bool,
+}
+
+/// The float instructions of the `limit` instructions from `start` in its page, up to one that
+/// does not decode (past the block's end too: more only costs a check)
+fn float_instructions(
+    start: u32,
+    limit: usize,
+    fetch: &mut impl FnMut(u32) -> Option<u32>,
+    decode: &impl Fn(u32) -> Option<Decoded>,
+) -> FloatInstructions {
+    let mut found = FloatInstructions {
+        any: false,
+        scalar: false,
+    };
+    for index in 0..limit {
+        let pc = start.wrapping_add(4 * index as u32);
+        if index > 0 && (pc ^ start) >> PAGE_SHIFT != 0 {
+            break;
+        }
+        let Some(decoded) = fetch(pc).and_then(decode) else {
+            break;
+        };
+        let mnemonic = decoded.mnemonic;
+        let scalar = ["f", "lf", "stf", "mffs", "mtfs", "mcrfs"]
+            .iter()
+            .any(|prefix| mnemonic.starts_with(prefix));
+        found.scalar |= scalar;
+        found.any |= scalar || mnemonic.starts_with('v');
+    }
+    found
+}
+
+/// Where each guest register is used, from a first pass: its instructions' pcs in order
+/// (`Emitter::planned`)
+fn operands_by_pc(uses: &[CacheUse]) -> HashMap<usize, Vec<u32>> {
+    let mut places: HashMap<usize, Vec<u32>> = HashMap::new();
+    for &(pc, register, _) in uses {
+        places.entry(register).or_default().push(pc);
+    }
+    for pcs in places.values_mut() {
+        pcs.sort_unstable();
+        pcs.dedup();
+    }
+    places
+}
+
+/// How far ahead (bytes of guest code) `register` is next used from `pc`, by `places`
+/// (`operands_by_pc`): 0 at `pc` itself; inside a loop of `heads` a use before `pc` comes
+/// round again in the next iteration; None when it is not used again
+fn next_use(
+    places: &HashMap<usize, Vec<u32>>,
+    heads: &[LoopHead],
+    register: usize,
+    pc: u32,
+) -> Option<u32> {
+    let pcs = places.get(&register)?;
+    let at = pcs.partition_point(|&p| p < pc);
+    let inner = heads
+        .iter()
+        .filter(|head| pc.wrapping_sub(head.head) <= head.last.wrapping_sub(head.head))
+        .min_by_key(|head| head.last.wrapping_sub(head.head));
+    if let Some(&next) = pcs.get(at) {
+        if inner.is_none_or(|head| next <= head.last) {
+            return Some(next - pc);
+        }
+    }
+    let head = inner?;
+    let first = pcs[pcs.partition_point(|&p| p < head.head)..].first()?;
+    (*first < pc).then(|| head.last - pc + 4 + (first - head.head))
 }
 
 /// The registers bound at a loop's head: the ones its instructions use most, one per cache
@@ -780,6 +1005,27 @@ fn bind_class(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// What one translation pass is asked to do (`translate_pass`)
+#[derive(Clone)]
+struct PassOptions {
+    loop_heads: Vec<LoopHead>,
+    /// First pass: record the cache uses (`Emitter::uses`)
+    count_uses: bool,
+    planned: HashMap<usize, Vec<u32>>,
+    keep_flushed_at_heads: bool,
+    flush: Flush,
+    touches_float: bool,
+}
+
+/// What one translation pass made
+struct Pass {
+    translation: Option<Translation>,
+    uses: Option<Vec<CacheUse>>,
+    /// Software flushes emitted and interpreter handlers called (`Emitter::flushes`)
+    flushes: usize,
+    fallbacks: usize,
+}
+
 fn translate_pass(
     start: u32,
     fetch: &mut impl FnMut(u32) -> Option<u32>,
@@ -789,9 +1035,16 @@ fn translate_pass(
     fastmem: bool,
     count_yield_hints: bool,
     linked: &dyn Fn(u32) -> Option<u64>,
-    loop_heads: Vec<LoopHead>,
-    count_uses: bool,
-) -> (Option<Translation>, Option<Vec<CacheUse>>) {
+    options: PassOptions,
+) -> Pass {
+    let PassOptions {
+        loop_heads,
+        count_uses,
+        planned,
+        keep_flushed_at_heads,
+        flush,
+        touches_float,
+    } = options;
     let mut asm = Assembler::default();
     if FORWARD_STATE.with(|on| *on) {
         // With fastmem guest memory is reached through SPARE: stores there and to CONTEXT
@@ -825,6 +1078,7 @@ fn translate_pass(
         cold_start: 0,
         cache: Vec::new(),
         vscr_flush_ready: false,
+        flushed_vrs: FlushedVectors::default(),
         in_stub: false,
         conditional_depth: 0,
         cache_tick: 0,
@@ -834,15 +1088,24 @@ fn translate_pass(
         loop_heads,
         pc: start,
         uses: count_uses.then(Vec::new),
+        planned,
+        keep_flushed_at_heads,
+        head_assumption_broken: false,
+        flush,
+        touches_float,
+        flushes: 0,
+        fallbacks: 0,
         slow: Vec::new(),
         memory_words: 0,
         memory_accesses: 0,
         main_words: 0,
     };
     emitter.prologue();
+    emitter.float_mode_at_entry();
+    let limit = block_limit(start, &emitter.loop_heads);
     let mut count = 0usize;
     let mut ended = false;
-    while count < MAX_BLOCK_INSTRUCTIONS {
+    while count < limit {
         let pc = start.wrapping_add(4 * count as u32);
         if count > 0 && (pc ^ start) >> PAGE_SHIFT != 0 {
             break;
@@ -857,7 +1120,13 @@ fn translate_pass(
             // the state on the way in; every branch back puts them in place again
             emitter.flush_cache();
             emitter.cache.clear();
-            emitter.vscr_flush_ready = false;
+            if emitter.keep_flushed_at_heads {
+                emitter.loop_heads[at].flushed = emitter.flushed_vrs;
+                emitter.loop_heads[at].flush_ready = emitter.vscr_flush_ready;
+            } else {
+                emitter.vscr_flush_ready = false;
+                emitter.flushed_vrs.forget_all();
+            }
             for (host, register, written) in emitter.loop_heads[at].bound.clone() {
                 emitter.emit(cache_load(host, register));
                 emitter.cache_tick += 1;
@@ -890,8 +1159,14 @@ fn translate_pass(
             break;
         }
     }
+    let nothing = |emitter: &Emitter| Pass {
+        translation: None,
+        uses: None,
+        flushes: emitter.flushes,
+        fallbacks: emitter.fallbacks,
+    };
     if count == 0 {
-        return (None, None);
+        return nothing(&emitter);
     }
     if !ended {
         emitter.end = Some(BlockEnd::Jump(start.wrapping_add(4 * count as u32)));
@@ -901,7 +1176,7 @@ fn translate_pass(
     let Some(end) = emitter.end else {
         debug_assert!(false, "block at {start:08X} ended without a terminator");
         eprintln!("warning: jit: block at {start:08X} ended without a terminator (translator bug): left to the interpreter");
-        return (None, None);
+        return nothing(&emitter);
     };
     emitter.finish_block(count, end);
     let (main_words, memory_words, memory_accesses) = (
@@ -923,6 +1198,15 @@ fn translate_pass(
     let pending_links = std::mem::take(&mut emitter.pending_links);
     let cold_start = emitter.cold_start;
     let uses = emitter.uses.take();
+    let (flushes, fallbacks) = (emitter.flushes, emitter.fallbacks);
+    if emitter.head_assumption_broken {
+        return Pass {
+            translation: None,
+            uses,
+            flushes,
+            fallbacks,
+        };
+    }
     let (code, branches) = emitter.asm.finish_with_branches();
     let translation = Translation {
         far_jumps,
@@ -936,7 +1220,12 @@ fn translate_pass(
         memory_words,
         memory_accesses,
     };
-    (Some(translation), uses)
+    Pass {
+        translation: Some(translation),
+        uses,
+        flushes,
+        fallbacks,
+    }
 }
 
 impl Emitter<'_> {
@@ -953,6 +1242,13 @@ impl Emitter<'_> {
         self.emit(arm64::stp(CODE_PAGES, ADDRESS, 48));
         self.emit(arm64::stp(LOOKUP, SPARE, 64));
         self.emit(arm64::stp(GPR1, GPR31, 80));
+        for (index, &(a, b)) in SAVED_VECTOR_PAIRS.iter().enumerate() {
+            self.emit(arm64::stp_double(
+                a,
+                b,
+                GENERAL_SAVE_BYTES + 16 * index as i32,
+            ));
+        }
         self.emit(arm64::mov(STATE, 0));
         self.emit(arm64::mov(CONTEXT, 1));
         if self.counter_in_register() {
@@ -980,6 +1276,63 @@ impl Emitter<'_> {
             self.asm.load_constant(true, CALL, self.helpers.usage_mark);
             self.emit(arm64::strb(arm64::ZR, CALL, 0));
         }
+    }
+
+    /// At the block's entry (chained ones too): FPCR.FZ as the block needs it (`Flush`)
+    fn float_mode_at_entry(&mut self) {
+        match self.flush {
+            Flush::Hardware => self.emit_flush_to_zero_from_vscr(),
+            Flush::Software if self.touches_float => self.emit_clear_flush_to_zero(),
+            Flush::Software => {}
+        }
+    }
+
+    /// FPCR.FZ cleared if set (a block flushing by hardware ran before; Rust code and scalar
+    /// float must not flush). Clobbers CALL (free at a block's entry, before and after a
+    /// helper call)
+    fn emit_clear_flush_to_zero(&mut self) {
+        self.emit_write_flush_to_zero(false);
+    }
+
+    /// FPCR.FZ = VSCR[NJ] (`Flush::Hardware`). Clobbers CALL
+    fn emit_flush_to_zero_from_vscr(&mut self) {
+        use host::{CALL, STATE};
+        self.emit(arm64::ldr_w(CALL, STATE, vector::vscr()));
+        // Non-Java mode: over the clearing write and its branch, to the setting one
+        let to_set = 1 + WRITE_FLUSH_TO_ZERO_INSTRUCTIONS + 1;
+        self.emit(arm64::test_bit_branch(
+            true,
+            CALL,
+            vector::VSCR_NON_JAVA_BIT,
+            to_set as i32,
+        ));
+        self.emit_write_flush_to_zero(false);
+        // Over the setting write
+        self.emit(arm64::b(WRITE_FLUSH_TO_ZERO_INSTRUCTIONS as i32 + 1));
+        self.emit_write_flush_to_zero(true);
+    }
+
+    /// FPCR.FZ = `set`, written only when it differs: reading FPCR costs nothing, writing it
+    /// ~30 ns on the phone (even the same value). `WRITE_FLUSH_TO_ZERO_INSTRUCTIONS` long.
+    /// Clobbers CALL
+    fn emit_write_flush_to_zero(&mut self, set: bool) {
+        use host::CALL;
+        const BIT: u32 = arm64::FPCR_FLUSH_TO_ZERO_BIT;
+        let start = self.asm.code.len();
+        self.emit(arm64::mrs_fpcr(CALL));
+        // Already as asked: past the change and the write
+        self.emit(arm64::test_bit_branch(set, CALL, BIT, 3));
+        let changed = if set {
+            arm64::logic_imm(true, arm64::Logic::Orr, CALL, CALL, 1 << BIT)
+        } else {
+            arm64::logic_imm(true, arm64::Logic::And, CALL, CALL, !(1 << BIT))
+        };
+        self.emit(changed.expect("one bit, set or clear, is a bitmask immediate"));
+        self.emit(arm64::msr_fpcr(CALL));
+        debug_assert_eq!(
+            self.asm.code.len() - start,
+            WRITE_FLUSH_TO_ZERO_INSTRUCTIONS
+        );
     }
 
     /// Adds the block's instructions to the retired count and returns 0; then the shared
@@ -1091,8 +1444,17 @@ impl Emitter<'_> {
         self.asm.bind(done);
         self.emit(arm64::movz(true, 0, 0, 0));
         self.asm.bind(self.epilogue);
+        // Back to Rust: FPCR.FZ clear (set by this block or one chained before it)
+        self.emit_clear_flush_to_zero();
         if self.counter_in_register() {
             self.emit(arm64::str_x(RETIRED, STATE, retired()));
+        }
+        for (index, &(a, b)) in SAVED_VECTOR_PAIRS.iter().enumerate() {
+            self.emit(arm64::ldp_double(
+                a,
+                b,
+                GENERAL_SAVE_BYTES + 16 * index as i32,
+            ));
         }
         self.emit(arm64::ldp(GPR1, GPR31, 80));
         self.emit(arm64::ldp(LOOKUP, SPARE, 64));
@@ -1382,6 +1744,7 @@ impl Emitter<'_> {
     }
 
     pub(super) fn commit_vr(&mut self, d: Reg, register: usize) {
+        self.flushed_vrs.forget(register);
         let guest = VR_GUEST_BASE + register;
         if let Some(c) = self
             .cache
@@ -1422,13 +1785,22 @@ impl Emitter<'_> {
         let host = match free {
             Some(host) => host,
             None => {
+                let (planned, heads, pc) = (&self.planned, &self.loop_heads, self.pc);
                 let (at, victim) = self
                     .cache
                     .iter()
                     .copied()
                     .enumerate()
                     .filter(|(_, c)| guest_class(c.guest) == class)
-                    .min_by_key(|(_, c)| c.used)
+                    .max_by_key(|(_, c)| {
+                        // Unplanned (no first pass): by age alone
+                        let ahead = if planned.is_empty() {
+                            0
+                        } else {
+                            next_use(planned, heads, c.guest, pc).map_or(u64::MAX, u64::from)
+                        };
+                        (ahead, std::cmp::Reverse(c.used))
+                    })
                     .expect("full register class cache");
                 if victim.dirty {
                     self.emit(cache_store(victim.host, victim.guest));
@@ -1585,9 +1957,14 @@ impl Emitter<'_> {
         if self.counter_in_register() {
             self.emit(arm64::str_x(host::RETIRED, host::STATE, retired()));
         }
+        // Rust runs with FPCR.FZ clear (a block flushing by hardware sets it again after)
+        self.emit_clear_flush_to_zero();
         self.emit(arm64::mov(0, host::CONTEXT));
         self.asm.load_constant(true, host::CALL, helper);
         self.emit(arm64::blr(host::CALL));
+        if self.flush == Flush::Hardware {
+            self.emit_flush_to_zero_from_vscr();
+        }
         // Fallback handlers may write either GPR. Read/write helpers also use this path;
         // reloading preserves their x0/x1 results and gives every resume the same invariant.
         self.reload_cached_gprs();
@@ -2179,9 +2556,10 @@ impl Emitter<'_> {
                     self.record(A);
                 }
             }
-            "subfc" | "subfe" | "addze" if !oe => {
+            "subfc" | "subfe" | "addze" | "addme" if !oe => {
                 // 32-bit mode, as addic: CA is the carry out of the low words. subfc: RB - RA
-                // (!RA + RB + 1); subfe: !RA + RB + CA; addze: RA + CA. The host C flag
+                // (!RA + RB + 1); subfe: !RA + RB + CA; addze: RA + CA; addme: RA + CA - 1
+                // (RA + all ones + CA). The host C flag
                 // carries CA in (AArch64 SBC is Rn - Rm - !C = Rn + !Rm + C, as PowerPC's)
                 let extended = !decoded.mnemonic.starts_with("subfc");
                 if extended {
@@ -2194,6 +2572,11 @@ impl Emitter<'_> {
                     // The 64-bit value first (ADC leaves the flags), then the low-word carry
                     self.emit(arm64::adc(true, false, B, A, ZR));
                     self.emit(arm64::adc(false, true, C, A, ZR));
+                } else if decoded.mnemonic.starts_with("addme") {
+                    // MOVN leaves the flags: CA still in C
+                    self.asm.load_constant(true, E, u64::MAX);
+                    self.emit(arm64::adc(true, false, B, A, E));
+                    self.emit(arm64::adc(false, true, C, A, E));
                 } else {
                     self.load_gpr(C, rb(word));
                     if extended {
@@ -2267,14 +2650,36 @@ impl Emitter<'_> {
                 let bytes = if decoded.mnemonic == "dcbz" { 32 } else { 128 };
                 self.zero_block(decoded.handler, bytes, word, pc, index);
             }
-            "lwarx" | "stwcx." if self.fast && lse() => {
-                self.reserved_access(
-                    decoded.handler,
-                    decoded.mnemonic == "stwcx.",
-                    word,
-                    pc,
-                    index,
-                );
+            "lwarx" | "stwcx." | "ldarx" | "stdcx." if self.fast && lse() => {
+                let store = decoded.mnemonic.ends_with("cx.");
+                let bytes =
+                    if decoded.mnemonic.starts_with("lw") || decoded.mnemonic.starts_with("stw") {
+                        WORD_BYTES
+                    } else {
+                        DOUBLEWORD_BYTES
+                    };
+                self.reserved_access(decoded.handler, store, bytes, word, pc, index);
+            }
+            "twi" | "tdi" => {
+                let wide = decoded.mnemonic == "tdi";
+                self.trap_immediate(decoded.handler, wide, word, pc, index);
+            }
+            "rlwnm" => {
+                // As rlwinm with the amount in RB's low five bits: the low word replicated in
+                // both halves, rotated left (right by 64 - amount), masked
+                self.load_gpr_word(A, rt(word));
+                self.emit(arm64::bfi(true, A, A, 32, 32));
+                self.load_gpr_word(B, rb(word));
+                self.emit(arm64::ubfx(false, B, B, 0, WORD_ROTATE_BITS));
+                self.emit(arm64::sub_reg(true, B, ZR, B));
+                self.emit(arm64::rorv(A, A, B));
+                self.asm
+                    .load_constant(true, B, mask64(mb5(word) + 32, me5(word) + 32));
+                self.emit(arm64::logic_reg(true, Logic::And, false, A, A, B));
+                self.store_gpr(A, ra(word));
+                if rc {
+                    self.record(A);
+                }
             }
             "mfcr" => {
                 // CR into the GPR, zero-extended (prologues save it this way)
@@ -2421,7 +2826,8 @@ impl Emitter<'_> {
                 }
                 Some(access) => self.memory_access(access, word, pc, index),
                 None => {
-                    let native = (!rc && self.scalar_float(mnemonic, word))
+                    let native = (!rc
+                        && self.scalar_float(decoded.handler, mnemonic, word, pc, index))
                         || self.vector(decoded.handler, mnemonic, word, pc, index);
                     if !native {
                         self.fallback(decoded, word, pc, index);
@@ -2514,8 +2920,14 @@ impl Emitter<'_> {
             .loop_heads
             .iter()
             .find(|head| head.head == target)
-            .and_then(|head| Some((head.label?, head.bound.clone())));
-        if let Some((head, bound)) = head {
+            .and_then(|head| {
+                let label = head.label?;
+                Some((label, head.bound.clone(), head.flushed, head.flush_ready))
+            });
+        if let Some((head, bound, flushed, flush_ready)) = head {
+            if !flushed.within(&self.flushed_vrs) || flush_ready && !self.vscr_flush_ready {
+                self.head_assumption_broken = true;
+            }
             let iteration = index + 1 - (target.wrapping_sub(self.start) / 4) as usize;
             let known = self.asm.snapshot();
             let not_taken = self.begin_conditional();
@@ -2653,6 +3065,16 @@ impl Emitter<'_> {
             self.flush_cache();
             self.cache.clear();
             self.vscr_flush_ready = false;
+            self.flushed_vrs.forget_all();
+            // In a loop each one would write FPCR twice an iteration (`Flush::Hardware`); one
+            // after the loop (a block-ending sc) only once a run of the block
+            let in_loop = self
+                .loop_heads
+                .iter()
+                .any(|head| pc.wrapping_sub(head.head) <= head.last.wrapping_sub(head.head));
+            if in_loop {
+                self.fallbacks += 1;
+            }
         }
         self.asm.load_constant(true, 1, handler);
         self.asm.load_constant(true, 2, word as u64);
@@ -2660,6 +3082,48 @@ impl Emitter<'_> {
         self.asm.load_constant(true, 4, index as u64);
         self.call(self.helpers.fallback);
         self.asm.compare_zero_to(0, true, true, self.exit_code);
+    }
+
+    /// twi / tdi: the interpreter's handler traps when RA (its low word for twi) compares to
+    /// the sign-extended immediate as a TO bit asks: less, greater, equal (signed), less,
+    /// greater (unsigned); no bit never traps, the signed three always do.
+    fn trap_immediate(&mut self, handler: u64, wide: bool, word: u32, pc: u32, index: usize) {
+        use host::*;
+        const CONDITIONS: [(u32, u32); 5] = [
+            (TRAP_LESS, cond::LT),
+            (TRAP_GREATER, cond::GT),
+            (TRAP_EQUAL, cond::EQ),
+            (TRAP_LESS_UNSIGNED, cond::LO),
+            (TRAP_GREATER_UNSIGNED, cond::HI),
+        ];
+        let conditions = rt(word) as u32;
+        if conditions == 0 {
+            return;
+        }
+        let always = TRAP_LESS | TRAP_GREATER | TRAP_EQUAL;
+        if conditions & always == always {
+            self.fallback_handler(handler, word, pc, index);
+            return;
+        }
+        let entry = self.slow_entry();
+        let join = self.asm.label();
+        self.load_gpr(A, ra(word));
+        self.asm.load_constant(true, B, simm16(word) as i64 as u64);
+        self.emit(arm64::cmp_reg(wide, A, B));
+        for (bit, condition) in CONDITIONS {
+            if conditions & bit != 0 {
+                self.asm.b_cond_to(condition, entry);
+            }
+        }
+        self.bind_join(join);
+        self.slow.push(Slow::Handler {
+            entry,
+            join,
+            handler,
+            word,
+            pc,
+            index,
+        });
     }
 
     /// The effective address into ADDRESS (32 bits, zero-extended).
@@ -2768,7 +3232,16 @@ impl Emitter<'_> {
     /// reservation is consumed after the swap (an access the fast path cannot make goes to
     /// the interpreter's handler with the reservation intact). Unaligned addresses, unmapped
     /// and protected pages go to the handler.
-    fn reserved_access(&mut self, handler: u64, store: bool, word: u32, pc: u32, index: usize) {
+    fn reserved_access(
+        &mut self,
+        handler: u64,
+        store: bool,
+        bytes: u32,
+        word: u32,
+        pc: u32,
+        index: usize,
+    ) {
+        let wide = bytes == DOUBLEWORD_BYTES;
         use crate::state::Reservation;
         use host::*;
         let (address, size, value, generation) = (
@@ -2794,8 +3267,8 @@ impl Emitter<'_> {
             .filter(|known| store || !known.covers(gpr(rt(word)), 8))
             .filter(|known| !store || !known.covers(cr(), 4))
             .collect();
-        // Aligned words only (an unaligned one goes to the handler)
-        self.emit(arm64::ubfx(false, A, ADDRESS, 0, 2));
+        // Aligned words / doublewords only (an unaligned one goes to the handler)
+        self.emit(arm64::ubfx(false, A, ADDRESS, 0, bytes.trailing_zeros()));
         self.asm.compare_zero_to(A, false, true, entry);
         self.asm
             .load_constant(true, B, crate::state::reservation_generation_address());
@@ -2823,10 +3296,14 @@ impl Emitter<'_> {
             if self.fastmem {
                 self.fault_sites.push((self.asm.code.len(), entry));
             }
-            self.emit(arm64::ldr_w(VALUE, T1, 0));
-            self.emit(arm64::rev(4, VALUE, VALUE));
+            if wide {
+                self.emit(arm64::ldr_x(VALUE, T1, 0));
+            } else {
+                self.emit(arm64::ldr_w(VALUE, T1, 0));
+            }
+            self.emit(arm64::rev(bytes, VALUE, VALUE));
             self.emit(arm64::str_w(ADDRESS, STATE, address));
-            self.emit(arm64::movz(false, A, 4, 0));
+            self.emit(arm64::movz(false, A, bytes, 0));
             self.emit(arm64::str_w(A, STATE, size));
             self.emit(arm64::str_x(VALUE, STATE, value));
             self.emit(arm64::str_x(D, STATE, generation));
@@ -2837,7 +3314,7 @@ impl Emitter<'_> {
             // C: 1 when stored
             self.emit(arm64::movz(false, C, 0, 0));
             self.emit(arm64::ldr_w(A, STATE, size));
-            self.emit(arm64::cmp_imm(false, A, 4));
+            self.emit(arm64::cmp_imm(false, A, bytes));
             self.asm.b_cond_to(cond::NE, failed);
             self.emit(arm64::ldr_w(A, STATE, address));
             self.emit(arm64::cmp_reg(false, A, ADDRESS));
@@ -2846,17 +3323,21 @@ impl Emitter<'_> {
             self.emit(arm64::ldr_x(D, STATE, generation));
             self.emit(arm64::cmp_reg(true, A, D));
             self.asm.b_cond_to(cond::NE, failed);
-            // E: the reserved word (memory order), the old one after the swap; D: a copy
-            self.emit(arm64::ldr_w(E, STATE, value));
-            self.emit(arm64::rev(4, E, E));
+            // E: the reserved value (memory order), the old one after the swap; D: a copy
+            if wide {
+                self.emit(arm64::ldr_x(E, STATE, value));
+            } else {
+                self.emit(arm64::ldr_w(E, STATE, value));
+            }
+            self.emit(arm64::rev(bytes, E, E));
             self.emit(arm64::mov(D, E));
             self.load_gpr(VALUE, rt(word));
-            self.emit(arm64::rev(4, VALUE, VALUE));
+            self.emit(arm64::rev(bytes, VALUE, VALUE));
             if self.fastmem {
                 self.fault_sites.push((self.asm.code.len(), entry));
             }
-            self.emit(arm64::casal(false, E, VALUE, T1));
-            self.emit(arm64::cmp_reg(false, E, D));
+            self.emit(arm64::casal(wide, E, VALUE, T1));
+            self.emit(arm64::cmp_reg(wide, E, D));
             self.asm.b_cond_to(cond::NE, failed);
             self.emit(arm64::movz(false, C, 1, 0));
             // Every other reservation is lost: the generation advances
@@ -3069,6 +3550,17 @@ impl Emitter<'_> {
     fn slow_path(&mut self, slow: Slow) {
         use host::*;
         match slow {
+            Slow::NanRepair {
+                entry,
+                join,
+                operands,
+            } => {
+                self.asm.bind(entry);
+                for operand in operands {
+                    self.nan_override(operand);
+                }
+                self.asm.b_to(join);
+            }
             Slow::Access {
                 entry,
                 join,
@@ -3203,5 +3695,66 @@ impl Emitter<'_> {
                 self.asm.b_to(join);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn head(head: u32, last: u32) -> LoopHead {
+        LoopHead {
+            head,
+            last,
+            label: None,
+            bound: Vec::new(),
+            flushed: FlushedVectors::default(),
+            flush_ready: false,
+        }
+    }
+
+    #[test]
+    fn the_next_use_comes_round_the_loop() {
+        // A loop 0x100..=0x140; v5 used at 0x104 and 0x130, v6 at 0x120 only, v7 after the loop
+        let places = operands_by_pc(&[
+            (0x104, 5, false),
+            (0x130, 5, true),
+            (0x120, 6, false),
+            (0x104, 5, false),
+            (0x150, 7, false),
+        ]);
+        let heads = [head(0x100, 0x140)];
+        assert_eq!(places[&5], [0x104, 0x130]);
+        // At its own instruction: 0, never a victim
+        assert_eq!(next_use(&places, &heads, 5, 0x130), Some(0));
+        assert_eq!(next_use(&places, &heads, 5, 0x110), Some(0x20));
+        // Past its last use in the loop: the next iteration's first one
+        assert_eq!(
+            next_use(&places, &heads, 5, 0x134),
+            Some(0x140 - 0x134 + 4 + 4)
+        );
+        assert_eq!(
+            next_use(&places, &heads, 6, 0x124),
+            Some(0x140 - 0x124 + 4 + 0x20)
+        );
+        // Used only after the loop: not again in it
+        assert_eq!(next_use(&places, &heads, 7, 0x110), None);
+        // Outside any loop the plain distance
+        assert_eq!(next_use(&places, &heads, 7, 0x144), Some(0xC));
+        assert_eq!(next_use(&places, &heads, 9, 0x110), None);
+    }
+
+    #[test]
+    fn a_block_reaches_the_end_of_its_loops() {
+        assert_eq!(block_limit(0x1000, &[]), MAX_BLOCK_INSTRUCTIONS);
+        // Far Cry 3's 84-instruction loop at the block's start
+        assert_eq!(block_limit(0x1000, &[head(0x1000, 0x1000 + 83 * 4)]), 84);
+        assert_eq!(
+            block_limit(
+                0x1000,
+                &[head(0x1000, 0x1010), head(0x1020, 0x1000 + 99 * 4)]
+            ),
+            100
+        );
     }
 }

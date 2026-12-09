@@ -87,6 +87,11 @@ pub(crate) const FORMAT_4_4_4_4: u32 = 15;
 pub(crate) const FORMAT_16_16_16_16_EXPAND: u32 = 29;
 /// FMT_24_8 (a2xx_sq_surfaceformat): depth 24, stencil 8
 pub(crate) const FORMAT_24_8: u32 = 22;
+/// Texture format 24_8 float: 24-bit float depth (E4M20, `depth_color::clear_depth`) over 8-bit
+/// stencil. Not in adreno-a2xx.xml, which skips 23 after FMT_24_8; R6xx keeps the same pair
+/// next to each other (CB_COLOR*_INFO COLOR_24_8 19, COLOR_24_8_FLOAT 20, amd/regs.txt). Fable
+/// II samples its float depth resolves (05DD2000, 05EB8000) with it
+pub(crate) const FORMAT_24_8_FLOAT: u32 = 23;
 
 /// SQ_TEX_3 (freedreno adreno-a2xx.xml): component selects precede the signed 6-bit
 /// exponent adjustment. Mesa fd2_texture.c emits it; fd2_util.c uses -16 for 16.16 fixed.
@@ -169,6 +174,14 @@ pub(crate) fn color_format(format: u32) -> Option<vk::Format> {
     }
 }
 
+/// Whether a render target format takes 64 bits a sample in EDRAM (16:16:16:16, its float form
+/// and 32:32 float: 40 samples across a tile instead of 80)
+pub(crate) fn is_64bit_color_format(format: u32) -> bool {
+    frey_gpu::edram::format::ColorFormat::from_field(format).is_some_and(|format| {
+        format.sample_size() == frey_gpu::edram::SampleSize::Bits64
+    })
+}
+
 /// One image for the formats that are views of the same EDRAM data: 2:10:10:10 (2), its float
 /// form (3), and the views 10 and 12. Gears of War draws its scene as 3 and resolves the same
 /// place as 10 and 12; Fable II draws its title background as 2, the letters over it as 10 and
@@ -245,6 +258,14 @@ pub(crate) fn stencil_states(control: u32) -> (vk::StencilOpState, vk::StencilOp
 /// on the GPU hold the colours as drawn and are sampled so; memory written back swaps them
 pub(crate) const RESOLVE_SWAP_RED_BLUE: u32 = 1 << 24;
 
+/// RB_COPY_DEST_INFO bits 13-15: the number format a resolve stores in (Xenos; not in the a2xx
+/// rnndb): unsigned normalized, signed normalized, unsigned integer (`copy::Clamp`)
+pub(crate) const RESOLVE_NUMBER_SHIFT: u32 = 13;
+pub(crate) const RESOLVE_NUMBER_MASK: u32 = 7;
+pub(crate) const RESOLVE_NUMBER_UNSIGNED: u32 = 0;
+pub(crate) const RESOLVE_NUMBER_SIGNED: u32 = 1;
+pub(crate) const RESOLVE_NUMBER_UNSIGNED_INTEGER: u32 = 2;
+
 /// RB_COPY_DEST_INFO bits 16-21: the resolve's signed exponent bias
 pub(crate) fn resolve_bias(info: u32) -> i32 {
     (((info >> 16) & 0x3F) as i32) << 26 >> 26
@@ -303,19 +324,50 @@ pub(crate) fn linear_volume_texels(
         for y in 0..height {
             for x in 0..width {
                 let at = (((z * slice_rows + y) * pitch + x) * 4) as usize;
-                let data = &source[at..at + 4];
-                // X is the least significant byte after endian conversion, as for 2D RGBA8.
-                for &which in &select {
-                    texels.push(match which {
-                        0..=3 => data[which as usize],
-                        4 => 0,
-                        _ => 0xFF,
-                    });
-                }
+                push_selected(&mut texels, &source[at..at + 4], select);
             }
         }
     }
     texels
+}
+
+/// Bytes of a tiled 32-bit volume at most one block (`tiling::VOLUME_BLOCK`) wide and tall:
+/// whole blocks of 32×32×4 texels; None for a wider or taller one (its layout is not known)
+pub(crate) fn tiled_volume_bytes(width: u32, height: u32, depth: u32) -> Option<u64> {
+    let [block_width, block_height, block_depth] = frey_gpu::tiling::VOLUME_BLOCK;
+    if width > block_width || height > block_height {
+        return None;
+    }
+    let block_bytes = u64::from(block_width * block_height * block_depth) * 4;
+    Some(u64::from(depth.div_ceil(block_depth)) * block_bytes)
+}
+
+/// Endian-converted RGBA8 tiled volume memory (`tiling::tiled_volume_offset_32`), compacted
+/// for the host's tightly packed image.
+pub(crate) fn tiled_volume_texels(source: &[u8], size: [u32; 3], select: [u32; 4]) -> Vec<u8> {
+    let [width, height, depth] = size;
+    let mut texels = Vec::with_capacity((width * height * depth * 4) as usize);
+    for z in 0..depth {
+        for y in 0..height {
+            for x in 0..width {
+                let at = frey_gpu::tiling::tiled_volume_offset_32(x, y, z) as usize * 4;
+                push_selected(&mut texels, &source[at..at + 4], select);
+            }
+        }
+    }
+    texels
+}
+
+/// The four components `select` names from an RGBA8 texel (0..3 a component, 4 zero, more one)
+fn push_selected(texels: &mut Vec<u8>, data: &[u8], select: [u32; 4]) {
+    // X is the least significant byte after endian conversion, as for 2D RGBA8.
+    for &which in &select {
+        texels.push(match which {
+            0..=3 => data[which as usize],
+            4 => 0,
+            _ => 0xFF,
+        });
+    }
 }
 
 /// The output image format of a resolve's RB_COPY_DEST_INFO format: 8:8:8:8 (6) and

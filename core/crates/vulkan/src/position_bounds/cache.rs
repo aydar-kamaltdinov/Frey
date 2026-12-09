@@ -9,9 +9,7 @@ use frey_gpu::fast_hash::FastMap;
 use frey_gpu::registers::Registers;
 use frey_gpu::renderer::Draw;
 
-use crate::geometry_state::{
-    primitive, reg, MULTI_PRIM_IB_ENABLE, SOURCE_DMA, VGT_MULTI_PRIM_IB_RESET_INDEX,
-};
+use crate::geometry_state::{primitive, reg, MULTI_PRIM_IB_ENABLE, SOURCE_DMA};
 use crate::guest_data::copy_swapped_words;
 
 use super::program::{PositionFetch, PositionProgram};
@@ -60,7 +58,7 @@ impl Input {
             index_swap,
             index_count: draw.count(),
             index_offset: registers.get(reg::VGT_INDX_OFFSET),
-            index_reset: has_restart.then(|| registers.get(VGT_MULTI_PRIM_IB_RESET_INDEX)),
+            index_reset: has_restart.then(|| registers.get(reg::VGT_MULTI_PRIM_IB_RESET_INDEX)),
         })
     }
 

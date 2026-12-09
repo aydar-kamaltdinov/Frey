@@ -109,14 +109,71 @@ const fn last_tile_end(width: u32, height: u32, bytes: u32) -> u32 {
     (last + 1) * bytes
 }
 
+/// Bit `index` of `value`
+const fn bit(value: u32, index: u32) -> u32 {
+    (value >> index) & 1
+}
+
 /// Bytes a tiled 32-bit surface occupies.
 pub fn tiled_size_32(width: u32, height: u32) -> u32 {
     width.next_multiple_of(TILE) * height.next_multiple_of(TILE) * 4
 }
 
+/// A tiled volume of 32-bit texels is stored in blocks of 32×32×4 texels (16 KiB), one after
+/// another along z. Measured in EA SPORTS Fight Night Round 3's tiled 32³ colour table (our
+/// memory dump at its menu): with this layout every texel differs from its neighbours along
+/// x, y and z by at most 13 of 255, where any other bit order breaks the table apart.
+/// How blocks follow each other in a volume wider or taller than 32 is not measured.
+pub const VOLUME_BLOCK: [u32; 3] = [32, 32, 4];
+
+/// Texel index (in 32-bit words from the base) of texel (`x`, `y`, `z`) in a tiled volume at
+/// most one block (`VOLUME_BLOCK`) wide and tall. Inside a block: x0 x1 y0 x2 x3, then x4
+/// (mixed with y3 and z2), y1 y2 z0, y3 (mixed with z2), z1 y4; the block number (z / 4) above.
+pub const fn tiled_volume_offset_32(x: u32, y: u32, z: u32) -> u32 {
+    let z2 = bit(z, 2);
+    bit(x, 0)
+        | bit(x, 1) << 1
+        | bit(y, 0) << 2
+        | bit(x, 2) << 3
+        | bit(x, 3) << 4
+        | (bit(x, 4) ^ bit(y, 3) ^ z2) << 5
+        | bit(y, 1) << 6
+        | bit(y, 2) << 7
+        | bit(z, 0) << 8
+        | (bit(y, 3) ^ z2) << 9
+        | bit(z, 1) << 10
+        | bit(y, 4) << 11
+        | (z / VOLUME_BLOCK[2]) << 12
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_texel_of_a_volume_block_has_its_own_slot() {
+        let [width, height, depth] = VOLUME_BLOCK;
+        let blocks = 8;
+        let mut seen = vec![false; (width * height * depth * blocks) as usize];
+        for z in 0..depth * blocks {
+            for y in 0..height {
+                for x in 0..width {
+                    let index = tiled_volume_offset_32(x, y, z) as usize;
+                    assert!(!seen[index], "({x}, {y}, {z}) shares slot {index}");
+                    seen[index] = true;
+                }
+            }
+        }
+        assert!(seen.iter().all(|&taken| taken));
+    }
+
+    #[test]
+    fn volume_blocks_follow_each_other_along_z() {
+        let block = VOLUME_BLOCK.iter().product::<u32>();
+        assert_eq!(tiled_volume_offset_32(0, 0, 3) / block, 0);
+        assert_eq!(tiled_volume_offset_32(0, 0, 4) / block, 1);
+        assert_eq!(tiled_volume_offset_32(5, 7, 13) / block, 3);
+    }
 
     #[test]
     fn extent_covers_every_element() {

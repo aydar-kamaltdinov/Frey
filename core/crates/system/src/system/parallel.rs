@@ -33,6 +33,7 @@ use super::{
 use crate::kernel::scheduler::{WakeHold, WAKE_HOLD_TICKS};
 use crate::memory::GuestMemory;
 
+mod guest_profile;
 mod stall_stacks;
 mod workers;
 
@@ -250,6 +251,15 @@ impl WorkerId {
 static RUNNING_KTHREAD: [std::sync::atomic::AtomicU32; WORKERS] =
     [const { std::sync::atomic::AtomicU32::new(0) }; WORKERS];
 
+/// The guest thread id each worker runs (0: none), for the guest profile (`guest_profile`)
+static RUNNING_THREAD_ID: [std::sync::atomic::AtomicU32; WORKERS] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; WORKERS];
+
+/// The guest address of the system call each worker makes or made last (its import thunk),
+/// for the guest profile (`guest_profile`)
+static CALL_SITE: [std::sync::atomic::AtomicU32; WORKERS] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; WORKERS];
+
 /// When each worker's current quantum was picked (`now()`; 0: none), set and cleared under the
 /// kernel's lock: a run found over goes on while another worker is in a quantum begun before
 /// that (`another_quantum_before`)
@@ -274,6 +284,9 @@ const DOING_NAMES: [&str; 6] = [
     "running guest code",
     "in a kernel call",
 ];
+
+/// `DOING_NAMES` index of guest code running
+const RUNNING_GUEST_CODE: u8 = 4;
 
 fn doing(worker: usize, what: u8) {
     WORKER_DOING[worker].store(what, Ordering::Relaxed);
@@ -624,7 +637,10 @@ impl System {
             .is_some_and(|thread| thread.has_interrupts());
         // Graphics interrupts and periodic wake checks every HOUSEKEEPING_TICKS; at once when a
         // kernel call, GPU interrupt, vblank or deadline may have readied threads
-        if !self.wake_pending && !gpu_irq && !due && now < self.last_housekeeping + HOUSEKEEPING_TICKS
+        if !self.wake_pending
+            && !gpu_irq
+            && !due
+            && now < self.last_housekeeping + HOUSEKEEPING_TICKS
         {
             return Ok((now, 0));
         }
@@ -692,6 +708,9 @@ fn run_worker(
     let sampler = stall_stacks::enabled()
         .then(|| stall_stacks::register(worker))
         .flatten();
+    let _profiled = guest_profile::enabled()
+        .then(|| guest_profile::register(worker))
+        .flatten();
     let mut cursor = 0;
     run.fast.reset_counts(counts);
     // The lock kept from giving a thread back to the next pick: one round trip a quantum
@@ -712,7 +731,7 @@ fn run_worker(
                 let _serial =
                     serial().then(|| SERIAL.lock().unwrap_or_else(|poison| poison.into_inner()));
                 ring.record(Event::Pick { thread: index });
-                doing(worker, 4);
+                doing(worker, RUNNING_GUEST_CODE);
                 if let Some(lock) = super::spin_trace::target() {
                     use frey_cpu::memory::Memory;
                     let kthread = view
@@ -784,6 +803,16 @@ fn run_worker(
             }
         }
     }
+}
+
+/// Whether a quantum's end may have made ready what spinning threads poll for, so that those
+/// waiting out their backoff look again at once: a quantum that did work, or the first spin
+/// after work (`previous_backoff` 0: the work it finished, Far Cry 3's jobs, is done in
+/// memory, with no kernel event to wake anyone). The frame thread polled its jobs through
+/// 200 µs backoffs for 23% of its time while half the workers were idle. Threads that keep
+/// spinning do not wake one another
+fn wakes_spinners(spinning: bool, previous_backoff: u64) -> bool {
+    !spinning || previous_backoff == 0
 }
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -906,6 +935,7 @@ fn pick_locked(run: &Run, guard: &mut Held, worker: usize, cursor: &mut usize) -
     thread.running = true;
     thread.held_for = None;
     RUNNING_KTHREAD[worker].store(thread.block.kthread, Ordering::Relaxed);
+    RUNNING_THREAD_ID[worker].store(thread.block.id, Ordering::Relaxed);
     QUANTUM_BEGAN[worker].store(self::now(), Ordering::Relaxed);
     // A spinning thread waits out its backoff here (events cut it short): on the console it
     // would spin on a hardware thread of its own; here it would take the worker's host core
@@ -967,7 +997,11 @@ fn run_quantum(
         // guest code and no way back into it through the run loop for each
         let (ran, exit) = if CALLS_AT_SC.with(|on| *on) {
             let mut hook = |state: &mut ThreadState, view: &mut GuestMemory, site: u32| {
-                call_at_sc(run, ring, counts, index, state, view, site)
+                let after = call_at_sc(run, ring, counts, index, state, view, site);
+                // Back in guest code (a kernel call left the worker "in a kernel call": its
+                // profile samples put the guest code that followed on the call)
+                doing(worker, RUNNING_GUEST_CODE);
+                after
             };
             cpu.run_with_calls(&mut state, view, budget - steps, Some(&mut hook))
         } else {
@@ -997,10 +1031,12 @@ fn run_quantum(
         match handle_exit(
             run, worker, view, ring, counts, index, &mut state, exit, &mut steps,
         ) {
-            AfterExit::Continue => {}
+            AfterExit::Continue => doing(worker, RUNNING_GUEST_CODE),
             // Yields and spin lock retries at DPC level go on too (waits at DPC level do not
             // occur: NT forbids them)
-            AfterExit::End if steps < RAISED_IRQL_LIMIT && raised_irql(&state, view) => {}
+            AfterExit::End if steps < RAISED_IRQL_LIMIT && raised_irql(&state, view) => {
+                doing(worker, RUNNING_GUEST_CODE)
+            }
             AfterExit::End | AfterExit::Blocked => {
                 yielded = true;
                 break;
@@ -1088,6 +1124,7 @@ fn handle_exit(
     }
     if let Exit::SystemCall { .. } = exit {
         let site = state.pc.wrapping_sub(4);
+        CALL_SITE[worker].store(site, Ordering::Relaxed);
         let arguments = [
             state.gpr[3] as u32,
             state.gpr[4] as u32,
@@ -1423,8 +1460,10 @@ fn finish<'s, 'a>(run: &Run<'s, 'a>, index: usize, quantum: Quantum) -> Held<'s,
     let (id, pc) = (thread.block.id, quantum.state.pc);
     thread.state = quantum.state;
     thread.running = false;
+    thread.take_satisfied_wait();
     if let Some(worker) = WORKER_ID.get() {
         RUNNING_KTHREAD[worker].store(0, Ordering::Relaxed);
+        RUNNING_THREAD_ID[worker].store(0, Ordering::Relaxed);
         QUANTUM_BEGAN[worker].store(0, Ordering::Relaxed);
     }
     // A wait that began in this quantum may already be satisfied (signals while the registers
@@ -1472,11 +1511,18 @@ fn finish<'s, 'a>(run: &Run<'s, 'a>, index: usize, quantum: Quantum) -> Held<'s,
         }
     }
     // A yield after (almost) no work, or full quanta ending in the same loop: spinning
-    let polling = quantum.steps >= WORKER_QUANTUM && thread.note_quantum_end(pc);
+    // (and that loop stores no results: a computing loop ends its quanta in one place too)
+    let polling = quantum.steps >= WORKER_QUANTUM
+        && thread.note_quantum_end(pc)
+        && !crate::kernel::spin_loops::loop_stores(&mut system.memory, pc);
+    let thread = &mut system.kernel.scheduler.threads[index];
     // (a fast yield only reaches here after `YIELDS_PER_TURN` of them: the turn's steps are that
     // many spins, not work)
     let idle_steps = IDLE_TURN_INSTRUCTIONS * YIELDS_PER_TURN as u64;
     let spinning = quantum.yielded && quantum.steps <= idle_steps || polling;
+    if wakes_spinners(spinning, thread.backoff_until) {
+        run.wake.notify_backoff();
+    }
     thread.backoff_until = if spinning {
         now + SPIN_BACKOFF_TICKS
     } else {
@@ -1513,6 +1559,37 @@ fn finish<'s, 'a>(run: &Run<'s, 'a>, index: usize, quantum: Quantum) -> Held<'s,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn work_and_the_first_spin_after_it_wake_spinners_but_spinning_on_does_not() {
+        // A quantum that did work
+        assert!(wakes_spinners(false, 0));
+        assert!(wakes_spinners(false, SPIN_BACKOFF_TICKS));
+        // The first spin after work: the work just finished
+        assert!(wakes_spinners(true, 0));
+        // Spinning on: nothing new
+        assert!(!wakes_spinners(true, SPIN_BACKOFF_TICKS));
+    }
+
+    #[test]
+    fn a_worker_in_backoff_wakes_on_notify_backoff_before_its_timeout() {
+        let wake = std::sync::Arc::new(Wake::default());
+        let sleeper = {
+            let wake = wake.clone();
+            std::thread::spawn(move || {
+                let seen = wake.seen(0);
+                let began = std::time::Instant::now();
+                wake.wait_after(0, seen, Duration::from_secs(10), SleepKind::Backoff);
+                began.elapsed()
+            })
+        };
+        // Until it sleeps
+        while *wake.workers[0].sleeping() != SleepKind::Backoff {
+            std::thread::yield_now();
+        }
+        wake.notify_backoff();
+        assert!(sleeper.join().unwrap() < Duration::from_secs(5));
+    }
 
     #[test]
     fn worker_times_merge_once_without_sharing_a_cache_line() {

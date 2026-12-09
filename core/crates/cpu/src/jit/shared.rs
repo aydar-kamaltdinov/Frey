@@ -33,9 +33,9 @@ use super::arm64;
 use super::exec_memory::{self, ExecMemory, PATH_ALIGNMENT, RING_PARTS};
 use super::translate;
 use super::{
-    fallback, interpreted_mode, jit_range, lookup_slot, place_split, read_memory, split_bytes,
-    write_memory, BlockFunction, BlockMap, CallAnswer, CallHook, Context, JitStatistics, Lookup,
-    EMPTY_PC, LOOKUP_ENTRIES, PAGE_COUNT, PAGE_SHIFT, SLOTS,
+    fallback, interpret_for_mode, interpreted_mode, jit_range, lookup_slot, place_split,
+    read_memory, split_bytes, write_memory, BlockFunction, BlockMap, CallAnswer, CallHook, Context,
+    JitStatistics, Lookup, EMPTY_PC, LOOKUP_ENTRIES, PAGE_COUNT, PAGE_SHIFT, SLOTS,
 };
 use crate::fastmem::FaultSites;
 use crate::interpreter::{Exit, InstructionDispatch, Interpreter};
@@ -921,8 +921,11 @@ impl<M: Memory + Send + 'static> SharedJitWorker<M> {
         calls: Option<&mut CallHook<'_, M>>,
     ) -> (u64, Option<Exit>) {
         crate::state::note_running_thread(state);
-        if !self.cache.enabled() || interpreted_mode(state) {
+        if !self.cache.enabled() {
             return self.interpreter.run(state, memory, budget);
+        }
+        if interpreted_mode(state) {
+            return interpret_for_mode(&mut self.interpreter, state, memory, budget);
         }
         self.enter_code();
         let result = self.run_compiled(state, memory, budget, calls);
@@ -1000,7 +1003,8 @@ impl<M: Memory + Send + 'static> SharedJitWorker<M> {
                 return (steps, None);
             }
             if interpreted_mode(state) {
-                let (_, exit) = self.interpreter.run(state, memory, budget - steps);
+                let (_, exit) =
+                    interpret_for_mode(&mut self.interpreter, state, memory, budget - steps);
                 return (state.retired_instructions - start, exit);
             }
 

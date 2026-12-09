@@ -182,6 +182,14 @@ pub fn stp(a: Reg, b: Reg, offset: i32) -> u32 {
 pub fn ldp(a: Reg, b: Reg, offset: i32) -> u32 {
     0xA940_0000 | ((((offset / 8) as u32) & 0x7f) << 15) | (b << 10) | (SP << 5) | a
 }
+/// STP Da, Db, [SP, #offset] (signed offset, multiple of 8)
+pub fn stp_double(a: Reg, b: Reg, offset: i32) -> u32 {
+    0x6D00_0000 | ((((offset / 8) as u32) & 0x7f) << 15) | (b << 10) | (SP << 5) | a
+}
+/// LDP Da, Db, [SP, #offset]
+pub fn ldp_double(a: Reg, b: Reg, offset: i32) -> u32 {
+    0x6D40_0000 | ((((offset / 8) as u32) & 0x7f) << 15) | (b << 10) | (SP << 5) | a
+}
 /// LDP Xa, Xb, [Xbase, #offset] (signed offset, multiple of 8)
 pub fn ldp_from(a: Reg, b: Reg, base: Reg, offset: i32) -> u32 {
     0xA940_0000 | ((((offset / 8) as u32) & 0x7f) << 15) | (b << 10) | (base << 5) | a
@@ -442,6 +450,10 @@ pub fn ret() -> u32 {
 pub fn lslv(d: Reg, n: Reg, m: Reg) -> u32 {
     0x9AC0_2000 | (m << 16) | (n << 5) | d
 }
+/// RORV Xd, Xn, Xm: rotated right by Xm modulo 64
+pub fn rorv(d: Reg, n: Reg, m: Reg) -> u32 {
+    0x9AC0_2C00 | (m << 16) | (n << 5) | d
+}
 pub fn lsrv(d: Reg, n: Reg, m: Reg) -> u32 {
     0x9AC0_2400 | (m << 16) | (n << 5) | d
 }
@@ -568,6 +580,8 @@ pub mod simd {
     pub const FMLA: u32 = 0x4E20_CC00;
     pub const FCMGE: u32 = 0x6E20_E400;
     pub const FCMGT: u32 = 0x6EA0_E400;
+    /// FACGT Vd.4S: |n| > |m| per lane (absolute compare)
+    pub const FACGT: u32 = 0x6EA0_EC00;
     pub const CMHI: u32 = 0x6E20_3400;
     pub const FCMEQ: u32 = 0x4E20_E400;
     /// FMAX / FMIN (4S): NaNs propagate as FADD's, +0 above -0
@@ -576,6 +590,29 @@ pub mod simd {
     /// Integer lane compares (with a lane size): equal, signed greater
     pub const CMEQ: u32 = 0x6E20_8C00;
     pub const CMGT: u32 = 0x4E20_3400;
+    /// Single-precision lanes (size 0): divide, square root, negate
+    pub const FDIV: u32 = 0x6E20_FC00;
+    pub const FSQRT: u32 = 0x6EA1_F800;
+    pub const FNEG: u32 = 0x6EA0_F800;
+    /// Round to an integral value: to nearest (ties to even), toward minus infinity, toward
+    /// zero, toward plus infinity
+    pub const FRINTN: u32 = 0x4E21_8800;
+    pub const FRINTM: u32 = 0x4E21_9800;
+    pub const FRINTZ: u32 = 0x4EA1_9800;
+    pub const FRINTP: u32 = 0x4EA1_8800;
+}
+
+/// SSHR Vd.4S, Vn.4S, #shift (1-32): words shifted right, filling with the sign
+pub fn sshr_words(d: Reg, n: Reg, shift: u32) -> u32 {
+    /// immh:immb of 32-bit lanes: 64 - shift
+    const WORD_LANES: u32 = 64;
+    debug_assert!((1..=32).contains(&shift));
+    0x4F00_0400 | ((WORD_LANES - shift) << 16) | (n << 5) | d
+}
+
+/// FMOV Vd.4S, #1.0
+pub fn one_single_lanes(d: Reg) -> u32 {
+    0x4F03_F600 | d
 }
 
 /// TBL Vd.16B, {Vn.16B}, Vm.16B (out-of-range indices give 0)
@@ -686,6 +723,16 @@ pub fn umaxv_bytes(d: Reg, n: Reg) -> u32 {
     0x6E30_A800 | (n << 5) | d
 }
 
+/// FMAXV Sd, Vn.4S: the largest lane, NaN when any lane is one
+pub fn fmaxv_single(d: Reg, n: Reg) -> u32 {
+    0x6E30_F800 | (n << 5) | d
+}
+
+/// FCMP Sn, Sm (unordered, V set, when either is NaN)
+pub fn fcmp_single(n: Reg, m: Reg) -> u32 {
+    0x1E20_2000 | (m << 16) | (n << 5)
+}
+
 /// UMINV Bd, Vn.16B
 pub fn uminv_bytes(d: Reg, n: Reg) -> u32 {
     0x6E31_A800 | (n << 5) | d
@@ -694,6 +741,30 @@ pub fn uminv_bytes(d: Reg, n: Reg) -> u32 {
 /// FMOV Wd, Sn
 pub fn fmov_to_general(d: Reg, n: Reg) -> u32 {
     0x1E26_0000 | (n << 5) | d
+}
+
+/// MRS Xt, FPCR
+pub fn mrs_fpcr(t: Reg) -> u32 {
+    0xD53B_4400 | t
+}
+
+/// MSR FPCR, Xt (a serializing write: ~30 ns on the phone, even of the same value)
+pub fn msr_fpcr(t: Reg) -> u32 {
+    0xD51B_4400 | t
+}
+
+/// FPCR.FZ: flush-to-zero of single and double precision denormal inputs and outputs (output
+/// underflow detected before rounding)
+pub const FPCR_FLUSH_TO_ZERO_BIT: u32 = 24;
+
+/// TBZ / TBNZ (`nonzero`) Rt, #bit, by `offset` instructions
+pub fn test_bit_branch(nonzero: bool, t: Reg, bit: u32, offset: i32) -> u32 {
+    0x3600_0000
+        | ((bit >> 5) << 31)
+        | ((nonzero as u32) << 24)
+        | ((bit & 31) << 19)
+        | (((offset as u32) & 0x3fff) << 5)
+        | t
 }
 
 /// B by `offset` instructions
@@ -1509,6 +1580,22 @@ mod system_assembler {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod fpcr_tests {
+    use super::*;
+
+    /// Words from clang's assembler (`mrs x16, fpcr`, `msr fpcr, x16`, `tbz w16, #24, .+16`,
+    /// `tbnz w16, #16, .+12`, `tbnz x16, #24, .+20`)
+    #[test]
+    fn fpcr_access_and_bit_tests_encode_as_the_assembler_does() {
+        assert_eq!(mrs_fpcr(16), 0xD53B_4410);
+        assert_eq!(msr_fpcr(16), 0xD51B_4410);
+        assert_eq!(test_bit_branch(false, 16, 24, 4), 0x36C0_0090);
+        assert_eq!(test_bit_branch(true, 16, 16, 3), 0x3780_0070);
+        assert_eq!(test_bit_branch(true, 16, 24, 5), 0x37C0_00B0);
     }
 }
 

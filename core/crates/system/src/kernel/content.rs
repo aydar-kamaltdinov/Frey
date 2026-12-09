@@ -286,9 +286,40 @@ pub struct Content {
     pub enumerations: BTreeMap<u32, (Vec<(u32, String, Vec<u16>)>, u32)>,
     /// The title's DLC packages (`kernel::dlc`), read-only
     pub dlc: Vec<Dlc>,
+    /// Package thumbnails the title set (XamContentSetThumbnail) by owner and lowercase file
+    /// name, for the run only: the host storage keeps no pictures
+    pub thumbnails: BTreeMap<(u64, String), Vec<u8>>,
+}
+
+/// The packages a title made, handed to the executable it starts in its place
+/// (XamLoaderLaunchTitle): the console keeps them on its hard drive, and without host storage
+/// they live only in the run. Far Cry 4's installer copies its data into a package the game
+/// then looks for
+pub struct KeptPackages {
+    title: u32,
+    packages: BTreeMap<PackageKey, Package>,
 }
 
 impl Content {
+    /// The packages to hand to the next executable (`adopt`)
+    pub fn keep(&mut self) -> KeptPackages {
+        KeptPackages {
+            title: self.title,
+            packages: std::mem::take(&mut self.packages),
+        }
+    }
+
+    /// Takes the packages an executable of the same title made (`keep`); another title's are
+    /// not its own and are dropped
+    pub fn adopt(&mut self, kept: KeptPackages) {
+        if kept.title != self.title {
+            return;
+        }
+        for (key, package) in kept.packages {
+            self.packages.entry(key).or_insert(package);
+        }
+    }
+
     /// Loads `owner`'s stored packages the first time they are asked for
     fn load(&mut self, owner: u64) {
         if !self.loaded.insert(owner) {

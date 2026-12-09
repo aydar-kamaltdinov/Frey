@@ -38,6 +38,7 @@ fn timestamp_intervals_complete_after_existing_fences_and_slot_reuse() {
         pitch: WIDTH,
         format: 0,
         samples: 1,
+        msaa: 0,
     };
     let rect = vk::Rect2D {
         offset: vk::Offset2D::default(),

@@ -122,7 +122,6 @@ impl VulkanRenderer {
         if let Some(error) = self.rec.error() {
             return Err(error);
         }
-        self.flush_depth_as_color()?;
         self.flush_clears(None)?;
         self.flush_depth_clears(None)?;
         self.end_pass(PassEnd::Submission);

@@ -10,6 +10,13 @@
 //! (`frey_cpu::fastmem`) generated code does not read them: a flagged page is read-only in
 //! every view of it instead, and a store there faults into the same slow path.
 //!
+//! A page has four views (three physical windows and its virtual address) and a title
+//! writes it through one. Only views stores came through are made writable
+//! (`store_faulted`), and only those are made read-only again when the page is flagged
+//! (`open_views`): a page with no flags may have read-only views, a flagged one has no
+//! writable view. Changing all four each way was 7 calls a caught store, 4.84 us each
+//! (Fable II's level on the phone: 627 708 calls, 3.0 s of a 225 s run).
+//!
 //! A write to a GPU resource page clears its PAGE_GPU after counting (the ranges made from it
 //! are dirty until each is copied again, which watches it again): later writes need no slow path.
 
@@ -34,6 +41,34 @@ pub const PAGE_DEBUG: u8 = 1 << 3;
 /// Stores to decoded code named in the log (each drops all compiled code; more are only counted)
 const CODE_CHANGES_LOGGED: u64 = 100;
 
+/// What a watched page holds, by the last watch that protected it: the report counts
+/// watches and caught stores apart for each
+const HOLDS: [&str; 4] = ["vertices", "indices", "textures", "other"];
+const HOLDS_VERTICES: usize = 0;
+const HOLDS_INDICES: usize = 1;
+const HOLDS_TEXTURES: usize = 2;
+const HOLDS_OTHER: usize = 3;
+
+/// Per kind of `HOLDS`
+#[derive(Default)]
+struct KindCosts {
+    /// Watches that changed protection, the pages they protected, their time
+    protecting_watches: AtomicU64,
+    pages_protected: AtomicU64,
+    protect_nanos: AtomicU64,
+    /// Stores caught on watched pages and their time
+    stores: AtomicU64,
+    store_nanos: AtomicU64,
+}
+
+const NO_KIND_COSTS: KindCosts = KindCosts {
+    protecting_watches: AtomicU64::new(0),
+    pages_protected: AtomicU64::new(0),
+    protect_nanos: AtomicU64::new(0),
+    stores: AtomicU64::new(0),
+    store_nanos: AtomicU64::new(0),
+};
+
 /// What watching pages cost (report). A watch makes a page read-only in every view and the
 /// title's next store there faults and makes it writable again: memory a title rewrites
 /// every frame pays both, each under the views lock and the host's address-space lock
@@ -56,6 +91,21 @@ struct WatchCosts {
     texture_pages_released: AtomicU64,
     /// Per physical page: times it was protected
     by_page: std::sync::OnceLock<Box<[AtomicU32]>>,
+    /// The same counts by what the pages hold (`HOLDS`)
+    by_kind: [KindCosts; HOLDS.len()],
+    /// Calls that changed the protection of one view of a run of pages, and their time
+    protect_calls: AtomicU64,
+    protect_call_nanos: AtomicU64,
+    /// Times the views lock was taken to change protection, and the time waited for it
+    view_locks: AtomicU64,
+    view_lock_wait_nanos: AtomicU64,
+    /// Stores of generated code that faulted on a read-only view, and their time from the
+    /// fault handler's entry to the end of the slow path's bookkeeping; the kernel's way to
+    /// the handler before and back after is in neither
+    faulted_stores: AtomicU64,
+    faulted_store_nanos: AtomicU64,
+    /// Of them: those whose view was made writable
+    views_opened: AtomicU64,
 }
 
 static WATCH_COSTS: WatchCosts = WatchCosts {
@@ -70,6 +120,14 @@ static WATCH_COSTS: WatchCosts = WatchCosts {
     textures_released: AtomicU64::new(0),
     texture_pages_released: AtomicU64::new(0),
     by_page: std::sync::OnceLock::new(),
+    by_kind: [NO_KIND_COSTS; HOLDS.len()],
+    protect_calls: AtomicU64::new(0),
+    protect_call_nanos: AtomicU64::new(0),
+    view_locks: AtomicU64::new(0),
+    view_lock_wait_nanos: AtomicU64::new(0),
+    faulted_stores: AtomicU64::new(0),
+    faulted_store_nanos: AtomicU64::new(0),
+    views_opened: AtomicU64::new(0),
 };
 
 /// Protections of one page from which it counts as protected again and again, in three steps
@@ -117,7 +175,43 @@ pub fn watch_costs_report() -> String {
         load(&c.stores),
         load(&c.store_nanos) as f64 / 1e6,
         each(load(&c.store_nanos), load(&c.stores)),
+    ) + &format!(
+        "\n  page watches by what the pages hold (watches that changed protection, pages, ms / stores caught, ms): {}",
+        HOLDS
+            .iter()
+            .zip(&c.by_kind)
+            .map(|(holds, kind)| format!(
+                "{holds} {}, {}, {:.1} / {}, {:.1}",
+                load(&kind.protecting_watches),
+                load(&kind.pages_protected),
+                load(&kind.protect_nanos) as f64 / 1e6,
+                load(&kind.stores),
+                load(&kind.store_nanos) as f64 / 1e6,
+            ))
+            .collect::<Vec<_>>()
+            .join("; ")
+    ) + &format!(
+        "\n  page watch parts: {} protection calls in {:.1} ms ({:.2} us each); the views lock taken {} times, waited for {:.1} ms; stores that faulted on a read-only view: {} in {:.1} ms from the handler's entry to the end of the slow path ({:.1} us each; the kernel's way to the handler and back is not in it), {} of them opened the view",
+        load(&c.protect_calls),
+        load(&c.protect_call_nanos) as f64 / 1e6,
+        each(load(&c.protect_call_nanos), load(&c.protect_calls)),
+        load(&c.view_locks),
+        load(&c.view_lock_wait_nanos) as f64 / 1e6,
+        load(&c.faulted_stores),
+        load(&c.faulted_store_nanos) as f64 / 1e6,
+        each(load(&c.faulted_store_nanos), load(&c.faulted_stores)),
+        load(&c.views_opened),
     )
+}
+
+/// One protection change of one view, counted and timed (`WatchCosts::protect_calls`)
+fn change_protection(fastmem: &Fastmem, address: u32, bytes: usize, writable: bool) {
+    let began = std::time::Instant::now();
+    fastmem.protect(address, bytes, writable);
+    WATCH_COSTS.protect_calls.fetch_add(1, Ordering::Relaxed);
+    WATCH_COSTS
+        .protect_call_nanos
+        .fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
 /// A texture's pages `first..=last` as one word of `PageState::texture_ranges` (never 0)
@@ -143,6 +237,8 @@ pub struct PageState {
     /// to such pages change (`texture_epoch`)
     texture_pages: Box<[AtomicBool]>,
     texture_epoch: AtomicU64,
+    /// Per physical page: what the last watch that protected it holds there (`HOLDS`)
+    holds: Box<[AtomicU8]>,
     /// Per physical page watched for a texture: the pages of that texture's range
     /// (`texture_range_word`; 0: none). A store to one releases them all (`release_texture`)
     texture_ranges: Box<[AtomicU64]>,
@@ -161,10 +257,57 @@ pub struct PageState {
     /// Per physical page: the virtual page showing it + 1 (0: none; the physical windows
     /// show every page). Changed and read under `views`
     virtual_page: Box<[AtomicU32]>,
+    /// Per physical page: its writable views, a bit of `VIEWS` each (fastmem). Changed
+    /// under `views`
+    open_views: Box<[AtomicU8]>,
     /// Flag changes that change protection and the mappings, one at a time (fastmem): a
-    /// page's protection always follows its flags
+    /// flagged page never has a writable view
     views: std::sync::Mutex<()>,
 }
+
+/// FREY_TRACE_PAGE=<physical page, hex>: every event of that page goes to the log (watches,
+/// stores caught, views opened and closed, dirty checks), with the time and the thread
+fn traced_page() -> Option<usize> {
+    static PAGE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *PAGE.get_or_init(|| {
+        let text = std::env::var("FREY_TRACE_PAGE").ok()?;
+        usize::from_str_radix(text.trim_start_matches("0x"), 16).ok()
+    })
+}
+
+/// Logs an event of the traced page (`traced_page`) when `pages` holds it
+fn trace_page(pages: impl IntoIterator<Item = usize>, event: impl FnOnce() -> String) {
+    let Some(traced) = traced_page() else { return };
+    if pages.into_iter().any(|page| page == traced) {
+        eprintln!(
+            "page {traced:05X} at {:.3} ms on {}: {}",
+            frey_cpu::fastmem::monotonic_nanos() as f64 / 1e6,
+            std::thread::current().name().unwrap_or("?"),
+            event()
+        );
+    }
+}
+
+/// View faults one audit names (`PageState::audit_views`)
+const AUDIT_FAULTS_NAMED: usize = 12;
+
+thread_local! {
+    /// FREY_AUDIT_VIEWS=n: every n-th watch that changes protection audits the views
+    /// (`PageState::audit_views`) and logs what it finds
+    static AUDIT_VIEWS_EVERY: Option<u64> = std::env::var("FREY_AUDIT_VIEWS")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .filter(|&every| every > 0);
+}
+
+/// A page's views as bits of `PageState::open_views`: the three physical windows, which
+/// show every page from the start, and its virtual address
+const VIEW_64K: u8 = 1 << 0;
+const VIEW_16M: u8 = 1 << 1;
+const VIEW_4K: u8 = 1 << 2;
+const VIEW_VIRTUAL: u8 = 1 << 3;
+const VIEWS: [u8; 4] = [VIEW_64K, VIEW_16M, VIEW_4K, VIEW_VIRTUAL];
+const PHYSICAL_VIEWS: u8 = VIEW_64K | VIEW_16M | VIEW_4K;
 
 impl Default for PageState {
     fn default() -> Self {
@@ -182,6 +325,9 @@ impl PageState {
         let state = Self {
             fastmem,
             virtual_page: (0..virtual_count).map(|_| AtomicU32::new(0)).collect(),
+            open_views: (0..PHYSICAL_PAGE_COUNT)
+                .map(|_| AtomicU8::new(PHYSICAL_VIEWS))
+                .collect(),
             views: Default::default(),
             flags: (0..PHYSICAL_PAGE_COUNT).map(|_| AtomicU8::new(0)).collect(),
             gpu_versions: (0..PHYSICAL_PAGE_COUNT)
@@ -192,6 +338,9 @@ impl PageState {
                 .map(|_| AtomicBool::new(false))
                 .collect(),
             texture_epoch: AtomicU64::new(0),
+            holds: (0..PHYSICAL_PAGE_COUNT)
+                .map(|_| AtomicU8::new(HOLDS_OTHER as u8))
+                .collect(),
             texture_ranges: (0..PHYSICAL_PAGE_COUNT)
                 .map(|_| AtomicU64::new(0))
                 .collect(),
@@ -230,9 +379,18 @@ impl PageState {
     }
 
     fn lock_views(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
-        self.fastmem
-            .as_ref()
-            .map(|_| self.views.lock().unwrap_or_else(|p| p.into_inner()))
+        self.fastmem.as_ref().map(|_| self.lock_views_counted())
+    }
+
+    /// The views lock, the wait for it counted (`WatchCosts::view_locks`)
+    fn lock_views_counted(&self) -> std::sync::MutexGuard<'_, ()> {
+        let began = std::time::Instant::now();
+        let views = self.views.lock().unwrap_or_else(|p| p.into_inner());
+        WATCH_COSTS.view_locks.fetch_add(1, Ordering::Relaxed);
+        WATCH_COSTS
+            .view_lock_wait_nanos
+            .fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        views
     }
 
     /// Sets flag bits of a page; a page flagged now becomes read-only (fastmem).
@@ -240,19 +398,15 @@ impl PageState {
         let _views = self.lock_views();
         let old = self.flags[page].fetch_or(bits, Ordering::AcqRel);
         if old == 0 {
-            self.protect(page, false);
+            self.close_views(&[page]);
         }
         old
     }
 
-    /// Clears flag bits of a page; a page with no flags left becomes writable (fastmem).
+    /// Clears flag bits of a page. Its views stay read-only: each is made writable by the
+    /// first store that comes through it (`store_faulted`)
     fn clear_flags(&self, page: usize, bits: u8) -> u8 {
-        let _views = self.lock_views();
-        let old = self.flags[page].fetch_and(!bits, Ordering::AcqRel);
-        if old != 0 && old & !bits == 0 {
-            self.protect(page, true);
-        }
-        old
+        self.flags[page].fetch_and(!bits, Ordering::AcqRel)
     }
 
     /// Read-only, in every view, the pages of `pages` (in ascending order) that had no flags
@@ -266,7 +420,7 @@ impl PageState {
             }
             return;
         };
-        let _views = self.views.lock().unwrap_or_else(|p| p.into_inner());
+        let _views = self.lock_views_counted();
         let mut stack = [0usize; 64];
         let mut stack_len = 0usize;
         let mut overflow: Option<Vec<usize>> = None;
@@ -292,74 +446,247 @@ impl PageState {
         if newly.is_empty() {
             return;
         }
-        Self::protect_pages(fastmem, &self.virtual_page, newly, false);
+        let _ = fastmem;
+        self.close_views(newly);
+        if let Some(every) = AUDIT_VIEWS_EVERY.with(|every| *every) {
+            let watches = WATCH_COSTS.protecting_watches.load(Ordering::Relaxed);
+            if watches % every == 0 {
+                if let Some(found) = self.audit_views() {
+                    eprintln!("{found} (after {watches} watches)");
+                }
+            }
+        }
     }
 
-    /// Protection of every view of the physical pages `pages` (ascending; with `views`
-    /// held): consecutive pages with one mprotect per view
-    fn protect_pages(
-        fastmem: &Fastmem,
-        virtual_page: &[AtomicU32],
-        pages: &[usize],
-        writable: bool,
-    ) {
+    /// Where view `view` (one of `VIEWS`) shows physical page `page`
+    fn view_address(&self, page: usize, view: u8) -> Option<u32> {
+        let physical = (page << PAGE_SHIFT) as u32;
+        match view {
+            VIEW_64K => Some(PHYSICAL_64K_BASE | physical),
+            VIEW_16M => Some(PHYSICAL_16M_BASE | physical),
+            VIEW_4K => Some(physical_to_window(physical, PHYSICAL_4K_BASE)),
+            _ => self
+                .virtual_page
+                .get(page)?
+                .load(Ordering::Relaxed)
+                .checked_sub(1)
+                .map(|virtual_page| virtual_page << PAGE_SHIFT),
+        }
+    }
+
+    /// Makes read-only the writable views of `pages` (ascending; with `views` held):
+    /// consecutive addresses of one view with one call
+    fn close_views(&self, pages: &[usize]) {
+        let Some(fastmem) = &self.fastmem else { return };
+        self.closed_runs(pages, |address, bytes| {
+            change_protection(fastmem, address, bytes, false)
+        });
+    }
+
+    /// The runs (address, bytes) of writable views of `pages` (ascending), each view's bit
+    /// cleared: what `close_views` makes read-only
+    fn closed_runs(&self, pages: &[usize], mut close: impl FnMut(u32, usize)) {
         let size = PAGE_SIZE as usize;
-        let views: [&dyn Fn(usize) -> Option<u32>; 4] = [
-            &|page| Some(PHYSICAL_64K_BASE | ((page << PAGE_SHIFT) as u32)),
-            &|page| Some(PHYSICAL_16M_BASE | ((page << PAGE_SHIFT) as u32)),
-            &|page| {
-                Some(physical_to_window(
-                    (page << PAGE_SHIFT) as u32,
-                    PHYSICAL_4K_BASE,
-                ))
-            },
-            &|page| {
-                virtual_page[page]
-                    .load(Ordering::Relaxed)
-                    .checked_sub(1)
-                    .map(|virtual_page| (virtual_page << PAGE_SHIFT) as u32)
-            },
-        ];
-        for view in views {
+        for view in VIEWS {
             // (start, bytes) of the current run of consecutive addresses
             let mut run: Option<(u32, usize)> = None;
             for &page in pages {
-                let Some(address) = view(page) else { continue };
+                if self.open_views[page].fetch_and(!view, Ordering::Relaxed) & view == 0 {
+                    continue;
+                }
+                let Some(address) = self.view_address(page, view) else {
+                    continue;
+                };
+                trace_page([page], || {
+                    format!("view {view:#06b} at {address:08X} closed")
+                });
                 run = match run {
                     Some((start, bytes)) if start as usize + bytes == address as usize => {
                         Some((start, bytes + size))
                     }
                     Some((start, bytes)) => {
-                        fastmem.protect(start, bytes, writable);
+                        close(start, bytes);
                         Some((address, size))
                     }
                     None => Some((address, size)),
                 };
             }
             if let Some((start, bytes)) = run {
-                fastmem.protect(start, bytes, writable);
+                close(start, bytes);
             }
         }
     }
 
-    /// Protection of every view of physical page `page` (with `views` held)
-    fn protect(&self, page: usize, writable: bool) {
-        let Some(fastmem) = &self.fastmem else { return };
-        let physical = (page << PAGE_SHIFT) as u32;
+    /// The view of physical page `page` that shows guest address `address`
+    fn view_of(&self, page: usize, address: u32) -> Option<u8> {
+        VIEWS.into_iter().find(|&view| {
+            self.view_address(page, view)
+                .is_some_and(|shown| shown >> PAGE_SHIFT == address >> PAGE_SHIFT)
+        })
+    }
+
+    /// The runs (address, bytes) to make writable after a store through guest address
+    /// `address` to physical page `page` faulted (with `views` held): the view showing that
+    /// address, of the page and, when the page is a texture's, of that texture's other
+    /// pages (released together, `release_texture`: the title goes on to write them all);
+    /// only pages with no flags whose view is read-only. Their bits are set
+    fn opened_runs(&self, page: usize, address: u32, mut open: impl FnMut(u32, usize)) {
+        let Some(view) = self.view_of(page, address) else {
+            return;
+        };
+        let pages = texture_range_pages(self.texture_ranges[page].load(Ordering::Acquire))
+            .filter(|pages| pages.contains(&page))
+            .unwrap_or(page..=page);
         let size = PAGE_SIZE as usize;
-        fastmem.protect(PHYSICAL_64K_BASE | physical, size, writable);
-        fastmem.protect(PHYSICAL_16M_BASE | physical, size, writable);
-        fastmem.protect(
-            physical_to_window(physical, PHYSICAL_4K_BASE),
-            size,
-            writable,
-        );
-        if let Some(virtual_page) = self.virtual_page[page]
-            .load(Ordering::Relaxed)
-            .checked_sub(1)
-        {
-            fastmem.protect(virtual_page << PAGE_SHIFT, size, writable);
+        let mut run: Option<(u32, usize)> = None;
+        for page in pages {
+            if self.flags[page].load(Ordering::Acquire) != 0 {
+                continue;
+            }
+            let Some(shown) = self.view_address(page, view) else {
+                continue;
+            };
+            if self.open_views[page].fetch_or(view, Ordering::Relaxed) & view != 0 {
+                continue;
+            }
+            trace_page([page], || format!("view {view:#06b} at {shown:08X} opened"));
+            run = match run {
+                Some((start, bytes)) if start as usize + bytes == shown as usize => {
+                    Some((start, bytes + size))
+                }
+                Some((start, bytes)) => {
+                    open(start, bytes);
+                    Some((shown, size))
+                }
+                None => Some((shown, size)),
+            };
         }
+        if let Some((start, bytes)) = run {
+            open(start, bytes);
+        }
+    }
+
+    /// A page's state for the trace: flags, open views, version, whether a texture's
+    fn page_state_text(&self, page: usize) -> String {
+        format!(
+            "flags {:#04b}, open views {:#06b}, version {}, a texture's: {}, texture epoch {}",
+            self.flags(page),
+            self.open_views[page].load(Ordering::Relaxed),
+            self.gpu_versions[page].load(Ordering::Relaxed),
+            self.texture_pages[page].load(Ordering::Relaxed),
+            self.texture_epoch.load(Ordering::Relaxed)
+        )
+    }
+
+    /// Checks every page's views against the host's own list of mappings (FREY_AUDIT_VIEWS):
+    /// a flagged page must have no writable view (a store there would go unseen), and
+    /// `open_views` must say what the host says. Returns the faults found, at most
+    /// `AUDIT_FAULTS_NAMED` of them named. With `views` held
+    fn audit_views(&self) -> Option<String> {
+        let fastmem = self.fastmem.as_ref()?;
+        let base = fastmem.base() as usize;
+        let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+        // Writable mappings inside the reservation, as guest address ranges (ascending)
+        let mut writable: Vec<(u64, u64)> = Vec::new();
+        for line in maps.lines() {
+            let mut parts = line.split_whitespace();
+            let (Some(range), Some(permissions)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            let Some((start, end)) = range.split_once('-') else {
+                continue;
+            };
+            let (Ok(start), Ok(end)) = (
+                usize::from_str_radix(start, 16),
+                usize::from_str_radix(end, 16),
+            ) else {
+                continue;
+            };
+            if permissions.as_bytes().get(1) == Some(&b'w')
+                && end > base
+                && start < base + (1 << 32)
+            {
+                writable.push((
+                    start.saturating_sub(base) as u64,
+                    (end - base).min(1 << 32) as u64,
+                ));
+            }
+        }
+        let is_writable = |address: u32| {
+            let index = writable.partition_point(|&(_, end)| end <= u64::from(address));
+            writable
+                .get(index)
+                .is_some_and(|&(start, _)| start <= u64::from(address))
+        };
+        let (mut unseen, mut wrong_open, mut wrong_closed, mut flagged) = (0u64, 0u64, 0u64, 0u64);
+        let mut named = Vec::new();
+        for page in 0..self.flags.len() {
+            let flags = self.flags[page].load(Ordering::Acquire);
+            let open = self.open_views[page].load(Ordering::Relaxed);
+            flagged += (flags != 0) as u64;
+            for view in VIEWS {
+                let Some(shown) = self.view_address(page, view) else {
+                    continue;
+                };
+                let really = is_writable(shown);
+                let said = open & view != 0;
+                let fault = if flags != 0 && really {
+                    unseen += 1;
+                    "a flagged page with a writable view"
+                } else if said && !really {
+                    wrong_open += 1;
+                    "said open, read-only"
+                } else if !said && really {
+                    wrong_closed += 1;
+                    "said closed, writable"
+                } else {
+                    continue;
+                };
+                if named.len() < AUDIT_FAULTS_NAMED {
+                    named.push(format!(
+                        "page {page:05X} view {view:#06b} at {shown:08X}: {fault} (flags {flags:#04b}, open views {open:#06b}, holds {}, a texture's: {})",
+                        HOLDS[(self.holds[page].load(Ordering::Relaxed) as usize).min(HOLDS_OTHER)],
+                        self.texture_pages[page].load(Ordering::Relaxed),
+                    ));
+                }
+            }
+        }
+        Some(format!(
+            "views audit: {flagged} flagged pages, {} writable mappings; flagged pages with a writable view {unseen}, views said open but read-only {wrong_open}, said closed but writable {wrong_closed}{}{}",
+            writable.len(),
+            if named.is_empty() { "" } else { "\n  " },
+            named.join("\n  "),
+        ))
+    }
+
+    /// A store of generated code through guest address `address` faulted and its slow path
+    /// has stored to physical page `page` (`Memory::store_faulted`): that view becomes
+    /// writable unless the page is flagged (again), so the next store through it runs free
+    pub fn store_faulted(&self, page: usize, address: u32, entered: u64) {
+        let Some(fastmem) = &self.fastmem else { return };
+        trace_page([page], || {
+            format!(
+                "a store through {address:08X} faulted ({})",
+                self.page_state_text(page)
+            )
+        });
+        let mut opened = false;
+        {
+            let _views = self.lock_views_counted();
+            self.opened_runs(page, address, |shown, bytes| {
+                change_protection(fastmem, shown, bytes, true);
+                opened = true;
+            });
+        }
+        let costs = &WATCH_COSTS;
+        costs.faulted_stores.fetch_add(1, Ordering::Relaxed);
+        costs.faulted_store_nanos.fetch_add(
+            frey_cpu::fastmem::monotonic_nanos().saturating_sub(entered),
+            Ordering::Relaxed,
+        );
+        costs
+            .views_opened
+            .fetch_add(opened as u64, Ordering::Relaxed);
     }
 
     /// Fastmem: shows physical pages `frame..frame + count` at virtual page `page` on (as many
@@ -378,6 +705,9 @@ impl PageState {
             if self.flags(frame + index) != 0 {
                 let address = ((page + index) << PAGE_SHIFT) as u32;
                 fastmem.protect(address, PAGE_SIZE as usize, false);
+                self.open_views[frame + index].fetch_and(!VIEW_VIRTUAL, Ordering::Relaxed);
+            } else {
+                self.open_views[frame + index].fetch_or(VIEW_VIRTUAL, Ordering::Relaxed);
             }
         }
     }
@@ -390,6 +720,7 @@ impl PageState {
         fastmem.unmap((page << PAGE_SHIFT) as u32, count << PAGE_SHIFT);
         for &frame in frames {
             self.virtual_page[frame].store(0, Ordering::Relaxed);
+            self.open_views[frame].fetch_and(!VIEW_VIRTUAL, Ordering::Relaxed);
         }
     }
 
@@ -447,7 +778,7 @@ impl PageState {
         let old = flags.load(Ordering::Relaxed);
         if old & PAGE_CODE == 0 {
             if old == 0 {
-                self.protect(page, false);
+                self.close_views(&[page]);
             }
             flags.fetch_or(PAGE_CODE, Ordering::Release);
             code_pages.push(page as u32);
@@ -511,8 +842,6 @@ impl PageState {
         else {
             return;
         };
-        let _views = self.lock_views();
-        let mut writable = Vec::with_capacity(pages.clone().count());
         let mut released = 0u64;
         for page in pages {
             if !self.texture_pages[page].load(Ordering::Acquire) {
@@ -523,18 +852,13 @@ impl PageState {
             if old & PAGE_GPU == 0 {
                 continue;
             }
-            if old == PAGE_GPU {
-                writable.push(page);
-            }
             self.gpu_versions[page].fetch_add(1, Ordering::AcqRel);
             self.texture_pages[page].store(false, Ordering::Release);
             released += 1;
+            trace_page([page], || "released with its texture".to_string());
         }
         if released == 0 {
             return;
-        }
-        if let Some(fastmem) = &self.fastmem {
-            Self::protect_pages(fastmem, &self.virtual_page, &writable, true);
         }
         WATCH_COSTS
             .textures_released
@@ -563,15 +887,22 @@ impl PageState {
             // after its mark, or marks again after the clear (the range then looks dirty once
             // more than needed, never clean when it is not)
             let began = (flags & PAGE_GPU != 0).then(std::time::Instant::now);
+            trace_page([page], || {
+                format!("a store caught ({})", self.page_state_text(page))
+            });
             if flags & PAGE_GPU != 0 && self.texture_pages[page].load(Ordering::Acquire) {
                 self.release_texture(page);
             }
             let cleared = flags & PAGE_GPU != 0 && self.clear_flags(page, PAGE_GPU) & PAGE_GPU != 0;
             if let Some(began) = began {
+                let nanos = began.elapsed().as_nanos() as u64;
                 WATCH_COSTS.stores.fetch_add(1, Ordering::Relaxed);
-                WATCH_COSTS
-                    .store_nanos
-                    .fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                WATCH_COSTS.store_nanos.fetch_add(nanos, Ordering::Relaxed);
+                let kind = self.holds[page].load(Ordering::Relaxed) as usize;
+                if let Some(of_kind) = WATCH_COSTS.by_kind.get(kind) {
+                    of_kind.stores.fetch_add(1, Ordering::Relaxed);
+                    of_kind.store_nanos.fetch_add(nanos, Ordering::Relaxed);
+                }
             }
             if cleared {
                 self.gpu_versions[page].fetch_add(1, Ordering::AcqRel);
@@ -624,7 +955,7 @@ impl PageState {
             self.texture_ranges[page].store(range, Ordering::Release);
             self.texture_pages[page].store(true, Ordering::Release);
         }
-        self.watch(start, end);
+        self.watch_around(start, end, HOLDS_TEXTURES, || {});
     }
 
     /// The summed versions of the pages of `start..end`: changes with any write to them
@@ -652,6 +983,31 @@ impl PageState {
     /// the range's copy is taken as current. Called before the copy is read, so a write
     /// during or after the read shows up at the next `take_dirty`
     pub fn watch(&self, start: usize, end: usize) {
+        self.watch_around(start, end, HOLDS_OTHER, || {});
+    }
+
+    /// `watch`, the pages counted as holding `holds` in the report
+    pub fn watch_as(&self, start: usize, end: usize, holds: frey_gpu::bus::Watched) {
+        let kind = match holds {
+            frey_gpu::bus::Watched::Vertices => HOLDS_VERTICES,
+            frey_gpu::bus::Watched::Indices => HOLDS_INDICES,
+        };
+        self.watch_around(start, end, kind, || {});
+    }
+
+    /// `watch`, with `meanwhile` run between taking the range's version and watching its
+    /// pages: where a store on another thread may land (tests replay one there).
+    ///
+    /// The version is taken first. A store clears a page's flag before it advances the
+    /// page's version (`written`, `release_texture`), so a flag still set below is cleared
+    /// later and the version moves past the one taken: the range shows up dirty. A flag
+    /// already cleared is set again below. Taken after the flags, a store in between left
+    /// its page unwatched while the version taken already counted it: every later store
+    /// there went unseen (Fable II's video: one of its six planes never uploaded again, every
+    /// second frame of the film came out white)
+    fn watch_around(&self, start: usize, end: usize, kind: usize, meanwhile: impl FnOnce()) {
+        let version = self.range_version(start, end);
+        meanwhile();
         let first_page = start >> PAGE_SHIFT;
         let last_page = (end - 1) >> PAGE_SHIFT;
         // Fast path: avoid heap allocation when every page is already watched (common case)
@@ -679,6 +1035,13 @@ impl PageState {
             Some(pages) => pages,
             None => &stack[..stack_len],
         };
+        trace_page(first_page..=last_page, || {
+            format!(
+                "watched as {} with bytes {start:08X}..{end:08X}, version taken {version}, {} pages newly",
+                HOLDS[kind],
+                newly.len()
+            )
+        });
         if !newly.is_empty() {
             let began = std::time::Instant::now();
             self.set_flags_pages(newly, PAGE_GPU);
@@ -687,7 +1050,14 @@ impl PageState {
             let by_page = costs
                 .by_page
                 .get_or_init(|| (0..self.flags.len()).map(|_| AtomicU32::new(0)).collect());
+            let of_kind = &costs.by_kind[kind];
+            of_kind.protecting_watches.fetch_add(1, Ordering::Relaxed);
+            of_kind
+                .pages_protected
+                .fetch_add(newly.len() as u64, Ordering::Relaxed);
+            of_kind.protect_nanos.fetch_add(nanos, Ordering::Relaxed);
             for &page in newly {
+                self.holds[page].store(kind as u8, Ordering::Relaxed);
                 by_page[page].fetch_add(1, Ordering::Relaxed);
                 if self.texture_pages[page].load(Ordering::Relaxed) {
                     costs
@@ -704,7 +1074,6 @@ impl PageState {
                 .longest_protect_nanos
                 .fetch_max(nanos, Ordering::Relaxed);
         }
-        let version = self.range_version(start, end);
         self.seen
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -716,13 +1085,19 @@ impl PageState {
     pub fn take_dirty(&self, start: usize, end: usize) -> bool {
         let version = self.range_version(start, end);
         let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
-        match seen.get_mut(&(start, end)) {
+        let dirty = match seen.get_mut(&(start, end)) {
             Some(seen) if *seen != version => {
                 *seen = version;
                 true
             }
             _ => false,
-        }
+        };
+        trace_page(start >> PAGE_SHIFT..=(end - 1) >> PAGE_SHIFT, || {
+            format!(
+                "bytes {start:08X}..{end:08X} asked whether written: {dirty} (version {version})"
+            )
+        });
+        dirty
     }
 }
 
@@ -866,6 +1241,13 @@ impl GpuBus for GpuView {
         }
     }
 
+    fn watch_as(&mut self, holds: frey_gpu::bus::Watched, physical: u32, length: u32) {
+        let (start, end) = self.span(super::gpu_address(physical), length.max(1) as usize);
+        if end > start {
+            self.pages.watch_as(start, end, holds);
+        }
+    }
+
     fn take_dirty(&mut self, physical: u32, length: u32) -> bool {
         let (start, end) = self.span(super::gpu_address(physical), length.max(1) as usize);
         end > start && self.pages.take_dirty(start, end)
@@ -887,7 +1269,8 @@ impl GpuBus for GpuView {
     }
 
     fn tracked_range_version(&self, physical: u32, length: u32) -> Option<u32> {
-        self.pages.tracked_range_version(super::gpu_address(physical), length)
+        self.pages
+            .tracked_range_version(super::gpu_address(physical), length)
     }
 
     fn range_version(&self, physical: u32, length: u32) -> Option<u32> {
@@ -997,6 +1380,117 @@ mod epoch_tests {
         });
     }
 
+    /// What copies of guest memory rely on (the renderer's `version_then_watch`): the version
+    /// is read before the watch. A store right after the watch stops the watch, so a version
+    /// read after it never changes again whatever the title stores
+    #[test]
+    fn a_store_right_after_a_watch_shows_only_against_a_version_read_before_it() {
+        let pages = PageState::default();
+        let page = PAGE_SIZE as usize;
+        let (start, end) = (page, 2 * page);
+        let before = pages.range_version(start, end);
+        pages.watch(start, end);
+        pages.touch(start, 4);
+        let after = pages.range_version(start, end);
+        assert_ne!(
+            before, after,
+            "a copy kept at the version read first looks written"
+        );
+        pages.touch(start, 4);
+        pages.touch(start + 8, 4);
+        assert_eq!(
+            pages.range_version(start, end),
+            after,
+            "the page is not watched any more: no later store shows"
+        );
+    }
+
+    /// Views are made read-only only where a store made them writable, and a store opens
+    /// only the view it came through
+    #[test]
+    fn a_page_opens_the_view_a_store_came_through_and_closes_only_open_views() {
+        let pages = PageState::default();
+        let page = 5usize;
+        let physical = (page << PAGE_SHIFT) as u32;
+        let closed = |pages: &PageState, list: &[usize]| {
+            let mut runs = Vec::new();
+            pages.closed_runs(list, |address, bytes| runs.push((address, bytes)));
+            runs
+        };
+        let opened = |pages: &PageState, address: u32| {
+            let mut runs = Vec::new();
+            pages.opened_runs(page, address, |shown, bytes| runs.push((shown, bytes)));
+            runs
+        };
+        let size = PAGE_SIZE as usize;
+        // The physical windows show every page from the start: three views to close
+        assert_eq!(
+            closed(&pages, &[page]),
+            [
+                (PHYSICAL_64K_BASE | physical, size),
+                (PHYSICAL_16M_BASE | physical, size),
+                (physical_to_window(physical, PHYSICAL_4K_BASE), size),
+            ]
+        );
+        // Closed already: watched again without a call
+        assert_eq!(closed(&pages, &[page]), []);
+        // A store through one window opens that view alone, once
+        let through = PHYSICAL_16M_BASE | physical | 0x123;
+        assert_eq!(
+            opened(&pages, through),
+            [(PHYSICAL_16M_BASE | physical, size)]
+        );
+        assert_eq!(opened(&pages, through), []);
+        // and only that one is closed when the page is watched again
+        assert_eq!(
+            closed(&pages, &[page]),
+            [(PHYSICAL_16M_BASE | physical, size)]
+        );
+        // A flagged page opens no view
+        pages.flags[page].store(PAGE_GPU, Ordering::Release);
+        assert_eq!(opened(&pages, through), []);
+        // An address that shows another page opens nothing
+        pages.flags[page].store(0, Ordering::Release);
+        assert_eq!(
+            opened(&pages, PHYSICAL_16M_BASE | (physical + PAGE_SIZE)),
+            []
+        );
+    }
+
+    /// Consecutive pages of one view close with one call; a store to a released texture
+    /// opens its view of the whole texture with one call
+    #[test]
+    fn runs_of_pages_take_one_call_a_view() {
+        let pages = PageState::default();
+        let size = PAGE_SIZE as usize;
+        let mut runs = Vec::new();
+        pages.closed_runs(&[8, 9, 10, 12], |address, bytes| {
+            runs.push((address, bytes))
+        });
+        assert_eq!(runs.len(), 6);
+        assert_eq!(runs[0], (PHYSICAL_64K_BASE | (8 << PAGE_SHIFT), 3 * size));
+        assert_eq!(runs[1], (PHYSICAL_64K_BASE | (12 << PAGE_SHIFT), size));
+        // Pages 8..=10 are a texture's; page 9 is watched again meanwhile
+        let range = texture_range_word(8, 10);
+        for page in 8..=10 {
+            pages.texture_ranges[page].store(range, Ordering::Release);
+        }
+        pages.flags[9].store(PAGE_GPU, Ordering::Release);
+        let mut runs = Vec::new();
+        pages.opened_runs(
+            8,
+            PHYSICAL_64K_BASE | (8 << PAGE_SHIFT),
+            |address, bytes| runs.push((address, bytes)),
+        );
+        assert_eq!(
+            runs,
+            [
+                (PHYSICAL_64K_BASE | (8 << PAGE_SHIFT), size),
+                (PHYSICAL_64K_BASE | (10 << PAGE_SHIFT), size),
+            ]
+        );
+    }
+
     #[test]
     fn physical_page_reuse_publishes_zeroes_before_invalidation() {
         let allocate = |memory: &mut GuestMemory| {
@@ -1083,6 +1577,43 @@ mod epoch_tests {
             pages.range_version(8 * page, 11 * page),
             before.0.wrapping_add(6)
         );
+    }
+
+    #[test]
+    fn a_store_while_a_watched_range_is_watched_again_is_not_lost() {
+        let pages = PageState::new(None);
+        let page = PAGE_SIZE as usize;
+        for texture in [false, true] {
+            let (start, end) = (8 * page, 11 * page);
+            let watch = |meanwhile: &dyn Fn()| {
+                if texture {
+                    for p in 8..11 {
+                        pages.texture_ranges[p].store(texture_range_word(8, 10), Ordering::Release);
+                        pages.texture_pages[p].store(true, Ordering::Release);
+                    }
+                }
+                pages.watch_around(start, end, HOLDS_OTHER, meanwhile);
+            };
+            watch(&|| {});
+            assert!(!pages.take_dirty(start, end));
+            // The title stores to the range while the GPU thread watches it again
+            watch(&|| pages.written(9..10));
+            assert!(
+                pages.take_dirty(start, end),
+                "texture {texture}: the store counts"
+            );
+            assert!(
+                (8..11).all(|p| pages.flags(p) & PAGE_GPU != 0),
+                "texture {texture}: the pages are watched again"
+            );
+            // And the next store is seen too
+            pages.written(10..11);
+            assert!(
+                pages.take_dirty(start, end),
+                "texture {texture}: a later store counts"
+            );
+            pages.watch(start, end);
+        }
     }
 
     #[test]

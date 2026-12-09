@@ -742,12 +742,15 @@ impl Context {
             record(self.vk(), command);
             self.vk().end_command_buffer(command)?;
             let commands = [command];
-            self.vk().queue_submit(
-                self.device.queue,
-                &[vk::SubmitInfo::default().command_buffers(&commands)],
-                vk::Fence::null(),
-            )?;
-            self.vk().queue_wait_idle(self.device.queue)?;
+            {
+                let queue = self.device.queue.lock();
+                self.vk().queue_submit(
+                    queue.handle,
+                    &[vk::SubmitInfo::default().command_buffers(&commands)],
+                    vk::Fence::null(),
+                )?;
+                self.vk().queue_wait_idle(queue.handle)?;
+            }
             self.vk().free_command_buffers(self.pool, &commands);
         }
         Ok(())
@@ -864,7 +867,10 @@ impl Drop for Context {
         }
         // SAFETY: the pool's buffers are all freed or finished
         unsafe {
-            let _ = self.vk().device_wait_idle();
+            let _ = {
+                let _held = self.device.queue.lock();
+                self.vk().device_wait_idle()
+            };
             self.vk().destroy_command_pool(self.pool, None);
             let images = self.image_memory.lock().unwrap_or_else(|p| p.into_inner());
             for block in images.blocks.values().flatten() {

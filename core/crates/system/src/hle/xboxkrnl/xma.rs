@@ -6,8 +6,10 @@
 
 use frey_cpu::memory::Memory;
 
+use frey_cpu::memory::MemoryFault;
+
 use super::super::{status, Call, Failure, Outcome};
-use crate::kernel::audio::{XmaContext, CONTEXT_SIZE};
+use crate::kernel::audio::{XmaContext, XmaContexts, CONTEXT_SIZE};
 use crate::memory::map::PHYSICAL_64K_BASE;
 
 /// XMACreateContext(XMA_CONTEXT** out) → NTSTATUS (NFS 825E07E8: r3 = address of the slot)
@@ -25,10 +27,7 @@ pub fn xma_create_context(call: &mut Call) -> Result<Outcome, Failure> {
             .write_u32(PHYSICAL_64K_BASE | (physical + offset), 0)?;
     }
     let context = PHYSICAL_64K_BASE | physical;
-    call.kernel
-        .audio
-        .contexts
-        .insert(context, XmaContext::default());
+    lock(&call.kernel.audio.contexts).insert(context, XmaContext::default());
     call.memory.write_u32(out, context)?;
     Ok(Outcome::Return(status::SUCCESS as u64))
 }
@@ -36,7 +35,7 @@ pub fn xma_create_context(call: &mut Call) -> Result<Outcome, Failure> {
 /// XMAReleaseContext(XMA_CONTEXT*)
 pub fn xma_release_context(call: &mut Call) -> Result<Outcome, Failure> {
     let context = call.argument_u32(0);
-    call.kernel.audio.contexts.remove(&context);
+    lock(&call.kernel.audio.contexts).remove(&context);
     let array = call.memory.xma_context_array();
     let physical = context & crate::memory::map::PHYSICAL_MASK;
     if physical >= array {
@@ -45,13 +44,88 @@ pub fn xma_release_context(call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(0))
 }
 
-fn set_enabled(call: &mut Call, enabled: bool) -> Result<Outcome, Failure> {
-    let context = call.argument_u32(0);
-    if let Some(state) = call.kernel.audio.contexts.get_mut(&context) {
-        state.enabled = enabled;
-        state.consume();
+fn lock(
+    contexts: &XmaContexts,
+) -> std::sync::MutexGuard<'_, crate::address_map::AddressMap<XmaContext>> {
+    contexts.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// The XMA calls workers make most (Far Cry 3: 6 million in a few minutes, each a question
+/// about one context), answered with only the contexts' lock (`fast_calls`) as through the
+/// kernel
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum XmaQuery {
+    Enable,
+    Disable,
+    IsInputBuffer0Valid,
+    IsInputBuffer1Valid,
+    IsOutputBufferValid,
+    OutputBufferReadOffset,
+    OutputBufferWriteOffset,
+}
+
+impl XmaQuery {
+    pub(crate) fn by_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "XMAEnableContext" => Self::Enable,
+            "XMADisableContext" => Self::Disable,
+            "XMAIsInputBuffer0Valid" => Self::IsInputBuffer0Valid,
+            "XMAIsInputBuffer1Valid" => Self::IsInputBuffer1Valid,
+            "XMAIsOutputBufferValid" => Self::IsOutputBufferValid,
+            "XMAGetOutputBufferReadOffset" => Self::OutputBufferReadOffset,
+            "XMAGetOutputBufferWriteOffset" => Self::OutputBufferWriteOffset,
+            _ => return None,
+        })
     }
-    Ok(Outcome::Return(0))
+}
+
+/// `query` on the context at guest address `context` (unknown contexts answer 0): the result
+/// for r3
+pub(crate) fn answer(
+    contexts: &XmaContexts,
+    memory: &mut impl Memory,
+    query: XmaQuery,
+    context: u32,
+) -> Result<u32, MemoryFault> {
+    let mut contexts = lock(contexts);
+    let Some(state) = contexts.get_mut(&context) else {
+        return Ok(0);
+    };
+    let result = match query {
+        // Enabling consumes what is pending; the blocks it moves the write offset over are
+        // filled with silence like any others (they kept old bytes before)
+        XmaQuery::Enable | XmaQuery::Disable => {
+            state.enabled = query == XmaQuery::Enable;
+            0
+        }
+        XmaQuery::IsInputBuffer0Valid => state.input_valid[0] as u32,
+        XmaQuery::IsInputBuffer1Valid => state.input_valid[1] as u32,
+        XmaQuery::IsOutputBufferValid => state.output_valid as u32,
+        XmaQuery::OutputBufferReadOffset => state.output_read_offset,
+        XmaQuery::OutputBufferWriteOffset => state.output_write_offset,
+    };
+    for (address, length) in state.consume() {
+        for offset in (0..length).step_by(4) {
+            memory.write_u32(address + offset, 0)?;
+        }
+    }
+    Ok(result)
+}
+
+/// A query through the kernel (`answer`)
+fn query(call: &mut Call, query: XmaQuery) -> Result<Outcome, Failure> {
+    note_silent(call);
+    let context = call.argument_u32(0);
+    let result = answer(&call.kernel.audio.contexts, call.memory, query, context)?;
+    Ok(Outcome::Return(result as u64))
+}
+
+fn note_silent(call: &mut Call) {
+    call.kernel
+        .note_once_keyed(crate::kernel::NOTE_XMA_SILENT, || {
+            "XMA: decoding is silent (input consumed at once, the output ring filled with silence)"
+                .to_string()
+        });
 }
 
 /// Applies `change` to the context in r3 (unknown contexts are ignored) and returns `result`
@@ -60,13 +134,9 @@ fn with_context<T: Into<u64>>(
     call: &mut Call,
     change: impl FnOnce(&mut crate::kernel::audio::XmaContext) -> T,
 ) -> Result<Outcome, Failure> {
-    call.kernel
-        .note_once_keyed(crate::kernel::NOTE_XMA_SILENT, || {
-            "XMA: decoding is silent (input consumed at once, the output ring filled with silence)"
-                .to_string()
-        });
+    note_silent(call);
     let context = call.argument_u32(0);
-    let (result, silence) = match call.kernel.audio.contexts.get_mut(&context) {
+    let (result, silence) = match lock(&call.kernel.audio.contexts).get_mut(&context) {
         Some(state) => {
             let result = change(state).into();
             (result, state.consume())
@@ -145,11 +215,11 @@ pub fn xma_set_input_buffer1_valid(call: &mut Call) -> Result<Outcome, Failure> 
 
 /// XMAIsInputBuffer0/1Valid(XMA_CONTEXT*) → BOOL
 pub fn xma_is_input_buffer0_valid(call: &mut Call) -> Result<Outcome, Failure> {
-    with_context(call, |state| state.input_valid[0] as u32)
+    query(call, XmaQuery::IsInputBuffer0Valid)
 }
 
 pub fn xma_is_input_buffer1_valid(call: &mut Call) -> Result<Outcome, Failure> {
-    with_context(call, |state| state.input_valid[1] as u32)
+    query(call, XmaQuery::IsInputBuffer1Valid)
 }
 
 /// XMASetOutputBufferValid(XMA_CONTEXT*)
@@ -162,17 +232,17 @@ pub fn xma_set_output_buffer_valid(call: &mut Call) -> Result<Outcome, Failure> 
 
 /// XMAIsOutputBufferValid(XMA_CONTEXT*) → BOOL
 pub fn xma_is_output_buffer_valid(call: &mut Call) -> Result<Outcome, Failure> {
-    with_context(call, |state| state.output_valid as u32)
+    query(call, XmaQuery::IsOutputBufferValid)
 }
 
 /// XMAGetOutputBufferReadOffset / XMAGetOutputBufferWriteOffset(XMA_CONTEXT*): in 256-byte
 /// blocks
 pub fn xma_get_output_buffer_read_offset(call: &mut Call) -> Result<Outcome, Failure> {
-    with_context(call, |state| state.output_read_offset)
+    query(call, XmaQuery::OutputBufferReadOffset)
 }
 
 pub fn xma_get_output_buffer_write_offset(call: &mut Call) -> Result<Outcome, Failure> {
-    with_context(call, |state| state.output_write_offset)
+    query(call, XmaQuery::OutputBufferWriteOffset)
 }
 
 /// XMASetOutputBufferReadOffset(XMA_CONTEXT*, offset)
@@ -200,13 +270,13 @@ pub fn xma_set_loop_data(call: &mut Call) -> Result<Outcome, Failure> {
 
 /// XMAEnableContext(XMA_CONTEXT*)
 pub fn xma_enable_context(call: &mut Call) -> Result<Outcome, Failure> {
-    set_enabled(call, true)
+    query(call, XmaQuery::Enable)
 }
 
 /// XMADisableContext(XMA_CONTEXT*, BOOL wait) (NFS 825E083C: r4 = 1, 825E09A4: r4 = 0).
 /// Nothing is in flight while decoding is silent, so waiting returns at once.
 pub fn xma_disable_context(call: &mut Call) -> Result<Outcome, Failure> {
-    set_enabled(call, false)
+    query(call, XmaQuery::Disable)
 }
 
 /// XMABlockWhileInUse(XMA_CONTEXT*): the silent decoder never holds a context

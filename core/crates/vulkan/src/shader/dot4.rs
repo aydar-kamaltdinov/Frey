@@ -6,39 +6,119 @@
 
 use super::*;
 
-const DOT4: u32 = 15;
+pub(super) const DOT4: u32 = 15;
+
+pub(super) fn writes_predicate_alu(alu: Alu) -> bool {
+    (PREDICATE_PUSH_FIRST..=PREDICATE_PUSH_LAST).contains(&alu.vector_opcode())
+        || (PREDICATE_SET_FIRST..=PREDICATE_RESTORE).contains(&alu.scalar_opcode())
+}
+
+fn scalar_is_active(alu: Alu) -> bool {
+    let op = alu.scalar_opcode();
+    op != SCALAR_NONE && !(op == RETAIN_PREVIOUS && alu.scalar_write_mask() == 0)
+}
+
+fn row_eligible(
+    alu: Alu,
+    exports: bool,
+    ignore_predicate: bool,
+    pending_vchannels: &mut [u8; REGISTERS as usize],
+) -> bool {
+    let scalar_opcode = alu.scalar_opcode();
+    let basic = alu.vector_opcode() == DOT4
+        && alu.export() == exports
+        && (!exports || matches!(alu.vector_dest(), 0..=15 | 62))
+        && alu.vector_write_mask().count_ones() == 1
+        && (ignore_predicate || alu.predicate_select() & 2 == 0)
+        && !alu.vector_dest_relative()
+        && !alu.scalar_dest_relative()
+        && !writes_predicate_alu(alu)
+        && !is_scalar_kill(scalar_opcode);
+    if !basic {
+        return false;
+    }
+    if exports {
+        return !alu.relative_address()
+            && alu.scalar_write_mask() == 0
+            && matches!(scalar_opcode, RETAIN_PREVIOUS | SCALAR_NONE);
+    }
+    // All vector operands are latched before deferred vector destinations are written.
+    // A later row reading a channel queued by an earlier row's DOT4 must stop the batch.
+    for number in [1, 2] {
+        let src = alu.source(number);
+        if src.temporary {
+            let read_mask = src
+                .channels()
+                .iter()
+                .fold(0u8, |mask, &ch| mask | (1u8 << ch));
+            if pending_vchannels[src.index as usize] & read_mask != 0 {
+                return false;
+            }
+        }
+    }
+    let scalar_active = scalar_is_active(alu);
+    if scalar_active {
+        if (CONSTANT_SCALAR_FIRST..=CONSTANT_SCALAR_LAST).contains(&scalar_opcode) {
+            let ops = alu.constant_scalar_operands();
+            if pending_vchannels[ops.register as usize] & (1u8 << ops.register_channel) != 0 {
+                return false;
+            }
+        } else if scalar_opcode != PREDICATE_CLEAR {
+            let src3 = alu.source(3);
+            if src3.temporary {
+                let ch = src3.channels();
+                let mut read_mask = 1u8 << ch[3];
+                if scalar_reads_two_channels(scalar_opcode) {
+                    read_mask |= 1u8 << ch[0];
+                }
+                if pending_vchannels[src3.index as usize] & read_mask != 0 {
+                    return false;
+                }
+            }
+        }
+    }
+    let next_v = pending_vchannels[alu.vector_dest() as usize] | (alu.vector_write_mask() as u8);
+    let smask = alu.scalar_write_mask() as u8;
+    if scalar_active && smask != 0 {
+        let target_pending = if alu.scalar_dest() == alu.vector_dest() {
+            next_v
+        } else {
+            pending_vchannels[alu.scalar_dest() as usize]
+        };
+        if target_pending & smask != 0 {
+            return false;
+        }
+    }
+    pending_vchannels[alu.vector_dest() as usize] = next_v;
+    true
+}
 
 fn independent_rows(slots: &[Slot], sequence: u32) -> usize {
-    let mut written = 0u64;
+    let mut pending_vchannels = [0u8; REGISTERS as usize];
     let exports = slots.first().is_some_and(|&slot| Alu(slot).export());
     slots
         .iter()
         .take(4)
         .enumerate()
-        .take_while(|(i, slot)| {
-            let alu = Alu(**slot);
-            let eligible = sequence >> (2 * i) & 3 == 0
-                && alu.vector_opcode() == DOT4
-                && alu.export() == exports
-                && (!exports || matches!(alu.vector_dest(), 0..=15 | 62))
-                && alu.vector_write_mask().count_ones() == 1
-                && !alu.vector_clamp()
-                && alu.scalar_write_mask() == 0
-                && matches!(alu.scalar_opcode(), RETAIN_PREVIOUS | SCALAR_NONE)
-                && alu.predicate_select() & 2 == 0
-                && !alu.relative_address()
-                && !alu.vector_dest_relative()
-                && !alu.scalar_dest_relative();
-            if !eligible || exports {
-                return eligible;
-            }
-            // All operands are loaded before any destination is updated. A later row
-            // reading an earlier row's register must use the ordinary sequential path.
-            let dependent = [alu.source(1), alu.source(2)]
-                .iter()
-                .any(|src| src.temporary && written & (1 << src.index) != 0);
-            written |= 1 << alu.vector_dest();
-            !dependent
+        .take_while(|&(i, slot)| {
+            sequence >> (2 * i) & 3 == 0
+                && row_eligible(Alu(*slot), exports, false, &mut pending_vchannels)
+        })
+        .count()
+}
+
+fn independent_pair_rows(pairs: &[(Option<bool>, Alu)], ignore_predicate: bool) -> usize {
+    let Some(&(first_mask, first_alu)) = pairs.first() else {
+        return 0;
+    };
+    let exports = first_alu.export();
+    let mut pending_vchannels = [0u8; REGISTERS as usize];
+    pairs
+        .iter()
+        .take(4)
+        .take_while(|&&(mask, alu)| {
+            mask == first_mask
+                && row_eligible(alu, exports, ignore_predicate, &mut pending_vchannels)
         })
         .count()
 }
@@ -46,18 +126,12 @@ fn independent_rows(slots: &[Slot], sequence: u32) -> usize {
 impl Builder {
     fn precise_binary(&mut self, opcode: u16, ty: Id, left: Id, right: Id) -> Id {
         let result = self.compute(opcode, ty, &[left, right]);
-        self.m
-            .decorate(result, value::DECORATION_NO_CONTRACTION, &[]);
+        self.no_contraction.insert(result);
         result
     }
 
-    /// The same three Knuth TwoSum residuals, evaluated componentwise. Each residual
-    /// depends only on its input pair and rounded sum. The final correction keeps its
-    /// scalar addition order, including cancellation and the signs of zero.
-    pub(super) fn compensated_dot4(&mut self, a: Id, b: Id) -> Id {
+    fn compensated_dot4_products(&mut self, [p0, p1, p2, p3]: [Id; 4]) -> Id {
         let (float, vec3) = (self.float, self.m.vector(self.float, 3));
-        let products = self.precise_binary(op::F_MUL, self.vec4, a, b);
-        let [p0, p1, p2, p3] = [0, 1, 2, 3].map(|lane| self.component(products, lane));
         let s01 = self.precise_binary(op::F_ADD, float, p0, p1);
         let s23 = self.precise_binary(op::F_ADD, float, p2, p3);
         let sum = self.precise_binary(op::F_ADD, float, s01, s23);
@@ -72,6 +146,26 @@ impl Builder {
         self.precise_binary(op::F_ADD, float, sum, error)
     }
 
+    /// The same three Knuth TwoSum residuals, evaluated componentwise. Each residual
+    /// depends only on its input pair and rounded sum. The final correction keeps its
+    /// scalar addition order, including cancellation and the signs of zero.
+    pub(super) fn compensated_dot4(&mut self, a: Id, b: Id) -> Id {
+        let products = self.precise_binary(op::F_MUL, self.vec4, a, b);
+        let lanes = [0, 1, 2, 3].map(|lane| self.component(products, lane));
+        self.compensated_dot4_products(lanes)
+    }
+
+    /// Direct scalar-channel `DOT4v` lowering avoiding `vec4` operand shuffles and extracts.
+    pub(super) fn compensated_dot4_alu(&mut self, alu: Alu) -> Id {
+        let float = self.float;
+        let products = [0, 1, 2, 3].map(|ch| {
+            let a = self.source_channel(alu, 1, ch);
+            let b = self.source_channel(alu, 2, ch);
+            self.precise_binary(op::F_MUL, float, a, b)
+        });
+        self.compensated_dot4_products(products)
+    }
+
     fn sum_residual(&mut self, ty: Id, sums: Id, left: Id, right: Id) -> Id {
         let right_part = self.precise_binary(op::F_SUB, ty, sums, left);
         let left_part = self.precise_binary(op::F_SUB, ty, sums, right_part);
@@ -80,29 +174,32 @@ impl Builder {
         self.precise_binary(op::F_ADD, ty, left_error, right_error)
     }
 
-    /// Read independent source rows before writing their destinations. Transpose
-    /// up to four independent product rows, then run the same reduction in each lane.
-    pub(super) fn try_dot4_batch(&mut self, slots: &[Slot], sequence: u32) -> Result<u32, String> {
-        let count = independent_rows(slots, sequence);
-        if count < 3 {
-            return Ok(0);
-        }
-        let mut products = [0; 4];
-        let rows = &slots[..count];
-        for (&slot, product) in rows.iter().zip(&mut products) {
-            let alu = Alu(slot);
+    fn emit_dot4_rows(&mut self, rows: &[Alu]) -> Result<(), String> {
+        let count = rows.len();
+        let mut a_cols = [[0 as Id; 4]; 4];
+        let mut b_cols = [[0 as Id; 4]; 4];
+        for (lane, &alu) in rows.iter().enumerate() {
             questions::alu(alu, 2, |question| note_once(&mut self.notes, question));
-            let a = self.source(alu, 1)?;
-            let b = self.source(alu, 2)?;
-            *product = self.precise_binary(op::F_MUL, self.vec4, a, b);
+            for ch in 0..4 {
+                a_cols[ch][lane] = self.source_channel(alu, 1, ch as u32);
+                b_cols[ch][lane] = self.source_channel(alu, 2, ch as u32);
+            }
+            if !alu.export() {
+                let scalar_ops = self.read_scalar_operands(alu);
+                self.emit_coissued_scalar(
+                    alu,
+                    0,
+                    DestTarget::Fixed(alu.vector_dest()),
+                    DestTarget::Fixed(alu.scalar_dest()),
+                    scalar_ops,
+                )?;
+            }
         }
         let ty = self.m.vector(self.float, count as u32);
-        let [p0, p1, p2, p3] = [0, 1, 2, 3].map(|channel| {
-            let mut column = [0; 4];
-            for (lane, &value) in products[..count].iter().enumerate() {
-                column[lane] = self.component(value, channel);
-            }
-            self.compute(op::COMPOSITE_CONSTRUCT, ty, &column[..count])
+        let [p0, p1, p2, p3] = [0, 1, 2, 3].map(|ch| {
+            let col_a = self.compute(op::COMPOSITE_CONSTRUCT, ty, &a_cols[ch][..count]);
+            let col_b = self.compute(op::COMPOSITE_CONSTRUCT, ty, &b_cols[ch][..count]);
+            self.precise_binary(op::F_MUL, ty, col_a, col_b)
         });
         let s01 = self.precise_binary(op::F_ADD, ty, p0, p1);
         let s23 = self.precise_binary(op::F_ADD, ty, p2, p3);
@@ -113,9 +210,13 @@ impl Builder {
         let pair_error = self.precise_binary(op::F_ADD, ty, e01, e23);
         let error = self.precise_binary(op::F_ADD, ty, pair_error, e);
         let results = self.precise_binary(op::F_ADD, ty, sum, error);
-        for (lane, &slot) in rows.iter().enumerate() {
-            let alu = Alu(slot);
-            let output = self.component(results, lane as u32);
+        for (lane, &alu) in rows.iter().enumerate() {
+            let mut output = self.component(results, lane as u32);
+            if alu.vector_clamp() {
+                let (zero, one) = (self.fconst(0.0), self.fconst(1.0));
+                let float = self.float;
+                output = self.glsl(float, glsl::F_CLAMP, &[output, zero, one]);
+            }
             self.write_scalar(
                 alu.vector_dest(),
                 alu.vector_write_mask(),
@@ -123,7 +224,40 @@ impl Builder {
                 output,
             )?;
         }
+        Ok(())
+    }
+
+    /// Read independent source rows before writing their destinations. Transpose
+    /// up to four independent product rows, then run the same reduction in each lane.
+    pub(super) fn try_dot4_batch(&mut self, slots: &[Slot], sequence: u32) -> Result<u32, String> {
+        let count = independent_rows(slots, sequence);
+        if count < 2 {
+            return Ok(0);
+        }
+        let mut rows = [Alu(Slot(0)); 4];
+        for (dst, &slot) in rows[..count].iter_mut().zip(&slots[..count]) {
+            *dst = Alu(slot);
+        }
+        self.emit_dot4_rows(&rows[..count])?;
         Ok(count as u32)
+    }
+
+    /// Batches `2..=4` consecutive eligible `DOT4` rows inside a flattened `predicate_runs` stream.
+    pub(super) fn try_dot4_pair_batch(
+        &mut self,
+        pairs: &[(Option<bool>, Alu)],
+        ignore_predicate: bool,
+    ) -> Result<usize, String> {
+        let count = independent_pair_rows(pairs, ignore_predicate);
+        if count < 2 {
+            return Ok(0);
+        }
+        let mut rows = [Alu(Slot(0)); 4];
+        for (dst, &(_, alu)) in rows[..count].iter_mut().zip(&pairs[..count]) {
+            *dst = alu;
+        }
+        self.emit_dot4_rows(&rows[..count])?;
+        Ok(count)
     }
 }
 
@@ -147,7 +281,10 @@ mod tests {
         assert_eq!(independent_rows(&dots, 0), 4);
         assert_eq!(independent_rows(&dots, 1 << 4), 2); // fetch
         assert_eq!(independent_rows(&dots, 2 << 6), 3); // serialize
-        for bit in [15, 20, 24, 32 + 28] {
+        let mut clamped = dots;
+        clamped[2].0 |= 1 << 24; // vector_clamp stays eligible
+        assert_eq!(independent_rows(&clamped, 0), 4);
+        for bit in [6, 15, 20, 32 + 28] {
             let mut slots = dots;
             slots[2].0 ^= 1 << bit;
             assert_eq!(independent_rows(&slots, 0), 2);
@@ -166,6 +303,27 @@ mod tests {
             hazard[2].0 |= (62 << operand) | (1 << selector);
             assert_eq!(independent_rows(&hazard, 0), 2);
         }
+    }
+
+    #[test]
+    fn temporary_dot_rows_batch_with_coissued_scalars_and_relative_constants_unless_hazarded() {
+        let mut slots = rows();
+        for slot in &mut slots {
+            slot.0 &= !(1 << 15); // write R62.{z, x, w, y}
+        }
+        // Enable C[a0 + index] on row 0 and co-issued MAXs writing R10.x on row 1.
+        slots[0].0 |= 1u128 << (32 + 29); // relative_address
+        slots[1].0 = (slots[1].0 & !(0x3fu128 << 26))
+            | (5u128 << 26) // MAXs
+            | (1u128 << 20) // scalar_write_mask = .x
+            | (10u128 << 8); // scalar_dest = R10
+        assert_eq!(independent_rows(&slots, 0), 4);
+
+        // If row 1's scalar writes R62.z (already queued by row 0's vector DOT4), stop at 1.
+        let mut waw_hazard = slots;
+        waw_hazard[1].0 =
+            (waw_hazard[1].0 & !(0xffu128 << 8) & !(0xfu128 << 20)) | (62u128 << 8) | (4u128 << 20); // scalar R62.z collides with row 0 vector R62.z
+        assert_eq!(independent_rows(&waw_hazard, 0), 1);
     }
 
     fn program(count: usize, batched: bool, temporary: bool) -> Translated {
@@ -214,7 +372,14 @@ mod tests {
             constants[0] = point;
             inputs.push(constants);
         }
-        for (count, temporary) in [(3, false), (4, false), (3, true), (4, true)] {
+        for (count, temporary) in [
+            (2, false),
+            (3, false),
+            (4, false),
+            (2, true),
+            (3, true),
+            (4, true),
+        ] {
             let programs = [
                 program(count, false, temporary),
                 program(count, true, temporary),
@@ -230,10 +395,46 @@ mod tests {
             };
             for (index, [ordinary, batched]) in results.into_iter().enumerate() {
                 assert_eq!(batched, ordinary, "{count} export rows, input {index}");
-                if index == 0 {
+                if index == 0 && count >= 3 {
                     assert_eq!(batched[0], 0.25_f32.to_bits());
                 }
             }
         }
+    }
+
+    #[test]
+    fn clamped_and_duplicate_operand_dot4_batches_validate_without_duplicate_decorations() {
+        let mut shader = Builder::new(Stage::Vertex, 0, &ControlConstants::default());
+        let mut pair = [rows()[0], rows()[1]];
+        // Give both rows identical (C0, C1) operands so CSE deduplicates their product vec4,
+        // and mark row 0 with vector_clamp.
+        pair[1].0 = (pair[1].0 & !(0xffu128 << 72)) | (1u128 << 72);
+        pair[0].0 |= 1 << 24;
+        assert_eq!(shader.try_dot4_batch(&pair, 0), Ok(2));
+        let translated = shader.finish();
+        super::super::tests::validate(&translated.spirv);
+
+        let mut decorated = std::collections::HashSet::new();
+        let mut clamps = 0usize;
+        let mut insts = &translated.spirv[5..];
+        while let Some(&word) = insts.first() {
+            let size = (word >> 16) as usize;
+            let opc = word as u16;
+            if opc == op::DECORATE && insts[2] == value::DECORATION_NO_CONTRACTION {
+                assert!(
+                    decorated.insert(insts[1]),
+                    "duplicate NoContraction on %{}",
+                    insts[1]
+                );
+            }
+            if opc == op::EXT_INST && insts.get(4) == Some(&glsl::F_CLAMP) {
+                clamps += 1;
+            }
+            insts = &insts[size..];
+        }
+        assert!(
+            clamps >= 1,
+            "expected FClamp on clamped DOT4 lane, got {clamps}"
+        );
     }
 }

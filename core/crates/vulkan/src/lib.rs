@@ -17,6 +17,7 @@ pub mod device;
 #[cfg(target_os = "android")]
 pub mod driver;
 mod dynamic_state;
+mod edram_transfer;
 mod extents;
 mod frame_costs;
 pub mod gamma;
@@ -43,6 +44,7 @@ mod resolve_rect;
 mod sampler_cache;
 pub mod shader;
 mod shader_analysis;
+mod shader_module;
 pub mod shared_memory;
 mod slot_descriptors;
 pub mod spirv;

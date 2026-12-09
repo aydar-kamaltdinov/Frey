@@ -136,6 +136,11 @@ impl FileSystem {
         }
     }
 
+    /// The disc the title was started from
+    pub fn disc(&self) -> Option<Arc<dyn Volume>> {
+        self.disc.clone()
+    }
+
     pub fn add_link(&mut self, link: &str, target: &str) {
         let link = normalize(link);
         let link = link

@@ -113,6 +113,7 @@ fn alpha_to_coverage_uses_shader_alpha_and_is_part_of_pipeline_state() {
         pitch: WIDTH,
         format: 0,
         samples: 1,
+        msaa: 0,
     };
     let rect = vk::Rect2D {
         offset: vk::Offset2D::default(),

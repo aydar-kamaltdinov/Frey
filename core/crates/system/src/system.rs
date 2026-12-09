@@ -104,6 +104,18 @@ pub enum Stop {
     Deadlock,
 }
 
+/// An executable a title asked to start in its place (`System::take_launch`): read from the
+/// title's own files, with the disc to mount and the launch data the title set
+pub struct Launch {
+    pub xex: Xex,
+    /// The path the title gave (XamLoaderLaunchTitle)
+    pub path: String,
+    pub disc: Option<std::sync::Arc<dyn frey_formats::volume::Volume>>,
+    pub launch_data: Option<Vec<u8>>,
+    /// The packages the title made (they stay on the console's hard drive)
+    pub packages: crate::kernel::content::KeptPackages,
+}
+
 /// One imported function, resolved at load.
 pub struct ImportSlot {
     pub import: Import,
@@ -338,6 +350,7 @@ pub fn create_thread(
         suspend_count: suspended as u32,
         priority: 0,
         affinity: 0,
+        disable_boost: false,
         waiting_since: None,
         backoff_until: 0,
         poll_until: 0,
@@ -348,6 +361,7 @@ pub fn create_thread(
         held_for: None,
         recent_end_count: 0,
         running: false,
+        satisfied_wait: None,
     };
     // The exited thread whose blocks these were gives up its record too, so the thread list
     // (walked by every scheduler pass) stays as long as the live threads and the spares
@@ -390,6 +404,41 @@ impl System {
     }
 
     /// Loads `xex`; `disc` is the game's volume, mounted as the disc device.
+    /// The executable the title asked to start in its place, once it stopped for it
+    /// (XamLoaderLaunchTitle): read through the title's file system (a path without a device
+    /// is on `game:`), with its launch data. None when the title asked for nothing; the reason
+    /// when the executable cannot be read.
+    pub fn take_launch(&mut self) -> Option<Result<Launch, String>> {
+        let path = self.kernel.launch_request.take()?;
+        let guest = match path.contains(':') || path.starts_with('\\') {
+            true => path.clone(),
+            false => format!("game:\\{path}"),
+        };
+        let Some(resolved) = self.kernel.files.resolve(&guest) else {
+            return Some(Err(format!("{path}: no device holds it")));
+        };
+        let xex = resolved
+            .volume
+            .open(&resolved.path)
+            .and_then(|file| Xex::read(file.as_ref()))
+            .map_err(|error| format!("{path}: {error}"));
+        Some(xex.map(|xex| Launch {
+            xex,
+            path,
+            disc: self.kernel.files.disc(),
+            launch_data: self.kernel.launch_data.take(),
+            packages: self.kernel.files.content.keep(),
+        }))
+    }
+
+    /// Loads an executable a title started in its place (`take_launch`), its launch data set
+    pub fn load_launch(launch: Launch) -> Result<Self, LoadError> {
+        let mut system = Self::load(&launch.xex, launch.disc)?;
+        system.kernel.launch_data = launch.launch_data;
+        system.kernel.files.content.adopt(launch.packages);
+        Ok(system)
+    }
+
     pub fn load(
         xex: &Xex,
         disc: Option<std::sync::Arc<dyn frey_formats::volume::Volume>>,
@@ -430,6 +479,14 @@ impl System {
         kernel.attach_user_storage(crate::kernel::user_storage::from_host(), image.title_id);
         kernel.attach_dlc(&host_packages, image.title_id);
         let (language, note) = crate::kernel::xconfig::language_from_host();
+        kernel.log.extend(note);
+        // A language the disc has no files for moves to one it has
+        let on_disc = kernel
+            .files
+            .disc()
+            .map(|disc| crate::kernel::disc_language::languages(disc.as_ref()))
+            .unwrap_or_default();
+        let (language, note) = crate::kernel::disc_language::checked(language, &on_disc);
         kernel.language = crate::kernel::xconfig::ConsoleLanguage(language);
         kernel.log.extend(note);
         create_thread(
@@ -704,7 +761,11 @@ impl System {
             // GPU will change (on the console the others run meanwhile on other hardware
             // threads; here the poller would take its share of the one host thread)
             let thread = &mut self.kernel.scheduler.threads[index];
-            let polling = ran >= budget && thread.note_quantum_end(thread.state.pc);
+            let end = thread.state.pc;
+            let polling = ran >= budget
+                && thread.note_quantum_end(end)
+                && !crate::kernel::spin_loops::loop_stores(&mut self.memory, end);
+            let thread = &mut self.kernel.scheduler.threads[index];
             thread.backoff_until = if self.yielded && ran <= IDLE_TURN_INSTRUCTIONS || polling {
                 now + SPIN_BACKOFF_TICKS
             } else {
@@ -1406,6 +1467,16 @@ impl System {
     }
 }
 
+impl System {
+    /// Stops the GPU thread and lets the renderer go, before another executable's system
+    /// takes the device (`take_launch`): two renderers do not share one Vulkan device
+    pub fn release_graphics(&mut self) {
+        self.memory.gpu_kick = None;
+        self.kernel.graphics.gpu_thread = None;
+        self.kernel.graphics.processor().renderer = None;
+    }
+}
+
 impl Drop for System {
     /// The GPU thread reads guest memory: it stops before the memory goes
     fn drop(&mut self) {
@@ -1467,6 +1538,63 @@ mod audit_deep {
         .unwrap();
         let state = system.kernel.scheduler.threads[0].state.clone();
         (system, state)
+    }
+
+    /// A wait satisfied while the waiter's registers are still out on a worker holds even if
+    /// the signal is undone before they come back: Far Cry 3 sets its audio client's quit
+    /// event (84) and clears it at once with a store; the thread must still see index 0
+    #[test]
+    fn a_signal_while_the_registers_are_out_is_not_lost_to_a_later_clear() {
+        use crate::kernel::objects::{self, ObjectType};
+        use crate::kernel::scheduler::{ThreadStatus, Wait, WaitKind};
+        const QUIT: u32 = 0x2000;
+        const WORK: u32 = 0x2100;
+        let mut system = empty_system();
+        system.memory.map(0x1000, 0x2000).unwrap();
+        system.kernel.tls = crate::kernel::tls::Tls::new(Default::default());
+        objects::initialize(
+            &mut system.memory,
+            QUIT,
+            ObjectType::SynchronizationEvent,
+            0,
+        )
+        .unwrap();
+        objects::initialize(
+            &mut system.memory,
+            WORK,
+            ObjectType::SynchronizationEvent,
+            0,
+        )
+        .unwrap();
+        let index = create_thread(
+            &mut system.memory,
+            &mut system.data,
+            &mut system.kernel,
+            4096,
+            0x1000,
+            &[],
+            false,
+        )
+        .unwrap();
+        let thread = &mut system.kernel.scheduler.threads[index];
+        thread.status = ThreadStatus::Waiting(Wait {
+            objects: vec![QUIT, WORK],
+            kind: WaitKind::Any,
+            deadline: None,
+        });
+        thread.running = true;
+        // KeSetEvent(quit), the scheduler's check, then the title's store of 0
+        objects::set_signal_state(&mut system.memory, QUIT, 1).unwrap();
+        system.kernel.scheduler.wake(&mut system.memory, 0).unwrap();
+        objects::set_signal_state(&mut system.memory, QUIT, 0).unwrap();
+        // The worker gives the registers back
+        let thread = &mut system.kernel.scheduler.threads[index];
+        thread.running = false;
+        thread.take_satisfied_wait();
+        assert!(matches!(thread.status, ThreadStatus::Ready));
+        assert_eq!(thread.state.gpr[3], u64::from(crate::hle::status::WAIT_0));
+        // Nothing left over for a later wait
+        assert_eq!(thread.satisfied_wait, None);
     }
 
     /// Alone in the Dark starts 35 threads; stacks no longer come from the 16 MiB system data

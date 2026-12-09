@@ -21,7 +21,70 @@ pub(super) struct Readback {
     pub(super) format: vk::Format,
 }
 
+/// Changes of the front buffer logged at most (a title flipping between two images is one
+/// change; one swapping a new image each frame would flood the log)
+const FRONT_BUFFER_CHANGES_LOGGED: u32 = 64;
+
 impl VulkanRenderer {
+    /// Logs a swap showing an image neither of the two swaps before it showed: its address,
+    /// and whether an output holds it, holds it whole and current, or is missing (then the
+    /// frame is not shown). Logs too when the swaps start or stop showing images nothing
+    /// wrote since they were last shown (the screen stands still).
+    pub(super) fn log_front_buffer(&mut self, base: u32) {
+        let address = frey_gpu::bus::physical_address(base);
+        let version = self
+            .resolved
+            .get(&address)
+            .map_or(0, |resolved| resolved.version);
+        let before = self
+            .shown_front_buffers
+            .iter()
+            .find(|(shown, _)| *shown == address)
+            .map(|(_, version)| *version);
+        self.shown_front_buffers = [(address, version), self.shown_front_buffers[0]];
+        if self.front_buffer_changes >= FRONT_BUFFER_CHANGES_LOGGED {
+            return;
+        }
+        if let Some(before) = before {
+            let unchanged = before == version;
+            if unchanged != self.front_buffer_unchanged {
+                self.front_buffer_unchanged = unchanged;
+                self.front_buffer_changes += 1;
+                eprintln!(
+                    "frame {}: the swap shows {address:08X} (version {version}), {}",
+                    self.frames,
+                    match unchanged {
+                        true => "not written since it was last shown: the screen stands still",
+                        false => "written again: the screen moves",
+                    }
+                );
+            }
+            return;
+        }
+        self.front_buffer_changes += 1;
+        let state = match self.resolved.get(&address) {
+            None => "no output holds it: the frame is not shown".to_string(),
+            Some(resolved) if resolved.layout == vk::ImageLayout::UNDEFINED => {
+                "its output was never written: the frame is not shown".to_string()
+            }
+            Some(resolved) => format!(
+                "the output {}x{} {:?}, version {}{}",
+                resolved.image.width,
+                resolved.image.height,
+                resolved.image.format,
+                resolved.version,
+                match resolved.stale.is_empty() {
+                    true => "",
+                    false => ", with bytes another output wrote since (not shown)",
+                }
+            ),
+        };
+        eprintln!(
+            "frame {}: the swap shows {address:08X}: {state}",
+            self.frames
+        );
+    }
+
     /// Sends a changed host window to the recorder, which owns its Vulkan swapchain.
     pub(super) fn update_presenter(&mut self) {
         // The swapchain lives on the recording thread (it presents on the queue it submits

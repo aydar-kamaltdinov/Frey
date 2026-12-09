@@ -97,13 +97,98 @@ fn watch_value_range() -> Option<(u32, u32)> {
     ))
 }
 
-/// Physical pages handed out (the bump allocator of `allocate_physical`), shared by views
+/// The bytes of physical memory that the frames (page numbers) `frames` hold
+const fn frame_bytes(frames: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    frames.start << PAGE_SHIFT..frames.end << PAGE_SHIFT
+}
+
+/// The physical address of frame `frame`
+const fn frame_address(frame: usize) -> u32 {
+    (frame << PAGE_SHIFT) as u32
+}
+
+/// `frames` cut into runs of consecutive frame numbers, in order
+fn contiguous_runs(frames: &[usize]) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    frames
+        .chunk_by(|previous, next| previous + 1 == *next)
+        .map(|run| run[0]..run[0] + run.len())
+}
+
+/// Physical pages handed out, shared by views. Virtual memory takes its pages from the top
+/// down (`allocate_physical`), physical allocations theirs from the bottom of their range up
+/// (`allocate_physical_range`). Titles ask for physical memory below a bound (Far Cry 3: under
+/// 0x19000000, 64 KiB aligned) and, after freeing a block of it, for exact pieces of that block
+/// again; virtual pages taken from the bottom broke the bounded ranges up, and virtual pages
+/// taken from freed blocks made the exact requests fail, so virtual memory leaves frames a
+/// physical allocation held alone while it finds others
 #[derive(Default)]
 struct PhysicalPool {
     used: Vec<bool>,
     /// Pages ever handed out before: virgin OS-zeroed pages (`false`) need no `.fill(0)`
     dirty: Vec<bool>,
-    next: usize,
+    /// Pages a physical allocation has held (`allocate_physical_range`)
+    held_by_range: Vec<bool>,
+    /// Every page from here up is in use: the virtual pages' search starts below it
+    top: usize,
+}
+
+/// Which free frames virtual memory may take
+#[derive(Clone, Copy)]
+enum VirtualFrames {
+    /// Only frames no physical allocation has held
+    NeverHeldByRange,
+    /// Any free frame
+    Any,
+}
+
+impl PhysicalPool {
+    /// Whether virtual memory may take frame `page` under the rule `frames`
+    fn usable(&self, page: usize, frames: VirtualFrames) -> bool {
+        if self.used[page] {
+            return false;
+        }
+        match frames {
+            VirtualFrames::NeverHeldByRange => !self.held_by_range[page],
+            VirtualFrames::Any => true,
+        }
+    }
+
+    /// `count` usable frames for virtual memory, highest first, in increasing order: one
+    /// contiguous run when there is one (fewer host mappings), else scattered frames
+    /// (virtual pages need no contiguous frames)
+    fn frames_from_top(&self, count: usize, frames: VirtualFrames) -> Option<Vec<usize>> {
+        let mut end = self.top;
+        while end >= count {
+            match (end - count..end)
+                .rev()
+                .find(|&page| !self.usable(page, frames))
+            {
+                Some(unusable) => end = unusable,
+                None => return Some((end - count..end).collect()),
+            }
+        }
+        let mut scattered: Vec<usize> = (0..self.top)
+            .rev()
+            .filter(|&page| self.usable(page, frames))
+            .take(count)
+            .collect();
+        scattered.reverse();
+        (scattered.len() == count).then_some(scattered)
+    }
+
+    /// Marks `frames` in use; whether any was handed out before (to be zeroed)
+    fn take(&mut self, frames: &[usize]) -> bool {
+        let mut needs_zero = false;
+        for &frame in frames {
+            needs_zero |= self.dirty[frame];
+            self.used[frame] = true;
+            self.dirty[frame] = true;
+        }
+        while self.top > 0 && self.used[self.top - 1] {
+            self.top -= 1;
+        }
+        needs_zero
+    }
 }
 
 pub struct GuestMemory {
@@ -174,7 +259,8 @@ impl GuestMemory {
             pool: Arc::new(Mutex::new(PhysicalPool {
                 used: vec![false; PHYSICAL_PAGE_COUNT],
                 dirty: vec![false; PHYSICAL_PAGE_COUNT],
-                next: 0,
+                held_by_range: vec![false; PHYSICAL_PAGE_COUNT],
+                top: PHYSICAL_PAGE_COUNT,
             })),
             pages_state,
             xma: Default::default(),
@@ -354,39 +440,19 @@ impl GuestMemory {
         self.translate(address, false).is_ok()
     }
 
-    /// Takes `count` free physical pages, contiguous; returns the first page number.
-    /// Scans from `pool.next` to the end, then wraps around to `0..limit` so freed gaps below
-    /// `pool.next` are reused instead of failing with OOM. Returns `(first_frame, needs_zero)`.
-    fn allocate_physical(&mut self, count: usize) -> Option<(usize, bool)> {
+    /// Takes `count` free physical pages for virtual memory, from the top of RAM down,
+    /// sparing frames physical allocations held while others are free (`PhysicalPool`). The
+    /// frames in order and whether any was handed out before (to be zeroed)
+    fn allocate_physical(&mut self, count: usize) -> Option<(Vec<usize>, bool)> {
         let mut pool = self
             .pool
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let origin = pool.next;
-        for (begin, end) in [
-            (origin, PHYSICAL_PAGE_COUNT),
-            (
-                0,
-                origin
-                    .saturating_add(count.saturating_sub(1))
-                    .min(PHYSICAL_PAGE_COUNT),
-            ),
-        ] {
-            let mut start = begin;
-            while start + count <= end {
-                match (start..start + count).find(|&page| pool.used[page]) {
-                    Some(used) => start = used + 1,
-                    None => {
-                        let needs_zero = pool.dirty[start..start + count].iter().any(|&d| d);
-                        pool.used[start..start + count].fill(true);
-                        pool.dirty[start..start + count].fill(true);
-                        pool.next = start + count;
-                        return Some((start, needs_zero));
-                    }
-                }
-            }
-        }
-        None
+        let frames = pool
+            .frames_from_top(count, VirtualFrames::NeverHeldByRange)
+            .or_else(|| pool.frames_from_top(count, VirtualFrames::Any))?;
+        let needs_zero = pool.take(&frames);
+        Some((frames, needs_zero))
     }
 
     /// Takes a contiguous, aligned physical range inside `[low, high)` (byte addresses);
@@ -417,6 +483,7 @@ impl GuestMemory {
                         let needs_zero = pool.dirty[start..start + pages].iter().any(|&d| d);
                         pool.used[start..start + pages].fill(true);
                         pool.dirty[start..start + pages].fill(true);
+                        pool.held_by_range[start..start + pages].fill(true);
                         found = Some((start, needs_zero));
                         break;
                     }
@@ -425,12 +492,8 @@ impl GuestMemory {
             found
         };
         let (start, needs_zero) = allocated?;
-        if needs_zero {
-            let bytes = start << PAGE_SHIFT..(start + pages) << PAGE_SHIFT;
-            self.physical[bytes].fill(0);
-        }
-        self.touch_pages(start..start + pages);
-        Some((start << PAGE_SHIFT) as u32)
+        self.prepare_frames(start..start + pages, needs_zero);
+        Some(frame_address(start))
     }
 
     /// Returns a physical range to the pool and marks the freed pages touched so any
@@ -448,7 +511,17 @@ impl GuestMemory {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         pool.used[first..end].fill(false);
-        pool.next = pool.next.min(first);
+        pool.top = pool.top.max(end);
+    }
+
+    /// Readies frames just taken from the pool, before page table entries publish them
+    /// (Release): recycled ones are zeroed so no host thread sees stale bytes (virgin
+    /// OS-zeroed ones skip the faulting), and GPU resources watching them are invalidated
+    fn prepare_frames(&mut self, frames: std::ops::Range<usize>, needs_zero: bool) {
+        if needs_zero {
+            self.physical[frame_bytes(frames.clone())].fill(0);
+        }
+        self.touch_pages(frames);
     }
 
     /// Maps `size` bytes at `address` (page aligned) to fresh zeroed physical pages.
@@ -472,18 +545,12 @@ impl GuestMemory {
         if unmapped.is_empty() {
             return Ok(());
         }
-        let (physical, needs_zero) = self.allocate_physical(unmapped.len()).ok_or(fault)?;
-        // Zero recycled physical frames before publishing page table entries (Release) so
-        // other host threads never observe stale bytes; virgin OS-zeroed pages skip faulting.
-        if needs_zero {
-            let phys_start = physical << PAGE_SHIFT;
-            let phys_end = (physical + unmapped.len()) << PAGE_SHIFT;
-            self.physical[phys_start..phys_end].fill(0);
+        let (frames, needs_zero) = self.allocate_physical(unmapped.len()).ok_or(fault)?;
+        for frames_run in contiguous_runs(&frames) {
+            self.prepare_frames(frames_run, needs_zero);
         }
-        self.touch_pages(physical..physical + unmapped.len());
         let mut run: Option<(usize, usize, usize)> = None;
-        for (index, page) in unmapped.into_iter().enumerate() {
-            let frame = physical + index;
+        for (page, frame) in unmapped.into_iter().zip(frames) {
             self.pages[page].store(frame as PageEntry + 1, Ordering::Release);
             run = match run {
                 Some((first, first_frame, count))
@@ -552,7 +619,7 @@ impl GuestMemory {
                 .unwrap_or_else(|poison| poison.into_inner());
             for frame in freed {
                 pool.used[frame] = false;
-                pool.next = pool.next.min(frame);
+                pool.top = pool.top.max(frame + 1);
             }
         }
     }
@@ -926,6 +993,12 @@ impl GpuBus for GuestMemory {
         self.pages_state.watch(start, end);
     }
 
+    fn watch_as(&mut self, holds: frey_gpu::bus::Watched, physical: u32, length: u32) {
+        let start = gpu_address(physical);
+        let end = (start + length.max(1) as usize).min(PHYSICAL_SIZE);
+        self.pages_state.watch_as(start, end, holds);
+    }
+
     fn take_dirty(&mut self, physical: u32, length: u32) -> bool {
         let start = gpu_address(physical);
         let end = (start + length.max(1) as usize).min(PHYSICAL_SIZE);
@@ -949,7 +1022,8 @@ impl GpuBus for GuestMemory {
     }
 
     fn tracked_range_version(&self, physical: u32, length: u32) -> Option<u32> {
-        self.pages_state.tracked_range_version(gpu_address(physical), length)
+        self.pages_state
+            .tracked_range_version(gpu_address(physical), length)
     }
 
     fn range_version(&self, physical: u32, length: u32) -> Option<u32> {
@@ -1104,6 +1178,13 @@ impl GuestMemory {
 }
 
 impl Memory for GuestMemory {
+    fn store_faulted(&mut self, address: u32, entered: u64) {
+        if let Ok(start) = self.translate(address, true) {
+            self.pages_state
+                .store_faulted(start >> PAGE_SHIFT, address, entered);
+        }
+    }
+
     #[inline(always)]
     fn note_instruction(&mut self, pc: u32, lr: u32) {
         if self.watch.is_some() || watched::range().is_some() {
@@ -1408,6 +1489,64 @@ mod tests {
         assert_eq!(memory.read_u32(0xE000_1000).unwrap(), 9);
         assert_eq!(physical_to_window(0x2000, PHYSICAL_4K_BASE), 0xE000_1000);
         assert_eq!(window_to_physical(0xE000_1000), 0x2000);
+    }
+
+    #[test]
+    fn virtual_pages_leave_the_bottom_to_physical_ranges() {
+        const BOUND: u32 = 0x1900_0000;
+        let mut memory = GuestMemory::new();
+        // Virtual memory takes its frames from the top of RAM
+        memory.map(0x4000_0000, 0x10_0000).unwrap();
+        let frame = memory.translate(0x4000_0000, false).unwrap();
+        assert!(frame >= PHYSICAL_SIZE - 0x10_0000);
+        // A bounded, aligned physical range still comes from the bottom
+        let range = memory
+            .allocate_physical_range(0x4_0000, 0x1_0000, 0, BOUND)
+            .unwrap();
+        assert!(range + 0x4_0000 <= BOUND);
+    }
+
+    #[test]
+    fn virtual_pages_take_scattered_frames_without_a_contiguous_run() {
+        let mut memory = GuestMemory::new();
+        // Every other 64 KiB of RAM taken: no free run of two 64 KiB blocks is left
+        let blocks = PHYSICAL_SIZE as u32 / 0x1_0000;
+        for block in 0..blocks {
+            assert!(memory
+                .allocate_physical_range(
+                    0x1_0000,
+                    0x1_0000,
+                    block * 0x1_0000,
+                    block * 0x1_0000 + 0x1_0000
+                )
+                .is_some());
+        }
+        for block in (0..blocks).step_by(2) {
+            memory.free_physical_range(block * 0x1_0000, 0x1_0000);
+        }
+        memory.map(0x4000_0000, 0x2_0000).unwrap();
+        assert!(memory.is_mapped(0x4000_0000));
+        assert!(memory.is_mapped(0x4001_F000));
+    }
+
+    #[test]
+    fn virtual_pages_spare_a_freed_physical_block() {
+        const BLOCK: u32 = 0x1C00_0000;
+        const BLOCK_SIZE: u32 = 0x10_0000;
+        let mut memory = GuestMemory::new();
+        // The title takes a block at the top of RAM by its exact address and frees it
+        let high = PHYSICAL_SIZE as u32;
+        let block = memory
+            .allocate_physical_range(high - BLOCK, 0, BLOCK, high)
+            .unwrap();
+        memory.free_physical_range(block, high - BLOCK);
+        // Virtual memory mapped meanwhile goes elsewhere: the exact pieces are taken again
+        memory.map(0x4000_0000, BLOCK_SIZE).unwrap();
+        assert!(memory.translate(0x4000_0000, false).unwrap() < BLOCK as usize);
+        assert_eq!(
+            memory.allocate_physical_range(BLOCK_SIZE, 0, BLOCK, BLOCK + BLOCK_SIZE),
+            Some(BLOCK)
+        );
     }
 
     #[test]

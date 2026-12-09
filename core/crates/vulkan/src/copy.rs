@@ -85,6 +85,10 @@ pub enum Clamp {
     /// RGB 0..31.875, alpha 0..1: what a 7e3 surface holds (blending into it saturates there;
     /// kept as half floats, the surface's copies clamp)
     Float7e3Range,
+    /// Unsigned 16-bit integers (0..65535, rounded) over 65535: a resolve into a 16-bit
+    /// fixed-point format with an integer number format stores the integers, and the output
+    /// holds what a fetch of them reads as a fraction (an integer fetch times the range again)
+    Unsigned16Integer,
 }
 /// One triangle covers the viewport
 const VERTICES: u32 = 3;
@@ -537,5 +541,194 @@ mod copy_tests {
                 assert_eq!(pixels[offset..offset + 4], expected, "pixel ({x}, {y})");
             }
         }
+    }
+
+    /// Half-float bits of `value` (exact for the test's values: small integers over 65535 are
+    /// compared with a tolerance)
+    fn half_to_f32(bits: u16) -> f32 {
+        let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+        let exponent = ((bits >> 10) & 0x1F) as i32;
+        let mantissa = (bits & 0x3FF) as f32;
+        sign * match exponent {
+            0 => mantissa * 2f32.powi(-24),
+            _ => (1.0 + mantissa / 1024.0) * 2f32.powi(exponent - 15),
+        }
+    }
+
+    fn f32_to_half(value: f32) -> u16 {
+        // Values of this test are normal halves exactly representable
+        let bits = value.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        if value == 0.0 {
+            return sign;
+        }
+        let exponent = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+        let mantissa = ((bits >> 13) & 0x3FF) as u16;
+        sign | ((exponent as u16) << 10) | mantissa
+    }
+
+    /// A resolve into a 16-bit fixed format with the unsigned integer number format (Far Cry
+    /// 3's 7e3 scene with bias +11): the output holds the stored integers, rounded and clamped
+    /// to 0..65535, over 65535; alpha takes no bias
+    #[test]
+    #[ignore = "requires an available headless Vulkan device"]
+    fn an_integer_resolve_keeps_its_integers_as_fractions_of_the_range() {
+        const FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
+        const SCALE: f32 = 2048.0;
+        let texels: [[f32; 4]; 2] = [[4.0, 31.875, 0.25, 2.0], [-1.0, 40.0, 0.0, 0.0]];
+        let expected: [[f32; 4]; 2] = [[8192.0, 65280.0, 512.0, 2.0], [0.0, 65535.0, 0.0, 0.0]];
+        let source_bytes: Vec<u8> = texels
+            .iter()
+            .flatten()
+            .flat_map(|&value| f32_to_half(value).to_le_bytes())
+            .collect();
+        let pixels = copy_once(FORMAT, &source_bytes, 2, SCALE, Clamp::Unsigned16Integer);
+        for (index, expected) in expected.iter().flatten().enumerate() {
+            let value = half_to_f32(u16::from_le_bytes([
+                pixels[2 * index],
+                pixels[2 * index + 1],
+            ]));
+            let integer = value * 65535.0;
+            // Half floats near 1 step by 2^-11: 32 integers
+            assert!(
+                (integer - expected).abs() <= 32.0,
+                "component {index}: {integer} read as an integer, {expected} stored"
+            );
+        }
+    }
+
+    /// One copy of a `width`×1 source of `format` (its texels `source_bytes`) into a target of
+    /// the same size and format, RGB times `scale`, clamped as `clamp` says: the target's bytes
+    fn copy_once(
+        format: vk::Format,
+        source_bytes: &[u8],
+        width: u32,
+        scale: f32,
+        clamp: Clamp,
+    ) -> Vec<u8> {
+        let context = Context::new().expect("headless Vulkan required");
+        let source = context
+            .image(
+                width,
+                1,
+                format,
+                vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
+                vk::ImageAspectFlags::COLOR,
+            )
+            .unwrap();
+        let target = context
+            .image(
+                width,
+                1,
+                format,
+                vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                vk::ImageAspectFlags::COLOR,
+            )
+            .unwrap();
+        let staging = context
+            .buffer(
+                source_bytes.len() as u64,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                true,
+            )
+            .unwrap();
+        let device = context.vk();
+        let pipeline = CopyPipeline::new(device).unwrap();
+        let sizes = [vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1)];
+        // SAFETY: the coherent mapping holds the tightly packed source image; the pool and
+        // sampler serve the copy's one descriptor
+        let (pool, sampler) = unsafe {
+            std::ptr::copy_nonoverlapping(
+                source_bytes.as_ptr(),
+                staging.mapped.unwrap(),
+                source_bytes.len(),
+            );
+            let pool = device
+                .create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .max_sets(1)
+                        .pool_sizes(&sizes),
+                    None,
+                )
+                .unwrap();
+            let sampler = device
+                .create_sampler(&vk::SamplerCreateInfo::default(), None)
+                .unwrap();
+            (pool, sampler)
+        };
+        let set = pipeline.set(device, pool, source.view, sampler).unwrap();
+        context
+            .submit_and_wait(|device, command| {
+                use vk::ImageLayout as L;
+                barrier(
+                    device,
+                    command,
+                    &source,
+                    L::UNDEFINED,
+                    L::TRANSFER_DST_OPTIMAL,
+                );
+                let region = vk::BufferImageCopy::default()
+                    .image_subresource(layers(source.aspect))
+                    .image_extent(vk::Extent3D {
+                        width,
+                        height: 1,
+                        depth: 1,
+                    });
+                // SAFETY: the source is a transfer destination of the buffer's extent
+                unsafe {
+                    device.cmd_copy_buffer_to_image(
+                        command,
+                        staging.buffer,
+                        source.image,
+                        L::TRANSFER_DST_OPTIMAL,
+                        &[region],
+                    );
+                }
+                barrier(
+                    device,
+                    command,
+                    &source,
+                    L::TRANSFER_DST_OPTIMAL,
+                    L::SHADER_READ_ONLY_OPTIMAL,
+                );
+                barrier(
+                    device,
+                    command,
+                    &target,
+                    L::UNDEFINED,
+                    L::COLOR_ATTACHMENT_OPTIMAL,
+                );
+                pipeline.record(
+                    device,
+                    command,
+                    set,
+                    target.view,
+                    format,
+                    vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D { width, height: 1 },
+                    },
+                    [0, 0],
+                    scale,
+                    Gather::Texel,
+                    clamp,
+                );
+            })
+            .unwrap();
+        let pixels = context
+            .read_image(&target, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .unwrap();
+        // SAFETY: the copy and the readback have completed
+        unsafe {
+            device.destroy_descriptor_pool(pool, None);
+            device.destroy_sampler(sampler, None);
+        }
+        pipeline.destroy(device);
+        context.destroy_buffer(&staging);
+        context.destroy_image(&target);
+        context.destroy_image(&source);
+        pixels
     }
 }

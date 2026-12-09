@@ -24,6 +24,13 @@ pub fn physical_address(address: u32) -> u32 {
     }
 }
 
+/// What a watched range holds (`GpuBus::watch_as`); textures have their own watch
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Watched {
+    Vertices,
+    Indices,
+}
+
 pub trait GpuBus {
     fn read_physical(&mut self, physical: u32) -> u32;
     fn write_physical(&mut self, physical: u32, value: u32);
@@ -73,6 +80,12 @@ pub trait GpuBus {
 
     /// Starts reporting CPU writes to `[physical, physical + length)` (`take_dirty`).
     fn watch(&mut self, _physical: u32, _length: u32) {}
+
+    /// `watch`, naming what the range holds: counted apart in the report of what watching
+    /// costs
+    fn watch_as(&mut self, _holds: Watched, physical: u32, length: u32) {
+        self.watch(physical, length);
+    }
 
     /// `watch` for a texture's memory: writes there also change `texture_epoch`
     fn watch_for_textures(&mut self, physical: u32, length: u32) {

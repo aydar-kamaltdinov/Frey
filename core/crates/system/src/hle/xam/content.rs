@@ -533,9 +533,10 @@ pub fn xam_content_get_device_state(call: &mut Call) -> Result<Outcome, Failure>
     Ok(Outcome::Return(result))
 }
 
-/// The license mask reported: none (a trial). Beyond Good & Evil HD (820B004C) takes exactly 1
-/// as the full game; the device reference (a black box) runs it as a trial, so the menus match.
-const LICENSE_MASK: u32 = 0;
+/// The license mask reported: every bit, the full game with all its offers. Titles define the
+/// bits themselves (Beyond Good & Evil HD, 820B004C, takes bit 0 as the full game); a player's
+/// copy is a bought one, so no title runs as its trial.
+const LICENSE_MASK: u32 = u32::MAX;
 
 /// XamContentGetLicenseMask(mask*, XOVERLAPPED*) → ERROR_SUCCESS with the title's license bits
 pub fn xam_content_get_license_mask(call: &mut Call) -> Result<Outcome, Failure> {
@@ -548,7 +549,7 @@ pub fn xam_content_get_license_mask(call: &mut Call) -> Result<Outcome, Failure>
         .unwrap_or(LICENSE_MASK);
     call.memory.write_u32(mask, value)?;
     call.kernel
-        .note_once("XamContentGetLicenseMask: reported no license (a trial)");
+        .note_once("XamContentGetLicenseMask: reported the full license (every bit)");
     if overlapped != 0 {
         complete_overlapped(call, overlapped, ERROR_SUCCESS as u32, 0)?;
         return Ok(Outcome::Return(ERROR_IO_PENDING));
@@ -613,4 +614,69 @@ pub fn xam_content_delete(call: &mut Call) -> Result<Outcome, Failure> {
         return Ok(Outcome::Return(ERROR_IO_PENDING));
     }
     Ok(Outcome::Return(result))
+}
+
+/// Win32 ERROR_INSUFFICIENT_BUFFER
+const ERROR_INSUFFICIENT_BUFFER: u64 = 0x7A;
+
+/// The owner and lowercase file name of the package an XCONTENT_DATA names
+fn thumbnail_key(call: &mut Call, user: u32, data: u32) -> Result<(u64, String), Failure> {
+    let file_name = call
+        .memory
+        .read_c_string(data + CONTENT_DATA_FILE_NAME, CONTENT_FILE_NAME_LENGTH)?;
+    let file_name = String::from_utf8_lossy(&file_name).to_ascii_lowercase();
+    Ok((owner(call, user), file_name))
+}
+
+/// Ends a content call with `result`: through the XOVERLAPPED when there is one
+fn finish_content_call(call: &mut Call, overlapped: u32, result: u64) -> Result<Outcome, Failure> {
+    if overlapped != 0 {
+        complete_overlapped(call, overlapped, result as u32, 0)?;
+        return Ok(Outcome::Return(ERROR_IO_PENDING));
+    }
+    Ok(Outcome::Return(result))
+}
+
+/// XamContentSetThumbnail(user, XCONTENT_DATA*, picture, size, XOVERLAPPED*): the package's
+/// picture in the console's save lists. Kept for the run (XamContentGetThumbnail gives it
+/// back); Far Cry 3 sets one as it saves at a level's start (8247AC3C)
+pub fn xam_content_set_thumbnail(call: &mut Call) -> Result<Outcome, Failure> {
+    let (user, data, picture, size, overlapped) = (
+        call.argument_u32(0),
+        call.argument_u32(1),
+        call.argument_u32(2),
+        call.argument_u32(3),
+        call.argument_u32(4),
+    );
+    let key = thumbnail_key(call, user, data)?;
+    let mut bytes = vec![0; size as usize];
+    call.memory.read(picture, &mut bytes)?;
+    call.kernel
+        .note_once("XamContentSetThumbnail: pictures kept for the run only");
+    call.kernel.files.content.thumbnails.insert(key, bytes);
+    finish_content_call(call, overlapped, ERROR_SUCCESS)
+}
+
+/// XamContentGetThumbnail(user, XCONTENT_DATA*, buffer, DWORD* size, XOVERLAPPED*): the
+/// picture set this run; ERROR_FILE_NOT_FOUND without one, ERROR_INSUFFICIENT_BUFFER (the size
+/// written) when the buffer is null or short
+pub fn xam_content_get_thumbnail(call: &mut Call) -> Result<Outcome, Failure> {
+    let (user, data, buffer, size_inout, overlapped) = (
+        call.argument_u32(0),
+        call.argument_u32(1),
+        call.argument_u32(2),
+        call.argument_u32(3),
+        call.argument_u32(4),
+    );
+    let key = thumbnail_key(call, user, data)?;
+    let Some(picture) = call.kernel.files.content.thumbnails.get(&key).cloned() else {
+        return finish_content_call(call, overlapped, ERROR_FILE_NOT_FOUND);
+    };
+    let room = call.memory.read_u32(size_inout)?;
+    call.memory.write_u32(size_inout, picture.len() as u32)?;
+    if buffer == 0 || (room as usize) < picture.len() {
+        return finish_content_call(call, overlapped, ERROR_INSUFFICIENT_BUFFER);
+    }
+    call.memory.write(buffer, &picture)?;
+    finish_content_call(call, overlapped, ERROR_SUCCESS)
 }

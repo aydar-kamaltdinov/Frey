@@ -222,7 +222,7 @@ impl<'a> SharedMemory<'a> {
                 let commands = [command];
                 device
                     .queue_submit(
-                        self.device.queue,
+                        self.device.queue.lock().handle,
                         &[vk::SubmitInfo::default().command_buffers(&commands)],
                         fence,
                     )

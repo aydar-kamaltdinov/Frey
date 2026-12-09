@@ -41,7 +41,7 @@ const FLUSH_MASK: Reg = 6;
 const SMALLEST_NORMAL: Reg = 7;
 
 /// VSCR[NJ] (bit 16 of the word)
-const VSCR_NON_JAVA_BIT: u32 = 16;
+pub(super) const VSCR_NON_JAVA_BIT: u32 = 16;
 
 /// Host lane i holds i (TBL indices for lvlx/lvrx: guest element 15 - i)
 static ASCENDING: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
@@ -100,13 +100,37 @@ fn compare(mnemonic: &str) -> Option<(u32, u32)> {
         "vcmpgtsb" => (simd::CMGT, 0),
         "vcmpgtsh" => (simd::CMGT, 1),
         "vcmpgtsw" => (simd::CMGT, 2),
-        // Floats: false where either is NaN, as the interpreter's `compare_floats`
+        "vcmpequw128" => (simd::CMEQ, 2),
+        // Floats: false where either is NaN, as the interpreter's `compare_floats`; operands
+        // flushed in non-Java mode (the compare's emission)
         "vcmpeqfp" | "vcmpeqfp128" => (simd::FCMEQ, 0),
         "vcmpgefp" | "vcmpgefp128" => (simd::FCMGE, 0),
         "vcmpgtfp" | "vcmpgtfp128" => (simd::FCMGT, 0),
         _ => return None,
     })
 }
+
+/// vupkd3d128 kinds translated natively (interpreter `vupkd3d128`); the others go to its handler
+const UNPACK_D3DCOLOR: u32 = 0;
+const UNPACK_NORMSHORT2: u32 = 4;
+/// Byte indices (TBL; 0xFF gives 0) taking D3DCOLOR's bytes from host lane 0 (the guest's last
+/// element, 0xAARRGGBB) into the low byte of each lane: guest elements R, G, B, A are host
+/// lanes 3, 2, 1, 0
+static D3DCOLOR_BYTES: [u8; 16] = [
+    3, 0xFF, 0xFF, 0xFF, 0, 0xFF, 0xFF, 0xFF, 1, 0xFF, 0xFF, 0xFF, 2, 0xFF, 0xFF, 0xFF,
+];
+/// Byte indices putting NORMSHORT2's halves from host lane 0 into the top halves of host lanes
+/// 3 (the high half, guest element 0) and 2 (the low half), lanes 1 and 0 zero
+static NORMSHORT2_HALVES: [u8; 16] = [
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 1, 0xFF, 0xFF, 2, 3,
+];
+/// What NORMSHORT2's lanes add (host lanes 0-3, little-endian): 1.0, 0, and 3.0 under the two
+/// signed halves (3.0 + n * 2^-22 as the bits 0x40400000 + n)
+static NORMSHORT2_BIAS: [u8; 16] = [
+    0x00, 0x00, 0x80, 0x3F, 0, 0, 0, 0, 0x00, 0x00, 0x40, 0x40, 0x00, 0x00, 0x40, 0x40,
+];
+/// Bits of a half word (NORMSHORT2's fields)
+const HALF_BITS: u32 = 16;
 
 /// Host lane i holds 15 - i (lvsl/lvsr: guest element j holds j)
 static DESCENDING: [u8; 16] = [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0];
@@ -116,7 +140,7 @@ const VSCR_SATURATED: u64 = 1;
 /// Bytes of a vector; full-vector accesses ignore the low four address bits
 const VECTOR_BYTES: u32 = 16;
 
-fn vscr() -> u32 {
+pub(super) fn vscr() -> u32 {
     offset_of!(ThreadState, vscr) as u32
 }
 
@@ -240,8 +264,10 @@ fn pack(mnemonic: &str) -> Option<(Narrow, u32)> {
 /// Full-vector and word-element accesses: (store, element bytes or 16, VMX128 register field).
 fn access(mnemonic: &str) -> Option<(bool, u32, bool)> {
     Some(match mnemonic {
-        "lvx" | "lvxl" => (false, VECTOR_BYTES, false),
-        "lvx128" | "lvxl128" => (false, VECTOR_BYTES, true),
+        // lvewx loads the whole aligned vector as lvx (interpreter `load_element`): the
+        // element at the address is in place, the others are undefined
+        "lvx" | "lvxl" | "lvewx" => (false, VECTOR_BYTES, false),
+        "lvx128" | "lvxl128" | "lvewx128" => (false, VECTOR_BYTES, true),
         "stvx" | "stvxl" => (true, VECTOR_BYTES, false),
         "stvx128" | "stvxl128" => (true, VECTOR_BYTES, true),
         "stvewx" => (true, 4, false),
@@ -250,14 +276,47 @@ fn access(mnemonic: &str) -> Option<(bool, u32, bool)> {
     })
 }
 
+/// Single-precision exponent field: shift, width and the all-ones value of infinities and NaNs
+const SINGLE_EXPONENT_SHIFT: u32 = 23;
+const SINGLE_EXPONENT_BITS: u32 = 8;
+const SINGLE_EXPONENT_MAX: u32 = 255;
+
 /// A single-precision lane operation and its operand order: d = op(a, b), or a fused
 /// multiply-add d = x * y + z with (x, y, z) as register indices
 enum FloatOp {
     Binary(u32, usize, usize),
     MultiplyAdd(usize, usize, usize),
+    /// d = -(x * y - z), one rounding (vnmsubfp)
+    NegativeMultiplySubtract(usize, usize, usize),
+    /// d = op(x) of one operand (interpreter `map1`: no NaN ordering to keep)
+    Unary(Unary, usize),
     /// vmsum3fp128 / vmsum4fp128: products of the first `count` elements summed in element
     /// order (interpreter `dot3` / `dot4`), in every element
     Dot(u32, usize, usize),
+}
+
+/// One-operand single-precision operations as the interpreter computes them: the same host
+/// instructions give the same bits
+#[derive(Clone, Copy)]
+enum Unary {
+    /// FRINTN / FRINTM / FRINTZ / FRINTP
+    Round(u32),
+    /// 1 / x (vrefp: the interpreter's estimate is the exact quotient)
+    Reciprocal,
+    /// 1 / sqrt(x), rounded twice as the interpreter's
+    ReciprocalSquareRoot,
+}
+
+fn unary(mnemonic: &str) -> Option<Unary> {
+    Some(match mnemonic.trim_end_matches("128") {
+        "vrfin" => Unary::Round(simd::FRINTN),
+        "vrfim" => Unary::Round(simd::FRINTM),
+        "vrfiz" => Unary::Round(simd::FRINTZ),
+        "vrfip" => Unary::Round(simd::FRINTP),
+        "vrefp" => Unary::Reciprocal,
+        "vrsqrtefp" => Unary::ReciprocalSquareRoot,
+        _ => return None,
+    })
 }
 
 /// Single-precision operations (`interpreter::vector::float`): the register fields decide
@@ -281,11 +340,53 @@ fn float_op(mnemonic: &str, word: u32) -> Option<(usize, FloatOp)> {
         "vmaddfp" => (cd, FloatOp::MultiplyAdd(ca, rc(word), cb)),
         "vmaddfp128" => (d, FloatOp::MultiplyAdd(a, b, d)),
         "vmaddcfp128" => (d, FloatOp::MultiplyAdd(a, d, b)),
-        _ => return None,
+        // vD = -(vA * vC - vB); the VMX128 form -(vA * vB - vD)
+        "vnmsubfp" => (cd, FloatOp::NegativeMultiplySubtract(ca, rc(word), cb)),
+        "vnmsubfp128" => (d, FloatOp::NegativeMultiplySubtract(a, b, d)),
+        _ => match unary(mnemonic) {
+            Some(operation) if mnemonic.ends_with("128") => (d, FloatOp::Unary(operation, b)),
+            Some(operation) => (cd, FloatOp::Unary(operation, cb)),
+            None => return None,
+        },
     })
 }
 
 impl Emitter<'_> {
+    /// vmsum3fp128 / vmsum4fp128 with one rounding (interpreter `dot`): with the stepwise sum
+    /// of the factors TABLE × SECOND in RESULT, replaces it by the products and their sum in
+    /// double precision rounded once to single, unless the stepwise sum is not finite (its NaN
+    /// and overflow rules stand). Clobbers THIRD, TEMP, WRAPPED, A, B.
+    fn exact_dot(&mut self, count: u32) {
+        use host::*;
+        for element in 0..count {
+            self.emit(arm64::dup_scalar_word(TEMP, TABLE, 3 - element));
+            self.emit(arm64::fcvt_single_to_double(TEMP, TEMP));
+            self.emit(arm64::dup_scalar_word(WRAPPED, SECOND, 3 - element));
+            self.emit(arm64::fcvt_single_to_double(WRAPPED, WRAPPED));
+            if element == 0 {
+                self.emit(arm64::fp3(arm64::fp::FMUL, THIRD, TEMP, WRAPPED));
+            } else {
+                self.emit(arm64::fp3(arm64::fp::FMUL, TEMP, TEMP, WRAPPED));
+                self.emit(arm64::fp3(arm64::fp::FADD, THIRD, THIRD, TEMP));
+            }
+        }
+        self.emit(arm64::fcvt_double_to_single(THIRD, THIRD));
+        // Exponent 255: the stepwise sum is an infinity or a NaN, keep it
+        self.emit(arm64::fmov_to_general(A, RESULT));
+        self.emit(arm64::ubfx(
+            false,
+            A,
+            A,
+            SINGLE_EXPONENT_SHIFT,
+            SINGLE_EXPONENT_BITS,
+        ));
+        self.emit(arm64::cmp_imm(false, A, SINGLE_EXPONENT_MAX));
+        self.emit(arm64::fmov_to_general(A, RESULT));
+        self.emit(arm64::fmov_to_general(B, THIRD));
+        self.emit(arm64::csel(false, A, A, B, arm64::cond::EQ));
+        self.emit(arm64::fmov_from_general(RESULT, A));
+    }
+
     /// Reverses the 16 bytes of `v` (guest memory order ↔ register).
     fn reverse_vector(&mut self, v: Reg) {
         self.emit(arm64::simd2(simd::REV64, 0, v, v));
@@ -352,7 +453,8 @@ impl Emitter<'_> {
             let va = self.src_vr(a, TABLE);
             let vb = if b == a { va } else { self.src_vr(b, SECOND) };
             let vd = self.dst_vr(d, RESULT);
-            if op == simd::ORR && !invert && va == vb {
+            let copy = op == simd::ORR && !invert && va == vb;
+            if copy {
                 self.move_vr(vd, va);
             } else {
                 self.emit(arm64::simd3(op, 0, vd, va, vb));
@@ -360,7 +462,9 @@ impl Emitter<'_> {
                     self.emit(arm64::simd2(simd::NOT, 0, vd, vd));
                 }
             }
+            let flushed = copy && self.all_flushed(&[a]);
             self.commit_vr(vd, d);
+            self.mark_flushed_if(d, flushed);
             return true;
         }
         if let Some((kind, size)) = shift(mnemonic) {
@@ -388,8 +492,15 @@ impl Emitter<'_> {
         }
         if let Some((op, size)) = compare(mnemonic) {
             // All ones where true; the record form sets CR6: 8 all true, 2 none
-            let va = self.src_vr(a, TABLE);
-            let vb = self.src_vr(b, SECOND);
+            let mut va = self.src_vr(a, TABLE);
+            let mut vb = self.src_vr(b, SECOND);
+            if matches!(op, simd::FCMEQ | simd::FCMGE | simd::FCMGT) {
+                // Float compares read denormals as zero in non-Java mode, as every VMX
+                // float instruction does (AltiVec PEM 3.2.1)
+                self.flush_constants();
+                va = self.flushed_operand(TABLE, va, a);
+                vb = self.flushed_operand(SECOND, vb, b);
+            }
             let vd = self.dst_vr(d, RESULT);
             self.emit(arm64::simd3(op, size, vd, va, vb));
             self.commit_vr(vd, d);
@@ -421,33 +532,69 @@ impl Emitter<'_> {
                 FloatOp::Binary(op, x, y) => {
                     let vx = self.src_vr(x, TABLE);
                     let vy = self.src_vr(y, SECOND);
-                    self.flush_to(TABLE, vx);
-                    self.flush_to(SECOND, vy);
-                    self.emit(arm64::simd3(op, 0, RESULT, TABLE, SECOND));
-                    self.flush(RESULT);
+                    let fx = self.flushed_operand(TABLE, vx, x);
+                    let fy = self.flushed_operand(SECOND, vy, y);
+                    self.emit(arm64::simd3(op, 0, RESULT, fx, fy));
+                    // The minimum or maximum of flushed values is one of them (or a NaN)
+                    if op != simd::FMIN && op != simd::FMAX {
+                        self.flush(RESULT);
+                    }
                     // NaNs in VMX operand order: vA, then vB
-                    self.vector_nan_priority(&[SECOND, TABLE]);
+                    self.vector_nan_priority(&[fy, fx]);
                 }
                 FloatOp::MultiplyAdd(x, y, z) => {
                     let vx = self.src_vr(x, TABLE);
                     let vy = self.src_vr(y, SECOND);
                     let vz = self.src_vr(z, THIRD);
-                    self.flush_to(TABLE, vx);
-                    self.flush_to(SECOND, vy);
-                    self.flush_to(THIRD, vz);
-                    self.emit(arm64::simd3(simd::ORR, 0, RESULT, THIRD, THIRD));
-                    self.emit(arm64::simd3(simd::FMLA, 0, RESULT, TABLE, SECOND));
+                    let fx = self.flushed_operand(TABLE, vx, x);
+                    let fy = self.flushed_operand(SECOND, vy, y);
+                    let fz = self.flushed_operand(THIRD, vz, z);
+                    self.emit(arm64::simd3(simd::ORR, 0, RESULT, fz, fz));
+                    self.emit(arm64::simd3(simd::FMLA, 0, RESULT, fx, fy));
                     self.flush(RESULT);
                     // NaNs in VMX operand order: the first factor, the addend, the second factor
-                    self.vector_nan_priority(&[SECOND, THIRD, TABLE]);
+                    self.vector_nan_priority(&[fy, fz, fx]);
+                }
+                FloatOp::NegativeMultiplySubtract(x, y, z) => {
+                    // -(x * y + (-z)): negating the fused result (not z - x * y) keeps the
+                    // interpreter's zero sign, -0 for an exact zero
+                    let vx = self.src_vr(x, TABLE);
+                    let vy = self.src_vr(y, SECOND);
+                    let vz = self.src_vr(z, THIRD);
+                    let fx = self.flushed_operand(TABLE, vx, x);
+                    let fy = self.flushed_operand(SECOND, vy, y);
+                    let fz = self.flushed_operand(THIRD, vz, z);
+                    self.emit(arm64::simd2(simd::FNEG, 0, RESULT, fz));
+                    self.emit(arm64::simd3(simd::FMLA, 0, RESULT, fx, fy));
+                    self.emit(arm64::simd2(simd::FNEG, 0, RESULT, RESULT));
+                    self.flush(RESULT);
+                    // NaNs in VMX operand order: the first factor, the subtrahend, the second
+                    self.vector_nan_priority(&[fy, fz, fx]);
+                }
+                FloatOp::Unary(operation, x) => {
+                    let vx = self.src_vr(x, TABLE);
+                    self.flushed_input(TABLE, vx, x);
+                    match operation {
+                        Unary::Round(op) => self.emit(arm64::simd2(op, 0, RESULT, TABLE)),
+                        Unary::Reciprocal => {
+                            self.emit(arm64::one_single_lanes(RESULT));
+                            self.emit(arm64::simd3(simd::FDIV, 0, RESULT, RESULT, TABLE));
+                        }
+                        Unary::ReciprocalSquareRoot => {
+                            self.emit(arm64::simd2(simd::FSQRT, 0, TABLE, TABLE));
+                            self.emit(arm64::one_single_lanes(RESULT));
+                            self.emit(arm64::simd3(simd::FDIV, 0, RESULT, RESULT, TABLE));
+                        }
+                    }
+                    self.flush(RESULT);
                 }
                 FloatOp::Dot(count, x, y) => {
                     // Flushed factors, products rounded each, summed element 0 first (host
                     // lane 3: elements are stored from the top lane down), the sum flushed
                     let vx = self.src_vr(x, TABLE);
                     let vy = self.src_vr(y, SECOND);
-                    self.flush_to(TABLE, vx);
-                    self.flush_to(SECOND, vy);
+                    self.flushed_input(TABLE, vx, x);
+                    self.flushed_input(SECOND, vy, y);
                     // Products in RESULT
                     self.emit(arm64::simd3(simd::FMUL, 0, RESULT, TABLE, SECOND));
                     // (p - p) == (p - p) is true in every lane iff all 4 products are finite
@@ -499,6 +646,7 @@ impl Emitter<'_> {
                         self.emit(arm64::dup_scalar_word(TEMP, THIRD, 3 - element));
                         self.emit(arm64::fadd_single(RESULT, RESULT, TEMP));
                     }
+                    self.exact_dot(count);
                     self.flush(RESULT);
                     self.emit(arm64::dup_element(2, RESULT, RESULT, 0));
                 }
@@ -506,6 +654,10 @@ impl Emitter<'_> {
             let vd = self.dst_vr(destination, RESULT);
             self.move_vr(vd, RESULT);
             self.commit_vr(vd, destination);
+            // Its result is flushed: the next float operation reading it need not flush again
+            if !self.in_stub {
+                self.flushed_vrs.mark(destination);
+            }
             return true;
         }
         if let Some((op, size)) = pack(mnemonic) {
@@ -583,7 +735,9 @@ impl Emitter<'_> {
                 let vb = self.src_vr(b, SECOND);
                 let vd = self.dst_vr(d, RESULT);
                 self.emit(arm64::simd3(op, size, vd, vb, va));
+                let flushed = size == 2 && self.all_flushed(&[a, b]);
                 self.commit_vr(vd, d);
+                self.mark_flushed_if(d, flushed);
             }
             "vupkhsb" | "vupkhsb128" | "vupklsb" | "vupklsb128" | "vupkhsh" | "vupklsh" => {
                 // Guest high elements are the host's upper half
@@ -620,7 +774,9 @@ impl Emitter<'_> {
                 let vb = self.src_vr(b, SECOND);
                 let vd = self.dst_vr(d, RESULT);
                 self.emit(arm64::dup_element(size, vd, vb, count - 1 - element));
+                let flushed = size == 2 && self.all_flushed(&[b]);
                 self.commit_vr(vd, d);
+                self.mark_flushed_if(d, flushed);
             }
             "vspltisb" | "vspltish" | "vspltisw" | "vspltisw128" => {
                 let size = match mnemonic.trim_end_matches("128") {
@@ -645,7 +801,9 @@ impl Emitter<'_> {
                 self.load_constant_vector(THIRD, &permute_words_table()[control]);
                 let vd = self.dst_vr(d, RESULT);
                 self.emit(arm64::tbl1(vd, vb, THIRD));
+                let flushed = self.all_flushed(&[b]);
                 self.commit_vr(vd, d);
+                self.mark_flushed_if(d, flushed);
             }
             "vrlimi128" => {
                 let (mask, rotate) = (ra(word) & 0xF, field(word, 6, 2) as usize);
@@ -666,16 +824,38 @@ impl Emitter<'_> {
                 let left = mnemonic.starts_with("stvl");
                 self.vector_shifted_store(handler, left, d, word, pc, index);
             }
-            "vcfsx" => {
-                // Signed words / 2^UIMM (exact to single, as SCVTF's fixed point)
+            "vupkd3d128" if ra(word) as u32 == UNPACK_D3DCOLOR => {
+                // Each byte of the color as 1.0's bits with the byte in the low mantissa
+                let vb = self.src_vr(b, SECOND);
+                self.load_constant_vector(TABLE, &D3DCOLOR_BYTES);
+                self.emit(arm64::tbl1(RESULT, vb, TABLE));
+                self.emit(arm64::one_single_lanes(TEMP));
+                let vd = self.dst_vr(d, RESULT);
+                self.emit(arm64::simd3(simd::ORR, 0, vd, RESULT, TEMP));
+                self.commit_vr(vd, d);
+            }
+            "vupkd3d128" if ra(word) as u32 == UNPACK_NORMSHORT2 => {
+                // The signed halves added to 3.0's bits, then 0 and 1.0
+                let vb = self.src_vr(b, SECOND);
+                self.load_constant_vector(TABLE, &NORMSHORT2_HALVES);
+                self.emit(arm64::tbl1(RESULT, vb, TABLE));
+                self.emit(arm64::sshr_words(RESULT, RESULT, HALF_BITS));
+                self.load_constant_vector(TEMP, &NORMSHORT2_BIAS);
+                let vd = self.dst_vr(d, RESULT);
+                self.emit(arm64::simd3(simd::ADD, 2, vd, RESULT, TEMP));
+                self.commit_vr(vd, d);
+            }
+            "vcfsx" | "vcsxwfp128" => {
+                // Signed words / 2^UIMM, rounded once as SCVTF's fixed point (the interpreter
+                // divides the exact double)
                 let scale = ra(word) as u32;
                 let vb = self.src_vr(b, TABLE);
                 let vd = self.dst_vr(d, RESULT);
                 self.emit(arm64::scvtf_vector(vd, vb, scale));
                 self.commit_vr(vd, d);
             }
-            "vcfux" => {
-                // Unsigned words / 2^UIMM (exact to single, as UCVTF's fixed point)
+            "vcfux" | "vcuxwfp128" => {
+                // Unsigned words / 2^UIMM, rounded once as UCVTF's fixed point
                 let scale = ra(word) as u32;
                 let vb = self.src_vr(b, TABLE);
                 let vd = self.dst_vr(d, RESULT);
@@ -777,7 +957,8 @@ impl Emitter<'_> {
     /// `FLUSH_MASK` and `SMALLEST_NORMAL` for `flush`, cached across consecutive VMX float ops
     /// in the block until a helper call (`mtvscr`) or loop head
     fn flush_constants(&mut self) {
-        if !self.in_stub && self.vscr_flush_ready {
+        // FPCR.FZ flushes (`Flush::Hardware`): no constants
+        if self.flush == super::Flush::Hardware || !self.in_stub && self.vscr_flush_ready {
             return;
         }
         self.emit_flush_constants();
@@ -789,54 +970,108 @@ impl Emitter<'_> {
     /// Non-Java mode: copies `src` to `dst` with denormal lanes flushed to signed zero
     /// (clobbers TEMP; leaves `src` intact when `dst != src`)
     fn flush_to(&mut self, dst: Reg, src: Reg) {
-        // |src| bits below the smallest normal (zero included: unchanged by clearing)
-        self.emit(arm64::simd3(simd::AND, 0, TEMP, src, FLUSH_MASK));
-        self.emit(arm64::simd3(simd::CMHI, 2, TEMP, SMALLEST_NORMAL, TEMP));
+        debug_assert_eq!(self.flush, super::Flush::Software);
+        // Counted for the choice of `Flush` (`Emitter::flushes`)
+        self.flushes += 1;
+        // Lanes with |src| below the smallest normal (zero included: unchanged by clearing;
+        // NaN compares false). FPCR.FZ is clear in software-flushing blocks, so the absolute
+        // compare sees denormals as they are
+        self.emit(arm64::simd3(simd::FACGT, 0, TEMP, SMALLEST_NORMAL, src));
         self.emit(arm64::simd3(simd::AND, 0, TEMP, TEMP, FLUSH_MASK));
         self.emit(arm64::simd3(simd::BIC, 0, dst, src, TEMP));
     }
 
+    /// A float operation's operand: guest VR `register`, held in `src`, copied to `dst`
+    /// flushed. A value this block's float operations made is flushed already
+    /// (`flushed_vrs`): it is only moved (in a slow path nothing is assumed)
+    fn flushed_input(&mut self, dst: Reg, src: Reg, register: usize) {
+        if self.reads_flushed(register) {
+            self.move_vr(dst, src);
+        } else {
+            self.flush_to(dst, src);
+        }
+    }
+
+    /// A float operation's operand that the operation only reads: guest VR `register`, held in
+    /// `src`, flushed into `scratch`, or `src` itself when this block's float operations made
+    /// it (flushed already, `flushed_vrs`): no copy then
+    fn flushed_operand(&mut self, scratch: Reg, src: Reg, register: usize) -> Reg {
+        if self.reads_flushed(register) {
+            src
+        } else {
+            self.flush_to(scratch, src);
+            scratch
+        }
+    }
+
+    /// Whether every one of `registers` holds a flushed value (`flushed_vrs`; nothing is
+    /// assumed in a slow path). An operation moving whole words of them makes one too
+    fn all_flushed(&self, registers: &[usize]) -> bool {
+        !self.in_stub && registers.iter().all(|&r| self.flushed_vrs.holds(r))
+    }
+
+    /// After `commit_vr`: `register` holds a flushed value when `flushed` (whole words of
+    /// flushed values: copies, word splats, merges and permutes)
+    fn mark_flushed_if(&mut self, register: usize, flushed: bool) {
+        if flushed {
+            self.flushed_vrs.mark(register);
+        }
+    }
+
     /// Non-Java mode: denormal lanes of `v` become zero of their sign (clobbers TEMP)
     fn flush(&mut self, v: Reg) {
-        self.flush_to(v, v);
+        if self.flush == super::Flush::Software {
+            self.flush_to(v, v);
+        }
+    }
+
+    /// Whether a float operation reads guest VR `register` flushed as it is: the host flushes
+    /// (FPCR.FZ, `Flush::Hardware`), or this block's float operations made its value
+    /// (`flushed_vrs`; nothing is assumed in a slow path)
+    fn reads_flushed(&self, register: usize) -> bool {
+        self.flush == super::Flush::Hardware || !self.in_stub && self.flushed_vrs.holds(register)
     }
 
     /// The propagating binary/FMLA operations can have no NaN operands when every result
     /// lane is numeric. Only a result containing a NaN needs the operand-priority repair.
-    /// UMINV makes one NaN lane sufficient; flushing above preserves NaN classification.
+    /// FMAXV makes one NaN lane give a NaN, which compares unordered; flushing above
+    /// preserves NaN classification.
     fn vector_nan_priority(&mut self, operands: &[Reg]) {
-        let done = self.begin_conditional();
-        self.emit(arm64::simd3(simd::FCMEQ, 0, TEMP, RESULT, RESULT));
-        self.emit(arm64::uminv_bytes(TEMP, TEMP));
-        self.emit(arm64::fmov_to_general(host::A, TEMP));
+        self.emit(arm64::fmaxv_single(TEMP, RESULT));
+        self.emit(arm64::fcmp_single(TEMP, TEMP));
         let known = self.asm.snapshot();
-        self.asm.compare_zero_to(host::A, false, true, done);
-        for &operand in operands {
-            self.nan_override(operand);
-        }
-        self.end_conditional(done);
-        // nan_override quiets all lanes of its host operand, including numeric lanes.
-        // A cached state load in those registers is invalid on one way into this join.
-        let mut changed = vec![
+        let entry = self.asm.label();
+        let join = self.asm.label();
+        self.asm.b_cond_to(arm64::cond::VS, entry);
+        self.asm.bind(join);
+        self.slow.push(super::Slow::NanRepair {
+            entry,
+            join,
+            operands: operands.to_vec(),
+        });
+        // The repair writes RESULT and its scratch registers; it only reads the operands
+        // (cache registers among them, `flushed_operand`). A state load known in those it
+        // writes is invalid on one way into this join
+        let changed = [
             (true, RESULT),
             (true, TEMP),
             (true, WRAPPED),
             (false, host::A),
         ];
-        changed.extend(operands.iter().map(|&operand| (true, operand)));
         self.asm.restore(known, &changed);
     }
 
     /// RESULT = v quieted in the lanes where `v` is a NaN (applied from the lowest-priority
-    /// operand up, so the first NaN in operand order wins; clobbers v, TEMP, WRAPPED)
-    fn nan_override(&mut self, v: Reg) {
+    /// operand up, so the first NaN in operand order wins; clobbers TEMP, WRAPPED)
+    pub(super) fn nan_override(&mut self, v: Reg) {
         // TEMP = lanes that are NaN (not equal to themselves)
         self.emit(arm64::simd3(simd::FCMEQ, 0, TEMP, v, v));
         self.emit(arm64::simd2(simd::NOT, 0, TEMP, TEMP));
         self.asm.load_constant(false, host::A, 0x0040_0000);
         self.emit(arm64::dup_general(2, WRAPPED, host::A));
-        self.emit(arm64::simd3(simd::ORR, 0, v, v, WRAPPED));
-        self.emit(arm64::simd3(simd::BSL, 0, TEMP, v, RESULT));
+        // The quieted NaNs in WRAPPED: `v` itself stays (vmsum's one rounding reads it again)
+        self.emit(arm64::simd3(simd::ORR, 0, WRAPPED, v, WRAPPED));
+        self.emit(arm64::simd3(simd::BSL, 0, TEMP, WRAPPED, RESULT));
         self.emit(arm64::simd3(simd::ORR, 0, RESULT, TEMP, TEMP));
     }
 

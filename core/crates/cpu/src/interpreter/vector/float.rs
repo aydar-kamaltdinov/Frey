@@ -20,6 +20,24 @@ impl Context {
             value
         }
     }
+
+    /// A result whose exact value (before rounding) is `exact`: in non-Java mode a zero of its
+    /// sign when that is below the smallest normal, as the PEM detects underflow before
+    /// rounding (3.2.4.6): a product just below 2^-126 that rounds up to it is zero there
+    fn flush_result(&self, value: f32, exact: f64) -> f32 {
+        if self.non_java && exact != 0.0 && exact.abs() < SMALLEST_NORMAL {
+            0.0f32.copysign(exact as f32)
+        } else {
+            self.flush(value)
+        }
+    }
+
+    /// The four elements of `value` as an instruction reads them (denormals flushed in
+    /// non-Java mode: compares too, AltiVec PEM 3.2.1 "denormalized input operands are
+    /// flushed ... before being used by the instruction")
+    pub(super) fn flush_lanes(&self, value: u128) -> u128 {
+        from_floats(floats(value).map(|element| self.flush(element)))
+    }
 }
 
 /// The first NaN of `operands` in VMX order (vA, vB, vC), quieted: the result of any
@@ -33,6 +51,9 @@ fn first_nan(operands: &[f32]) -> Option<f32> {
         .find(|value| value.is_nan())
         .map(|value| f32::from_bits(value.to_bits() | QUIET))
 }
+
+/// 2^-126, the smallest normal single: exact results below it underflow (`flush_result`)
+const SMALLEST_NORMAL: f64 = f32::MIN_POSITIVE as f64;
 
 /// The NaN an operation makes from non-NaN operands (inf * 0, inf - inf): ARM's default NaN,
 /// fixed here so the result does not depend on the host
@@ -52,59 +73,88 @@ fn ordered(x: f32, y: f32, operation: impl FnOnce() -> f32) -> f32 {
     }
 }
 
-fn map2(a: u128, b: u128, context: &Context, f: impl Fn(f32, f32) -> f32) -> u128 {
+/// `f` of each pair of elements (flushed), the result flushed by its exact value `exact`
+/// (`flush_result`)
+fn map2(
+    a: u128,
+    b: u128,
+    context: &Context,
+    f: impl Fn(f32, f32) -> f32,
+    exact: impl Fn(f32, f32) -> f64,
+) -> u128 {
     let (a, b) = (floats(a), floats(b));
     from_floats(std::array::from_fn(|i| {
         if let Some(nan) = first_nan(&[a[i], b[i]]) {
             return nan;
         }
-        context.flush(f(context.flush(a[i]), context.flush(b[i])))
+        let (x, y) = (context.flush(a[i]), context.flush(b[i]));
+        context.flush_result(f(x, y), exact(x, y))
     }))
 }
 
-fn map1(b: u128, context: &Context, f: impl Fn(f32) -> f32) -> u128 {
+/// The exact value of an operation whose results below 2^-126 are exact (sums: every single
+/// is a multiple of 2^-149, so a sum that small is one too; maximum, minimum, rounding):
+/// the rounded result itself
+fn as_rounded(f: impl Fn(f32, f32) -> f32) -> impl Fn(f32, f32) -> f64 {
+    move |x, y| f64::from(f(x, y))
+}
+
+/// `f` of each element (flushed), the result flushed by its exact value `exact`
+fn map1(b: u128, context: &Context, f: impl Fn(f32) -> f32, exact: impl Fn(f32) -> f64) -> u128 {
     let b = floats(b);
     from_floats(std::array::from_fn(|i| {
-        context.flush(f(context.flush(b[i])))
+        let x = context.flush(b[i]);
+        context.flush_result(f(x), exact(x))
     }))
 }
 
 pub fn add(a: u128, b: u128, context: &mut Context) -> u128 {
-    map2(a, b, context, |x, y| x + y)
+    map2(a, b, context, |x, y| x + y, as_rounded(|x, y| x + y))
 }
 
 pub fn subtract(a: u128, b: u128, context: &mut Context) -> u128 {
-    map2(a, b, context, |x, y| x - y)
+    map2(a, b, context, |x, y| x - y, as_rounded(|x, y| x - y))
 }
 
 pub fn multiply(a: u128, b: u128, context: &mut Context) -> u128 {
-    map2(a, b, context, |x, y| x * y)
+    // A product of singles is exact in f64
+    map2(
+        a,
+        b,
+        context,
+        |x, y| x * y,
+        |x, y| f64::from(x) * f64::from(y),
+    )
 }
 
 /// The PEM's max/min: NaN operands propagate (handled by `map2`) and signed zeros obey
 /// vmaxfp(+0.0, -0.0) = +0.0, vminfp(+0.0, -0.0) = -0.0 (AltiVec PEM Rev. 3, chapter 6).
 pub fn maximum(a: u128, b: u128, context: &mut Context) -> u128 {
-    map2(a, b, context, |x, y| {
-        if x == 0.0 && y == 0.0 {
-            f32::from_bits(x.to_bits() & y.to_bits())
-        } else if x > y {
-            x
-        } else {
-            y
-        }
-    })
+    map2(a, b, context, larger, as_rounded(larger))
 }
 
 pub fn minimum(a: u128, b: u128, context: &mut Context) -> u128 {
-    map2(a, b, context, |x, y| {
-        if x == 0.0 && y == 0.0 {
-            f32::from_bits(x.to_bits() | y.to_bits())
-        } else if x < y {
-            x
-        } else {
-            y
-        }
-    })
+    map2(a, b, context, smaller, as_rounded(smaller))
+}
+
+fn larger(x: f32, y: f32) -> f32 {
+    if x == 0.0 && y == 0.0 {
+        f32::from_bits(x.to_bits() & y.to_bits())
+    } else if x > y {
+        x
+    } else {
+        y
+    }
+}
+
+fn smaller(x: f32, y: f32) -> f32 {
+    if x == 0.0 && y == 0.0 {
+        f32::from_bits(x.to_bits() | y.to_bits())
+    } else if x < y {
+        x
+    } else {
+        y
+    }
 }
 
 /// `a * c + b` with a single rounding
@@ -114,57 +164,80 @@ pub fn multiply_add(a: u128, c: u128, b: u128, context: &Context) -> u128 {
         if let Some(nan) = first_nan(&[a[i], b[i], c[i]]) {
             return nan;
         }
-        let value = context
-            .flush(a[i])
-            .mul_add(context.flush(c[i]), context.flush(b[i]));
-        context.flush(value)
+        let (x, y, z) = (
+            context.flush(a[i]),
+            context.flush(c[i]),
+            context.flush(b[i]),
+        );
+        // The exact value in f64 (the product is exact there; the sum rounds only at f64
+        // precision, which decides underflow differently only within 2^-53 of 2^-126)
+        let exact = f64::from(x).mul_add(f64::from(y), f64::from(z));
+        context.flush_result(x.mul_add(y, z), exact)
     }))
 }
 
-/// `-(a * c - b)` with a single rounding
+/// `-(a * c - b)` with a single rounding, then negated: an exact zero difference gives -0
+/// (AltiVec PEM: vD = -RndToNearFP32(vA * vC - vB))
 pub fn negative_multiply_subtract(a: u128, c: u128, b: u128, context: &Context) -> u128 {
     let (a, c, b) = (floats(a), floats(c), floats(b));
     from_floats(std::array::from_fn(|i| {
         if let Some(nan) = first_nan(&[a[i], b[i], c[i]]) {
             return nan;
         }
-        let value = -context
-            .flush(a[i])
-            .mul_add(context.flush(c[i]), -context.flush(b[i]));
-        context.flush(value)
+        let (x, y, z) = (
+            context.flush(a[i]),
+            context.flush(c[i]),
+            context.flush(b[i]),
+        );
+        let difference = x.mul_add(y, -z);
+        // As `multiply_add`'s
+        let exact = -f64::from(x).mul_add(f64::from(y), -f64::from(z));
+        // The negation stays a step of its own: the compiler folds `-fma(a, c, -b)` into one
+        // AArch64 FNMADD, `-(a * c) + b`, which rounds an exact zero to +0
+        context.flush_result(-std::hint::black_box(difference), exact)
     }))
 }
 
 pub fn reciprocal_estimate(b: u128, context: &mut Context) -> u128 {
-    map1(b, context, |x| 1.0 / x)
+    // The exact quotient in f64 (below 2^-126 exactly when |x| > 2^126)
+    map1(b, context, |x| 1.0 / x, |x| 1.0 / f64::from(x))
 }
 
 pub fn reciprocal_square_root_estimate(b: u128, context: &mut Context) -> u128 {
-    map1(b, context, |x| 1.0 / x.sqrt())
+    // Never below 2^-126 (singles stay below 2^128)
+    map1(
+        b,
+        context,
+        |x| 1.0 / x.sqrt(),
+        |x| f64::from(1.0 / x.sqrt()),
+    )
 }
 
 pub fn exp2_estimate(b: u128, context: &mut Context) -> u128 {
-    map1(b, context, f32::exp2)
+    map1(b, context, f32::exp2, |x| f64::from(x).exp2())
 }
 
 pub fn log2_estimate(b: u128, context: &mut Context) -> u128 {
-    map1(b, context, f32::log2)
+    // Never below 2^-126 but zero: log2 of the singles next to 1 is near 2^-23
+    map1(b, context, f32::log2, |x| f64::from(x.log2()))
 }
 
 pub fn round_nearest(b: u128, context: &mut Context) -> u128 {
-    map1(b, context, f32::round_ties_even)
+    map1(b, context, f32::round_ties_even, |x| {
+        f64::from(f32::round_ties_even(x))
+    })
 }
 
 pub fn round_zero(b: u128, context: &mut Context) -> u128 {
-    map1(b, context, f32::trunc)
+    map1(b, context, f32::trunc, |x| f64::from(f32::trunc(x)))
 }
 
 pub fn round_positive(b: u128, context: &mut Context) -> u128 {
-    map1(b, context, f32::ceil)
+    map1(b, context, f32::ceil, |x| f64::from(f32::ceil(x)))
 }
 
 pub fn round_negative(b: u128, context: &mut Context) -> u128 {
-    map1(b, context, f32::floor)
+    map1(b, context, f32::floor, |x| f64::from(f32::floor(x)))
 }
 
 /// Integer words to floats, divided by 2^scale (vcfsx/vcfux and the VMX128 forms)
@@ -214,8 +287,18 @@ pub fn dot3(a: u128, b: u128, context: &mut Context) -> u128 {
     dot(a, b, 3, context)
 }
 
-/// Products of the first `count` elements (flushed factors, each rounded) summed in element
-/// order, the sum flushed, in every element; NaNs by `ordered` at each step
+/// Products of the first `count` elements (flushed factors) summed with one rounding, the sum
+/// flushed, in every element. Games build object-to-clip matrices with these dot products from
+/// terms of hundreds that cancel down to a few units (Fable II's poster on a wall: world
+/// coordinates near 180, depth rows near 5). Rounding each product and each partial sum leaves
+/// an error of the hundreds' last bit, 1.5e-5, in the depth constants: 0.75 mm of depth at
+/// 5 m, more than the poster's gap to the wall, so it fell behind the wall in some frames
+/// while the camera moved. One rounding leaves the result's own last bit (5e-7); the title
+/// shows no such flicker on the console. Exact products and their sum in f64 (exact but for
+/// 2^-53 of the largest term), then one rounding to single: it can differ from one exact
+/// rounding only when the f64 sum lies within 2^-53 of a single rounding boundary.
+/// A non-finite product or sum keeps the stepwise result and its NaN rules (`ordered` at each
+/// step, `overflow_as_nan`).
 fn dot(a: u128, b: u128, count: usize, context: &Context) -> u128 {
     let (a, b) = (floats(a), floats(b));
     let product = |i: usize| {
@@ -226,6 +309,12 @@ fn dot(a: u128, b: u128, count: usize, context: &Context) -> u128 {
     for i in 1..count {
         let term = product(i);
         sum = ordered(sum, term, || sum + term);
+    }
+    if sum.is_finite() {
+        let exact: f64 = (0..count)
+            .map(|i| context.flush(a[i]) as f64 * context.flush(b[i]) as f64)
+            .sum();
+        return from_floats([context.flush_result(exact as f32, exact); 4]);
     }
     from_floats([context.flush(sum); 4])
 }
@@ -254,6 +343,27 @@ pub fn dot4(a: u128, b: u128, context: &mut Context) -> u128 {
 mod tests {
     use super::*;
 
+    /// vnmsubfp negates the rounded difference: an exact zero difference gives -0, also when a
+    /// flushed denormal made it (Far Cry 3's values: -1.97e16 × -0 - denormal)
+    #[test]
+    fn negative_multiply_subtract_negates_an_exact_zero_difference() {
+        let context = Context {
+            non_java: true,
+            ..Context::default()
+        };
+        let a = f32::from_bits(0xDA8C_194A);
+        let value = floats(negative_multiply_subtract(
+            from_floats([a, 2.0, 1.0, 3.0]),
+            from_floats([-0.0, 3.0, 1.0, 2.0]),
+            from_floats([f32::from_bits(0x007F_FFFF), 6.0, 1.0, 1.0]),
+            &context,
+        ));
+        assert_eq!(
+            value.map(f32::to_bits),
+            [0x8000_0000, 0x8000_0000, 0x8000_0000, (-5.0f32).to_bits()]
+        );
+    }
+
     #[test]
     fn non_java_mode_flushes_denormals() {
         let context = Context {
@@ -276,6 +386,21 @@ mod tests {
         let a = from_floats([1.0, 2.0, 3.0, 4.0]);
         assert_eq!(floats(dot3(a, a, &mut context)), [14.0; 4]);
         assert_eq!(floats(dot4(a, a, &mut context)), [30.0; 4]);
+    }
+
+    #[test]
+    fn dot_products_round_once() {
+        let mut context = Context::default();
+        // Terms near 180 cancelling to a few units: one rounding of the exact sum
+        let x = [181.234_57f32, -0.731_2, 0.682_1, 1.0];
+        let y = [0.999_731f32, 247.913_2, 263.418_9, -178.901_3];
+        let exact: f64 = (0..4).map(|i| x[i] as f64 * y[i] as f64).sum();
+        let stepwise = (1..4).fold(x[0] * y[0], |sum, i| sum + x[i] * y[i]);
+        assert_ne!(stepwise, exact as f32, "the case must show the difference");
+        let (a, b) = (from_floats(x), from_floats(y));
+        assert_eq!(floats(dot4(a, b, &mut context)), [exact as f32; 4]);
+        let exact3: f64 = (0..3).map(|i| x[i] as f64 * y[i] as f64).sum();
+        assert_eq!(floats(dot3(a, b, &mut context)), [exact3 as f32; 4]);
     }
 
     #[test]

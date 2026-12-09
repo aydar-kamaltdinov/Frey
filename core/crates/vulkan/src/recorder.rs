@@ -1033,7 +1033,7 @@ impl Side {
                     };
                     let stages = [vk::PipelineStageFlags::TRANSFER];
                     device.queue_submit(
-                        self.device.queue,
+                        self.device.queue.lock().handle,
                         &[vk::SubmitInfo::default()
                             .command_buffers(commands)
                             .wait_semaphores(&waits_buf[..sem_count])
@@ -1229,7 +1229,10 @@ impl Side {
         // SAFETY: the queue is idle (destroy waited; without a presenter none were acquired
         // since the last one went)
         unsafe {
-            let _ = self.device.device.queue_wait_idle(self.device.queue);
+            let _ = self
+                .device
+                .device
+                .queue_wait_idle(self.device.queue.lock().handle);
             for (_, semaphore) in self.acquired.drain(..) {
                 self.device.device.destroy_semaphore(semaphore, None);
             }

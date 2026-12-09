@@ -80,7 +80,10 @@ fn library_names(table: &[u8]) -> Vec<String> {
     let mut at = 0;
     while at < table.len() {
         let rest = &table[at..];
-        let length = rest.iter().position(|&byte| byte == 0).unwrap_or(rest.len());
+        let length = rest
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(rest.len());
         if length > 0 {
             names.push(String::from_utf8_lossy(&rest[..length]).into_owned());
         }

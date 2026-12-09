@@ -304,6 +304,10 @@ impl GpuBus for RecordingBus<'_> {
         self.inner.watch(physical, length);
     }
 
+    fn watch_as(&mut self, holds: crate::bus::Watched, physical: u32, length: u32) {
+        self.inner.watch_as(holds, physical, length);
+    }
+
     fn watch_for_textures(&mut self, physical: u32, length: u32) {
         self.inner.watch_for_textures(physical, length);
     }

@@ -64,7 +64,9 @@ pub fn wsa_startup(call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(0))
 }
 
-/// NetDll_XNetGetTitleXnAddr(caller, XNADDR*) → XNET_GET_XNADDR_NONE, the address zeroed
+/// NetDll_XNetGetTitleXnAddr / NetDll_XNetGetDebugXnAddr(caller, XNADDR*) →
+/// XNET_GET_XNADDR_NONE, the address zeroed: no network, so neither the title's nor the
+/// debug address exists
 pub fn xnet_get_title_xn_addr(call: &mut Call) -> Result<Outcome, Failure> {
     let address = call.argument_u32(1);
     if address != 0 {
@@ -266,4 +268,30 @@ pub fn xam_session_ref_obj_by_handle(call: &mut Call) -> Result<Outcome, Failure
         "XamSessionRefObjByHandle",
         crate::hle::status::INVALID_HANDLE as u64,
     )
+}
+
+// XHttp (xhttp.h, the NetDll_ forms take the caller first) with no network: the library does
+// not start, so a title goes on without HTTP. Each answer is noted once as an approximation.
+
+/// NetDll_XHttpStartup(caller, reserved, params) → FALSE: no network to start the library on
+pub fn xhttp_startup(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel.network_error = WSAENETDOWN;
+    no_network(call, "NetDll_XHttpStartup", 0)
+}
+
+/// NetDll_XHttpShutdown(caller) → TRUE: nothing was started, nothing is left to stop
+pub fn xhttp_shutdown(call: &mut Call) -> Result<Outcome, Failure> {
+    no_network(call, "NetDll_XHttpShutdown", 1)
+}
+
+/// NetDll_XHttpOpen(caller, user agent, access type, proxy, bypass, flags) → NULL: no session
+/// without a network
+pub fn xhttp_open(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel.network_error = WSAENETDOWN;
+    no_network(call, "NetDll_XHttpOpen", 0)
+}
+
+/// NetDll_XHttpCloseHandle(caller, handle) → FALSE: no XHttp handle is ever made
+pub fn xhttp_close_handle(call: &mut Call) -> Result<Outcome, Failure> {
+    no_network(call, "NetDll_XHttpCloseHandle", 0)
 }

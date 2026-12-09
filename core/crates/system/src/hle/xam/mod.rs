@@ -64,6 +64,7 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ("NetDll_WSAStartup", net::wsa_startup),
     ("NetDll_WSACleanup", net::net_cleanup),
     ("NetDll_XNetGetTitleXnAddr", net::xnet_get_title_xn_addr),
+    ("NetDll_XNetGetDebugXnAddr", net::xnet_get_title_xn_addr),
     (
         "NetDll_XNetGetEthernetLinkStatus",
         net::xnet_get_ethernet_link_status,
@@ -119,6 +120,23 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ("NetDll_XNetUnregisterInAddr", net::xnet_undone),
     ("NetDll_XNetGetConnectStatus", net::xnet_get_connect_status),
     ("NetDll_WSAGetLastError", net::wsa_get_last_error),
+    ("NetDll_XHttpStartup", net::xhttp_startup),
+    ("XamResetInactivity", ui::xam_reset_inactivity),
+    ("XamContentSetThumbnail", content::xam_content_set_thumbnail),
+    ("XamContentGetThumbnail", content::xam_content_get_thumbnail),
+    (
+        "XamEnableInactivityProcessing",
+        ui::xam_enable_inactivity_processing,
+    ),
+    ("XamGetLanguage", video::xam_get_language),
+    ("XamShowFriendsUI", ui::xam_show_closed_at_once),
+    (
+        "XamShowMarketplaceDownloadItemsUI",
+        ui::xam_show_closed_at_once,
+    ),
+    ("NetDll_XHttpShutdown", net::xhttp_shutdown),
+    ("NetDll_XHttpOpen", net::xhttp_open),
+    ("NetDll_XHttpCloseHandle", net::xhttp_close_handle),
     ("NetDll_WSASetLastError", net::wsa_set_last_error),
     (
         "XamContentGetLicenseMask",
@@ -256,4 +274,5 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
         loader::xam_loader_get_launch_data_size,
     ),
     ("XamLoaderGetLaunchData", loader::xam_loader_get_launch_data),
+    ("XamLoaderSetLaunchData", loader::xam_loader_set_launch_data),
 ];

@@ -110,3 +110,135 @@ fn nobody_is_a_friend() {
     assert_eq!(value, 0);
     assert_eq!(memory.read_u32(result).unwrap(), 0);
 }
+
+/// Guest memory, a kernel and system data kept across several calls (one title's session):
+/// structures are placed one after another, so they never overlap
+struct Session {
+    memory: GuestMemory,
+    kernel: crate::kernel::Kernel,
+    data: crate::system_data::SystemData,
+    image: crate::loader::LoadedImage,
+    /// The next free address for `place`
+    next: u32,
+    /// The caller's stack (r1)
+    stack: u32,
+}
+
+/// The guest stack handed to calls: room for their parameter area
+const STACK_SIZE: u32 = 0x1000;
+/// The PowerPC ABI's parameter area: argument `index` (8 and up go on the stack) at
+/// r1 + PARAMETER_AREA + 8 * index, its low word 4 bytes on (`Call::stack_argument`)
+const PARAMETER_AREA: u32 = 0x10;
+const REGISTER_ARGUMENTS: usize = 8;
+
+impl Session {
+    fn new() -> Self {
+        let mut memory = GuestMemory::new();
+        memory.map(MEMORY, 0x10000).unwrap();
+        let mut session = Self {
+            memory,
+            kernel: Default::default(),
+            data: Default::default(),
+            image: Default::default(),
+            next: MEMORY,
+            stack: 0,
+        };
+        session.stack = session.place(STACK_SIZE);
+        session
+    }
+
+    /// The address of `size` free (zeroed) bytes, 8-aligned
+    fn place(&mut self, size: u32) -> u32 {
+        let at = self.next;
+        self.next = (at + size).next_multiple_of(8);
+        at
+    }
+
+    /// Calls `function` with `arguments`: the first eight in r3-r10, the rest on the stack
+    fn call(
+        &mut self,
+        function: fn(&mut Call) -> Result<Outcome, Failure>,
+        arguments: &[u64],
+    ) -> u64 {
+        let mut state = ThreadState::default();
+        state.gpr[1] = u64::from(self.stack);
+        for (index, value) in arguments.iter().enumerate() {
+            if index < REGISTER_ARGUMENTS {
+                state.gpr[3 + index] = *value;
+            } else {
+                let slot = self.stack + PARAMETER_AREA + 8 * index as u32;
+                self.memory.write_u64(slot, *value).unwrap();
+            }
+        }
+        match function(&mut Call {
+            state: &mut state,
+            memory: &mut self.memory,
+            data: &mut self.data,
+            kernel: &mut self.kernel,
+            image: &self.image,
+        }) {
+            Ok(Outcome::Return(value)) => value,
+            other => panic!("not a return: {:?}", other.err()),
+        }
+    }
+}
+
+/// XUSER_PROFILE_SETTING (40 bytes): setting id at 16, XUSER_DATA type at 24, a binary's
+/// size at 32 and pointer at 36; XUSER_READ_PROFILE_SETTING_RESULT: count, settings pointer
+const SETTING_SIZE: u32 = 40;
+const RESULTS_HEADER_SIZE: u32 = 8;
+
+/// A binary profile setting written with its XUSER_DATA type left 0 (Far Cry 3) is stored
+/// as its bytes, by the id's type, and read back pointing into the caller's buffer
+#[test]
+fn a_binary_setting_keeps_its_bytes_whatever_its_type_field() {
+    const BINARY_SETTING: u32 = 0x6008_3FFD;
+    const VALUE: u32 = 0xC0FF_EE11;
+    const NO_OVERLAPPED: u64 = 0;
+    let mut session = Session::new();
+    session.kernel.profiles.signed_in[0] = Some(crate::kernel::profiles::Profile::local("Frey"));
+    let (title, user) = (1, 0);
+
+    let setting = session.place(SETTING_SIZE);
+    let value = session.place(4);
+    session
+        .memory
+        .write_u32(setting + 16, BINARY_SETTING)
+        .unwrap();
+    session.memory.write_u32(setting + 32, 4).unwrap();
+    session.memory.write_u32(setting + 36, value).unwrap();
+    session.memory.write_u32(value, VALUE).unwrap();
+    let written = session.call(
+        super::user::xam_user_write_profile_settings,
+        &[title, user, 1, setting as u64, NO_OVERLAPPED],
+    );
+    assert_eq!(written, 0);
+
+    let ids = session.place(4);
+    let size = session.place(4);
+    let results_size = RESULTS_HEADER_SIZE + SETTING_SIZE + 8;
+    let results = session.place(results_size);
+    session.memory.write_u32(ids, BINARY_SETTING).unwrap();
+    session.memory.write_u32(size, results_size).unwrap();
+    let read = session.call(
+        super::user::xam_user_read_profile_settings,
+        &[
+            title,
+            user,
+            0,
+            0,
+            1,
+            ids as u64,
+            size as u64,
+            results as u64,
+            NO_OVERLAPPED,
+        ],
+    );
+    assert_eq!(read, 0);
+    let first = session.memory.read_u32(results + 4).unwrap();
+    assert_eq!(session.memory.read_u8(first + 24).unwrap(), 6);
+    assert_eq!(session.memory.read_u32(first + 32).unwrap(), 4);
+    let pointer = session.memory.read_u32(first + 36).unwrap();
+    assert!((results..results + results_size).contains(&pointer));
+    assert_eq!(session.memory.read_u32(pointer).unwrap(), VALUE);
+}

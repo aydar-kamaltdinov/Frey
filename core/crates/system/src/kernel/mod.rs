@@ -8,6 +8,7 @@ use frey_gpu::fast_hash::FastMap as HashMap;
 
 pub mod audio;
 pub mod content;
+pub mod disc_language;
 pub mod dlc;
 pub mod files;
 pub mod graphics;
@@ -20,6 +21,7 @@ pub mod objects;
 pub mod pool;
 pub mod profiles;
 pub mod scheduler;
+pub mod spin_loops;
 pub mod thread_block;
 pub mod time;
 pub mod timers;
@@ -40,6 +42,11 @@ pub struct Kernel {
     pub clock: time::Clock,
     /// The network library's last error (WSAGetLastError; one for all threads, an approximation)
     pub network_error: u32,
+    /// Launch data the title set for the next title it launches (XamLoaderSetLaunchData)
+    pub launch_data: Option<Vec<u8>>,
+    /// The guest path of the executable the title asked to start in its place
+    /// (XamLoaderLaunchTitle); the run stops and the host starts it (`System::take_launch`)
+    pub launch_request: Option<String>,
     /// Sockets made (NetDll_socket) and the next socket handle
     pub sockets: frey_gpu::fast_hash::FastSet<u32>,
     pub next_socket: u32,

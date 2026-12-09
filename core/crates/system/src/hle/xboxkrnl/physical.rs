@@ -45,15 +45,32 @@ pub fn mm_allocate_physical_memory_ex(call: &mut Call) -> Result<Outcome, Failur
     } else {
         low
     };
+    // The kernel's highest acceptable address is inclusive, the pool's bound is not: Far Cry 3
+    // (8240BA8C) takes a block, frees it and asks for its pieces back at exactly [address,
+    // address + size - 1], and repeated that forever while the last page was refused
+    let end = high.saturating_add(1);
     let address = call
         .memory
-        .allocate_physical_range(size, alignment, low, high)
+        .allocate_physical_range(size, alignment, low, end)
         .map(|physical| physical_to_window(physical, base))
         .unwrap_or(0);
     if address != 0 {
         call.kernel
             .physical_allocations
             .insert(address, (size, protect));
+    } else {
+        // A refusal the title may not check: every one is logged
+        let held: u64 = call
+            .kernel
+            .physical_allocations
+            .values()
+            .map(|&(size, _)| u64::from(size))
+            .sum();
+        call.kernel.log.push(format!(
+            "MmAllocatePhysicalMemoryEx: refused {size:#x} bytes (protect {protect:08X}, range {low:08X}..={high:08X}, alignment {alignment:#x}); the title holds {held:#x} bytes in {} allocations; pool pages in use {:#x} bytes (virtual memory and system data included)",
+            call.kernel.physical_allocations.len(),
+            call.memory.physical_pages_used() as u64 * 0x1000
+        ));
     }
     Ok(Outcome::Return(address as u64))
 }

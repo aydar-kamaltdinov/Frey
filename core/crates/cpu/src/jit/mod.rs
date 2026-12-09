@@ -539,6 +539,9 @@ extern "C" fn fallback<M: Memory>(
     pc: u64,
     index: u64,
 ) -> u64 {
+    // Helpers run with FPCR.FZ clear (`translate::Emitter::call`)
+    #[cfg(all(test, target_arch = "aarch64"))]
+    assert!(!flush_to_zero_set(), "helper called with FPCR.FZ set");
     // SAFETY: generated code passes the context `run` made and a handler address the
     // translator took from this interpreter's table for this memory type
     let context = unsafe { &mut *context };
@@ -596,8 +599,8 @@ extern "C" fn fallback<M: Memory>(
         context.stop_chaining = 1;
         // Generated code checks only the limit at block ends: this one stops it
         context.limit = 0;
-        // The instruction changed code, or the mode blocks are translated for (MSR[SF] 0,
-        // FPSCR[RN] round to nearest: `interpreted_mode`): the block ends after it, as a
+        // The instruction changed code, or the mode blocks are translated for (MSR[SF] 0:
+        // `interpreted_mode`): the block ends after it, as a
         // branch to the next one would
         if let Ok(Flow::Next) = result {
             result = Ok(Flow::Branch(pc.wrapping_add(4)));
@@ -656,6 +659,8 @@ extern "C" fn read_memory<M: Memory>(
     let memory = unsafe { &mut *context.memory };
     let address = address as u32;
     note_slow_work(|work| work.slow_reads += 1);
+    // A load's fault is nobody's to take: not left for the next store
+    crate::fastmem::take_last_fault();
     let value = match bytes {
         1 => memory.read_u8(address).map(u64::from),
         2 => memory.read_u16(address).map(u64::from),
@@ -688,6 +693,8 @@ extern "C" fn write_memory<M: Memory>(
     let memory = unsafe { &mut *context.memory };
     let address = address as u32;
     note_slow_work(|work| work.slow_writes += 1);
+    // The fault that sent this store here, when it came by one
+    let fault = crate::fastmem::take_last_fault();
     let epoch = memory.code_epoch();
     // The store's own address for the write watch (no link register here)
     memory.note_instruction(pc as u32, 0);
@@ -697,6 +704,9 @@ extern "C" fn write_memory<M: Memory>(
         4 => memory.write_u32(address, value as u32),
         _ => memory.write_u64(address, value),
     };
+    if let (Ok(()), Some((entered, faulted))) = (&written, fault) {
+        memory.store_faulted(faulted, entered);
+    }
     let code_changed = memory.code_epoch() != epoch;
     if code_changed {
         context.stop_chaining = 1;
@@ -715,6 +725,15 @@ extern "C" fn write_memory<M: Memory>(
 }
 
 type BlockFunction<M> = unsafe extern "C" fn(*mut ThreadState, *mut Context<M>) -> u64;
+
+/// Whether FPCR.FZ is set on this thread
+#[cfg(all(test, target_arch = "aarch64"))]
+pub(crate) fn flush_to_zero_set() -> bool {
+    let fpcr: u64;
+    // SAFETY: reads FPCR only
+    unsafe { std::arch::asm!("mrs {}, fpcr", out(reg) fpcr) };
+    fpcr >> arm64::FPCR_FLUSH_TO_ZERO_BIT & 1 != 0
+}
 
 /// Counters for reports.
 #[derive(Clone, Copy, Debug, Default)]
@@ -1175,8 +1194,11 @@ impl<M: Memory> Jit<M> {
             std::mem::transmute::<*mut CallHook<'_, M>, *mut CallHook<'static, M>>(hook)
         });
         crate::state::note_running_thread(state);
-        if self.code.is_none() || interpreted_mode(state) {
+        if self.code.is_none() {
             return self.interpreter.run(state, memory, budget);
+        }
+        if interpreted_mode(state) {
+            return interpret_for_mode(&mut self.interpreter, state, memory, budget);
         }
         let epoch_counter = memory.code_epoch_counter();
         let epoch_pointer = epoch_counter
@@ -1204,10 +1226,11 @@ impl<M: Memory> Jit<M> {
             if steps.saturating_add(hinted) >= budget {
                 return (steps, None);
             }
-            // Blocks are 32-bit, round-to-nearest code: an instruction that left that mode
+            // Blocks are 32-bit code: an instruction that left that mode
             // ended its block (`fallback`), the rest of the budget is the interpreter's
             if interpreted_mode(state) {
-                let (_, exit) = self.interpreter.run(state, memory, budget - steps);
+                let (_, exit) =
+                    interpret_for_mode(&mut self.interpreter, state, memory, budget - steps);
                 return (state.retired_instructions - start, exit);
             }
             let epoch = memory.code_epoch();
@@ -1267,6 +1290,13 @@ impl<M: Memory> Jit<M> {
             // SAFETY: the block was generated for this state layout and memory type; the
             // context outlives the call and nothing else touches the state or memory meanwhile
             let result = unsafe { entry(state_pointer, &mut context) };
+            // Generated code returns with FPCR.FZ clear (`translate::Flush::Hardware` sets it
+            // only while its blocks run)
+            #[cfg(all(test, target_arch = "aarch64"))]
+            assert!(
+                !flush_to_zero_set(),
+                "generated code returned with FPCR.FZ set"
+            );
             if fastmem && self.fault_sites.has_hot() {
                 self.patch_hot_accesses();
             }
@@ -1277,11 +1307,32 @@ impl<M: Memory> Jit<M> {
     }
 }
 
-/// Whether `state` is in a mode generated code does not handle: 64-bit (MSR[SF]) or a
-/// rounding mode other than to nearest (FPSCR[RN]; the interpreter rounds arithmetic so)
-fn interpreted_mode(state: &ThreadState) -> bool {
-    const RN_MASK: u32 = 3;
-    state.sixty_four_bit() || state.fpscr & RN_MASK != 0
+/// Instructions run by the interpreter because the thread was in 64-bit mode, which blocks
+/// are not translated for (`interpreted_mode`)
+static INTERPRETED_IN_64_BIT_MODE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Instructions interpreted in 64-bit mode so far, for the run's report
+pub fn interpreted_in_64_bit_mode() -> u64 {
+    INTERPRETED_IN_64_BIT_MODE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Runs up to `budget` instructions in the interpreter for a thread in 64-bit mode, counted
+fn interpret_for_mode<M: Memory>(
+    interpreter: &mut Interpreter<M>,
+    state: &mut ThreadState,
+    memory: &mut M,
+    budget: u64,
+) -> (u64, Option<Exit>) {
+    let result = interpreter.run(state, memory, budget);
+    INTERPRETED_IN_64_BIT_MODE.fetch_add(result.0, std::sync::atomic::Ordering::Relaxed);
+    result
+}
+
+/// Whether `state` is in a mode generated code does not handle: 64-bit (MSR[SF]). The
+/// rounding mode is checked by the instructions that round (`translate::float`)
+pub(crate) fn interpreted_mode(state: &ThreadState) -> bool {
+    state.sixty_four_bit()
 }
 
 /// Debugging (env `FREY_JIT_RANGE=<hex low>-<hex high>`): only blocks starting in that range

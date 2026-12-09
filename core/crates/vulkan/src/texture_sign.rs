@@ -20,8 +20,8 @@
 use ash::vk;
 
 use crate::xenos_formats::{
-    FORMAT_16, FORMAT_16_16_16_16, FORMAT_1_5_5_5, FORMAT_2_10_10_10, FORMAT_4_4_4_4, FORMAT_5_6_5,
-    FORMAT_8_8,
+    FORMAT_16, FORMAT_16_16, FORMAT_16_16_16_16, FORMAT_1_5_5_5, FORMAT_2_10_10_10, FORMAT_4_4_4_4,
+    FORMAT_5_6_5, FORMAT_8_8,
 };
 use frey_gpu::texture::{FORMAT_8, FORMAT_8_8_8_8};
 
@@ -77,6 +77,7 @@ pub(crate) fn element(format: u32) -> Option<Element> {
         FORMAT_4_4_4_4 => element(2, [4, 4, 4, 4], false),
         FORMAT_5_6_5 => element(2, [5, 6, 5, 0], false),
         FORMAT_2_10_10_10 => element(4, [10, 10, 10, 2], false),
+        FORMAT_16_16 => element(4, [16, 16, 0, 0], false),
         FORMAT_16_16_16_16 => element(8, [16, 16, 16, 16], false),
         _ => None,
     }
@@ -227,6 +228,11 @@ mod tests {
         let value = 0x3FF | (0x200 << 10) | (1 << 20) | (2 << 30);
         assert_eq!(raw_components(value, &packed), [0x3FF, 0x200, 1, 2]);
         assert_eq!(raw_components(0xAB, &element(FORMAT_8).unwrap()), [0xAB; 4]);
+        // 16:16 (D3D9's V16U16, G16R16): X in the low half, as 8:8's X in the low byte
+        let pair = element(FORMAT_16_16).unwrap();
+        assert_eq!(pair.bytes, 4);
+        assert_eq!(raw_components(0x8001_7FFF, &pair), [0x7FFF, 0x8001, 0, 0]);
+        assert_eq!(converted_format(pair.bits), vk::Format::R32G32B32A32_SFLOAT);
         assert_eq!(
             converted_format(packed.bits),
             vk::Format::R16G16B16A16_SNORM

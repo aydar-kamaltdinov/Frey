@@ -28,15 +28,21 @@ use crate::system::create_thread;
 
 /// FILETIME ticks of one render frame: 256 / 48000 s
 const FRAME_TICKS: u64 = 53_333;
-/// Stub words after the `sc`
-const STUB_BODY: [u32; 5] = [
-    0x819F_0000,
-    0x387F_0004,
-    0x7D89_03A6,
-    0x4E80_0421,
-    0x4BFF_FFEC,
-];
+/// The client thread's loop: `sc` (wait for the next frame, `wait_for_frame`), `sc` (end if
+/// the title unregistered the client meanwhile, `end_if_unregistered`), then the callback with
+/// its context and back to the top
 const SC: u32 = 0x4400_0002;
+const STUB: [u32; 7] = [
+    SC,
+    SC,
+    0x819F_0000, // lwz r12, 0(r31): the callback
+    0x387F_0004, // addi r3, r31, 4: its context's address
+    0x7D89_03A6, // mtctr r12
+    0x4E80_0421, // bctrl
+    0x4BFF_FFE8, // b -24: the top
+];
+/// Where the stub's second `sc` lies
+const STUB_CHECK_OFFSET: u32 = 4;
 /// Guest register holding the client block in the stub
 const CLIENT_REGISTER: usize = 31;
 /// Base of driver handles given to titles
@@ -53,17 +59,20 @@ const MAX_FRAMES_BEHIND: u64 = 8;
 /// clock, which its movie player follows, ran slow).
 pub fn wait_for_frame(call: &mut Call) -> Result<Outcome, Failure> {
     dump_xma_contexts(call)?;
-    let now = call.kernel.clock.system_time();
     let client = call.state.gpr[CLIENT_REGISTER] as u32;
+    let now = call.kernel.clock.system_time();
     let previous = call.kernel.audio.frame_deadlines.get(&client).copied();
-    let mut deadline = previous.map_or(now, |due| due + FRAME_TICKS);
+    // Every client's periods start on one grid, as the console's audio driver calls all its
+    // clients for each frame (their frames are mixed per period, `AudioOutput::mix_frame`)
+    let on_grid = now.next_multiple_of(FRAME_TICKS);
+    let mut deadline = previous.map_or(on_grid, |due| due + FRAME_TICKS);
     if deadline < now {
         let audio = &mut call.kernel.audio;
         audio.frames_late += 1;
         audio.latest_frame_ticks = audio.latest_frame_ticks.max(now - deadline);
     }
     if deadline + MAX_FRAMES_BEHIND * FRAME_TICKS < now {
-        deadline = now;
+        deadline = on_grid;
         call.kernel.audio.schedule_restarts += 1;
     }
     call.kernel.audio.frame_deadlines.insert(client, deadline);
@@ -73,6 +82,24 @@ pub fn wait_for_frame(call: &mut Call) -> Result<Outcome, Failure> {
         kind: WaitKind::Delay,
         deadline: Some(deadline),
     }))
+}
+
+/// Internal call after the frame wait: a client the title unregistered while its thread waited
+/// ends here, before a callback, so the title is never called back with a context it has freed
+/// (Far Cry 3 frees and reuses one)
+pub fn end_if_unregistered(call: &mut Call) -> Result<Outcome, Failure> {
+    let client = call.state.gpr[CLIENT_REGISTER] as u32;
+    let registered = call
+        .kernel
+        .audio
+        .render_clients
+        .values()
+        .any(|&block| block == client);
+    if registered {
+        Ok(Outcome::Return(call.state.gpr[3]))
+    } else {
+        Ok(Outcome::ExitThread(0))
+    }
 }
 
 /// XAudioRegisterRenderDriverClient(XAUDIO_CALLBACK*, PVOID* driver)
@@ -87,13 +114,14 @@ pub fn x_audio_register_render_driver_client(call: &mut Call) -> Result<Outcome,
     call.memory.write_u32(client + 4, context)?;
     let stub = call
         .data
-        .allocate_code(call.memory, 4 * (1 + STUB_BODY.len() as u32))?;
-    call.memory.write_u32(stub, SC)?;
-    for (index, word) in STUB_BODY.iter().enumerate() {
-        call.memory
-            .write_u32(stub + 4 * (index as u32 + 1), *word)?;
+        .allocate_code(call.memory, 4 * STUB.len() as u32)?;
+    for (index, word) in STUB.iter().enumerate() {
+        call.memory.write_u32(stub + 4 * index as u32, *word)?;
     }
     call.kernel.internal_calls.insert(stub, wait_for_frame);
+    call.kernel
+        .internal_calls
+        .insert(stub + STUB_CHECK_OFFSET, end_if_unregistered);
 
     let index = create_thread(
         call.memory,
@@ -107,7 +135,9 @@ pub fn x_audio_register_render_driver_client(call: &mut Call) -> Result<Outcome,
     let thread = &mut call.kernel.scheduler.threads[index];
     thread.state.gpr[CLIENT_REGISTER] = client as u64;
     let driver = DRIVER_HANDLE_BASE + thread.block.id;
-    call.kernel.audio.render_clients.insert(driver, index);
+    call.kernel.audio.render_clients.insert(driver, client);
+    let clients = call.kernel.audio.render_clients.len();
+    call.kernel.audio.output.set_clients(clients);
     call.kernel.log.push(format!(
         "audio client {driver:08X}: callback {function:08X} context {context:08X}"
     ));
@@ -115,13 +145,24 @@ pub fn x_audio_register_render_driver_client(call: &mut Call) -> Result<Outcome,
     Ok(Outcome::Return(status::SUCCESS as u64))
 }
 
-/// XAudioUnregisterRenderDriverClient(driver): its thread ends
+/// XAudioUnregisterRenderDriverClient(driver): the client is called back no more; its thread
+/// ends when its frame wait is over (`end_if_unregistered`). Ending it from here by its status
+/// raced a worker running it: the status was written over and the thread went on calling back
 pub fn x_audio_unregister_render_driver_client(call: &mut Call) -> Result<Outcome, Failure> {
     let driver = call.argument_u32(0);
-    if let Some(index) = call.kernel.audio.render_clients.remove(&driver) {
-        call.kernel.scheduler.threads[index].status =
-            crate::kernel::scheduler::ThreadStatus::Exited(0);
+    match call.kernel.audio.render_clients.remove(&driver) {
+        Some(client) => {
+            call.kernel.audio.frame_deadlines.remove(&client);
+            call.kernel
+                .log
+                .push(format!("audio client {driver:08X}: unregistered"));
+        }
+        None => call.kernel.log.push(format!(
+            "XAudioUnregisterRenderDriverClient: {driver:08X} is no client"
+        )),
     }
+    let clients = call.kernel.audio.render_clients.len();
+    call.kernel.audio.output.set_clients(clients);
     Ok(Outcome::Return(status::SUCCESS as u64))
 }
 
@@ -150,6 +191,7 @@ pub(crate) fn audio_dump_path() -> &'static Option<String> {
 pub(crate) fn submit_render_driver_frame(
     memory: &mut crate::memory::GuestMemory,
     output: &crate::kernel::audio::AudioOutput,
+    driver: u32,
     samples: u32,
 ) -> Result<(), frey_cpu::memory::MemoryFault> {
     let dump = audio_dump_path();
@@ -177,8 +219,7 @@ pub(crate) fn submit_render_driver_frame(
         let at = ch * ch_stride + i * 4;
         f32::from_be_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]])
     };
-    let pcm = |value: f32| (value.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-    let mut stereo = [0i16; FRAME_SAMPLES as usize * 2];
+    let mut stereo = [0f32; crate::kernel::audio::FRAME_STEREO_SAMPLES];
     for i in 0..FRAME_SAMPLES as usize {
         let center = sample_at(CHANNEL_CENTER, i) * SIDE_MIX;
         let left = sample_at(CHANNEL_FRONT_LEFT, i)
@@ -187,10 +228,10 @@ pub(crate) fn submit_render_driver_frame(
         let right = sample_at(CHANNEL_FRONT_RIGHT, i)
             + center
             + sample_at(CHANNEL_SURROUND_RIGHT, i) * SIDE_MIX;
-        stereo[2 * i] = pcm(left);
-        stereo[2 * i + 1] = pcm(right);
+        stereo[2 * i] = left;
+        stereo[2 * i + 1] = right;
     }
-    output.push_slice(&stereo);
+    output.mix_frame(driver, &stereo);
     Ok(())
 }
 
@@ -199,7 +240,12 @@ pub(crate) fn submit_render_driver_frame(
 pub fn x_audio_submit_render_driver_frame(call: &mut Call) -> Result<Outcome, Failure> {
     call.kernel.audio.frames_submitted += 1;
     let output = call.kernel.audio.output.clone();
-    submit_render_driver_frame(call.memory, &output, call.argument_u32(1))?;
+    submit_render_driver_frame(
+        call.memory,
+        &output,
+        call.argument_u32(0),
+        call.argument_u32(1),
+    )?;
     Ok(Outcome::Return(status::SUCCESS as u64))
 }
 

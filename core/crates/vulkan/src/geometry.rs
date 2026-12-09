@@ -14,8 +14,7 @@ use frey_gpu::renderer::Draw;
 
 use crate::geometry_state::{
     primitive, reg, MAX_PATCH_SEGMENTS, MULTI_PRIM_IB_ENABLE, QUAD_PATCH_EDGES, SOURCE_AUTO,
-    SOURCE_DMA, SOURCE_IMMEDIATE, TESS_MODE_ADAPTIVE, TESS_MODE_MASK, VGT_HOS_CNTL,
-    VGT_HOS_MAX_TESS_LEVEL, VGT_HOS_MIN_TESS_LEVEL, VGT_MULTI_PRIM_IB_RESET_INDEX,
+    SOURCE_DMA, SOURCE_IMMEDIATE, TESS_MODE_ADAPTIVE, TESS_MODE_MASK,
 };
 use crate::guest_data::{float_to_half, half_to_f32, read_swapped_words_into};
 use crate::shader;
@@ -144,7 +143,7 @@ fn indices_from_source(
                 .max()
                 .unwrap_or(&0),
             r.get(reg::PA_SU_SC_MODE_CNTL),
-            r.get(0x2103),
+            r.get(reg::VGT_MULTI_PRIM_IB_RESET_INDEX),
             r.get(reg::VGT_INDX_OFFSET)
         );
     }
@@ -153,7 +152,7 @@ fn indices_from_source(
     // VGT_MULTI_PRIM_IB_RESET_INDX): strips and fans broken at the reset index become lists.
     // Kept as indices, the reset vertex stretched Fable II's buildings across its screen
     let restart = bus.registers().get(reg::PA_SU_SC_MODE_CNTL) & MULTI_PRIM_IB_ENABLE != 0;
-    let reset = bus.registers().get(VGT_MULTI_PRIM_IB_RESET_INDEX);
+    let reset = bus.registers().get(reg::VGT_MULTI_PRIM_IB_RESET_INDEX);
     let restarted = restart
         && matches!(draw.primitive(), TRIANGLE_STRIP | TRIANGLE_FAN | LINE_STRIP)
         && source.contains(&reset);
@@ -213,7 +212,7 @@ fn indices_from_source(
         return Ok((topology, maximum));
     }
     let adaptive_quad_patch = draw.primitive() == QUAD_PATCH
-        && bus.registers().get(VGT_HOS_CNTL) & TESS_MODE_MASK == TESS_MODE_ADAPTIVE;
+        && bus.registers().get(reg::VGT_HOS_CNTL) & TESS_MODE_MASK == TESS_MODE_ADAPTIVE;
     // Adaptive QUAD_PATCH buffers hold IEEE-754 f32 edge tessellation factors, not vertex
     // indices — adding VGT_INDX_OFFSET would corrupt their float bits.
     if offset != 0 && !adaptive_quad_patch {
@@ -259,7 +258,7 @@ fn indices_from_source(
                 eprintln!(
                     "patch draw: {} values, mode {:08X}, factors {:?} vs {:016x} ps {:016x}",
                     source.len(),
-                    bus.registers().get(VGT_HOS_CNTL),
+                    bus.registers().get(reg::VGT_HOS_CNTL),
                     shown,
                     draw.vertex_hash,
                     draw.pixel_hash
@@ -454,10 +453,10 @@ pub(crate) fn expand_rectangles(
 /// rebuilt from 0, every draw took the first quarter). Adaptive draws' patches count from 0
 pub(crate) fn patch_cells(bus: &mut dyn GpuBus, source: &[u32]) -> Vec<(u32, u32)> {
     let r = bus.registers();
-    let adaptive = r.get(VGT_HOS_CNTL) & TESS_MODE_MASK == TESS_MODE_ADAPTIVE;
+    let adaptive = r.get(reg::VGT_HOS_CNTL) & TESS_MODE_MASK == TESS_MODE_ADAPTIVE;
     let (min_level, max_level) = (
-        f32::from_bits(r.get(VGT_HOS_MIN_TESS_LEVEL)),
-        f32::from_bits(r.get(VGT_HOS_MAX_TESS_LEVEL)),
+        f32::from_bits(r.get(reg::VGT_HOS_MIN_TESS_LEVEL)),
+        f32::from_bits(r.get(reg::VGT_HOS_MAX_TESS_LEVEL)),
     );
     if adaptive {
         source

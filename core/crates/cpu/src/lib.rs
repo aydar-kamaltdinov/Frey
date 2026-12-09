@@ -16,3 +16,5 @@ pub mod isa;
 pub mod jit;
 pub mod memory;
 pub mod state;
+#[cfg(test)]
+mod test_engines;

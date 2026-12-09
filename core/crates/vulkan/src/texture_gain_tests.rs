@@ -6,6 +6,7 @@
 //! normal uniform cache, memory textures, resolved textures, and vertex texture fetches.
 
 use super::*;
+use crate::geometry_state::reg;
 use crate::guest_data::half_to_f32;
 
 const WIDTH: u32 = 32;
@@ -177,8 +178,8 @@ fn point_parameter_generation_writes_coordinates_only_for_points() {
     for (register, value) in [
         (reg::RB_COLOR_INFO, FORMAT << 16),
         (frey_gpu::registers::SQ_PROGRAM_CNTL, PARAM_GEN),
-        (SQ_CONTEXT_MISC, 4 << 8),
-        (PA_SU_POINT_SIZE, radius | (radius << 16)),
+        (reg::SQ_CONTEXT_MISC, 4 << 8),
+        (reg::PA_SU_POINT_SIZE, radius | (radius << 16)),
         (reg::FETCH_CONSTANTS, POINT_ADDRESS | 3),
         (reg::FETCH_CONSTANTS + 1, (2 << 2) | 2),
     ] {
@@ -216,6 +217,7 @@ fn point_parameter_generation_writes_coordinates_only_for_points() {
         pitch: WIDTH,
         format: FORMAT,
         samples: 1,
+        msaa: 0,
     };
     let read_target = |renderer: &mut VulkanRenderer| {
         renderer.finish().unwrap();
@@ -351,7 +353,7 @@ impl TextureBus {
         swizzle: [u32; 4],
     ) {
         let descriptor = [
-            1 << 22, // A linear 32-texel row pitch.
+            1 << 22 | FETCH_TYPE_TEXTURE, // A linear 32-texel row pitch.
             address | format,
             (size[0] - 1) | ((size[1] - 1) << 13),
             descriptor_word3(exponent, swizzle),
@@ -429,6 +431,7 @@ fn target_pixels(renderer: &mut VulkanRenderer) -> Vec<u8> {
         pitch: WIDTH,
         format: 0,
         samples: 1,
+        msaa: 0,
     }];
     renderer
         .context
@@ -787,7 +790,7 @@ fn fixed_function_alpha_test_is_applied_only_to_draws_that_enable_it() {
     let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
     let pixel = pixel_sample();
 
-    bus.registers.set(RB_ALPHA_REF, 0.5f32.to_bits());
+    bus.registers.set(reg::RB_ALPHA_REF, 0.5f32.to_bits());
     let less = (1 << 5) | ALPHA_TEST_ENABLE | 1;
     bus.band(0, 4);
     bus.registers.set(reg::RB_COLORCONTROL, less);

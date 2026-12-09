@@ -12,6 +12,7 @@
 use frey_cpu::memory::Memory;
 
 use super::super::{Call, Failure, Outcome};
+use super::overlapped::{complete_overlapped, ERROR_IO_PENDING};
 use crate::kernel::NOTE_APP_MESSAGE;
 
 /// HRESULT for a request no application implements
@@ -41,6 +42,15 @@ const ONLINE_CALL: u32 = 0x5_8046;
 const APP_SYSTEM: u32 = 0xFE;
 const NUI_MESSAGES: std::ops::RangeInclusive<u32> = 0x2_B002..=0x2_B004;
 
+/// The system application's message 0x22005. Buffer (8 bytes): { word*, 0 }, the word in and out.
+/// UNCONFIRMED what it asks; Far Cry 4 shows how its answer is read. Both its programs send 3.
+/// The installer (82053390) skips installing its data when the word comes back 1 or 2. The
+/// game (constructor 82545B30, 82557F28) looks for that installed data (content enumeration,
+/// the `sentinel` file) only when the request succeeded and the word came back 0. An E_NOTIMPL
+/// had it read its archives from the disc, where they are not, and show the disc error screen.
+/// Answered success with the word 0: the title installs its data and then finds it.
+const DISC_INSTALL_QUERY: u32 = 0x2_2005;
+
 fn unavailable(call: &mut Call, function: &str) -> Result<Outcome, Failure> {
     let app = call.argument_u32(0);
     let message = call.argument_u32(1);
@@ -52,6 +62,39 @@ fn unavailable(call: &mut Call, function: &str) -> Result<Outcome, Failure> {
 }
 
 pub fn x_msg_start_io_request(call: &mut Call) -> Result<Outcome, Failure> {
+    let (app, message, overlapped) = (
+        call.argument_u32(0),
+        call.argument_u32(1),
+        call.argument_u32(2),
+    );
+    if app == APP_SYSTEM && message == DISC_INSTALL_QUERY {
+        call.kernel.note_once(
+            "XMsgStartIORequest: system message 0x22005 answered success with its word 0 (unconfirmed)",
+        );
+        let buffer = call.argument_u32(3);
+        let word = if buffer != 0 {
+            call.memory.read_u32(buffer)?
+        } else {
+            0
+        };
+        if word != 0 {
+            call.memory.write_u32(word, 0)?;
+        }
+        if overlapped != 0 {
+            complete_overlapped(call, overlapped, S_OK as u32, 0)?;
+            return Ok(Outcome::Return(ERROR_IO_PENDING));
+        }
+        // A request without an OVERLAPPED leaves its status in the calling thread's last
+        // status word: Far Cry 4's wrapper (83F414A0) reads it there (83F47DC0, KTHREAD
+        // +0x160), not in the return value, and took a status an earlier failed file probe
+        // left (C0000034) as this request's failure
+        let thread = call.current_thread();
+        call.memory.write_u32(
+            thread + crate::kernel::layout::thread::LAST_ERROR,
+            S_OK as u32,
+        )?;
+        return Ok(Outcome::Return(S_OK));
+    }
     unavailable(call, "XMsgStartIORequest")
 }
 

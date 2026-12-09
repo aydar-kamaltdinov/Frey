@@ -78,7 +78,35 @@ impl<M: Memory> Core<'_, M> {
         record: bool,
         test: fn(u128, u128) -> u128,
     ) -> ExecResult {
-        let value = test(self.state.vr[a], self.state.vr[b]);
+        self.compare_values(d, self.state.vr[a], self.state.vr[b], record, test)
+    }
+
+    /// A float compare: its operands as non-Java mode reads them (`Context::flush_lanes`)
+    fn vector_float_compare(
+        &mut self,
+        d: usize,
+        a: usize,
+        b: usize,
+        record: bool,
+        test: fn(u128, u128) -> u128,
+    ) -> ExecResult {
+        let context = self.vector_context();
+        let (a, b) = (
+            context.flush_lanes(self.state.vr[a]),
+            context.flush_lanes(self.state.vr[b]),
+        );
+        self.compare_values(d, a, b, record, test)
+    }
+
+    fn compare_values(
+        &mut self,
+        d: usize,
+        a: u128,
+        b: u128,
+        record: bool,
+        test: fn(u128, u128) -> u128,
+    ) -> ExecResult {
+        let value = test(a, b);
         self.state.vr[d] = value;
         if record {
             self.state
@@ -459,6 +487,20 @@ compare_handlers! {
     vcmpgtsb => compare::greater_i8;
     vcmpgtsh => compare::greater_i16;
     vcmpgtsw => compare::greater_i32;
+}
+
+macro_rules! float_compare_handlers {
+    ($($name:ident => $test:path;)*) => {
+        $(
+            pub fn $name<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
+                let (d, a, b) = dab(word);
+                core.vector_float_compare(d, a, b, bit21(word), $test)
+            }
+        )*
+    };
+}
+
+float_compare_handlers! {
     vcmpeqfp => compare::equal_float;
     vcmpgefp => compare::greater_equal_float;
     vcmpgtfp => compare::greater_float;
@@ -466,7 +508,11 @@ compare_handlers! {
 
 /// vcmpbfp: its record form reports "all in bounds" instead of all/none true
 fn bounds<M: Memory>(core: &mut Core<M>, d: usize, a: usize, b: usize, record: bool) -> ExecResult {
-    let value = compare::bounds_float(core.state.vr[a], core.state.vr[b]);
+    let context = core.vector_context();
+    let value = compare::bounds_float(
+        context.flush_lanes(core.state.vr[a]),
+        context.flush_lanes(core.state.vr[b]),
+    );
     core.state.vr[d] = value;
     if record {
         let field = if value == 0 {
@@ -487,11 +533,11 @@ pub fn vcmpbfp<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
 // Compares (VMX128: the record form is its own row)
 
 macro_rules! compare128_handlers {
-    ($($name:ident, $record_name:ident => $test:path;)*) => {
+    ($($name:ident, $record_name:ident => $compare:ident $test:path;)*) => {
         $(
             pub fn $name<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
                 let (d, a, b) = dab128(word);
-                core.vector_compare(d, a, b, word & VMX128_RECORD != 0, $test)
+                core.$compare(d, a, b, word & VMX128_RECORD != 0, $test)
             }
 
             pub fn $record_name<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
@@ -502,10 +548,10 @@ macro_rules! compare128_handlers {
 }
 
 compare128_handlers! {
-    vcmpeqfp128, vcmpeqfp128_record => compare::equal_float;
-    vcmpgefp128, vcmpgefp128_record => compare::greater_equal_float;
-    vcmpgtfp128, vcmpgtfp128_record => compare::greater_float;
-    vcmpequw128, vcmpequw128_record => compare::equal_u32;
+    vcmpeqfp128, vcmpeqfp128_record => vector_float_compare compare::equal_float;
+    vcmpgefp128, vcmpgefp128_record => vector_float_compare compare::greater_equal_float;
+    vcmpgtfp128, vcmpgtfp128_record => vector_float_compare compare::greater_float;
+    vcmpequw128, vcmpequw128_record => vector_compare compare::equal_u32;
 }
 
 pub fn vcmpbfp128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {

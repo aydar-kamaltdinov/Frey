@@ -164,6 +164,19 @@ pub fn ke_set_base_priority_thread(call: &mut Call) -> Result<Outcome, Failure> 
     Ok(Outcome::Return(previous as i64 as u64))
 }
 
+/// KeSetDisableBoostThread(PKTHREAD, BOOLEAN disable) → the previous flag. The scheduler gives
+/// no priority boosts, so the flag is only kept (`GuestThread::disable_boost`)
+pub fn ke_set_disable_boost_thread(call: &mut Call) -> Result<Outcome, Failure> {
+    let kthread = call.argument_u32(0);
+    let disable = call.argument(1) as u8 != 0;
+    let previous = call
+        .kernel
+        .scheduler
+        .by_kthread(kthread)
+        .is_some_and(|thread| std::mem::replace(&mut thread.disable_boost, disable));
+    Ok(Outcome::Return(u64::from(previous)))
+}
+
 pub fn ke_query_base_priority_thread(call: &mut Call) -> Result<Outcome, Failure> {
     let kthread = call.argument_u32(0);
     let priority = call
@@ -307,5 +320,25 @@ pub fn nt_queue_apc_thread(call: &mut Call) -> Result<Outcome, Failure> {
         .entry(kthread)
         .or_default()
         .push_back([routine, context, status_block]);
+    Ok(Outcome::Return(status::SUCCESS as u64))
+}
+
+/// ObLookupThreadByThreadId(id, PKTHREAD*): the thread object of a running thread;
+/// STATUS_INVALID_PARAMETER when none has that id. Far Cry 4's OpenThread (83F41F38) opens a
+/// handle from it (ObOpenObjectByPointer) and dereferences it
+pub fn ob_lookup_thread_by_thread_id(call: &mut Call) -> Result<Outcome, Failure> {
+    let id = call.argument_u32(0);
+    let out = call.argument_u32(1);
+    let kthread = call
+        .kernel
+        .scheduler
+        .threads
+        .iter()
+        .find(|thread| thread.block.id == id)
+        .map(|thread| thread.block.kthread);
+    let Some(kthread) = kthread else {
+        return Ok(Outcome::Return(status::INVALID_PARAMETER as u64));
+    };
+    call.memory.write_u32(out, kthread)?;
     Ok(Outcome::Return(status::SUCCESS as u64))
 }

@@ -199,8 +199,11 @@ pub fn xam_user_read_profile_settings(call: &mut Call) -> Result<Outcome, Failur
         let owner = reading_xuid(call, xuid, user);
         for index in 0..count {
             let id = call.memory.read_u32(ids + 4 * index)?;
+            // A value stored with another type than its id's (written before the id decided
+            // the type) is not this setting's: it reads as never written
             let stored = owner
-                .and_then(|owner| call.kernel.profile_settings(owner, title).get(&id).cloned());
+                .and_then(|owner| call.kernel.profile_settings(owner, title).get(&id).cloned())
+                .filter(|value| value.data_type == (id >> SETTING_TYPE_SHIFT) as u8);
             asked.push((xuid, id, stored));
         }
     }
@@ -287,7 +290,10 @@ pub fn xam_user_write_profile_settings(call: &mut Call) -> Result<Outcome, Failu
     for index in 0..count {
         let at = settings + SETTING_SIZE * index;
         let id = call.memory.read_u32(at + SETTING_ID)?;
-        let data_type = call.memory.read_u8(at + SETTING_DATA_TYPE)?;
+        // The setting's id holds its type; the XUSER_DATA type field may be left 0 (Far Cry 3
+        // writes its binary settings 63E83FFD..FF so), and taken from there a binary was
+        // stored as its size and pointer, a dangling pointer at the next start
+        let data_type = (id >> SETTING_TYPE_SHIFT) as u8;
         let bytes = if is_pointed(data_type) {
             let length = call
                 .memory

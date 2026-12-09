@@ -198,6 +198,9 @@ pub(super) enum FastCall {
     InputGetCapabilities,
     MultiByteToUnicodeN,
     UnicodeToMultiByteN,
+    /// A question about or an enable of one XMA context (`xma::XmaQuery`): under the
+    /// contexts' own lock
+    Xma(crate::hle::xboxkrnl::xma::XmaQuery),
 }
 
 impl FastCall {
@@ -238,7 +241,7 @@ impl FastCall {
             "XamInputGetCapabilities" | "XamInputGetCapabilitiesEx" => Self::InputGetCapabilities,
             "RtlMultiByteToUnicodeN" => Self::MultiByteToUnicodeN,
             "RtlUnicodeToMultiByteN" => Self::UnicodeToMultiByteN,
-            _ => return None,
+            _ => return crate::hle::xboxkrnl::xma::XmaQuery::by_name(name).map(Self::Xma),
         })
     }
 }
@@ -269,6 +272,8 @@ pub(super) struct FastCalls {
     pads_connected: [bool; USERS],
     /// Shared lock-free/queued host audio output sink (for XAudioSubmitRenderDriverFrame)
     audio_output: std::sync::Arc<crate::kernel::audio::AudioOutput>,
+    /// The XMA contexts, shared with the kernel under their own lock (`FastCall::Xma`)
+    xma_contexts: crate::kernel::audio::XmaContexts,
     /// Whether any listener had a notification when the run began; posted later: next run
     notifications_pending: bool,
     /// Lock-free per-handle atomic view shared with `Handles`: closing an unrelated file or
@@ -294,6 +299,7 @@ impl FastCalls {
             xuids: [None; USERS],
             pads_connected: [false; USERS],
             audio_output: system.kernel.audio.output.clone(),
+            xma_contexts: system.kernel.audio.contexts.clone(),
             notifications_pending: false,
             handles: system.kernel.handles.live(),
             modules_loaded: usize::MAX,
@@ -681,6 +687,7 @@ fn run(
             crate::hle::xboxkrnl::xaudio::submit_render_driver_frame(
                 memory,
                 &answers.audio_output,
+                argument(0) as u32,
                 argument(1) as u32,
             )?;
             answers.audio_output.note_fast_frame_submitted();
@@ -698,6 +705,12 @@ fn run(
             crate::hle::xboxkrnl::xaudio::write_speaker_config(memory, argument(0) as u32)?;
             0
         }
+        FastCall::Xma(query) => crate::hle::xboxkrnl::xma::answer(
+            &answers.xma_contexts,
+            memory,
+            query,
+            argument(0) as u32,
+        )? as u64,
         FastCall::InputGetCapabilities => {
             let user = argument(0);
             let connected = usize::try_from(user)
@@ -844,6 +857,7 @@ mod tests {
             xuids: [None; USERS],
             pads_connected: [false; USERS],
             audio_output: Default::default(),
+            xma_contexts: Default::default(),
             notifications_pending: false,
             handles: Default::default(),
             modules_loaded: 0,
@@ -1046,6 +1060,90 @@ mod tests {
     }
 
     #[test]
+    fn xma_calls_are_answered_on_the_contexts_shared_with_the_kernel() {
+        use crate::hle::xboxkrnl::xma::XmaQuery;
+        use crate::kernel::audio::XmaContext;
+        const CONTEXT: u32 = 0xA000_0000;
+        const RING: u32 = 0x2000;
+        const BLOCKS: u32 = 4;
+        const BLOCK_BYTES: u32 = 256;
+        for (name, query) in [
+            ("XMAIsOutputBufferValid", XmaQuery::IsOutputBufferValid),
+            ("XMAEnableContext", XmaQuery::Enable),
+            (
+                "XMAGetOutputBufferWriteOffset",
+                XmaQuery::OutputBufferWriteOffset,
+            ),
+        ] {
+            assert!(matches!(FastCall::by_name(name), Some(FastCall::Xma(q)) if q == query));
+        }
+        let mut system = crate::system::audit_deep::empty_system();
+        system.memory.map(0x1000, 0x2000).unwrap();
+        for offset in (0..BLOCKS * BLOCK_BYTES).step_by(4) {
+            system.memory.write_u32(RING + offset, 0xFFFF_FFFF).unwrap();
+        }
+        system.kernel.audio.contexts.lock().unwrap().insert(
+            CONTEXT,
+            XmaContext {
+                input: [(0x1000, 1), (0, 0)],
+                input_valid: [true, false],
+                output_buffer: RING,
+                output_blocks: BLOCKS,
+                output_valid: true,
+                ..Default::default()
+            },
+        );
+        let answers = FastCalls::new(&system);
+        let memory = &mut system.memory;
+        let ask = |query, memory: &mut GuestMemory| {
+            let mut state = ThreadState::default();
+            state.gpr[3] = CONTEXT as u64;
+            let exit = run(FastCall::Xma(query), 0, &mut state, memory, &answers).unwrap();
+            assert!(matches!(exit, Some(FastExit::Continue)));
+            state.gpr[3]
+        };
+        // Disabled: the input stays pending, nothing is written
+        assert_eq!(ask(XmaQuery::IsInputBuffer0Valid, memory), 1);
+        assert_eq!(memory.read_u32(RING).unwrap(), 0xFFFF_FFFF);
+        // Enabled: the input is consumed and the ring up to one block short filled with silence
+        assert_eq!(ask(XmaQuery::Enable, memory), 0);
+        assert_eq!(ask(XmaQuery::IsInputBuffer0Valid, memory), 0);
+        assert_eq!(
+            ask(XmaQuery::OutputBufferWriteOffset, memory),
+            BLOCKS as u64 - 1
+        );
+        assert_eq!(memory.read_u32(RING).unwrap(), 0);
+        assert_eq!(
+            memory.read_u32(RING + (BLOCKS - 1) * BLOCK_BYTES).unwrap(),
+            0xFFFF_FFFF
+        );
+        // The kernel sees what the worker changed
+        assert!(
+            system
+                .kernel
+                .audio
+                .contexts
+                .lock()
+                .unwrap()
+                .get(&CONTEXT)
+                .unwrap()
+                .enabled
+        );
+        // An unknown context answers 0
+        let mut state = ThreadState::default();
+        state.gpr[3] = 0xB000_0000;
+        run(
+            FastCall::Xma(XmaQuery::IsOutputBufferValid),
+            0,
+            &mut state,
+            memory,
+            &answers,
+        )
+        .unwrap();
+        assert_eq!(state.gpr[3], 0);
+    }
+
+    #[test]
     fn workers_count_calls_independently_and_only_when_handled() {
         let mut answers = FastCalls {
             sites: Default::default(),
@@ -1056,6 +1154,7 @@ mod tests {
             xuids: [None; USERS],
             pads_connected: [false; USERS],
             audio_output: Default::default(),
+            xma_contexts: Default::default(),
             notifications_pending: false,
             handles: Default::default(),
             modules_loaded: 0,
@@ -1323,8 +1422,13 @@ mod tests {
         answers.pads_connected[0] = true;
         let mut memory = GuestMemory::new();
         memory.map(0x1000, 0x3000).unwrap();
-        objects::initialize(&mut memory, EVENT, objects::ObjectType::SynchronizationEvent, 0)
-            .unwrap();
+        objects::initialize(
+            &mut memory,
+            EVENT,
+            objects::ObjectType::SynchronizationEvent,
+            0,
+        )
+        .unwrap();
 
         // NtSetEvent on an uncontended event sets signal=1 and writes previous=0
         let mut state = ThreadState::default();
@@ -1357,36 +1461,66 @@ mod tests {
         answers.contended.lock().unwrap().insert(EVENT);
         state.gpr[3] = HANDLE as u64;
         state.gpr[4] = 0;
-        assert!(run(FastCall::SetEvent, 0, &mut state, &mut memory, &answers)
-            .unwrap()
-            .is_none());
+        assert!(
+            run(FastCall::SetEvent, 0, &mut state, &mut memory, &answers)
+                .unwrap()
+                .is_none()
+        );
         state.gpr[3] = EVENT as u64;
-        assert!(run(FastCall::KeSetEvent, 0, &mut state, &mut memory, &answers)
-            .unwrap()
-            .is_none());
+        assert!(
+            run(FastCall::KeSetEvent, 0, &mut state, &mut memory, &answers)
+                .unwrap()
+                .is_none()
+        );
 
         // Sleep(0) ends the quantum without kernel lock; non-zero or alertable delays fall back
         memory.write_u64(INTERVAL, 0).unwrap();
         state.gpr[3..6].copy_from_slice(&[1, 0, INTERVAL as u64]);
         assert!(matches!(
-            run(FastCall::DelayExecution, 0, &mut state, &mut memory, &answers).unwrap(),
+            run(
+                FastCall::DelayExecution,
+                0,
+                &mut state,
+                &mut memory,
+                &answers
+            )
+            .unwrap(),
             Some(FastExit::EndQuantum)
         ));
         assert_eq!(state.gpr[3], crate::hle::status::SUCCESS as u64);
         state.gpr[4] = 1; // alertable
-        assert!(run(FastCall::DelayExecution, 0, &mut state, &mut memory, &answers)
-            .unwrap()
-            .is_none());
+        assert!(run(
+            FastCall::DelayExecution,
+            0,
+            &mut state,
+            &mut memory,
+            &answers
+        )
+        .unwrap()
+        .is_none());
         state.gpr[4] = 0;
         memory.write_u64(INTERVAL, (-10_000i64) as u64).unwrap();
-        assert!(run(FastCall::DelayExecution, 0, &mut state, &mut memory, &answers)
-            .unwrap()
-            .is_none());
+        assert!(run(
+            FastCall::DelayExecution,
+            0,
+            &mut state,
+            &mut memory,
+            &answers
+        )
+        .unwrap()
+        .is_none());
 
         // XamInputGetCapabilities fast path matches HLE byte-for-byte
         state.gpr[3..6].copy_from_slice(&[0, 0, CAPS_FAST as u64]);
         assert!(matches!(
-            run(FastCall::InputGetCapabilities, 0, &mut state, &mut memory, &answers).unwrap(),
+            run(
+                FastCall::InputGetCapabilities,
+                0,
+                &mut state,
+                &mut memory,
+                &answers
+            )
+            .unwrap(),
             Some(FastExit::Continue)
         ));
         assert_eq!(state.gpr[3], 0);

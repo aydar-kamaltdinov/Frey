@@ -17,7 +17,7 @@ mod branch;
 mod cache;
 mod dispatch;
 pub(crate) use dispatch::InstructionDispatch;
-mod float;
+pub(crate) mod float;
 mod handlers;
 mod integer;
 mod load_store;

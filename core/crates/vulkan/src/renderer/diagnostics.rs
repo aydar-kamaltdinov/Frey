@@ -135,23 +135,38 @@ impl VulkanRenderer {
                 self.passes_kept_for_fewer_targets,
                 self.early_uploads
             )
-        } + &match self.extents.as_ref() {
+        } + &format!("\n  {}", self.edram_report_line())
+            + &match self.extents.as_ref() {
             Some(e) => format!(
                 "\n  screen extents (EVENT_WRITE_EXT, transform feedback): draws captured {}, events written {}, of them whole surface {}; draws without room {}, captured without vertices {}",
                 e.captured, e.written, e.whole, e.overflows, e.uncaptured
             ),
             None => "\n  screen extents (EVENT_WRITE_EXT): whole surface (no transform feedback)".to_string(),
+        } + &{
+            let (worker_nanos, worker_longest) = self.shader_compile_stats.snapshot();
+            let total_shader_nanos = self.shader_nanos.0 + worker_nanos;
+            let longest_shader_nanos = self.shader_nanos.1.max(worker_longest);
+            format!(
+                "\n  pipelines made on the pipeline threads: {} in {:.1} ms (longest {:.2} ms); pipeline cache loaded {} KiB; shaders translated in {:.1} ms ({:.1} ms on GPU thread, {:.1} ms on pipeline threads, longest {:.2} ms): {} new programs, {} programs again with other state baked in; on pipeline threads {}, on the GPU thread {} (not inspectable {}, inspection failed {}, debugging {})",
+                pipeline_statistics.made,
+                pipeline_statistics.nanos as f64 / 1e6,
+                pipeline_statistics.longest as f64 / 1e6,
+                self.pipeline_cache.loaded_bytes / 1024,
+                total_shader_nanos as f64 / 1e6,
+                self.shader_nanos.0 as f64 / 1e6,
+                worker_nanos as f64 / 1e6,
+                longest_shader_nanos as f64 / 1e6,
+                self.shader_translations.0,
+                self.shader_translations.1,
+                self.shader_paths.deferred,
+                self.shader_paths.not_inspectable
+                    + self.shader_paths.inspection_failed
+                    + self.shader_paths.debugging,
+                self.shader_paths.not_inspectable,
+                self.shader_paths.inspection_failed,
+                self.shader_paths.debugging,
+            )
         } + &format!(
-            "\n  pipelines made on the pipeline threads: {} in {:.1} ms (longest {:.2} ms); pipeline cache loaded {} KiB; shaders translated in {:.1} ms (longest {:.2} ms): {} new programs, {} programs again with other state baked in",
-            pipeline_statistics.made,
-            pipeline_statistics.nanos as f64 / 1e6,
-            pipeline_statistics.longest as f64 / 1e6,
-            self.pipeline_cache.loaded_bytes / 1024,
-            self.shader_nanos.0 as f64 / 1e6,
-            self.shader_nanos.1 as f64 / 1e6,
-            self.shader_translations.0,
-            self.shader_translations.1
-        ) + &format!(
             "\n  submissions made early (GPU idle): {}; draws with the previous draw's textures: {}, slots with their previous texture: {}, vertex constants with their previous answer: {}; textures answered from the memo: {} (missed: cube over resolve outputs {}, cube/3D {}, memory written {}, cache changed {}, new {}); descriptor sets made: {}; slots' lists forgotten: {} (images destroyed: by line {:?}), {} (too long), {} (slot used often), {} (pool filled: {} pools added)\n  submission retirement waits: {:.1} ms total, {:.1} ms longest ({:.1} ms at fences); waits for memory exports: {} (draws that went on without waiting: {}); by reason: {}",
             self.early_submissions,
             self.draw_textures_reused,
@@ -188,14 +203,15 @@ impl VulkanRenderer {
             "\n  draws with the previous constants: {} ({} by equal values after writes); constant blocks written: {}, {} words (after compared writes, stages changed vertex/pixel/both {:?}, words vertex/pixel {:?}); resolve outputs made: {} colour, {} depth, {} dropped (memory written by the CPU); draws prepared again: {}",
             self.constants_reused, self.constants_reused_by_values, self.constant_blocks, self.constant_words, &self.constant_stage_changes[1..], self.constant_stage_words, self.outputs_made[0], self.outputs_made[1], self.overwritten_outputs, self.draws_restarted
         ) + &format!(
-            "\n  host allocator settings: {}\n  transfer buffers: {} reused, {} made; by KiB {:?}\n  clear passes: {} depth, {} colour; draw passes on the attachments of the last one: {}",
+            "\n  host allocator settings: {}\n  transfer buffers: {} reused, {} made; by KiB {:?}\n  clear passes: {} depth, {} colour; clears inside an open pass: {}; draw passes on the attachments of the last one: {}",
             if self.allocator_refusals.is_empty() { "applied".to_string() } else { self.allocator_refusals.join("; ") },
             self.buffer_pool_uses[0], self.buffer_pool_uses[1],
             self.buffer_class_uses.iter().map(|(bytes, uses)| (bytes >> 10, uses[0], uses[1])).collect::<Vec<_>>(),
-            self.clear_passes[0], self.clear_passes[1], self.passes_reopened
-        ) + &format!(
-            "\n  vertex buffers: {} words copied, {} copies bound again, {} evicted for room\n  index lists: {} bound again ({} of auto indices), {} made, {} draws of buffers rewritten too often to keep, made for one draw by source select {:?}\n  texture uploads: {} new, {} constant changed, {} memory written; {:.1} ms on the GPU thread (decoding {:.1}, swizzle {:.1}, copying {:.1}, images {:.1}; {} MiB as RGBA; {} native BC)",
+            self.clear_passes[0], self.clear_passes[1], self.clears_inside_open_pass, self.passes_reopened
+        ) + &self.edram_targets_report() + &format!(
+            "\n  vertex buffers: {} words copied, {} copies bound again, {} evicted for room; {} words compared with a copy of the same submission ({} equal)\n  index lists: {} bound again ({} of auto indices), {} made, {} draws of buffers rewritten too often to keep, made for one draw by source select {:?}\n  texture uploads: {} new, {} constant changed, {} memory written; {:.1} ms on the GPU thread (decoding {:.1}, swizzle {:.1}, copying {:.1}, images {:.1}; {} MiB as RGBA; {} native BC)",
             self.vertex_words_copied, self.vertex_copies_reused, self.vertex_cache.evicted,
+            self.vertex_words_compared[0], self.vertex_words_compared[1],
             self.index_cache.reused, self.auto_lists_reused, self.index_cache.made, self.index_cache.volatile,
             self.index_lists_unkept,
             self.upload_reasons[0], self.upload_reasons[1], self.upload_reasons[2],
@@ -258,6 +274,32 @@ impl VulkanRenderer {
         )
     }
 
+    fn edram_targets_report(&self) -> String {
+        let mut actual_bytes = 0u64;
+        let mut full_bytes = 0u64;
+        let mut rows = std::collections::BTreeMap::<u32, usize>::new();
+        for target in self.targets.values().chain(self.depth_targets.values()) {
+            let bytes = target.image.memory_size;
+            let height = u64::from(target.image.height.max(1));
+            actual_bytes += bytes;
+            full_bytes += bytes.saturating_mul(u64::from(super::TARGET_HEIGHT)) / height;
+            *rows.entry(target.image.height).or_default() += 1;
+        }
+        let saved = if full_bytes > actual_bytes {
+            (full_bytes - actual_bytes) as f64 * 100.0 / full_bytes as f64
+        } else {
+            0.0
+        };
+        format!(
+            "\n  edram targets: {} colour, {} depth ({:.1} MiB vs {:.1} MiB at full height, {saved:.0}% saved; rows {rows:?}; grown {:?})",
+            self.targets.len(),
+            self.depth_targets.len(),
+            actual_bytes as f64 / (1024.0 * 1024.0),
+            full_bytes as f64 / (1024.0 * 1024.0),
+            self.target_grows,
+        )
+    }
+
     fn vertex_request_report(&self) -> String {
         let r = &self.vertex_requests;
         let once = self.vertex_addresses.values().filter(|&&n| n == 1).count();
@@ -277,7 +319,7 @@ impl VulkanRenderer {
             .map(|(a, n)| format!("{a:08X} x{n}"))
             .collect();
         format!(
-            "\n  vertex buffer requests: {} bound again, missed {} (no copy) + {} (copy too short) + {} (memory written since); copied into the cache {}, copied for the draw only {} (no memory version) + {} (cache full) + {} (rewritten every time)\n  vertex buffer addresses that missed: {} distinct{}, {} missed once; most misses: {}",
+            "\n  vertex buffer requests: {} bound again, missed {} (no copy) + {} (copy too short) + {} (memory written since); copied into the cache {}, copied for the draw only {} (no memory version) + {} (cache full) + {} (rewritten every time) + {} (a part of a copy written over)\n  vertex buffer addresses that missed: {} distinct{}, {} missed once; most misses: {}",
             r[VertexRequest::Hit as usize],
             r[VertexRequest::NoEntry as usize],
             r[VertexRequest::Short as usize],
@@ -286,10 +328,14 @@ impl VulkanRenderer {
             r[VertexRequest::NoVersion as usize],
             r[VertexRequest::NoRoom as usize],
             r[VertexRequest::Volatile as usize],
+            r[VertexRequest::Part as usize],
             self.vertex_addresses.len(),
             if self.vertex_addresses.len() >= VERTEX_ADDRESSES_TRACKED { "+" } else { "" },
             once,
             top.join(", ")
+        ) + &format!(
+            "\n  fields of vertices that fetch indices are made from: {} ranges read from memory, {} remembered",
+            self.field_ranges.read, self.field_ranges.remembered
         ) + &self
             .vertex_journal
             .iter()

@@ -10,6 +10,7 @@
 
 use ash::vk;
 use std::ffi::{c_char, CStr};
+use std::sync::{Mutex, MutexGuard};
 
 /// Where the loader is on macOS when it is not on the default search path.
 #[cfg(target_os = "macos")]
@@ -37,6 +38,38 @@ impl From<vk::Result> for DeviceError {
     }
 }
 
+/// The graphics queue. Vulkan has every submission, present and wait on a queue (and every
+/// device-wide wait) synchronized by the host. The recording thread, presenting, shared
+/// memory copies and direct reads (`Context::submit_and_wait`) run on different threads, so
+/// the handle is only reachable through `lock`
+pub struct Queue {
+    handle: vk::Queue,
+    lock: Mutex<()>,
+}
+
+/// The queue, held until this guard drops
+pub struct HeldQueue<'a> {
+    pub handle: vk::Queue,
+    _held: MutexGuard<'a, ()>,
+}
+
+impl Queue {
+    fn new(handle: vk::Queue) -> Self {
+        Self {
+            handle,
+            lock: Mutex::new(()),
+        }
+    }
+
+    /// Waits until no other thread uses the queue, then holds it
+    pub fn lock(&self) -> HeldQueue<'_> {
+        HeldQueue {
+            handle: self.handle,
+            _held: self.lock.lock().unwrap_or_else(|p| p.into_inner()),
+        }
+    }
+}
+
 /// Everything the renderer creates objects with.
 pub struct Device {
     /// Kept loaded while the device lives.
@@ -49,7 +82,7 @@ pub struct Device {
     pub instance: ash::Instance,
     pub physical: vk::PhysicalDevice,
     pub device: ash::Device,
-    pub queue: vk::Queue,
+    pub queue: Queue,
     pub queue_family: u32,
     pub memory_properties: vk::PhysicalDeviceMemoryProperties,
     /// The device's name, for logs.
@@ -112,6 +145,9 @@ pub struct Device {
     pub transform_feedback_commands: Option<ash::ext::transform_feedback::Device>,
     /// Sample counts supported for both color and depth attachments (1x/2x/4x MSAA).
     pub supported_samples: vk::SampleCountFlags,
+    /// `VK_EXT_shader_stencil_export` enabled: a fragment shader writes the stencil value
+    /// (`edram_transfer` loads a stencil plane in one draw instead of one a bit)
+    pub stencil_export: bool,
     /// `VK_KHR_load_store_op_none` or `VK_EXT_load_store_op_none` enabled (`LOAD_OP_NONE`).
     pub load_op_none: bool,
 }
@@ -528,6 +564,16 @@ impl Device {
                 }
             }
             eprintln!("load_op_none: {}", if load_op_none { "on" } else { "off" });
+            // Debugging (env FREY_NO_STENCIL_EXPORT=1): the stencil plane loaded a bit a draw
+            let stencil_export = std::env::var_os("FREY_NO_STENCIL_EXPORT").is_none()
+                && has_extension(&device_extensions, c"VK_EXT_shader_stencil_export");
+            if stencil_export {
+                device_extension_names.push(c"VK_EXT_shader_stencil_export".as_ptr());
+            }
+            eprintln!(
+                "stencil_export: {}",
+                if stencil_export { "on" } else { "off" }
+            );
             let presentable =
                 surfaces && has_extension(&device_extensions, ash::khr::swapchain::NAME);
             if presentable {
@@ -692,7 +738,7 @@ impl Device {
                 instance,
                 physical,
                 device,
-                queue,
+                queue: Queue::new(queue),
                 queue_family,
                 memory_properties,
                 name,
@@ -721,6 +767,7 @@ impl Device {
                 executable_statistics,
                 push_descriptor,
                 supported_samples,
+                stencil_export,
                 load_op_none,
             })
         }
@@ -762,6 +809,7 @@ impl Drop for Device {
     fn drop(&mut self) {
         // SAFETY: the renderer destroys its objects before the device (field order)
         unsafe {
+            let _held = self.queue.lock();
             let _ = self.device.device_wait_idle();
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);

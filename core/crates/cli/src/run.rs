@@ -766,20 +766,9 @@ fn thread_index(system: &System, id: u32) -> usize {
         .unwrap_or(0)
 }
 
-fn run(arguments: &[String]) -> Result<()> {
-    let path = arguments
-        .first()
-        .ok_or_else(|| Error::malformed("usage: frey-run <dump|xex> [max steps]"))?;
-    let steps = arguments
-        .get(1)
-        .and_then(|text| text.parse().ok())
-        .unwrap_or(DEFAULT_STEPS);
-    let (xex, disc) = load(Path::new(path))?;
-    // The freeze journal's clock starts with the title
-    frey_gpu::freeze_journal::seconds();
-    frey_gpu::freeze_journal::start_host_probe();
-    let mut system =
-        System::load(&xex, disc).map_err(|error| Error::malformed(format!("load: {error:?}")))?;
+/// Everything a loaded title needs before it runs: the log of its image, the live view, the
+/// renderer (and recording), draw logging and the GPU thread, as the environment asks
+fn prepare(system: &mut System) {
     println!(
         "image {:08X}+{:#x}, entry {:08X}, {} import thunks, {} variables",
         system.image.base,
@@ -790,6 +779,20 @@ fn run(arguments: &[String]) -> Result<()> {
     );
     for (import, block) in &system.image.variables {
         println!("variable {:<32} {block:08X}", import.display_name());
+    }
+    // Functions the title imports that are not implemented: it stops at the first it calls
+    let missing: Vec<String> = system
+        .imports
+        .iter()
+        .filter(|slot| slot.function.is_none())
+        .map(|slot| slot.import.display_name())
+        .collect();
+    if !missing.is_empty() {
+        println!(
+            "imports not implemented: {}: {}",
+            missing.len(),
+            missing.join(", ")
+        );
     }
     // FREY_LIVE=<port> (empty: the default): the live view at http://127.0.0.1:<port>/, with
     // the watches of FREY_LIVE_WATCH (`;`-separated)
@@ -855,8 +858,45 @@ fn run(arguments: &[String]) -> Result<()> {
         system.start_gpu_thread();
         println!("gpu: on its own thread");
     }
+}
+
+fn run(arguments: &[String]) -> Result<()> {
+    let path = arguments
+        .first()
+        .ok_or_else(|| Error::malformed("usage: frey-run <dump|xex> [max steps]"))?;
+    let steps = arguments
+        .get(1)
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(DEFAULT_STEPS);
+    let (xex, disc) = load(Path::new(path))?;
+    // The freeze journal's clock starts with the title
+    frey_gpu::freeze_journal::seconds();
+    frey_gpu::freeze_journal::start_host_probe();
+    let mut system =
+        System::load(&xex, disc).map_err(|error| Error::malformed(format!("load: {error:?}")))?;
+    prepare(&mut system);
     let started = Instant::now();
-    let stop = run_limited(&mut system, steps);
+    let mut stop = run_limited(&mut system, steps);
+    // A title that starts another executable in its place (XamLoaderLaunchTitle) goes on
+    // with it, from the same disc and with its launch data. Frame-timed presses and shots
+    // count from the new executable's first frame.
+    while matches!(stop, Stop::TitleStopped { .. }) {
+        let Some(launch) = system.take_launch() else {
+            break;
+        };
+        let launch = launch.map_err(|error| Error::malformed(format!("launch: {error}")))?;
+        println!(
+            "launch: the title starts {:?} in its place (launch data: {} bytes)",
+            launch.path,
+            launch.launch_data.as_ref().map_or(0, Vec::len)
+        );
+        print_outgoing_title(&system);
+        drop(system);
+        system = System::load_launch(launch)
+            .map_err(|error| Error::malformed(format!("load: {error:?}")))?;
+        prepare(&mut system);
+        stop = run_limited(&mut system, steps);
+    }
     let elapsed = started.elapsed();
     let retired = system.retired_instructions;
     println!(
@@ -945,6 +985,12 @@ fn run(arguments: &[String]) -> Result<()> {
             jit.hot_accesses,
             frey_cpu::fastmem::faults_by_region()
         );
+        let sixty_four_bit = frey_cpu::jit::interpreted_in_64_bit_mode();
+        if sixty_four_bit > 0 {
+            println!(
+                "warning: jit: {sixty_four_bit} instructions interpreted in 64-bit mode (blocks are translated for 32-bit code)"
+            );
+        }
     } else {
         println!("jit: off (interpreter)");
     }
@@ -1255,14 +1301,21 @@ fn run(arguments: &[String]) -> Result<()> {
         );
         drop(xma);
     }
-    if !system.kernel.audio.contexts.is_empty() {
+    let contexts = system
+        .kernel
+        .audio
+        .contexts
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if !contexts.is_empty() {
         println!("xma contexts:");
-        let mut contexts: Vec<_> = system.kernel.audio.contexts.iter().collect();
+        let mut contexts: Vec<_> = contexts.iter().collect();
         contexts.sort_by_key(|(address, _)| **address);
         for (address, context) in contexts {
             println!("  {address:08X} {context:?}");
         }
     }
+    drop(contexts);
     if let Ok(path) = std::env::var("FREY_RENDER_LOG_FILE") {
         if let Some(renderer) = system.kernel.graphics.processor().renderer.as_ref() {
             let _ = std::fs::write(&path, renderer.log_lines().join("\n"));
@@ -1516,5 +1569,20 @@ impl SecondLines {
             self.heat.sample()
         );
         self.last = (Instant::now(), frames, busy);
+    }
+}
+
+/// The kernel log and the last file and save requests of an executable the title replaces
+/// (XamLoaderLaunchTitle): the report at the end shows only the last one's
+fn print_outgoing_title(system: &System) {
+    for line in &system.kernel.log {
+        println!("  kernel: {line}");
+    }
+    let log = &system.kernel.files.log;
+    for line in log.iter().rev().take(FILE_LOG_SHOWN).rev() {
+        println!("  file: {line}");
+    }
+    for line in log.saves.iter().take(FILE_LOG_SHOWN) {
+        println!("  save: {line}");
     }
 }

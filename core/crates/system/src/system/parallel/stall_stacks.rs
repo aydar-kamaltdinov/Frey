@@ -206,7 +206,7 @@ impl Registration {
 }
 
 /// `module+0xoffset` of a host address, or `generated` outside every module
-fn describe(address: u64) -> String {
+pub(super) fn describe(address: u64) -> String {
     if address == 0 {
         return "0".into();
     }
@@ -300,6 +300,14 @@ unsafe fn registers(context: *mut libc::c_void) -> (u64, u64, u64, u64) {
 )))]
 unsafe fn registers(_context: *mut libc::c_void) -> (u64, u64, u64, u64) {
     (0, 0, 0, 0)
+}
+
+/// The interrupted code's host pc (`guest_profile`)
+///
+/// # Safety
+/// `context` is the `ucontext_t` a signal handler of this thread was given
+pub(super) unsafe fn interrupted_pc(context: *mut libc::c_void) -> u64 {
+    registers(context).0
 }
 
 extern "C" fn handler(

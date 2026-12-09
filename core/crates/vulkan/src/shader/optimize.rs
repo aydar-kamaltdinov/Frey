@@ -119,7 +119,8 @@ fn reusable(opcode: u16, operands: &[u32]) -> bool {
         | op::NOT
         | op::BIT_FIELD_INSERT
         | op::BIT_FIELD_S_EXTRACT
-        | op::BIT_FIELD_U_EXTRACT => true,
+        | op::BIT_FIELD_U_EXTRACT
+        | op::ACCESS_CHAIN => true,
         // GLSL.std.450 functions of values only (not Modf/Frexp's out pointers, not the
         // InterpolateAt* reads of an input)
         op::EXT_INST => !matches!(operands.get(1), Some(35 | 51 | 76 | 77 | 78)),
@@ -147,27 +148,41 @@ fn removable(opcode: u16, operands: &[u32]) -> bool {
         )
 }
 
-/// The function's instructions without the values nothing reads (in order: definitions come
-/// before their uses, but a phi may name a value defined later in a loop, so phis' operands
-/// count as read up front). Operand words that are literals may keep a value alive (never
-/// remove one that is read). The driver would drop them too, after parsing and optimizing them
+/// The function's instructions without the values nothing reads. A single reverse pass suffices
+/// whenever definitions precede uses; if a kept `OpPhi` references a back-edge value defined
+/// later in a loop, repeat until the live set stabilizes so dead `OpPhi` subtrees still vanish.
 pub(super) fn remove_unused(function: Vec<Instruction>) -> Vec<Instruction> {
-    let mut read: FastSet<u32> = FastSet::default();
-    for (opcode, words) in &function {
-        if *opcode == op::PHI {
-            read.extend(words.iter().skip(2).copied());
+    let mut defined_at: FastMap<u32, usize> = FastMap::default();
+    for (index, (opcode, words)) in function.iter().enumerate() {
+        if words.len() >= 2 && removable(*opcode, &words[2..]) {
+            defined_at.insert(words[1], index);
         }
     }
+    let mut read: FastSet<u32> = FastSet::default();
     let mut keep = vec![true; function.len()];
-    for (index, (opcode, words)) in function.iter().enumerate().rev() {
-        // Result type and ID prefix the operands in the encoded instruction.
-        let can_remove = words.len() >= 2 && removable(*opcode, &words[2..]);
-        if can_remove && !read.contains(&words[1]) {
-            keep[index] = false;
-            continue;
+    loop {
+        let mut back_edge_added = false;
+        for (index, (opcode, words)) in function.iter().enumerate().rev() {
+            // Result type and ID prefix the operands in the encoded instruction.
+            let can_remove = words.len() >= 2 && removable(*opcode, &words[2..]);
+            if can_remove && !read.contains(&words[1]) {
+                keep[index] = false;
+                continue;
+            }
+            keep[index] = true;
+            let operands = if can_remove { &words[2..] } else { &words[..] };
+            for &op_id in operands {
+                if read.insert(op_id)
+                    && *opcode == op::PHI
+                    && defined_at.get(&op_id).is_some_and(|&def| def > index)
+                {
+                    back_edge_added = true;
+                }
+            }
         }
-        let operands = if can_remove { &words[2..] } else { &words[..] };
-        read.extend(operands.iter().copied());
+        if !back_edge_added {
+            break;
+        }
     }
     function
         .into_iter()
@@ -193,5 +208,20 @@ mod tests {
     fn unused_glsl_modf_keeps_its_pointer_write() {
         let modf = (op::EXT_INST, vec![1, 6, 2, MODF, 3, 4]);
         assert_eq!(remove_unused(vec![modf.clone()]), vec![modf]);
+    }
+
+    #[test]
+    fn dead_phi_drops_operand_subtree_while_live_loop_phi_keeps_back_edge() {
+        let dead_add = (op::F_ADD, vec![1, 10, 2, 3]);
+        let dead_phi = (op::PHI, vec![1, 11, 10, 20, 2, 21]);
+        assert!(remove_unused(vec![dead_add, dead_phi]).is_empty());
+
+        let live_phi = (op::PHI, vec![1, 12, 13, 20, 2, 21]);
+        let back_edge_add = (op::F_ADD, vec![1, 13, 12, 3]);
+        let store = (op::STORE, vec![30, 12]);
+        assert_eq!(
+            remove_unused(vec![live_phi.clone(), back_edge_add.clone(), store.clone()]),
+            vec![live_phi, back_edge_add, store]
+        );
     }
 }

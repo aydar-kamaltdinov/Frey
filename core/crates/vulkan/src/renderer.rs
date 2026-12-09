@@ -43,8 +43,7 @@ use crate::context::{image_barrier, layers, Buffer, Context, Image};
 use crate::geometry_state::SOURCE_IMMEDIATE;
 use crate::geometry_state::{
     primitive, reg, MULTI_PRIM_IB_ENABLE, SOURCE_AUTO, SOURCE_DMA, TESS_MODE_ADAPTIVE,
-    TESS_MODE_MASK, VGT_HOS_CNTL, VGT_HOS_MAX_TESS_LEVEL, VGT_HOS_MIN_TESS_LEVEL,
-    VGT_MULTI_PRIM_IB_RESET_INDEX,
+    TESS_MODE_MASK,
 };
 use crate::guest_data::{
     copy_swapped_words, float_to_half, read_swapped_words, swapped_words_equal,
@@ -66,23 +65,15 @@ mod depth_resolve;
 mod diagnostics;
 mod display;
 mod early_writes;
+mod edram_claims;
 mod memexport;
 mod pipeline_build;
 mod readback_debug;
 mod submission;
-mod vertex_libraries;
 
 use attachment_clear::{has_pending_attachment_clear, PendingClear, PendingDepthClear};
 use pipeline_build::{build_pipeline, build_pipeline_from, build_pipeline_spec};
 use submission::{Flight, Garbage};
-
-/// SQ_VS_CONST / SQ_PS_CONST (BASE 0-8, SIZE 12-20): the stages' windows into the constants
-const SQ_VS_CONST: u32 = 0x2307;
-const SQ_PS_CONST: u32 = 0x2308;
-
-const COLOR_INFO_REGISTERS: [u32; MAX_TARGETS] = [0x2001, 0x2003, 0x2004, 0x2005];
-/// RB_BLENDCONTROL of render targets 0-3
-const BLEND_REGISTERS: [u32; MAX_TARGETS] = [0x2201, 0x2209, 0x220A, 0x220B];
 
 /// RB_SURFACE_INFO MSAA field of 2x surfaces, and where the console's resolved depth sample
 /// lies from the pixel centre there (`folded_transform`)
@@ -123,6 +114,14 @@ const TEXTURE_MEMO_ENTRIES: usize = 4096;
 /// Fetch constant sign field (2 bits a channel, X lowest): 3 = gamma on X, Y and Z
 const GAMMA_RGB_MASK: u32 = 0x3F;
 const GAMMA_RGB: u32 = 0x3F;
+/// Fixed-point formats whose texels are always converted by `texture_sign` (one face), signed
+/// or not: no image format here holds their 16-bit components as they are. 16:16:16:16 (Gears
+/// of War 3's menu reads a 1×1 texture of it), 16:16 (Far Cry 3's 64×64 ones: their draws were
+/// dropped before)
+fn always_converted(format: u32) -> bool {
+    matches!(format, FORMAT_16_16 | FORMAT_16_16_16_16)
+}
+
 /// The components a fetch's texels are converted from by `texture_sign` (their stored bits,
 /// and whether they are a compressed format's decoded bytes), or
 /// None when nothing in its sign field changes the texels or signed BC images apply. Signed
@@ -132,9 +131,9 @@ fn sign_conversion(format: u32, sign: u32, native: bool) -> Option<([u32; 4], bo
     use crate::texture_sign::{element, needs_conversion, signs, Sign};
     use frey_gpu::compressed::{FORMAT_DXN, FORMAT_DXT3A, FORMAT_DXT5A};
     if let Some(element) = element(format) {
-        // 16:16:16:16 fixed has no image format of its own here: converted unsigned too
-        // (Gears of War 3's menu reads a 1×1 texture of it)
-        let always = format == crate::xenos_formats::FORMAT_16_16_16_16;
+        // Fixed 16-bit components have no image format of their own here: converted unsigned
+        // too (`always_converted`)
+        let always = always_converted(format);
         return (always || needs_conversion(element.bits, element.replicated, sign))
             .then_some((element.bits, false));
     }
@@ -243,32 +242,17 @@ fn texture_mip_key(words: &[u32; 6], width: u32, height: u32, native: bool, has_
 const BOOL_CONSTANTS: u32 = 0x4900;
 const LOOP_CONSTANTS: u32 = 0x4908;
 
-/// PA_CL_CLIP_CNTL and its CLIP_DISABLE bit (a2xx rnndb)
-const PA_CL_CLIP_CNTL: u32 = 0x2204;
 const CLIP_DISABLE: u32 = 1 << 16;
 
 /// PA_SU_SC_MODE_CNTL POLY_OFFSET_FRONT_ENABLE / BACK_ENABLE and PA_SU_POLY_OFFSET_FRONT_SCALE,
 /// FRONT_OFFSET, BACK_SCALE, BACK_OFFSET (a2xx rnndb)
 const POLY_OFFSET_FRONT_ENABLE: u32 = 1 << 11;
 const POLY_OFFSET_BACK_ENABLE: u32 = 1 << 12;
-const PA_SU_POLY_OFFSET_FRONT_SCALE: u32 = 0x2380;
-const PA_SU_POLY_OFFSET_FRONT_OFFSET: u32 = 0x2381;
-const PA_SU_POLY_OFFSET_BACK_SCALE: u32 = 0x2382;
-const PA_SU_POLY_OFFSET_BACK_OFFSET: u32 = 0x2383;
-/// PA_SU_POINT_SIZE (a2xx rnndb)
-const PA_SU_POINT_SIZE: u32 = 0x2280;
-/// PA_SU_POINT_MINMAX: smallest (bits 0-15) and largest (16-31) point radius, 12.4 fixed
-const PA_SU_POINT_MINMAX: u32 = 0x2281;
 /// SQ_PROGRAM_CNTL VS_EXPORT_MODE values whose second position vector holds the point size
 /// (a2xx rnndb a2xx_sq_ps_vtx_mode POSITION_2_VECTORS_SPRITE, _SPRITE_KILL)
 const VS_EXPORT_SPRITE: u32 = 2;
 const VS_EXPORT_SPRITE_KILL: u32 = 5;
 
-/// PA_SU_VTX_CNTL (a2xx rnndb; AMD Radeon R6xx 3D Register Reference Guide, p. 51):
-/// PIX_CENTER bit 0 (1: OpenGL +0.5 pixel centres), ROUND_MODE bits 2:1 (0: truncate,
-/// 1: round, 2: round to even, 3: round to odd), QUANT_MODE bits 5:3 (0: 1/16, 1: 1/8,
-/// 2: 1/4, 3: 1/2, 4: 1, 5: 1/256).
-const PA_SU_VTX_CNTL: u32 = 0x2302;
 const PIX_CENTER_OPENGL: u32 = 1;
 const SU_VTX_ROUND_SHIFT: u32 = 1;
 const SU_VTX_ROUND_MASK: u32 = 0x3;
@@ -327,7 +311,6 @@ const PS_EXPORT_MODE_MASK: u32 = 0xF << 27;
 const PS_EXPORT_DEPTH: u32 = 1 << 27;
 /// SQ_PROGRAM_CNTL PARAM_GEN and SQ_CONTEXT_MISC (its PARAM_GEN_POS, bits 8-15) (a2xx rnndb)
 const PARAM_GEN: u32 = 1 << 18;
-const SQ_CONTEXT_MISC: u32 = 0x2181;
 
 /// RB_MODECONTROL EDRAM modes
 const MODE_COLOR_DEPTH: u32 = 4;
@@ -373,14 +356,6 @@ thread_local! {
 /// submission after depth-as-colour passes or texture uploads 0.16-0.21, none at all 1-1.5
 const EARLY_SUBMIT_DRAWS: u64 = 128;
 use frey_gpu::texture::{FORMAT_8, FORMAT_8_8_8_8};
-/// Tiling registers (a2xx): copy destination offset, window offset and scissor
-const RB_COPY_DEST_OFFSET: u32 = 0x231C;
-const PA_SC_WINDOW_OFFSET: u32 = 0x2080;
-const PA_SC_WINDOW_SCISSOR_TL: u32 = 0x2081;
-const PA_SC_WINDOW_SCISSOR_BR: u32 = 0x2082;
-/// RB_STENCILREFMASK and its back-face form: reference 0-7, compare mask 8-15, write mask 16-23
-const RB_STENCILREFMASK: u32 = 0x210D;
-const RB_STENCILREFMASK_BF: u32 = 0x210C;
 /// RB_DEPTH_INFO format 1: E4M20 floating-point depth, rather than UNORM24.
 const DEPTH_FLOAT: u32 = 1 << 16;
 /// RB_COPY_CONTROL bit 9 clears depth (inferred from NFS MW: set with the colour clear, bit
@@ -393,10 +368,8 @@ const ALPHA_TEST_ENABLE: u32 = 1 << 3;
 /// RB_COLORCONTROL (Mesa rnndb adreno-a2xx.xml): shader color 0 alpha masks sample
 /// coverage independently of alpha testing and blending.
 const ALPHA_TO_MASK_ENABLE: u32 = 1 << 4;
-const RB_ALPHA_REF: u32 = 0x210E;
 /// RB_COPY_CONTROL source 4: the depth buffer
 const COPY_SOURCE_DEPTH: u32 = 4;
-const RB_DEPTH_CLEAR: u32 = 0x231D;
 
 /// Uploads of at least this many texels are listed in the report
 const LARGE_TEXTURE_TEXELS: u32 = 512 * 512;
@@ -412,6 +385,13 @@ const CUBE_FACE_ALIGNMENT: u32 = 4096;
 const TEXTURE_DIMENSION_1D: u32 = 0;
 const TEXTURE_DIMENSION_2D: u32 = 1;
 const TEXTURE_DIMENSION_3D: u32 = 2;
+/// Fetch constant word 0 bits 0-1: its type (2 a texture, 3 a vertex buffer)
+const FETCH_TYPE_MASK: u32 = 3;
+/// The type of a fetch constant that describes nothing (R6xx: SQ_TEX_VTX_INVALID_TEXTURE)
+const FETCH_TYPE_INVALID_TEXTURE: u32 = 0;
+/// The type of a texture's fetch constant (tests make textures with it)
+#[cfg(test)]
+const FETCH_TYPE_TEXTURE: u32 = 2;
 /// SQ_TEX_1 STACKED (a2xx rnndb): a 2D texture of `depth` slices one under another (rows
 /// rounded to whole tiles when tiled), sampled with three coordinates like a volume
 const TEXTURE_STACKED: u32 = 1 << 10;
@@ -446,8 +426,11 @@ enum VertexRequest {
     NoRoom,
     /// Rewritten before every reuse (`VERTEX_VOLATILE_REWRITES`): uploaded for this submission
     Volatile,
+    /// The cached copy was written over: the words this draw reads uploaded for it, a new
+    /// copy left for later (`RewriteHistory::rents`)
+    Part,
 }
-const VERTEX_REQUEST_KINDS: usize = 8;
+const VERTEX_REQUEST_KINDS: usize = 9;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct PipelineKey {
@@ -475,9 +458,8 @@ pub(crate) struct PipelineKey {
 }
 
 struct Shader {
-    vertex_library_key: u64,
     translated: Translated,
-    module: vk::ShaderModule,
+    module: std::sync::Arc<crate::shader_module::LazyShaderModule>,
     /// Its program for the interpreter: first entry in `programs`, exports depth; or why it
     /// cannot run there (`interpreter::lower`)
     program: Result<(u32, bool), String>,
@@ -613,13 +595,21 @@ struct InterpreterState {
 const TALL_PASS_ROWS: u32 = 1440;
 
 /// A render target in EDRAM: (base tile, format, pitch, hardware MSAA samples)
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct TargetKey {
     base: u32,
     format: u32,
     pitch: u32,
     samples: u32,
+    /// RB_SURFACE_INFO MSAA_SAMPLES of the surface (0: 1x, 1: 2x, 2: 4x). Images hold one
+    /// value a pixel unless `samples` says otherwise, but where a pixel's samples lie in EDRAM
+    /// follows this: surfaces of different sample counts are different readings of EDRAM
+    msaa: u32,
 }
+
+/// A depth buffer in EDRAM: (base tile, pitch, hardware MSAA samples, RB_SURFACE_INFO
+/// MSAA_SAMPLES as `TargetKey::msaa`)
+type DepthKey = (u32, u32, u32, u32);
 
 struct Target {
     image: Image,
@@ -630,6 +620,8 @@ struct Target {
     /// True when this EDRAM target currently holds 2:10:10:10_FLOAT (7e3) HDR values
     /// (written via RB_COLOR_INFO format 3/12 or restored from a float10-aliased resolve).
     has_float10: bool,
+    /// A depth target: whether its depth is EDRAM's 20e4 float (RB_DEPTH_INFO DEPTH_FORMAT)
+    float_depth: bool,
 }
 
 impl Target {
@@ -1018,11 +1010,10 @@ struct DebugEnv {
     skip_texture: Option<String>,
     no_pass_batch: bool,
     log_resolves: bool,
+    /// The frame whose EDRAM loads are logged (stderr)
+    log_edram: Option<u64>,
     /// Bounded texture failures with draw, shader and descriptor context (stderr).
     log_dropped_draws: bool,
-    /// Diagnostic A/B only: sample cleared resource headers through the zero image.
-    /// The hardware result of an invalid resource descriptor is not established.
-    null_texture_zero: bool,
     /// FREY_LOG_SAMPLES: occlusion counts written (stderr); `=<first>-<last>` only in those frames
     log_samples: bool,
     log_samples_frames: Option<(u64, u64)>,
@@ -1081,8 +1072,8 @@ fn debug() -> &'static DebugEnv {
             skip_texture: text("FREY_SKIP_TEXTURE"),
             no_pass_batch: text("FREY_NO_PASS_BATCH").is_some(),
             log_resolves: text("FREY_LOG_RESOLVES").is_some(),
+            log_edram: text("FREY_LOG_EDRAM").and_then(|t| t.parse().ok()),
             log_dropped_draws: text("FREY_LOG_DROPPED_DRAWS").is_some(),
-            null_texture_zero: text("FREY_NULL_TEXTURE_ZERO").as_deref() == Some("1"),
             log_samples: text("FREY_LOG_SAMPLES").is_some(),
             log_samples_frames: text("FREY_LOG_SAMPLES").and_then(|t| {
                 let (a, b) = t.split_once('-')?;
@@ -1277,13 +1268,17 @@ type ParkedKey = (u32, vk::Format, u32, u32);
 /// Resolve outputs set aside at most
 const PARKED_LIMIT: usize = 64;
 
-struct PendingDepthAsColor {
-    key: TargetKey,
-    depth_key: (u32, u32, u32),
-    render_area: vk::Rect2D,
-    areas: Vec<vk::Rect2D>,
-    stencil: crate::depth_color::Stencil,
-    floating: bool,
+/// How new shaders were translated (`VulkanRenderer::shader`), for the report
+#[derive(Default)]
+struct ShaderPaths {
+    /// Interface inspected on the GPU thread, translated on a pipeline thread
+    deferred: u64,
+    /// Translated on the GPU thread: inspection does not cover the shader
+    not_inspectable: u64,
+    /// Translated on the GPU thread: inspection failed (noted with its reason)
+    inspection_failed: u64,
+    /// Translated on the GPU thread: a debugging switch wants the GPU thread's translation
+    debugging: u64,
 }
 
 /// What a translated shader was made for (`VulkanRenderer::shader`)
@@ -1326,10 +1321,8 @@ enum PassEnd {
     DepthLayout,
     /// A colour target moved to another layout (sampled, copied or resolved)
     TargetLayout,
-    /// Depth and stencil packed into colour for a depth-only draw over its colour target
-    DepthAsColor,
-    /// A whole target cleared
-    ClearWhole,
+    /// Tiles of EDRAM another image holds drawn into the image about to use them
+    EdramLoad,
     /// A texture uploaded (copies and barriers outside any pass)
     TextureUpload,
     /// A copy between images by drawing
@@ -1356,8 +1349,6 @@ enum PassEnd {
     ClearDepth,
     /// The front buffer presented or copied for the window
     Present,
-    /// Colour drawn at a depth buffer's place taken into that depth buffer (`colour_as_depth`)
-    ColourAsDepth,
     /// The next draw's tessellation differs from the open pass's (`FREY_TESS_PASS=1`).
     ///
     /// Turnip renders a pass in system memory once any draw in it uses tessellation shaders
@@ -1369,13 +1360,12 @@ enum PassEnd {
 }
 
 /// `PassEnd` names in its order, for the report
-const PASS_END_NAMES: [&str; 21] = [
+const PASS_END_NAMES: [&str; 19] = [
     "submission",
     "new image cleared",
     "depth target layout",
     "colour target layout",
-    "depth packed as colour",
-    "whole target cleared",
+    "EDRAM load",
     "texture upload",
     "copy by drawing",
     "cropped resolve output",
@@ -1389,7 +1379,6 @@ const PASS_END_NAMES: [&str; 21] = [
     "colour clear",
     "depth clear",
     "present",
-    "colour taken as depth",
     "tessellation",
 ];
 
@@ -1414,21 +1403,21 @@ pub struct VulkanRenderer {
     gamma_pass: crate::gamma::GammaPipeline,
     ramp_image: Option<(Image, u64, frey_gpu::display::LutKind)>,
     graded: Option<display::GradedImage>,
-    /// Depth and stencil written over an 8:8:8:8 colour target, read as its colour
-    depth_color: crate::depth_color::DepthColorPipeline,
     /// Depth resolves: values and packed bits in one pass (`resolve_depth`)
-    /// Colour read as depth (`colour_as_depth`)
-    color_depth: crate::depth_color::ColorDepthPipeline,
-    /// Depth buffers (base, pitch, samples) whose EDRAM place an 8:8:8:8 colour target was
-    /// drawn into since, with that target and the area drawn: taken into the depth buffer
-    /// before it is next used (`colour_as_depth`)
-    colour_over_depth: HashMap<(u32, u32, u32), (TargetKey, vk::Rect2D)>,
+    depth_color: crate::depth_color::DepthColorPipeline,
+    /// Which image holds each EDRAM tile's bits (`edram_claims`)
+    edram: Box<frey_gpu::edram::tiles::Tiles<edram_claims::Holder>>,
+    edram_transfer: crate::edram_transfer::EdramTransfer,
+    /// What the open pass has claimed of EDRAM; None: claim before the next draw
+    pass_claim: Option<edram_claims::ClaimedPass>,
+    depth_planes_memo: edram_claims::DepthPlanesMemo,
+    edram_counts: edram_claims::Counts,
     /// Per depth target: views of its depth and of its stencil alone (sampled by `depth_color`)
-    depth_views: HashMap<(u32, u32, u32), [vk::ImageView; 2]>,
+    depth_views: HashMap<DepthKey, [vk::ImageView; 2]>,
     /// Single-sampled resolve scratch images for MSAA color targets (`resolve_msaa_color`)
     msaa_color_resolved: HashMap<TargetKey, Target>,
     /// Single-sampled resolve scratch images for MSAA depth targets (`resolve_msaa_depth`)
-    msaa_depth_resolved: HashMap<(u32, u32, u32), Target>,
+    msaa_depth_resolved: HashMap<DepthKey, Target>,
     /// Hardware MSAA sample count of the current draw (used for GPL fragment part pre-building)
     current_samples: u32,
     shaders: HashMap<u64, Result<Shader, String>>,
@@ -1448,6 +1437,9 @@ pub struct VulkanRenderer {
     wait_by_reason: HashMap<&'static str, u64>,
     /// Host time translating shaders and making their modules: total and longest (report)
     shader_nanos: (u64, u64),
+    shader_compile_stats: std::sync::Arc<crate::shader_module::ShaderCompileStats>,
+    /// How new shaders were translated (`shader`)
+    shader_paths: ShaderPaths,
     /// Translations by why they were new: (words never translated, same words with other state
     /// baked in: control constants, interpolants, 3D/cube textures), and the words seen
     shader_translations: (u64, u64),
@@ -1485,7 +1477,6 @@ pub struct VulkanRenderer {
     /// This draw's bool and loop constants (`control_constants`)
     control: shader::ControlConstants,
     pipelines: HashMap<PipelineKey, crate::pipeline_pool::PipelineRef>,
-    vertex_libraries: vertex_libraries::VertexLibraries,
     /// The shader interpreter (`interpreter`): modules, programs, pipelines per fixed state
     interpreter: Option<crate::interpreter::Interpreter>,
     programs: Buffer,
@@ -1542,7 +1533,7 @@ pub struct VulkanRenderer {
     pass: Option<([Option<TargetKey>; MAX_TARGETS], u32)>,
     /// The open pass's depth image (base, pitch, samples): a pass without colour targets is
     /// told apart from another at the same depth base by it (`open_pass_is`)
-    pass_depth: (u32, u32, u32),
+    pass_depth: DepthKey,
     /// The open pass's draws use hardware tessellation shaders (`PassEnd::Tessellation`)
     pass_tessellated: bool,
     /// The open pass's render area height
@@ -1592,7 +1583,6 @@ pub struct VulkanRenderer {
     /// level). Any other use of the depth target clears first (`depth_target`,
     /// `flush_depth_clears`)
     pending_depth_clears: Vec<PendingDepthClear>,
-    pending_depth_as_color: Option<PendingDepthAsColor>,
     spare_fences: Vec<vk::Fence>,
     /// Host-visible transfer buffers of finished submissions (depth resolves, write-backs)
     buffer_pool: Vec<Buffer>,
@@ -1618,7 +1608,7 @@ pub struct VulkanRenderer {
     /// Device time by pass over the run (FREY_PASS_TIMING)
     pass_totals: crate::pass_timing::Totals,
     /// Depth buffers in EDRAM by (base tile, pitch, hardware MSAA samples)
-    depth_targets: HashMap<(u32, u32, u32), Target>,
+    depth_targets: HashMap<DepthKey, Target>,
     /// Uploaded textures by (address, fetch swizzle | dim, [fetch words 0-2, mip key]): the
     /// swizzle and mip chain are baked into the VkImage, so differing ones keep separate entries
     textures: HashMap<crate::texture_cache_log::Key, Texture>,
@@ -1638,6 +1628,9 @@ pub struct VulkanRenderer {
     volatile_copies: HashMap<(u32, u32), VolatileCopy>,
     /// Words of this window's volatile requests an earlier copy served
     volatile_reused_words: u64,
+    /// Words of guest memory compared with a copy of the same submission instead of
+    /// watching their pages, and those found equal (report)
+    vertex_words_compared: [u64; 2],
     /// Requests per vertex buffer address (the first `VERTEX_ADDRESSES_TRACKED` addresses)
     vertex_addresses: HashMap<u32, u32>,
     /// Rewrites and reuse observed for each vertex buffer.
@@ -1691,6 +1684,13 @@ pub struct VulkanRenderer {
     counting_samples: bool,
     /// Frames ended
     frames: u64,
+    /// The front buffers the last two swaps showed with their outputs' versions then, newest
+    /// first: a title flipping between two images is logged once (`log_front_buffer`)
+    shown_front_buffers: [(u32, u64); 2],
+    /// The last swap showed an image not written since it was shown before
+    front_buffer_unchanged: bool,
+    /// Front buffer changes logged so far (at most `FRONT_BUFFER_CHANGES_LOGGED`)
+    front_buffer_changes: u32,
     /// Vertex shaders whose positions `check_positions` looked at
     positions_checked: frey_gpu::fast_hash::FastMap<u64, ()>,
     /// Samples counted by finished submissions, and counts waiting to be written to memory
@@ -1733,6 +1733,8 @@ pub struct VulkanRenderer {
     /// Nanoseconds per stage of the draws timed whole, and their number (`DrawStages`)
     draw_stage_nanos: [u64; DRAW_STAGE_NAMES.len()],
     draws_staged: u64,
+    /// Single-sampled EDRAM targets grown when a later pass reached lower rows (`[colour, depth]`)
+    target_grows: [u64; 2],
     /// Per texture slot: the fetch words and view of the last lookup there (memory textures
     /// only), good while `slot_textures_stamp` holds; slot lookups answered so
     slot_textures: [Option<SlotTexture>; TEXTURE_SLOTS as usize],
@@ -1747,6 +1749,10 @@ pub struct VulkanRenderer {
     vertex_slot_memo:
         [Option<((u32, u32), u32, SlotBase, (Option<u64>, u64, u64))>; VERTEX_FETCH_CONSTANTS],
     vertex_slots_reused: u64,
+    /// Ranges of the vertex fields fetch indices are made from (bone indices), by mesh
+    field_ranges: crate::vertex_index_reach::FieldRanges,
+    /// Those of the draw being prepared (kept for its allocation)
+    field_bounds: Vec<(crate::vertex_index_reach::FetchedField, (f32, f32))>,
     /// The descriptor set and constants offset bound last in the open command buffer
     last_binding: Option<(u64, vk::DescriptorSet, u32)>,
     /// The texture set bound last in the open command buffer
@@ -1836,6 +1842,8 @@ pub struct VulkanRenderer {
     clear_passes: [u64; 2],
     /// Draw passes begun on the same attachments as the draw pass before
     passes_reopened: u64,
+    /// Clears done inside an open draw pass (`clear_inside_open_pass`)
+    clears_inside_open_pass: u64,
     /// The last draw pass begun
     last_pass: Option<([Option<TargetKey>; MAX_TARGETS], u32)>,
     sample_events: u64,
@@ -1867,10 +1875,14 @@ impl VulkanRenderer {
             crate::copy::CopyPipeline::new(device).map_err(|e| format!("copy pipeline: {e:?}"))?;
         let gamma_pass = crate::gamma::GammaPipeline::new(device)
             .map_err(|e| format!("gamma pipeline: {e:?}"))?;
+        let edram_transfer = crate::edram_transfer::EdramTransfer::new(
+            device,
+            DEPTH_FORMAT,
+            context.device.stencil_export,
+        )
+        .map_err(|e| format!("EDRAM transfer pipelines: {e:?}"))?;
         let depth_color = crate::depth_color::DepthColorPipeline::new(device)
             .map_err(|e| format!("depth colour pipeline: {e:?}"))?;
-        let color_depth = crate::depth_color::ColorDepthPipeline::new(device, DEPTH_FORMAT)
-            .map_err(|e| format!("colour depth pipeline: {e:?}"))?;
         let patch_stages = if context.device.tessellation {
             Some(
                 crate::tessellation::PatchStages::new(device)
@@ -2045,6 +2057,8 @@ impl VulkanRenderer {
                 previous_frame_submission: None,
                 wait_by_reason: HashMap::default(),
                 shader_nanos: (0, 0),
+                shader_compile_stats: Default::default(),
+                shader_paths: ShaderPaths::default(),
                 shader_translations: (0, 0),
                 shader_words_seen: Default::default(),
                 texture_upload_nanos: 0,
@@ -2069,8 +2083,11 @@ impl VulkanRenderer {
                 ramp_image: None,
                 graded: None,
                 depth_color,
-                color_depth,
-                colour_over_depth: HashMap::default(),
+                edram: Box::default(),
+                edram_transfer,
+                pass_claim: None,
+                depth_planes_memo: Default::default(),
+                edram_counts: Default::default(),
                 depth_views: HashMap::default(),
                 msaa_color_resolved: HashMap::default(),
                 msaa_depth_resolved: HashMap::default(),
@@ -2085,7 +2102,6 @@ impl VulkanRenderer {
                 textures_used: HashMap::default(),
                 control: Default::default(),
                 pipelines: HashMap::default(),
-                vertex_libraries: Default::default(),
                 interpreter,
                 programs,
                 programs_used: 0,
@@ -2112,7 +2128,7 @@ impl VulkanRenderer {
                 watched_version: None,
                 depth_targets: HashMap::default(),
                 pass: None,
-                pass_depth: (0, 0, 0),
+                pass_depth: (0, 0, 0, 0),
                 pass_tessellated: false,
                 pass_height: 0,
                 pass_seed: None,
@@ -2140,7 +2156,6 @@ impl VulkanRenderer {
                 texture_sets_generation: 0,
                 pending_clears: Vec::new(),
                 pending_depth_clears: Vec::new(),
-                pending_depth_as_color: None,
                 spare_fences: Vec::new(),
                 buffer_pool: Vec::new(),
                 buffer_pool_bytes: 0,
@@ -2153,6 +2168,7 @@ impl VulkanRenderer {
                 vertex_words_window: [[0; VERTEX_REQUEST_KINDS]; VERTEX_REQUEST_KINDS],
                 volatile_copies: HashMap::default(),
                 volatile_reused_words: 0,
+                vertex_words_compared: [0; 2],
                 vertex_addresses: HashMap::default(),
                 vertex_journal: Vec::new(),
                 vertex_rewrites: HashMap::default(),
@@ -2180,6 +2196,9 @@ impl VulkanRenderer {
                 pixel_history_for_test: None,
                 counting_samples: false,
                 frames: 0,
+                shown_front_buffers: [(0, 0); 2],
+                front_buffer_unchanged: false,
+                front_buffer_changes: 0,
                 positions_checked: Default::default(),
                 samples_total: 0,
                 fails_total: 0,
@@ -2202,11 +2221,14 @@ impl VulkanRenderer {
                 draw_textures_reused: 0,
                 draw_stage_nanos: [0; DRAW_STAGE_NAMES.len()],
                 draws_staged: 0,
+                target_grows: [0; 2],
                 slot_textures: [None; TEXTURE_SLOTS as usize],
                 slot_textures_stamp: ((None, 0, 0, 0, 0, 0, false), 0),
                 resolved_generation: 0,
                 slot_textures_reused: 0,
                 vertex_slot_memo: [None; VERTEX_FETCH_CONSTANTS],
+                field_ranges: Default::default(),
+                field_bounds: Vec::new(),
                 vertex_slots_reused: 0,
                 texture_memo_misses: [0; 5],
                 index_lists_unkept: [0; 4],
@@ -2248,6 +2270,7 @@ impl VulkanRenderer {
                 written_views_in_submission: Default::default(),
                 clear_passes: [0; 2],
                 passes_reopened: 0,
+                clears_inside_open_pass: 0,
                 last_pass: None,
                 sample_events: 0,
                 flush_sites: HashMap::default(),
@@ -2412,6 +2435,7 @@ impl VulkanRenderer {
     fn end_pass(&mut self, reason: PassEnd) {
         self.close_query();
         self.pass_seed = None;
+        self.pass_claim = None;
         if let Some(key) = self.pass.take() {
             self.passes_ended[reason as usize] += 1;
             self.last_pass_end = Some((key, reason));
@@ -2711,6 +2735,7 @@ impl VulkanRenderer {
             .ok_or_else(|| "upload does not fit in a fresh slot".into())
     }
 
+    /// `stage_state`: `clip_disabled` for `Stage::Vertex`, `alpha_to_coverage` for `Stage::Pixel`.
     fn shader(
         &mut self,
         words: &[u32],
@@ -2718,7 +2743,7 @@ impl VulkanRenderer {
         stage: Stage,
         interpolants: u32,
         (volumes, cubes): (u32, u32),
-        alpha_to_coverage: bool,
+        stage_state: bool,
         control: shader::ControlConstants,
     ) -> Result<u64, String> {
         let (key, control) = self.shader_variant_key(
@@ -2732,100 +2757,132 @@ impl VulkanRenderer {
         if !self.shaders.contains_key(&key) {
             let show = env_once!("FREY_PS_SHOW_HASH")
                 .is_some_and(|prefix| format!("{words_hash:016x}").starts_with(prefix));
-            shader::SHOW_THIS.with(|this| this.set(show));
             // FREY_VS_CAPTURE=<hash prefix>[,<prefix>...]
             let capture = env_once!("FREY_VS_CAPTURE").is_some_and(|prefixes| {
                 prefixes
                     .split(',')
                     .any(|prefix| format!("{words_hash:016x}").starts_with(prefix))
             });
-            shader::CAPTURE_THIS.with(|this| this.set(capture && stage == Stage::Vertex));
+            let can_defer = interpreter_mode() == InterpreterMode::Off
+                && !show
+                && !(capture && stage == Stage::Vertex)
+                && env_once!("FREY_SPIRV_REPLACE").is_none();
+            let keep_vertex_spirv = stage == Stage::Vertex && self.libraries.is_some();
             let began = std::time::Instant::now();
-            let result = shader::translate_with_sampler_lod_bias(
-                words,
-                stage,
-                interpolants,
-                volumes,
-                cubes,
-                &control,
-                self.context.device.sampler_lod_bias_in_shader,
-            )
-            .and_then(|mut translated| {
-                // Measurement (env FREY_SPIRV_REPLACE=<dir>): a module from <key>-<stage>.spv
-                // there (made by spirv-opt from a FREY_DUMP_SPIRV dump) instead of ours
-                if let Some(directory) = env_once!("FREY_SPIRV_REPLACE") {
-                    let name = if stage == Stage::Pixel { "ps" } else { "vs" };
-                    let path =
-                        std::path::Path::new(directory).join(format!("{key:016x}-{name}.spv"));
-                    if let Ok(bytes) = std::fs::read(path) {
-                        translated.spirv = bytes
-                            .chunks_exact(4)
-                            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
-                            .collect();
-                    }
+            let deferred = if can_defer {
+                Some(shader::inspect_interface(
+                    words, stage, &control, volumes, cubes,
+                ))
+            } else {
+                None
+            };
+            match &deferred {
+                Some(Ok(Some(_))) => self.shader_paths.deferred += 1,
+                Some(Ok(None)) => self.shader_paths.not_inspectable += 1,
+                Some(Err(reason)) => {
+                    self.shader_paths.inspection_failed += 1;
+                    self.ignored_note(&format!(
+                        "shader interface inspection failed, translated on the GPU thread: {reason}"
+                    ));
                 }
-                // Debugging (env FREY_DUMP_SPIRV=<dir>): every module as <key>-<stage>.spv
-                if let Some(directory) = &debug().dump_spirv {
-                    let bytes: Vec<u8> = translated
-                        .spirv
-                        .iter()
-                        .flat_map(|word| word.to_le_bytes())
-                        .collect();
-                    let name = if stage == Stage::Pixel { "ps" } else { "vs" };
-                    let _ = std::fs::write(format!("{directory}/{key:016x}-{name}.spv"), bytes);
-                }
-                // SAFETY: valid SPIR-V (the translator's output)
-                let module = unsafe {
-                    self.context.vk().create_shader_module(
-                        &vk::ShaderModuleCreateInfo::default().code(&translated.spirv),
-                        None,
-                    )
-                }
-                .map_err(|e| e.to_string())?;
-                let program = Err("not prepared".to_string());
-                let vertex_library_key = if stage == Stage::Vertex && self.libraries.is_some() {
-                    let shaders = &self.shaders;
-                    self.vertex_libraries.intern(
-                        key,
-                        &translated.spirv,
-                        translated.tessellated,
-                        |old| {
-                            Some(
-                                shaders
-                                    .get(&old)?
-                                    .as_ref()
-                                    .ok()?
-                                    .translated
-                                    .spirv
-                                    .as_slice(),
-                            )
+                None => self.shader_paths.debugging += 1,
+            }
+            let result = match deferred {
+                Some(Ok(Some(translated))) => {
+                    let module = crate::shader_module::LazyShaderModule::deferred(
+                        self.context.vk().clone(),
+                        crate::shader_module::ModuleRecipe {
+                            key,
+                            words: std::sync::Arc::from(words),
+                            stage,
+                            interpolants,
+                            volumes,
+                            cubes,
+                            control,
+                            sampler_lod_bias_limit: self.context.device.sampler_lod_bias_in_shader,
+                            dump_spirv: debug().dump_spirv.clone(),
+                            keep_vertex_spirv,
+                            interface: translated.clone(),
                         },
-                    )
-                } else {
-                    key
-                };
-                Ok(Shader {
-                    vertex_library_key,
-                    translated,
-                    module,
-                    program,
-                })
-            });
-            // Its program for the interpreter, in the same layout as the translation
-            let result = result.map(|mut shader| {
-                // Only when the interpreter draws
-                let wanted = interpreter_mode() != InterpreterMode::Off;
-                if self.interpreter.is_some() && wanted {
-                    shader.program = self.prepare_program(
+                        self.shader_compile_stats.clone(),
+                    );
+                    Ok(Shader {
+                        translated,
+                        module,
+                        program: Err("not prepared".to_string()),
+                    })
+                }
+                Some(Err(_)) | Some(Ok(None)) | None => {
+                    shader::SHOW_THIS.with(|this| this.set(show));
+                    shader::CAPTURE_THIS.with(|this| this.set(capture && stage == Stage::Vertex));
+                    shader::translate_with_sampler_lod_bias(
                         words,
                         stage,
-                        &shader.translated,
-                        (volumes, cubes),
+                        interpolants,
+                        volumes,
+                        cubes,
                         &control,
-                    );
+                        self.context.device.sampler_lod_bias_in_shader,
+                    )
+                    .and_then(|mut translated| {
+                        // Measurement (env FREY_SPIRV_REPLACE=<dir>): a module from <key>-<stage>.spv
+                        // there (made by spirv-opt from a FREY_DUMP_SPIRV dump) instead of ours
+                        if let Some(directory) = env_once!("FREY_SPIRV_REPLACE") {
+                            let name = if stage == Stage::Pixel { "ps" } else { "vs" };
+                            let path = std::path::Path::new(directory)
+                                .join(format!("{key:016x}-{name}.spv"));
+                            if let Ok(bytes) = std::fs::read(path) {
+                                translated.spirv = bytes
+                                    .chunks_exact(4)
+                                    .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+                                    .collect();
+                            }
+                        }
+                        // Debugging (env FREY_DUMP_SPIRV=<dir>): every module as <key>-<stage>.spv
+                        if let Some(directory) = &debug().dump_spirv {
+                            let bytes: Vec<u8> = translated
+                                .spirv
+                                .iter()
+                                .flat_map(|word| word.to_le_bytes())
+                                .collect();
+                            let name = if stage == Stage::Pixel { "ps" } else { "vs" };
+                            let _ =
+                                std::fs::write(format!("{directory}/{key:016x}-{name}.spv"), bytes);
+                        }
+                        // SAFETY: valid SPIR-V (the translator's output)
+                        let raw_module = unsafe {
+                            self.context.vk().create_shader_module(
+                                &vk::ShaderModuleCreateInfo::default().code(&translated.spirv),
+                                None,
+                            )
+                        }
+                        .map_err(|e| e.to_string())?;
+                        let module = crate::shader_module::LazyShaderModule::ready(
+                            self.context.vk().clone(),
+                            raw_module,
+                            Some(&translated.spirv),
+                            keep_vertex_spirv,
+                        );
+                        translated.spirv = Vec::new();
+                        let mut shader = Shader {
+                            translated,
+                            module,
+                            program: Err("not prepared".to_string()),
+                        };
+                        let wanted = interpreter_mode() != InterpreterMode::Off;
+                        if self.interpreter.is_some() && wanted {
+                            shader.program = self.prepare_program(
+                                words,
+                                stage,
+                                &shader.translated,
+                                (volumes, cubes),
+                                &control,
+                            );
+                        }
+                        Ok(shader)
+                    })
                 }
-                shader
-            });
+            };
             // What the translation left out, per shader translated
             let notes = result
                 .as_ref()
@@ -2844,30 +2901,22 @@ impl VulkanRenderer {
             // With pipeline libraries the shader's part is built now, on a pipeline thread, long
             // before a draw pairs it (`pipeline_library`)
             if let (Some(libraries), Ok(shader)) = (&self.libraries, &result) {
-                let (module, tessellated) = (shader.module, shader.translated.tessellated);
+                let (module, tessellated) = (shader.module.clone(), shader.translated.tessellated);
                 if stage == Stage::Pixel {
                     let samples = self.current_samples.max(1);
                     let _ = libraries.prebuild_fragment_shader(
                         &self.pipeline_pool,
                         key,
                         module,
-                        alpha_to_coverage,
+                        stage_state,
                         samples,
                     );
                 } else {
-                    if shader.vertex_library_key != key
-                        && frey_gpu::renderer::pipeline_trace_enabled()
-                    {
-                        eprintln!(
-                            "pipeline trace vertex library reuse key={key:016x} library={:016x}",
-                            shader.vertex_library_key
-                        );
-                    }
                     let _ = libraries.prebuild_vertex_shader(
                         &self.pipeline_pool,
-                        shader.vertex_library_key,
+                        key,
                         module,
-                        false,
+                        stage_state,
                         tessellated,
                     );
                 }
@@ -3084,31 +3133,165 @@ impl VulkanRenderer {
         });
     }
 
+    fn attachment_image(
+        &self,
+        pitch: u32,
+        rows: u32,
+        format: vk::Format,
+        attachment: vk::ImageUsageFlags,
+        aspect: vk::ImageAspectFlags,
+        samples: u32,
+    ) -> Result<Image, String> {
+        let samples = samples.max(1);
+        let mut usage =
+            attachment | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+        // MSAA attachments are resolved to single-sampled images (`msaa_*_resolved`) before
+        // any shader reads them; keeping `SAMPLED` off MSAA attachments preserves UBWC.
+        if !is_multisampled(samples) {
+            usage |= vk::ImageUsageFlags::SAMPLED;
+        }
+        self.context
+            .image_msaa(
+                pitch.max(1),
+                rows,
+                format,
+                usage,
+                aspect,
+                vk::SampleCountFlags::from_raw(samples),
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    fn color_target_image(&self, key: TargetKey, rows: u32) -> Result<Image, String> {
+        let format = color_format(key.format).expect("checked by color_target_at");
+        self.attachment_image(
+            key.pitch,
+            rows,
+            format,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            vk::ImageAspectFlags::COLOR,
+            key.samples,
+        )
+    }
+
+    fn depth_target_image(&self, pitch: u32, samples: u32, rows: u32) -> Result<Image, String> {
+        self.attachment_image(
+            pitch,
+            rows,
+            DEPTH_FORMAT,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+            DEPTH_STENCIL,
+            samples,
+        )
+    }
+
+    /// Clears a grown single-sampled depth image via `LOAD_OP_CLEAR` and leaves it in
+    /// `TRANSFER_DST_OPTIMAL` so `copy_target_prefix` can copy the earlier top rows over it.
+    fn clear_new_depth_image(&mut self, image: &Image, depth: f32, stencil: u32) {
+        self.end_pass(PassEnd::NewImageCleared);
+        let (handle, view, width, height) = (image.image, image.view, image.width, image.height);
+        let rect = vk::Rect2D {
+            offset: vk::Offset2D::default(),
+            extent: vk::Extent2D { width, height },
+        };
+        self.rec.commands(move |device, command| {
+            image_barrier(
+                device,
+                command,
+                handle,
+                DEPTH_STENCIL,
+                vk::ImageLayout::UNDEFINED,
+                DEPTH_LAYOUT,
+            );
+            let attachment = vk::RenderingAttachmentInfo::default()
+                .image_view(view)
+                .image_layout(DEPTH_LAYOUT)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .clear_value(vk::ClearValue {
+                    depth_stencil: vk::ClearDepthStencilValue { depth, stencil },
+                })
+                .store_op(vk::AttachmentStoreOp::STORE);
+            // SAFETY: fresh single-sampled depth image in DEPTH_LAYOUT.
+            unsafe {
+                device.cmd_begin_rendering(
+                    command,
+                    &vk::RenderingInfo::default()
+                        .render_area(rect)
+                        .layer_count(1)
+                        .depth_attachment(&attachment)
+                        .stencil_attachment(&attachment),
+                );
+                device.cmd_end_rendering(command);
+            }
+            image_barrier(
+                device,
+                command,
+                handle,
+                DEPTH_STENCIL,
+                DEPTH_LAYOUT,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            );
+        });
+    }
+
+    /// Copies `0..extent.height` of `src` into `dst` (already cleared in `TRANSFER_DST_OPTIMAL`).
+    fn copy_target_prefix(
+        &mut self,
+        src: vk::Image,
+        aspect: vk::ImageAspectFlags,
+        from: vk::ImageLayout,
+        extent: vk::Extent2D,
+        dst: vk::Image,
+    ) {
+        self.rec.commands(move |device, command| {
+            image_barrier(
+                device,
+                command,
+                src,
+                aspect,
+                from,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            );
+            image_barrier(
+                device,
+                command,
+                dst,
+                aspect,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            );
+            let subresource = layers(aspect);
+            let region = vk::ImageCopy::default()
+                .src_subresource(subresource)
+                .dst_subresource(subresource)
+                .extent(vk::Extent3D {
+                    width: extent.width,
+                    height: extent.height,
+                    depth: 1,
+                });
+            // SAFETY: `src` and `dst` are single-sampled in transfer layouts and `extent` fits both.
+            unsafe {
+                device.cmd_copy_image(
+                    command,
+                    src,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    dst,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[region],
+                );
+            }
+        });
+    }
+
     fn target(&mut self, key: TargetKey) -> Result<&mut Target, String> {
+        self.target_rows(key, 1)
+    }
+
+    fn target_rows(&mut self, key: TargetKey, rows: u32) -> Result<&mut Target, String> {
+        let samples = key.samples.max(1);
+        let wanted = wanted_target_rows(rows, samples);
         if !self.targets.contains_key(&key) {
-            let samples = key.samples.max(1);
-            let vk_samples = vk::SampleCountFlags::from_raw(samples);
-            let usage = if samples > 1 {
-                vk::ImageUsageFlags::COLOR_ATTACHMENT
-                    | vk::ImageUsageFlags::TRANSFER_SRC
-                    | vk::ImageUsageFlags::TRANSFER_DST
-            } else {
-                vk::ImageUsageFlags::COLOR_ATTACHMENT
-                    | vk::ImageUsageFlags::TRANSFER_SRC
-                    | vk::ImageUsageFlags::TRANSFER_DST
-                    | vk::ImageUsageFlags::SAMPLED
-            };
-            let image = self
-                .context
-                .image_msaa(
-                    key.pitch.max(1),
-                    TARGET_HEIGHT,
-                    color_format(key.format).expect("checked by color_target_at"),
-                    usage,
-                    vk::ImageAspectFlags::COLOR,
-                    vk_samples,
-                )
-                .map_err(|e| e.to_string())?;
+            let image = self.color_target_image(key, wanted)?;
             let layout = if samples > 1 {
                 self.clear_new_msaa_image(image.image, image.view, image.width, image.height);
                 vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
@@ -3124,10 +3307,130 @@ impl VulkanRenderer {
                     attachment_store: attachment_sync::AttachmentStore::pending(samples > 1),
                     drawn_height: 0,
                     has_float10: false,
+                    float_depth: false,
                 },
             );
+        } else if self.targets[&key].image.height < wanted {
+            self.grow_color_target(key, wanted)?;
         }
-        Ok(self.targets.get_mut(&key).expect("inserted"))
+        Ok(self.targets.get_mut(&key).expect("present"))
+    }
+
+    fn grow_color_target(&mut self, key: TargetKey, wanted: u32) -> Result<(), String> {
+        let old = &self.targets[&key];
+        if old.image.height >= wanted {
+            return Ok(());
+        }
+        let (src, aspect, from) = (old.image.image, old.image.aspect, old.layout);
+        let extent = vk::Extent2D {
+            width: old.image.width,
+            height: old.image.height,
+        };
+        let image = self.color_target_image(key, wanted)?;
+        self.clear_new_image(image.image);
+        self.copy_target_prefix(src, aspect, from, extent, image.image);
+        for clear in &mut self.pending_clears {
+            if clear.key == key
+                && clear.rect.offset == vk::Offset2D::default()
+                && clear.rect.extent.width >= extent.width
+                && clear.rect.extent.height >= extent.height
+                && clear.color == [0.0; 4]
+            {
+                clear.rect.extent.height = wanted;
+            }
+        }
+        let entry = self.targets.get_mut(&key).expect("present");
+        entry.layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        entry.attachment_store = attachment_sync::AttachmentStore::pending(false);
+        let old_image = std::mem::replace(&mut entry.image, image);
+        self.discard_image(old_image);
+        self.previous_draw_textures = None;
+        self.last_textures = None;
+        self.target_grows[0] += 1;
+        Ok(())
+    }
+
+    fn depth_rows(&mut self, key: DepthKey, rows: u32) -> Result<(), String> {
+        let (pitch, samples) = (key.1, key.2.max(1));
+        let key = (key.0, pitch, samples, key.3);
+        let wanted = wanted_target_rows(rows, samples);
+        if !self.depth_targets.contains_key(&key) {
+            let (depth, stencil) = initial_depth_value();
+            let image = self.depth_target_image(pitch, samples, wanted)?;
+            self.depth_targets.insert(
+                key,
+                Target {
+                    image,
+                    layout: vk::ImageLayout::UNDEFINED,
+                    attachment_store: Default::default(),
+                    drawn_height: 0,
+                    has_float10: false,
+                    float_depth: false,
+                },
+            );
+            self.pending_depth_clears.insert(
+                0,
+                PendingDepthClear {
+                    key,
+                    rect: vk::Rect2D {
+                        offset: vk::Offset2D::default(),
+                        extent: vk::Extent2D {
+                            width: pitch.max(1),
+                            height: wanted,
+                        },
+                    },
+                    depth,
+                    stencil,
+                    aspects: DEPTH_STENCIL,
+                },
+            );
+        } else if self.depth_targets[&key].image.height < wanted {
+            self.grow_depth_target(key, wanted)?;
+        }
+        Ok(())
+    }
+
+    fn grow_depth_target(&mut self, key: DepthKey, wanted: u32) -> Result<(), String> {
+        if self.depth_targets[&key].image.height >= wanted {
+            return Ok(());
+        }
+        self.end_pass(PassEnd::DepthLayout);
+        let (_, pitch, samples, _) = key;
+        let image = self.depth_target_image(pitch, samples, wanted)?;
+        if let Some(views) = self.depth_views.remove(&key) {
+            self.garbage.attachment_views.extend(views);
+        }
+        let old = &self.depth_targets[&key];
+        let (src, aspect, from) = (old.image.image, old.image.aspect, old.layout);
+        let extent = vk::Extent2D {
+            width: old.image.width,
+            height: old.image.height,
+        };
+        for clear in &mut self.pending_depth_clears {
+            if clear.key == key
+                && clear.rect.offset == vk::Offset2D::default()
+                && clear.rect.extent.width >= extent.width
+                && clear.rect.extent.height >= extent.height
+            {
+                clear.rect.extent.height = wanted;
+            }
+        }
+        if from != vk::ImageLayout::UNDEFINED {
+            let (depth, stencil) = initial_depth_value();
+            self.clear_new_depth_image(&image, depth, stencil);
+            self.copy_target_prefix(src, aspect, from, extent, image.image);
+            let entry = self.depth_targets.get_mut(&key).expect("present");
+            entry.layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+            entry.attachment_store = Default::default();
+            self.last_textures = None;
+        }
+        let old_image = std::mem::replace(
+            &mut self.depth_targets.get_mut(&key).expect("present").image,
+            image,
+        );
+        self.discard_image(old_image);
+        self.target_grows[1] += 1;
+        Ok(())
     }
 
     /// The depth buffer at RB_DEPTH_INFO's base for a target `pitch` wide with `samples`, in `layout`.
@@ -3138,11 +3441,9 @@ impl VulkanRenderer {
         samples: u32,
         layout: vk::ImageLayout,
     ) -> Result<vk::ImageView, String> {
-        let base = bus.registers().get(reg::RB_DEPTH_INFO) & 0xFFF;
-        let samples = samples.max(1);
-        self.colour_as_depth(bus, (base, pitch, samples))?;
+        let key = Self::depth_key_now(bus, pitch, samples);
         // Whatever reads or writes it next sees the clears asked for before
-        self.flush_depth_clears(Some((base, pitch, samples)))?;
+        self.flush_depth_clears(Some(key))?;
         self.depth_target_with_pending_clears(bus, pitch, samples, layout)
     }
 
@@ -3155,79 +3456,34 @@ impl VulkanRenderer {
         samples: u32,
         layout: vk::ImageLayout,
     ) -> Result<vk::ImageView, String> {
-        let base = bus.registers().get(reg::RB_DEPTH_INFO) & 0xFFF;
-        let samples = samples.max(1);
-        let key = (base, pitch, samples);
-        if !self.depth_targets.contains_key(&key) {
-            let vk_samples = vk::SampleCountFlags::from_raw(samples);
-            let usage = if samples > 1 {
-                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
-                    | vk::ImageUsageFlags::TRANSFER_DST
-                    | vk::ImageUsageFlags::TRANSFER_SRC
-            } else {
-                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
-                    | vk::ImageUsageFlags::TRANSFER_DST
-                    | vk::ImageUsageFlags::TRANSFER_SRC
-                    | vk::ImageUsageFlags::SAMPLED
-            };
-            let image = self
-                .context
-                .image_msaa(
-                    pitch.max(1),
-                    TARGET_HEIGHT,
-                    DEPTH_FORMAT,
-                    usage,
-                    DEPTH_STENCIL,
-                    vk_samples,
-                )
-                .map_err(|e| e.to_string())?;
-            self.depth_targets.insert(
-                key,
-                Target {
-                    image,
-                    layout: vk::ImageLayout::UNDEFINED,
-                    attachment_store: Default::default(),
-                    drawn_height: 0,
-                    has_float10: false,
-                },
-            );
-            let (depth, stencil) = env_once!("FREY_NEW_DEPTH_VALUE")
-                .and_then(|v| {
-                    let (d, s) = v.split_once(',')?;
-                    Some((d.parse::<f32>().ok()?, s.parse::<u32>().ok()?))
-                })
-                .unwrap_or((0.0, 0));
-            {
-                self.pending_depth_clears.insert(
-                    0,
-                    PendingDepthClear {
-                        key,
-                        rect: vk::Rect2D {
-                            offset: vk::Offset2D::default(),
-                            extent: vk::Extent2D {
-                                width: pitch.max(1),
-                                height: TARGET_HEIGHT,
-                            },
-                        },
-                        depth,
-                        stencil,
-                    },
-                );
-            }
-        }
+        self.depth_layout_rows(Self::depth_key_now(bus, pitch, samples), 1, layout)
+    }
+
+    /// The depth buffer the registers name now (RB_DEPTH_INFO's base, RB_SURFACE_INFO's
+    /// sample count), `pitch` wide in an image of `samples` hardware samples
+    fn depth_key_now(bus: &mut dyn GpuBus, pitch: u32, samples: u32) -> DepthKey {
+        let r = bus.registers();
+        (
+            r.get(reg::RB_DEPTH_INFO) & 0xFFF,
+            pitch,
+            samples.max(1),
+            (r.get(reg::RB_SURFACE_INFO) >> 16) & 3,
+        )
+    }
+
+    fn depth_layout_rows(
+        &mut self,
+        key: DepthKey,
+        rows: u32,
+        layout: vk::ImageLayout,
+    ) -> Result<vk::ImageView, String> {
+        let key = (key.0, key.1, key.2.max(1), key.3);
+        self.depth_rows(key, rows)?;
         Ok(self.depth_layout(key, layout))
     }
 
     /// The existing depth target `key` put into `layout`; its view
-    fn depth_layout(&mut self, key: (u32, u32, u32), layout: vk::ImageLayout) -> vk::ImageView {
-        if layout != DEPTH_LAYOUT
-            && self
-                .pending_depth_as_color
-                .as_ref()
-                .is_some_and(|pending| pending.depth_key == key)
-        {
-            let _ = self.flush_depth_as_color();
-        }
+    fn depth_layout(&mut self, key: DepthKey, layout: vk::ImageLayout) -> vk::ImageView {
         if self.depth_targets[&key].layout != layout {
             self.end_pass(PassEnd::DepthLayout);
         }
@@ -3243,20 +3499,22 @@ impl VulkanRenderer {
     }
 
     fn transition(&mut self, key: TargetKey, layout: vk::ImageLayout) -> Result<(), String> {
-        if self
-            .pending_depth_as_color
-            .as_ref()
-            .is_some_and(|pending| pending.key == key)
-        {
-            self.flush_depth_as_color()?;
-        }
+        self.transition_rows(key, 1, layout)
+    }
+
+    fn transition_rows(
+        &mut self,
+        key: TargetKey,
+        rows: u32,
+        layout: vk::ImageLayout,
+    ) -> Result<(), String> {
         if layout != vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL {
             self.flush_clears(Some(key))?;
         }
-        if self.target(key)?.layout != layout {
+        if self.target_rows(key, rows)?.layout != layout {
             self.end_pass(PassEnd::TargetLayout);
         }
-        let target = self.target(key)?;
+        let target = self.target_rows(key, rows)?;
         // A whole transfer clear can follow the storage initialization in the same layout.
         // The second write still needs its own dependency.
         if target.layout != layout || layout == vk::ImageLayout::TRANSFER_DST_OPTIMAL {
@@ -3334,354 +3592,9 @@ impl VulkanRenderer {
         Ok(())
     }
 
-    /// After a depth-only draw at the place of the colour target: the depth and stencil it
-    /// left there as the colour target's pixels (`depth_color`), when that target is 8:8:8:8;
-    /// false otherwise (nothing done). Float depth is packed as E4M20, not as UNORM24:
-    /// post-processing shaders reconstruct depth from the exponent and mantissa bytes.
-    fn depth_as_color(&mut self, bus: &mut dyn GpuBus, draw: &Draw) -> Result<bool, String> {
-        let target = self.color_target(bus)?;
-        let (key, scale) = self.edram_alias(bus, target, true);
-        let depth_info = bus.registers().get(reg::RB_DEPTH_INFO);
-        let depth_key = (depth_info & 0xFFF, key.pitch, key.samples);
-        let writable = color_format(key.format).is_some_and(|format| {
-            crate::depth_color::DepthColorPipeline::writes(format, key.samples)
-        });
-        // Debugging (env FREY_NO_DEPTH_COLOR): the colour cleared instead, as before
-        if !writable
-            || !self.depth_targets.contains_key(&depth_key)
-            || env_once!("FREY_NO_DEPTH_COLOR").is_some()
-        {
-            return Ok(false);
-        }
-        // The depth write reaches the colour memory at that place whether or not a colour
-        // draw made the target's image before (a depth-only draw binds no colour target)
-        self.target(key)?;
-        self.ignored_note(if depth_info & DEPTH_FLOAT != 0 {
-            "depth-only draw over its colour target: E4M20 depth and stencil packed into colour"
-        } else {
-            "depth-only draw over its colour target: depth and stencil packed into colour"
-        });
-        // The rectangle the draw covered: the window scissor moved by the window offset, at the
-        // target's scale (rows below it keep their colour: Beyond Good & Evil HD's glow buffer)
-        let (top_left, bottom_right) = (
-            scissor_point(bus.registers().get(PA_SC_WINDOW_SCISSOR_TL)),
-            scissor_point(bus.registers().get(PA_SC_WINDOW_SCISSOR_BR)),
-        );
-        let (wx, wy) = window_offset(bus.registers().get(PA_SC_WINDOW_OFFSET));
-        let (image_width, image_height) = {
-            let image = &self.targets[&key].image;
-            (image.width, image.height)
-        };
-        let edge = |value: u32, offset: i32, limit: u32| {
-            ((value as i32 + offset).max(0) as u32 * scale).min(limit)
-        };
-        let (left, top) = (
-            edge(top_left.0, wx, image_width),
-            edge(top_left.1, wy, image_height),
-        );
-        let (right, bottom) = (
-            edge(bottom_right.0, wx, image_width),
-            edge(bottom_right.1, wy, image_height),
-        );
-        if right <= left || bottom <= top {
-            return Ok(true);
-        }
-        let area = vk::Rect2D {
-            offset: vk::Offset2D {
-                x: left as i32,
-                y: top as i32,
-            },
-            extent: vk::Extent2D {
-                width: right - left,
-                height: bottom - top,
-            },
-        };
-        let stencil = Self::written_stencil(bus);
-        // Debugging (env FREY_LOG_DEPTH_COLOR): each packing of depth into colour
-        if env_once!("FREY_LOG_DEPTH_COLOR").is_some() {
-            eprintln!(
-                "draw {}: depth {depth_key:X?} packed into colour {:08X} pitch {} rect {area:?} stencil {stencil:?} depthcontrol {:08X} refmask {:08X}",
-                self.draws,
-                key.base,
-                key.pitch,
-                bus.registers().get(reg::RB_DEPTHCONTROL),
-                bus.registers().get(RB_STENCILREFMASK)
-            );
-        }
-        // Only the pixels the draw covered take the depth bits: its rectangles within that
-        // area. Packing the whole area wrote the depth target's other pixels (other passes'
-        // depth, from earlier frames and scenes) over the colour there: Fable II marks the
-        // bottom and right borders of its 560×360 and 280×180 passes this way, the rest of
-        // the colour took old depth, and the bottom rows of its distortion map shifted the
-        // screen's last 16 rows (a strip on the phone; a replay starting without that old
-        // depth was clean). Rectangles not decoded: the whole area, as before (noted)
-        let mut undecoded = None;
-        let areas: Vec<vk::Rect2D> = match crate::resolve_rect::rectangles(bus, draw) {
-            Ok(rectangles) => rectangles
-                .into_iter()
-                .filter_map(|[l, t, r, b]| {
-                    let clamp = |value: i32, offset: i32, low: u32, high: u32| {
-                        (((value + offset).max(0) as u32) * scale).clamp(low, high)
-                    };
-                    let (l, r) = (clamp(l, wx, left, right), clamp(r, wx, left, right));
-                    let (t, b) = (clamp(t, wy, top, bottom), clamp(b, wy, top, bottom));
-                    (r > l && b > t).then_some(vk::Rect2D {
-                        offset: vk::Offset2D {
-                            x: l as i32,
-                            y: t as i32,
-                        },
-                        extent: vk::Extent2D {
-                            width: r - l,
-                            height: b - t,
-                        },
-                    })
-                })
-                .collect(),
-            Err(reason) => {
-                undecoded = Some(reason);
-                vec![area]
-            }
-        };
-        let floating = depth_info & DEPTH_FLOAT != 0;
-        if let Some(reason) = undecoded {
-            self.ignored_note(&format!(
-                "depth-only rectangles packed over the whole scissor ({reason})"
-            ));
-        }
-        if let Some(pending) = &mut self.pending_depth_as_color {
-            if pending.key == key
-                && pending.depth_key == depth_key
-                && pending.stencil == stencil
-                && pending.floating == floating
-            {
-                let left = pending.render_area.offset.x.min(area.offset.x);
-                let top = pending.render_area.offset.y.min(area.offset.y);
-                let right = (pending.render_area.offset.x
-                    + pending.render_area.extent.width as i32)
-                    .max(area.offset.x + area.extent.width as i32);
-                let bottom = (pending.render_area.offset.y
-                    + pending.render_area.extent.height as i32)
-                    .max(area.offset.y + area.extent.height as i32);
-                pending.render_area = vk::Rect2D {
-                    offset: vk::Offset2D { x: left, y: top },
-                    extent: vk::Extent2D {
-                        width: (right - left) as u32,
-                        height: (bottom - top) as u32,
-                    },
-                };
-                pending.areas.extend(areas);
-                return Ok(true);
-            }
-        }
-        self.flush_depth_as_color()?;
-        self.pending_depth_as_color = Some(PendingDepthAsColor {
-            key,
-            depth_key,
-            render_area: area,
-            areas,
-            stencil,
-            floating,
-        });
-        Ok(true)
-    }
-
-    /// Notes the draw's 8:8:8:8 colour targets that lie at the EDRAM place of a depth buffer
-    /// other than its own (`colour_as_depth`): the area its window scissor covers
-    fn note_colour_over_depth(
-        &mut self,
-        bus: &mut dyn GpuBus,
-        keys: &[Option<TargetKey>; MAX_TARGETS],
-        targets: u32,
-        color_mask: u32,
-    ) {
-        if self.depth_targets.is_empty() {
-            return;
-        }
-        let own_depth = bus.registers().get(reg::RB_DEPTH_INFO) & 0xFFF;
-        for (index, key) in keys.iter().enumerate().take(targets as usize) {
-            let Some(key) = *key else { continue };
-            // 8:8:8:8 and its gamma form, one sample: the bytes the depth buffer holds
-            if !matches!(key.format, 0 | 1)
-                || key.samples > 1
-                || (color_mask >> (4 * index)) & 0xF == 0
-            {
-                continue;
-            }
-            let depth_key = (key.base, key.pitch, 1);
-            if key.base == own_depth || !self.depth_targets.contains_key(&depth_key) {
-                continue;
-            }
-            let (top_left, bottom_right) = (
-                scissor_point(bus.registers().get(PA_SC_WINDOW_SCISSOR_TL)),
-                scissor_point(bus.registers().get(PA_SC_WINDOW_SCISSOR_BR)),
-            );
-            let (wx, wy) = window_offset(bus.registers().get(PA_SC_WINDOW_OFFSET));
-            let edge = |value: u32, offset: i32, limit: u32| {
-                ((value as i32 + offset).max(0) as u32).min(limit)
-            };
-            let (left, top) = (
-                edge(top_left.0, wx, key.pitch),
-                edge(top_left.1, wy, TARGET_HEIGHT),
-            );
-            let (right, bottom) = (
-                edge(bottom_right.0, wx, key.pitch),
-                edge(bottom_right.1, wy, TARGET_HEIGHT),
-            );
-            if right <= left || bottom <= top {
-                continue;
-            }
-            let area = vk::Rect2D {
-                offset: vk::Offset2D {
-                    x: left as i32,
-                    y: top as i32,
-                },
-                extent: vk::Extent2D {
-                    width: right - left,
-                    height: bottom - top,
-                },
-            };
-            let area = match self.colour_over_depth.get(&depth_key) {
-                Some(&(earlier, before)) if earlier == key => {
-                    let l = before.offset.x.min(area.offset.x);
-                    let t = before.offset.y.min(area.offset.y);
-                    let r = (before.offset.x + before.extent.width as i32)
-                        .max(area.offset.x + area.extent.width as i32);
-                    let b = (before.offset.y + before.extent.height as i32)
-                        .max(area.offset.y + area.extent.height as i32);
-                    vk::Rect2D {
-                        offset: vk::Offset2D { x: l, y: t },
-                        extent: vk::Extent2D {
-                            width: (r - l) as u32,
-                            height: (b - t) as u32,
-                        },
-                    }
-                }
-                _ => area,
-            };
-            self.colour_over_depth.insert(depth_key, (key, area));
-        }
-    }
-
-    /// Takes the colour drawn at depth buffer `depth_key`'s place since (`note_colour_over_depth`)
-    /// into that buffer, before something uses it: EDRAM is one memory, and the colour's
-    /// bytes are the buffer's D24S8 bits (`depth_color::ColorDepthPipeline`). The depth's
-    /// number format is RB_DEPTH_INFO's now (the user's).
-    fn colour_as_depth(
-        &mut self,
-        bus: &mut dyn GpuBus,
-        depth_key: (u32, u32, u32),
-    ) -> Result<(), String> {
-        let Some((color_key, area)) = self.colour_over_depth.remove(&depth_key) else {
-            return Ok(());
-        };
-        let readable = self.depth_targets.contains_key(&depth_key)
-            && self.targets.get(&color_key).is_some_and(|target| {
-                crate::depth_color::ColorDepthPipeline::reads(target.image.format)
-            });
-        // Debugging (env FREY_NO_COLOUR_DEPTH): the depth buffer left as it was, as before
-        if !readable || env_once!("FREY_NO_COLOUR_DEPTH").is_some() {
-            return Ok(());
-        }
-        self.ignored_note(
-            "colour drawn at a depth buffer's place: its bytes taken as depth and stencil",
-        );
-        let floating = bus.registers().get(reg::RB_DEPTH_INFO) & DEPTH_FLOAT != 0;
-        self.end_pass(PassEnd::ColourAsDepth);
-        self.flush_clears(Some(color_key))?;
-        self.flush_depth_clears(Some(depth_key))?;
-        self.transition(color_key, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
-        let depth = self.depth_layout(depth_key, DEPTH_LAYOUT);
-        let color = self.targets[&color_key].image.view;
-        let set = self.slot.descriptors.allocate(
-            self.context.vk(),
-            &mut self.slot_pools_added,
-            |device, pool| self.color_depth.set(device, pool, color),
-        )?;
-        let pipeline = self.color_depth;
-        let dependency = self
-            .depth_targets
-            .get_mut(&depth_key)
-            .expect("made")
-            .rendering_access(true);
-        // Debugging (env FREY_LOG_COLOUR_DEPTH): each colour taken as depth
-        if env_once!("FREY_LOG_COLOUR_DEPTH").is_some() {
-            eprintln!(
-                "draw {}: colour {:X} pitch {} taken as depth {depth_key:X?} area {area:?} float {floating}",
-                self.draws, color_key.base, color_key.pitch
-            );
-        }
-        self.rec.commands(move |device, command| {
-            attachment_sync::record(device, command, &[dependency]);
-            pipeline.record(device, command, set, depth, DEPTH_LAYOUT, area, floating);
-        });
-        Ok(())
-    }
-
-    fn flush_depth_as_color(&mut self) -> Result<(), String> {
-        let Some(pending) = self.pending_depth_as_color.take() else {
-            return Ok(());
-        };
-        self.end_pass(PassEnd::DepthAsColor);
-        self.depth_layout(pending.depth_key, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-        let [depth, stencil] = self.depth_views(pending.depth_key)?;
-        self.flush_clears(Some(pending.key))?;
-        self.transition(pending.key, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)?;
-        let set = self.slot.descriptors.image_set(
-            self.context.vk(),
-            &mut self.slot_pools_added,
-            ImageBindings::Depth { depth, stencil },
-            |device, pool| self.depth_color.set(device, pool, depth, stencil),
-        )?;
-        let target = self.targets.get_mut(&pending.key).expect("made");
-        // Older color clears above may have reset the written range. The packing writes
-        // these rows afterwards and they have to be covered by the next whole clear.
-        let bottom = pending.render_area.offset.y as u32 + pending.render_area.extent.height;
-        target.drawn_height = target.drawn_height.max(bottom);
-        let view = target.image.view;
-        let dependency = target.rendering_access(true);
-        let pipeline = self.depth_color;
-        self.rec.commands(move |device, command| {
-            attachment_sync::record(device, command, &[dependency]);
-            pipeline.record_many(
-                device,
-                command,
-                set,
-                view,
-                pending.render_area,
-                &pending.areas,
-                pending.stencil,
-                pending.floating,
-                [0, 0],
-            );
-        });
-        // Its own pipeline layout and set were bound: draws bind theirs again
-        self.last_binding = None;
-        self.last_textures = None;
-        Ok(())
-    }
-
-    /// What the draw left in the stencil byte (the colour's low byte at that place): nothing
-    /// when it writes no stencil (the colour's byte stays; the stencil image holds another
-    /// use's values), its reference when it replaces every pixel's, else the stencil image
-    fn written_stencil(bus: &mut dyn GpuBus) -> crate::depth_color::Stencil {
-        use crate::depth_color::Stencil;
-        const FUNC_ALWAYS: u32 = 7;
-        const OP_REPLACE: u32 = 2;
-        let control = bus.registers().get(reg::RB_DEPTHCONTROL);
-        let refmask = bus.registers().get(RB_STENCILREFMASK);
-        if control & STENCIL_ENABLE == 0 || (refmask >> 16) & 0xFF == 0 {
-            return Stencil::Kept;
-        }
-        let (func, zpass) = ((control >> 8) & 7, (control >> 14) & 7);
-        if func == FUNC_ALWAYS && zpass == OP_REPLACE && (refmask >> 16) & 0xFF == 0xFF {
-            return Stencil::Constant(refmask & 0xFF);
-        }
-        Stencil::Image
-    }
-
     /// Views of the depth target `key`'s depth and of its stencil, made once.
     /// For MSAA depth targets (`key.2 > 1`), views are created on its single-sampled resolve image.
-    fn depth_views(&mut self, key: (u32, u32, u32)) -> Result<[vk::ImageView; 2], String> {
+    fn depth_views(&mut self, key: DepthKey) -> Result<[vk::ImageView; 2], String> {
         if let Some(&views) = self.depth_views.get(&key) {
             return Ok(views);
         }
@@ -3795,43 +3708,10 @@ impl VulkanRenderer {
             draw.pixel_hash >> 32,
             r.get(reg::PA_SC_WINDOW_SCISSOR_TL),
             r.get(reg::PA_SC_WINDOW_SCISSOR_BR),
-            r.get(PA_SC_WINDOW_OFFSET),
+            r.get(reg::PA_SC_WINDOW_OFFSET),
             r.get(reg::RB_SURFACE_INFO),
         );
         self.ignored_note(&note);
-    }
-
-    /// `key`, or the target without MSAA twice as wide at the same EDRAM place when `key` is a
-    /// 4x MSAA surface and that place already has a wide colour or depth image; with the scale
-    /// from the draw's pixels to that target's (`draw_color`). `colour` false: `key` is a
-    /// depth-only draw's surface (`depth_surface`), which has no colour target, so only the
-    /// depth image counts
-    fn edram_alias(&self, bus: &mut dyn GpuBus, key: TargetKey, colour: bool) -> (TargetKey, u32) {
-        const MSAA_4X: u32 = 2;
-        let msaa = (bus.registers().get(reg::RB_SURFACE_INFO) >> 16) & 3;
-        if msaa != MSAA_4X {
-            return (key, 1);
-        }
-        let wide = TargetKey {
-            pitch: key.pitch * 2,
-            samples: 1,
-            ..key
-        };
-        let depth_base = bus.registers().get(reg::RB_DEPTH_INFO) & 0xFFF;
-        // A colour clear of the wide surface waiting for its pass wrote it too (a depth clear
-        // makes its image at once): the place holds that layout from then on
-        let colour_wide = colour
-            && (self.targets.contains_key(&wide)
-                || self.pending_clears.iter().any(|clear| clear.key == wide));
-        if colour_wide
-            || self
-                .depth_targets
-                .contains_key(&(depth_base, wide.pitch, 1))
-        {
-            (wide, 2)
-        } else {
-            (key, 1)
-        }
     }
 
     /// Pixel rows the pass's surfaces hold in EDRAM: each runs until the next base of the pass
@@ -3859,7 +3739,7 @@ impl VulkanRenderer {
         let mut count = 0;
         for target in bound.iter().flatten() {
             // 16:16:16:16, its float form and 32:32 float take 64 bits a sample
-            let bits = if matches!(target.format, 5 | 7 | 15) {
+            let bits = if crate::xenos_formats::is_64bit_color_format(target.format) {
                 64
             } else {
                 32
@@ -3903,20 +3783,20 @@ impl VulkanRenderer {
         );
         let (scale, offset) = match (front, back) {
             (true, _) => (
-                r.get(PA_SU_POLY_OFFSET_FRONT_SCALE),
-                r.get(PA_SU_POLY_OFFSET_FRONT_OFFSET),
+                r.get(reg::PA_SU_POLY_OFFSET_FRONT_SCALE),
+                r.get(reg::PA_SU_POLY_OFFSET_FRONT_OFFSET),
             ),
             (false, true) => (
-                r.get(PA_SU_POLY_OFFSET_BACK_SCALE),
-                r.get(PA_SU_POLY_OFFSET_BACK_OFFSET),
+                r.get(reg::PA_SU_POLY_OFFSET_BACK_SCALE),
+                r.get(reg::PA_SU_POLY_OFFSET_BACK_OFFSET),
             ),
             (false, false) => return (0.0, 0.0),
         };
         let back_differs = front
             && back
             && (
-                r.get(PA_SU_POLY_OFFSET_BACK_OFFSET),
-                r.get(PA_SU_POLY_OFFSET_BACK_SCALE),
+                r.get(reg::PA_SU_POLY_OFFSET_BACK_OFFSET),
+                r.get(reg::PA_SU_POLY_OFFSET_BACK_SCALE),
             ) != (offset, scale);
         if back_differs {
             self.ignored_note("polygon offset: back faces take the front offset");
@@ -3945,6 +3825,7 @@ impl VulkanRenderer {
             format: 0,
             pitch: surface & 0x3FFF,
             samples: self.context.device.sample_count((surface >> 16) & 3),
+            msaa: (surface >> 16) & 3,
         }
     }
 
@@ -3953,7 +3834,7 @@ impl VulkanRenderer {
     fn open_pass_is(
         &self,
         key: ([Option<TargetKey>; MAX_TARGETS], u32),
-        depth_key: (u32, u32, u32),
+        depth_key: DepthKey,
     ) -> bool {
         self.pass == Some(key) && self.pass_depth == depth_key
     }
@@ -3969,7 +3850,7 @@ impl VulkanRenderer {
 
     /// Render target `index` (0-3)
     fn color_target_at(&self, bus: &mut dyn GpuBus, index: usize) -> Result<TargetKey, String> {
-        let info = bus.registers().get(COLOR_INFO_REGISTERS[index]);
+        let info = bus.registers().get(reg::COLOR_INFO_REGISTERS[index]);
         let format = (info >> 16) & 0xF;
         if color_format(format).is_none() {
             return Err(format!("render target format {format}"));
@@ -3982,6 +3863,7 @@ impl VulkanRenderer {
             format: format_class(format),
             pitch,
             samples,
+            msaa: (surface >> 16) & 3,
         })
     }
 
@@ -4017,6 +3899,7 @@ impl VulkanRenderer {
                     attachment_store: Default::default(),
                     drawn_height: 0,
                     has_float10: false,
+                    float_depth: false,
                 },
             );
         }
@@ -4079,7 +3962,7 @@ impl VulkanRenderer {
     /// resolved image to `final_layout`.
     fn resolve_msaa_depth(
         &mut self,
-        key: (u32, u32, u32),
+        key: DepthKey,
         rect: vk::Rect2D,
         final_layout: vk::ImageLayout,
     ) -> Result<(), String> {
@@ -4109,6 +3992,7 @@ impl VulkanRenderer {
                     attachment_store: Default::default(),
                     drawn_height: 0,
                     has_float10: false,
+                    float_depth: false,
                 },
             );
         }
@@ -4184,9 +4068,19 @@ impl VulkanRenderer {
                     self.pipelines.insert(key, PipelineRef::Ready(pipeline));
                     return Ok(PipelineRef::Ready(pipeline));
                 }
-                // Failed: asked for again by the next draw, as a failed creation was before
+                // Failed: asked for again by the next draw, as a failed creation was before;
+                // a shader whose module could not be made fails as a shader from now on
+                // (`shader`), not one pipeline job a draw
                 Some(Err(reason)) => {
                     self.pipelines.remove(&key);
+                    for shader in [key.vertex, key.pixel] {
+                        let failed = self.shaders.get(&shader).and_then(|entry| {
+                            entry.as_ref().ok()?.module.error().map(str::to_string)
+                        });
+                        if let Some(failed) = failed {
+                            self.shaders.insert(shader, Err(failed));
+                        }
+                    }
                     return Err(reason);
                 }
             },
@@ -4225,11 +4119,15 @@ impl VulkanRenderer {
         let module = |key: u64| {
             self.shaders[&key]
                 .as_ref()
-                .map(|shader| (shader.module, shader.translated.spirv.len()))
+                .map(|shader| shader.module.clone())
                 .map_err(Clone::clone)
         };
-        let ((vertex, vertex_words), (pixel, pixel_words)) =
-            (module(key.vertex)?, module(key.pixel)?);
+        let (vertex, pixel) = (module(key.vertex)?, module(key.pixel)?);
+        let fmt_words = |m: &crate::shader_module::LazyShaderModule| {
+            m.spirv_words()
+                .map_or_else(|| "?".to_string(), |n| n.to_string())
+        };
+        let (vertex_words, pixel_words) = (fmt_words(&vertex), fmt_words(&pixel));
         let (device, cache, layout) = (
             self.context.vk().clone(),
             self.pipeline_cache.cache,
@@ -4269,14 +4167,16 @@ impl VulkanRenderer {
             .filter(|_| tessellated && self.libraries.is_none())
         {
             let make = move || {
+                let v = vertex.get_or_build()?.module;
+                let p = pixel.get_or_build()?.module;
                 build_pipeline_from(
                     &device,
                     cache,
                     layout,
                     key,
                     topology,
-                    vertex,
-                    pixel,
+                    v,
+                    p,
                     depth_clamp,
                     eds3,
                     vk::PipelineCreateFlags::empty(),
@@ -4296,13 +4196,7 @@ impl VulkanRenderer {
         let pending = match &self.libraries {
             Some(libraries) => libraries.link_async(
                 &self.pipeline_pool,
-                PipelineKey {
-                    vertex: self.shaders[&key.vertex]
-                        .as_ref()
-                        .expect("translated vertex")
-                        .vertex_library_key,
-                    ..key
-                },
+                key,
                 topology,
                 vertex,
                 pixel,
@@ -4311,14 +4205,16 @@ impl VulkanRenderer {
             ),
             None => {
                 let make = move || {
+                    let v = vertex.get_or_build()?.module;
+                    let p = pixel.get_or_build()?.module;
                     build_pipeline(
                         &device,
                         cache,
                         layout,
                         key,
                         topology,
-                        vertex,
-                        pixel,
+                        v,
+                        p,
                         depth_clamp,
                         eds3,
                     )
@@ -4395,9 +4291,9 @@ impl VulkanRenderer {
         let tessellation = if draw.primitive() == QUAD_PATCH {
             let r = bus.registers();
             [
-                r.get(VGT_HOS_CNTL) & TESS_MODE_MASK,
-                r.get(VGT_HOS_MIN_TESS_LEVEL),
-                r.get(VGT_HOS_MAX_TESS_LEVEL),
+                r.get(reg::VGT_HOS_CNTL) & TESS_MODE_MASK,
+                r.get(reg::VGT_HOS_MIN_TESS_LEVEL),
+                r.get(reg::VGT_HOS_MAX_TESS_LEVEL),
             ]
         } else {
             [0; 3]
@@ -4419,7 +4315,7 @@ impl VulkanRenderer {
                 count: draw.count(),
                 state: index_cache::Key::state(false, 0, draw.primitive()),
                 offset: bus.registers().get(reg::VGT_INDX_OFFSET),
-                reset: restart.then(|| bus.registers().get(VGT_MULTI_PRIM_IB_RESET_INDEX)),
+                reset: restart.then(|| bus.registers().get(reg::VGT_MULTI_PRIM_IB_RESET_INDEX)),
                 tessellation,
                 grid: 0,
             };
@@ -4447,7 +4343,7 @@ impl VulkanRenderer {
             count: draw.count(),
             state: index_cache::Key::state(draw.index_32(), swap, draw.primitive()),
             offset: bus.registers().get(reg::VGT_INDX_OFFSET),
-            reset: restart.then(|| bus.registers().get(VGT_MULTI_PRIM_IB_RESET_INDEX)),
+            reset: restart.then(|| bus.registers().get(reg::VGT_MULTI_PRIM_IB_RESET_INDEX)),
             tessellation,
             grid: 0,
         };
@@ -4469,14 +4365,14 @@ impl VulkanRenderer {
             }
             index_cache::Found::Miss(version) => version,
         };
-        // Watched before the read: a write during or after it changes the version
+        // The version, then the watch, then the read (`version_then_watch`)
+        let version = bus.range_version(start, bytes).unwrap_or(version);
         let began = crate::frame_costs::now_nanos();
-        bus.watch(start, bytes);
+        bus.watch_as(frey_gpu::bus::Watched::Indices, start, bytes);
         WATCH_NANOS[0].fetch_add(
             crate::frame_costs::now_nanos().saturating_sub(began),
             std::sync::atomic::Ordering::Relaxed,
         );
-        let version = bus.range_version(start, bytes).unwrap_or(version);
         let (topology, maximum) = Self::indices(bus, draw, words, source)?;
         let range = self.keep_index_list(key, version, epoch, topology, maximum, source);
         Ok(PreparedList::new(topology, maximum, source, range))
@@ -4506,7 +4402,7 @@ impl VulkanRenderer {
         }
         let template = match source.as_slice() {
             &[patch] if !tessellated && tessellation[0] != TESS_MODE_ADAPTIVE => {
-                let level = f32::from_bits(bus.registers().get(VGT_HOS_MAX_TESS_LEVEL));
+                let level = f32::from_bits(bus.registers().get(reg::VGT_HOS_MAX_TESS_LEVEL));
                 let segments = crate::geometry::patch_segments(level);
                 crate::geometry::patch_grid_vertex_offset(patch, segments)
                     .map(|(offset, maximum)| (patch, segments, offset, maximum))
@@ -4659,7 +4555,7 @@ impl VulkanRenderer {
         );
         // The window scissor moves with the window offset unless TL bit 31 disables it
         let (wx, wy) = if tl & SCISSOR_WINDOW_OFFSET_DISABLE == 0 {
-            window_offset(r.get(PA_SC_WINDOW_OFFSET))
+            window_offset(r.get(reg::PA_SC_WINDOW_OFFSET))
         } else {
             (0, 0)
         };
@@ -4722,7 +4618,7 @@ impl VulkanRenderer {
             .height(height)
             .max_depth(1.0);
         let r = bus.registers();
-        let su_vtx_cntl = r.get(PA_SU_VTX_CNTL);
+        let su_vtx_cntl = r.get(reg::PA_SU_VTX_CNTL);
         let round_mode = vertex_round_mode(su_vtx_cntl);
         // Only projected positions with the x and y viewport scale and offset on, clipping on:
         // window-space positions (VTX_XY_FMT) or a disabled viewport have no window to map, and
@@ -4732,7 +4628,7 @@ impl VulkanRenderer {
         const XY_VIEWPORT: u32 = 0xF;
         if vte & XY_VIEWPORT != XY_VIEWPORT
             || (vte >> 8) & 1 != 0
-            || r.get(PA_CL_CLIP_CNTL) & CLIP_DISABLE != 0
+            || r.get(reg::PA_CL_CLIP_CNTL) & CLIP_DISABLE != 0
         {
             return (folded.0, whole, [0.0; 8], round_mode);
         }
@@ -4822,7 +4718,7 @@ impl VulkanRenderer {
         // set: titles render a frame that does not fit EDRAM in bands (NFS MW: 4x MSAA in
         // 256-row bands at offsets 0, -256, -512)
         let (wx, wy) = if r.get(reg::PA_SU_SC_MODE_CNTL) & VTX_WINDOW_OFFSET_ENABLE != 0 {
-            window_offset(r.get(PA_SC_WINDOW_OFFSET))
+            window_offset(r.get(reg::PA_SC_WINDOW_OFFSET))
         } else {
             (0, 0)
         };
@@ -4830,7 +4726,7 @@ impl VulkanRenderer {
         // Vulkan's at +0.5; geometry moves half a pixel to land on the same pixels (without
         // it a full-screen copy of the last frame shifted the picture half a pixel up-left
         // each frame: Beyond Good & Evil HD's loading spinner left a trail)
-        let center = if r.get(PA_SU_VTX_CNTL) & PIX_CENTER_OPENGL == 0 {
+        let center = if r.get(reg::PA_SU_VTX_CNTL) & PIX_CENTER_OPENGL == 0 {
             0.5
         } else {
             0.0
@@ -4907,8 +4803,23 @@ impl VulkanRenderer {
                 })
     }
 
+    /// The order every copy of guest memory is made in: its version is read, then its pages
+    /// are watched, then its bytes are read. A store counts only on a watched page and stops
+    /// the watch: with the version read after the watch, a store landing between the two
+    /// was already in the version kept for the copy and left the page unwatched, so no later
+    /// store changed the version again and the copy passed for current for good. Fable II
+    /// rewrites a 2048-byte table every frame; once caught so it was never uploaded again
+    /// and the level was dark and blurred from then on (two phone runs of three).
+    /// With the version read first, such a store makes the copy look written at its next
+    /// use: copied once more than needed, never kept when stale.
+    fn version_then_watch(bus: &mut dyn GpuBus, address: u32, bytes: u32) -> Option<u32> {
+        let version = bus.range_version(address, bytes);
+        bus.watch_for_textures(address, bytes);
+        version
+    }
+
     /// Before a texture's memory is copied: writes from now on count (`GpuBus::watch`), and its
-    /// write count now is the copy's (a write during the copy shows up at the next check).
+    /// write count before is the copy's (`version_then_watch`).
     fn watch_texture(
         &mut self,
         bus: &mut dyn GpuBus,
@@ -4916,8 +4827,7 @@ impl VulkanRenderer {
         address: u32,
         bytes: u32,
     ) {
-        bus.watch_for_textures(address, bytes);
-        let version = bus.range_version(address, bytes);
+        let version = Self::version_then_watch(bus, address, bytes);
         self.watched_version = version;
         if let Some(texture) = self.textures.get_mut(key) {
             texture.version = version;
@@ -5062,11 +4972,10 @@ impl VulkanRenderer {
             }
             _ => self.vertex_event(|| format!("{} -> not in the cache", request())),
         }
-        let volatile = self
-            .vertex_rewrites
-            .entry(key)
-            .or_default()
-            .is_volatile(self.frames, matches!(lookup, VertexRequest::Rewritten));
+        let history = self.vertex_rewrites.entry(key).or_default();
+        // A copy whose parts are being uploaded stays as it was found: one rewrite
+        let rewritten = matches!(lookup, VertexRequest::Rewritten) && !history.renting();
+        let volatile = history.is_volatile(self.frames, rewritten);
         // As far as the next power of two of what this draw reads (its highest index): a draw
         // reading further copies again, twice as much; only the copied range is watched, so
         // writes to the rest of the buffer leave the copy valid. Buffers were copied whole up to
@@ -5091,11 +5000,23 @@ impl VulkanRenderer {
         // vertex cache and placing PAGE_GPU watches on ring-buffer pages. If the same address
         // is requested again, it enters the cache normally.
         let one_shot_small = count <= 64 && address_requests.is_some_and(|seen| seen <= 1);
+        let stale = matches!(lookup, VertexRequest::Rewritten | VertexRequest::Short);
+        let part = stale
+            && !volatile
+            && count > unread
+            && self
+                .vertex_rewrites
+                .get_mut(&key)
+                .is_some_and(|history| history.rents(count - unread, words));
+        if part {
+            self.vertex_requests[VertexRequest::Part as usize] += 1;
+        }
         let cached = !volatile
             && !one_shot_small
+            && !part
             && count > 0
             && bus.range_version(address, words * 4).is_some();
-        if !cached && !volatile && !one_shot_small {
+        if !cached && !volatile && !one_shot_small && !part {
             self.vertex_requests[VertexRequest::NoVersion as usize] += 1;
         }
         if cached {
@@ -5112,14 +5033,14 @@ impl VulkanRenderer {
             }
             if let Some(offset) = place {
                 self.vertex_requests[VertexRequest::Cached as usize] += 1;
-                // Watched before the copy: a write during or after it changes the version
+                // The version, then the watch, then the copy (`version_then_watch`)
+                let version = bus.range_version(address, words * 4).unwrap_or(0);
                 let began = crate::frame_costs::now_nanos();
-                bus.watch(address, words * 4);
+                bus.watch_as(frey_gpu::bus::Watched::Vertices, address, words * 4);
                 WATCH_NANOS[1].fetch_add(
                     crate::frame_costs::now_nanos().saturating_sub(began),
                     std::sync::atomic::Ordering::Relaxed,
                 );
-                let version = bus.range_version(address, words * 4).unwrap_or(0);
                 // SAFETY: the place lies inside the mapped cache buffer; no submission reads it
                 // (new places only)
                 let out = unsafe {
@@ -5142,6 +5063,7 @@ impl VulkanRenderer {
                     )),
                 }
                 self.vertex_words_copied += u64::from(words);
+                self.vertex_rewrites.entry(key).or_default().copied();
                 self.vertex_words_window[lookup as usize][VertexRequest::Cached as usize] +=
                     u64::from(words);
                 if let Some(old) = present {
@@ -5185,8 +5107,11 @@ impl VulkanRenderer {
         let reuse_upload = volatile && copied != 0 && VOLATILE_REUSE.with(|on| *on);
         if reuse_upload {
             if let Some(&copy) = self.volatile_copies.get(&key) {
-                if copy.first_word <= first_word
-                    && count <= copy.end_word
+                let covers = copy.first_word <= first_word && count <= copy.end_word;
+                if covers {
+                    self.vertex_words_compared[0] += u64::from(copied);
+                }
+                if covers
                     && self.volatile_copy_current(
                         bus,
                         copy,
@@ -5196,6 +5121,7 @@ impl VulkanRenderer {
                         endian,
                     )
                 {
+                    self.vertex_words_compared[1] += u64::from(copied);
                     self.volatile_reused_words += u64::from(copied);
                     let answer = SlotBase {
                         base: copy.base,
@@ -5208,6 +5134,8 @@ impl VulkanRenderer {
         self.vertex_words_copied += u64::from(copied);
         let went = if volatile {
             VertexRequest::Volatile
+        } else if part {
+            VertexRequest::Part
         } else if one_shot_small {
             VertexRequest::NoEntry
         } else if cached {
@@ -5270,10 +5198,7 @@ impl VulkanRenderer {
         copied: u32,
         endian: u32,
     ) -> bool {
-        let (Some(source), Some(mapped)) = (
-            bus.read_physical_bytes(source_address, copied as usize * 4),
-            self.slot.upload.mapped(),
-        ) else {
+        let Some(mapped) = self.slot.upload.mapped() else {
             return false;
         };
         let word = copy.base.wrapping_add(first_word) as usize;
@@ -5282,7 +5207,11 @@ impl VulkanRenderer {
         // word `copy.base + copy.first_word`, which contains `first_word..first_word + copied`.
         let uploaded =
             unsafe { std::slice::from_raw_parts(mapped.cast::<u32>().add(word), copied as usize) };
-        swapped_words_equal(source, uploaded, endian)
+        match bus.read_physical_bytes(source_address, copied as usize * 4) {
+            Some(source) => swapped_words_equal(source, uploaded, endian),
+            // A bus that lends no memory (a replay) copies it out
+            None => read_swapped_words(bus, source_address, copied as usize, endian) == uploaded,
+        }
     }
 
     fn vertex_words(bus: &mut dyn GpuBus, constant: u32, needed: u32) -> Result<Vec<u32>, String> {
@@ -5441,11 +5370,8 @@ impl VulkanRenderer {
         words: &[u32; 6],
         fetch: &FetchConstant,
     ) -> Result<SampledView, String> {
-        if fetch.format != FORMAT_8_8_8_8 || fetch.tiled {
-            return Err(format!(
-                "3D texture format {} tiled {}",
-                fetch.format, fetch.tiled
-            ));
+        if fetch.format != FORMAT_8_8_8_8 {
+            return Err(format!("3D texture format {}", fetch.format));
         }
         let (width, height, depth) = (
             (words[2] & 0x7FF) + 1,
@@ -5454,7 +5380,12 @@ impl VulkanRenderer {
         );
         let pitch = fetch.pitch.max(width);
         // In u64 before the limit: 2048x2048x1024 wrapped to 0 in u32 and passed it
-        let bytes = linear_volume_bytes(pitch, height, depth);
+        let bytes = match fetch.tiled {
+            true => tiled_volume_bytes(width, height, depth).ok_or_else(|| {
+                format!("tiled 3D texture {width}x{height}x{depth} wider or taller than a block")
+            })?,
+            false => linear_volume_bytes(pitch, height, depth),
+        };
         if bytes > UPLOAD_BYTES / 2 {
             return Err(format!("3D texture {width}x{height}x{depth} too large"));
         }
@@ -5487,7 +5418,10 @@ impl VulkanRenderer {
         bus.read_bytes(address, &mut source);
         frey_gpu::compressed::swap_endian(&mut source, fetch.endian);
         let select: [u32; 4] = std::array::from_fn(|i| (swizzle_key >> (3 * i)) & 7);
-        let texels = linear_volume_texels(&source, [width, height, depth], pitch, select);
+        let texels = match fetch.tiled {
+            true => tiled_volume_texels(&source, [width, height, depth], select),
+            false => linear_volume_texels(&source, [width, height, depth], pitch, select),
+        };
         self.source_scratch = source;
         let fresh = !cached;
         let early = fresh || self.texture_writable_early(&key);
@@ -6346,8 +6280,7 @@ impl VulkanRenderer {
         resolved.watched_bytes = bytes;
         // For textures: a CPU write changes the texture epoch, so memoized views of the output
         // (`texture`) are looked up again and find it overwritten
-        bus.watch_for_textures(address, bytes);
-        let version = bus.range_version(address, bytes);
+        let version = Self::version_then_watch(bus, address, bytes);
         self.resolve_memory.insert(address, (bytes, version));
     }
 
@@ -6677,12 +6610,15 @@ impl VulkanRenderer {
         {
             return self.texture_stacked(address, &words, &fetch);
         }
-        if debug().null_texture_zero
-            && words[..3] == [0; 3]
+        // A fetch constant of the invalid type (R6xx names type 0 SQ_TEX_VTX_INVALID_TEXTURE):
+        // what the GPU returns for it is not documented; zero is our choice and is reported.
+        // Fight Night Round 3 samples an unset one weighted by a zero constant in the pass
+        // that puts its menu on screen, so failing the draw left the screen black.
+        if words[0] & FETCH_TYPE_MASK == FETCH_TYPE_INVALID_TEXTURE
             && (words[5] >> 9) & 3 != TEXTURE_DIMENSION_3D
         {
             self.ignored_note(
-                "debugging: unbound texture sampled as zero (FREY_NULL_TEXTURE_ZERO)",
+                "texture fetch constant of the invalid type (0) sampled as zero (undocumented)",
             );
             return Ok(
                 if (words[5] >> 9) & 3 == TEXTURE_DIMENSION_CUBE && is_square_cube(&words) {
@@ -6865,6 +6801,7 @@ impl VulkanRenderer {
         let single_channel = faces == 1
             && ((element == 1 && !fetch.tiled)
                 || fetch.format == FORMAT_32_FLOAT
+                || fetch.format == FORMAT_24_8_FLOAT
                 || fetch.format == FORMAT_16
                 || float_texels(fetch.format).is_some());
         let mip_key = texture_mip_key(&words, width, height, native, !cube && !single_channel);
@@ -7054,6 +6991,13 @@ impl VulkanRenderer {
                 &texels, format, false, key, key_words, bytes, cached, &fetch, swizzle,
             );
         }
+        // Read as 8:8:8:8 by the paths below: not these
+        if always_converted(fetch.format) {
+            return Err(format!(
+                "texture format {} with {faces} faces (converted as one face only)",
+                fetch.format
+            ));
+        }
         if element == 1 && !fetch.tiled && faces == 1 {
             let pitch = pitch as usize;
             let mut texels = Vec::with_capacity((width * height) as usize);
@@ -7073,20 +7017,16 @@ impl VulkanRenderer {
             );
         }
         // 32-bit float: the words themselves, little-endian after the endian swap (Fable II's
-        // 512×1 tables the CPU writes)
-        if fetch.format == FORMAT_32_FLOAT && faces == 1 {
+        // 512×1 tables the CPU writes). 24_8 float: each word's depth as a 32-bit float, as the
+        // depth resolve outputs it is sampled from on the GPU hold it (`depth_resolve`)
+        if matches!(fetch.format, FORMAT_32_FLOAT | FORMAT_24_8_FLOAT) && faces == 1 {
             frey_gpu::compressed::swap_endian(&mut source, fetch.endian);
-            let mut texels = Vec::with_capacity((width * height * 4) as usize);
-            for y in 0..height {
-                for x in 0..width {
-                    let index = if fetch.tiled {
-                        tiling::tiled_offset(x, y, pitch, 4)
-                    } else {
-                        y * pitch + x
-                    } as usize;
-                    texels.extend_from_slice(&source[index * 4..index * 4 + 4]);
-                }
-            }
+            let texels = float_word_texels(
+                &source,
+                (width, height, pitch),
+                fetch.tiled,
+                fetch.format == FORMAT_24_8_FLOAT,
+            );
             return self.texture_single_channel(
                 &texels,
                 vk::Format::R32_SFLOAT,
@@ -7524,12 +7464,8 @@ impl VulkanRenderer {
         };
         // Watched before the copy, as the base level (`watch_texture`, done by `texture`)
         let mips_watch = (mip_bytes > 0).then(|| {
-            bus.watch_for_textures(mip_address, mip_bytes);
-            (
-                mip_address,
-                mip_bytes,
-                bus.range_version(mip_address, mip_bytes),
-            )
+            let version = Self::version_then_watch(bus, mip_address, mip_bytes);
+            (mip_address, mip_bytes, version)
         });
         {
             let entry = self.texture_formats.entry(fetch.format).or_default();
@@ -7850,9 +7786,6 @@ impl VulkanRenderer {
         }
         // A draw's uploads must land in one submission (their offsets are recorded); so must
         // the query its pass may open
-        if !self.depth_as_color_extends(bus, draw)? {
-            self.flush_depth_as_color()?;
-        }
         if self.slot.upload.used() > UPLOAD_BYTES / 2
             || (self.counting_samples
                 && (self.slot.queries_ended + 1 >= SAMPLE_QUERIES
@@ -7869,12 +7802,12 @@ impl VulkanRenderer {
         } else {
             self.color_target(bus)?
         };
-        // EDRAM is one memory: a 4x MSAA surface (2×2 samples a pixel) covers the same tiles as
-        // a surface without MSAA twice as wide and tall. When the wider one has an image
-        // (colour or depth), the draw goes there at twice the scale. Beyond Good & Evil HD
-        // clears its shadow maps this way: a 16-pixel strip as 1x, the rest as a 4x surface of
-        // half the pitch, colour and depth (between casters); its 320×180 glow buffer too
-        let (target_key, scale) = self.edram_alias(bus, target_key, !self.depth_only);
+        // A 4x surface's samples lie in EDRAM as the pixels of a surface without MSAA twice as
+        // wide and tall. When that wide surface has an image, the draw goes there at twice the
+        // scale, each sample a pixel: nothing is copied between the two readings (Beyond Good &
+        // Evil HD clears its shadow maps as a 4x surface of half the pitch; Fable II marks the
+        // borders of its passes so). Any other reading of the tiles comes by `claim_pass`
+        let (target_key, scale) = self.wide_twin(bus, target_key, !self.depth_only);
         self.current_samples = target_key.samples.max(1);
         // Hardware MSAA occlusion queries already count `target_key.samples` per pixel.
         let requested_samples =
@@ -7884,7 +7817,7 @@ impl VulkanRenderer {
         if !self.depth_only {
             self.target_formats[(target_key.format & 0xF) as usize] += 1;
         }
-        let clip_cntl = bus.registers().get(PA_CL_CLIP_CNTL);
+        let clip_cntl = bus.registers().get(reg::PA_CL_CLIP_CNTL);
         // Polygon offset moves the depth of what clipping left:
         // a draw with an offset and clipping on clips depth by the clip distances on the
         // depth before the offset, with depth clamping on (the offset depth clamped, as the
@@ -7907,7 +7840,7 @@ impl VulkanRenderer {
         let r = bus.registers();
         let targets_of = |formats: &[u32]| {
             (0..MAX_TARGETS)
-                .filter(|&i| formats.contains(&((r.get(COLOR_INFO_REGISTERS[i]) >> 16) & 0xF)))
+                .filter(|&i| formats.contains(&((r.get(reg::COLOR_INFO_REGISTERS[i]) >> 16) & 0xF)))
                 .fold(0, |mask, i| mask | 1 << i)
         };
         let (mut float10_targets, mut unorm_targets) = (
@@ -7982,8 +7915,8 @@ impl VulkanRenderer {
             // SQ_PROGRAM_CNTL PARAM_GEN (bit 18): the pixel's position loaded into register
             // SQ_CONTEXT_MISC PARAM_GEN_POS (bits 8-15) of the pixel shader (a2xx rnndb)
             param_gen: if r.get(frey_gpu::registers::SQ_PROGRAM_CNTL) & PARAM_GEN != 0 {
-                ((r.get(SQ_CONTEXT_MISC) >> 8) & 0xFF) + 1
-                    | if r.get(PA_SU_VTX_CNTL) & PIX_CENTER_OPENGL != 0 {
+                ((r.get(reg::SQ_CONTEXT_MISC) >> 8) & 0xFF) + 1
+                    | if r.get(reg::PA_SU_VTX_CNTL) & PIX_CENTER_OPENGL != 0 {
                         shader::PARAM_GEN_OPENGL_CENTER
                     } else {
                         0
@@ -8002,6 +7935,8 @@ impl VulkanRenderer {
             // shaders without depth)
             depth_export: r.get(frey_gpu::registers::SQ_PROGRAM_CNTL) & PS_EXPORT_DEPTH != 0,
         };
+        // Depth clamping on: clipping disabled, or depth clipped by the clip distances
+        let clip_disabled = clip_cntl & CLIP_DISABLE != 0 || clip_unbiased;
         stages.mark(0);
         let vertex = match self.shader(
             draw.vertex_shader,
@@ -8009,7 +7944,7 @@ impl VulkanRenderer {
             Stage::Vertex,
             0,
             (0, 0),
-            false,
+            clip_disabled,
             self.control,
         ) {
             Ok(vertex) => vertex,
@@ -8056,7 +7991,7 @@ impl VulkanRenderer {
                 Stage::Vertex,
                 0,
                 (0, 0),
-                false,
+                clip_disabled,
                 self.control,
             )?
         } else {
@@ -8246,20 +8181,20 @@ impl VulkanRenderer {
                 "draw state: vs {:016x} ps {:016x} const vs {:08X} ps {:08X} colorcontrol {:08X} alpharef {} blend {:08X} color {:08X} rt-regs {:08X?} mask {:08X} mode {:08X} depth {:08X} offset front {} {} back {} {}",
                 dump_hash(draw.vertex_shader),
                 dump_hash(draw.pixel_shader),
-                r.get(SQ_VS_CONST),
-                r.get(SQ_PS_CONST),
+                r.get(reg::SQ_VS_CONST),
+                r.get(reg::SQ_PS_CONST),
                 r.get(reg::RB_COLORCONTROL),
-                f32::from_bits(r.get(RB_ALPHA_REF)),
+                f32::from_bits(r.get(reg::RB_ALPHA_REF)),
                 r.get(reg::RB_BLEND_CONTROL),
                 r.get(reg::RB_COLOR_INFO),
                 (0x2000..0x2010).map(|i| r.get(i)).collect::<Vec<_>>(),
                 r.get(reg::RB_COLOR_MASK),
                 r.get(reg::PA_SU_SC_MODE_CNTL),
                 r.get(reg::RB_DEPTHCONTROL),
-                f32::from_bits(r.get(0x2380)),
-                f32::from_bits(r.get(0x2381)),
-                f32::from_bits(r.get(0x2382)),
-                f32::from_bits(r.get(0x2383)),
+                f32::from_bits(r.get(reg::PA_SU_POLY_OFFSET_FRONT_SCALE)),
+                f32::from_bits(r.get(reg::PA_SU_POLY_OFFSET_FRONT_OFFSET)),
+                f32::from_bits(r.get(reg::PA_SU_POLY_OFFSET_BACK_SCALE)),
+                f32::from_bits(r.get(reg::PA_SU_POLY_OFFSET_BACK_OFFSET)),
             );
             let mut line = line;
             if let Some(Ok(shader)) = self.shaders.get(&pixel) {
@@ -8371,7 +8306,12 @@ impl VulkanRenderer {
             // and its hair strands went missing. Without such a pass it opens a pass of the
             // depth alone, its pipeline without colour attachments
             let depth_base = bus.registers().get(reg::RB_DEPTH_INFO) & 0xFFF;
-            let depth_key = (depth_base, target_key.pitch, target_key.samples.max(1));
+            let depth_key = (
+                depth_base,
+                target_key.pitch,
+                target_key.samples.max(1),
+                target_key.msaa,
+            );
             let open = self
                 .pass
                 .filter(|&open| self.open_pass_is(open, depth_key))
@@ -8386,6 +8326,7 @@ impl VulkanRenderer {
                 let mut key = self.color_target_at(bus, index)?;
                 key.pitch *= scale;
                 key.samples = target_key.samples;
+                key.msaa = target_key.msaa;
                 if keys[..index].contains(&Some(key)) {
                     targets = index as u32;
                     break;
@@ -8400,7 +8341,7 @@ impl VulkanRenderer {
             let registers = bus.registers();
             std::array::from_fn(|target| {
                 let mask = (color_mask >> (4 * target)) & 0xF;
-                blend_control_for_mask(registers.get(BLEND_REGISTERS[target]), mask)
+                blend_control_for_mask(registers.get(reg::BLEND_REGISTERS[target]), mask)
             })
         };
         // Debugging (env FREY_LOG_FRAME_DRAWS=<frame>): the images each draw of that frame
@@ -8423,29 +8364,31 @@ impl VulkanRenderer {
                 .collect();
             eprintln!("frame draw targets: scale {scale} mask {color_mask:04X} {images:?}");
         }
-        self.note_colour_over_depth(bus, &keys, targets, color_mask);
         let formats = pipeline_attachment_formats(keys);
         if clip_cntl & 0x3F != 0 {
-            self.ignored_note("PA_CL_CLIP_CNTL user clip planes enabled (ignored)");
+            self.ignored_note("reg::PA_CL_CLIP_CNTL user clip planes enabled (ignored)");
         }
         if clip_cntl & ((1 << 26) | (1 << 27)) != 0 {
-            self.ignored_note("PA_CL_CLIP_CNTL ZCLIP_NEAR/FAR_DISABLE (ignored)");
+            self.ignored_note("reg::PA_CL_CLIP_CNTL ZCLIP_NEAR/FAR_DISABLE (ignored)");
         }
         if clip_cntl & CLIP_DISABLE == 0 && clip_cntl & (1 << 19) == 0 {
-            self.ignored_note("PA_CL_CLIP_CNTL OpenGL [-1,1] clip space (DX_CLIP_SPACE_DEF=0)");
+            self.ignored_note(
+                "reg::PA_CL_CLIP_CNTL OpenGL [-1,1] clip space (DX_CLIP_SPACE_DEF=0)",
+            );
         }
-        let vs_const_base = bus.registers().get(SQ_VS_CONST) & 0x1FF;
-        let ps_const_base = bus.registers().get(SQ_PS_CONST) & 0x1FF;
+        let vs_const_base = bus.registers().get(reg::SQ_VS_CONST) & 0x1FF;
+        let ps_const_base = bus.registers().get(reg::SQ_PS_CONST) & 0x1FF;
         if vs_const_base != 0 || (ps_const_base != 0 && ps_const_base != shader::STAGE_CONSTANTS) {
-            self.ignored_note("SQ_VS_CONST / SQ_PS_CONST non-default constant window base");
+            self.ignored_note(
+                "reg::SQ_VS_CONST / reg::SQ_PS_CONST non-default constant window base",
+            );
         }
         if alpha_to_coverage && target_key.samples == 1 {
-            self.ignored_note("RB_COLORCONTROL ALPHA_TO_MASK_ENABLE on 1x MSAA fallback");
+            self.ignored_note("reg::RB_COLORCONTROL ALPHA_TO_MASK_ENABLE on 1x MSAA fallback");
         }
         let key = PipelineKey {
             formats,
-            // Depth clamping on: clipping disabled, or depth clipped by the clip distances
-            clip_disabled: clip_cntl & CLIP_DISABLE != 0 || clip_unbiased,
+            clip_disabled,
             samples: target_key.samples.max(1),
             vertex,
             pixel,
@@ -8597,7 +8540,12 @@ impl VulkanRenderer {
                 // let the normal path record those operations before dropping its geometry.
                 let r = bus.registers();
                 let depth_base = r.get(reg::RB_DEPTH_INFO) & 0xFFF;
-                let depth_key = (depth_base, target_key.pitch, target_key.samples.max(1));
+                let depth_key = (
+                depth_base,
+                target_key.pitch,
+                target_key.samples.max(1),
+                target_key.msaa,
+            );
                 let write_mask = r.get(reg::RB_COLOR_MASK);
                 let color_encoding_changes = !self.depth_only
                     && keys.iter().enumerate().any(|(i, target)| {
@@ -8619,16 +8567,12 @@ impl VulkanRenderer {
                         self.pass_height,
                         &self.pending_clears,
                         &self.pending_depth_clears,
-                        self.pending_depth_as_color
-                            .as_ref()
-                            .map(|pending| (pending.key, pending.depth_key)),
                     ),
                     !self.open_pass_is((keys, depth_base), depth_key)
                         || (self.pass_tessellated != tessellated
                             && env_once!("FREY_TESS_PASS").is_some()),
                     scissor.offset.y as u32 + scissor.extent.height > self.pass_height,
                     self.counting_samples && self.slot.open_query_scale != Some(sample_scale),
-                    self.colour_over_depth.contains_key(&depth_key),
                     color_encoding_changes,
                 ];
                 if !blocked.contains(&true) {
@@ -8669,7 +8613,7 @@ impl VulkanRenderer {
                 eprintln!(
                     "pixel key draw: frame {} draw {} vs key {:016x} primitive {} count {} source {} point size reg {:08x} minmax {:08x} program cntl {:08x} depth control {:08x} query open {} color mask {:x} targets {} formats {:?} | vte {:08x} window scissor {:08x}/{:08x}",
                     self.frames, self.draws, key.vertex, draw.primitive(), draw.count(), draw.source_select(),
-                    r.get(PA_SU_POINT_SIZE), r.get(PA_SU_POINT_MINMAX), r.get(frey_gpu::registers::SQ_PROGRAM_CNTL), r.get(reg::RB_DEPTHCONTROL), self.slot.open_query_scale.is_some(), key.color_mask, key.targets, key.formats,
+                    r.get(reg::PA_SU_POINT_SIZE), r.get(reg::PA_SU_POINT_MINMAX), r.get(frey_gpu::registers::SQ_PROGRAM_CNTL), r.get(reg::RB_DEPTHCONTROL), self.slot.open_query_scale.is_some(), key.color_mask, key.targets, key.formats,
                     r.get(reg::PA_CL_VTE_CNTL), r.get(reg::PA_SC_WINDOW_SCISSOR_TL), r.get(reg::PA_SC_WINDOW_SCISSOR_BR),
                 );
                 static LISTED: std::sync::atomic::AtomicBool =
@@ -8745,7 +8689,7 @@ impl VulkanRenderer {
                 gains
             };
             // The alpha test and render target format masks share PIXEL_ALPHA_TEST_VECTOR.
-            let reference = f32::from_bits(registers.get(RB_ALPHA_REF));
+            let reference = f32::from_bits(registers.get(reg::RB_ALPHA_REF));
             let test = [
                 alpha_function as f32,
                 reference,
@@ -8757,7 +8701,7 @@ impl VulkanRenderer {
                 if self.depth_only {
                     1.0f32.to_bits()
                 } else {
-                    color_exp_scale(registers.get(COLOR_INFO_REGISTERS[i])).to_bits()
+                    color_exp_scale(registers.get(reg::COLOR_INFO_REGISTERS[i])).to_bits()
                 }
             });
             let vertex_constants = registers.range(reg::FLOAT_CONSTANTS, vertex_read * 4);
@@ -8912,22 +8856,57 @@ impl VulkanRenderer {
         let patch_draw = tessellated || draw.primitive() == primitive::QUAD_PATCH;
         let index_range = maximum_index.map(|highest| (lowest_index.min(highest), highest));
         let mut slot_reach = [(0u32, 0u32); shader::VERTEX_SLOTS];
+        // An index made from a field of the draw's own vertices (a bone index): the field's
+        // range over them bounds the elements read
+        let mut field_bounds = std::mem::take(&mut self.field_bounds);
+        field_bounds.clear();
+        if let (Some((lowest, highest)), false) = (index_range, patch_draw) {
+            for computed in translated.vertex_computed.iter().take(slot_count).flatten() {
+                for &field in &computed.fields {
+                    let Some(&constant) = vertex_slots.get(field.slot) else {
+                        continue;
+                    };
+                    let base = reg::FETCH_CONSTANTS + 2 * constant;
+                    let (first, second) = (bus.registers().get(base), bus.registers().get(base + 1));
+                    let range = self.field_ranges.range(
+                        bus,
+                        first & !3,
+                        second & 3,
+                        (second >> 2) & 0xFF_FFFF,
+                        field,
+                        lowest,
+                        highest,
+                    );
+                    if let Some(range) = range {
+                        field_bounds.push((field, range));
+                    }
+                }
+            }
+        }
         {
+            let fetched = |asked: &crate::vertex_index_reach::FetchedField| {
+                field_bounds
+                    .iter()
+                    .find(|(field, _)| field == asked)
+                    .map(|&(_, range)| range)
+            };
             let registers = bus.registers();
             let constant = |vector: u32, component: u32| {
                 f32::from_bits(registers.get(reg::FLOAT_CONSTANTS + vector * 4 + component))
             };
             for (slot, reach) in slot_reach.iter_mut().enumerate().take(slot_count) {
-                *reach = crate::vertex_index_reach::slot_words(
+                *reach = crate::vertex_index_reach::slot_words_with(
                     translated.vertex_computed[slot].as_ref(),
                     range_strides[slot],
                     vertex_words[slot].max(strides[slot]),
                     index_range,
                     patch_draw,
                     &constant,
+                    &fetched,
                 );
             }
         }
+        self.field_bounds = field_bounds;
         let needed = |slot: usize| slot_reach[slot].1;
         // Vertex words go straight from guest memory into the upload buffer, swapped on the
         // way (one copy); rectangle lists change them and draw dumps print them first
@@ -8990,13 +8969,13 @@ impl VulkanRenderer {
                         indices,
                         draw.vertex_hash,
                         bus.registers().get(reg::FETCH_CONSTANTS + 1),
-                        bus.registers().get(0x2080),
+                        bus.registers().get(reg::PA_SC_WINDOW_OFFSET),
                         self.draws,
                         (0x210F..0x2115).map(|r| f32::from_bits(bus.registers().get(r))).collect::<Vec<_>>(),
-                        bus.registers().get(0x2206),
+                        bus.registers().get(reg::PA_CL_VTE_CNTL),
                         bus.registers().get(reg::RB_SURFACE_INFO),
-                        bus.registers().get(PA_SC_WINDOW_SCISSOR_TL),
-                        bus.registers().get(PA_SC_WINDOW_SCISSOR_BR),
+                        bus.registers().get(reg::PA_SC_WINDOW_SCISSOR_TL),
+                        bus.registers().get(reg::PA_SC_WINDOW_SCISSOR_BR),
                     );
                     for (slot, words) in data.iter().enumerate() {
                         let constant = vertex_slots[slot];
@@ -9167,14 +9146,14 @@ impl VulkanRenderer {
             let r = bus.registers();
             let state = format!(
                 "indx offset {:08X} min {:08X} max {:08X} colorcontrol {:08X} blend {:08X} {:08X} {:08X} {:08X} vte {:08X}",
-                r.get(0x2102),
-                r.get(0x2100),
-                r.get(0x2101),
+                r.get(reg::VGT_INDX_OFFSET),
+                r.get(reg::VGT_MAX_VTX_INDX),
+                r.get(reg::VGT_MIN_VTX_INDX),
                 r.get(reg::RB_COLORCONTROL),
-                r.get(0x2201),
-                r.get(0x2209),
-                r.get(0x220A),
-                r.get(0x220B),
+                r.get(reg::RB_BLEND_CONTROL),
+                r.get(reg::RB_BLEND1_CONTROL),
+                r.get(reg::RB_BLEND2_CONTROL),
+                r.get(reg::RB_BLEND3_CONTROL),
                 r.get(reg::PA_CL_VTE_CNTL)
             );
             self.log.push(format!(
@@ -9328,8 +9307,8 @@ impl VulkanRenderer {
             }
         };
         let buffer_set = self.buffer_set()?;
-        let stencil =
-            [RB_STENCILREFMASK, RB_STENCILREFMASK_BF].map(|register| bus.registers().get(register));
+        let stencil = [reg::RB_STENCILREFMASK, reg::RB_STENCILREFMASK_BF]
+            .map(|register| bus.registers().get(register));
         // Reuse the same scaled and deduplicated keys used to build the pipeline.
         stages.mark(15);
         let mut bound = keys;
@@ -9369,8 +9348,12 @@ impl VulkanRenderer {
                 }
             }
         }
-        let depth_key = (pass_key.1, target_key.pitch, target_key.samples.max(1));
-        self.colour_as_depth(bus, depth_key)?;
+        let depth_key = (
+            pass_key.1,
+            target_key.pitch,
+            target_key.samples.max(1),
+            target_key.msaa,
+        );
         let mut bottom =
             (scissor.offset.y.max(0) as u32 + scissor.extent.height).min(TARGET_HEIGHT);
         // When both window and screen scissors are left wide open (e.g. 0x2000 -> TARGET_HEIGHT = 2048)
@@ -9379,7 +9362,7 @@ impl VulkanRenderer {
         if bottom >= TARGET_HEIGHT {
             let r = bus.registers();
             let vtx_wy = if r.get(reg::PA_SU_SC_MODE_CNTL) & VTX_WINDOW_OFFSET_ENABLE != 0 {
-                window_offset(r.get(PA_SC_WINDOW_OFFSET)).1
+                window_offset(r.get(reg::PA_SC_WINDOW_OFFSET)).1
             } else {
                 0
             };
@@ -9402,28 +9385,56 @@ impl VulkanRenderer {
         let mut attachment_count = 0;
         let mut area_width = 0;
         let mut area_height = self.pass_height;
+        // What the colour mask lets through at most. A pass that has claimed that much has all
+        // the draw needs; only past it is the pixel shader looked up for what it exports
+        // (targets it does not export keep EDRAM's bits)
+        let mut edram_need = Self::edram_need(
+            &mut self.depth_planes_memo,
+            bus,
+            &bound,
+            color_mask,
+            u32::MAX,
+            bottom,
+        );
+        let clear_shaped = self.depth_only && draw.primitive() == primitive::RECTANGLE_LIST;
+        if clear_shaped
+            || !self
+                .pass_claim
+                .is_some_and(|claimed| claimed.covers(&edram_need))
+        {
+            let exported = self.shaders[&pixel]
+                .as_ref()
+                .map_or(u32::MAX, |shader| shader.translated.colors);
+            edram_need = Self::edram_need(
+                &mut self.depth_planes_memo,
+                bus,
+                &bound,
+                color_mask,
+                exported,
+                bottom,
+            );
+        }
+        if self.depth_only
+            && edram_need.written == 0
+            && draw.primitive() == primitive::RECTANGLE_LIST
+            && self.clear_draw_as_fill(bus, draw, depth_key, scissor, scale)
+        {
+            return Ok(());
+        }
         if !(self.open_pass_is(pass_key, depth_key)
             && bottom <= self.pass_height
+            && self.pass_claim.is_some_and(|claimed| claimed.covers(&edram_need))
             && !attachment_clear::color_clear_in_pass(
                 &self.pending_clears,
                 &bound,
                 self.pass_height,
             )
-            && self.pending_depth_clears.is_empty())
+            && !attachment_clear::depth_clear_in_pass(
+                &self.pending_depth_clears,
+                depth_key,
+                self.pass_height,
+            ))
         {
-            depth_view = self.depth_target_with_pending_clears(
-                bus,
-                target_key.pitch,
-                target_key.samples,
-                DEPTH_LAYOUT,
-            )?;
-            for target in bound.iter().flatten() {
-                self.transition(*target, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)?;
-            }
-            for target in bound.iter().flatten() {
-                color_views[attachment_count] = self.targets[target].image.view;
-                attachment_count += 1;
-            }
             area_width = bound
                 .iter()
                 .flatten()
@@ -9443,7 +9454,7 @@ impl VulkanRenderer {
                 // open pass at the same window offset counts for the pass's opening bottom: a
                 // pass whose scissors grow after its first draw opens at the full height the
                 // next time instead of ending and opening again in the middle
-                let window = bus.registers().get(PA_SC_WINDOW_OFFSET);
+                let window = bus.registers().get(reg::PA_SC_WINDOW_OFFSET);
                 let seed = match self.pass_seed {
                     Some((seed_window, first_bottom))
                         if self.open_pass_is(pass_key, depth_key) && seed_window == window =>
@@ -9469,27 +9480,70 @@ impl VulkanRenderer {
                 };
                 effective.max(bottom).min(TARGET_HEIGHT)
             };
+            // Whole rows of EDRAM tiles: a tile is claimed and filled whole, and the part of
+            // its clear below the pass would wait for a pass of its own
+            area_height = area_height
+                .next_multiple_of(edram_claims::depth_surface(depth_key).rows_per_tile())
+                .min(TARGET_HEIGHT);
+            self.depth_rows(depth_key, area_height)?;
+            for target in bound.iter().flatten() {
+                self.target_rows(*target, area_height)?;
+            }
+            // What other images hold of the pass's tiles comes into its own first
+            let same_pass = self.open_pass_is(pass_key, depth_key);
+            let overwrite = if edram_need.written == 0 {
+                Self::rectangles_overwrite(bus, draw, scissor, scale)
+            } else {
+                None
+            };
+            self.claim_pass(bus, &bound, depth_key, edram_need, overwrite, same_pass)?;
             let pass_stays_open =
                 self.open_pass_is(pass_key, depth_key) && area_height <= self.pass_height;
+            if pass_stays_open {
+                self.clear_inside_open_pass(&bound, depth_key, (area_width, self.pass_height));
+            }
             if !self.pending_clears.is_empty() {
                 self.settle_clears_for_pass(&bound, (area_width, area_height), pass_stays_open)?;
             }
-            let depth_clear_outside = self.pending_depth_clears.iter().any(|clear| {
-                clear.key == depth_key
-                    && (pass_stays_open || !clear.inside((area_width, area_height)))
-            });
-            if depth_clear_outside {
+            // A depth clear reaching below the pass is cut at its bottom, like the colour ones
+            let depth_clears_fit = if pass_stays_open {
+                !attachment_clear::depth_clear_in_pass(
+                    &self.pending_depth_clears,
+                    depth_key,
+                    self.pass_height,
+                )
+            } else {
+                attachment_clear::partition_depth_for_pass(
+                    &mut self.pending_depth_clears,
+                    depth_key,
+                    (area_width, area_height),
+                )
+            };
+            if !depth_clears_fit {
                 self.flush_depth_clears(Some(depth_key))?;
             }
+            depth_view = self.depth_layout_rows(depth_key, area_height, DEPTH_LAYOUT)?;
+            for target in bound.iter().flatten() {
+                self.transition_rows(
+                    *target,
+                    area_height,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                )?;
+                color_views[attachment_count] = self.targets[target].image.view;
+                attachment_count += 1;
+            }
             if !self.open_pass_is(pass_key, depth_key) || area_height > self.pass_height {
-                // Closes the pass's query too
+                // Closes the pass's query too. The claim made above is of the pass that
+                // begins now, not of the one ended: its next draw finds it
+                let claim = self.pass_claim;
                 self.end_pass(PassEnd::OtherTargets);
+                self.pass_claim = claim;
             }
         }
         // PA_SU_POINT_SIZE: half the point's height (bits 0-15) and width (16-31), 12.4 fixed
         // point (a2xx rnndb); points are drawn square, as wide as the register says
         let mut point_size =
-            ((bus.registers().get(PA_SU_POINT_SIZE) >> 16) as f32 / 16.0 * 2.0).max(1.0);
+            ((bus.registers().get(reg::PA_SU_POINT_SIZE) >> 16) as f32 / 16.0 * 2.0).max(1.0);
         // Debugging (env FREY_POINT_SIZE_ONE=1): every register-sized point one pixel, to
         // measure what point sizes cost the GPU
         if env_once!("FREY_POINT_SIZE_ONE").is_some() {
@@ -9502,7 +9556,7 @@ impl VulkanRenderer {
             let r = bus.registers();
             let mode = (r.get(frey_gpu::registers::SQ_PROGRAM_CNTL) >> 24) & 7;
             if matches!(mode, VS_EXPORT_SPRITE | VS_EXPORT_SPRITE_KILL) {
-                let minmax = r.get(PA_SU_POINT_MINMAX);
+                let minmax = r.get(reg::PA_SU_POINT_MINMAX);
                 let radius = |v: u32| (v & 0xFFFF) as f32 / 16.0;
                 (
                     (radius(minmax) * 2.0).max(1.0),
@@ -9566,10 +9620,10 @@ impl VulkanRenderer {
                             bound.iter().flatten().map(|t| (t.base, t.pitch, t.format)).collect::<Vec<_>>(),
                             pass_key.1,
                             r.get(reg::PA_SC_WINDOW_SCISSOR_TL), r.get(reg::PA_SC_WINDOW_SCISSOR_BR),
-                            r.get(PA_SC_WINDOW_OFFSET),
+                            r.get(reg::PA_SC_WINDOW_OFFSET),
                             r.get(reg::PA_SC_SCREEN_SCISSOR_TL), r.get(reg::PA_SC_SCREEN_SCISSOR_BR),
                             viewport.y, viewport.height,
-                            r.get(reg::PA_CL_VTE_CNTL), r.get(PA_CL_CLIP_CNTL), r.get(reg::RB_SURFACE_INFO),
+                            r.get(reg::PA_CL_VTE_CNTL), r.get(reg::PA_CL_CLIP_CNTL), r.get(reg::RB_SURFACE_INFO),
                         );
                     }
                 }
@@ -9607,11 +9661,11 @@ impl VulkanRenderer {
                 });
             }
             self.pending_depth_clears.retain(|clear| {
-                let mine = clear.key == depth_key;
+                let mine = clear.key == depth_key && clear.inside((area_width, area_height));
                 if mine {
-                    if clear.covers(area) {
+                    if clear.covers(area) && clear.aspects == DEPTH_STENCIL {
                         clears.retain(|(c, _): &(vk::ClearAttachment, vk::ClearRect)| {
-                            c.aspect_mask != DEPTH_STENCIL
+                            c.aspect_mask.intersects(vk::ImageAspectFlags::COLOR)
                         });
                         depth_clear = Some(clear.attachment().clear_value);
                     } else {
@@ -9685,7 +9739,7 @@ impl VulkanRenderer {
             self.pass_depth = depth_key;
             self.pass_tessellated = tessellated;
             self.pass_height = area_height;
-            self.pass_seed = Some((bus.registers().get(PA_SC_WINDOW_OFFSET), bottom));
+            self.pass_seed = Some((bus.registers().get(reg::PA_SC_WINDOW_OFFSET), bottom));
             *self.area_heights.entry(area_height).or_default() += 1;
             self.passes_begun[0] += 1;
         }
@@ -9739,7 +9793,7 @@ impl VulkanRenderer {
             Some(extents) => {
                 let r = bus.registers();
                 let window = if r.get(reg::PA_SU_SC_MODE_CNTL) & VTX_WINDOW_OFFSET_ENABLE != 0 {
-                    window_offset(r.get(PA_SC_WINDOW_OFFSET))
+                    window_offset(r.get(reg::PA_SC_WINDOW_OFFSET))
                 } else {
                     (0, 0)
                 };
@@ -9763,7 +9817,7 @@ impl VulkanRenderer {
             stencil: [stencil[0], back],
             depth_bias_slope,
             blend_constants: std::array::from_fn(|i| {
-                f32::from_bits(bus.registers().get(RB_BLEND_RED + i as u32))
+                f32::from_bits(bus.registers().get(reg::RB_BLEND_RED + i as u32))
             }),
             raster: crate::dynamic_state::enabled().then_some(raster),
             blend: eds3.blend.then_some(blend_state),
@@ -9820,7 +9874,12 @@ impl VulkanRenderer {
                 let depth_base = bus.registers().get(reg::RB_DEPTH_INFO) & 0xFFF;
                 self.dump_targets(
                     target_key,
-                    (depth_base, target_key.pitch, target_key.samples),
+                    (
+                        depth_base,
+                        target_key.pitch,
+                        target_key.samples,
+                        target_key.msaa,
+                    ),
                     &format!("{dir}/draw-{}", self.draws - 1),
                 )?;
             }
@@ -9831,7 +9890,7 @@ impl VulkanRenderer {
         if let Some((x, y, frame)) = pixel_history {
             if frame.is_none_or(|frame| frame == self.frames) {
                 let what = format!(
-                    "draw {} vs {:08x} ps {:08x} mode {:X} target {:03X}/{} fmt {} depth {:08X} blend {:08X} mask {:X} surface {:08X} depthinfo {:08X} colorinfo {:08X?}",
+                    "draw {} vs {:08x} ps {:08x} mode {:X} target {:03X}/{} fmt {} depth {:08X} stencilref {:08X} blend {:08X} mask {:X} surface {:08X} depthinfo {:08X} colorinfo {:08X?}",
                     self.draws - 1,
                     draw.vertex_hash >> 32,
                     draw.pixel_hash >> 32,
@@ -9840,16 +9899,22 @@ impl VulkanRenderer {
                     target_key.pitch,
                     target_key.format,
                     bus.registers().get(reg::RB_DEPTHCONTROL),
-                    bus.registers().get(0x2201),
+                    bus.registers().get(reg::RB_STENCILREFMASK),
+                    bus.registers().get(reg::RB_BLEND_CONTROL),
                     bus.registers().get(reg::RB_COLOR_MASK),
                     bus.registers().get(reg::RB_SURFACE_INFO),
                     bus.registers().get(reg::RB_DEPTH_INFO),
-                    COLOR_INFO_REGISTERS.map(|r| bus.registers().get(r)),
+                    reg::COLOR_INFO_REGISTERS.map(|r| bus.registers().get(r)),
                 );
                 let depth_base = bus.registers().get(reg::RB_DEPTH_INFO) & 0xFFF;
                 let depth = self.pixel_history_depth(
                     bus,
-                    (depth_base, target_key.pitch, target_key.samples),
+                    (
+                        depth_base,
+                        target_key.pitch,
+                        target_key.samples,
+                        target_key.msaa,
+                    ),
                     x,
                     y,
                 )?;
@@ -9863,7 +9928,6 @@ impl VulkanRenderer {
 
     /// EDRAM → memory copy and clears (RB_MODECONTROL = 6).
     fn resolve(&mut self, bus: &mut dyn GpuBus, draw: &Draw) -> Result<(), String> {
-        self.flush_depth_as_color()?;
         self.publish_exports(bus)?;
         if debug().frame_draws == Some(self.frames) {
             let r = bus.registers();
@@ -9873,8 +9937,8 @@ impl VulkanRenderer {
                 r.get(reg::RB_COPY_DEST_BASE),
                 r.get(reg::RB_COPY_DEST_INFO),
                 r.get(reg::RB_SURFACE_INFO),
-                r.get(0x2001),
-                r.get(PA_SC_WINDOW_OFFSET),
+                r.get(reg::RB_COLOR_INFO),
+                r.get(reg::PA_SC_WINDOW_OFFSET),
             );
         }
         let control = bus.registers().get(reg::RB_COPY_CONTROL);
@@ -9905,10 +9969,10 @@ impl VulkanRenderer {
         let (copy_rect, crop) = clipped_resolve_rect(
             bounds,
             [
-                r.get(PA_SC_WINDOW_SCISSOR_TL),
-                r.get(PA_SC_WINDOW_SCISSOR_BR),
+                r.get(reg::PA_SC_WINDOW_SCISSOR_TL),
+                r.get(reg::PA_SC_WINDOW_SCISSOR_BR),
             ],
-            r.get(PA_SC_WINDOW_OFFSET),
+            r.get(reg::PA_SC_WINDOW_OFFSET),
             r.get(reg::PA_SU_SC_MODE_CNTL),
             target_key.pitch,
         );
@@ -9948,15 +10012,15 @@ impl VulkanRenderer {
                 "resolve after draw {} control {control:08X} dest {dest_base:08X} {dest_width}x{dest_height} fmt {dest_format} info {info:08X} \
                  dest_offset {:08X} window_offset {:08X} scissor {:08X}-{:08X} color_info {:08X} surface {:08X} mode_cntl {:08X} clear {:08X} depth_clear {:08X} depth_info {:08X}",
                 self.draws,
-                r(RB_COPY_DEST_OFFSET),
-                r(PA_SC_WINDOW_OFFSET),
-                r(PA_SC_WINDOW_SCISSOR_TL),
-                r(PA_SC_WINDOW_SCISSOR_BR),
+                r(reg::RB_COPY_DEST_OFFSET),
+                r(reg::PA_SC_WINDOW_OFFSET),
+                r(reg::PA_SC_WINDOW_SCISSOR_TL),
+                r(reg::PA_SC_WINDOW_SCISSOR_BR),
                 r(reg::RB_COLOR_INFO),
                 r(reg::RB_SURFACE_INFO),
                 r(reg::PA_SU_SC_MODE_CNTL),
                 r(reg::RB_COLOR_CLEAR),
-                r(RB_DEPTH_CLEAR),
+                r(reg::RB_DEPTH_CLEAR),
                 r(reg::RB_DEPTH_INFO),
             ));
         }
@@ -10011,8 +10075,8 @@ impl VulkanRenderer {
                 texel_bytes,
             };
             // A band of an output (`Layout::place`): the destination starts inside an output of
-            // its pitch, element size and format at a whole block of rows, and the rows written
-            // lie within it. Predicated tiling resolves its bands so (Alone in the Dark:
+            // its pitch, element size and format at a whole block of rows or, beside another
+            // band, at whole tiles within one, and what it writes lies within it. Predicated tiling resolves its bands so (Alone in the Dark:
             // 069CA000 = 068E3000 + 224 rows). Anything else there is a surface of its own; the
             // bytes it writes are stale in that output from then on (`mark_written`): Forza
             // Horizon 2's scene at 15C98000 starts inside a leftover loading output at y 480
@@ -10020,9 +10084,9 @@ impl VulkanRenderer {
             // tiles of another surface (memory reused within a frame)
             let band = self.resolved.iter().find_map(|(&base, r)| {
                 (r.image.format == output_format)
-                    .then(|| r.memory.place(&written))
+                    .then(|| r.memory.place(&written, crop[0] + copy_width))
                     .flatten()
-                    .map(|band_y| (base, 0, band_y))
+                    .map(|(band_x, band_y)| (base, band_x, band_y))
             });
             // In the app's log, first cases: a resolve starting inside an output of its layout
             // that is no band of it
@@ -10081,10 +10145,10 @@ impl VulkanRenderer {
                 let r = bus.registers();
                 eprintln!(
                     "frame resolve placed: dest {dest_base:08X} {dest_width}x{dest_height} fmt {dest_format} into {address:08X} at ({dest_x},{dest_y}) copy {copy_width}x{copy_height} from ({source_x},{source_y}) rectangle {bounds:?} crop {crop:?} band {band:X?} dest_offset {:08X} window {:08X} scissor {:08X}-{:08X} mode_cntl {:08X}",
-                    r.get(RB_COPY_DEST_OFFSET),
-                    r.get(PA_SC_WINDOW_OFFSET),
-                    r.get(PA_SC_WINDOW_SCISSOR_TL),
-                    r.get(PA_SC_WINDOW_SCISSOR_BR),
+                    r.get(reg::RB_COPY_DEST_OFFSET),
+                    r.get(reg::PA_SC_WINDOW_OFFSET),
+                    r.get(reg::PA_SC_WINDOW_SCISSOR_TL),
+                    r.get(reg::PA_SC_WINDOW_SCISSOR_BR),
                     r.get(reg::PA_SU_SC_MODE_CNTL),
                 );
             }
@@ -10175,20 +10239,34 @@ impl VulkanRenderer {
             // and rectangles of runaway values darkened the screen
             // (a 7e3 surface's copy holds what the surface does: blending saturates it at 31.875,
             // half floats do not)
-            let clamp = match (dest_format, (info >> 13) & 7) {
+            // Number format 2: unsigned integers (`Clamp::Unsigned16Integer`; inferred, not in a
+            // document here: Far Cry 3 resolves its 7e3 scene so with bias +11, which maps the
+            // 7e3 range's 31.875 to 65280, and reads it with an integer fetch times 2^-14; kept
+            // as the scaled values the fetch's range made them 65535 times too large, the
+            // exposure the game adapts to that brightness went to zero and the scene black)
+            let number = (info >> RESOLVE_NUMBER_SHIFT) & RESOLVE_NUMBER_MASK;
+            let fixed16 = matches!(dest_format, FORMAT_16_16 | FORMAT_16_16_16_16);
+            let clamp = match number {
                 _ if float10_alias => crate::copy::Clamp::Float7e3Range,
-                (FORMAT_16_16_16_16, 0) => crate::copy::Clamp::Unit,
-                (FORMAT_16_16_16_16, 1) => crate::copy::Clamp::SignedUnit,
-                _ => crate::copy::Clamp::None,
+                _ if !fixed16 => crate::copy::Clamp::None,
+                RESOLVE_NUMBER_UNSIGNED => crate::copy::Clamp::Unit,
+                RESOLVE_NUMBER_SIGNED => crate::copy::Clamp::SignedUnit,
+                RESOLVE_NUMBER_UNSIGNED_INTEGER => crate::copy::Clamp::Unsigned16Integer,
+                _ => {
+                    self.ignored_note(&format!(
+                        "resolve into fixed-point format {dest_format} with number format {number}: stored unclamped"
+                    ));
+                    crate::copy::Clamp::None
+                }
             };
-            // A 4x MSAA surface drawn at its samples (`edram_alias`: the wide image, 2×2 samples
-            // a pixel): the resolve reads that image, each pixel from its samples as
-            // RB_COPY_CONTROL COPY_SAMPLE_SELECT (bits 4-6) asks. Read at its own pitch it was
-            // an image nothing was drawn into: Alone in the Dark's tutorial controller (drawn
-            // 4x, resolved as the mean of its samples) came out black
-            let (drawn, sample_scale) = self.edram_alias(bus, target_key, true);
+            // A 4x surface drawn at its samples (`wide_twin`: the wide image, 2×2 pixels a
+            // pixel of the surface): the resolve reads that image, each pixel from its samples
+            // as RB_COPY_CONTROL COPY_SAMPLE_SELECT (bits 4-6) asks (Alone in the Dark's
+            // tutorial controller is drawn 4x and resolved as the mean of its samples)
+            let (drawn, sample_scale) = self.wide_twin(bus, target_key, true);
             // The resolve's parts apart in the pass timing (FREY_PASS_TIMING)
             self.mark(|| "resolve: copy".to_string());
+            let source_rows = source_y.saturating_add(area.extent.height);
             if sample_scale == 2 {
                 let gather = crate::copy::Gather::from_sample_select((control >> 4) & 7);
                 if !matches!(gather, crate::copy::Gather::All) {
@@ -10197,28 +10275,41 @@ impl VulkanRenderer {
                         crate::copy::SAMPLE_PLACES
                     ));
                 }
-                self.transition(drawn, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
+                let wide_rows = source_rows.saturating_mul(2);
+                self.target_rows(drawn, wide_rows)?;
+                // What another image holds of the source's tiles comes into it first
+                self.claim_colour_read(drawn, scaled_rect(copy_rect, 2))?;
+                self.transition_rows(drawn, wide_rows, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
                 let source = self.targets[&drawn].image.view;
                 self.copy_by_drawing(source, address, None, area, delta, scale, gather, clamp)?;
-            } else if clamp != crate::copy::Clamp::None
-                || !self.transfer_copy(target_key, address, area, delta, scale)?
-            {
-                let source = if target_key.samples > 1 {
-                    self.resolve_msaa_color(target_key, copy_rect)?
-                } else {
-                    self.transition(target_key, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
-                    self.targets[&target_key].image.view
-                };
-                self.copy_by_drawing(
-                    source,
-                    address,
-                    None,
-                    area,
-                    delta,
-                    scale,
-                    crate::copy::Gather::Texel,
-                    clamp,
-                )?;
+            } else {
+                self.target_rows(target_key, source_rows)?;
+                // What another image holds of the source's tiles comes into it first
+                self.claim_colour_read(target_key, copy_rect)?;
+                if clamp != crate::copy::Clamp::None
+                    || !self.transfer_copy(target_key, address, area, delta, scale)?
+                {
+                    let source = if is_multisampled(target_key.samples) {
+                        self.resolve_msaa_color(target_key, copy_rect)?
+                    } else {
+                        self.transition_rows(
+                            target_key,
+                            source_rows,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        )?;
+                        self.targets[&target_key].image.view
+                    };
+                    self.copy_by_drawing(
+                        source,
+                        address,
+                        None,
+                        area,
+                        delta,
+                        scale,
+                        crate::copy::Gather::Texel,
+                        clamp,
+                    )?;
+                }
             }
             self.resolves += 1;
             let copied_end = written.copied_watch_end(
@@ -10246,70 +10337,11 @@ impl VulkanRenderer {
         if !clear_color && !clear_depth {
             return Ok(());
         }
-        let rect = {
-            // A 2x MSAA surface holds two samples a pixel one above the other: its rows cover
-            // twice as many rows of the same EDRAM seen without MSAA. The images keep its pixels
-            // at their own rows, so the clear reaches the rows below too (Gears of War clears
-            // the depth of its 2x 1280×512 bands while resolving them and then lights the 1x
-            // 1280×720 view of that depth: rows 512-719 kept the old depth, light stopped at 512)
-            const MSAA_2X: u32 = 1;
-            let rows = if (bus.registers().get(reg::RB_SURFACE_INFO) >> 16) & 3 == MSAA_2X {
-                2
-            } else {
-                1
-            };
-            let x = copy_rect.offset.x as u32;
-            let y = (copy_rect.offset.y as u32 * rows).min(TARGET_HEIGHT);
-            let right = x + copy_rect.extent.width;
-            let bottom =
-                ((copy_rect.offset.y as u32 + copy_rect.extent.height) * rows).min(TARGET_HEIGHT);
-            vk::Rect2D {
-                offset: vk::Offset2D {
-                    x: x as i32,
-                    y: y as i32,
-                },
-                extent: vk::Extent2D {
-                    width: right.saturating_sub(x),
-                    height: bottom.saturating_sub(y),
-                },
-            }
-        };
+        let rect = copy_rect;
         if rect.extent.width == 0 || rect.extent.height == 0 {
             return Ok(());
         }
         self.clear_rect(bus, target_key, rect, clear_color, clear_depth)?;
-        // A 4x MSAA surface holds 2×2 samples a pixel: its EDRAM seen without MSAA is twice as
-        // wide and tall. Draws go to that wide image when it exists (`edram_alias`), so the
-        // clear reaches it too, its rectangle twice as large
-        const MSAA_4X: u32 = 2;
-        if (bus.registers().get(reg::RB_SURFACE_INFO) >> 16) & 3 == MSAA_4X {
-            let wide = TargetKey {
-                pitch: target_key.pitch * 2,
-                samples: 1,
-                ..target_key
-            };
-            let depth_base = bus.registers().get(reg::RB_DEPTH_INFO) & 0xFFF;
-            let doubled = vk::Rect2D {
-                offset: vk::Offset2D {
-                    x: rect.offset.x * 2,
-                    y: rect.offset.y * 2,
-                },
-                extent: vk::Extent2D {
-                    width: (rect.extent.width * 2)
-                        .min(wide.pitch.saturating_sub(rect.offset.x as u32 * 2)),
-                    height: (rect.extent.height * 2)
-                        .min(TARGET_HEIGHT.saturating_sub(rect.offset.y as u32 * 2)),
-                },
-            };
-            let color = clear_color && self.targets.contains_key(&wide);
-            let depth = clear_depth
-                && self
-                    .depth_targets
-                    .contains_key(&(depth_base, wide.pitch, 1));
-            if color || depth {
-                self.clear_rect(bus, wide, doubled, color, depth)?;
-            }
-        }
         Ok(())
     }
 
@@ -10653,12 +10685,39 @@ fn begin_target_pass(
     };
 }
 
+/// The texels of a texture of 32-bit words (`source`, endian swapped) `size` = (width, height,
+/// pitch) in texels, as 32-bit floats: the words themselves, or (`depth`) the depth of each
+/// D24FS8 word (24_8 float)
+fn float_word_texels(source: &[u8], size: (u32, u32, u32), tiled: bool, depth: bool) -> Vec<u8> {
+    let (width, height, pitch) = size;
+    let mut texels = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let index = if tiled {
+                tiling::tiled_offset(x, y, pitch, 4)
+            } else {
+                y * pitch + x
+            } as usize;
+            let word: [u8; 4] = source[index * 4..index * 4 + 4]
+                .try_into()
+                .expect("four bytes");
+            if depth {
+                let value = crate::depth_color::clear_depth(u32::from_le_bytes(word), true);
+                texels.extend_from_slice(&value.to_le_bytes());
+            } else {
+                texels.extend_from_slice(&word);
+            }
+        }
+    }
+    texels
+}
+
 /// Guest source block edge and bytes per block for formats we upload from memory.
 fn texture_source_element(format: u32) -> Option<(u32, u32)> {
     Some(match format {
         FORMAT_8_8_8_8 => (1, 4),
         FORMAT_8 => (1, 1),
-        FORMAT_24_8 => (1, 4),
+        FORMAT_24_8 | FORMAT_24_8_FLOAT => (1, 4),
         FORMAT_32_FLOAT => (1, 4),
         FORMAT_1_5_5_5 => (1, 2),
         FORMAT_4_4_4_4 => (1, 2),
@@ -10667,7 +10726,7 @@ fn texture_source_element(format: u32) -> Option<(u32, u32)> {
         FORMAT_16 => (1, 2),
         FORMAT_8_8 => (1, 2),
         FORMAT_16_16_16_16_EXPAND | FORMAT_32_32_FLOAT_EXPORT | FORMAT_16_16_16_16 => (1, 8),
-        FORMAT_16_16_FLOAT | FORMAT_16_16_EXPAND => (1, 4),
+        FORMAT_16_16_FLOAT | FORMAT_16_16_EXPAND | FORMAT_16_16 => (1, 4),
         FORMAT_16_EXPAND | FORMAT_16_FLOAT => (1, 2),
         FORMAT_32_32_32_32_FLOAT => (1, 16),
         format => match frey_gpu::compressed::block_bytes(format) {
@@ -10911,9 +10970,9 @@ impl Renderer for VulkanRenderer {
             eprintln!(
                 "sample event frame {} {address:08X} window {:08X} scissor {:08X}-{:08X} draws {} closed {}",
                 self.frames,
-                bus.registers().get(PA_SC_WINDOW_OFFSET),
-                bus.registers().get(PA_SC_WINDOW_SCISSOR_TL),
-                bus.registers().get(PA_SC_WINDOW_SCISSOR_BR),
+                bus.registers().get(reg::PA_SC_WINDOW_OFFSET),
+                bus.registers().get(reg::PA_SC_WINDOW_SCISSOR_TL),
+                bus.registers().get(reg::PA_SC_WINDOW_SCISSOR_BR),
                 self.draws,
                 self.slot.queries_ended
             );
@@ -11031,6 +11090,7 @@ impl Renderer for VulkanRenderer {
                     "no version",
                     "no room",
                     "volatile",
+                    "part",
                 ];
                 let mut words = String::new();
                 for (why, row) in self.vertex_words_window.iter().enumerate() {
@@ -11158,33 +11218,33 @@ impl VulkanRenderer {
                 (0x2284..0x2290).map(|i| r.get(i)).collect::<Vec<_>>(),
                 if draw.source_select() == SOURCE_DMA { draw.payload.first().copied().unwrap_or(0) } else { 0 },
                 r.get(reg::RB_SURFACE_INFO),
-                r.get(0x2001),
+                r.get(reg::RB_COLOR_INFO),
                 r.get(reg::RB_DEPTH_INFO),
-                r.get(0x2201),
+                r.get(reg::RB_BLEND_CONTROL),
                 r.get(reg::RB_COLORCONTROL),
-                f32::from_bits(r.get(RB_ALPHA_REF)),
+                f32::from_bits(r.get(reg::RB_ALPHA_REF)),
                 r.get(reg::RB_MODECONTROL),
-                r.get(0x2200),
-                r.get(0x2104),
-                r.get(PA_SC_WINDOW_OFFSET),
+                r.get(reg::RB_DEPTHCONTROL),
+                r.get(reg::RB_COLOR_MASK),
+                r.get(reg::PA_SC_WINDOW_OFFSET),
                 r.get(reg::FETCH_CONSTANTS + 1),
                 (0x210F..0x2115).map(|i| f32::from_bits(r.get(i))).collect::<Vec<_>>(),
                 r.get(reg::PA_CL_VTE_CNTL),
-                r.get(PA_CL_CLIP_CNTL),
+                r.get(reg::PA_CL_CLIP_CNTL),
                 // PA_SU_SC_MODE_CNTL and PA_SU_POLY_OFFSET_FRONT/BACK_SCALE/OFFSET (a2xx rnndb)
                 r.get(reg::PA_SU_SC_MODE_CNTL),
                 (0x2380..0x2384).map(|i| f32::from_bits(r.get(i))).collect::<Vec<_>>(),
-                r.get(RB_STENCILREFMASK),
-                r.get(RB_STENCILREFMASK_BF),
-                r.get(RB_DEPTH_CLEAR),
+                r.get(reg::RB_STENCILREFMASK),
+                r.get(reg::RB_STENCILREFMASK_BF),
+                r.get(reg::RB_DEPTH_CLEAR),
                 (0..42).map(|i| r.get(reg::FETCH_CONSTANTS + i)).collect::<Vec<_>>(),
-                r.get(SQ_VS_CONST),
-                r.get(SQ_PS_CONST),
+                r.get(reg::SQ_VS_CONST),
+                r.get(reg::SQ_PS_CONST),
                 (0..24).map(|i| f32::from_bits(r.get(reg::FLOAT_CONSTANTS + shader::STAGE_CONSTANTS * 4 + i))).collect::<Vec<_>>(),
                 r.get(reg::PA_SC_WINDOW_SCISSOR_TL),
                 r.get(reg::PA_SC_WINDOW_SCISSOR_BR),
-                r.get(0x200E),
-                r.get(0x200F),
+                r.get(reg::PA_SC_SCREEN_SCISSOR_TL),
+                r.get(reg::PA_SC_SCREEN_SCISSOR_BR),
                 (0..8).map(|i| r.get(BOOL_CONSTANTS + i)).collect::<Vec<_>>(),
             );
         }
@@ -11194,25 +11254,6 @@ impl VulkanRenderer {
                 self.depth_only = true;
                 let result = self.draw_color(bus, draw);
                 self.depth_only = false;
-                // Depth and colour at the same EDRAM place are one memory: writing that depth
-                // overwrites the colour too (Beyond Good & Evil HD clears its glow buffer with
-                // a depth-only draw there). Approximation: the colour target is cleared to 0
-                // whole (the depth bits of that clear read as colour 0)
-                // Only a clear: a screen-space rectangle with clipping off (a depth pass over a
-                // target that happens to share the place keeps its colour)
-                if self.depth_only_clears_its_colour(bus, draw) && result.is_ok() {
-                    if self.depth_as_color(bus, draw)? {
-                        return Ok(());
-                    }
-                    if env_once!("FREY_LOG_DEPTH_COLOR").is_some() {
-                        eprintln!(
-                            "draw {}: depth-only draw, colour target cleared instead",
-                            self.draws
-                        );
-                    }
-                    self.ignored_note("depth-only draw over its colour target: colour cleared");
-                    return self.clear_color_target(bus);
-                }
                 result
             }
             MODE_COPY => self.resolve(bus, draw),
@@ -11224,42 +11265,12 @@ impl VulkanRenderer {
         }
     }
 
-    /// Whether a depth-only draw clears the colour target at its depth's EDRAM place: a
-    /// screen-space rectangle with clipping off over RT0's place (a depth pass over a target
-    /// that happens to share the place keeps its colour)
-    fn depth_only_clears_its_colour(&self, bus: &mut dyn GpuBus, draw: &Draw) -> bool {
-        let shared = bus.registers().get(reg::RB_DEPTH_INFO) & 0xFFF
-            == bus.registers().get(COLOR_INFO_REGISTERS[0]) & 0xFFF;
-        shared
-            && draw.primitive() == primitive::RECTANGLE_LIST
-            && bus.registers().get(PA_CL_CLIP_CNTL) & CLIP_DISABLE != 0
-    }
-
-    /// Whether the draw adds to the waiting depth-as-colour packing (`depth_as_color`): a
-    /// depth-only clear of the same colour target over the same depth, with the same stencil
-    /// and depth format. Any other draw comes after that packing, which reads the depth the
-    /// draws it covers left (a depth-only draw over that depth changes what it reads)
-    fn depth_as_color_extends(&self, bus: &mut dyn GpuBus, draw: &Draw) -> Result<bool, String> {
-        let Some(pending) = &self.pending_depth_as_color else {
-            return Ok(false);
-        };
-        if !self.depth_only || !self.depth_only_clears_its_colour(bus, draw) {
-            return Ok(false);
-        }
-        let target = self.color_target(bus)?;
-        let (key, _) = self.edram_alias(bus, target, true);
-        let depth_info = bus.registers().get(reg::RB_DEPTH_INFO);
-        Ok(pending.key == key
-            && pending.depth_key == (depth_info & 0xFFF, key.pitch, key.samples)
-            && pending.stencil == Self::written_stencil(bus)
-            && pending.floating == (depth_info & DEPTH_FLOAT != 0))
-    }
-
     /// `Renderer::frame_end` without its time accounting
     fn end_frame(&mut self, bus: &mut dyn GpuBus, front_buffer: u32) {
         self.frames += 1;
         self.pipeline_cache.save(&self.context.device, false);
         self.update_presenter();
+        self.log_front_buffer(front_buffer);
         if !self.present_front_buffer(bus, front_buffer) && !crate::present::active() {
             self.copy_front_buffer(bus, front_buffer);
         }
@@ -11448,7 +11459,7 @@ impl VulkanRenderer {
                     self.shaders
                         .get(&key)
                         .and_then(|s| s.as_ref().ok())
-                        .map(|s| s.module)
+                        .and_then(|s| s.module.get_or_build().ok().map(|c| c.module))
                 };
                 let pixel_module = if stages == "vs" {
                     module(key.pixel).unwrap_or(interpreter.pixel)
@@ -11757,7 +11768,7 @@ impl Drop for VulkanRenderer {
                 device.destroy_pipeline(pipeline, None);
             }
             for shader in self.shaders.values().flatten() {
-                device.destroy_shader_module(shader.module, None);
+                shader.module.destroy();
             }
             device.destroy_sampler(self.sampler, None);
             self.samplers.destroy(device);
@@ -11803,7 +11814,7 @@ impl Drop for VulkanRenderer {
             self.context.destroy_image(&graded.image);
         }
         self.depth_color.destroy(self.context.vk());
-        self.color_depth.destroy(self.context.vk());
+        self.edram_transfer.destroy(self.context.vk());
         for views in self.depth_views.values() {
             for &view in views {
                 // SAFETY: the GPU is idle
@@ -12041,15 +12052,16 @@ mod audit_deep {
             ka,
             "the first state finds its own entry again"
         );
-        let spirv = |key| {
+        let spirv_hash = |key| {
             renderer.shaders[&key]
                 .as_ref()
                 .unwrap()
-                .translated
-                .spirv
-                .clone()
+                .module
+                .get_or_build()
+                .unwrap()
+                .spirv_hash
         };
-        assert_ne!(spirv(ka), spirv(kb));
+        assert_ne!(spirv_hash(ka), spirv_hash(kb));
     }
 
     #[test]
@@ -12140,6 +12152,7 @@ mod pipeline_key_tests {
                     format,
                     pitch: 1280,
                     samples: 1,
+                    msaa: 0,
                 }),
                 None,
                 None,
@@ -12179,6 +12192,7 @@ mod position_clear_tests {
             format: 3,
             pitch: 1120,
             samples: 1,
+            msaa: 0,
         };
         let other = TargetKey {
             pitch: 560,
@@ -12186,8 +12200,8 @@ mod position_clear_tests {
         };
         let mut colors = [None; MAX_TARGETS];
         colors[0] = Some(current);
-        let depth = (1, 1120, 1);
-        let other_depth = (1, 560, 1);
+        let depth = (1, 1120, 1, 0);
+        let other_depth = (1, 560, 1, 0);
         let color_clear = |key| PendingClear {
             key,
             rect: vk::Rect2D::default(),
@@ -12198,6 +12212,7 @@ mod position_clear_tests {
             rect: vk::Rect2D::default(),
             depth: 1.0,
             stencil: 0,
+            aspects: DEPTH_STENCIL,
         };
 
         let mut lower = color_clear(current);
@@ -12209,7 +12224,6 @@ mod position_clear_tests {
             16,
             &[lower],
             &[],
-            None
         ));
         assert!(has_pending_attachment_clear(
             &colors,
@@ -12217,7 +12231,6 @@ mod position_clear_tests {
             17,
             &[lower],
             &[],
-            None
         ));
 
         assert!(!has_pending_attachment_clear(
@@ -12226,7 +12239,6 @@ mod position_clear_tests {
             16,
             &[color_clear(other)],
             &[depth_clear(other_depth)],
-            Some((other, other_depth)),
         ));
         assert!(has_pending_attachment_clear(
             &colors,
@@ -12234,7 +12246,6 @@ mod position_clear_tests {
             16,
             &[color_clear(current)],
             &[],
-            None,
         ));
         assert!(has_pending_attachment_clear(
             &colors,
@@ -12242,23 +12253,25 @@ mod position_clear_tests {
             16,
             &[],
             &[depth_clear(depth)],
-            None,
         ));
-        assert!(has_pending_attachment_clear(
+        // The part of a depth clear below the pass waits for a taller one: culled draws of
+        // this pass are skipped early meanwhile
+        let mut lower_depth = depth_clear(depth);
+        lower_depth.rect.offset.y = 16;
+        lower_depth.rect.extent.height = 8;
+        assert!(!has_pending_attachment_clear(
             &colors,
             depth,
             16,
             &[],
-            &[],
-            Some((current, other_depth)),
+            std::slice::from_ref(&lower_depth),
         ));
         assert!(has_pending_attachment_clear(
             &colors,
             depth,
-            16,
+            17,
             &[],
-            &[],
-            Some((other, depth)),
+            std::slice::from_ref(&lower_depth),
         ));
     }
 }
@@ -12320,7 +12333,7 @@ mod resolve_rectangle_tests {
     fn draw_scissor_intersects_screen_and_scaled_window_before_clamping_to_edram() {
         let mut registers = frey_gpu::registers::Registers::default();
         let offset = |x: i32, y: i32| (x as u32 & 0x7FFF) | ((y as u32 & 0x7FFF) << 16);
-        registers.set(PA_SC_WINDOW_OFFSET, offset(-16, -12));
+        registers.set(reg::PA_SC_WINDOW_OFFSET, offset(-16, -12));
         registers.set(reg::PA_SC_WINDOW_SCISSOR_TL, 12 | (30 << 16));
         registers.set(reg::PA_SC_WINDOW_SCISSOR_BR, 74 | (92 << 16));
         registers.set(reg::PA_SC_SCREEN_SCISSOR_TL, 8 | (24 << 16));
@@ -12789,6 +12802,68 @@ mod audit_frey_vulkan {
         ));
     }
 
+    /// A store that lands right after a vertex buffer's pages are watched must make the cached
+    /// copy look written at its next use: the copy's version is the one read before the watch
+    #[test]
+    #[ignore = "requires an available headless Vulkan device"]
+    fn a_store_right_after_the_watch_makes_the_cached_vertex_copy_stale() {
+        struct RacingBus {
+            registers: frey_gpu::registers::Registers,
+            bytes: [u8; 16],
+            version: u32,
+            watched: bool,
+        }
+        impl GpuBus for RacingBus {
+            fn read_physical(&mut self, _: u32) -> u32 {
+                unreachable!("the memory is lent in place")
+            }
+            fn write_physical(&mut self, _: u32, _: u32) {}
+            fn registers(&mut self) -> &mut frey_gpu::registers::Registers {
+                &mut self.registers
+            }
+            fn physical_bytes(&self, _: u32, length: usize) -> Option<&[u8]> {
+                self.bytes.get(..length)
+            }
+            /// The title stores right after the first watch: counted, and the watch ends
+            fn watch(&mut self, _: u32, _: u32) {
+                if !self.watched {
+                    self.watched = true;
+                    self.bytes = [0x22; 16];
+                    self.version += 1;
+                }
+            }
+            fn range_version(&self, _: u32, _: u32) -> Option<u32> {
+                Some(self.version)
+            }
+        }
+        const ADDRESS: u32 = 0x4000;
+        let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+        let mut bus = RacingBus {
+            registers: Default::default(),
+            bytes: [0x11; 16],
+            version: 0,
+            watched: false,
+        };
+        let key = (ADDRESS, 2);
+        let mut upload = |bus: &mut RacingBus| {
+            renderer
+                .upload_vertex_words_looked_up(bus, key.0, key.1, 4, 4, 0, key)
+                .unwrap()
+                .0
+        };
+        // Twice: a small buffer goes into the cache at its second request
+        upload(&mut bus);
+        let cached = upload(&mut bus);
+        assert!(cached.in_cache);
+        let again = upload(&mut bus);
+        assert_eq!(
+            renderer.vertex_requests[VertexRequest::Rewritten as usize],
+            1,
+            "the copy made around the store is found written"
+        );
+        let _ = again;
+    }
+
     #[test]
     #[ignore = "requires an available headless Vulkan device"]
     fn volatile_vertex_upload_observes_writes_within_the_same_submission() {
@@ -12912,14 +12987,14 @@ mod audit_frey_vulkan {
                 height: ROWS,
             },
         };
-        bus.registers.set(RB_DEPTH_CLEAR, 0xE000_00A5); // E4M20 .5, stencil A5.
+        bus.registers.set(reg::RB_DEPTH_CLEAR, 0xE000_00A5); // E4M20 .5, stencil A5.
         renderer
             .clear_rect(&mut bus, target, area, false, true)
             .unwrap();
         renderer.resolve_depth(&mut bus, area, [0, 0]).unwrap();
         // The next packet describes only the remaining 32 rows of the same 64-row image.
         // Its source starts at y=0 while its destination starts at y=32.
-        bus.registers.set(RB_DEPTH_CLEAR, 0xD000_005A); // E4M20 .25, stencil 5A.
+        bus.registers.set(reg::RB_DEPTH_CLEAR, 0xD000_005A); // E4M20 .25, stencil 5A.
         renderer
             .clear_rect(&mut bus, target, area, false, true)
             .unwrap();
@@ -12932,7 +13007,7 @@ mod audit_frey_vulkan {
         let numeric_view = renderer.resolved[&DESTINATION].image.view;
         let fetch = |bus: &mut DepthBus, format| {
             let words = [
-                1 << 22,
+                1 << 22 | FETCH_TYPE_TEXTURE,
                 DESTINATION | format,
                 (WIDTH - 1) | ((2 * ROWS - 1) << 13),
                 (1 << 3 | 2 << 6 | 3 << 9) << 1,
@@ -13025,128 +13100,88 @@ mod audit_frey_vulkan {
         assert_ne!(color_view, packed_view);
     }
 
-    /// Every MRT in an aliased 4x pass shares its expanded sample layout. A narrow RT1
-    /// must not cut RT0's render area in half while clearing a fullscreen lighting mask.
+    /// Predicated tiling side by side: two depth tiles of a narrow EDRAM surface resolved into
+    /// one destination twice as wide, the second a tile on (Far Cry 3's 1280-wide depth from an
+    /// 880-wide surface). Both land in one output, the second at its columns.
     #[test]
     #[ignore = "requires an available headless Vulkan device"]
-    fn aliased_msaa_draw_scales_all_mrts_before_binding() {
-        struct VertexBus {
+    fn depth_tiles_side_by_side_resolve_into_one_wide_output() {
+        struct DepthBus {
             registers: frey_gpu::registers::Registers,
-            vertices: [u8; 24],
         }
-        impl GpuBus for VertexBus {
-            fn read_physical(&mut self, address: u32) -> u32 {
-                address
-                    .checked_sub(0x1000)
-                    .and_then(|at| self.vertices.get(at as usize..at as usize + 4))
-                    .map(|bytes| u32::from_be_bytes(bytes.try_into().unwrap()))
-                    .unwrap_or(0)
+        impl GpuBus for DepthBus {
+            fn read_physical(&mut self, _: u32) -> u32 {
+                0
             }
             fn write_physical(&mut self, _: u32, _: u32) {}
             fn registers(&mut self) -> &mut frey_gpu::registers::Registers {
                 &mut self.registers
             }
+            fn range_version(&self, _: u32, _: u32) -> Option<u32> {
+                Some(0)
+            }
         }
-        // gpu-005's homebrew float2 position shader. The pixel program below is synthetic:
-        // one EXEC_END clause, two ADDv exports (C0 + C0 to RT0 and RT1).
-        const VERTEX: [u32; 15] = [
-            0x10011002, 0x00001200, 0xc4000000, 0, 0x1003c200, 0x22000000, 0x00080000, 0x00253b48,
-            2, 0xc80f803e, 0, 0xc2000000, 0, 0, 0,
-        ];
-        let clause = (2u64 << 44) | (2 << 12) | 1;
-        let mut pixel = vec![clause as u32, (clause >> 32) as u32, 0];
-        for target in [0u128, 1] {
-            let alu = target | (1 << 15) | (0xF << 16) | (63 << 26);
-            pixel.extend([alu as u32, (alu >> 32) as u32, (alu >> 64) as u32]);
-        }
+        /// The EDRAM surface's width, one tile; the destination is two
+        const SURFACE: u32 = 32;
+        const DESTINATION_WIDTH: u32 = 2 * SURFACE;
+        const ROWS: u32 = 32;
+        const DESTINATION: u32 = 0x4000;
+        /// One 32×32 tile of 4-byte elements
+        const TILE_BYTES: u32 = 32 * 32 * 4;
         let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
-        let mut bus = VertexBus {
+        let mut bus = DepthBus {
             registers: Default::default(),
-            vertices: [0; 24],
         };
-        let wide = TargetKey {
-            base: 16,
-            pitch: 64,
-            format: 0,
-            samples: 1,
-        };
-        let area = vk::Rect2D {
-            offset: vk::Offset2D::default(),
-            extent: vk::Extent2D {
-                width: 64,
-                height: 32,
-            },
-        };
-        bus.registers.set(reg::RB_COLOR_CLEAR, 0xFF00_0000);
-        renderer
-            .clear_rect(&mut bus, wide, area, true, false)
-            .unwrap();
         for (register, value) in [
-            (reg::RB_SURFACE_INFO, 32 | (2 << 16)),
-            (reg::RB_COLOR_INFO, 16),
-            (COLOR_INFO_REGISTERS[1], 0),
-            (COLOR_INFO_REGISTERS[2], 0),
-            (COLOR_INFO_REGISTERS[3], 0),
-            (reg::RB_COLOR_MASK, 0xFFFF),
-            (reg::RB_COLORCONTROL, 1 << 5), // Disable blending.
-            (reg::RB_MODECONTROL, 4),
-            (reg::PA_CL_VTE_CNTL, 0x300),
-            (reg::PA_SC_WINDOW_SCISSOR_BR, 32 | (16 << 16)),
-            (reg::FETCH_CONSTANTS, 0x1003),
-            (reg::FETCH_CONSTANTS + 1, (6 << 2) | 2),
+            (reg::RB_SURFACE_INFO, SURFACE),
+            (reg::RB_COLOR_INFO, 0),
+            (reg::RB_DEPTH_INFO, DEPTH_FLOAT | 1),
+            (reg::RB_COPY_CONTROL, (1 << 20) | 4),
+            (reg::RB_COPY_DEST_BASE, DESTINATION),
+            (reg::RB_COPY_DEST_PITCH, DESTINATION_WIDTH | (ROWS << 16)),
         ] {
             bus.registers.set(register, value);
         }
-        for component in 0..4 {
-            bus.registers.set(
-                reg::FLOAT_CONSTANTS + shader::STAGE_CONSTANTS * 4 + component,
-                0.5f32.to_bits(),
+        let target = renderer.color_target(&mut bus).unwrap();
+        let area = vk::Rect2D {
+            offset: vk::Offset2D::default(),
+            extent: vk::Extent2D {
+                width: SURFACE,
+                height: ROWS,
+            },
+        };
+        bus.registers.set(reg::RB_DEPTH_CLEAR, 0xE000_00A5); // E4M20 .5
+        renderer
+            .clear_rect(&mut bus, target, area, false, true)
+            .unwrap();
+        renderer.resolve_depth(&mut bus, area, [0, 0]).unwrap();
+        bus.registers.set(reg::RB_DEPTH_CLEAR, 0xD000_005A); // E4M20 .25
+        renderer
+            .clear_rect(&mut bus, target, area, false, true)
+            .unwrap();
+        bus.registers
+            .set(reg::RB_COPY_DEST_BASE, DESTINATION + TILE_BYTES);
+        renderer.resolve_depth(&mut bus, area, [0, 0]).unwrap();
+        assert!(!renderer.resolved.contains_key(&(DESTINATION + TILE_BYTES)));
+        let output = &renderer.resolved[&DESTINATION];
+        assert_eq!(output.image.width, DESTINATION_WIDTH);
+        renderer.finish().unwrap();
+        let output = &renderer.resolved[&DESTINATION];
+        let bytes = renderer
+            .context
+            .read_image(&output.image, output.layout)
+            .unwrap();
+        for (index, texel) in bytes.chunks_exact(4).enumerate() {
+            let x = index as u32 % DESTINATION_WIDTH;
+            let depth = f32::from_le_bytes(texel.try_into().unwrap());
+            let expected = if x < SURFACE { 0.5 } else { 0.25 };
+            assert_eq!(
+                depth,
+                expected,
+                "texel ({x}, {})",
+                index as u32 / DESTINATION_WIDTH
             );
         }
-        for (out, value) in bus
-            .vertices
-            .chunks_exact_mut(4)
-            .zip([-0.5f32, -0.5, 31.5, -0.5, 31.5, 15.5])
-        {
-            out.copy_from_slice(&value.to_be_bytes());
-        }
-        let draw = Draw {
-            opcode: 0,
-            initiator: (3 << 16) | (SOURCE_AUTO << 6) | primitive::RECTANGLE_LIST,
-            payload: &[],
-            vertex_shader: &VERTEX,
-            pixel_shader: &pixel,
-            vertex_hash: frey_gpu::renderer::shader_hash(&VERTEX),
-            pixel_hash: frey_gpu::renderer::shader_hash(&pixel),
-        };
-        renderer.draw(&mut bus, &draw).unwrap();
-        renderer.finish().unwrap();
-        let target = &renderer.targets[&wide];
-        let pixels = renderer
-            .context
-            .read_image(&target.image, target.layout)
-            .unwrap();
-        for y in 0..32usize {
-            for x in 0..64usize {
-                let at = (y * 64 + x) * 4;
-                assert_eq!(&pixels[at..at + 4], &[255; 4], "RT0 pixel ({x},{y})");
-            }
-        }
-        assert!(renderer.targets.contains_key(&TargetKey {
-            base: 0,
-            pitch: 64,
-            format: 0,
-            samples: 1,
-        }));
-        assert!(
-            !renderer.targets.contains_key(&TargetKey {
-                base: 0,
-                pitch: 32,
-                format: 0,
-                samples: 1,
-            }),
-            "the secondary target uses the same sample expansion as RT0"
-        );
     }
 
     #[test]
@@ -13156,6 +13191,7 @@ mod audit_frey_vulkan {
             pitch: 1120,
             format: 7,
             samples: 2,
+            msaa: 0,
         };
         let open = [Some(scene), None, None, None];
         let (targets, count) = depth_only_targets(Some(open));
@@ -13277,37 +13313,13 @@ mod audit_frey_vulkan {
         renderer.end_pass(PassEnd::Debugging);
         renderer.draw(&mut bus, &draw).unwrap();
         assert!(renderer.pass == Some(([None; MAX_TARGETS], DEPTH_BASE)));
-        assert_eq!(renderer.pass_depth, (DEPTH_BASE, 32, 1));
+        assert_eq!(renderer.pass_depth, (DEPTH_BASE, 32, 1, 0));
         bus.registers.set(reg::RB_SURFACE_INFO, 64);
         renderer.draw(&mut bus, &draw).unwrap();
-        assert_eq!(renderer.pass_depth, (DEPTH_BASE, 64, 1));
+        assert_eq!(renderer.pass_depth, (DEPTH_BASE, 64, 1, 0));
         assert_eq!(renderer.passes_begun[0], begun + 2);
-        assert!(renderer.depth_targets.contains_key(&(DEPTH_BASE, 64, 1)));
+        assert!(renderer.depth_targets.contains_key(&(DEPTH_BASE, 64, 1, 0)));
 
-        // A depth-only clear rectangle at its colour target's place writes that colour too,
-        // even when no colour draw made the target's image before
-        bus.registers.set(reg::RB_DEPTH_INFO, 0);
-        bus.registers.set(reg::RB_COLOR_INFO, 0);
-        bus.registers.set(PA_CL_CLIP_CNTL, CLIP_DISABLE);
-        let colour = TargetKey {
-            base: 0,
-            pitch: 64,
-            format: 0,
-            samples: 1,
-        };
-        assert!(!renderer.targets.contains_key(&colour));
-        renderer.draw(&mut bus, &draw).unwrap();
-        assert!(renderer.targets.contains_key(&colour));
-        assert!(renderer.pending_depth_as_color.is_some());
-        // The same clear again adds to that packing
-        renderer.draw(&mut bus, &draw).unwrap();
-        assert!(renderer.pending_depth_as_color.is_some());
-        // A depth-only draw that is not such a clear writes the depth the packing reads: the
-        // packing is done before it (Fable II drew its shadow map over that depth first, and
-        // the colour took the shadow depth: half its snowflakes went missing)
-        bus.registers.set(PA_CL_CLIP_CNTL, 0);
-        renderer.draw(&mut bus, &draw).unwrap();
-        assert!(renderer.pending_depth_as_color.is_none());
         renderer.finish().unwrap();
     }
 
@@ -13385,13 +13397,13 @@ mod audit_frey_vulkan {
                 .unwrap();
             bus.registers.set(reg::RB_COLOR_CLEAR, 0xFF000000);
             bus.registers
-                .set(PA_SC_WINDOW_SCISSOR_TL, (pass as u32 * ROWS) << 16);
+                .set(reg::PA_SC_WINDOW_SCISSOR_TL, (pass as u32 * ROWS) << 16);
             bus.registers.set(
-                PA_SC_WINDOW_SCISSOR_BR,
+                reg::PA_SC_WINDOW_SCISSOR_BR,
                 (((pass + 1) as u32 * ROWS) << 16) | WIDTH,
             );
             bus.registers.set(
-                PA_SC_WINDOW_OFFSET,
+                reg::PA_SC_WINDOW_OFFSET,
                 ((-(pass as i32 * ROWS as i32)) as u32 & 0x7FFF) << 16,
             );
             bus.registers.set(
@@ -13443,7 +13455,7 @@ mod audit_frey_vulkan {
         let mut bus = Bus {
             registers: Default::default(),
         };
-        bus.registers.set(VGT_HOS_CNTL, 1);
+        bus.registers.set(reg::VGT_HOS_CNTL, 1);
         let draw = Draw {
             opcode: 0,
             initiator: (1 << 16) | (SOURCE_AUTO << 6) | primitive::QUAD_PATCH,
@@ -13474,8 +13486,9 @@ mod audit_frey_vulkan {
         let mut bus = Bus {
             registers: Default::default(),
         };
-        bus.registers.set(VGT_HOS_CNTL, 1);
-        bus.registers.set(VGT_HOS_MAX_TESS_LEVEL, 15.0f32.to_bits());
+        bus.registers.set(reg::VGT_HOS_CNTL, 1);
+        bus.registers
+            .set(reg::VGT_HOS_MAX_TESS_LEVEL, 15.0f32.to_bits());
         bus.registers.set(reg::VGT_INDX_OFFSET, 2);
         let draw = Draw {
             opcode: 0,
@@ -13503,7 +13516,7 @@ mod audit_frey_vulkan {
         let mut bus = Bus {
             registers: Default::default(),
         };
-        bus.registers.set(VGT_HOS_CNTL, TESS_MODE_ADAPTIVE);
+        bus.registers.set(reg::VGT_HOS_CNTL, TESS_MODE_ADAPTIVE);
         let draw = Draw {
             opcode: 0,
             initiator: (8 << 16) | (SOURCE_AUTO << 6) | primitive::QUAD_PATCH,
@@ -13544,7 +13557,7 @@ mod audit_frey_vulkan {
             registers: Default::default(),
         };
         let words = [
-            0,
+            FETCH_TYPE_TEXTURE,
             0x1000 | FORMAT_8_8_8_8,
             0,
             (1 << 3 | 2 << 6 | 3 << 9) << 1,
@@ -13596,7 +13609,7 @@ mod audit_frey_vulkan {
         output.float10_alias = true;
         renderer.resolved.insert(BASE, output);
         let words = [
-            0,
+            FETCH_TYPE_TEXTURE,
             BASE | FORMAT_2_10_10_10,
             7 | (7 << 13),
             0,
@@ -13654,7 +13667,7 @@ mod audit_frey_vulkan {
             ),
         );
         let words = [
-            0,
+            FETCH_TYPE_TEXTURE,
             BASE | FORMAT_8_8_8_8,
             7 | (1 << 13) | (1 << 26), // 8×2 per slice, two stacked slices
             0,
@@ -13706,7 +13719,7 @@ mod audit_frey_vulkan {
             registers: Default::default(),
         };
         let words = [
-            0,
+            FETCH_TYPE_TEXTURE,
             0x1000 | FORMAT_8_8_8_8,
             2047 | (2047 << 11) | (1023 << 22),
             0,
@@ -13730,6 +13743,24 @@ mod texture_key_tests {
         native_compressed_format, packed_base_offset, packed_tail_unknown, swizzle_mapping,
         texture_key_word0, texture_memo_key, texture_mip_key, PACKED_MIPS, TEXTURE_STACKED,
     };
+
+    #[test]
+    fn a_24_8_float_texture_is_sampled_as_its_float_depth() {
+        // E4M20 0.5 with stencil A5, then 0.25 with stencil 5A; a pitch wider than the texture
+        let words = [0xE000_00A5u32, 0xD000_005A, 0xFFFF_FFFF];
+        let source: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let texels = super::float_word_texels(&source, (2, 1, 3), false, true);
+        let depths: Vec<f32> = texels
+            .chunks_exact(4)
+            .map(|t| f32::from_le_bytes(t.try_into().unwrap()))
+            .collect();
+        assert_eq!(depths, [0.5, 0.25]);
+        // 32-bit float textures keep their words
+        assert_eq!(
+            super::float_word_texels(&source, (2, 1, 3), false, false),
+            source[..8]
+        );
+    }
 
     #[test]
     fn strips_sampler_bits_from_texture_key_word0() {
@@ -14015,6 +14046,11 @@ mod texture_key_tests {
         );
         // Signed DXN: a signed BC image, nothing converted
         assert_eq!(super::sign_conversion(FORMAT_DXN, SIGNED, true), None);
+        // 16:16 converted unsigned too (no 16-bit fixed image format here): X and Y 16 bits
+        assert_eq!(
+            super::sign_conversion(crate::xenos_formats::FORMAT_16_16, 0, true),
+            Some(([16, 16, 0, 0], false))
+        );
         // Signed DXT1: its blocks interpolate before a conversion could (named in the report)
         assert_eq!(super::sign_conversion(FORMAT_DXT1, SIGNED, true), None);
         // Signed 8:8:8:8 (D3D9's Q8W8V8U8): converted; float formats: nothing
@@ -14104,13 +14140,91 @@ mod su_vtx_quantization_tests {
         assert_eq!(band0, band1);
         assert_eq!(band0, band2);
     }
+
+    #[test]
+    fn edram_target_rows_buckets_single_sampled_and_keeps_msaa_full_height() {
+        use super::{edram_target_rows, TARGET_HEIGHT};
+
+        for &(rows, expected) in &[
+            (0, 256),
+            (1, 256),
+            (180, 256),
+            (256, 256),
+            (257, 384),
+            (360, 384),
+            (512, 512),
+            (576, 768),
+            (720, 768),
+            (768, 768),
+            (900, 1024),
+            (1080, 1536),
+            (1537, TARGET_HEIGHT),
+            (4096, TARGET_HEIGHT),
+        ] {
+            assert_eq!(edram_target_rows(rows, 1), expected, "rows={rows}");
+            assert_eq!(edram_target_rows(rows, 2), TARGET_HEIGHT);
+            assert_eq!(edram_target_rows(rows, 4), TARGET_HEIGHT);
+        }
+    }
 }
 
-/// RB_BLEND_RED; GREEN, BLUE and ALPHA follow: the constant of the CONSTANT_* blend factors
-/// (Adreno a2xx register database). Fable II fades its shadow-receiving variant of an object
-/// in with CONSTANT_COLOR / ONE_MINUS_CONSTANT_COLOR; with the constant left at 0 only the
-/// depth of near objects was drawn (a brazier's outline without its colour).
-const RB_BLEND_RED: u32 = 0x2105;
+fn is_multisampled(samples: u32) -> bool {
+    samples > 1
+}
+
+/// Coarse row buckets for non-MSAA EDRAM attachments; 576-row bands and 720p passes
+/// share the 768-row bucket (62.5% less VRAM than `TARGET_HEIGHT` without runtime resizing).
+const EDRAM_ROW_BUCKETS: [u32; 7] = [256, 384, 512, 768, 1024, 1536, TARGET_HEIGHT];
+
+fn edram_target_rows(rows: u32, samples: u32) -> u32 {
+    // Vulkan forbids `vkCmdCopyImage` on multisampled images (VUID-00136), so MSAA
+    // attachments allocate `TARGET_HEIGHT` up front instead of growing via copy.
+    if is_multisampled(samples) {
+        return TARGET_HEIGHT;
+    }
+    let rows = rows.clamp(1, TARGET_HEIGHT);
+    EDRAM_ROW_BUCKETS
+        .into_iter()
+        .find(|&bucket| bucket >= rows)
+        .unwrap_or(TARGET_HEIGHT)
+}
+
+fn wanted_target_rows(rows: u32, samples: u32) -> u32 {
+    if env_once!("FREY_FULL_EDRAM_TARGETS").is_some() {
+        TARGET_HEIGHT
+    } else {
+        edram_target_rows(rows, samples)
+    }
+}
+
+fn initial_depth_value() -> (f32, u32) {
+    env_once!("FREY_NEW_DEPTH_VALUE")
+        .and_then(|v| {
+            let (d, s) = v.split_once(',')?;
+            Some((d.parse::<f32>().ok()?, s.parse::<u32>().ok()?))
+        })
+        .unwrap_or((0.0, 0))
+}
+
+/// `rect` in an image `scale` times as wide and tall
+fn scaled_rect(rect: vk::Rect2D, scale: u32) -> vk::Rect2D {
+    vk::Rect2D {
+        offset: vk::Offset2D {
+            x: rect.offset.x * scale as i32,
+            y: rect.offset.y * scale as i32,
+        },
+        extent: vk::Extent2D {
+            width: rect.extent.width * scale,
+            height: rect.extent.height * scale,
+        },
+    }
+}
+
+fn rect_bottom(rect: vk::Rect2D) -> u32 {
+    (rect.offset.y.max(0) as u32)
+        .saturating_add(rect.extent.height)
+        .min(TARGET_HEIGHT)
+}
 
 /// Writes a ZPASS_DONE event's sample counters at `address`: four running counters of two
 /// little-endian words each (halves A and B, summed by the title). The order is the one

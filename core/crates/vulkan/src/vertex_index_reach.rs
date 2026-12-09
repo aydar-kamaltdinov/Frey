@@ -7,6 +7,10 @@
 //! index the draw's lowest and highest index bound the elements. A shader may compute the
 //! index instead: Fable II's particles fetch element `(index + C255.x) / trunc(C48.x)` (one
 //! element for the vertices of a sprite), Gears of War 3's quads `C252.x + index * C253.x`.
+//! Doom 3's skinned models fetch the matrices of bone `weight index × C255.x`, the index a
+//! normalized byte of the vertex itself: the draw's own vertices say which bones it reads
+//! ([`FieldRanges`]). The buffer of matrices is written between draws, one model's bones
+//! after another's, and a draw that took more than its own was copied again each time.
 //! With nothing known about such an index the draw needs the whole buffer, and a buffer the
 //! game rewrites between draws is then copied whole for every draw: Fable II drew 48 vertices
 //! of a 64 KiB particle ring some 280 times a frame, each time with its own 64 KiB copy.
@@ -44,7 +48,7 @@ const ELEMENT_LIMIT: f32 = 16_777_216.0;
 const RELATIVE_ERROR: f32 = 1.0 / 1_048_576.0;
 
 /// The opcodes `Definitions::scalar` reads: the instructions worth collecting for it
-pub(crate) const READ_OPCODES: [u16; 10] = [
+pub(crate) const READ_OPCODES: [u16; 12] = [
     op::COMPOSITE_EXTRACT,
     op::COMPOSITE_INSERT,
     op::COMPOSITE_CONSTRUCT,
@@ -55,6 +59,8 @@ pub(crate) const READ_OPCODES: [u16; 10] = [
     op::F_DIV,
     op::F_NEGATE,
     op::EXT_INST,
+    op::CONVERT_U_TO_F,
+    op::CONVERT_S_TO_F,
 ];
 
 /// A fetch index as the shader computes it
@@ -77,6 +83,67 @@ pub enum Expr {
     Truncate(Box<Expr>),
     /// The value kept between two literals
     Clamp(Box<Expr>, f32, f32),
+    /// A value of which only the two ends are known (an integer made a float)
+    Between(f32, f32),
+    /// A field of the vertex's own element of one of the draw's buffers
+    Fetched(FetchedField),
+}
+
+/// A field of a vertex buffer's element as a fetch with the vertex's own index decodes it
+/// (packed integer formats)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FetchedField {
+    /// The buffer's slot (`Translated::vertex_slots`)
+    pub slot: usize,
+    /// Words per element, and the field's word in the element
+    pub stride: u32,
+    pub word: u32,
+    /// The field's lowest bit in the word and its width
+    pub bit: u32,
+    pub bits: u32,
+    pub signed: bool,
+    /// Taken as the integer it is; else normalized (to -1..=1 signed, 0..=1 unsigned)
+    pub integer: bool,
+}
+
+impl FetchedField {
+    /// The float the fetch makes of the element's word `word` (the shader's own steps:
+    /// `Builder::vertex_fetch_batch`)
+    pub fn decoded(&self, word: u32) -> f32 {
+        let raw = if self.bits >= 32 {
+            word
+        } else {
+            (word >> self.bit) & ((1 << self.bits) - 1)
+        };
+        let value = if self.signed {
+            let unused = 32 - self.bits.min(32);
+            (((raw << unused) as i32) >> unused) as f32
+        } else {
+            raw as f32
+        };
+        if self.integer {
+            return value;
+        }
+        let range = if self.signed {
+            ((1u64 << (self.bits - 1)) - 1) as f32
+        } else {
+            ((1u64 << self.bits) - 1) as f32
+        };
+        (value * (1.0 / range)).clamp(-1.0, 1.0)
+    }
+
+    /// The lowest and highest value any element gives
+    fn range(&self) -> (f32, f32) {
+        let ends = match (self.signed, self.bits.min(32)) {
+            (false, 32) => (0, u32::MAX),
+            (false, bits) => (0, (1 << bits) - 1),
+            (true, bits) => (1 << (bits - 1), (1 << (bits - 1)) - 1),
+        };
+        (
+            self.decoded(ends.0 << self.bit.min(31)),
+            self.decoded(ends.1 << self.bit.min(31)),
+        )
+    }
 }
 
 /// Every value an expression takes: `low..=high`
@@ -131,11 +198,24 @@ impl Expr {
         highest: u32,
         constant: &dyn Fn(u32, u32) -> f32,
     ) -> Option<(u32, u32)> {
+        self.elements_with(lowest, highest, constant, &|_| None)
+    }
+
+    /// `elements`, with `fetched(field)` the lowest and highest value of a fetched field
+    /// over the draw's vertices where the caller knows them ([`FieldRanges`]); None: any
+    /// value of the field's format
+    pub fn elements_with(
+        &self,
+        lowest: u32,
+        highest: u32,
+        constant: &dyn Fn(u32, u32) -> f32,
+        fetched: &dyn Fn(&FetchedField) -> Option<(f32, f32)>,
+    ) -> Option<(u32, u32)> {
         if lowest > highest || highest as f32 > ELEMENT_LIMIT {
             return None;
         }
         let index = Interval::of(&[lowest as f32, highest as f32])?;
-        let reach = self.interval(index, constant)?;
+        let reach = self.interval(index, constant, fetched)?;
         if reach.high < 0.0 || reach.high > ELEMENT_LIMIT {
             return None;
         }
@@ -144,8 +224,32 @@ impl Expr {
         Some((first, last))
     }
 
-    fn interval(&self, index: Interval, constant: &dyn Fn(u32, u32) -> f32) -> Option<Interval> {
-        let of = |expr: &Expr| expr.interval(index, constant);
+    /// The fetched fields in it, each once
+    pub fn fields(&self, found: &mut Vec<FetchedField>) {
+        match self {
+            Expr::Fetched(field) => {
+                if !found.contains(field) {
+                    found.push(*field);
+                }
+            }
+            Expr::Add(a, b) | Expr::Subtract(a, b) | Expr::Multiply(a, b) | Expr::Divide(a, b) => {
+                a.fields(found);
+                b.fields(found);
+            }
+            Expr::Negate(a) | Expr::Floor(a) | Expr::Truncate(a) | Expr::Clamp(a, _, _) => {
+                a.fields(found);
+            }
+            Expr::Index | Expr::Constant { .. } | Expr::Literal(_) | Expr::Between(_, _) => {}
+        }
+    }
+
+    fn interval(
+        &self,
+        index: Interval,
+        constant: &dyn Fn(u32, u32) -> f32,
+        fetched: &dyn Fn(&FetchedField) -> Option<(f32, f32)>,
+    ) -> Option<Interval> {
+        let of = |expr: &Expr| expr.interval(index, constant, fetched);
         match self {
             Expr::Index => Some(index),
             &Expr::Constant { vector, component } => Interval::point(constant(vector, component)),
@@ -195,6 +299,12 @@ impl Expr {
                 let a = of(a)?;
                 Interval::of(&[a.low.trunc(), a.high.trunc()])
             }
+            &Expr::Between(low, high) => Interval::of(&[low, high]),
+            // The host decodes as the shader does; the GPU's own rounding is allowed for
+            Expr::Fetched(field) => {
+                let (low, high) = fetched(field).unwrap_or_else(|| field.range());
+                Interval::rounded(&[low, high], low.abs().max(high.abs()))
+            }
             &Expr::Clamp(ref a, low, high) => {
                 let a = of(a)?;
                 Interval::of(&[a.low.clamp(low, high), a.high.clamp(low, high)])
@@ -215,6 +325,7 @@ impl Expr {
 /// - `indices`: the draw's lowest and highest vertex index, None for a draw without any;
 /// - `patch`: patch and tessellated draws start with other values in R0, so nothing is left
 ///   out below.
+#[cfg(test)]
 pub(crate) fn slot_words(
     computed: Option<&ComputedFetch>,
     range_stride: u32,
@@ -223,12 +334,42 @@ pub(crate) fn slot_words(
     patch: bool,
     constant: &dyn Fn(u32, u32) -> f32,
 ) -> (u32, u32) {
+    slot_words_with(
+        computed,
+        range_stride,
+        per_vertex,
+        indices,
+        patch,
+        constant,
+        &|_| None,
+    )
+}
+
+/// `slot_words`, with the ranges of fetched fields the caller knows (`Expr::elements_with`)
+pub(crate) fn slot_words_with(
+    computed: Option<&ComputedFetch>,
+    range_stride: u32,
+    per_vertex: u32,
+    indices: Option<(u32, u32)>,
+    patch: bool,
+    constant: &dyn Fn(u32, u32) -> f32,
+    fetched: &dyn Fn(&FetchedField) -> Option<(f32, f32)>,
+) -> (u32, u32) {
     let Some((lowest, highest)) = indices else {
         return (0, 0);
     };
-    let bounded = computed
-        .filter(|_| !patch)
-        .and_then(|fetch| Some((fetch, fetch.index.elements(lowest, highest, constant)?)));
+    // The first and last element over all the slot's indices; None when one has no bound
+    let bounded = computed.filter(|_| !patch).and_then(|fetch| {
+        let mut reach: Option<(u32, u32)> = None;
+        for index in &fetch.indices {
+            let (first, last) = index.elements_with(lowest, highest, constant, fetched)?;
+            reach = Some(match reach {
+                Some((low, high)) => (low.min(first), high.max(last)),
+                None => (first, last),
+            });
+        }
+        Some((fetch, reach?))
+    });
     if let Some((fetch, (first, last))) = bounded {
         let start = first.saturating_mul(fetch.stride);
         let end = last
@@ -260,6 +401,87 @@ pub struct Definitions<'a> {
     pub index_register: Option<Id>,
     /// The GLSL.std.450 import's id
     pub glsl: Option<Id>,
+    /// Values that are a field fetched with the vertex's own index
+    pub fetched: FastMap<Id, FetchedField>,
+}
+
+/// Field ranges remembered before they are all dropped (one per skinned mesh and field)
+const FIELD_RANGES_KEPT: usize = 8192;
+
+/// The lowest and highest value of fetched fields over the vertices of draws, remembered
+/// while the vertices' memory is not written (meshes are drawn again every frame)
+#[derive(Default)]
+pub struct FieldRanges {
+    /// (buffer address, endian, field, lowest and highest index) → the memory's version
+    /// when read (`GpuBus::range_version`) and the range
+    known: FastMap<(u32, u32, FetchedField, u32, u32), (u32, (f32, f32))>,
+    /// Ranges read from memory, and those answered from `known`
+    pub read: u64,
+    pub remembered: u64,
+}
+
+impl FieldRanges {
+    /// The range of `field` over elements `lowest..=highest` of the buffer at `address`
+    /// (`total` words, read with `endian`); None when the buffer does not hold them
+    #[allow(clippy::too_many_arguments)]
+    pub fn range(
+        &mut self,
+        bus: &mut dyn frey_gpu::bus::GpuBus,
+        address: u32,
+        endian: u32,
+        total: u32,
+        field: FetchedField,
+        lowest: u32,
+        highest: u32,
+    ) -> Option<(f32, f32)> {
+        let first = lowest.checked_mul(field.stride)?.checked_add(field.word)?;
+        let last = highest.checked_mul(field.stride)?.checked_add(field.word)?;
+        if lowest > highest || last >= total {
+            return None;
+        }
+        let start = address.checked_add(first.checked_mul(4)?)?;
+        let bytes = (last - first + 1).checked_mul(4)?;
+        let key = (address, endian, field, lowest, highest);
+        let version = bus.range_version(start, bytes);
+        if let (Some(version), Some(&(at, range))) = (version, self.known.get(&key)) {
+            if at == version {
+                self.remembered += 1;
+                return Some(range);
+            }
+        }
+        // The version, then the watch, then the read: a store between the watch and a
+        // version read after it would be in the version kept and stop the watch for good
+        let version = bus.range_version(start, bytes);
+        bus.watch_as(frey_gpu::bus::Watched::Vertices, start, bytes);
+        let scan = |memory: &[u8]| {
+            let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
+            for element in memory.chunks(field.stride.max(1) as usize * 4) {
+                let mut word = [0u32];
+                crate::guest_data::copy_swapped_words(&element[..4], &mut word, endian);
+                let value = field.decoded(word[0]);
+                low = low.min(value);
+                high = high.max(value);
+            }
+            (low, high)
+        };
+        let (low, high) = match bus.read_physical_bytes(start, bytes as usize) {
+            Some(memory) => scan(memory),
+            // A bus that lends no memory (a replay) copies it out
+            None => {
+                let mut memory = vec![0u8; bytes as usize];
+                bus.read_bytes(start, &mut memory);
+                scan(&memory)
+            }
+        };
+        self.read += 1;
+        if let Some(version) = version {
+            if self.known.len() >= FIELD_RANGES_KEPT {
+                self.known.clear();
+            }
+            self.known.insert(key, (version, (low, high)));
+        }
+        Some((low, high))
+    }
 }
 
 impl Definitions<'_> {
@@ -275,6 +497,9 @@ impl Definitions<'_> {
         if let Some(&value) = self.literals.get(&id) {
             return Some(Expr::Literal(value));
         }
+        if let Some(&field) = self.fetched.get(&id) {
+            return Some(Expr::Fetched(field));
+        }
         let &(opcode, words) = self.instructions.get(&id)?;
         let operands = words.get(2..)?;
         let scalar = |at: usize, left: &mut u32| -> Option<Box<Expr>> {
@@ -289,6 +514,9 @@ impl Definitions<'_> {
             op::F_MUL => Expr::Multiply(scalar(0, left)?, scalar(1, left)?),
             op::F_DIV => Expr::Divide(scalar(0, left)?, scalar(1, left)?),
             op::F_NEGATE => Expr::Negate(scalar(0, left)?),
+            // An integer of 32 bits (what it was taken from is not read: a fetched word)
+            op::CONVERT_U_TO_F => Expr::Between(0.0, u32::MAX as f32),
+            op::CONVERT_S_TO_F => Expr::Between(i32::MIN as f32, i32::MAX as f32),
             op::EXT_INST if Some(*operands.first()?) == self.glsl => match *operands.get(1)? {
                 glsl::FLOOR => Expr::Floor(scalar(2, left)?),
                 glsl::TRUNC => Expr::Truncate(scalar(2, left)?),
@@ -584,7 +812,8 @@ mod tests {
         );
         // An expression the draw's constants leave unbounded (a division by 0)
         let fetch = ComputedFetch {
-            index: particle_index(),
+            indices: vec![particle_index()],
+            fields: Vec::new(),
             stride: 4,
             words: 4,
         };
@@ -618,7 +847,8 @@ mod tests {
         assert_eq!(slot_words(None, 3, 4, Some((10, 20)), true, &none), (0, 84));
         // A computed index: elements 0..=8 of 4 words, 6 read of the last
         let fetch = ComputedFetch {
-            index: particle_index(),
+            indices: vec![particle_index()],
+            fields: Vec::new(),
             stride: 4,
             words: 6,
         };
@@ -629,5 +859,107 @@ mod tests {
         );
         // A draw without indices reads nothing
         assert_eq!(slot_words(None, 3, 4, None, false, &none), (0, 0));
+    }
+
+    /// A normalized byte of the vertex times a constant (a bone index): the clamp of an
+    /// integer made a float bounds it, whatever the integer was
+    #[test]
+    fn an_index_from_a_fetched_normalized_value_is_bounded_by_its_clamp() {
+        let byte = Expr::Clamp(
+            boxed(Expr::Multiply(
+                boxed(Expr::Between(0.0, u32::MAX as f32)),
+                boxed(Expr::Literal(1.0 / 255.0)),
+            )),
+            -1.0,
+            1.0,
+        );
+        let index = Expr::Multiply(boxed(byte), boxed(constant(255)));
+        let scale = |vector: u32, _: u32| if vector == 255 { 255.0 } else { 0.0 };
+        // Elements 0..=255 and the margin, for any vertices
+        assert_eq!(index.elements(1000, 5000, &scale), Some((0, 256)));
+        let fetch = ComputedFetch {
+            indices: vec![index.clone(), index],
+            fields: Vec::new(),
+            stride: 12,
+            words: 12,
+        };
+        assert_eq!(
+            slot_words(
+                Some(&fetch),
+                0,
+                WHOLE_BUFFER,
+                Some((1000, 5000)),
+                false,
+                &scale
+            ),
+            (0, 256 * 12 + 12)
+        );
+    }
+
+    /// A slot fetched with several indices reads from the lowest of their elements to the
+    /// highest; one without a bound leaves the slot the whole buffer
+    #[test]
+    fn a_slot_with_several_indices_reads_all_their_elements() {
+        let shifted = |by: f32| Expr::Add(boxed(Expr::Index), boxed(Expr::Literal(by)));
+        let fetch = ComputedFetch {
+            indices: vec![shifted(10.0), shifted(100.0)],
+            fields: Vec::new(),
+            stride: 2,
+            words: 2,
+        };
+        assert_eq!(
+            slot_words(Some(&fetch), 0, WHOLE_BUFFER, Some((5, 6)), false, &none),
+            // Elements 15..=106, a margin of one each way and of the sum's rounding below
+            (13 * 2, 107 * 2 + 2)
+        );
+        let fetch = ComputedFetch {
+            indices: vec![
+                shifted(10.0),
+                Expr::Divide(boxed(Expr::Index), boxed(Expr::Literal(0.0))),
+            ],
+            fields: Vec::new(),
+            stride: 2,
+            words: 2,
+        };
+        assert_eq!(
+            slot_words(Some(&fetch), 0, WHOLE_BUFFER, Some((5, 6)), false, &none),
+            (0, u32::MAX)
+        );
+    }
+
+    /// A bone index read from the draw's own vertices bounds the bones the draw fetches;
+    /// without the vertices, the field's format does
+    #[test]
+    fn an_index_from_a_fetched_field_takes_the_range_of_the_vertices() {
+        let field = FetchedField {
+            slot: 0,
+            stride: 8,
+            word: 6,
+            bit: 8,
+            bits: 8,
+            signed: false,
+            integer: false,
+        };
+        assert_eq!(field.decoded(0x0000_FF00), 1.0);
+        assert_eq!(field.decoded(0xFFFF_00FF), 0.0);
+        assert_eq!(field.range(), (0.0, 1.0));
+        let signed = FetchedField {
+            signed: true,
+            integer: true,
+            ..field
+        };
+        assert_eq!(signed.decoded(0x0000_8000), -128.0);
+        assert_eq!(signed.range(), (-128.0, 127.0));
+        let index = Expr::Multiply(boxed(Expr::Fetched(field)), boxed(constant(255)));
+        let scale = |vector: u32, _: u32| if vector == 255 { 255.0 } else { 0.0 };
+        assert_eq!(index.elements(0, 100, &scale), Some((0, 256)));
+        // Bones 10..=20 in the vertices
+        let known = |asked: &FetchedField| {
+            (asked == &field).then_some((field.decoded(10 << 8), field.decoded(20 << 8)))
+        };
+        assert_eq!(index.elements_with(0, 100, &scale, &known), Some((8, 21)));
+        let mut fields = Vec::new();
+        Expr::Add(boxed(index.clone()), boxed(index)).fields(&mut fields);
+        assert_eq!(fields, vec![field]);
     }
 }

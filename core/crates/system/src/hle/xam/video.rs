@@ -77,3 +77,8 @@ pub fn xam_get_active_dash_app_info(call: &mut Call) -> Result<Outcome, Failure>
     }
     Ok(Outcome::Return(0))
 }
+
+/// XamGetLanguage() -> the console's language, as XGetLanguage
+pub fn xam_get_language(call: &mut Call) -> Result<Outcome, Failure> {
+    x_get_language(call)
+}

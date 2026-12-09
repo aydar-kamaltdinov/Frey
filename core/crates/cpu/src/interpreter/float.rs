@@ -18,7 +18,7 @@ use crate::memory::Memory;
 use crate::state::cr;
 
 /// FPSCR fields (IBM bit numbers of the 32-bit register)
-mod fpscr {
+pub(crate) mod fpscr {
     /// FPCC: FL, FG, FE, FU (bits 16-19)
     pub const FPCC_SHIFT: u32 = 12;
     pub const FPCC_MASK: u32 = 0xF << FPCC_SHIFT;

@@ -52,6 +52,9 @@ pub struct GuestThread {
     pub suspend_count: u32,
     pub priority: i32,
     pub affinity: u32,
+    /// KeSetDisableBoostThread's flag: kept for the title to read back (no priority boosts
+    /// are applied here, so it changes nothing else)
+    pub disable_boost: bool,
     /// When (FILETIME) and where (the waiting call's return address) the current wait began
     pub waiting_since: Option<(u64, u32, u32)>,
     /// A spinning thread (yields without work) is passed over until then (FILETIME) while
@@ -75,6 +78,12 @@ pub struct GuestThread {
     /// Its registers are out on a host thread running guest code (`System::run_parallel`):
     /// not picked by another until they come back
     pub running: bool,
+    /// The result of a wait it began on a worker, satisfied while its registers were still out
+    /// (`Scheduler::wake_held`): the object was taken then, as the console takes it when it is
+    /// signalled; `take_satisfied_wait` gives it to the registers once they are back. Checked
+    /// only later, a signal undone meanwhile was lost (Far Cry 3 sets its audio thread's quit
+    /// event, then clears it with a store: the thread slept on into a freed object)
+    pub satisfied_wait: Option<u32>,
 }
 
 /// How one quantum of a thread on a worker ended (`GuestThread::recent_ends`)
@@ -216,6 +225,19 @@ pub const SPIN_WINDOW: usize = 8;
 const SPIN_DISTINCT_ENDS: usize = 2;
 
 impl GuestThread {
+    /// Its registers are back from a worker: a wait satisfied while they were out
+    /// (`satisfied_wait`) ends with its result in r3
+    pub fn take_satisfied_wait(&mut self) {
+        let Some(result) = self.satisfied_wait.take() else {
+            return;
+        };
+        if matches!(self.status, ThreadStatus::Waiting(_)) {
+            self.state.gpr[3] = result as u64;
+            self.status = ThreadStatus::Ready;
+            self.waiting_since = None;
+        }
+    }
+
     /// Notes where a full quantum ended; true when the last `SPIN_WINDOW` full quanta ended at
     /// no more than `SPIN_DISTINCT_ENDS` addresses.
     pub fn note_quantum_end(&mut self, pc: u32) -> bool {
@@ -432,9 +454,14 @@ impl Scheduler {
                 continue;
             };
             // Its registers are out on a worker that has not given them back since the wait
-            // began (`System::run_parallel`): a result written now would be lost under them;
-            // the next check after they are back satisfies the wait
+            // began (`System::run_parallel`): a result written now would be lost under them.
+            // The wait is satisfied now all the same and its result kept for them
+            // (`satisfied_wait`)
             if thread.running {
+                if thread.satisfied_wait.is_none() {
+                    thread.satisfied_wait =
+                        evaluate_marking(memory, wait, thread.block.kthread, now, &contended)?;
+                }
                 continue;
             }
             let deadline = wait.deadline;

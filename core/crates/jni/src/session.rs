@@ -154,6 +154,43 @@ fn load(path: &Path) -> Result<(Xex, Option<Arc<dyn Volume>>), String> {
     Ok((Xex::read(storage.as_ref()).map_err(error)?, None))
 }
 
+/// Everything a loaded executable needs before it runs in the app: the live view, the Vulkan
+/// renderer (or its recording) and the GPU thread; the renderer's device name
+fn prepare(system: &mut System) -> Result<String, String> {
+    // The live view on the device's loopback (reach it with adb forward); a busy port only
+    // leaves it off
+    let _ = system.start_live(frey_system::live::DEFAULT_PORT, "");
+    let renderer = frey_vulkan::renderer::VulkanRenderer::new()?;
+    let name = renderer.device_name().to_string();
+    system
+        .kernel
+        .graphics
+        .attach_renderer(match recording_spec() {
+            Some((path, when, frames)) => {
+                let after = match when {
+                    When::Seconds(seconds) => Duration::from_secs_f64(seconds),
+                    _ => Duration::ZERO,
+                };
+                let recorder = frey_gpu::replay::RecordingRenderer::new(
+                    Box::new(renderer),
+                    &path,
+                    after,
+                    frames,
+                );
+                Box::new(match when {
+                    When::File(trigger) => recorder.when_file(&trigger),
+                    When::Frames(frame) => recorder.after_frames(frame),
+                    When::Seconds(_) => recorder,
+                })
+            }
+            None => Box::new(renderer),
+        });
+    if frey_system::gpu_thread::wanted() {
+        system.start_gpu_thread();
+    }
+    Ok(name)
+}
+
 impl Session {
     /// Loads the dump at `path` (folder, disc image, package or a bare XEX) with the Vulkan
     /// renderer.
@@ -171,37 +208,7 @@ impl Session {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .host = true;
-        // The live view on the device's loopback (reach it with adb forward); a busy port only
-        // leaves it off
-        let _ = system.start_live(frey_system::live::DEFAULT_PORT, "");
-        let renderer = frey_vulkan::renderer::VulkanRenderer::new()?;
-        let name = renderer.device_name().to_string();
-        system
-            .kernel
-            .graphics
-            .attach_renderer(match recording_spec() {
-                Some((path, when, frames)) => {
-                    let after = match when {
-                        When::Seconds(seconds) => Duration::from_secs_f64(seconds),
-                        _ => Duration::ZERO,
-                    };
-                    let recorder = frey_gpu::replay::RecordingRenderer::new(
-                        Box::new(renderer),
-                        &path,
-                        after,
-                        frames,
-                    );
-                    Box::new(match when {
-                        When::File(trigger) => recorder.when_file(&trigger),
-                        When::Frames(frame) => recorder.after_frames(frame),
-                        When::Seconds(_) => recorder,
-                    })
-                }
-                None => Box::new(renderer),
-            });
-        if frey_system::gpu_thread::wanted() {
-            system.start_gpu_thread();
-        }
+        let name = prepare(&mut system)?;
         #[cfg(target_os = "android")]
         let sound = crate::sound::Sound::start(system.kernel.audio.output.clone());
         let controls: Arc<Mutex<Controls>> = Arc::default();
@@ -254,6 +261,49 @@ impl Session {
         self.presented.clone()
     }
 
+    /// A title that starts another executable in its place (XamLoaderLaunchTitle, Far Cry 4's
+    /// installer starting the game): the new one is loaded from the same disc with the launch
+    /// data and the packages the title made, and keeps the app's sign-in exchange, sound
+    /// output and controller. False when the title asked for none; a load failure stops the
+    /// session with its reason
+    fn relaunch(&mut self) -> Option<bool> {
+        let launch = match self.system.take_launch()? {
+            Ok(launch) => launch,
+            Err(error) => {
+                self.stop = Some(format!("launch: {error}"));
+                return Some(false);
+            }
+        };
+        eprintln!("frey: the title starts {:?} in its place", launch.path);
+        let signin = self.system.kernel.profiles.signin.clone();
+        let output = self.system.kernel.audio.output.clone();
+        // The old executable's renderer and GPU thread go before the new ones start
+        self.system.release_graphics();
+        let mut system = match System::load_launch(launch) {
+            Ok(system) => system,
+            Err(error) => {
+                self.stop = Some(format!("launch: load: {error:?}"));
+                return Some(false);
+            }
+        };
+        system.kernel.profiles.signin = signin;
+        system.kernel.audio.output = output;
+        match prepare(&mut system) {
+            Ok(name) => self.renderer = name,
+            Err(error) => {
+                self.stop = Some(format!("launch: renderer: {error}"));
+                return Some(false);
+            }
+        }
+        system.controls = Some(self.controls.clone());
+        self.system = system;
+        self.native_swaps_seen = 0;
+        self.cpu_frame_shown = 0;
+        self.native_swap_observations = 0;
+        self.cpu_frames_queued = 0;
+        Some(true)
+    }
+
     /// Runs for about `time`; false once the game has stopped.
     pub fn run(&mut self, time: Duration) -> bool {
         if self.stop.is_some() {
@@ -281,8 +331,12 @@ impl Session {
             self.show_new_frame();
             self.presented
                 .store(self.system.kernel.graphics.frames(), Ordering::Relaxed);
+            if matches!(stop, Stop::TitleStopped { .. }) && self.relaunch() == Some(true) {
+                continue;
+            }
             if !matches!(stop, Stop::StepLimit) {
-                self.stop = Some(format!("{stop:?}"));
+                // A failed relaunch has already given its reason
+                self.stop.get_or_insert_with(|| format!("{stop:?}"));
                 break;
             }
         }
@@ -653,6 +707,12 @@ impl Session {
         let seconds = |counter: &std::sync::atomic::AtomicU64| {
             counter.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9
         };
+        let sixty_four_bit = frey_cpu::jit::interpreted_in_64_bit_mode();
+        if sixty_four_bit > 0 {
+            lines.push(format!(
+                "warning: jit: {sixty_four_bit} instructions interpreted in 64-bit mode (blocks are translated for 32-bit code)"
+            ));
+        }
         lines.push(format!(
             "workers: guest code {:.1} s, kernel lock held {:.1} s, waited for {:.1} s, idle {:.1} s",
             seconds(&workers.guest),

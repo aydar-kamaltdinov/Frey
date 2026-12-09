@@ -269,7 +269,7 @@ impl Presenter {
             ) else {
                 return false;
             };
-            let _ = device.device.queue_wait_idle(device.queue);
+            let _ = device.device.queue_wait_idle(device.queue.lock().handle);
             if old != vk::SwapchainKHR::null() {
                 self.swapchains.destroy_swapchain(old, None);
             }
@@ -372,7 +372,10 @@ impl Presenter {
             .as_mut()
             .and_then(|trace| trace.request(self.present_id, frame, submission));
         // SAFETY: an image acquired from our swapchain, its blit submitted with the semaphore
-        let result = unsafe { self.swapchains.queue_present(device.queue, &info) };
+        let result = unsafe {
+            self.swapchains
+                .queue_present(device.queue.lock().handle, &info)
+        };
         if let (Some(trace), Some(request)) = (&mut self.trace, request) {
             trace.result(request, result);
         }
@@ -425,7 +428,7 @@ impl Presenter {
         }
         // SAFETY: after the queue is idle nothing uses them
         unsafe {
-            let _ = device.device.queue_wait_idle(device.queue);
+            let _ = device.device.queue_wait_idle(device.queue.lock().handle);
             for semaphore in self.rendered.drain(..).chain(self.spare.drain(..)) {
                 device.device.destroy_semaphore(semaphore, None);
             }

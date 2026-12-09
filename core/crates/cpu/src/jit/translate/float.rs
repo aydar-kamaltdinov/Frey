@@ -8,8 +8,13 @@
 //! FPRF bits. A NaN operand gives the first NaN in frA, frB, frC order, quieted; ARM orders
 //! NaNs otherwise (signaling first, an FMADD's addend first), so the result is overridden
 //! from the lowest-priority operand up. Record forms stay with the interpreter.
+//!
+//! The host rounds to nearest: an instruction whose result depends on FPSCR[RN] checks it
+//! first and, in any other mode, goes to the interpreter's handler, which rounds as RN says
+//! (Far Cry 3 runs whole threads rounding toward zero).
 
-use super::{arm64, host, Emitter};
+use super::{arm64, host, Emitter, Slow};
+use crate::interpreter::float::fpscr::RN_MASK;
 use crate::isa::fields::{crfd, ra, rb, rc, rt};
 use crate::state::ThreadState;
 use arm64::{cond, fp, Reg};
@@ -60,7 +65,60 @@ fn arithmetic(mnemonic: &str) -> Option<(Arithmetic, bool)> {
     })
 }
 
+/// Whether the instruction's result depends on the rounding mode FPSCR[RN]: arithmetic,
+/// square roots, rounding to single, conversions from integers and fctid (the `z` forms
+/// truncate whatever the mode)
+fn rounds_by_mode(mnemonic: &str) -> bool {
+    arithmetic(mnemonic).is_some()
+        || matches!(
+            mnemonic,
+            "fnmadd"
+                | "fnmadds"
+                | "fnmsub"
+                | "fnmsubs"
+                | "fsqrt"
+                | "fsqrts"
+                | "frsp"
+                | "fcfid"
+                | "fctid"
+        )
+}
+
 impl Emitter<'_> {
+    /// Translates a scalar floating-point instruction (not record forms); false when it is not
+    /// one translated natively. One that rounds by FPSCR[RN] runs natively while RN rounds to
+    /// nearest and through the interpreter's `handler` otherwise.
+    pub(super) fn scalar_float(
+        &mut self,
+        handler: u64,
+        mnemonic: &str,
+        word: u32,
+        pc: u32,
+        index: usize,
+    ) -> bool {
+        if !rounds_by_mode(mnemonic) || self.in_stub {
+            return self.scalar_float_natively(mnemonic, word);
+        }
+        use host::*;
+        let entry = self.slow_entry();
+        let join = self.asm.label();
+        self.emit(arm64::ldr_w(A, STATE, fpscr()));
+        self.emit(arm64::ubfx(false, A, A, 0, RN_MASK.count_ones()));
+        self.asm.compare_zero_to(A, false, true, entry);
+        let native = self.scalar_float_natively(mnemonic, word);
+        debug_assert!(native, "{mnemonic} rounds by mode but is not translated");
+        self.bind_join(join);
+        self.slow.push(Slow::Handler {
+            entry,
+            join,
+            handler,
+            word,
+            pc,
+            index,
+        });
+        true
+    }
+
     /// RESULT = `operand` quieted when it is a NaN (clobbers A, B; preserves `operand`).
     fn float_nan_override(&mut self, operand: Reg) {
         use host::*;
@@ -98,9 +156,9 @@ impl Emitter<'_> {
         self.emit(arm64::fcvt_single_to_double(RESULT, RESULT));
     }
 
-    /// Translates a scalar floating-point instruction natively (not record forms); false when
-    /// it is not one of those.
-    pub(super) fn scalar_float(&mut self, mnemonic: &str, word: u32) -> bool {
+    /// Translates a scalar floating-point instruction natively, rounding to nearest (not record
+    /// forms); false when it is not one of those.
+    fn scalar_float_natively(&mut self, mnemonic: &str, word: u32) -> bool {
         use host::*;
         if let Some((operation, single)) = arithmetic(mnemonic) {
             match operation {
@@ -243,9 +301,9 @@ impl Emitter<'_> {
             }
             "fctid" | "fctidz" => {
                 // Saturated; NaN gives the most negative doubleword (the host's conversion
-                // gives 0). fctid rounds by FPSCR[RN]: translated code only runs with RN
-                // round to nearest (`interpreted_mode`), ties to even as FCVTNS. Forza Horizon
-                // 2 converts 2.3 million values a second this way
+                // gives 0). fctid rounds by FPSCR[RN]: this path runs with RN round to nearest
+                // (`scalar_float`), ties to even as FCVTNS. Forza Horizon 2 converts 2.3
+                // million values a second this way
                 let b = self.src_fpr(rb(word), FIRST);
                 self.emit(if mnemonic == "fctid" {
                     arm64::fcvtns_doubleword(A, b)

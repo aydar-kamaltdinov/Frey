@@ -97,6 +97,11 @@ impl XmaContext {
 #[derive(Default)]
 pub struct AudioOutput {
     samples: std::sync::Mutex<std::collections::VecDeque<i16>>,
+    /// The frame period being mixed from the render clients (`mix_frame`)
+    mixer: std::sync::Mutex<FrameMixer>,
+    /// Render clients registered (XAudioRegisterRenderDriverClient), each sending one frame
+    /// a period
+    clients: std::sync::atomic::AtomicUsize,
     wanted: std::sync::atomic::AtomicBool,
     counters: OutputCounters,
 }
@@ -138,6 +143,21 @@ pub struct AudioOutputStats {
     pub queued_sum: u64,
     pub queued_least: u64,
     pub requests: u64,
+}
+
+/// Interleaved stereo samples in one render frame (256 a channel)
+pub const FRAME_STEREO_SAMPLES: usize = 512;
+
+/// One period's frames of the render clients, summed: the console mixes what every client
+/// sends. Far Cry 3 keeps three clients at once; queued one after another their frames
+/// played two to three times too fast, as a hiss. Every client's period starts on the same
+/// grid (`xaudio::wait_for_frame`), so a client's next frame begins the next period
+#[derive(Default)]
+struct FrameMixer {
+    /// The period's interleaved stereo sum (FRAME_STEREO_SAMPLES once a frame came)
+    sum: Vec<f32>,
+    /// The clients (driver handles) whose frame is in `sum`
+    contributed: Vec<u32>,
 }
 
 /// Samples kept at most (both channels): 200 ms; older ones are dropped, so a stalled host
@@ -192,6 +212,40 @@ impl AudioOutput {
         self.counters
             .fast_frames_submitted
             .swap(0, Ordering::Relaxed)
+    }
+
+    /// The number of registered render clients (`mix_frame` waits for each one's frame)
+    pub fn set_clients(&self, clients: usize) {
+        self.clients.store(clients, Ordering::Relaxed);
+    }
+
+    /// Guest side: render client `driver`'s frame (stereo, -1..1). The period's mix goes out
+    /// once every registered client has sent its frame, or when one sends its next period's
+    /// first (a client that skips a period adds silence to it)
+    pub fn mix_frame(&self, driver: u32, frame: &[f32; FRAME_STEREO_SAMPLES]) {
+        let mut mixer = self.mixer.lock().unwrap_or_else(|p| p.into_inner());
+        if mixer.contributed.contains(&driver) {
+            self.flush_mix(&mut mixer);
+        }
+        mixer.sum.resize(FRAME_STEREO_SAMPLES, 0.0);
+        for (sum, sample) in mixer.sum.iter_mut().zip(frame) {
+            *sum += sample;
+        }
+        mixer.contributed.push(driver);
+        if mixer.contributed.len() >= self.clients.load(Ordering::Relaxed) {
+            self.flush_mix(&mut mixer);
+        }
+    }
+
+    fn flush_mix(&self, mixer: &mut FrameMixer) {
+        let pcm = |value: f32| (value.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+        let mut stereo = [0i16; FRAME_STEREO_SAMPLES];
+        for (out, sum) in stereo.iter_mut().zip(&mixer.sum) {
+            *out = pcm(*sum);
+        }
+        mixer.sum.fill(0.0);
+        mixer.contributed.clear();
+        self.push_slice(&stereo);
     }
 
     /// Guest side: interleaved stereo samples from an already-mixed slice (zero heap alloc).
@@ -385,13 +439,19 @@ mod output_tests {
     }
 }
 
+/// The XMA contexts (`Audio::contexts`)
+pub type XmaContexts = std::sync::Arc<std::sync::Mutex<crate::address_map::AddressMap<XmaContext>>>;
+
 #[derive(Default)]
 pub struct Audio {
     /// Mixed frames the title submits, for the host's output stream
     pub output: std::sync::Arc<AudioOutput>,
-    pub contexts: crate::address_map::AddressMap<XmaContext>,
-    /// Render driver clients: driver handle → index of their system thread
-    pub render_clients: HashMap<u32, usize>,
+    /// XMA contexts by guest address, under a lock of their own: only the XMA calls use them,
+    /// and workers answer the frequent ones without the kernel's lock (`fast_calls`)
+    pub contexts: XmaContexts,
+    /// Render driver clients: driver handle → its client block (callback and context, kept in
+    /// r31 of its system thread)
+    pub render_clients: HashMap<u32, u32>,
     /// Per render client (its client block): when its next frame is due (FILETIME)
     pub frame_deadlines: crate::address_map::AddressMap<u64>,
     /// Audio frames the render clients were called back for
@@ -404,4 +464,29 @@ pub struct Audio {
     pub frames_late: u64,
     pub latest_frame_ticks: u64,
     pub schedule_restarts: u64,
+}
+
+#[cfg(test)]
+mod mixer_tests {
+    use super::*;
+
+    #[test]
+    fn frames_of_several_clients_are_summed_into_one_period() {
+        let output = AudioOutput::default();
+        output.set_wanted(true);
+        output.set_clients(2);
+        let quarter = [0.25f32; FRAME_STEREO_SAMPLES];
+        output.mix_frame(1, &quarter);
+        assert_eq!(output.stats().produced, 0, "waits for the second client");
+        output.mix_frame(2, &quarter);
+        assert_eq!(output.stats().produced, FRAME_STEREO_SAMPLES as u64);
+        // A client sending its next period's frame closes the open one alone
+        output.mix_frame(1, &quarter);
+        output.mix_frame(1, &quarter);
+        assert_eq!(output.stats().produced, 2 * FRAME_STEREO_SAMPLES as u64);
+        let mut out = [0i16; 2 * FRAME_STEREO_SAMPLES];
+        output.pull(&mut out);
+        assert_eq!(out[0], (0.5 * i16::MAX as f32) as i16);
+        assert_eq!(out[FRAME_STEREO_SAMPLES], (0.25 * i16::MAX as f32) as i16);
+    }
 }

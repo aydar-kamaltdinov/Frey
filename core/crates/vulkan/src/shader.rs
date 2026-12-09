@@ -45,9 +45,12 @@ use interface::StageInterface;
 use optimize::{remove_unused, BlockValues, Instruction};
 
 mod dot4;
+mod inspect;
 mod interface;
 mod optimize;
 mod predicate_runs;
+
+pub(crate) use inspect::inspect_interface;
 #[cfg(test)]
 mod predication_tests;
 #[cfg(test)]
@@ -237,6 +240,56 @@ const PREDICATE_RESTORE: u32 = 34;
 /// PRED_SETE_PUSHv .. PRED_SETGTE_PUSHv
 const PREDICATE_PUSH_FIRST: u32 = 20;
 const PREDICATE_PUSH_LAST: u32 = 23;
+/// KILLEv .. KILLNEv
+const VECTOR_KILL_FIRST: u32 = 24;
+const VECTOR_KILL_LAST: u32 = 27;
+/// KILLEs .. KILLONEs
+const SCALAR_KILL_FIRST: u32 = 35;
+const SCALAR_KILL_LAST: u32 = 39;
+/// ADDs, MULs, MAXs, MINs, SUBs: the scalar operations of two operands (src3's z and w)
+const SCALAR_ADD: u32 = 0;
+const SCALAR_MULTIPLY: u32 = 2;
+const SCALAR_MAX: u32 = 5;
+const SCALAR_MIN: u32 = 6;
+const SCALAR_SUBTRACT: u32 = 25;
+/// SETGTs: 1.0 when the operand is greater than 0.0
+const SCALAR_SET_GREATER: u32 = 8;
+/// MUL_PREV2s: not translated
+const SCALAR_MULTIPLY_PREVIOUS_TWICE: u32 = 4;
+/// SQRT_IEEE: the last of the scalar operations numbered from 0 the translator handles
+const SCALAR_SQUARE_ROOT: u32 = 40;
+/// SIN: SIN, COS and RETAIN_PREV follow
+const SCALAR_SINE: u32 = 48;
+
+/// Whether `scalar_operation` translates scalar `opcode` (the constant operations, 42-47, are
+/// translated apart: `CONSTANT_SCALAR_FIRST`). Kept next to that match: inspection asks this
+pub(super) fn scalar_operation_translated(opcode: u32) -> bool {
+    opcode != SCALAR_MULTIPLY_PREVIOUS_TWICE
+        && (opcode <= SCALAR_SQUARE_ROOT || (SCALAR_SINE..=RETAIN_PREVIOUS).contains(&opcode))
+}
+
+/// Whether `vector_operation` translates vector `opcode`: all up to the kills
+pub(super) fn vector_operation_translated(opcode: u32) -> bool {
+    opcode <= VECTOR_KILL_LAST
+}
+
+/// Whether scalar `opcode` reads two channels of its source (z and w) rather than w alone
+pub(super) fn scalar_reads_two_channels(opcode: u32) -> bool {
+    matches!(
+        opcode,
+        SCALAR_ADD | SCALAR_MULTIPLY | SCALAR_MAX | SCALAR_MIN | SCALAR_SUBTRACT
+    )
+}
+
+/// Whether vector `opcode` is a kill (it acts with no channel written)
+pub(super) fn is_vector_kill(opcode: u32) -> bool {
+    (VECTOR_KILL_FIRST..=VECTOR_KILL_LAST).contains(&opcode)
+}
+
+/// Whether scalar `opcode` is a kill
+pub(super) fn is_scalar_kill(opcode: u32) -> bool {
+    (SCALAR_KILL_FIRST..=SCALAR_KILL_LAST).contains(&opcode)
+}
 /// Relative constant addressing (ALU bit 61): bit 63 makes the instruction's first constant
 /// operand c[index + a0], bit 62 its second. Derived from NFS MW's pixel shaders (ps
 /// 120d0132): after `MOVAs R1.z`, `ADD C7.x, C254.z` sets 61 and 63 (C7 is a table, C254
@@ -327,6 +380,72 @@ pub struct Translated {
     pub notes: Vec<&'static str>,
 }
 
+impl Translated {
+    /// The first field of what the renderer binds and reports for a shader (all but its
+    /// SPIR-V) in which `self` and `other` differ, by name; None when they agree. Notes count:
+    /// the GPU thread reports the inspected ones, so a translation approximating more would
+    /// otherwise go unreported
+    pub fn interface_difference(&self, other: &Translated) -> Option<&'static str> {
+        let fields = [
+            ("vertex slots", self.vertex_slots == other.vertex_slots),
+            ("vertex words", self.vertex_words == other.vertex_words),
+            (
+                "vertex strides",
+                self.vertex_strides == other.vertex_strides,
+            ),
+            (
+                "vertex range strides",
+                self.vertex_range_strides == other.vertex_range_strides,
+            ),
+            (
+                "vertex computed",
+                self.vertex_computed == other.vertex_computed,
+            ),
+            (
+                "position fetch",
+                self.position_fetch == other.position_fetch,
+            ),
+            (
+                "position format",
+                self.position_format == other.position_format,
+            ),
+            (
+                "position signed",
+                self.position_signed == other.position_signed,
+            ),
+            (
+                "position index computed",
+                self.position_index_computed == other.position_index_computed,
+            ),
+            ("textures", self.textures == other.textures),
+            (
+                "texture bindings",
+                self.texture_bindings == other.texture_bindings,
+            ),
+            ("texture mask", self.texture_mask == other.texture_mask),
+            ("interpolants", self.interpolants == other.interpolants),
+            ("colors", self.colors == other.colors),
+            ("constants", self.constants == other.constants),
+            (
+                "constants used",
+                self.constants_used == other.constants_used,
+            ),
+            ("constant runs", self.constant_runs == other.constant_runs),
+            ("memexport", self.memexport == other.memexport),
+            (
+                "memexport records",
+                self.memexport_records == other.memexport_records,
+            ),
+            ("tessellated", self.tessellated == other.tessellated),
+            ("notes", self.notes == other.notes),
+        ];
+        fields
+            .into_iter()
+            .find(|&(_, same)| !same)
+            .map(|(name, _)| name)
+    }
+}
+
 /// `Translated::vertex_words` of a slot read at indices the shader computed
 pub const WHOLE_BUFFER: u32 = u32::MAX;
 
@@ -343,7 +462,10 @@ struct FetchIndex {
 /// (`Translated::vertex_computed`)
 #[derive(Clone, Debug, PartialEq)]
 pub struct ComputedFetch {
-    pub index: crate::vertex_index_reach::Expr,
+    /// The index of every fetch of the slot, each once
+    pub indices: Vec<crate::vertex_index_reach::Expr>,
+    /// The fetched fields the indices are made from, each once (`Expr::fields`)
+    pub fields: Vec<crate::vertex_index_reach::FetchedField>,
     /// Words per element, and words of an element any fetch of the slot reads
     pub stride: u32,
     pub words: u32,
@@ -458,38 +580,103 @@ pub(crate) const MAX_UNROLLED_ITERATIONS: u32 = 64;
 /// Loops with at least this many iterations (or >= 2 iterations with a large body of
 /// >= SPIRV_LOOP_MIN_BODY instructions) are emitted as real SPIR-V OpLoopMerge loops
 /// instead of unrolled, shrinking cold-start SPIR-V size and driver compile time.
-const SPIRV_LOOP_MIN_ITERATIONS: u32 = 4;
-const SPIRV_LOOP_MIN_BODY: u64 = 16;
+const SPIRV_LOOP_MIN_ITERATIONS: u32 = 3;
+const SPIRV_LOOP_MIN_BODY: u64 = 8;
 
-/// Whether clauses `start..end` can be emitted as a structured SPIR-V OpLoopMerge loop.
-fn loop_can_use_spirv(cfs: &[Cf], slots: &[Slot], start: usize, end: usize) -> bool {
-    for clause in &cfs[start..end] {
+#[derive(Clone, Copy)]
+enum LoopAl {
+    Static(i32),
+    Dynamic {
+        counter: Id,
+        start: i32,
+        step: i32,
+        count: u32,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum DestTarget {
+    Fixed(u32),
+    Relative {
+        base: u32,
+        counter: Id,
+        start: i32,
+        step: i32,
+        count: u32,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ScalarOperands {
+    Inactive,
+    Folded(f32),
+    ConstantOp,
+    ClearPredicate,
+    Channels { z: Id, w: Id },
+}
+
+/// Whether `LOOP_START..LOOP_END` at `loop_index..=close` can be emitted as a structured
+/// SPIR-V `OpLoopMerge` loop (including intra-body forward `CondJmp`s and early-exit breaks).
+fn loop_can_use_spirv(
+    cfs: &[Cf],
+    slots: &[Slot],
+    loop_index: usize,
+    close: usize,
+    traced: bool,
+) -> bool {
+    for (i, cf) in cfs.iter().enumerate() {
+        if !(loop_index..=close).contains(&i) && cf.opcode() == CfOpcode::CondJmp {
+            let target = cf.jump_address() as usize;
+            if (loop_index + 1..=close).contains(&target) {
+                return false;
+            }
+        }
+    }
+    for j in (loop_index + 1)..close {
+        let clause = cfs[j];
         let opcode = clause.opcode();
-        if opcode == CfOpcode::CondJmp || opcode.is_end() {
+        if opcode.is_end() {
             return false;
         }
-        if matches!(
-            opcode,
+        match opcode {
+            CfOpcode::Nop
+            | CfOpcode::Alloc
+            | CfOpcode::MarkVsFetchDone
+            | CfOpcode::LoopStart
+            | CfOpcode::LoopEnd => {}
+            CfOpcode::CondJmp => {
+                if (clause.jump_address() as usize) <= j {
+                    return false;
+                }
+            }
             CfOpcode::Exec
-                | CfOpcode::CondExec
-                | CfOpcode::CondPredExec
-                | CfOpcode::CondExecPredClean
-        ) {
-            let mut sequence = clause.exec_sequence();
-            for i in 0..clause.exec_count() {
-                let address = (clause.exec_address() + i) as usize;
-                if sequence & 1 == 0 {
-                    if let Some(&slot) = slots.get(address) {
-                        let alu = Alu(slot);
-                        if !alu.export()
-                            && (alu.vector_dest_relative() || alu.scalar_dest_relative())
-                        {
-                            return false;
+            | CfOpcode::CondExec
+            | CfOpcode::CondPredExec
+            | CfOpcode::CondExecPredClean => {
+                let mut sequence = clause.exec_sequence();
+                for i in 0..clause.exec_count() {
+                    let address = (clause.exec_address() + i) as usize;
+                    if sequence & 1 == 0 {
+                        if let Some(&slot) = slots.get(address) {
+                            let alu = Alu(slot);
+                            if alu.export()
+                                && (EXPORT_DATA_FIRST..EXPORT_DATA_FIRST + MEMEXPORT_DATA)
+                                    .contains(&alu.vector_dest())
+                            {
+                                return false;
+                            }
+                            if traced
+                                && !alu.export()
+                                && (alu.vector_dest_relative() || alu.scalar_dest_relative())
+                            {
+                                return false;
+                            }
                         }
                     }
+                    sequence >>= 2;
                 }
-                sequence >>= 2;
             }
+            _ => return false,
         }
     }
     true
@@ -629,29 +816,72 @@ fn emit_clauses(
     control: &ControlConstants,
 ) -> Result<(), String> {
     let mut index = start;
-    let combine_predicates = builder.stage == Stage::Vertex
-        && builder.trace.is_none()
-        && !builder.jumps
-        && builder.active.is_none()
-        && builder.loop_depth == 0
-        && cfs[start..end]
-            .iter()
-            .any(|cf| cf.opcode() == CfOpcode::CondPredExec);
+    let combine_predicates =
+        builder.stage == Stage::Vertex && builder.trace.is_none() && builder.active.is_none();
     let mut next_region = if combine_predicates { start } else { end };
     while index < end {
-        if index >= next_region {
-            let (examined, emitted) = predicate_runs::emit(builder, &cfs[index..end], slots)?;
-            next_region = index + examined;
-            if emitted {
-                index = next_region;
-                continue;
-            }
-        }
         // A jump back to this clause from a later one (inside this range) closes a loop
         if let Some(back) = backward_jump_to(cfs, index, end) {
             emit_jump_loop(builder, cfs, slots, index, back, control)?;
             index = back + 1;
             continue;
+        }
+        if builder.jumps {
+            if let SkipKnown::Exactly(skip) = builder.skip_known {
+                if cfs[index].opcode() != CfOpcode::LoopStart && skip > index as i32 {
+                    index += 1;
+                    continue;
+                }
+            }
+        }
+        if combine_predicates
+            && builder.jumps
+            && !predicate_branches()
+            && builder.needs_runtime_skip_check(index)
+        {
+            let mut span_end = index;
+            let mut has_exec = false;
+            while span_end < end {
+                if span_end > index
+                    && (builder.is_jump_target(span_end)
+                        || backward_jump_to(cfs, span_end, end).is_some())
+                {
+                    break;
+                }
+                match cfs[span_end].opcode() {
+                    CfOpcode::Nop | CfOpcode::Alloc | CfOpcode::MarkVsFetchDone => {
+                        span_end += 1;
+                    }
+                    CfOpcode::Exec
+                    | CfOpcode::CondExec
+                    | CfOpcode::CondPredExec
+                    | CfOpcode::CondExecPredClean => {
+                        has_exec = true;
+                        span_end += 1;
+                    }
+                    _ => break,
+                }
+            }
+            if has_exec {
+                let condition = builder.skip_condition(index);
+                let saved_skip_known = builder.skip_known;
+                builder.branch_merging(condition, |b| {
+                    b.skip_known = SkipKnown::AtMost(index as i32);
+                    emit_clauses(b, cfs, slots, index, span_end, control)
+                })?;
+                builder.skip_known = saved_skip_known;
+                index = span_end;
+                continue;
+            }
+        }
+        if combine_predicates && !builder.needs_runtime_skip_check(index) && index >= next_region {
+            let (examined, emitted) =
+                predicate_runs::emit(builder, cfs, index, end, slots, control)?;
+            next_region = index + examined;
+            if emitted {
+                index = next_region;
+                continue;
+            }
         }
         let clause = cfs[index];
         let opcode = clause.opcode();
@@ -685,11 +915,7 @@ fn emit_clauses(
                             .get(address)
                             .ok_or_else(|| format!("instruction {address} past the end"))?;
                         let is_fetch = (sequence >> (2 * i)) & 1 != 0;
-                        if batch_vertex
-                            && !is_fetch
-                            && !Alu(slot).vector_clamp()
-                            && i + 1 < clause.exec_count()
-                        {
+                        if batch_vertex && !is_fetch && i + 1 < clause.exec_count() {
                             let end = (clause.exec_address() + clause.exec_count()) as usize;
                             if let Some(remaining) = slots.get(address..end) {
                                 let sequence = sequence >> (2 * i);
@@ -834,10 +1060,18 @@ fn emit_clauses(
                 if count > MAX_UNROLLED_ITERATIONS {
                     return Err(format!("loop of {count} iterations"));
                 }
+                if builder.jumps {
+                    if let SkipKnown::Exactly(skip) = builder.skip_known {
+                        if skip > close as i32 {
+                            index = close + 1;
+                            continue;
+                        }
+                    }
+                }
                 let body_size = unrolled_size(cfs, index + 1, close, control);
                 if (count >= SPIRV_LOOP_MIN_ITERATIONS
                     || (count >= 2 && body_size >= SPIRV_LOOP_MIN_BODY))
-                    && loop_can_use_spirv(cfs, slots, index + 1, close)
+                    && loop_can_use_spirv(cfs, slots, index, close, builder.trace.is_some())
                 {
                     if u64::from(builder.emitted_instructions) + body_size
                         > u64::from(MAX_EMITTED_INSTRUCTIONS)
@@ -846,6 +1080,21 @@ fn emit_clauses(
                             "unrolled loops past {MAX_EMITTED_INSTRUCTIONS} instructions"
                         ));
                     }
+                    let outer_skip_known = builder.skip_known;
+                    let outer_max = match outer_skip_known {
+                        SkipKnown::Exactly(s) | SkipKnown::AtMost(s) => s,
+                    };
+                    let needs_outer_skip = builder.needs_runtime_skip_check(index);
+                    let mut has_inner_jumps = false;
+                    let mut max_inner_target = 0i32;
+                    for j in (index + 1)..close {
+                        if cfs[j].opcode() == CfOpcode::CondJmp {
+                            has_inner_jumps = true;
+                            max_inner_target = max_inner_target.max(cfs[j].jump_address() as i32);
+                        }
+                    }
+                    let vertex_skip_exit =
+                        builder.stage == Stage::Vertex && builder.active.is_none();
                     if builder.loop_depth == 0 {
                         builder.flush_registers_to_array();
                         builder.written_in_loop = 0;
@@ -853,6 +1102,7 @@ fn emit_clauses(
                     builder.loop_depth += 1;
                     let counter = builder.m.id();
                     builder.loop_counters.push(counter);
+                    let (loop_start, loop_step) = control.loop_start_step(clause.loop_id());
                     let zero = builder.m.int_constant(0);
                     let one = builder.m.int_constant(1);
                     let limit = builder.m.int_constant(count as i32);
@@ -867,16 +1117,63 @@ fn emit_clauses(
                     builder.code(op::BRANCH, &[header]);
                     builder.label(header);
                     let current = builder.compute(op::LOAD, int, &[counter]);
-                    let keep_going = builder.compute(op::S_LESS_THAN, boolean, &[current, limit]);
+                    let mut keep_going =
+                        builder.compute(op::S_LESS_THAN, boolean, &[current, limit]);
+                    if builder.jumps
+                        && vertex_skip_exit
+                        && (needs_outer_skip || max_inner_target > close as i32)
+                    {
+                        let skip_cur = builder.load_skip();
+                        let close_const = builder.m.int_constant(close as i32);
+                        let active_in_loop = builder.compute(
+                            op::S_LESS_THAN_EQUAL,
+                            boolean,
+                            &[skip_cur, close_const],
+                        );
+                        keep_going = builder.compute(
+                            op::LOGICAL_AND,
+                            boolean,
+                            &[keep_going, active_in_loop],
+                        );
+                    }
                     builder.code(
                         op::LOOP_MERGE,
                         &[merge, cont, value::LOOP_CONTROL_DONT_UNROLL],
                     );
                     builder.code(op::BRANCH_CONDITIONAL, &[keep_going, body_label, merge]);
                     builder.label(body_label);
-                    emit_clauses(builder, cfs, slots, index + 1, close, control)?;
+                    if builder.jumps {
+                        builder.skip_known = if vertex_skip_exit {
+                            SkipKnown::AtMost(index as i32)
+                        } else if needs_outer_skip || has_inner_jumps {
+                            SkipKnown::AtMost(outer_max.max(max_inner_target))
+                        } else {
+                            outer_skip_known
+                        };
+                    }
+                    builder.loop_al.push(LoopAl::Dynamic {
+                        counter,
+                        start: loop_start,
+                        step: loop_step,
+                        count,
+                    });
+                    let body_res = emit_clauses(builder, cfs, slots, index + 1, close, control);
+                    builder.loop_al.pop();
+                    body_res?;
                     builder.code(op::BRANCH, &[cont]);
                     builder.label(cont);
+                    if builder.jumps && has_inner_jumps {
+                        let skip_cur = builder.load_skip();
+                        let close_const = builder.m.int_constant(close as i32);
+                        let in_loop = builder.compute(
+                            op::S_LESS_THAN_EQUAL,
+                            boolean,
+                            &[skip_cur, close_const],
+                        );
+                        let next_skip =
+                            builder.compute(op::SELECT, int, &[in_loop, zero, skip_cur]);
+                        builder.store_skip(next_skip);
+                    }
                     let current = builder.compute(op::LOAD, int, &[counter]);
                     let next = builder.compute(op::I_ADD, int, &[current, one]);
                     builder.code(op::STORE, &[counter, next]);
@@ -885,6 +1182,20 @@ fn emit_clauses(
                     builder.loop_depth -= 1;
                     if builder.loop_depth == 0 {
                         builder.reload_written_registers();
+                    }
+                    if builder.jumps {
+                        let post_max = if max_inner_target > close as i32 {
+                            outer_max.max(max_inner_target)
+                        } else {
+                            outer_max
+                        };
+                        builder.skip_known = if !has_inner_jumps
+                            && matches!(outer_skip_known, SkipKnown::Exactly(_))
+                        {
+                            outer_skip_known
+                        } else {
+                            SkipKnown::AtMost(post_max)
+                        };
                     }
                     index = close + 1;
                     continue;
@@ -899,12 +1210,17 @@ fn emit_clauses(
                     ));
                 }
                 let (start, step) = control.loop_start_step(clause.loop_id());
-                let outer = builder.loop_index;
+                builder.loop_al.push(LoopAl::Static(start));
                 for iteration in 0..count as i32 {
-                    builder.loop_index = start + iteration * step;
-                    emit_clauses(builder, cfs, slots, index + 1, close, control)?;
+                    if let Some(slot) = builder.loop_al.last_mut() {
+                        *slot = LoopAl::Static(start + iteration * step);
+                    }
+                    if let Err(err) = emit_clauses(builder, cfs, slots, index + 1, close, control) {
+                        builder.loop_al.pop();
+                        return Err(err);
+                    }
                 }
-                builder.loop_index = outer;
+                builder.loop_al.pop();
                 index = close + 1;
                 continue;
             }
@@ -1062,8 +1378,8 @@ struct Builder {
     texture_lod: Id,
     /// The predicate register (PRED_SET*, predicated instructions and clauses)
     predicate: Id,
-    /// The loop index aL of the iteration being emitted (loops are unrolled)
-    loop_index: i32,
+    /// Active loop-index (`aL`) stack for unrolled and structured SPIR-V loops
+    loop_al: Vec<LoopAl>,
     /// Instructions emitted so far, unrolled copies included (`MAX_EMITTED_INSTRUCTIONS`)
     emitted_instructions: u32,
     /// `Translated::notes`
@@ -1152,6 +1468,9 @@ struct Builder {
     /// stride), for slots read at computed indices too
     vertex_element_words: Vec<u32>,
     fetch_indices: Vec<FetchIndex>,
+    /// Values that are a field fetched with the vertex's own index
+    /// (`vertex_index_reach::Definitions::fetched`)
+    fetched_fields: frey_gpu::fast_hash::FastMap<Id, crate::vertex_index_reach::FetchedField>,
     position_fetch: Option<(usize, u32)>,
     position_format: u32,
     position_signed: bool,
@@ -1166,16 +1485,19 @@ struct Builder {
     main: Id,
     /// Code of `main` after its variables (SPIR-V wants these first): (opcode, operands)
     body: Vec<Instruction>,
-    /// Registers as SSA values: their current value (None: still the prologue's, `initial`).
-    /// No loads and stores of a register array in the body: the large vertex shaders were
-    /// two thirds array accesses, which the driver compiles slowly (first-launch stalls)
-    regs: Vec<Option<Id>>,
-    /// The prologue's value of each register, loaded once in `entry` when first read
-    initial: Vec<Option<Id>>,
+    /// Per-channel scalar SSA values of the 64 guest registers (`None`: still `initial_channels`).
+    /// Keeping channels scalar avoids `vec4` shuffle/insert/extract churn and dead-lane math.
+    regs: [[Option<Id>; 4]; REGISTERS as usize],
+    /// The prologue's `vec4` value of each register, loaded once in `entry` when first read
+    initial: [Option<Id>; REGISTERS as usize],
+    /// Per-channel scalar values extracted from `initial` once in `entry` when first read
+    initial_channels: [[Option<Id>; 4]; REGISTERS as usize],
     /// Active lane-mask condition factors currently nested in `when_active`
     active_factors: Vec<Id>,
     /// Cached SSA ids of static uniform buffer vectors loaded once in `entry`
     loaded_constants: Vec<Option<Id>>,
+    /// Cached scalar channel SSA ids extracted once in `entry` from `loaded_constants`
+    loaded_constant_channels: Vec<[Option<Id>; 4]>,
     /// Instructions after the prologue, before the body: initial register and constant loads
     entry: Vec<Instruction>,
     /// The function's first block, and the block being emitted (phis name their predecessors)
@@ -1199,6 +1521,8 @@ struct Builder {
     texture_lod_val: Id,
     /// Entry-hoisted `(in_cache, base)` per vertex slot
     slot_bases: [Option<(Id, Id)>; VERTEX_SLOTS],
+    /// Result IDs requiring a deduplicated `NoContraction` decoration if kept by DCE
+    no_contraction: frey_gpu::fast_hash::FastSet<Id>,
 }
 
 impl Builder {
@@ -1292,7 +1616,7 @@ impl Builder {
             sampler_bindings_full: false,
             sampler_lod_bias_limit: None,
             texture_uniforms: [None; TEXTURE_CONSTANTS as usize],
-            loop_index: 0,
+            loop_al: Vec::new(),
             emitted_instructions: 0,
             notes: Vec::new(),
             memexport_address: 0,
@@ -1306,6 +1630,7 @@ impl Builder {
             vertex_range_strides: Vec::new(),
             vertex_element_words: Vec::new(),
             fetch_indices: Vec::new(),
+            fetched_fields: Default::default(),
             position_fetch: None,
             position_format: 0,
             position_signed: false,
@@ -1317,10 +1642,12 @@ impl Builder {
             constants_used: [0; 4],
             main,
             body: Vec::new(),
-            regs: vec![None; REGISTERS as usize],
-            initial: vec![None; REGISTERS as usize],
+            regs: [[None; 4]; REGISTERS as usize],
+            initial: [None; REGISTERS as usize],
+            initial_channels: [[None; 4]; REGISTERS as usize],
             active_factors: Vec::new(),
             loaded_constants: vec![None; uniform_vectors as usize],
+            loaded_constant_channels: vec![[None; 4]; uniform_vectors as usize],
             entry: Vec::new(),
             entry_label,
             block: entry_label,
@@ -1334,6 +1661,7 @@ impl Builder {
             skip_val,
             texture_lod_val,
             slot_bases: [None; VERTEX_SLOTS],
+            no_contraction: frey_gpu::fast_hash::FastSet::default(),
         };
         builder.patch = control.patch;
         builder.capture_position = control.capture_position && stage == Stage::Vertex;
@@ -1381,7 +1709,7 @@ impl Builder {
         body: impl FnOnce(&mut Self) -> Result<(), String>,
     ) -> Result<(), String> {
         let header = self.block;
-        let before = self.regs.clone();
+        let before = self.regs;
         let before_pred = self.predicate_val;
         let before_prev = self.previous_val;
         let before_addr = self.address_val;
@@ -1398,19 +1726,29 @@ impl Builder {
         let then_end = self.block;
         self.code(op::BRANCH, &[merge]);
         self.label(merge);
-        let vec4 = self.vec4;
-        for index in 0..self.regs.len() {
-            let (old, new) = (before[index], self.regs[index]);
-            if old == new || (old.is_none() && new == self.initial[index]) {
-                continue;
+        let float = self.float;
+        for index in 0..REGISTERS as usize {
+            for channel in 0..4 {
+                let (old, new) = (before[index][channel], self.regs[index][channel]);
+                if old == new
+                    || (old.is_none()
+                        && new.is_some()
+                        && new == self.initial_channels[index][channel])
+                {
+                    continue;
+                }
+                let Some(new) = new else { continue };
+                let old = match old {
+                    Some(old) => old,
+                    None => self.initial_channel(index as u32, channel as u32),
+                };
+                if old == new {
+                    self.regs[index][channel] = Some(old);
+                    continue;
+                }
+                let phi = self.compute(op::PHI, float, &[new, then_end, old, header]);
+                self.regs[index][channel] = Some(phi);
             }
-            let Some(new) = new else { continue };
-            let old = match old {
-                Some(old) => old,
-                None => self.initial_register(index as u32),
-            };
-            let phi = self.compute(op::PHI, vec4, &[new, then_end, old, header]);
-            self.regs[index] = Some(phi);
         }
         if self.loop_depth == 0 {
             let (boolean, float, int) = (self.boolean, self.float, self.int);
@@ -1831,22 +2169,93 @@ impl Builder {
         self.compute(op::ACCESS_CHAIN, pointer, &[registers, index])
     }
 
+    fn register_channel_pointer(&mut self, index: u32, channel: u32) -> Id {
+        let pointer = self.m.pointer(value::STORAGE_FUNCTION, self.float);
+        let index = self.m.int_constant(index as i32);
+        let channel = self.m.int_constant(channel as i32);
+        let registers = self.registers;
+        self.compute(op::ACCESS_CHAIN, pointer, &[registers, index, channel])
+    }
+
+    fn ssa_registers(&self) -> bool {
+        !register_array() && self.loop_depth == 0
+    }
+
+    fn clamped_relative_register_index(
+        &mut self,
+        base: u32,
+        counter: Id,
+        start: i32,
+        step: i32,
+    ) -> Id {
+        let int = self.int;
+        let offset = base as i32 + start;
+        let sum = if step == 0 {
+            self.m.int_constant(offset)
+        } else {
+            let iter = self.compute(op::LOAD, int, &[counter]);
+            let scaled = if step == 1 {
+                iter
+            } else {
+                let step_const = self.m.int_constant(step);
+                self.compute(op::I_MUL, int, &[iter, step_const])
+            };
+            if offset == 0 {
+                scaled
+            } else {
+                let offset_const = self.m.int_constant(offset);
+                self.compute(op::I_ADD, int, &[scaled, offset_const])
+            }
+        };
+        let (low, high) = (
+            self.m.int_constant(0),
+            self.m.int_constant(REGISTERS as i32 - 1),
+        );
+        self.glsl(int, glsl::S_CLAMP, &[sum, low, high])
+    }
+
+    fn relative_register_pointer(&mut self, base: u32, counter: Id, start: i32, step: i32) -> Id {
+        let clamped = self.clamped_relative_register_index(base, counter, start, step);
+        let pointer = self.m.pointer(value::STORAGE_FUNCTION, self.vec4);
+        let registers = self.registers;
+        self.compute(op::ACCESS_CHAIN, pointer, &[registers, clamped])
+    }
+
+    fn load_register_channel(&mut self, index: u32, channel: u32) -> Id {
+        if !self.ssa_registers() {
+            let pointer = self.register_channel_pointer(index, channel);
+            let float = self.float;
+            return self.compute(op::LOAD, float, &[pointer]);
+        }
+        match self.regs[index as usize][channel as usize] {
+            Some(value) => value,
+            None => self.initial_channel(index, channel),
+        }
+    }
+
     fn load_register(&mut self, index: u32) -> Id {
-        if register_array() || self.loop_depth > 0 {
+        if !self.ssa_registers() {
             let pointer = self.register_pointer(index);
             let vec4 = self.vec4;
             return self.compute(op::LOAD, vec4, &[pointer]);
         }
-        match self.regs[index as usize] {
-            Some(value) => value,
-            None => self.initial_register(index),
+        if self.regs[index as usize].iter().all(Option::is_none) {
+            return self.initial_register(index);
         }
+        let channels = [0, 1, 2, 3].map(|c| self.load_register_channel(index, c));
+        let vec4 = self.vec4;
+        let vector = self.compute(op::COMPOSITE_CONSTRUCT, vec4, &channels);
+        for (c, &val) in channels.iter().enumerate() {
+            self.block_values.components.insert((vector, c as u32), val);
+        }
+        vector
     }
 
     /// Materializes SSA register values into `self.registers` before entering a SPIR-V loop.
     fn flush_registers_to_array(&mut self) {
-        for index in 0..self.regs.len() {
-            if let Some(value) = self.regs[index] {
+        for index in 0..REGISTERS as usize {
+            if self.regs[index].iter().any(Option::is_some) {
+                let value = self.load_register(index as u32);
                 let pointer = self.register_pointer(index as u32);
                 self.code(op::STORE, &[pointer, value]);
             }
@@ -1867,7 +2276,10 @@ impl Builder {
                 let pointer = self.register_pointer(index);
                 let vec4 = self.vec4;
                 let value = self.compute(op::LOAD, vec4, &[pointer]);
-                self.regs[index as usize] = Some(value);
+                for channel in 0..4 {
+                    self.regs[index as usize][channel as usize] =
+                        Some(self.component(value, channel));
+                }
             }
         }
         let (boolean, float, int) = (self.boolean, self.float, self.int);
@@ -1896,6 +2308,25 @@ impl Builder {
                     || (self.param_gen != 0 && index == (self.param_gen & 0xFF) - 1)
             }
         }
+    }
+
+    /// Per-channel prologue scalar value of register `index`, extracted once in `entry`.
+    fn initial_channel(&mut self, index: u32, channel: u32) -> Id {
+        if let Some(value) = self.initial_channels[index as usize][channel as usize] {
+            return value;
+        }
+        let value = if !self.prologue_initializes(index) {
+            self.fconst(0.0)
+        } else {
+            let vector = self.initial_register(index);
+            let body = std::mem::replace(&mut self.body, std::mem::take(&mut self.entry));
+            let float = self.float;
+            let extracted = self.compute(op::COMPOSITE_EXTRACT, float, &[vector, channel]);
+            self.entry = std::mem::replace(&mut self.body, body);
+            extracted
+        };
+        self.initial_channels[index as usize][channel as usize] = Some(value);
+        value
     }
 
     /// The prologue's value of register `index`, loaded in `entry` (dominates the body)
@@ -1938,6 +2369,29 @@ impl Builder {
         self.entry = std::mem::replace(&mut self.body, body);
         if let Some(slot) = self.loaded_constants.get_mut(uniform_index as usize) {
             *slot = Some(value);
+        }
+        value
+    }
+
+    /// Extracts component `channel` of read-only uniform vector `uniform_index` once in `entry`.
+    fn load_uniform_channel(&mut self, uniform_index: u32, channel: u32) -> Id {
+        if let Some(Some(id)) = self
+            .loaded_constant_channels
+            .get(uniform_index as usize)
+            .map(|ch| ch[channel as usize])
+        {
+            return id;
+        }
+        let vector = self.load_uniform_cached(uniform_index);
+        let body = std::mem::replace(&mut self.body, std::mem::take(&mut self.entry));
+        let float = self.float;
+        let value = self.compute(op::COMPOSITE_EXTRACT, float, &[vector, channel]);
+        self.entry = std::mem::replace(&mut self.body, body);
+        if let Some(slots) = self
+            .loaded_constant_channels
+            .get_mut(uniform_index as usize)
+        {
+            slots[channel as usize] = Some(value);
         }
         value
     }
@@ -2061,31 +2515,81 @@ impl Builder {
         value
     }
 
+    fn load_constant_channel(&mut self, index: u32, relative: bool, channel: u32) -> Id {
+        if !relative {
+            let base = if self.stage == Stage::Pixel {
+                PIXEL_STAGE_FIRST
+            } else {
+                0
+            };
+            self.constants_read = self.constants_read.max(index + 1);
+            if index < STAGE_CONSTANTS {
+                self.constants_used[index as usize / 64] |= 1 << (index % 64);
+            }
+            return self.load_uniform_channel(index + base, channel);
+        }
+        let vector = self.load_constant_at(index, true);
+        self.component(vector, channel)
+    }
+
+    fn source_is_relative(&self, alu: Alu, number: u32) -> bool {
+        alu.relative_address() && {
+            // The constant's place among the instruction's constant operands
+            let earlier = (1..number).filter(|&n| !alu.source(n).temporary).count();
+            match earlier {
+                0 => alu.0.bit(RELATIVE_FIRST_CONSTANT),
+                1 => alu.0.bit(RELATIVE_SECOND_CONSTANT),
+                // A third constant is read by a scalar op that writes nothing
+                // (RETAIN_PREV after a two-constant vector op): no bit for it
+                _ => false,
+            }
+        }
+    }
+
+    fn source_unmodified_channel(
+        &mut self,
+        alu: Alu,
+        number: u32,
+        channel: u32,
+    ) -> (Id, AluSource) {
+        let source = alu.source(number);
+        let ch = source.channels()[channel as usize];
+        let value = if source.temporary {
+            self.load_register_channel(source.index, ch)
+        } else {
+            let relative = self.source_is_relative(alu, number);
+            self.load_constant_channel(source.index, relative, ch)
+        };
+        (value, source)
+    }
+
     fn source_raw(&mut self, alu: Alu, number: u32) -> (Id, AluSource) {
         let source = alu.source(number);
         let raw = if source.temporary {
             self.load_register(source.index)
         } else {
-            let relative = alu.relative_address() && {
-                // The constant's place among the instruction's constant operands
-                let earlier = (1..number).filter(|&n| !alu.source(n).temporary).count();
-                match earlier {
-                    0 => alu.0.bit(RELATIVE_FIRST_CONSTANT),
-                    1 => alu.0.bit(RELATIVE_SECOND_CONSTANT),
-                    // A third constant is read by a scalar op that writes nothing
-                    // (RETAIN_PREV after a two-constant vector op): no bit for it
-                    _ => false,
-                }
-            };
+            let relative = self.source_is_relative(alu, number);
             self.load_constant_at(source.index, relative)
         };
         (raw, source)
     }
 
     fn source(&mut self, alu: Alu, number: u32) -> Result<Id, String> {
-        let (raw, source) = self.source_raw(alu, number);
-        let mut value = self.shuffle(raw, source.channels());
+        let source = alu.source(number);
         let vec4 = self.vec4;
+        let mut value = if source.temporary && self.ssa_registers() {
+            if self.regs[source.index as usize].iter().all(Option::is_none) {
+                let raw = self.initial_register(source.index);
+                self.shuffle(raw, source.channels())
+            } else {
+                let channels =
+                    [0, 1, 2, 3].map(|c| self.source_unmodified_channel(alu, number, c).0);
+                self.compute(op::COMPOSITE_CONSTRUCT, vec4, &channels)
+            }
+        } else {
+            let (raw, _) = self.source_raw(alu, number);
+            self.shuffle(raw, source.channels())
+        };
         if source.absolute {
             value = self.glsl(vec4, glsl::F_ABS, &[value]);
         }
@@ -2097,9 +2601,7 @@ impl Builder {
 
     /// Reads a single swizzled channel of ALU operand `number`, avoiding 4-wide shuffles.
     fn source_channel(&mut self, alu: Alu, number: u32, channel: u32) -> Id {
-        let (raw, source) = self.source_raw(alu, number);
-        let ch = source.channels()[channel as usize];
-        let mut value = self.component(raw, ch);
+        let (mut value, source) = self.source_unmodified_channel(alu, number, channel);
         let float = self.float;
         if source.absolute {
             value = self.glsl(float, glsl::F_ABS, &[value]);
@@ -2112,10 +2614,16 @@ impl Builder {
 
     /// Reads the first 3 swizzled channels of ALU operand `number` as a `vec3` (for DOT3).
     fn source_vec3(&mut self, alu: Alu, number: u32) -> Id {
-        let (raw, source) = self.source_raw(alu, number);
-        let ch = source.channels();
+        let source = alu.source(number);
         let vec3 = self.m.vector(self.float, 3);
-        let mut value = self.compute(op::VECTOR_SHUFFLE, vec3, &[raw, raw, ch[0], ch[1], ch[2]]);
+        let mut value = if source.temporary && self.ssa_registers() {
+            let parts = [0, 1, 2].map(|c| self.source_unmodified_channel(alu, number, c).0);
+            self.compute(op::COMPOSITE_CONSTRUCT, vec3, &parts)
+        } else {
+            let (raw, _) = self.source_raw(alu, number);
+            let ch = source.channels();
+            self.compute(op::VECTOR_SHUFFLE, vec3, &[raw, raw, ch[0], ch[1], ch[2]])
+        };
         if source.absolute {
             value = self.glsl(vec3, glsl::F_ABS, &[value]);
         }
@@ -2125,8 +2633,23 @@ impl Builder {
         value
     }
 
-    /// Writes scalar `value` (float) into the channels of `mask` of a register or export,
-    /// using scalar select + `OpCompositeInsert` for single-channel SSA register writes.
+    /// Writes a single scalar `value` (float) into `channel` of register `index` in SSA mode.
+    fn write_channel(&mut self, index: u32, channel: u32, value: Id) {
+        if index == 0 && channel == 0 {
+            self.index_written = true;
+        }
+        let float = self.float;
+        let val = match self.active {
+            Some(active) => {
+                let old = self.load_register_channel(index, channel);
+                self.select(float, active, value, old)
+            }
+            None => value,
+        };
+        self.regs[index as usize][channel as usize] = Some(val);
+    }
+
+    /// Writes scalar `value` (float) into the channels of `mask` of a register or export.
     fn write_scalar(
         &mut self,
         index: u32,
@@ -2137,37 +2660,77 @@ impl Builder {
         if mask == 0 {
             return Ok(());
         }
-        if !export && !register_array() && self.loop_depth == 0 && mask.count_ones() == 1 {
-            let channel = mask.trailing_zeros();
-            if index == 0 && channel == 0 {
+        if !export && self.ssa_registers() {
+            for channel in 0..4 {
+                if mask & (1 << channel) != 0 {
+                    self.write_channel(index, channel, value);
+                }
+            }
+            return Ok(());
+        }
+        if !export && mask.count_ones() == 1 {
+            if index == 0 && mask & 1 != 0 {
                 self.index_written = true;
             }
-            let vec4 = self.vec4;
-            let float = self.float;
-            let old = self.load_register(index);
-            let val = match self.active {
-                Some(active) => {
-                    let old_ch = self.component(old, channel);
-                    self.select(float, active, value, old_ch)
-                }
-                None => value,
-            };
-            let inserted = self.compute(op::COMPOSITE_INSERT, vec4, &[val, old, channel]);
-            self.block_values
-                .components
-                .insert((inserted, channel), val);
-            for c in 0..4 {
-                if c != channel {
-                    if let Some(&prev) = self.block_values.components.get(&(old, c)) {
-                        self.block_values.components.insert((inserted, c), prev);
-                    }
-                }
+            if self.loop_depth > 0 && index < REGISTERS {
+                self.written_in_loop |= 1u64 << index;
             }
-            self.regs[index as usize] = Some(inserted);
+            let target = self.register_channel_pointer(index, mask.trailing_zeros());
+            let float = self.float;
+            self.store(target, float, value);
             return Ok(());
         }
         let splat = self.splat(value);
         self.write(index, mask, export, splat)
+    }
+
+    fn record_relative_write(&mut self, base: u32, start: i32, step: i32, count: u32, mask: u32) {
+        for it in 0..count as i32 {
+            let reg = base as i32 + start + it * step;
+            if (0..REGISTERS as i32).contains(&reg) {
+                self.written_in_loop |= 1u64 << (reg as u32);
+                if reg == 0 && mask & 1 != 0 {
+                    self.index_written = true;
+                }
+            }
+        }
+    }
+
+    fn write_scalar_target(
+        &mut self,
+        dest: DestTarget,
+        mask: u32,
+        export: bool,
+        value: Id,
+    ) -> Result<(), String> {
+        match dest {
+            DestTarget::Fixed(index) => self.write_scalar(index, mask, export, value),
+            DestTarget::Relative {
+                base,
+                counter,
+                start,
+                step,
+                count,
+            } => {
+                if mask == 0 {
+                    return Ok(());
+                }
+                self.record_relative_write(base, start, step, count, mask);
+                if mask.count_ones() == 1 {
+                    let channel = self.m.int_constant(mask.trailing_zeros() as i32);
+                    let clamped = self.clamped_relative_register_index(base, counter, start, step);
+                    let pointer = self.m.pointer(value::STORAGE_FUNCTION, self.float);
+                    let registers = self.registers;
+                    let target =
+                        self.compute(op::ACCESS_CHAIN, pointer, &[registers, clamped, channel]);
+                    let float = self.float;
+                    self.store(target, float, value);
+                    return Ok(());
+                }
+                let splat = self.splat(value);
+                self.write_target(dest, mask, false, splat)
+            }
+        }
     }
 
     /// Writes `value` (vec4) to the channels of `mask` of a register or export.
@@ -2181,25 +2744,13 @@ impl Builder {
         if export && (EXPORT_ADDRESS..EXPORT_DATA_FIRST + MEMEXPORT_DATA).contains(&index) {
             return self.memory_export(index, mask, value);
         }
-        if !export && !register_array() && self.loop_depth == 0 {
-            if mask == 0xF && self.active.is_none() {
-                self.regs[index as usize] = Some(value);
-                return Ok(());
+        if !export && self.ssa_registers() {
+            for channel in 0..4 {
+                if mask & (1 << channel) != 0 {
+                    let ch_val = self.component(value, channel);
+                    self.write_channel(index, channel, ch_val);
+                }
             }
-            let vec4 = self.vec4;
-            let old = self.load_register(index);
-            let merged = if mask == 0xF {
-                value
-            } else {
-                let mut operands = vec![old, value];
-                operands.extend((0..4).map(|i| if mask & (1 << i) != 0 { 4 + i } else { i }));
-                self.compute(op::VECTOR_SHUFFLE, vec4, &operands)
-            };
-            let result = match self.active {
-                Some(active) => self.select(vec4, active, merged, old),
-                None => merged,
-            };
-            self.regs[index as usize] = Some(result);
             return Ok(());
         }
         if !export && self.loop_depth > 0 && index < REGISTERS {
@@ -2210,6 +2761,38 @@ impl Builder {
         } else {
             self.register_pointer(index)
         };
+        self.store_masked_vec4(target, mask, value);
+        Ok(())
+    }
+
+    fn write_target(
+        &mut self,
+        dest: DestTarget,
+        mask: u32,
+        export: bool,
+        value: Id,
+    ) -> Result<(), String> {
+        match dest {
+            DestTarget::Fixed(index) => self.write(index, mask, export, value),
+            DestTarget::Relative {
+                base,
+                counter,
+                start,
+                step,
+                count,
+            } => {
+                if mask == 0 {
+                    return Ok(());
+                }
+                self.record_relative_write(base, start, step, count, mask);
+                let target = self.relative_register_pointer(base, counter, start, step);
+                self.store_masked_vec4(target, mask, value);
+                Ok(())
+            }
+        }
+    }
+
+    fn store_masked_vec4(&mut self, target: Id, mask: u32, value: Id) {
         let vec4 = self.vec4;
         let merged = if mask == 0xF {
             value
@@ -2220,9 +2803,7 @@ impl Builder {
             operands.extend((0..4).map(|i| if mask & (1 << i) != 0 { 4 + i } else { i }));
             self.compute(op::VECTOR_SHUFFLE, vec4, &operands)
         };
-        let vec4 = self.vec4;
         self.store(target, vec4, merged);
-        Ok(())
     }
 
     /// eA (kept) or eMn (a record written, see `MEMEXPORT_SLOT`)
@@ -2339,6 +2920,40 @@ impl Builder {
     }
 
     /// Runs `body` only where the predicate register equals `wanted` (a structured selection).
+    pub(super) fn is_jump_target(&self, index: usize) -> bool {
+        self.jumps && self.jump_targets.binary_search(&(index as i32)).is_ok()
+    }
+
+    pub(super) fn needs_runtime_skip_check(&self, index: usize) -> bool {
+        if !self.jumps {
+            return false;
+        }
+        let clause = index as i32;
+        match self.skip_known {
+            SkipKnown::Exactly(skip) if skip > clause => false,
+            SkipKnown::Exactly(skip) | SkipKnown::AtMost(skip) if skip <= clause => false,
+            SkipKnown::Exactly(_) | SkipKnown::AtMost(_) => true,
+        }
+    }
+
+    fn skip_condition(&mut self, index: usize) -> Id {
+        let clause = index as i32;
+        let boolean = self.boolean;
+        let skip = self.load_skip();
+        // `skip` only ever holds `0`, a `CondJmp` target, or `SKIP_ALL`, so `skip <= clause`
+        // is identical to `skip <= max_target_le_clause`, letting consecutive clauses between
+        // jump targets share one comparison and one `bvec4` lane mask via CSE.
+        let canonical = self
+            .jump_targets
+            .iter()
+            .copied()
+            .take_while(|&t| t <= clause)
+            .last()
+            .unwrap_or(0);
+        let here = self.m.int_constant(canonical);
+        self.compute(op::S_LESS_THAN_EQUAL, boolean, &[skip, here])
+    }
+
     /// Runs `body` where clause `index` is not skipped by a jump (always when there are none)
     fn unless_skipped(
         &mut self,
@@ -2358,20 +2973,7 @@ impl Builder {
             }
             SkipKnown::Exactly(_) | SkipKnown::AtMost(_) => {}
         }
-        let boolean = self.boolean;
-        let skip = self.load_skip();
-        // `skip` only ever holds `0`, a `CondJmp` target, or `SKIP_ALL`, so `skip <= clause`
-        // is identical to `skip <= max_target_le_clause`, letting consecutive clauses between
-        // jump targets share one comparison and one `bvec4` lane mask via CSE.
-        let canonical = self
-            .jump_targets
-            .iter()
-            .copied()
-            .take_while(|&t| t <= clause)
-            .last()
-            .unwrap_or(0);
-        let here = self.m.int_constant(canonical);
-        let condition = self.compute(op::S_LESS_THAN_EQUAL, boolean, &[skip, here]);
+        let condition = self.skip_condition(index);
         if !predicate_branches() {
             return self.when_active(condition, body);
         }
@@ -2415,40 +3017,131 @@ impl Builder {
         self.branch_merging(condition, body)
     }
 
+    fn current_loop_al(&self) -> LoopAl {
+        self.loop_al.last().copied().unwrap_or(LoopAl::Static(0))
+    }
+
+    fn resolve_dest(&self, dest: u32, relative: bool, export: bool) -> Result<DestTarget, String> {
+        if export || !relative {
+            return Ok(DestTarget::Fixed(dest));
+        }
+        match self.current_loop_al() {
+            LoopAl::Static(loop_index) => {
+                let index = dest as i32 + loop_index;
+                if !(0..REGISTERS as i32).contains(&index) {
+                    return Err(format!("relative destination r{dest} + aL {loop_index}"));
+                }
+                Ok(DestTarget::Fixed(index as u32))
+            }
+            LoopAl::Dynamic {
+                counter,
+                start,
+                step,
+                count,
+            } => {
+                for it in 0..count as i32 {
+                    let al = start + it * step;
+                    let index = dest as i32 + al;
+                    if !(0..REGISTERS as i32).contains(&index) {
+                        return Err(format!("relative destination r{dest} + aL {al}"));
+                    }
+                }
+                Ok(DestTarget::Relative {
+                    base: dest,
+                    counter,
+                    start,
+                    step,
+                    count,
+                })
+            }
+        }
+    }
+
+    pub(super) fn read_scalar_operands(&mut self, alu: Alu) -> ScalarOperands {
+        let scalar_opcode = alu.scalar_opcode();
+        let scalar_active = scalar_opcode != SCALAR_NONE
+            && !(scalar_opcode == RETAIN_PREVIOUS && alu.scalar_write_mask() == 0);
+        if !scalar_active {
+            return ScalarOperands::Inactive;
+        }
+        if (CONSTANT_SCALAR_FIRST..=CONSTANT_SCALAR_LAST).contains(&scalar_opcode) {
+            return ScalarOperands::ConstantOp;
+        }
+        if scalar_opcode == PREDICATE_CLEAR {
+            return ScalarOperands::ClearPredicate;
+        }
+        let src3 = alu.source(3);
+        // `SETGTs -|x|` (`OpFOrdGreaterThan(-|x|, 0.0)`) is `false` for all IEEE-754 floats
+        // (`±0.0`, finite, `±Inf`, `NaN`) — `fxc`'s standard scalar `0.0` load idiom.
+        if scalar_opcode == SCALAR_SET_GREATER && src3.absolute && src3.negate {
+            return ScalarOperands::Folded(0.0);
+        }
+        let w = self.source_channel(alu, 3, 3);
+        let z = if scalar_reads_two_channels(scalar_opcode) {
+            self.source_channel(alu, 3, 0)
+        } else {
+            0
+        };
+        ScalarOperands::Channels { z, w }
+    }
+
+    pub(super) fn emit_coissued_scalar(
+        &mut self,
+        alu: Alu,
+        both_write: u32,
+        vector_dest: DestTarget,
+        scalar_dest: DestTarget,
+        operands: ScalarOperands,
+    ) -> Result<(), String> {
+        let scalar_opcode = alu.scalar_opcode();
+        let is_folded = matches!(operands, ScalarOperands::Folded(_));
+        let scalar = match operands {
+            ScalarOperands::Inactive => None,
+            ScalarOperands::Folded(value) => Some(self.fconst(value)),
+            ScalarOperands::ConstantOp => Some(self.constant_scalar(alu, scalar_opcode)),
+            ScalarOperands::ClearPredicate => self.scalar_operation(scalar_opcode, 0, 0)?,
+            ScalarOperands::Channels { z, w } => self.scalar_operation(scalar_opcode, z, w)?,
+        };
+        if let Some(mut result) = scalar {
+            if alu.scalar_clamp() && !is_folded {
+                let (zero, one) = (self.fconst(0.0), self.fconst(1.0));
+                let float = self.float;
+                result = self.glsl(float, glsl::F_CLAMP, &[result, zero, one]);
+            }
+            if scalar_opcode != RETAIN_PREVIOUS {
+                self.store_previous(result);
+            }
+            let scalar_mask = alu.scalar_write_mask() & !both_write;
+            if scalar_mask != 0 {
+                // An export's scalar result goes to the vector's export: D3D splits a colour as
+                // vector .xyz + scalar .w of one export with scalar_dest 0 (Beyond Good & Evil HD's
+                // white title text came out green from export1's unset channels)
+                let dest = if alu.export() {
+                    vector_dest
+                } else {
+                    scalar_dest
+                };
+                self.write_scalar_target(dest, scalar_mask, alu.export(), result)?;
+            }
+        }
+        Ok(())
+    }
+
     fn alu_body(&mut self, alu: Alu) -> Result<(), String> {
         // Relative addressing applies to registers; NFS sets the scalar bit on an export
-        // (RETAIN_PREV export0.w), where no register is addressed — ignored there
-        // Relative register destinations are r[n + aL] (Direct3D addresses registers by the
-        // loop index only), aL known here since loops are unrolled. Fable II's skinning
-        let relative = !alu.export() && (alu.vector_dest_relative() || alu.scalar_dest_relative());
-        let shift = |dest: u32| -> Result<u32, String> {
-            let index = dest as i32 + self.loop_index;
-            if relative && !(0..REGISTERS as i32).contains(&index) {
-                return Err(format!(
-                    "relative destination r{dest} + aL {}",
-                    self.loop_index
-                ));
-            }
-            Ok(if relative { index as u32 } else { dest })
-        };
-        let (vector_dest, scalar_dest) = (
-            if alu.vector_dest_relative() {
-                shift(alu.vector_dest())?
-            } else {
-                alu.vector_dest()
-            },
-            if alu.scalar_dest_relative() {
-                shift(alu.scalar_dest())?
-            } else {
-                alu.scalar_dest()
-            },
-        );
+        // (RETAIN_PREV export0.w), where no register is addressed — ignored there.
+        // Relative register destinations are r[n + aL] (static in unrolled loops, dynamic in
+        // structured SPIR-V OpLoopMerge loops).
+        let vector_dest =
+            self.resolve_dest(alu.vector_dest(), alu.vector_dest_relative(), alu.export())?;
+        let scalar_dest =
+            self.resolve_dest(alu.scalar_dest(), alu.scalar_dest_relative(), alu.export())?;
         let vector_opcode = alu.vector_opcode();
         let scalar_opcode = alu.scalar_opcode();
         let (_, source_count) = VECTOR_OPCODES[vector_opcode as usize];
         // Kills and predicate pushes act without writing a register
         let vector_active = alu.vector_write_mask() != 0
-            || matches!(vector_opcode, 24..=27)
+            || is_vector_kill(vector_opcode)
             || (PREDICATE_PUSH_FIRST..=PREDICATE_PUSH_LAST).contains(&vector_opcode);
         // RETAIN_PREV writing no channel does nothing: PS keeps its value, its operand unread
         let scalar_active = scalar_opcode != SCALAR_NONE
@@ -2464,43 +3157,48 @@ impl Builder {
         };
         let vector_mask = alu.vector_write_mask() & !both_write;
         let vector_needs_compute = vector_mask != 0
-            || matches!(vector_opcode, 24..=27)
+            || is_vector_kill(vector_opcode)
             || (PREDICATE_PUSH_FIRST..=PREDICATE_PUSH_LAST).contains(&vector_opcode);
-        // Read every source first (before either unit writes), using scalar channel reads
-        // wherever only 1 channel or scalar operands are needed to avoid 4-wide shuffles.
-        let scalar_is_const =
-            (CONSTANT_SCALAR_FIRST..=CONSTANT_SCALAR_LAST).contains(&scalar_opcode);
-        let scalar_ops = if !scalar_active || scalar_is_const || scalar_opcode == PREDICATE_CLEAR {
-            None
-        } else {
-            let w = self.source_channel(alu, 3, 3);
-            let z = if matches!(scalar_opcode, 0 | 2 | 5 | 6 | 25) {
-                self.source_channel(alu, 3, 0)
-            } else {
-                0
-            };
-            Some((z, w))
-        };
+        // Read every source first (before either unit writes), evaluating component-wise
+        // vector opcodes per active write-mask lane so dead channels and vec4 shuffles vanish.
+        let scalar_ops = self.read_scalar_operands(alu);
+        let use_per_channel = vector_needs_compute
+            && vector_opcode <= 14
+            && (self.ssa_registers() || vector_mask.count_ones() == 1);
+        let mut channel_results = [0 as Id; 4];
         let vector_result: Option<(Id, bool)> = if !vector_needs_compute {
             None
-        } else if vector_opcode <= 14 && vector_mask.count_ones() == 1 {
-            let ch = vector_mask.trailing_zeros();
-            let a = if source_count >= 1 {
-                self.source_channel(alu, 1, ch)
-            } else {
-                0
-            };
-            let b = if source_count >= 2 {
-                self.source_channel(alu, 2, ch)
-            } else {
-                0
-            };
-            let c = if source_count == 3 {
-                self.source_channel(alu, 3, ch)
-            } else {
-                0
-            };
-            Some((self.vector_operation_scalar(vector_opcode, a, b, c), true))
+        } else if use_per_channel {
+            for ch in 0..4 {
+                if vector_mask & (1 << ch) == 0 {
+                    continue;
+                }
+                let a = if source_count >= 1 {
+                    self.source_channel(alu, 1, ch)
+                } else {
+                    0
+                };
+                let b = if source_count >= 2 {
+                    self.source_channel(alu, 2, ch)
+                } else {
+                    0
+                };
+                let c = if source_count == 3 {
+                    self.source_channel(alu, 3, ch)
+                } else {
+                    0
+                };
+                let mut val = self.vector_operation_scalar(vector_opcode, a, b, c);
+                if alu.vector_clamp() {
+                    let (zero, one) = (self.fconst(0.0), self.fconst(1.0));
+                    let float = self.float;
+                    val = self.glsl(float, glsl::F_CLAMP, &[val, zero, one]);
+                }
+                channel_results[ch as usize] = val;
+            }
+            None
+        } else if vector_opcode == dot4::DOT4 && self.stage == Stage::Vertex {
+            Some((self.compensated_dot4_alu(alu), true))
         } else if vector_opcode == 16 {
             let a = self.source_vec3(alu, 1);
             let b = self.source_vec3(alu, 2);
@@ -2541,58 +3239,59 @@ impl Builder {
             };
             self.vector_operation(vector_opcode, src1, src2, src3)?
         };
-        let scalar = if !scalar_active {
-            None
-        } else if scalar_is_const {
-            Some(self.constant_scalar(alu, scalar_opcode))
-        } else {
-            let (z, w) = scalar_ops.unwrap_or((0, 0));
-            self.scalar_operation(scalar_opcode, z, w)?
-        };
         if both_write != 0 {
             let one = self.vconst([1.0; 4]);
-            self.write(vector_dest, both_write, true, one)?;
+            self.write_target(vector_dest, both_write, true, one)?;
         }
-        if let Some((mut result, is_scalar)) = vector_result {
+        if use_per_channel && vector_mask != 0 {
+            if !alu.export() && self.ssa_registers() {
+                // Registers are SSA values only outside loops, where no destination is
+                // relative to aL
+                let DestTarget::Fixed(index) = vector_dest else {
+                    return Err("a relative destination outside a loop".into());
+                };
+                for ch in 0..4 {
+                    if vector_mask & (1 << ch) != 0 {
+                        self.write_channel(index, ch, channel_results[ch as usize]);
+                    }
+                }
+            } else if vector_mask.count_ones() == 1 {
+                let ch = vector_mask.trailing_zeros() as usize;
+                self.write_scalar_target(
+                    vector_dest,
+                    vector_mask,
+                    alu.export(),
+                    channel_results[ch],
+                )?;
+            } else {
+                let zero = self.fconst(0.0);
+                for ch in 0..4 {
+                    if vector_mask & (1 << ch) == 0 {
+                        channel_results[ch] = zero;
+                    }
+                }
+                let vec4 = self.vec4;
+                let vector = self.compute(op::COMPOSITE_CONSTRUCT, vec4, &channel_results);
+                self.write_target(vector_dest, vector_mask, alu.export(), vector)?;
+            }
+        } else if let Some((mut result, is_scalar)) = vector_result {
             if is_scalar {
                 if alu.vector_clamp() {
                     let (zero, one) = (self.fconst(0.0), self.fconst(1.0));
                     let float = self.float;
                     result = self.glsl(float, glsl::F_CLAMP, &[result, zero, one]);
                 }
-                self.write_scalar(vector_dest, vector_mask, alu.export(), result)?;
+                self.write_scalar_target(vector_dest, vector_mask, alu.export(), result)?;
             } else {
                 if alu.vector_clamp() {
                     let (zero, one) = (self.vconst([0.0; 4]), self.vconst([1.0; 4]));
                     let vec4 = self.vec4;
                     result = self.glsl(vec4, glsl::F_CLAMP, &[result, zero, one]);
                 }
-                self.write(vector_dest, vector_mask, alu.export(), result)?;
+                self.write_target(vector_dest, vector_mask, alu.export(), result)?;
             }
         }
-        if let Some(mut result) = scalar {
-            if alu.scalar_clamp() {
-                let (zero, one) = (self.fconst(0.0), self.fconst(1.0));
-                let float = self.float;
-                result = self.glsl(float, glsl::F_CLAMP, &[result, zero, one]);
-            }
-            if scalar_opcode != RETAIN_PREVIOUS {
-                self.store_previous(result);
-            }
-            let scalar_mask = alu.scalar_write_mask() & !both_write;
-            if scalar_mask != 0 {
-                // An export's scalar result goes to the vector's export: D3D splits a colour as
-                // vector .xyz + scalar .w of one export with scalar_dest 0 (Beyond Good & Evil HD's
-                // white title text came out green from export1's unset channels)
-                let dest = if alu.export() {
-                    vector_dest
-                } else {
-                    scalar_dest
-                };
-                self.write_scalar(dest, scalar_mask, alu.export(), result)?;
-            }
-        }
-        Ok(())
+        self.emit_coissued_scalar(alu, both_write, vector_dest, scalar_dest, scalar_ops)
     }
 
     /// Scalar path for component-wise vector opcodes `0..=14` writing a single channel.
@@ -2605,6 +3304,7 @@ impl Builder {
             2 => self.glsl(float, glsl::F_MAX, &[a, b]),
             3 if a == b => a,
             3 => self.glsl(float, glsl::F_MIN, &[a, b]),
+            5 | 7 if a == b => self.fconst(0.0),
             4..=7 => {
                 let compare = [
                     op::F_ORD_EQUAL,
@@ -2716,7 +3416,7 @@ impl Builder {
                 let maximum = self.glsl(float, glsl::F_MAX, &[xy, zw]);
                 (maximum, true)
             }
-            24..=27 => {
+            VECTOR_KILL_FIRST..=VECTOR_KILL_LAST => {
                 let compare = [
                     op::F_ORD_EQUAL,
                     op::F_ORD_GREATER_THAN,
@@ -2775,10 +3475,8 @@ impl Builder {
     fn constant_scalar(&mut self, alu: Alu, opcode: u32) -> Id {
         let float = self.float;
         let operands = alu.constant_scalar_operands();
-        let constant = self.load_constant(operands.constant);
-        let mut a = self.component(constant, operands.constant_channel);
-        let value = self.load_register(operands.register);
-        let b = self.component(value, operands.register_channel);
+        let mut a = self.load_constant_channel(operands.constant, false, operands.constant_channel);
+        let b = self.load_register_channel(operands.register, operands.register_channel);
         let subtract = opcode - CONSTANT_SCALAR_FIRST >= 4;
         if subtract {
             return match operands.negate {
@@ -2981,7 +3679,7 @@ impl Builder {
             // gave a negative factor and every surface came out the fog colour
             25 => self.compute(op::F_SUB, float, &[w, z]),
             26 => self.compute(op::F_SUB, float, &[a, previous]),
-            35..=39 => {
+            SCALAR_KILL_FIRST..=SCALAR_KILL_LAST => {
                 let (compare, reference) = match opcode {
                     35 => (op::F_ORD_EQUAL, zero),
                     36 => (op::F_ORD_GREATER_THAN, zero),
@@ -3043,8 +3741,8 @@ impl Builder {
     /// destination swizzle.
     fn write_fetched(&mut self, fetch: Fetch, components: &[Id]) -> Result<(), String> {
         let defaults = [0.0, 0.0, 0.0, 1.0];
-        let mut values = Vec::with_capacity(4);
-        let mut mask = 0;
+        let mut values = [0 as Id; 4];
+        let mut mask = 0u32;
         let mut swizzle = fetch.dest_swizzle();
         for channel in 0..4 {
             let select = swizzle & 7;
@@ -3057,13 +3755,22 @@ impl Builder {
                 SELECT_ZERO => self.fconst(0.0),
                 SELECT_ONE => self.fconst(1.0),
                 SELECT_KEEP => {
-                    values.push(self.fconst(0.0));
+                    values[channel] = self.fconst(0.0);
                     continue;
                 }
                 other => return Err(format!("fetch destination select {other}")),
             };
             mask |= 1 << channel;
-            values.push(value);
+            values[channel] = value;
+        }
+        if self.ssa_registers() {
+            let dest = fetch.dest_register();
+            for channel in 0..4 {
+                if mask & (1 << channel) != 0 {
+                    self.write_channel(dest, channel, values[channel as usize]);
+                }
+            }
+            return Ok(());
         }
         let vec4 = self.vec4;
         let vector = self.compute(op::COMPOSITE_CONSTRUCT, vec4, &values);
@@ -3124,7 +3831,9 @@ impl Builder {
         let zero_word = self.m.uint_constant(0);
         let mut slot_id = None;
         let mut slot_pair = (0, 0);
-        let mut planned: Vec<(Fetch, usize, [Id; 4])> = Vec::with_capacity(fetches.len());
+        // With each: its slot and stride when it takes the vertex's own index
+        type Own = Option<(usize, u32)>;
+        let mut planned: Vec<(Fetch, usize, [Id; 4], Own)> = Vec::with_capacity(fetches.len());
         for &fetch in fetches {
             if fetch.vertex_exponent_adjust() != 0 {
                 return Err("vertex fetch exponent adjust".into());
@@ -3160,8 +3869,8 @@ impl Builder {
             // their bounds at (vertex + 0.5) / 48 before truncating it themselves; rounded, the
             // second half of every box took the next box's bounds and the box folded into its
             // house, which hid it (sectors drawn every other frame pair)
-            let source = self.load_register(fetch.source_register());
-            let index = self.component(source, fetch.vertex_source_swizzle());
+            let index =
+                self.load_register_channel(fetch.source_register(), fetch.vertex_source_swizzle());
             let index_value = index;
             let truncated = self.glsl(float, glsl::FLOOR, &[index]);
             let index = self.compute(op::CONVERT_F_TO_U, uint, &[truncated]);
@@ -3212,7 +3921,12 @@ impl Builder {
                     self.compute(op::I_ADD, uint, &[first, k_const])
                 };
             }
-            planned.push((fetch, word_count, addresses));
+            planned.push((
+                fetch,
+                word_count,
+                addresses,
+                (!computed).then_some((slot, stride)),
+            ));
         }
         // Coherent uniform branch on `in_cache`: loads all words in the batch from only the
         // active SSBO (`vertex_cache` or `vertices`), halving vertex memory bandwidth vs dual loads.
@@ -3231,7 +3945,7 @@ impl Builder {
         );
         self.label(cache_label);
         let mut cached_all: Vec<[Id; 4]> = Vec::with_capacity(planned.len());
-        for &(_, word_count, addresses) in &planned {
+        for &(_, word_count, addresses, _) in &planned {
             let mut words = [zero_word; 4];
             for k in 0..word_count {
                 let element = self.compute(op::ACCESS_CHAIN, pointer, &[cache, zero, addresses[k]]);
@@ -3242,7 +3956,7 @@ impl Builder {
         self.code(op::BRANCH, &[merge_label]);
         self.label(upload_label);
         let mut uploaded_all: Vec<[Id; 4]> = Vec::with_capacity(planned.len());
-        for &(_, word_count, addresses) in &planned {
+        for &(_, word_count, addresses, _) in &planned {
             let mut words = [zero_word; 4];
             for k in 0..word_count {
                 let element =
@@ -3271,7 +3985,7 @@ impl Builder {
             }
             fetched_all.push(words);
         }
-        for (idx, &(fetch, _, _)) in planned.iter().enumerate() {
+        for (idx, &(fetch, _, _, own)) in planned.iter().enumerate() {
             let fetched_words = fetched_all[idx];
             let components: Vec<Id> = match fetch.vertex_format() {
                 format::K_32_FLOAT
@@ -3331,7 +4045,7 @@ impl Builder {
                                 };
                                 self.compute(op::CONVERT_U_TO_F, float, &[field])
                             };
-                            if integer {
+                            let decoded = if integer {
                                 value
                             } else {
                                 // Normalized: signed to [-1, 1] by 2^(bits-1) - 1, unsigned to
@@ -3345,7 +4059,22 @@ impl Builder {
                                 let scaled = self.compute(op::F_MUL, float, &[value, scale]);
                                 let (low, high) = (self.fconst(-1.0), self.fconst(1.0));
                                 self.glsl(float, glsl::F_CLAMP, &[scaled, low, high])
+                            };
+                            if let Some((slot, stride)) = own {
+                                self.fetched_fields.insert(
+                                    decoded,
+                                    crate::vertex_index_reach::FetchedField {
+                                        slot,
+                                        stride,
+                                        word: fetch.vertex_offset() + index,
+                                        bit: offset,
+                                        bits,
+                                        signed,
+                                        integer,
+                                    },
+                                );
                             }
+                            decoded
                         })
                         .collect()
                 }
@@ -3365,11 +4094,11 @@ impl Builder {
         if self.stage != Stage::Pixel {
             return Err("TEX_GET_GRADIENTS outside a pixel shader".into());
         }
-        let source = self.load_register(fetch.source_register());
+        let reg = fetch.source_register();
         let swizzle = fetch.texture_source_swizzle();
         let (s, t) = (
-            self.component(source, swizzle & 3),
-            self.component(source, (swizzle >> 2) & 3),
+            self.load_register_channel(reg, swizzle & 3),
+            self.load_register_channel(reg, (swizzle >> 2) & 3),
         );
         let float = self.float;
         let components = [
@@ -3385,8 +4114,8 @@ impl Builder {
     /// selected component of the source register (GoW's soft shadows set it before their
     /// samples inside a predicated clause, where no derivatives exist on the console either)
     fn set_texture_lod(&mut self, fetch: Fetch) -> Result<(), String> {
-        let source = self.load_register(fetch.source_register());
-        let lod = self.component(source, fetch.texture_source_swizzle() & 3);
+        let lod =
+            self.load_register_channel(fetch.source_register(), fetch.texture_source_swizzle() & 3);
         self.store_texture_lod(lod);
         Ok(())
     }
@@ -3471,17 +4200,17 @@ impl Builder {
                 (sampled, image)
             }
         };
-        let source = self.load_register(fetch.source_register());
+        let reg = fetch.source_register();
         let swizzle = fetch.texture_source_swizzle();
         let (s, t) = (
-            self.component(source, swizzle & 3),
-            self.component(source, (swizzle >> 2) & 3),
+            self.load_register_channel(reg, swizzle & 3),
+            self.load_register_channel(reg, (swizzle >> 2) & 3),
         );
         let coordinates = if self.cubes & (1 << constant) != 0 {
-            let face = self.component(source, (swizzle >> 4) & 3);
+            let face = self.load_register_channel(reg, (swizzle >> 4) & 3);
             self.cube_direction(s, t, face)
         } else if self.volumes & (1 << constant) != 0 {
-            let r = self.component(source, (swizzle >> 4) & 3);
+            let r = self.load_register_channel(reg, (swizzle >> 4) & 3);
             let vec3 = self.m.vector(self.float, 3);
             self.compute(op::COMPOSITE_CONSTRUCT, vec3, &[s, t, r])
         } else {
@@ -3633,7 +4362,7 @@ impl Builder {
         }
         // Extract only the channels actually referenced by dest_swizzle.
         let mut extracted: [Option<Id>; 4] = [None; 4];
-        let mut values = Vec::with_capacity(4);
+        let mut values = [0 as Id; 4];
         let mut mask = 0u32;
         let mut swizzle = fetch.dest_swizzle();
         for channel in 0..4 {
@@ -3646,13 +4375,22 @@ impl Builder {
                 SELECT_ZERO => self.fconst(0.0),
                 SELECT_ONE => self.fconst(1.0),
                 SELECT_KEEP => {
-                    values.push(self.fconst(0.0));
+                    values[channel] = self.fconst(0.0);
                     continue;
                 }
                 other => return Err(format!("fetch destination select {other}")),
             };
             mask |= 1 << channel;
-            values.push(value);
+            values[channel] = value;
+        }
+        if self.ssa_registers() {
+            let dest = fetch.dest_register();
+            for channel in 0..4 {
+                if mask & (1 << channel) != 0 {
+                    self.write_channel(dest, channel, values[channel as usize]);
+                }
+            }
+            return Ok(());
         }
         let vector = self.compute(op::COMPOSITE_CONSTRUCT, vec4, &values);
         self.write(fetch.dest_register(), mask, false, vector)
@@ -3725,8 +4463,9 @@ impl Builder {
     // Assembly
 
     /// Per slot: the computed fetch index read back from the instructions
-    /// (`Translated::vertex_computed`), when every fetch of the slot uses the same one with
-    /// the same stride. Plain vertex shaders only: patch and tessellated draws start with
+    /// (`Translated::vertex_computed`), when every fetch of the slot computes its index and
+    /// has the same stride (the fetches of a slot may differ in index: Doom 3 reads four
+    /// bones' matrices from one buffer). Plain vertex shaders only: patch and tessellated draws start with
     /// other values in R0.
     fn computed_indices(&self) -> Vec<Option<ComputedFetch>> {
         use crate::vertex_index_reach::Definitions;
@@ -3740,6 +4479,7 @@ impl Builder {
         let mut definitions = Definitions {
             index_register: self.initial[0],
             glsl: self.m.glsl_import(),
+            fetched: self.fetched_fields.clone(),
             ..Definitions::default()
         };
         for (opcode, words) in self.entry.iter().chain(&self.body) {
@@ -3761,14 +4501,30 @@ impl Builder {
             let Some(first) = fetches.next() else {
                 continue;
             };
-            let alike = fetches.all(|other| {
-                other.value == first.value && other.stride == first.stride && other.computed
-            });
+            let mut values = vec![first.value];
+            let mut alike = true;
+            for other in fetches {
+                alike &= other.stride == first.stride && other.computed;
+                if !values.contains(&other.value) {
+                    values.push(other.value);
+                }
+            }
             if !first.computed || !alike || first.stride == 0 {
                 continue;
             }
-            *place = definitions.scalar(first.value).map(|index| ComputedFetch {
-                index,
+            let indices: Option<Vec<_>> = values
+                .iter()
+                .map(|&value| definitions.scalar(value))
+                .collect();
+            *place = indices.map(|indices| ComputedFetch {
+                fields: {
+                    let mut fields = Vec::new();
+                    for index in &indices {
+                        index.fields(&mut fields);
+                    }
+                    fields
+                },
+                indices,
                 stride: first.stride,
                 words: self.vertex_element_words[slot],
             });
@@ -3888,7 +4644,11 @@ impl Builder {
         function.extend(entry);
         function.extend(body);
         function.extend(epilogue);
+        let mut no_contraction = std::mem::take(&mut self.no_contraction);
         for (opcode, operands) in remove_unused(function) {
+            if operands.len() >= 2 && no_contraction.remove(&operands[1]) {
+                m.decorate(operands[1], value::DECORATION_NO_CONTRACTION, &[]);
+            }
             m.code(opcode, &operands);
         }
         m.code(op::RETURN, &[]);
@@ -4668,7 +5428,7 @@ mod tests {
     use super::*;
 
     /// NFS's position + color vertex shader and pass-through pixel shader (FREY_DUMP_SHADERS)
-    const VERTEX: [u32; 24] = [
+    pub(super) const VERTEX: [u32; 24] = [
         0x30052003, 0x00001200, 0xc4000000, 0x00001005, 0x00001200, 0xc2000000, 0x00001006,
         0x10071200, 0x22000000, 0x30081000, 0x00393a88, 0x00000007, 0x00080000, 0x40263688,
         0x00000300, 0xc80f8000, 0x00000000, 0xc2000000, 0xc80f803e, 0x00000000, 0xc2010100,
@@ -4721,7 +5481,7 @@ mod tests {
 
     /// Fable II's downsampling pass (ps d13768d5): no interpolants, R0 from PARAM_GEN, its
     /// |R0.yx| × 4 the unnormalized coordinates of four samples
-    const FABLE_DOWNSAMPLE: [u32; 36] = [
+    pub(super) const FABLE_DOWNSAMPLE: [u32; 36] = [
         0x01545002, 0x00001200, 0xc4000000, 0x00004007, 0x00002200, 0x00000000, 0xc8030002,
         0x006db100, 0xa180ff00, 0x46080041, 0x1f1f5688, 0x00a54000, 0x46081041, 0x1f1f5688,
         0x00254000, 0x46083041, 0x1f1f5688, 0x00214000, 0x46082041, 0x1f1f5688, 0x00a14000,
@@ -4818,7 +5578,7 @@ mod tests {
     }
 
     // Each executable clause carries at most six sample instructions.
-    fn sample_program(samples: &[(u32, [u32; 3])]) -> Vec<u32> {
+    pub(super) fn sample_program(samples: &[(u32, [u32; 3])]) -> Vec<u32> {
         let clauses = samples.len().div_ceil(6);
         let start = clauses.div_ceil(2);
         let mut words = vec![0; (start + samples.len()) * 3];

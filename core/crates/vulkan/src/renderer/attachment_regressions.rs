@@ -8,6 +8,7 @@ use super::coverage_tests::{
     constant_color, constant_color_program, rectangle_bus, rectangle_draw,
 };
 use super::*;
+use frey_gpu::edram::tiles::Planes;
 
 const WIDTH: u32 = 32;
 const HEIGHT: u32 = 16;
@@ -40,9 +41,9 @@ fn check_reopen(across_submission: bool) {
     for (register, value) in [
         (reg::RB_DEPTH_INFO, DEPTH_FLOAT | 64),
         (reg::RB_DEPTHCONTROL, depth_control),
-        (RB_STENCILREFMASK, 0xFFA5),
+        (reg::RB_STENCILREFMASK, 0xFFA5),
         (reg::RB_COLOR_CLEAR, 0xFF00_00FF),
-        (RB_DEPTH_CLEAR, 0xE000_00A5), // E4M20 .5, stencil A5.
+        (reg::RB_DEPTH_CLEAR, 0xE000_00A5), // E4M20 .5, stencil A5.
         (reg::RB_COPY_DEST_BASE, DESTINATION),
         (reg::RB_COPY_DEST_PITCH, WIDTH | (HEIGHT << 16)),
     ] {
@@ -86,12 +87,15 @@ fn check_reopen(across_submission: bool) {
             color: [0.0, 0.0, 1.0, 1.0],
         })
         .unwrap();
-    renderer.clear_depth_now(PendingDepthClear {
-        key: (64, WIDTH, 1),
-        rect: corner,
-        depth: 0.25,
-        stencil: 0x5A,
-    });
+    renderer
+        .clear_depth_now(PendingDepthClear {
+            key: (64, WIDTH, 1, 0),
+            rect: corner,
+            depth: 0.25,
+            stencil: 0x5A,
+            aspects: DEPTH_STENCIL,
+        })
+        .unwrap();
     renderer.resolve_depth(&mut bus, extent, [0, 0]).unwrap();
     renderer.finish().unwrap();
 
@@ -140,90 +144,6 @@ fn check_reopen(across_submission: bool) {
 
 #[test]
 #[ignore = "requires an available headless Vulkan device"]
-fn whole_transfer_clear_follows_the_new_targets_initialization() {
-    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
-    let target = renderer
-        .color_target(&mut rectangle_bus(WIDTH, HEIGHT))
-        .unwrap();
-    assert!(!renderer.targets.contains_key(&target));
-    // The first clear initializes the newly allocated image in TRANSFER_DST.
-    // clear_whole then records a second clear of that image in the same layout.
-    renderer.clear_whole(target).unwrap();
-    assert_eq!(renderer.whole_clears_skipped, 0);
-    renderer.finish().unwrap();
-    let target = &renderer.targets[&target];
-    assert_eq!(target.layout, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
-    let pixels = renderer
-        .context
-        .read_image(&target.image, target.layout)
-        .unwrap();
-    assert!(pixels.iter().all(|&byte| byte == 0));
-}
-
-#[test]
-#[ignore = "requires an available headless Vulkan device"]
-fn whole_clear_erases_a_target_created_by_a_previous_partial_clear() {
-    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
-    let mut bus = rectangle_bus(WIDTH, HEIGHT);
-    bus.registers.set(reg::RB_COLOR_CLEAR, 0xFFFF_0000);
-    let key = renderer.color_target(&mut bus).unwrap();
-    let rect = rectangle(0, HEIGHT / 2, WIDTH, HEIGHT / 2);
-
-    assert!(!renderer.targets.contains_key(&key));
-    renderer
-        .clear_rect(&mut bus, key, rect, true, false)
-        .unwrap();
-    renderer.finish().unwrap();
-
-    let target = &renderer.targets[&key];
-    let pixels = renderer
-        .context
-        .read_image(&target.image, target.layout)
-        .unwrap();
-    let at = (WIDTH * (HEIGHT / 2) * 4) as usize;
-    assert_eq!(&pixels[at..at + 4], &[255, 0, 0, 255]);
-
-    renderer.clear_whole(key).unwrap();
-    renderer.finish().unwrap();
-    let target = &renderer.targets[&key];
-    let pixels = renderer
-        .context
-        .read_image(&target.image, target.layout)
-        .unwrap();
-    assert_eq!(&pixels[at..at + 4], &[0; 4]);
-}
-
-#[test]
-#[ignore = "requires an available headless Vulkan device"]
-fn an_older_msaa_clear_cannot_overwrite_a_whole_clear() {
-    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
-    let mut bus = rectangle_bus(WIDTH, HEIGHT);
-    bus.registers.set(reg::RB_SURFACE_INFO, WIDTH | (2 << 16));
-    bus.registers.set(reg::RB_COLOR_CLEAR, 0xFFFF_0000);
-    let key = renderer.color_target(&mut bus).unwrap();
-    if key.samples == 1 {
-        eprintln!("multisampled color targets unavailable");
-        return;
-    }
-    renderer.target(key).unwrap();
-    let rect = rectangle(0, 0, WIDTH, HEIGHT);
-    renderer
-        .clear_rect(&mut bus, key, rect, true, false)
-        .unwrap();
-    renderer.clear_whole(key).unwrap();
-    renderer.finish().unwrap();
-
-    renderer
-        .pixel_history_sample(key, 0, 0, "whole clear", "none")
-        .unwrap();
-    assert_eq!(
-        renderer.pixel_history_last[&key],
-        "0.0000 0.0000 0.0000 0.0000 z none"
-    );
-}
-
-#[test]
-#[ignore = "requires an available headless Vulkan device"]
 fn an_empty_alias_clear_does_not_create_or_clear_attachments() {
     let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
     let mut bus = rectangle_bus(WIDTH, HEIGHT);
@@ -240,27 +160,53 @@ fn an_empty_alias_clear_does_not_create_or_clear_attachments() {
     assert!(renderer.depth_targets.is_empty());
 }
 
+/// A resolve's clear stays with the image it names when another surface takes the place in
+/// between. Fable II clears its scene, draws its 560- and 320-wide passes at the same tiles
+/// and comes back to the scene: nothing carries over from those (another layout), and the
+/// scene image must hold the clear, not the frame before
 #[test]
 #[ignore = "requires an available headless Vulkan device"]
-fn whole_clear_erases_depth_packed_after_a_deferred_color_clear() {
+fn a_clear_stays_with_its_image_when_another_surface_takes_its_place() {
+    // Two whole tiles side by side; the other surface has them one above the other
+    const SCENE_WIDTH: u32 = 160;
+    const SCENE_HEIGHT: u32 = 16;
+    const OTHER_WIDTH: u32 = 80;
+    const OTHER_HEIGHT: u32 = 32;
     let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
-    let mut bus = rectangle_bus(WIDTH, HEIGHT);
-    bus.registers.set(reg::RB_DEPTH_INFO, DEPTH_FLOAT | 64);
-    bus.registers.set(RB_DEPTH_CLEAR, 0xE000_0000); // E4M20 .5.
-    let key = renderer.color_target(&mut bus).unwrap();
-    renderer.target(key).unwrap();
-    let rect = rectangle(0, 0, WIDTH, HEIGHT);
-    renderer
-        .clear_rect(&mut bus, key, rect, false, true)
-        .unwrap();
-    renderer.flush_depth_clears(None).unwrap();
-
-    renderer
-        .clear_rect(&mut bus, key, rect, true, false)
-        .unwrap();
     let program = constant_color_program();
-    let draw = rectangle_draw(&program);
-    assert!(renderer.depth_as_color(&mut bus, &draw).unwrap());
+
+    let mut scene = rectangle_bus(SCENE_WIDTH, SCENE_HEIGHT);
+    constant_color(&mut scene, [0.0, 0.0, 1.0, 1.0]);
+    renderer
+        .draw(&mut scene, &rectangle_draw(&program))
+        .unwrap();
+    let key = renderer.color_target(&mut scene).unwrap();
+    scene.registers.set(reg::RB_COLOR_CLEAR, 0xFFFF_0000);
+    renderer
+        .clear_rect(
+            &mut scene,
+            key,
+            rectangle(0, 0, SCENE_WIDTH, SCENE_HEIGHT),
+            true,
+            false,
+        )
+        .unwrap();
+
+    let mut other = rectangle_bus(OTHER_WIDTH, OTHER_HEIGHT);
+    constant_color(&mut other, [0.0, 1.0, 0.0, 1.0]);
+    renderer
+        .draw(&mut other, &rectangle_draw(&program))
+        .unwrap();
+
+    // Back to the scene: only its left tile is drawn
+    scene.registers.set(
+        reg::PA_SC_WINDOW_SCISSOR_BR,
+        SCENE_WIDTH / 2 | (SCENE_HEIGHT << 16),
+    );
+    constant_color(&mut scene, [1.0, 1.0, 0.0, 1.0]);
+    renderer
+        .draw(&mut scene, &rectangle_draw(&program))
+        .unwrap();
     renderer.finish().unwrap();
 
     let target = &renderer.targets[&key];
@@ -268,16 +214,17 @@ fn whole_clear_erases_depth_packed_after_a_deferred_color_clear() {
         .context
         .read_image(&target.image, target.layout)
         .unwrap();
-    assert_ne!(&pixels[..4], &[0; 4]);
-
-    renderer.clear_whole(key).unwrap();
-    renderer.finish().unwrap();
-    let target = &renderer.targets[&key];
-    let pixels = renderer
-        .context
-        .read_image(&target.image, target.layout)
-        .unwrap();
-    assert_eq!(&pixels[..4], &[0; 4]);
+    for y in 0..SCENE_HEIGHT {
+        for x in 0..SCENE_WIDTH {
+            let expected = if x < SCENE_WIDTH / 2 {
+                [255, 255, 0, 255]
+            } else {
+                [255, 0, 0, 255]
+            };
+            let i = ((y * SCENE_WIDTH + x) * 4) as usize;
+            assert_eq!(pixels[i..i + 4], expected, "pixel ({x}, {y})");
+        }
+    }
 }
 
 #[test]
@@ -302,12 +249,9 @@ fn overlapping_colour_clears_preserve_both_bands_across_a_draw() {
     constant_color(&mut bus, [0.0, 0.0, 1.0, 1.0]);
     let program = constant_color_program();
     renderer.draw(&mut bus, &rectangle_draw(&program)).unwrap();
-    assert_eq!(renderer.pass_height, HEIGHT / 2);
-    assert_eq!(renderer.pending_clears.len(), 2);
-    assert!(renderer
-        .pending_clears
-        .iter()
-        .all(|clear| clear.below(HEIGHT / 2)));
+    // The pass covers whole rows of tiles: no half of a clear is left for a pass of its own
+    assert_eq!(renderer.pass_height, HEIGHT);
+    assert!(renderer.pending_clears.is_empty());
     renderer.finish().unwrap();
     let target = &renderer.targets[&key];
     let pixels = renderer
@@ -325,6 +269,195 @@ fn overlapping_colour_clears_preserve_both_bands_across_a_draw() {
             };
             let i = ((y * WIDTH + x) * 4) as usize;
             assert_eq!(pixels[i..i + 4], expected, "pixel ({x}, {y})");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn growing_edram_targets_preserves_earlier_color_and_depth_rows() {
+    const DESTINATION: u32 = 0x5000;
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    let mut bus = rectangle_bus(WIDTH, HEIGHT);
+    bus.registers.set(reg::RB_DEPTH_INFO, DEPTH_FLOAT | 64);
+    let target = renderer.color_target(&mut bus).unwrap();
+    let depth_key = (64, WIDTH, 1, 0);
+
+    // First clear allocates the initial 256-row bucket for both colour and depth.
+    renderer
+        .clear_color_now(PendingClear {
+            key: target,
+            rect: rectangle(0, 0, WIDTH, HEIGHT),
+            color: [1.0, 0.0, 0.0, 1.0],
+        })
+        .unwrap();
+    // As a resolve's clear does: the image is made first, and its own clear waits in the
+    // queue before the clears that follow
+    renderer.depth_rows(depth_key, HEIGHT).unwrap();
+    renderer.pending_depth_clears.push(PendingDepthClear {
+        key: depth_key,
+        rect: rectangle(0, 0, WIDTH, HEIGHT),
+        depth: 0.5,
+        stencil: 0xA5,
+        aspects: DEPTH_STENCIL,
+    });
+    renderer.flush_depth_clears(None).unwrap();
+    assert_eq!(renderer.targets[&target].image.height, 256);
+    assert_eq!(renderer.depth_targets[&depth_key].image.height, 256);
+
+    // Clearing rows 600..616 grows both targets to the 768-row bucket and keeps rows 0..16.
+    renderer
+        .clear_color_now(PendingClear {
+            key: target,
+            rect: rectangle(0, 600, WIDTH, HEIGHT),
+            color: [0.0, 1.0, 0.0, 1.0],
+        })
+        .unwrap();
+    renderer.pending_depth_clears.push(PendingDepthClear {
+        key: depth_key,
+        rect: rectangle(0, 600, WIDTH, HEIGHT),
+        depth: 0.25,
+        stencil: 0x5A,
+        aspects: DEPTH_STENCIL,
+    });
+    renderer.flush_depth_clears(None).unwrap();
+    assert_eq!(renderer.targets[&target].image.height, 768);
+    assert_eq!(renderer.depth_targets[&depth_key].image.height, 768);
+    assert_eq!(renderer.target_grows, [1, 1]);
+
+    // The clears above went to the images directly: the depth image holds its tiles
+    let _ = renderer.edram.claim(
+        edram_claims::Holder::Depth(depth_key),
+        edram_claims::depth_surface(depth_key).tiles(616),
+        frey_gpu::edram::tiles::Access::planes(Planes::WORD, Planes::WORD),
+        &[],
+        Planes::NONE,
+    );
+    bus.registers.set(reg::RB_COPY_DEST_BASE, DESTINATION);
+    bus.registers
+        .set(reg::RB_COPY_DEST_PITCH, WIDTH | (616 << 16));
+    renderer
+        .resolve_depth(&mut bus, rectangle(0, 0, WIDTH, 616), [0, 0])
+        .unwrap();
+    renderer.finish().unwrap();
+
+    let color = &renderer.targets[&target];
+    let color_bytes = renderer
+        .context
+        .read_image(&color.image, color.layout)
+        .unwrap();
+    assert_eq!(&color_bytes[..4], &[255, 0, 0, 255]);
+    let mid = (300 * WIDTH * 4) as usize;
+    assert_eq!(&color_bytes[mid..mid + 4], &[0, 0, 0, 0]);
+    let low = (600 * WIDTH * 4) as usize;
+    assert_eq!(&color_bytes[low..low + 4], &[0, 255, 0, 255]);
+
+    let depth = &renderer.resolved[&DESTINATION];
+    let depth_bytes = renderer
+        .context
+        .read_image(&depth.image, depth.layout)
+        .unwrap();
+    assert_eq!(
+        f32::from_le_bytes(depth_bytes[..4].try_into().unwrap()),
+        0.5
+    );
+    assert_eq!(
+        f32::from_le_bytes(depth_bytes[low..low + 4].try_into().unwrap()),
+        0.25
+    );
+}
+
+/// Gears of War 1 keeps its 1x 8:8:8:8 shadow mask at its own EDRAM base (without a wide depth
+/// image there) and clears it back to white (UNORM24 depth 1.0, stencil 0xFF -> 0xFFFFFFFF)
+/// before each light pass using a half-pitch 4x MSAA `MODE_DEPTH_ONLY` rectangle. Once the wide
+/// colour target is read again, the depth image's bits come into it (`edram_claims`).
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn msaa_4x_depth_only_clear_reads_white_through_the_wide_shadow_mask() {
+    const SHADOW_BASE: u32 = 128;
+    const SCENE_DEPTH_BASE: u32 = 640;
+    // Whole EDRAM tiles: a 4x tile is 40 pixels wide and 8 tall
+    const MASK_WIDTH: u32 = 80;
+    const MASK_HEIGHT: u32 = 16;
+    const WIDE_WIDTH: u32 = MASK_WIDTH * 2;
+    const WIDE_HEIGHT: u32 = MASK_HEIGHT * 2;
+    const DEPTH_FUNC_ALWAYS: u32 = 7 << 4;
+    const STENCIL_FUNC_ALWAYS: u32 = 7 << 8;
+    const STENCIL_ZPASS_REPLACE: u32 = 2 << 14;
+
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    let program = constant_color_program();
+
+    // Step 1: prior light pass draws shadows into the 1x wide 8:8:8:8 shadow mask at SHADOW_BASE
+    // while RB_DEPTH_INFO points at SCENE_DEPTH_BASE, so no (SHADOW_BASE, WIDE_WIDTH, 1) depth
+    // target exists yet.
+    let mut wide_bus = rectangle_bus(WIDE_WIDTH, WIDE_HEIGHT);
+    wide_bus.registers.set(reg::RB_COLOR_INFO, SHADOW_BASE);
+    wide_bus.registers.set(reg::RB_DEPTH_INFO, SCENE_DEPTH_BASE);
+    constant_color(&mut wide_bus, [0.25, 0.25, 0.25, 1.0]);
+    renderer
+        .draw(&mut wide_bus, &rectangle_draw(&program))
+        .unwrap();
+    let wide_key = TargetKey {
+        base: SHADOW_BASE,
+        format: 0,
+        pitch: WIDE_WIDTH,
+        samples: 1,
+        msaa: 0,
+    };
+    assert!(renderer.targets.contains_key(&wide_key));
+    assert!(!renderer
+        .depth_targets
+        .contains_key(&(SHADOW_BASE, WIDE_WIDTH, 1, 0)));
+
+    // Step 2: half-pitch 4x MSAA MODE_DEPTH_ONLY rectangle clears SHADOW_BASE to UNORM24 depth 1.0
+    // and stencil 0xFF (packed 8:8:8:8 RGBA = [255, 255, 255, 255]).
+    let mut clear_bus = rectangle_bus(MASK_WIDTH, MASK_HEIGHT);
+    for (register, value) in [
+        (reg::RB_SURFACE_INFO, MASK_WIDTH | (MSAA_4X_SAMPLES << 16)),
+        (reg::RB_COLOR_INFO, SHADOW_BASE),
+        (reg::RB_DEPTH_INFO, SHADOW_BASE),
+        (reg::RB_MODECONTROL, MODE_DEPTH_ONLY),
+        (reg::PA_CL_CLIP_CNTL, CLIP_DISABLE),
+        // Window-space XY (`VTX_XY_FMT`, bit 8) with viewport Z offset = 1.0 (`bit 5`).
+        (reg::PA_CL_VTE_CNTL, 0x120),
+        (reg::PA_CL_VPORT_XSCALE + 5, 1.0f32.to_bits()),
+        (
+            reg::RB_DEPTHCONTROL,
+            DEPTH_ENABLE
+                | DEPTH_WRITE
+                | DEPTH_FUNC_ALWAYS
+                | STENCIL_ENABLE
+                | STENCIL_FUNC_ALWAYS
+                | STENCIL_ZPASS_REPLACE,
+        ),
+        (reg::RB_STENCILREFMASK, 0x00FF_FFFF),
+    ] {
+        clear_bus.registers.set(register, value);
+    }
+    renderer
+        .draw(&mut clear_bus, &rectangle_draw(&program))
+        .unwrap();
+    // Step 3: the mask is read as the wide colour surface again: the depth image's bits come
+    // into the colour image
+    renderer
+        .claim_colour_read(wide_key, rectangle(0, 0, WIDE_WIDTH, WIDE_HEIGHT))
+        .unwrap();
+    renderer.finish().unwrap();
+
+    let shadow_mask = &renderer.targets[&wide_key];
+    let pixels = renderer
+        .context
+        .read_image(&shadow_mask.image, shadow_mask.layout)
+        .unwrap();
+    for y in 0..WIDE_HEIGHT {
+        for x in 0..WIDE_WIDTH {
+            let at = ((y * WIDE_WIDTH + x) * 4) as usize;
+            assert_eq!(
+                &pixels[at..at + 4],
+                &[255, 255, 255, 255],
+                "shadow mask pixel ({x}, {y}) must be cleared to white"
+            );
         }
     }
 }

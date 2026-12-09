@@ -6,7 +6,7 @@
 use ash::vk;
 use frey_gpu::bus::GpuBus;
 
-use super::{dump_rgba8, PassEnd, TargetKey, VulkanRenderer};
+use super::{DepthKey, dump_rgba8, PassEnd, TargetKey, VulkanRenderer};
 use crate::context::{image_barrier, layers};
 
 impl VulkanRenderer {
@@ -190,7 +190,7 @@ impl VulkanRenderer {
     pub(super) fn dump_targets(
         &mut self,
         key: TargetKey,
-        depth: (u32, u32, u32),
+        depth: DepthKey,
         path: &str,
     ) -> Result<(), String> {
         self.end_pass(PassEnd::Debugging);
@@ -233,11 +233,12 @@ impl VulkanRenderer {
         Ok(())
     }
 
-    /// Debugging (`FREY_PIXEL_HISTORY`): the depth at (x, y) of depth target `key` now
+    /// Debugging (`FREY_PIXEL_HISTORY`): the depth and stencil at (x, y) of depth target `key`
+    /// now
     pub(super) fn pixel_history_depth(
         &mut self,
         bus: &mut dyn GpuBus,
-        key: (u32, u32, u32),
+        key: DepthKey,
         x: u32,
         y: u32,
     ) -> Result<String, String> {
@@ -255,18 +256,27 @@ impl VulkanRenderer {
             .context
             .buffer(16, vk::BufferUsageFlags::TRANSFER_DST, true)
             .map_err(|e| e.to_string())?;
-        let copy = vk::BufferImageCopy::default()
-            .image_offset(vk::Offset3D {
-                x: x as i32,
-                y: y as i32,
-                z: 0,
-            })
-            .image_extent(vk::Extent3D {
-                width: 1,
-                height: 1,
-                depth: 1,
-            })
-            .image_subresource(layers(vk::ImageAspectFlags::DEPTH));
+        // Depth at byte 0 (32-bit float), the stencil byte at byte 4
+        const STENCIL_OFFSET: u64 = 4;
+        let copy = |aspect, offset| {
+            vk::BufferImageCopy::default()
+                .buffer_offset(offset)
+                .image_offset(vk::Offset3D {
+                    x: x as i32,
+                    y: y as i32,
+                    z: 0,
+                })
+                .image_extent(vk::Extent3D {
+                    width: 1,
+                    height: 1,
+                    depth: 1,
+                })
+                .image_subresource(layers(aspect))
+        };
+        let copies = [
+            copy(vk::ImageAspectFlags::DEPTH, 0),
+            copy(vk::ImageAspectFlags::STENCIL, STENCIL_OFFSET),
+        ];
         // SAFETY: the depth image is in TRANSFER_SRC layout; read after the wait
         let target = buffer.buffer;
         self.rec.commands(move |device, command| unsafe {
@@ -275,19 +285,22 @@ impl VulkanRenderer {
                 image,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 target,
-                &[copy],
+                &copies,
             )
         });
         self.finish()?;
         let value = buffer.mapped.map(|mapped| {
-            // SAFETY: the finished copy wrote 4 bytes
-            f32::from_le_bytes(
-                unsafe { std::slice::from_raw_parts(mapped, 4) }
-                    .try_into()
-                    .unwrap(),
+            // SAFETY: the finished copies wrote the depth's 4 bytes and the stencil byte
+            let bytes = unsafe { std::slice::from_raw_parts(mapped, 8) };
+            (
+                f32::from_le_bytes(bytes[..4].try_into().unwrap()),
+                bytes[STENCIL_OFFSET as usize],
             )
         });
         self.garbage.buffers.push(buffer);
-        Ok(value.map_or("-".into(), |v| format!("{v:.5}")))
+        // The bits too: depths a draw's test tells apart can print alike in 5 decimals
+        Ok(value.map_or("-".into(), |(v, stencil)| {
+            format!("{v:.5} ({:08X}) stencil {stencil:02X}", v.to_bits())
+        }))
     }
 }

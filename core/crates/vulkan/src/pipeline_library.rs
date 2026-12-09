@@ -10,29 +10,36 @@
 //! - fragment output: the blending, write masks and target formats.
 //!
 //! Cull mode, front face, the exact topology, depth and stencil state are dynamic
-//! (`dynamic_state`), so a shader's part depends on the shader alone: it is built as soon as the
-//! shader is translated, long before a draw pairs it with another one, and the draw's pipeline
-//! is linked from ready parts in a moment. Qualcomm's driver has no libraries (it compiles every
-//! vertex + pixel pair whole: 60-300 ms on Adreno 830); Turnip has them.
+//! (`dynamic_state`), so a shader's part depends on the shader alone: its microcode is translated
+//! to SPIR-V, wrapped in a `VkShaderModule`, and compiled into a library part on the
+//! `frey-pipelines` worker threads long before a draw pairs it with another stage, and the draw's
+//! pipeline is linked from ready parts in a moment. Qualcomm's driver has no libraries (it
+//! compiles every vertex + pixel pair whole: 60-300 ms on Adreno 830); Turnip has them.
 //!
 //! Pipeline workers build the parts and link them. Other links needing the same part share
-//! that build.
+//! that build, and guest vertex shaders that translate to identical SPIR-V share one compiled
+//! pre-rasterization library part.
 
-use frey_gpu::fast_hash::FastMap as HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use ash::vk;
+use ash::vk::Handle;
+use frey_gpu::fast_hash::{FastMap as HashMap, FastSet};
 
 use crate::pipeline_pool::{Pending, PipelinePool, PoolStats};
 use crate::renderer::{color_attachments, PipelineKey, DEPTH_FORMAT};
+use crate::shader_module::LazyShaderModule;
 
 /// A fast-built non-shader part (vertex input or fragment output)
 type Part = Arc<OnceLock<Result<vk::Pipeline, vk::Result>>>;
 
+/// A compiled vertex library part shared by identical translated SPIR-V binaries
+type SharedVertexPipeline = Arc<OnceLock<Result<vk::Pipeline, String>>>;
+
 enum ShaderPartState {
     Pending(Vec<Box<dyn FnOnce() + Send>>),
-    Ready(Result<vk::Pipeline, vk::Result>),
+    Ready(Result<vk::Pipeline, String>),
 }
 
 /// A shader library part with non-blocking completion waiters so linking never blocks
@@ -57,7 +64,7 @@ impl ShaderPart {
     fn ensure_built(
         self: &Arc<Self>,
         pool: &PipelinePool,
-        build: impl FnOnce() -> Result<vk::Pipeline, vk::Result> + Send + 'static,
+        build: impl FnOnce() -> Result<vk::Pipeline, String> + Send + 'static,
         describe: String,
     ) {
         if self
@@ -71,15 +78,15 @@ impl ShaderPart {
         let job = pool.make(
             move || {
                 let result = build();
-                part.finish(result);
-                result.map_err(|e| e.to_string())
+                part.finish(result.clone());
+                result
             },
             describe,
         );
         let _ = self.job.set(Arc::downgrade(&job));
     }
 
-    fn finish(&self, result: Result<vk::Pipeline, vk::Result>) {
+    fn finish(&self, result: Result<vk::Pipeline, String>) {
         let waiters = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let prev = std::mem::replace(&mut *state, ShaderPartState::Ready(result));
@@ -105,10 +112,10 @@ impl ShaderPart {
         }
     }
 
-    fn get_ready(&self) -> Option<Result<vk::Pipeline, vk::Result>> {
+    fn get_ready(&self) -> Option<Result<vk::Pipeline, String>> {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         match &*state {
-            ShaderPartState::Ready(result) => Some(*result),
+            ShaderPartState::Ready(result) => Some(result.clone()),
             ShaderPartState::Pending(_) => None,
         }
     }
@@ -157,6 +164,9 @@ pub(crate) struct Libraries {
     vertex_inputs: Mutex<HashMap<i32, Part>>,
     /// By vertex shader key and depth clamping
     vertex_shaders: Mutex<HashMap<(u64, bool), Arc<ShaderPart>>>,
+    /// Deduplicated compiled pre-rasterization pipelines by `(spirv_hash, clamp, tessellated)`
+    /// with full SPIR-V word equality check so guest stream differences compile only once
+    vertex_spirv_parts: Mutex<HashMap<(u64, bool, bool), Vec<(Arc<[u32]>, SharedVertexPipeline)>>>,
     /// Hardware tessellation's fixed stages: the pre-rasterization part of a tessellated
     /// patch shader holds them with the title's shader as evaluation stage (`crate::tessellation`)
     patch_stages: Option<crate::tessellation::PatchStages>,
@@ -232,6 +242,7 @@ impl Libraries {
             eds3,
             vertex_inputs: Mutex::default(),
             vertex_shaders: Mutex::default(),
+            vertex_spirv_parts: Mutex::default(),
             patch_stages,
             fragment_shaders: Mutex::default(),
             outputs: Mutex::default(),
@@ -453,6 +464,43 @@ impl Libraries {
         self.create_shader_part(info, false, key)
     }
 
+    fn build_deduped_vertex_shader(
+        &self,
+        key: u64,
+        module: &LazyShaderModule,
+        clamp: bool,
+        tessellated: bool,
+    ) -> Result<vk::Pipeline, String> {
+        let compiled = module.get_or_build()?;
+        let Some(spirv) = &compiled.vertex_spirv else {
+            return self
+                .build_vertex_shader(key, compiled.module, clamp, tessellated)
+                .map_err(|e| e.to_string());
+        };
+        let shared = {
+            let mut map = self
+                .vertex_spirv_parts
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let bucket = map
+                .entry((compiled.spirv_hash, clamp, tessellated))
+                .or_default();
+            if let Some((_, existing)) = bucket.iter().find(|(words, _)| words[..] == spirv[..]) {
+                existing.clone()
+            } else {
+                let fresh = Arc::new(OnceLock::new());
+                bucket.push((spirv.clone(), fresh.clone()));
+                fresh
+            }
+        };
+        shared
+            .get_or_init(|| {
+                self.build_vertex_shader(key, compiled.module, clamp, tessellated)
+                    .map_err(|e| e.to_string())
+            })
+            .clone()
+    }
+
     fn vertex_clamp(&self, clip_disabled: bool) -> bool {
         !self.eds3.depth_clamp && clip_disabled && self.depth_clamp
     }
@@ -470,7 +518,7 @@ impl Libraries {
         self: &Arc<Self>,
         pool: &PipelinePool,
         key: u64,
-        module: vk::ShaderModule,
+        module: Arc<LazyShaderModule>,
         clip_disabled: bool,
         tessellated: bool,
     ) -> Arc<ShaderPart> {
@@ -479,7 +527,7 @@ impl Libraries {
         let libs = self.clone();
         slot.ensure_built(
             pool,
-            move || libs.build_vertex_shader(key, module, clamp, tessellated),
+            move || libs.build_deduped_vertex_shader(key, &module, clamp, tessellated),
             format!("vertex part {key:016x}"),
         );
         slot
@@ -551,7 +599,7 @@ impl Libraries {
         self: &Arc<Self>,
         pool: &PipelinePool,
         key: u64,
-        module: vk::ShaderModule,
+        module: Arc<LazyShaderModule>,
         alpha_to_coverage: bool,
         samples: u32,
     ) -> Arc<ShaderPart> {
@@ -561,7 +609,11 @@ impl Libraries {
         let libs = self.clone();
         slot.ensure_built(
             pool,
-            move || libs.build_fragment_shader(key, module, a2c, samples),
+            move || {
+                let compiled = module.get_or_build()?;
+                libs.build_fragment_shader(key, compiled.module, a2c, samples)
+                    .map_err(|e| e.to_string())
+            },
             format!("pixel part {key:016x}"),
         );
         slot
@@ -634,12 +686,10 @@ impl Libraries {
         let vertex_input = self.vertex_input(topology).map_err(|e| e.to_string())?;
         let v = vertex_part
             .get_ready()
-            .ok_or("vertex library is unavailable")?
-            .map_err(|e| e.to_string())?;
+            .ok_or("vertex library is unavailable")??;
         let p = pixel_part
             .get_ready()
-            .ok_or("fragment library is unavailable")?
-            .map_err(|e| e.to_string())?;
+            .ok_or("fragment library is unavailable")??;
         let output = self.output(key)?;
         let libraries = [vertex_input, v, p, output];
         let mut library_info = vk::PipelineLibraryCreateInfoKHR::default().libraries(&libraries);
@@ -686,8 +736,8 @@ impl Libraries {
         pool: &PipelinePool,
         key: PipelineKey,
         topology: vk::PrimitiveTopology,
-        vertex: vk::ShaderModule,
-        pixel: vk::ShaderModule,
+        vertex: Arc<LazyShaderModule>,
+        pixel: Arc<LazyShaderModule>,
         tessellated: bool,
         describe: String,
     ) -> Arc<Pending> {
@@ -776,6 +826,12 @@ impl Libraries {
     /// Links and their parts, for the report
     pub(crate) fn report(&self) -> String {
         let stats = self.stats.lock().unwrap_or_else(|p| p.into_inner());
+        let unique_vertex = self
+            .vertex_spirv_parts
+            .lock()
+            .map(|m| m.values().map(Vec::len).sum::<usize>())
+            .unwrap_or(0);
+        let vertex_slots = self.vertex_shaders.lock().map(|m| m.len()).unwrap_or(0);
         format!(
             "\n  pipeline libraries: {} links ({:.2} ms each, longest {:.1} ms); shader parts ready at {} links, built or waited for at {} ({:.0} ms); parts: {} vertex shaders, {} pixel shaders, {} outputs, {} vertex inputs",
             stats.links,
@@ -784,7 +840,7 @@ impl Libraries {
             stats.shader_parts_ready,
             stats.shader_parts_missed,
             stats.missed_nanos as f64 / 1e6,
-            self.vertex_shaders.lock().map(|m| m.len()).unwrap_or(0),
+            if unique_vertex > 0 { unique_vertex } else { vertex_slots },
             self.fragment_shaders.lock().map(|m| m.len()).unwrap_or(0),
             self.outputs.lock().map(|m| m.len()).unwrap_or(0),
             self.vertex_inputs.lock().map(|m| m.len()).unwrap_or(0),
@@ -860,6 +916,7 @@ impl Libraries {
 
     /// Destroys every part; no build may be running (the pipeline threads finished)
     pub(crate) fn destroy(&self) {
+        let mut destroyed = FastSet::default();
         let mut parts: Vec<Part> = Vec::new();
         parts.extend(
             self.vertex_inputs
@@ -877,10 +934,16 @@ impl Libraries {
         );
         for part in parts {
             if let Some(Ok(pipeline)) = part.get() {
-                // SAFETY: nothing uses the parts any more; linked pipelines do not need them
-                unsafe { self.device.destroy_pipeline(*pipeline, None) };
+                if destroyed.insert(pipeline.as_raw()) {
+                    // SAFETY: nothing uses the parts any more; linked pipelines do not need them
+                    unsafe { self.device.destroy_pipeline(*pipeline, None) };
+                }
             }
         }
+        self.vertex_spirv_parts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         let mut shader_parts: Vec<Arc<ShaderPart>> = Vec::new();
         shader_parts.extend(
             self.vertex_shaders
@@ -898,8 +961,10 @@ impl Libraries {
         );
         for part in shader_parts {
             if let Some(Ok(pipeline)) = part.get_ready() {
-                // SAFETY: nothing uses the parts any more; linked pipelines do not need them
-                unsafe { self.device.destroy_pipeline(pipeline, None) };
+                if destroyed.insert(pipeline.as_raw()) {
+                    // SAFETY: nothing uses the parts any more; linked pipelines do not need them
+                    unsafe { self.device.destroy_pipeline(pipeline, None) };
+                }
             }
         }
     }
@@ -908,7 +973,9 @@ impl Libraries {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ash::vk::Handle;
+    use crate::shader::{ControlConstants, NULL_PIXEL_SHADER};
+    use crate::shader_module::{ModuleRecipe, ShaderCompileStats};
+    use frey_gpu::shader::disasm::Stage;
 
     #[test]
     fn already_built_shader_parts_link_on_a_worker() {
@@ -952,7 +1019,7 @@ mod tests {
             )
         };
         let libraries = Arc::new(Libraries::new(
-            device,
+            device.clone(),
             vk::PipelineLayout::null(),
             vk::PipelineCache::null(),
             false,
@@ -976,21 +1043,218 @@ mod tests {
             clip_disabled: false,
             samples: 1,
         };
-        let module = vk::ShaderModule::null();
-        let vertex = libraries.prebuild_vertex_shader(&pool, key.vertex, module, false, false);
-        let pixel = libraries.prebuild_fragment_shader(&pool, key.pixel, module, false, 1);
+        let module = LazyShaderModule::ready(device, vk::ShaderModule::null(), None, false);
+        let vertex =
+            libraries.prebuild_vertex_shader(&pool, key.vertex, module.clone(), false, false);
+        let pixel = libraries.prebuild_fragment_shader(&pool, key.pixel, module.clone(), false, 1);
         for part in [vertex, pixel] {
             if let Some(job) = part.job.get().and_then(Weak::upgrade) {
                 assert_eq!(job.wait().unwrap().as_raw(), 1);
             }
             assert_eq!(part.get_ready(), Some(Ok(vk::Pipeline::from_raw(1))));
         }
-        let linked =
-            libraries.link_async(&pool, key, topology, module, module, false, "link".into());
+        let linked = libraries.link_async(
+            &pool,
+            key,
+            topology,
+            module.clone(),
+            module,
+            false,
+            "link".into(),
+        );
         assert_eq!(linked.wait().unwrap().as_raw(), 1);
         assert_eq!(PARTS.load(Ordering::Relaxed), 4);
         pool.finish();
         assert_eq!(pool.statistics().made, 3);
         assert_eq!(libraries.stats.lock().unwrap().links, 1);
+    }
+
+    #[test]
+    fn deferred_modules_translate_on_workers_and_deduplicate_identical_vertex_spirv() {
+        static MODULES_ON_WORKERS: AtomicUsize = AtomicUsize::new(0);
+        static VERTEX_LIBRARY_CREATES: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "system" fn create_shader_module(
+            _device: vk::Device,
+            info: *const vk::ShaderModuleCreateInfo<'_>,
+            _allocator: *const vk::AllocationCallbacks<'_>,
+            out: *mut vk::ShaderModule,
+        ) -> vk::Result {
+            let on_worker = std::thread::current()
+                .name()
+                .is_some_and(|name| name.starts_with("frey-pipelines-"));
+            let code_size = unsafe { (*info).code_size };
+            if !on_worker || code_size == 0 {
+                return vk::Result::ERROR_INITIALIZATION_FAILED;
+            }
+            let id = MODULES_ON_WORKERS.fetch_add(1, Ordering::Relaxed) as u64 + 10;
+            unsafe { out.write(vk::ShaderModule::from_raw(id)) };
+            vk::Result::SUCCESS
+        }
+
+        unsafe extern "system" fn create_pipelines(
+            _device: vk::Device,
+            _cache: vk::PipelineCache,
+            count: u32,
+            infos: *const vk::GraphicsPipelineCreateInfo<'_>,
+            _allocator: *const vk::AllocationCallbacks<'_>,
+            pipelines: *mut vk::Pipeline,
+        ) -> vk::Result {
+            for index in 0..count as usize {
+                let info = unsafe { &*infos.add(index) };
+                if info.flags.contains(vk::PipelineCreateFlags::LIBRARY_KHR)
+                    && info.stage_count == 1
+                {
+                    let stage = unsafe { (*info.p_stages).stage };
+                    if stage == vk::ShaderStageFlags::VERTEX {
+                        VERTEX_LIBRARY_CREATES.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                unsafe { pipelines.add(index).write(vk::Pipeline::from_raw(77)) };
+            }
+            vk::Result::SUCCESS
+        }
+
+        unsafe extern "system" fn destroy_shader_module(
+            _device: vk::Device,
+            _module: vk::ShaderModule,
+            _allocator: *const vk::AllocationCallbacks<'_>,
+        ) {
+        }
+
+        unsafe extern "system" fn destroy_pipeline(
+            _device: vk::Device,
+            _pipeline: vk::Pipeline,
+            _allocator: *const vk::AllocationCallbacks<'_>,
+        ) {
+        }
+
+        let device = unsafe {
+            ash::Device::load_with(
+                |name| match name.to_bytes() {
+                    b"vkCreateShaderModule" => create_shader_module as *const core::ffi::c_void,
+                    b"vkCreateGraphicsPipelines" => create_pipelines as *const core::ffi::c_void,
+                    b"vkDestroyShaderModule" => destroy_shader_module as *const core::ffi::c_void,
+                    b"vkDestroyPipeline" => destroy_pipeline as *const core::ffi::c_void,
+                    _ => std::ptr::null(),
+                },
+                vk::Device::null(),
+            )
+        };
+
+        let libraries = Arc::new(Libraries::new(
+            device.clone(),
+            vk::PipelineLayout::null(),
+            vk::PipelineCache::null(),
+            true,
+            Default::default(),
+            None,
+            None,
+        ));
+        let mut pool = PipelinePool::new();
+        let stats = Arc::new(ShaderCompileStats::default());
+
+        // Two vertex shaders differing only in guest vertex stream binding (`0` vs `3`), which
+        // translate to byte-for-byte identical SPIR-V.
+        let mut vs_a = [
+            0x30052003u32,
+            0x00001200,
+            0xc4000000,
+            0x00001005,
+            0x00001200,
+            0xc2000000,
+            0x00001006,
+            0x10071200,
+            0x22000000,
+            0x30081000,
+            (crate::shader::format::K_32_32_32_32_FLOAT << 16) | 0x688,
+            8,
+            0x00080000,
+            (crate::shader::format::K_32_32_32_32_FLOAT << 16) | 0x688,
+            (4 << 8) | 8,
+            0xc80f8000,
+            0x00000000,
+            0xc2000000,
+            0xc80f803e,
+            0x00000000,
+            0xc2010100,
+            0xc8000000,
+            0x00000000,
+            0x02000000,
+        ];
+        vs_a[9] &= !(7 << 27);
+        let mut vs_b = vs_a;
+        vs_b[9] |= 3 << 20;
+        vs_b[13] |= 1 << 30; // mini fetch inherits stream 3
+
+        // The interface the GPU thread would bind each shader with
+        let inspected = |words: &[u32], stage| {
+            crate::shader::inspect_interface(words, stage, &ControlConstants::default(), 0, 0)
+                .expect("inspected")
+                .expect("inspectable")
+        };
+        let make_vs = |key: u64, words: &[u32]| {
+            LazyShaderModule::deferred(
+                device.clone(),
+                ModuleRecipe {
+                    key,
+                    words: Arc::from(words),
+                    stage: Stage::Vertex,
+                    interpolants: 0,
+                    volumes: 0,
+                    cubes: 0,
+                    control: ControlConstants::default(),
+                    sampler_lod_bias_limit: None,
+                    dump_spirv: None,
+                    keep_vertex_spirv: true,
+                    interface: inspected(words, Stage::Vertex),
+                },
+                stats.clone(),
+            )
+        };
+        let mod_a = make_vs(101, &vs_a);
+        let mod_b = make_vs(102, &vs_b);
+        let mod_ps = LazyShaderModule::deferred(
+            device.clone(),
+            ModuleRecipe {
+                key: 201,
+                words: Arc::from(NULL_PIXEL_SHADER.as_slice()),
+                stage: Stage::Pixel,
+                interpolants: 0,
+                volumes: 0,
+                cubes: 0,
+                control: ControlConstants::default(),
+                sampler_lod_bias_limit: None,
+                dump_spirv: None,
+                keep_vertex_spirv: false,
+                interface: inspected(&NULL_PIXEL_SHADER, Stage::Pixel),
+            },
+            stats.clone(),
+        );
+        // None translated on the caller thread yet.
+        assert!(mod_a.spirv_words().is_none());
+        assert!(mod_ps.spirv_words().is_none());
+
+        let part_a = libraries.prebuild_vertex_shader(&pool, 101, mod_a.clone(), true, false);
+        let part_b = libraries.prebuild_vertex_shader(&pool, 102, mod_b.clone(), true, false);
+        let part_ps = libraries.prebuild_fragment_shader(&pool, 201, mod_ps.clone(), false, 1);
+
+        for part in [&part_a, &part_b, &part_ps] {
+            if let Some(job) = part.job.get().and_then(Weak::upgrade) {
+                assert_eq!(job.wait().unwrap().as_raw(), 77);
+            }
+        }
+        assert_eq!(MODULES_ON_WORKERS.load(Ordering::Relaxed), 3);
+        assert_eq!(VERTEX_LIBRARY_CREATES.load(Ordering::Relaxed), 1);
+        assert!(mod_a.spirv_words().unwrap() > 0);
+        assert!(stats.snapshot().0 > 0);
+
+        pool.finish();
+        libraries.destroy();
+        unsafe {
+            mod_a.destroy();
+            mod_b.destroy();
+            mod_ps.destroy();
+        }
     }
 }

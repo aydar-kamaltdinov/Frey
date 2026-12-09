@@ -507,3 +507,12 @@ pub fn deliver_apc(call: &mut Call, alertable: u32) -> Result<Option<Outcome>, F
         arguments: vec![context as u64, io_status as u64, 0, routine as u64],
     }))
 }
+
+/// ObOpenObjectByPointer(object, PHANDLE): a new handle to an object the caller holds
+pub fn ob_open_object_by_pointer(call: &mut Call) -> Result<Outcome, Failure> {
+    let object = call.argument_u32(0);
+    let out = call.argument_u32(1);
+    let handle = call.kernel.handles.insert(object);
+    call.memory.write_u32(out, handle)?;
+    Ok(Outcome::Return(status::SUCCESS as u64))
+}

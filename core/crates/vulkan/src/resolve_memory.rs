@@ -149,14 +149,45 @@ impl Layout {
             && self.base.abs_diff(other.base) % self.block_bytes() == 0
     }
 
-    /// The row where `inner` (a surface of the same rows at a later address) starts in this
-    /// output, when its rows lie inside this output; else None
-    pub fn place(&self, inner: &Layout) -> Option<u32> {
-        if inner.base <= self.base || !self.same_rows(inner) {
+    /// Where `inner`, a rectangle `width` elements wide written in the same pitch and element
+    /// size at a later address, lies in this output as one of its bands: (x, y). Predicated
+    /// tiling resolves its bands so. Stacked bands start whole blocks of rows on (Alone in the
+    /// Dark's 069CA000 = 068E3000 + 224 rows); bands side by side start whole tiles on within a
+    /// block of rows (Far Cry 3's 1280-wide scene: 864 columns, then 416 at 27 tiles × 4 KiB
+    /// on). For elements of 4 bytes and more a tile's elements keep their places shifted by
+    /// whole tiles (`frey_gpu::tiling::tiled_offset`; checked by a test below); smaller ones
+    /// pair rows of tiles, so their bands are only stacked.
+    pub fn place(&self, inner: &Layout, width: u32) -> Option<(u32, u32)> {
+        if inner.base <= self.base
+            || inner.pitch != self.pitch
+            || inner.texel_bytes != self.texel_bytes
+        {
             return None;
         }
-        let first = (inner.base - self.base) / self.row();
-        (first + inner.height <= self.height).then_some(first)
+        let offset = inner.base - self.base;
+        let y = offset / self.block_bytes() * self.block_rows();
+        let within_block = offset % self.block_bytes();
+        let x = match within_block {
+            0 => 0,
+            // Beside another band: the same destination (its rows as tall as this output's),
+            // whole tiles on. A shorter surface a whole number of tiles into a block of rows is
+            // memory reused, not a band (Far Cry 3's 1024×384 targets at 06B21000, 06B23000…
+            // inside a 1024×1024 output: placed there, their own images went stale)
+            _ if self.texel_bytes >= ROW_BLOCK_MIN_BYTES
+                && inner.height == self.height
+                && within_block.is_multiple_of(self.tile_bytes()) =>
+            {
+                within_block / self.tile_bytes() * TILE
+            }
+            _ => return None,
+        };
+        let inside = x + width <= self.pitch && y + inner.height <= self.height;
+        inside.then_some((x, y))
+    }
+
+    /// Bytes of one tile's column of a block of rows: TILE elements by `block_rows`
+    fn tile_bytes(&self) -> u32 {
+        TILE * self.block_rows() * self.texel_bytes
     }
 }
 
@@ -222,7 +253,6 @@ impl Ranges {
         Some(next)
     }
 
-    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -390,44 +420,130 @@ mod tests {
         // Alone in the Dark's 1056-wide outputs: bands of 224 rows at base + 224 rows
         let output = layout(0x068E_3000, 1056, 600);
         assert_eq!(output.row(), 1056 * 4);
-        assert_eq!(output.place(&layout(0x069C_A000, 1056, 224)), Some(224));
-        assert_eq!(output.place(&layout(0x06AB_1000, 1056, 152)), Some(448));
-        // Another pitch, another element size or its own base: no place
-        assert_eq!(output.place(&layout(0x069C_A000, 1024, 224)), None);
         assert_eq!(
-            output.place(&Layout {
-                texel_bytes: 8,
-                ..layout(0x069C_A000, 1056, 224)
-            }),
+            output.place(&layout(0x069C_A000, 1056, 224), 1056),
+            Some((0, 224))
+        );
+        assert_eq!(
+            output.place(&layout(0x06AB_1000, 1056, 152), 1056),
+            Some((0, 448))
+        );
+        // Another pitch, another element size or its own base: no place
+        assert_eq!(output.place(&layout(0x069C_A000, 1024, 224), 1024), None);
+        assert_eq!(
+            output.place(
+                &Layout {
+                    texel_bytes: 8,
+                    ..layout(0x069C_A000, 1056, 224)
+                },
+                1056
+            ),
             None
         );
-        assert_eq!(output.place(&output), None);
+        assert_eq!(output.place(&output, 1056), None);
+    }
+
+    #[test]
+    fn bands_side_by_side_are_places_in_their_output() {
+        // Far Cry 3's 1280×704 scene in two bands: 864 columns at 05435000, the other 416 at
+        // 05450000, 27 tiles of 4 KiB on
+        let scene = layout(0x0543_5000, 1280, 704);
+        let right = layout(0x0545_0000, 1280, 704);
+        assert_eq!(scene.place(&right, 416), Some((864, 0)));
+        // Wider than the columns left: a surface of its own
+        assert_eq!(scene.place(&right, 417), None);
+        // Half a tile on: no band
+        assert_eq!(scene.place(&layout(0x0545_0800, 1280, 704), 416), None);
+        // 2-byte elements pair rows of tiles: only stacked bands
+        let narrow = Layout {
+            texel_bytes: 2,
+            ..scene
+        };
+        assert_eq!(
+            narrow.place(
+                &Layout {
+                    texel_bytes: 2,
+                    ..right
+                },
+                416
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_shorter_surface_tiles_into_an_output_is_no_band() {
+        // Far Cry 3: 1024-wide targets of 384 / 448 / 512 rows at 8 KiB steps were placed in
+        // the 1024×1024 output at 068D3000 ("band at (576,640)"): each is a surface of its own
+        let output = layout(0x068D_3000, 1024, 1024);
+        for (base, height) in [(0x06B6_5000, 384), (0x06B2_7000, 448), (0x06AE_5000, 512)] {
+            assert_eq!(
+                output.place(&layout(base, 1024, height), 128),
+                None,
+                "{base:08X}"
+            );
+        }
+        // The same destination declared again, a whole number of tiles on: a band beside
+        let scene = layout(0x0543_5000, 1280, 704);
+        assert_eq!(
+            scene.place(&layout(0x0545_0000, 1280, 704), 416),
+            Some((864, 0))
+        );
+    }
+
+    #[test]
+    fn a_band_side_by_side_keeps_every_element_in_place() {
+        // A band k tiles to the right, written from its own base, puts each element where the
+        // whole surface has it (the shift `place` relies on)
+        for bytes in [4, 8, 16] {
+            let pitch = 1280;
+            for tiles in [1, 27] {
+                let shift = tiles * TILE;
+                let band_base = frey_gpu::tiling::tiled_offset(shift, 0, pitch, bytes);
+                for y in (0..96).step_by(3) {
+                    for x in (0..pitch - shift).step_by(7) {
+                        assert_eq!(
+                            frey_gpu::tiling::tiled_offset(x + shift, y, pitch, bytes),
+                            band_base + frey_gpu::tiling::tiled_offset(x, y, pitch, bytes),
+                            "{bytes} bytes, {tiles} tiles, ({x},{y})"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
     fn a_surface_inside_a_block_of_rows_is_no_place() {
-        // "band at (704,32)" in an earlier log: 06665000 starts 55 tiles into 0662E000
+        // "band at (704,32)" in an earlier log: 06665000 starts 55 tiles into 0662E000, but
+        // its 1056 columns do not fit beside column 704: memory reused, no band
         let output = layout(0x0662_E000, 1056, 672);
-        assert_eq!(output.place(&layout(0x0666_5000, 1056, 224)), None);
+        assert_eq!(output.place(&layout(0x0666_5000, 1056, 224), 1056), None);
         // 2-byte elements: 32 rows in is inside a block of 64
         let narrow = Layout {
             texel_bytes: 2,
             ..layout(0x1000_0000, 1056, 600)
         };
         assert_eq!(
-            narrow.place(&Layout {
-                base: 0x1000_0000 + 1056 * 32 * 2,
-                ..narrow
-            }),
+            narrow.place(
+                &Layout {
+                    base: 0x1000_0000 + 1056 * 32 * 2,
+                    ..narrow
+                },
+                1056
+            ),
             None
         );
         assert_eq!(
-            narrow.place(&Layout {
-                base: 0x1000_0000 + 1056 * 64 * 2,
-                height: 64,
-                ..narrow
-            }),
-            Some(64)
+            narrow.place(
+                &Layout {
+                    base: 0x1000_0000 + 1056 * 64 * 2,
+                    height: 64,
+                    ..narrow
+                },
+                1056
+            ),
+            Some((0, 64))
         );
     }
 
@@ -436,14 +552,14 @@ mod tests {
         // 224 rows on: past a 224-row output, inside it once it grew to 448. Forza Horizon 2's
         // 720-row scene starting at row 480 of a 720-row output is its own image
         let output = layout(0x06EF_1000, 1056, 224);
-        assert_eq!(output.place(&layout(0x06FD_8000, 1056, 224)), None);
+        assert_eq!(output.place(&layout(0x06FD_8000, 1056, 224), 1056), None);
         assert_eq!(
-            layout(0x06EF_1000, 1056, 448).place(&layout(0x06FD_8000, 1056, 224)),
-            Some(224)
+            layout(0x06EF_1000, 1056, 448).place(&layout(0x06FD_8000, 1056, 224), 1056),
+            Some((0, 224))
         );
         let scene = layout(0x1000_0000, 1280, 720);
         assert_eq!(
-            scene.place(&layout(0x1000_0000 + 480 * 1280 * 4, 1280, 720)),
+            scene.place(&layout(0x1000_0000 + 480 * 1280 * 4, 1280, 720), 1280),
             None
         );
     }

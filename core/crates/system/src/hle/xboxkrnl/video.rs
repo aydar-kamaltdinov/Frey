@@ -361,6 +361,13 @@ pub fn vd_set_display_mode(_call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(0))
 }
 
+/// VdSetDisplayModeOverride(...): as VdSetDisplayMode, the output mode stays fixed
+pub fn vd_set_display_mode_override(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel
+        .note_once("VdSetDisplayModeOverride: the output mode stays fixed");
+    Ok(Outcome::Return(0))
+}
+
 /// VdGetCurrentDisplayInformation(PDISPLAY_INFO): layout from xkelib
 /// `kernel/kePrivateStructs.h` (`DISPLAY_INFO`, `sizeof == 0x58` / 88 bytes).
 const DISPLAY_INFORMATION_SPAN: u32 = 0x58;

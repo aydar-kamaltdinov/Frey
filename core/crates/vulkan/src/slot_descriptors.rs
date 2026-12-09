@@ -21,6 +21,13 @@ pub(crate) enum ImageBindings {
         depth: vk::ImageView,
         stencil: vk::ImageView,
     },
+    /// An EDRAM load's colour source (`edram_transfer`)
+    EdramColour(vk::ImageView),
+    /// An EDRAM load's depth source
+    EdramDepth {
+        depth: vk::ImageView,
+        stencil: vk::ImageView,
+    },
 }
 
 /// Indices match the renderer's descriptor reset counters.

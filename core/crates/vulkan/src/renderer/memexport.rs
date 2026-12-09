@@ -8,9 +8,7 @@ use frey_gpu::bus::{physical_address, GpuBus};
 use frey_gpu::renderer::Draw;
 use frey_gpu::texture::FetchConstant;
 
-use crate::geometry_state::{
-    primitive, reg, SOURCE_DMA, TESS_MODE_ADAPTIVE, TESS_MODE_MASK, VGT_HOS_CNTL,
-};
+use crate::geometry_state::{primitive, reg, SOURCE_DMA, TESS_MODE_ADAPTIVE, TESS_MODE_MASK};
 use crate::shader;
 
 use super::{debug, memory_export_words, DrawStages, PassEnd, VulkanRenderer};
@@ -173,7 +171,7 @@ impl VulkanRenderer {
         // waiting there cost 29.1 -> 22.8 fps on the phone (~24 ms a frame on the GPU).
         // Debugging (env FREY_EXPORT_WAIT_PATCHES): wait for this frame's factors
         let factors_only = draw.primitive() == primitive::QUAD_PATCH
-            && r.get(VGT_HOS_CNTL) & TESS_MODE_MASK == TESS_MODE_ADAPTIVE
+            && r.get(reg::VGT_HOS_CNTL) & TESS_MODE_MASK == TESS_MODE_ADAPTIVE
             && env_once!("FREY_EXPORT_WAIT_PATCHES").is_none();
         if draw.source_select() == SOURCE_DMA && !factors_only {
             let size = if draw.index_32() { 4 } else { 2 };

@@ -8,7 +8,9 @@
 // image), and the pixel takes one sample (1-4: samples 0-3), the mean of a pair (5: 0 and 1,
 // 6: 2 and 3) or the mean of all four (7). Bits 9-11 of `gather`: the result clamped to 0..1
 // (1) or -1..1 (2), as a resolve into a fixed-point format stores it, (3) RGB as 7e3 bits, or
-// (4) clamped to the 7e3 range (RGB 0..31.875, alpha 0..1), as a 7e3 surface holds it
+// (4) clamped to the 7e3 range (RGB 0..31.875, alpha 0..1), as a 7e3 surface holds it, or (5)
+// as the unsigned 16-bit integers a resolve stores (0..65535, rounded), over 65535: the
+// fraction a 16-bit image reads
 #version 450
 
 layout(set = 0, binding = 0) uniform sampler2D source;
@@ -81,5 +83,7 @@ void main() {
             color.a);
     } else if (range == 4u) {
         color = clamp(color, vec4(0.0), vec4(31.875, 31.875, 31.875, 1.0));
+    } else if (range == 5u) {
+        color = round(clamp(color, 0.0, 65535.0)) / 65535.0;
     }
 }

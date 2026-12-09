@@ -106,11 +106,12 @@ pub fn xam_show_keyboard_ui(call: &mut Call) -> Result<Outcome, Failure> {
     finish(call, overlapped, ERROR_SUCCESS)
 }
 
-/// XamShowGamerCardUIForXUID / XamShowAchievementsUI / XamShowMarketplaceUI: the screen is
+/// XamShowGamerCardUIForXUID / XamShowAchievementsUI / XamShowMarketplaceUI /
+/// XamShowFriendsUI / XamShowMarketplaceDownloadItemsUI: the screen is
 /// closed at once (the title goes on as after the player left it); noted once each
 pub fn xam_show_closed_at_once(call: &mut Call) -> Result<Outcome, Failure> {
     call.kernel
-        .note_once("XamShow{GamerCard,Achievements,Marketplace}UI: no UI, closed at once");
+        .note_once("XamShow{GamerCard,Achievements,Marketplace,Friends,MarketplaceDownloadItems}UI: no UI, closed at once");
     Ok(Outcome::Return(ERROR_SUCCESS))
 }
 
@@ -158,4 +159,18 @@ fn finish(call: &mut Call, overlapped: u32, result: u64) -> Result<Outcome, Fail
         return Ok(Outcome::Return(ERROR_IO_PENDING));
     }
     Ok(Outcome::Return(result))
+}
+
+/// XamResetInactivity(): the player did something, so the console's idle timer (the screen
+/// dimming after inactivity) starts over. No idle timer runs here; nothing to reset. Far Cry 4
+/// calls it as it reads the controllers (83F4245C) and ignores the result
+pub fn xam_reset_inactivity(_call: &mut Call) -> Result<Outcome, Failure> {
+    Ok(Outcome::Return(0))
+}
+
+/// XamEnableInactivityProcessing(?, enable): turns the console's idle timer on or off for the
+/// title. No idle timer runs here; accepted. Far Cry 4 (83F42468) treats a negative result as
+/// an error
+pub fn xam_enable_inactivity_processing(_call: &mut Call) -> Result<Outcome, Failure> {
+    Ok(Outcome::Return(0))
 }

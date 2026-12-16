@@ -44,10 +44,6 @@ impl SamplerOverride {
         sampler
     }
 
-    pub(crate) fn is_empty(self) -> bool {
-        self.mask == 0
-    }
-
     pub(crate) fn effective_word(self, word: u32) -> u32 {
         let mask = u32::from(self.mask) << SAMPLER_FILTER_SHIFT;
         (word & !mask) | (u32::from(self.bits) << SAMPLER_FILTER_SHIFT)
@@ -160,9 +156,26 @@ fn filter_fallback(inherited: u32) -> u32 {
 pub(crate) struct SamplerCache {
     entries: FastMap<u64, vk::Sampler>,
     linear_views: FastMap<vk::Format, bool>,
+    linear_blits: FastMap<vk::Format, bool>,
 }
 
 impl SamplerCache {
+    pub(crate) fn supports_linear_blit(&mut self, device: &Device, format: vk::Format) -> bool {
+        *self.linear_blits.entry(format).or_insert_with(|| {
+            // SAFETY: a format property query on this renderer's physical device.
+            let properties = unsafe {
+                device
+                    .instance
+                    .get_physical_device_format_properties(device.physical, format)
+            };
+            properties.optimal_tiling_features.contains(
+                vk::FormatFeatureFlags::BLIT_SRC
+                    | vk::FormatFeatureFlags::BLIT_DST
+                    | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+            )
+        })
+    }
+
     pub(crate) fn compatible_filter_word(
         &mut self,
         device: &Device,

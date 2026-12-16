@@ -804,7 +804,7 @@ impl VulkanRenderer {
             Holder::Depth(key),
             &depth_surface(key),
             rect,
-            Access::planes(Planes::HIGH24, Planes::NONE),
+            Access::planes(Planes::WORD, Planes::NONE),
         );
         self.check_pass_claim();
         self.note_lost(claimed.lost.len());

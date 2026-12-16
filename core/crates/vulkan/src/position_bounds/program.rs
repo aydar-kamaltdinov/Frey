@@ -168,7 +168,7 @@ impl PositionProgram {
                         || alu.vector_clamp()
                         || alu.vector_dest_relative()
                         || alu.scalar_dest_relative()
-                        || alu.relative_address()
+                        || alu.has_relative_constant()
                         || alu.predicate_select() >= 2
                     {
                         return None;

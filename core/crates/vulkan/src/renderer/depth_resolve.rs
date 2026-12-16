@@ -6,13 +6,15 @@
 use ash::vk;
 use frey_gpu::bus::GpuBus;
 
+use super::resolve_pass::{color_resolve_span, resolve_output_rect, ColorResolveSpan};
 use super::{debug, PassEnd, Resolved, VulkanRenderer, DEPTH_FLOAT};
 use crate::geometry_state::reg;
 use crate::resolve_memory::{Layout, Ranges};
 use crate::slot_descriptors::ImageBindings;
-use crate::xenos_formats::{scissor_point, window_offset, DEPTH_STENCIL, TARGET_HEIGHT};
+use crate::xenos_formats::{scissor_point, window_offset, DEPTH_STENCIL, RESOLVE_SWAP_RED_BLUE};
 
 impl VulkanRenderer {
+
     /// A depth resolve (RB_COPY_CONTROL source 4): the depth target's scissored region goes to
     /// an R32 float image at the destination, sampled as the 24_8 texture there (NFS MW's
     /// 1600×1600 shadow map). The depth is copied through a buffer (depth and color images
@@ -38,10 +40,16 @@ impl VulkanRenderer {
             self.ignored_note("depth resolve of a depth target never drawn skipped");
             return Ok(());
         }
-        // The destination's own size, as for colour: the EDRAM surface may be narrower, a tile of
-        // it (Far Cry 3 renders its 1280-wide depth in two tiles of an 880-wide surface; cut to
-        // the surface, the band beside the first fell outside it)
-        let (width, height) = (dest_width, dest_height.min(TARGET_HEIGHT));
+        let Some(ColorResolveSpan {
+            width: image_width,
+            height: image_height,
+            copy_width: width,
+            copy_height: height,
+        }) = color_resolve_span(dest_width, dest_height, crop, rect.extent)
+        else {
+            self.ignored_note("depth resolve of an empty area skipped");
+            return Ok(());
+        };
         let (top_left, bottom_right) = (
             scissor_point(bus.registers().get(reg::PA_SC_WINDOW_SCISSOR_TL)),
             scissor_point(bus.registers().get(reg::PA_SC_WINDOW_SCISSOR_BR)),
@@ -49,16 +57,6 @@ impl VulkanRenderer {
         let (wx, wy) = window_offset(bus.registers().get(reg::PA_SC_WINDOW_OFFSET));
         let source_x = rect.offset.x as u32;
         let source_y = rect.offset.y as u32;
-        // The image is the whole destination; the copy is this band of it
-        let (image_width, image_height) = (width, height);
-        let (width, height) = (
-            width.saturating_sub(crop[0]).min(rect.extent.width),
-            height.saturating_sub(crop[1]).min(rect.extent.height),
-        );
-        if width == 0 || height == 0 {
-            self.ignored_note("depth resolve of an empty area skipped");
-            return Ok(());
-        }
         let address = frey_gpu::bus::physical_address(dest_base);
         self.end_pass(PassEnd::ResolveDepth);
         self.depth_color.prepare_resolve(&self.context)?;
@@ -86,12 +84,15 @@ impl VulkanRenderer {
             height: crop[1] + height,
             texel_bytes: 4,
         };
-        let band = self.resolved.iter().find_map(|(&start, r)| {
-            (r.image.format == vk::Format::R32_SFLOAT)
-                .then(|| r.memory.place(&written, crop[0] + width))
-                .flatten()
-                .map(|(band_x, band_y)| (start, band_x, band_y))
-        });
+        let band = self.resolve_band(
+            &written,
+            crop[0] + width,
+            vk::Format::R32_SFLOAT,
+            image_width,
+            image_height,
+            (wx, wy),
+            false,
+        );
         if debug().log_resolves && self.log.len() < 4000 {
             self.log.push(format!(
                 "depth resolve dest {address:08X} {dest_width}x{dest_height} band {band:X?} source ({source_x},{source_y}) copy {width}x{height} scissor {top_left:?}-{bottom_right:?} window ({wx},{wy}) depth base {base:03X} pitch {pitch}"
@@ -99,71 +100,40 @@ impl VulkanRenderer {
         }
         let (address, dest_x, dest_y) = band.unwrap_or((address, 0, 0));
         let (dest_x, dest_y) = (dest_x + crop[0], dest_y + crop[1]);
-        let (width, height) = match band {
+        let (bound_w, bound_h) = match band {
             Some(_) => {
                 let image = &self.resolved[&address].image;
-                (
-                    width.min(image.width.saturating_sub(dest_x)),
-                    height.min(image.height.saturating_sub(dest_y)),
-                )
+                (image.width, image.height)
             }
-            None => (width, height),
+            None => (image_width, image_height),
         };
-        if width == 0 || height == 0 {
+        let Some(area) = resolve_output_rect(dest_x, dest_y, width, height, bound_w, bound_h)
+        else {
             return Err("depth resolve rectangle outside its output image".into());
-        }
-        let fits = band.is_some()
-            || self.resolved.get(&address).is_some_and(|r| {
-                r.image.width == image_width
-                    && r.image.height == image_height
-                    && r.image.format == vk::Format::R32_SFLOAT
-            });
-        if !fits && self.unpark(address, vk::Format::R32_SFLOAT, image_width, image_height) {
-            // The depth output made here before, kept while colour was resolved here
-        } else if !fits {
-            self.park(address);
-            let usage = crate::depth_color::NUMERIC_RESOLVE_USAGE;
-            let image = self
-                .context
-                .image(
-                    image_width,
-                    image_height,
-                    vk::Format::R32_SFLOAT,
-                    usage,
-                    vk::ImageAspectFlags::COLOR,
-                )
-                .map_err(|e| e.to_string())?;
-            self.outputs_made[1] += 1;
-            self.clear_new_image(image.image);
-            self.resolved_writes += 1;
-            // A resolve output appeared or went (`resolved_generation`)
-            self.resolved_generation += 1;
-            self.resolved.insert(
-                address,
-                Resolved::new(
-                    image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    self.resolved_writes,
-                    Layout {
-                        base: address,
-                        pitch: image_width,
-                        height: image_height,
-                        texel_bytes: 4,
-                    },
-                ),
-            );
-        }
-        let area = vk::Rect2D {
-            offset: vk::Offset2D {
-                x: dest_x as i32,
-                y: dest_y as i32,
-            },
-            extent: vk::Extent2D { width, height },
         };
+        let (width, height) = (area.extent.width, area.extent.height);
+        self.drain_overlapping_writebacks(
+            bus,
+            address,
+            image_width.saturating_mul(image_height).saturating_mul(4),
+        );
+        self.ensure_resolve_output(
+            address,
+            image_width,
+            image_height,
+            vk::Format::R32_SFLOAT,
+            4,
+            band.is_some(),
+            true,
+        )?;
         let tiled = bus.registers().get(reg::RB_COPY_DEST_INFO) & (1 << 3) == 0;
         let copied_end = written.copied_watch_end(crop, [width, height], tiled);
-        self.note_resolve_memory(bus, address, 4, copied_end);
+        self.note_resolve_memory(bus, address, copied_end);
         self.mark_written(address, area);
+        let watched_bytes = self.resolved[&address].watched_bytes;
+        if watched_bytes > 0 && bus.has_gpu_read(address, watched_bytes) {
+            self.unprotect_if_clear(bus, address, watched_bytes);
+        }
         self.resolved_writes += 1;
         let output_version = self.resolved_writes;
         self.resolved.get_mut(&address).expect("inserted").version = output_version;
@@ -171,6 +141,8 @@ impl VulkanRenderer {
         // An RGBA8 fetch of the same memory needs the stored depth/stencil bits, rather than
         // (z,0,0,1) from the numeric R32 view. Preserve them now, before EDRAM is reused.
         self.ensure_packed_depth(address, output_version)?;
+        let swapped = bus.registers().get(reg::RB_COPY_DEST_INFO) & RESOLVE_SWAP_RED_BLUE != 0;
+        self.packed_depth.get_mut(&address).expect("made").swapped = swapped;
         if samples > 1 {
             let dst = self
                 .msaa_depth_resolved

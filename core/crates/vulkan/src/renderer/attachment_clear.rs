@@ -14,6 +14,75 @@ use super::{
     MAX_TARGETS,
 };
 
+fn clear_rect_area(rect: vk::Rect2D) -> vk::ClearRect {
+    vk::ClearRect {
+        rect,
+        base_array_layer: 0,
+        layer_count: 1,
+    }
+}
+
+fn rect_inside(rect: vk::Rect2D, area: (u32, u32)) -> bool {
+    rect.offset.x as u32 + rect.extent.width <= area.0
+        && rect.offset.y as u32 + rect.extent.height <= area.1
+}
+
+fn rect_below(rect: vk::Rect2D, height: u32) -> bool {
+    i64::from(rect.offset.y) >= i64::from(height)
+}
+
+fn rect_covers(rect: vk::Rect2D, area: vk::Rect2D) -> bool {
+    rect.offset.x <= area.offset.x
+        && rect.offset.y <= area.offset.y
+        && rect.offset.x as i64 + rect.extent.width as i64
+            >= area.offset.x as i64 + area.extent.width as i64
+        && rect.offset.y as i64 + rect.extent.height as i64
+            >= area.offset.y as i64 + area.extent.height as i64
+}
+
+fn rect_covers_image(rect: vk::Rect2D, width: u32, height: u32) -> bool {
+    rect.offset.x == 0
+        && rect.offset.y == 0
+        && rect.extent.width >= width
+        && rect.extent.height >= height
+}
+
+/// Cuts clears matching `matches` at the bottom of a pass of `area` (width, height): the part
+/// below waits for a taller pass. Returns false when a clear does not fit the pass's width.
+fn partition_clears<T: Copy>(
+    clears: &mut Vec<T>,
+    area: (u32, u32),
+    matches: impl Fn(&T) -> bool,
+    rect_mut: impl Fn(&mut T) -> &mut vk::Rect2D,
+) -> bool {
+    let (width, height) = area;
+    let mut i = 0;
+    while i < clears.len() {
+        let mut clear = clears[i];
+        i += 1;
+        let rect = *rect_mut(&mut clear);
+        if !matches(&clear) || rect_below(rect, height) {
+            continue;
+        }
+        if rect.offset.x < 0
+            || rect.offset.y < 0
+            || i64::from(rect.offset.x) + i64::from(rect.extent.width) > i64::from(width)
+        {
+            return false;
+        }
+        let upper = height - rect.offset.y as u32;
+        if rect.extent.height > upper {
+            rect_mut(&mut clears[i - 1]).extent.height = upper;
+            let lower_rect = rect_mut(&mut clear);
+            lower_rect.offset.y = height as i32;
+            lower_rect.extent.height -= upper;
+            clears.insert(i, clear);
+            i += 1;
+        }
+    }
+    true
+}
+
 /// A colour clear of a resolve not recorded yet (`VulkanRenderer::pending_clears`)
 #[derive(Clone, Copy)]
 pub(super) struct PendingClear {
@@ -36,32 +105,21 @@ impl PendingClear {
     }
 
     pub(super) fn area(&self) -> vk::ClearRect {
-        vk::ClearRect {
-            rect: self.rect,
-            base_array_layer: 0,
-            layer_count: 1,
-        }
+        clear_rect_area(self.rect)
     }
 
     /// Whether the rectangle lies within a pass of `area` (width, height)
     pub(super) fn inside(&self, area: (u32, u32)) -> bool {
-        let right = self.rect.offset.x as u32 + self.rect.extent.width;
-        let bottom = self.rect.offset.y as u32 + self.rect.extent.height;
-        right <= area.0 && bottom <= area.1
+        rect_inside(self.rect, area)
     }
 
     /// A band below the render area cannot affect any pixel of this pass.
     pub(super) fn below(&self, height: u32) -> bool {
-        i64::from(self.rect.offset.y) >= i64::from(height)
+        rect_below(self.rect, height)
     }
 
     pub(super) fn covers(&self, area: vk::Rect2D) -> bool {
-        self.rect.offset.x <= area.offset.x
-            && self.rect.offset.y <= area.offset.y
-            && self.rect.offset.x as i64 + self.rect.extent.width as i64
-                >= area.offset.x as i64 + area.extent.width as i64
-            && self.rect.offset.y as i64 + self.rect.extent.height as i64
-                >= area.offset.y as i64 + area.extent.height as i64
+        rect_covers(self.rect, area)
     }
 
     /// The lowest row a later whole clear still has to cover.
@@ -79,38 +137,13 @@ impl PendingClear {
     }
 }
 
-/// Partition colour clears at the next pass boundary without changing their order on any row.
 fn partition_for_pass(clears: &mut Vec<PendingClear>, key: TargetKey, area: (u32, u32)) -> bool {
-    let (width, height) = area;
-    let mut i = 0;
-    while i < clears.len() {
-        let clear = clears[i];
-        i += 1;
-        if clear.key != key || clear.below(height) {
-            continue;
-        }
-        let rect = clear.rect;
-        if rect.offset.x < 0
-            || rect.offset.y < 0
-            || i64::from(rect.offset.x) + i64::from(rect.extent.width) > i64::from(width)
-        {
-            return false;
-        }
-        let upper = height - rect.offset.y as u32;
-        if rect.extent.height > upper {
-            let mut lower = clear;
-            lower.rect.offset.y = height as i32;
-            lower.rect.extent.height -= upper;
-            clears[i - 1].rect.extent.height = upper;
-            clears.insert(i, lower);
-            i += 1;
-        }
-    }
-    true
+    partition_clears(clears, area, |c| c.key == key, |c| &mut c.rect)
 }
 
 /// A depth and stencil clear of a resolve not recorded yet
 /// (`VulkanRenderer::pending_depth_clears`), on the depth target `key` (base, pitch)
+#[derive(Clone, Copy)]
 pub(super) struct PendingDepthClear {
     pub(super) key: DepthKey,
     pub(super) rect: vk::Rect2D,
@@ -135,34 +168,21 @@ impl PendingDepthClear {
     }
 
     pub(super) fn area(&self) -> vk::ClearRect {
-        vk::ClearRect {
-            rect: self.rect,
-            base_array_layer: 0,
-            layer_count: 1,
-        }
+        clear_rect_area(self.rect)
     }
 
     /// Whether the rectangle lies within a pass of `area` (width, height)
     pub(super) fn inside(&self, area: (u32, u32)) -> bool {
-        let right = self.rect.offset.x as u32 + self.rect.extent.width;
-        let bottom = self.rect.offset.y as u32 + self.rect.extent.height;
-        right <= area.0 && bottom <= area.1
+        rect_inside(self.rect, area)
     }
 
     pub(super) fn covers(&self, area: vk::Rect2D) -> bool {
-        self.rect.offset.x <= area.offset.x
-            && self.rect.offset.y <= area.offset.y
-            && self.rect.offset.x as i64 + self.rect.extent.width as i64
-                >= area.offset.x as i64 + area.extent.width as i64
-            && self.rect.offset.y as i64 + self.rect.extent.height as i64
-                >= area.offset.y as i64 + area.extent.height as i64
+        rect_covers(self.rect, area)
     }
-}
 
-impl PendingDepthClear {
     /// A band below the render area cannot affect any pixel of this pass
     pub(super) fn below(&self, height: u32) -> bool {
-        i64::from(self.rect.offset.y) >= i64::from(height)
+        rect_below(self.rect, height)
     }
 }
 
@@ -184,39 +204,7 @@ pub(super) fn partition_depth_for_pass(
     key: DepthKey,
     area: (u32, u32),
 ) -> bool {
-    let (width, height) = area;
-    let mut i = 0;
-    while i < clears.len() {
-        let clear = &mut clears[i];
-        i += 1;
-        if clear.key != key || clear.below(height) {
-            continue;
-        }
-        let rect = clear.rect;
-        if rect.offset.x < 0
-            || rect.offset.y < 0
-            || i64::from(rect.offset.x) + i64::from(rect.extent.width) > i64::from(width)
-        {
-            return false;
-        }
-        let upper = height - rect.offset.y as u32;
-        if rect.extent.height > upper {
-            clear.rect.extent.height = upper;
-            let mut lower_rect = rect;
-            lower_rect.offset.y = height as i32;
-            lower_rect.extent.height -= upper;
-            let lower = PendingDepthClear {
-                key,
-                rect: lower_rect,
-                depth: clear.depth,
-                stencil: clear.stencil,
-                aspects: clear.aspects,
-            };
-            clears.insert(i, lower);
-            i += 1;
-        }
-    }
-    true
+    partition_clears(clears, area, |c| c.key == key, |c| &mut c.rect)
 }
 
 pub(super) fn color_clear_in_pass(
@@ -341,6 +329,51 @@ impl VulkanRenderer {
         Ok(())
     }
 
+    /// Records a standalone dynamic rendering pass to execute a single color or depth clear.
+    #[allow(clippy::too_many_arguments)]
+    fn record_standalone_clear(
+        &mut self,
+        view: vk::ImageView,
+        layout: vk::ImageLayout,
+        is_depth: bool,
+        whole: bool,
+        dependency: Option<attachment_sync::Dependency>,
+        rect: vk::Rect2D,
+        attachment: vk::ClearAttachment,
+        area: vk::ClearRect,
+    ) {
+        self.rec.commands(move |device, command| {
+            attachment_sync::record(device, command, &[dependency]);
+            let info = vk::RenderingAttachmentInfo::default()
+                .image_view(view)
+                .image_layout(layout)
+                .load_op(if whole {
+                    vk::AttachmentLoadOp::CLEAR
+                } else {
+                    vk::AttachmentLoadOp::LOAD
+                })
+                .clear_value(attachment.clear_value)
+                .store_op(vk::AttachmentStoreOp::STORE);
+            let color_attachments = [info];
+            let rendering = vk::RenderingInfo::default()
+                .render_area(rect)
+                .layer_count(1);
+            let rendering = if is_depth {
+                rendering.depth_attachment(&info).stencil_attachment(&info)
+            } else {
+                rendering.color_attachments(&color_attachments)
+            };
+            // SAFETY: a rendering pass of its own around the clear, the image in that layout
+            unsafe {
+                device.cmd_begin_rendering(command, &rendering);
+                if !whole {
+                    device.cmd_clear_attachments(command, &[attachment], &[area]);
+                }
+                device.cmd_end_rendering(command);
+            }
+        });
+    }
+
     /// A pending clear in a rendering pass of its own
     pub(super) fn clear_color_now(&mut self, clear: PendingClear) -> Result<(), String> {
         self.end_pass(PassEnd::ClearColor);
@@ -351,43 +384,21 @@ impl VulkanRenderer {
         )?;
         let target = self.targets.get_mut(&clear.key).expect("made");
         clear.recorded_on(target);
-        let image = &target.image;
-        let view = image.view;
+        let view = target.image.view;
         // The whole image: cleared as the pass begins, nothing loaded only to be overwritten
-        let whole = clear.rect.offset.x == 0
-            && clear.rect.offset.y == 0
-            && clear.rect.extent.width >= image.width
-            && clear.rect.extent.height >= image.height;
+        let whole = rect_covers_image(clear.rect, target.image.width, target.image.height);
         let dependency = target.rendering_access(!whole);
         self.clear_passes[1] += 1;
-        let (rect, attachment, area) = (clear.rect, clear.attachment(0), clear.area());
-        self.rec.commands(move |device, command| {
-            attachment_sync::record(device, command, &[dependency]);
-            let attachments = [vk::RenderingAttachmentInfo::default()
-                .image_view(view)
-                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .load_op(if whole {
-                    vk::AttachmentLoadOp::CLEAR
-                } else {
-                    vk::AttachmentLoadOp::LOAD
-                })
-                .clear_value(attachment.clear_value)
-                .store_op(vk::AttachmentStoreOp::STORE)];
-            // SAFETY: a rendering pass of its own around the clear, the image in that layout
-            unsafe {
-                device.cmd_begin_rendering(
-                    command,
-                    &vk::RenderingInfo::default()
-                        .render_area(rect)
-                        .layer_count(1)
-                        .color_attachments(&attachments),
-                );
-                if !whole {
-                    device.cmd_clear_attachments(command, &[attachment], &[area]);
-                }
-                device.cmd_end_rendering(command);
-            }
-        });
+        self.record_standalone_clear(
+            view,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            false,
+            whole,
+            dependency,
+            clear.rect,
+            clear.attachment(0),
+            clear.area(),
+        );
         Ok(())
     }
 
@@ -397,12 +408,8 @@ impl VulkanRenderer {
         self.end_pass(PassEnd::ClearDepth);
         let view = self.depth_layout_rows(clear.key, rect_bottom(clear.rect), DEPTH_LAYOUT)?;
         let target = self.depth_targets.get_mut(&clear.key).expect("made");
-        let image = &target.image;
         let whole = clear.aspects == DEPTH_STENCIL
-            && clear.rect.offset.x == 0
-            && clear.rect.offset.y == 0
-            && clear.rect.extent.width >= image.width
-            && clear.rect.extent.height >= image.height;
+            && rect_covers_image(clear.rect, target.image.width, target.image.height);
         let dependency = target.rendering_access(!whole);
         self.clear_passes[0] += 1;
         if debug().log_edram == Some(self.frames) {
@@ -420,35 +427,16 @@ impl VulkanRenderer {
                 std::panic::Location::caller(),
             );
         }
-        let (rect, attachment, area) = (clear.rect, clear.attachment(), clear.area());
-        self.rec.commands(move |device, command| {
-            attachment_sync::record(device, command, &[dependency]);
-            let depth = vk::RenderingAttachmentInfo::default()
-                .image_view(view)
-                .image_layout(DEPTH_LAYOUT)
-                .load_op(if whole {
-                    vk::AttachmentLoadOp::CLEAR
-                } else {
-                    vk::AttachmentLoadOp::LOAD
-                })
-                .clear_value(attachment.clear_value)
-                .store_op(vk::AttachmentStoreOp::STORE);
-            // SAFETY: a rendering pass of its own around the clear, the image in that layout
-            unsafe {
-                device.cmd_begin_rendering(
-                    command,
-                    &vk::RenderingInfo::default()
-                        .render_area(rect)
-                        .layer_count(1)
-                        .depth_attachment(&depth)
-                        .stencil_attachment(&depth),
-                );
-                if !whole {
-                    device.cmd_clear_attachments(command, &[attachment], &[area]);
-                }
-                device.cmd_end_rendering(command);
-            }
-        });
+        self.record_standalone_clear(
+            view,
+            DEPTH_LAYOUT,
+            true,
+            whole,
+            dependency,
+            clear.rect,
+            clear.attachment(),
+            clear.area(),
+        );
         Ok(())
     }
 
@@ -506,6 +494,7 @@ impl VulkanRenderer {
                 if let Some(image) = self.targets.get_mut(target) {
                     clear.recorded_on(image);
                 }
+                self.pass_target_drawn[attachment] = None;
                 clears.push((clear.attachment(attachment as u32), clear.area()));
             }
         }
@@ -520,7 +509,7 @@ impl VulkanRenderer {
             return;
         }
         self.clears_inside_open_pass += clears.len() as u64;
-        self.rec.preserve_graphics(move |device, command| {
+        self.rec.clear_in_pass(move |device, command| {
             for (attachment, rectangle) in clears {
                 // SAFETY: inside the open pass, the rectangle within its area
                 unsafe { device.cmd_clear_attachments(command, &[attachment], &[rectangle]) };

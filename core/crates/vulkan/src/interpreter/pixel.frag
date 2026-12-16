@@ -14,7 +14,8 @@
 layout(constant_id = 0) const int SHOW_REGISTER = -1;
 layout(constant_id = 1) const int SHOW_COMPONENT = -1;
 layout(constant_id = 2) const float SHOW_SCALE = 0.0625;
-const int SHOW_COLOR_EXPORT = r.length();
+// Colour export 0 (`interpreter::show_constants`), past every register file
+const int SHOW_COLOR_EXPORT = 64;
 // Vulkan validates the index after specialization, even in an unreachable branch.
 const uint SHOW_REGISTER_INDEX = uint(SHOW_REGISTER) % uint(r.length());
 const uint PARAM_GEN_OPENGL_CENTER = 1u << 16u;
@@ -63,7 +64,7 @@ void killIf(bool condition) { killed = killed || condition; }
 void vertexFetchEntry(uint entry, bool live) {}
 
 void main() {
-    for (uint i = 16u; i < 64u; i++) r[i] = vec4(0.0);
+    for (uint i = 16u; i < uint(REGISTER_COUNT); i++) r[i] = vec4(0.0);
     r[0] = i0;
     r[1] = i1;
     r[2] = i2;
@@ -87,7 +88,7 @@ void main() {
         float shift = (paramGen & PARAM_GEN_OPENGL_CENTER) != 0u ? 0.0 : 0.5;
         vec2 position = gl_FragCoord.xy - vec2(shift);
         float x = gl_FrontFacing ? position.x : -position.x;
-        r[(paramGen & 0xFFu) - 1u] = vec4(x, position.y, 0.0, 0.0);
+        r[reg((paramGen & 0xFFu) - 1u)] = vec4(x, position.y, 0.0, 0.0);
     }
     for (uint i = 0u; i < 4u; i++) color[i] = vec4(0.0);
     run(push.program.y + 1u, true);

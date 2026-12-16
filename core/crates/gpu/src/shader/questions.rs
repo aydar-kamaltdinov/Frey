@@ -77,6 +77,9 @@ pub fn alu(alu: Alu, source_count: u32, mut ask: impl FnMut(&'static str)) {
     }
     // Settled: the negate bit of MUL/ADD/SUB_CONST negates the result (`constant_scalar` in the
     // translator has the evidence), so it raises no question.
+    if read(3) && alu.third_constant_unaddressed() {
+        ask("open question: a third constant operand beside a relative one (read without the index)");
+    }
     if alu.relative_address() {
         ask("open question: constant indexed by a0 (an index outside 0..255 is clamped; the ISA reads NaN)");
     }

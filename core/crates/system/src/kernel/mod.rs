@@ -42,6 +42,8 @@ pub struct Kernel {
     pub clock: time::Clock,
     /// The network library's last error (WSAGetLastError; one for all threads, an approximation)
     pub network_error: u32,
+    /// Effective 13-byte XNetStartupParams from NetDll_XNetStartup (for NetDll_XNetGetOpt)
+    pub xnet_startup_params: Option<[u8; 13]>,
     /// Launch data the title set for the next title it launches (XamLoaderSetLaunchData)
     pub launch_data: Option<Vec<u8>>,
     /// The guest path of the executable the title asked to start in its place
@@ -57,6 +59,10 @@ pub struct Kernel {
     pub user_apcs: HashMap<u32, std::collections::VecDeque<[u32; 3]>>,
     /// The guest trampoline APCs run through (0 until first needed)
     pub apc_stub: u32,
+    /// The guest trampoline DPC routines run through (0 until first needed)
+    pub dpc_stub: u32,
+    /// KTHREADs of XAM tasks XamTaskCancel asked to stop (`XamTaskShouldExit` tells them)
+    pub cancelled_tasks: std::collections::HashSet<u32>,
     /// Kernel pool blocks (ExAllocatePool*)
     pub pool: pool::Pool,
     /// The title's execution info block (XamGetExecutionId; 0 until first asked)
@@ -113,7 +119,6 @@ pub struct Kernel {
 }
 
 /// `note_once_keyed` tags (bits 32 and up)
-pub const NOTE_XMA_SILENT: u64 = 1 << 32;
 pub const NOTE_CRITICAL_SECTION: u64 = 2 << 32;
 pub const NOTE_PROFILE_SETTING: u64 = 3 << 32;
 pub const NOTE_LOGON_TITLE_ID: u64 = 5 << 32;
@@ -176,9 +181,19 @@ impl Kernel {
             }
             self.profiles.signed_in[0] = Some(profile);
             let mask = self.profiles.signed_in_mask();
+            let _held = self
+                .scheduler
+                .contended
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             self.notifications
                 .post(memory, notifications::XN_SYS_SIGNINCHANGED, mask)?;
         }
+        let _held = self
+            .scheduler
+            .contended
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         self.notifications.post(memory, notifications::XN_SYS_UI, 0)
     }
 

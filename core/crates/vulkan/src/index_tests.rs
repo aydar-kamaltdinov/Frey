@@ -195,9 +195,9 @@ fn restart_is_only_applied_when_enabled_and_present() {
     assert_eq!(topology, vk::PrimitiveTopology::TRIANGLE_STRIP);
     assert_eq!(indices, [1, 99, 2]);
     assert_eq!(maximum, Some(99));
-    let (topology, _, indices) = immediate(primitive::TRIANGLE_FAN, &[1, 2, 3], Some(99), 4);
-    assert_eq!(topology, vk::PrimitiveTopology::TRIANGLE_FAN);
-    assert_eq!(indices, [5, 6, 7]);
+    let (topology, _, indices) = immediate(primitive::TRIANGLE_FAN, &[1, 2, 3, 4], Some(99), 4);
+    assert_eq!(topology, vk::PrimitiveTopology::TRIANGLE_LIST);
+    assert_eq!(indices, [5, 6, 7, 5, 7, 8]);
 }
 
 #[test]

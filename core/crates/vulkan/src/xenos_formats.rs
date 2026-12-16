@@ -85,6 +85,25 @@ pub(crate) const FORMAT_4_4_4_4: u32 = 15;
 /// Texture format 16:16:16:16 "expand": taken as four half floats (assumption; Fable II's
 /// 64×1 tables)
 pub(crate) const FORMAT_16_16_16_16_EXPAND: u32 = 29;
+/// Packed fixed-point texture formats of a2xx_sq_surfaceformat (freedreno adreno-a2xx.xml;
+/// AMD's Yamato yamato_genenum.h SurfaceFormat gives the same numbers) without an image
+/// format of their own here: their texels are converted component by component
+/// (`texture_sign`). Yamato's numbers are Xenos's wherever the games named in this file
+/// confirmed them (2-4, 6, 7, 10, 15, 18-20, 22, 24-31, 36, 38, 49, 58, 59) but not in 50-56
+/// (`frey_gpu::texture::base_format`): these are Yamato's, unconfirmed on Xenos. Components lie from the lowest bits up in the order the name
+/// lists them from the highest, as in 1:5:5:5 and 2:10:10:10 (X lowest): 6:5:5 is X 5, Y 5,
+/// Z 6; 5:5:5:1 is X 1, then Y, Z, W 5; 10:10:10:2 X 2, then three 10-bit components. Their
+/// order follows from that naming rule, not from a document that gives it
+pub(crate) const FORMAT_6_5_5: u32 = 5;
+pub(crate) const FORMAT_5_5_5_1: u32 = 13;
+pub(crate) const FORMAT_10_10_10_2: u32 = 21;
+/// FMT_32, FMT_32_32, FMT_32_32_32_32: 32-bit fixed-point components (Mesa's fd2_util.c gives
+/// them for the 32-bit non-float formats), converted to floats
+pub(crate) const FORMAT_32: u32 = 33;
+pub(crate) const FORMAT_32_32: u32 = 34;
+pub(crate) const FORMAT_32_32_32_32: u32 = 35;
+/// FMT_32_32_32_FLOAT: three floats a texel (fd2_util.c), sampled with W 1
+pub(crate) const FORMAT_32_32_32_FLOAT: u32 = 57;
 /// FMT_24_8 (a2xx_sq_surfaceformat): depth 24, stencil 8
 pub(crate) const FORMAT_24_8: u32 = 22;
 /// Texture format 24_8 float: 24-bit float depth (E4M20, `depth_color::clear_depth`) over 8-bit
@@ -125,6 +144,12 @@ fn integer_range(format: u32) -> Option<[f32; 4]> {
         FORMAT_5_6_5 => [31.0, 63.0, 31.0, 1.0],
         FORMAT_2_10_10_10 => [1023.0, 1023.0, 1023.0, 3.0],
         FORMAT_16 | FORMAT_16_16 | FORMAT_16_16_16_16 => [65535.0; 4],
+        // The converted formats (`texture_sign::element`): each component's range; a missing
+        // one reads 1 (W) or 0 (X, Y, Z: any range)
+        FORMAT_6_5_5 => [31.0, 31.0, 63.0, 1.0],
+        FORMAT_5_5_5_1 => [1.0, 31.0, 31.0, 31.0],
+        FORMAT_10_10_10_2 => [3.0, 1023.0, 1023.0, 1023.0],
+        FORMAT_32 | FORMAT_32_32 | FORMAT_32_32_32_32 => [u32::MAX as f32; 4],
         _ => return None,
     })
 }
@@ -225,10 +250,7 @@ pub(crate) fn clear_color_for_format(format: u32, value: u32) -> [f32; 4] {
             ((value >> 30) & 0x3) as f32 / 3.0,
         ],
         14 => [f32::from_bits(value), 0.0, 0.0, 1.0],
-        _ => {
-            let [a, r, g, b] = value.to_be_bytes();
-            [r, g, b, a].map(|c| c as f32 / 255.0)
-        }
+        _ => value.to_le_bytes().map(|c| c as f32 / 255.0),
     }
 }
 
@@ -258,6 +280,24 @@ pub(crate) fn stencil_states(control: u32) -> (vk::StencilOpState, vk::StencilOp
 /// on the GPU hold the colours as drawn and are sampled so; memory written back swaps them
 pub(crate) const RESOLVE_SWAP_RED_BLUE: u32 = 1 << 24;
 
+/// `output_channels` when every component reads its own channel
+pub(crate) const OUTPUT_CHANNELS_OWN: [u32; 4] = [0, 1, 2, 3];
+
+/// Which channel of a resolve output's 8:8:8:8 image (0-3: red, green, blue, alpha; 4: zero;
+/// 5: one) each component of a fetch reads. The fetch's swizzle (SQ_TEX_3 SWIZ_X..W) picks
+/// components of the texel in memory, where the image's red is component 0, or component 2
+/// when the resolve swapped red and blue (`RESOLVE_SWAP_RED_BLUE`).
+pub(crate) fn output_channels(swizzle: u32, swapped: bool) -> [u32; 4] {
+    const SWAPPED: [u32; 4] = [2, 1, 0, 3];
+    std::array::from_fn(|component| {
+        match (swizzle >> (TEXTURE_SWIZZLE_BITS * component as u32)) & 7 {
+            select @ 0..=3 if swapped => SWAPPED[select as usize],
+            select @ 0..=4 => select,
+            _ => 5,
+        }
+    })
+}
+
 /// RB_COPY_DEST_INFO bits 13-15: the number format a resolve stores in (Xenos; not in the a2xx
 /// rnndb): unsigned normalized, signed normalized, unsigned integer (`copy::Clamp`)
 pub(crate) const RESOLVE_NUMBER_SHIFT: u32 = 13;
@@ -280,8 +320,8 @@ pub(crate) fn resolve_scale(info: u32) -> f32 {
 }
 
 /// A render target's colour write scale: `RB_COLOR_INFO` bits 20-25 (`COLOR_EXP_BIAS`,
-/// AMD R6xx / Adreno a2xx signed 6-bit exponent bias) multiply RGB written to EDRAM by
-/// `2^bias`, leaving alpha untouched. Gears of War 3 renders its 16:16:16:16 fixed-point
+/// AMD R6xx / Adreno a2xx signed 6-bit exponent bias) multiply the colour written to
+/// EDRAM by `2^bias`, alpha included and before blending. Gears of War 3 renders its 16:16:16:16 fixed-point
 /// DOF/bloom passes with `+5` (`× 32`) and resolves them with `-5` (`÷ 32`); without the
 /// write bias every pass darkened RGB by 32× and blacked out the out-of-focus background.
 pub(crate) fn color_exp_scale(info: u32) -> f32 {
@@ -310,27 +350,6 @@ pub(crate) fn linear_volume_bytes(pitch: u32, height: u32, depth: u32) -> u64 {
     rows * u64::from(pitch) * 4
 }
 
-/// Endian-converted RGBA8 volume memory, compacted for the host's tightly packed image.
-pub(crate) fn linear_volume_texels(
-    source: &[u8],
-    size: [u32; 3],
-    pitch: u32,
-    select: [u32; 4],
-) -> Vec<u8> {
-    let [width, height, depth] = size;
-    let slice_rows = texture_slice_rows(height, depth);
-    let mut texels = Vec::with_capacity((width * height * depth * 4) as usize);
-    for z in 0..depth {
-        for y in 0..height {
-            for x in 0..width {
-                let at = (((z * slice_rows + y) * pitch + x) * 4) as usize;
-                push_selected(&mut texels, &source[at..at + 4], select);
-            }
-        }
-    }
-    texels
-}
-
 /// Bytes of a tiled 32-bit volume at most one block (`tiling::VOLUME_BLOCK`) wide and tall:
 /// whole blocks of 32×32×4 texels; None for a wider or taller one (its layout is not known)
 pub(crate) fn tiled_volume_bytes(width: u32, height: u32, depth: u32) -> Option<u64> {
@@ -342,31 +361,31 @@ pub(crate) fn tiled_volume_bytes(width: u32, height: u32, depth: u32) -> Option<
     Some(u64::from(depth.div_ceil(block_depth)) * block_bytes)
 }
 
-/// Endian-converted RGBA8 tiled volume memory (`tiling::tiled_volume_offset_32`), compacted
-/// for the host's tightly packed image.
-pub(crate) fn tiled_volume_texels(source: &[u8], size: [u32; 3], select: [u32; 4]) -> Vec<u8> {
-    let [width, height, depth] = size;
-    let mut texels = Vec::with_capacity((width * height * depth * 4) as usize);
-    for z in 0..depth {
-        for y in 0..height {
-            for x in 0..width {
-                let at = frey_gpu::tiling::tiled_volume_offset_32(x, y, z) as usize * 4;
-                push_selected(&mut texels, &source[at..at + 4], select);
-            }
-        }
-    }
-    texels
-}
-
-/// The four components `select` names from an RGBA8 texel (0..3 a component, 4 zero, more one)
-fn push_selected(texels: &mut Vec<u8>, data: &[u8], select: [u32; 4]) {
-    // X is the least significant byte after endian conversion, as for 2D RGBA8.
-    for &which in &select {
-        texels.push(match which {
-            0..=3 => data[which as usize],
-            4 => 0,
-            _ => 0xFF,
-        });
+/// Composes a 32-bit RGBA8 fetch endian swap (0 none, 1 8-in-16, 2 8-in-32, 3 16-in-32) with
+/// the fetch swizzle (`SQ_TEX_3 SWIZ_X..W`) into a hardware `vk::ComponentMapping`, so raw
+/// guest bytes can be copied straight to the GPU without CPU byte-swapping or swizzling.
+pub(crate) fn endian_swizzle_mapping(swizzle: u32, endian: u32) -> vk::ComponentMapping {
+    let xor = match endian & 3 {
+        1 => 1,
+        2 => 3,
+        3 => 2,
+        _ => 0,
+    };
+    let pick = |i: u32| match (swizzle >> (3 * i)) & 7 {
+        c @ 0..=3 => match c ^ xor {
+            0 => vk::ComponentSwizzle::R,
+            1 => vk::ComponentSwizzle::G,
+            2 => vk::ComponentSwizzle::B,
+            _ => vk::ComponentSwizzle::A,
+        },
+        4 => vk::ComponentSwizzle::ZERO,
+        _ => vk::ComponentSwizzle::ONE,
+    };
+    vk::ComponentMapping {
+        r: pick(0),
+        g: pick(1),
+        b: pick(2),
+        a: pick(3),
     }
 }
 
@@ -484,18 +503,37 @@ pub(crate) fn clipped_resolve_rect(
     )
 }
 
-/// A hash of guest bytes (the texture cache log's check for the same data at another
-/// address): a multiply-rotate over 8-byte words
+/// A hash of guest bytes (the texture cache log and volatile texture polling):
+/// 4-lane multiply-rotate over 32-byte blocks to saturate wide pipelines.
 pub(crate) fn bytes_hash(bytes: &[u8]) -> u64 {
-    const K: u64 = 0x9E37_79B9_7F4A_7C15;
-    let mut hash = bytes.len() as u64;
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        let word = u64::from_le_bytes(chunk.try_into().expect("8 bytes"));
-        hash = (hash ^ word).wrapping_mul(K).rotate_left(29);
+    const K0: u64 = 0x9E37_79B9_7F4A_7C15;
+    const K1: u64 = 0xBF58_476D_1CE4_E5B9;
+    let mut h0 = bytes.len() as u64;
+    let mut h1 = h0 ^ K0;
+    let mut h2 = h0.wrapping_mul(K1);
+    let mut h3 = h1.rotate_left(17);
+    let mut blocks = bytes.chunks_exact(32);
+    for block in &mut blocks {
+        let w0 = u64::from_le_bytes(block[0..8].try_into().unwrap());
+        let w1 = u64::from_le_bytes(block[8..16].try_into().unwrap());
+        let w2 = u64::from_le_bytes(block[16..24].try_into().unwrap());
+        let w3 = u64::from_le_bytes(block[24..32].try_into().unwrap());
+        h0 = (h0 ^ w0).wrapping_mul(K0).rotate_left(29);
+        h1 = (h1 ^ w1).wrapping_mul(K1).rotate_left(31);
+        h2 = (h2 ^ w2).wrapping_mul(K0).rotate_left(27);
+        h3 = (h3 ^ w3).wrapping_mul(K1).rotate_left(33);
     }
-    for &byte in chunks.remainder() {
-        hash = (hash ^ byte as u64).wrapping_mul(K).rotate_left(29);
+    let mut hash = ((h0 ^ h1).wrapping_mul(K0).rotate_left(29) ^ h2)
+        .wrapping_mul(K1)
+        .rotate_left(31)
+        ^ h3;
+    let mut tail = blocks.remainder().chunks_exact(8);
+    for chunk in &mut tail {
+        let word = u64::from_le_bytes(chunk.try_into().unwrap());
+        hash = (hash ^ word).wrapping_mul(K0).rotate_left(29);
+    }
+    for &byte in tail.remainder() {
+        hash = (hash ^ byte as u64).wrapping_mul(K0).rotate_left(29);
     }
     hash
 }
@@ -506,34 +544,9 @@ mod linear_volume_tests {
 
     #[test]
     fn a_small_volume_skips_slice_padding_and_reads_its_last_slice() {
-        let mut source = vec![0xEE; linear_volume_bytes(64, 16, 16) as usize];
-        // A synthetic identity LUT: padding cannot masquerade as any valid sample.
-        for z in 0..16usize {
-            for y in 0..16usize {
-                for x in 0..16usize {
-                    let at = ((z * 32 + y) * 64 + x) * 4;
-                    source[at..at + 4].copy_from_slice(&[
-                        2,
-                        (x * 17) as u8,
-                        (y * 17) as u8,
-                        (z * 17) as u8,
-                    ]);
-                }
-            }
-        }
-        let texels = linear_volume_texels(&source, [16, 16, 16], 64, [1, 2, 3, 0]);
-        for z in 0..16usize {
-            for y in 0..16usize {
-                for x in 0..16usize {
-                    let at = ((z * 16 + y) * 16 + x) * 4;
-                    assert_eq!(
-                        &texels[at..at + 4],
-                        &[(x * 17) as u8, (y * 17) as u8, (z * 17) as u8, 2]
-                    );
-                }
-            }
-        }
-        assert_eq!(&texels[texels.len() - 4..], &[255, 255, 255, 2]);
+        assert_eq!(texture_slice_rows(16, 16), 32);
+        // 15 full 32-row slices + 16 logical rows of the final slice = 496 rows * 64 texels * 4.
+        assert_eq!(linear_volume_bytes(64, 16, 16), (15 * 32 + 16) * 64 * 4);
     }
 
     #[test]
@@ -542,10 +555,39 @@ mod linear_volume_tests {
         assert_eq!(linear_volume_bytes(32, 32, 32), 32 * 32 * 32 * 4);
         assert_eq!(texture_slice_rows(1, 1), 1);
         assert_eq!(linear_volume_bytes(1, 1, 1), 4);
-        assert_eq!(
-            linear_volume_texels(&[1, 2, 3, 4], [1, 1, 1], 1, [0, 1, 2, 3]),
-            [1, 2, 3, 4]
-        );
+    }
+
+    #[test]
+    fn endian_swizzle_mapping_matches_cpu_endian_swap_and_swizzle() {
+        let raw = [0x11u8, 0x22, 0x33, 0x44];
+        let select = [1u32, 2, 4, 5]; // G, B, 0, 1
+        let swizzle = select[0] | (select[1] << 3) | (select[2] << 6) | (select[3] << 9);
+        let read = |swiz: vk::ComponentSwizzle| match swiz {
+            vk::ComponentSwizzle::R => raw[0],
+            vk::ComponentSwizzle::G => raw[1],
+            vk::ComponentSwizzle::B => raw[2],
+            vk::ComponentSwizzle::A => raw[3],
+            vk::ComponentSwizzle::ZERO => 0,
+            vk::ComponentSwizzle::ONE => 0xFF,
+            other => panic!("unexpected swizzle {other:?}"),
+        };
+        for endian in 0..4u32 {
+            let mut swapped = raw;
+            frey_gpu::compressed::swap_endian(&mut swapped, endian);
+            let expected = select.map(|which| match which {
+                0..=3 => swapped[which as usize],
+                4 => 0,
+                _ => 0xFF,
+            });
+            let mapping = endian_swizzle_mapping(swizzle, endian);
+            let got = [
+                read(mapping.r),
+                read(mapping.g),
+                read(mapping.b),
+                read(mapping.a),
+            ];
+            assert_eq!(got, expected, "endian {endian}");
+        }
     }
 }
 
@@ -579,9 +621,9 @@ mod clear_color_tests {
             clear_color_for_format(COLOR_2_10_10_10, 0xFFFF_FFFF),
             [1.0, 1.0, 1.0, 1.0]
         );
-        // ARGB8888 fallback (raw format 0)
+        // 8:8:8:8 (raw format 0): red in bits 7-0, green 15-8, blue 23-16, alpha 31-24
         assert_eq!(
-            clear_color_for_format(0, 0x80FF_8000),
+            clear_color_for_format(0, 0x8000_80FF),
             [1.0, 128.0 / 255.0, 0.0, 128.0 / 255.0]
         );
         // 32-bit float single channel
@@ -640,5 +682,26 @@ mod resolve_format_tests {
         // Extremes: -32 (0x20) and +31 (0x1F)
         assert_eq!(color_exp_scale(0x0200_0000), 2f32.powi(-32));
         assert_eq!(color_exp_scale(0x01F0_0000), 2f32.powi(31));
+    }
+}
+
+#[cfg(test)]
+mod output_channel_tests {
+    use super::*;
+
+    /// The fetch swizzles seen over resolve outputs: ZYXW, and XYZW or ZYXW with W one
+    #[test]
+    fn a_fetch_of_a_resolve_output_reads_memorys_components() {
+        const ZYXW: u32 = 2 | 1 << 3 | 3 << 9;
+        const XYZ_ONE: u32 = 1 << 3 | 2 << 6 | 5 << 9;
+        const ZYX_ONE: u32 = 2 | 1 << 3 | 5 << 9;
+        const ZERO: u32 = 4 | 4 << 3 | 4 << 6 | 4 << 9;
+        // A swapped resolve read ZYXW, or an unswapped one read XYZW: the colours as drawn
+        assert_eq!(output_channels(ZYXW, true), OUTPUT_CHANNELS_OWN);
+        assert_eq!(output_channels(XYZ_ONE, false), [0, 1, 2, 5]);
+        assert_eq!(output_channels(ZYX_ONE, true), [0, 1, 2, 5]);
+        // An unswapped resolve read ZYXW (Far Cry 3's depth bits): red and blue traded
+        assert_eq!(output_channels(ZYXW, false), [2, 1, 0, 3]);
+        assert_eq!(output_channels(ZERO, true), [4; 4]);
     }
 }

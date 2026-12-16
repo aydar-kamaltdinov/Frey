@@ -95,14 +95,24 @@ fn scan_directory(root: &Path) -> Result<()> {
     let result = scan::scan(root);
     for game in &result.games {
         match game.metadata() {
-            Ok(metadata) => println!(
-                "{:<5} {:08X}  {:<40}  icon {:>6} B  {}",
-                game.format.label(),
-                metadata.title_id,
-                metadata.title,
-                metadata.icon.len(),
-                game.path.display()
-            ),
+            Ok(metadata) => {
+                let title = if metadata.disc_count > 1 {
+                    format!(
+                        "{} (disc {}/{})",
+                        metadata.title, metadata.disc_number, metadata.disc_count
+                    )
+                } else {
+                    metadata.title
+                };
+                println!(
+                    "{:<5} {:08X}  {:<40}  icon {:>6} B  {}",
+                    game.format.label(),
+                    metadata.title_id,
+                    title,
+                    metadata.icon.len(),
+                    game.path.display()
+                );
+            }
             Err(error) => println!(
                 "{:<5} ?         {}  ({error})",
                 game.format.label(),

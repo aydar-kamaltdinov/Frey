@@ -97,6 +97,29 @@ pub fn xam_user_create_achievement_enumerator(call: &mut Call) -> Result<Outcome
     Ok(Outcome::Return(ERROR_SUCCESS))
 }
 
+/// Upper-bound row budget reported for an empty XamUserCreateStatsEnumerator buffer
+const STATS_ROW_BUDGET: u32 = 0x100;
+
+/// XamUserCreateStatsEnumerator(title id, kind, pivot, rows, spec count, specs*,
+/// DWORD* buffer size, HANDLE*) (Red Dead Redemption 82C63CE4, Shadow of Mordor 82646A04):
+/// offline profiles hold no Live leaderboard rows, so an empty enumeration handle is returned.
+pub fn xam_user_create_stats_enumerator(call: &mut Call) -> Result<Outcome, Failure> {
+    let rows = call.argument_u32(3).max(1);
+    let size_out = call.argument_u32(6);
+    let handle_out = call.argument_u32(7);
+    if size_out != 0 {
+        call.memory.write_u32(size_out, rows * STATS_ROW_BUDGET)?;
+    }
+    let object = call.data.allocate(call.memory, ENUMERATOR_OBJECT_SIZE)?;
+    let handle = call.kernel.handles.insert(object);
+    if handle_out != 0 {
+        call.memory.write_u32(handle_out, handle)?;
+    }
+    call.kernel
+        .note_once("stats: none stored (enumerations are empty)");
+    Ok(Outcome::Return(ERROR_SUCCESS))
+}
+
 /// XamEnumerate(HANDLE, flags, buffer, size, PDWORD items returned, XOVERLAPPED*): the next
 /// items of a content enumeration as XCONTENT_DATA, as many as the enumeration's item count
 /// and the buffer allow; ERROR_NO_MORE_FILES once none is left (other enumerations are empty)
@@ -235,6 +258,9 @@ pub fn xam_content_get_device_data(call: &mut Call) -> Result<Outcome, Failure> 
 const CONTENT_DATA_TYPE: u32 = 0x4;
 const CONTENT_DATA_FILE_NAME: u32 = 0x108;
 const CONTENT_FILE_NAME_LENGTH: usize = 42;
+/// XCONTENT_DATA_INTERNAL: XCONTENT_DATA's fields at their places, then the owner's XUID
+/// (and the title id at +0x140), as NHL Legacy fills it (836FB434)
+const CONTENT_DATA_INTERNAL_XUID: u32 = 0x138;
 /// Longest root name read (`save`)
 const ROOT_NAME_LIMIT: usize = 64;
 /// XamContentCreate creation dispositions (flags & 0xF) and its dispositions out
@@ -276,7 +302,7 @@ fn root_name(call: &mut Call, address: u32) -> Result<String, Failure> {
 /// package named by the content data and mounts it at `<root name>:`.
 pub fn xam_content_create(call: &mut Call) -> Result<Outcome, Failure> {
     let overlapped = call.argument_u32(6);
-    content_create(call, overlapped)
+    user_content_create(call, overlapped)
 }
 
 /// XamContentCreateEx(user, root name, XCONTENT_DATA*, flags, DWORD* disposition, DWORD*
@@ -284,17 +310,40 @@ pub fn xam_content_create(call: &mut Call) -> Result<Outcome, Failure> {
 /// XamContentCreate; the sizes only reserve space, which the host does not need.
 pub fn xam_content_create_ex(call: &mut Call) -> Result<Outcome, Failure> {
     let overlapped = call.stack_argument(8)?;
-    content_create(call, overlapped)
+    user_content_create(call, overlapped)
 }
 
-/// Both creates: the arguments they share, then the XOVERLAPPED* each finds in its place
-fn content_create(call: &mut Call, overlapped: u32) -> Result<Outcome, Failure> {
+/// XamContentCreateInternal(root name, XCONTENT_DATA_INTERNAL*, flags, DWORD* disposition,
+/// DWORD* license, cache size, content size, XOVERLAPPED*) (NHL Legacy 836FB474, found with
+/// XexGetProcedureAddress): as XamContentCreate, the owner's XUID being in the content data
+pub fn xam_content_create_internal(call: &mut Call) -> Result<Outcome, Failure> {
+    let owner = call
+        .memory
+        .read_u64(call.argument_u32(1) + CONTENT_DATA_INTERNAL_XUID)?;
+    let overlapped = call.argument_u32(7);
+    content_create(call, owner, 0, overlapped)
+}
+
+/// Both creates by user index: the arguments they share, then the XOVERLAPPED* each finds in
+/// its place
+fn user_content_create(call: &mut Call, overlapped: u32) -> Result<Outcome, Failure> {
     let owner = owner(call, call.argument_u32(0));
-    let name_address = call.argument_u32(1);
-    let data = call.argument_u32(2);
-    let flags = call.argument_u32(3);
-    let disposition_out = call.argument_u32(4);
-    let license_out = call.argument_u32(5);
+    content_create(call, owner, 1, overlapped)
+}
+
+/// Creates or opens a package of `owner`; the arguments from `first` on are the root name,
+/// content data, flags, disposition and license
+fn content_create(
+    call: &mut Call,
+    owner: u64,
+    first: usize,
+    overlapped: u32,
+) -> Result<Outcome, Failure> {
+    let name_address = call.argument_u32(first);
+    let data = call.argument_u32(first + 1);
+    let flags = call.argument_u32(first + 2);
+    let disposition_out = call.argument_u32(first + 3);
+    let license_out = call.argument_u32(first + 4);
     let root = root_name(call, name_address)?;
     let content_type = call.memory.read_u32(data + CONTENT_DATA_TYPE)?;
     let file_name = call
@@ -588,8 +637,23 @@ pub fn xam_get_private_enum_structure_from_handle(call: &mut Call) -> Result<Out
 /// ERROR_FILE_NOT_FOUND when no such package exists
 pub fn xam_content_delete(call: &mut Call) -> Result<Outcome, Failure> {
     let owner = owner(call, call.argument_u32(0));
-    let data = call.argument_u32(1);
-    let overlapped = call.argument_u32(2);
+    let (data, overlapped) = (call.argument_u32(1), call.argument_u32(2));
+    content_delete(call, owner, data, overlapped)
+}
+
+/// XamContentDeleteInternal(XCONTENT_DATA_INTERNAL*, XOVERLAPPED*) (NHL Legacy 836FB598)
+pub fn xam_content_delete_internal(call: &mut Call) -> Result<Outcome, Failure> {
+    let (data, overlapped) = (call.argument_u32(0), call.argument_u32(1));
+    let owner = call.memory.read_u64(data + CONTENT_DATA_INTERNAL_XUID)?;
+    content_delete(call, owner, data, overlapped)
+}
+
+fn content_delete(
+    call: &mut Call,
+    owner: u64,
+    data: u32,
+    overlapped: u32,
+) -> Result<Outcome, Failure> {
     let content_type = call.memory.read_u32(data + CONTENT_DATA_TYPE)?;
     let file_name = call
         .memory

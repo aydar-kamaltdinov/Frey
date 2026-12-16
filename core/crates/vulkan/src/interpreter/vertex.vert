@@ -56,7 +56,7 @@ void vertexFetchEntry(uint entry, bool live) {
     uint count = (layout_ >> 16u) & 7u;
     bool half_ = ((layout_ >> 20u) & 1u) != 0u;
     bool float32 = ((layout_ >> 21u) & 1u) != 0u;
-    vec4 source = r[bits(5u, 6u)];
+    vec4 source = r[reg(bits(5u, 6u))];
     uint index = uint(floor(source[bits(30u, 2u)]));
     uint base = push.slots[slot / 4u][slot % 4u];
     bool inCache = ((push.program.w >> (SLOTS_IN_CACHE_SHIFT + slot)) & 1u) != 0u;
@@ -94,7 +94,7 @@ void vertexFetchEntry(uint entry, bool live) {
 }
 
 void main() {
-    for (uint i = 0u; i < 64u; i++) r[i] = vec4(0.0);
+    for (uint i = 0u; i < uint(REGISTER_COUNT); i++) r[i] = vec4(0.0);
     for (uint i = 0u; i < 16u; i++) written[i] = vec4(0.0);
     r[0] = vec4(float(gl_VertexIndex), 0.0, 0.0, 0.0);
     run(push.program.x, false);

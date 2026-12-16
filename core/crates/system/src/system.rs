@@ -11,6 +11,7 @@ use frey_cpu::memory::Memory;
 use frey_cpu::state::ThreadState;
 use frey_formats::xex::Xex;
 
+use crate::hle::xboxkrnl::critical_section_routines::Routines as SectionRoutines;
 use crate::hle::{self, Call, Failure, Outcome};
 use crate::kernel::objects::{self, ObjectType};
 use crate::kernel::scheduler::{GuestThread, ThreadStatus};
@@ -132,6 +133,10 @@ enum AfterCall {
 
 pub struct System {
     pub memory: GuestMemory,
+    /// The guest critical-section routines module thunks are routed to too
+    section_routines: SectionRoutines,
+    /// Enhancements applied to the game (`enhancements`), for their report lines
+    pub enhancements: Vec<crate::enhancements::Applied>,
     pub data: SystemData,
     pub image: LoadedImage,
     pub kernel: Kernel,
@@ -334,6 +339,7 @@ pub fn create_thread(
         pc,
         lr: kernel.thread_exit_stub as u64,
         vscr: VSCR_NON_JAVA,
+        time_base: kernel.clock.time_base_anchor(),
         ..ThreadState::default()
     };
     state.gpr[1] = (block.stack_base - STACK_RESERVE) as u64;
@@ -345,7 +351,7 @@ pub fn create_thread(
     let thread = GuestThread {
         block,
         handle,
-        state,
+        state: Box::new(state),
         status: ThreadStatus::Ready,
         suspend_count: suspended as u32,
         priority: 0,
@@ -354,7 +360,8 @@ pub fn create_thread(
         waiting_since: None,
         backoff_until: 0,
         poll_until: 0,
-        quantum_ends: [0; crate::kernel::scheduler::SPIN_WINDOW],
+        quantum_ends: [crate::kernel::scheduler::SpinEnd::default();
+            crate::kernel::scheduler::SPIN_WINDOW],
         quantum_end_count: 0,
         recent_ends: Default::default(),
         quanta: 0,
@@ -454,11 +461,29 @@ impl System {
             .as_ref()
             .and_then(|update| update.executable.as_ref())
             .unwrap_or(xex);
-        let image = loader::load(executable, &mut memory, &mut data)?;
+        let mut image = loader::load(executable, &mut memory, &mut data)?;
+        let mut enhancement_log = Vec::new();
+        let enhancements =
+            crate::enhancements::apply(&image, &mut memory, &mut data, &mut enhancement_log);
 
         let exit_stub = data.allocate_code(&mut memory, 8)?;
         memory.write_u32(exit_stub, SC)?;
         memory.write_u32(exit_stub + 4, BLR)?;
+        // Critical sections as the console's kernel runs them: guest code, the kernel only
+        // when contended (`critical_section_routines`)
+        let section_routines = SectionRoutines::install(&mut memory, &mut data)?;
+        let routed: Vec<(u32, Import)> = image
+            .thunks
+            .iter()
+            .map(|(&site, import)| (site, import.clone()))
+            .collect();
+        for (site, import) in routed {
+            if let Some(Some(call)) =
+                section_routines.route_thunk(&mut memory, site, &import.library, import.name)?
+            {
+                image.thunks.insert(call, import);
+            }
+        }
 
         let mut kernel = Kernel {
             thread_exit_stub: exit_stub,
@@ -471,6 +496,7 @@ impl System {
             ..Kernel::default()
         };
         kernel.log.extend(update_log);
+        kernel.log.extend(enhancement_log);
         if let Some(update) = update {
             kernel.attach_title_update(update.volume);
         }
@@ -537,9 +563,11 @@ impl System {
                 missing.join(", ")
             );
         }
+        memory.attach_gpu_readback(kernel.graphics.processor.clone());
         let workers = parallel::Workers::for_image(&memory, &image);
         Ok(Self {
             memory,
+            section_routines,
             data,
             image,
             kernel,
@@ -568,6 +596,7 @@ impl System {
             wake_pending: true,
             turns: 0,
             yielded: false,
+            enhancements,
         })
     }
 
@@ -623,6 +652,9 @@ impl System {
         let thread =
             crate::gpu_thread::GpuThread::start(self.kernel.graphics.processor.clone(), view);
         self.memory.gpu_kick = thread.thread();
+        if let Some(queue) = thread.readback_queue() {
+            self.memory.attach_gpu_readback_queue(queue);
+        }
         self.kernel.graphics.gpu_thread = Some(thread);
     }
 
@@ -760,11 +792,13 @@ impl System {
             // quanta that keep ending in the same loop: polling memory another thread or the
             // GPU will change (on the console the others run meanwhile on other hardware
             // threads; here the poller would take its share of the one host thread)
-            let thread = &mut self.kernel.scheduler.threads[index];
-            let end = thread.state.pc;
-            let polling = ran >= budget
-                && thread.note_quantum_end(end)
-                && !crate::kernel::spin_loops::loop_stores(&mut self.memory, end);
+            let end = self.kernel.scheduler.threads[index].state.pc;
+            let polling = if ran >= budget {
+                let stores = crate::kernel::spin_loops::loop_stores(&self.memory, end);
+                self.kernel.scheduler.threads[index].note_quantum_end(end, stores)
+            } else {
+                false
+            };
             let thread = &mut self.kernel.scheduler.threads[index];
             thread.backoff_until = if self.yielded && ran <= IDLE_TURN_INSTRUCTIONS || polling {
                 now + SPIN_BACKOFF_TICKS
@@ -860,6 +894,12 @@ impl System {
             graphics.next_vblank += missed * period;
         }
         if !graphics.pending.is_empty() && graphics.interrupt_event != 0 {
+            let _held = self
+                .kernel
+                .scheduler
+                .contended
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             objects::set_signal_state(&mut self.memory, graphics.interrupt_event, 1)?;
             self.wake_pending = true;
         }
@@ -887,7 +927,7 @@ impl System {
     /// Runs thread `index` for up to `budget` instructions.
     fn run_thread(&mut self, index: usize, budget: u64) -> (u64, Option<Stop>) {
         let mut state = std::mem::take(&mut self.kernel.scheduler.threads[index].state);
-        state.time_base = self.kernel.clock.time_base();
+        state.time_base = self.kernel.clock.time_base_anchor();
         let thread_id = self.kernel.scheduler.threads[index].block.id;
         let before = state.retired_instructions;
         let mut stop = None;
@@ -1189,6 +1229,10 @@ impl System {
             seconds(time.locked_picks.load(Relaxed)),
             seconds(time.locked_finishes.load(Relaxed)),
         )];
+        lines.push(format!(
+            "quanta ended for a thread of a higher priority: {}",
+            parallel::preemptions()
+        ));
         let name_of = |site: u32| match self.import_by_site.get(&site) {
             Some(&slot) => self.imports[slot].import.display_name().to_string(),
             None if site == 0 => "pick (housekeeping: timers, waits, interrupts)".to_string(),
@@ -1256,6 +1300,11 @@ impl System {
         lines
     }
 
+    /// The critical sections threads wait for, for the report of a run that stopped
+    pub fn critical_section_waits(&mut self) -> Vec<String> {
+        hle::critical_section_waits(&mut self.memory, &self.kernel)
+    }
+
     fn call_import(&mut self, index: usize, state: &mut ThreadState, call_site: u32) -> AfterCall {
         let thread_id = self.kernel.scheduler.threads[index].block.id;
         if let Some(function) = self.kernel.internal_calls.get(&call_site).copied() {
@@ -1315,7 +1364,16 @@ impl System {
                 thread: thread_id,
             });
         };
+        let swaps = self.kernel.graphics.swaps_requested;
         let after = self.finish_call(index, state, call_site, Some(slot), function, traced);
+        if self.kernel.graphics.swaps_requested != swaps {
+            let active = parallel::current_quantum_nanos()
+                .map(|partial| self.thread_time.get(&thread_id).map_or(0, |t| t.2) + partial);
+            self.kernel
+                .scheduler
+                .swaps
+                .request(thread_id, state, active);
+        }
         if signals_before.is_some_and(|before| before != crate::kernel::objects::signals()) {
             self.wake_pending = true;
         }
@@ -1351,7 +1409,21 @@ impl System {
 
     /// Binds the thunks of modules the last call loaded (XexLoadImage) like the title's
     fn bind_module_thunks(&mut self) {
-        for (site, import) in std::mem::take(&mut self.kernel.modules.new_thunks) {
+        let mut thunks = std::mem::take(&mut self.kernel.modules.new_thunks);
+        let mut calls = Vec::new();
+        for (site, import) in &thunks {
+            // A module's routed thunks as the title's: a failed write leaves its `sc` in place
+            if let Ok(Some(Some(call))) = self.section_routines.route_thunk(
+                &mut self.memory,
+                *site,
+                &import.library,
+                import.name,
+            ) {
+                calls.push((call, import.clone()));
+            }
+        }
+        thunks.extend(calls);
+        for (site, import) in thunks {
             let function = import
                 .name
                 .and_then(|name| hle::find(&import.library, name));
@@ -1441,6 +1513,7 @@ impl System {
                 let thread = &mut self.kernel.scheduler.threads[index];
                 thread.status = ThreadStatus::Waiting(wait);
                 thread.waiting_since = Some(since);
+                self.kernel.scheduler.swaps.begin_wait(thread_id);
                 AfterCall::EndQuantum
             }
             Ok(Outcome::ExitThread(code)) => match self.exit_thread(index, code) {
@@ -1472,6 +1545,8 @@ impl System {
     /// takes the device (`take_launch`): two renderers do not share one Vulkan device
     pub fn release_graphics(&mut self) {
         self.memory.gpu_kick = None;
+        self.memory
+            .attach_gpu_readback(self.kernel.graphics.processor.clone());
         self.kernel.graphics.gpu_thread = None;
         self.kernel.graphics.processor().renderer = None;
     }
@@ -1492,6 +1567,8 @@ mod audit_deep {
     pub(super) fn empty_system() -> System {
         System {
             memory: GuestMemory::new(),
+            section_routines: Default::default(),
+            enhancements: Vec::new(),
             data: Default::default(),
             image: Default::default(),
             kernel: Default::default(),
@@ -1536,8 +1613,91 @@ mod audit_deep {
             false,
         )
         .unwrap();
-        let state = system.kernel.scheduler.threads[0].state.clone();
+        let state = (*system.kernel.scheduler.threads[0].state).clone();
         (system, state)
+    }
+
+    /// Three threads of processor 0 (no affinity), all ready
+    fn three_threads() -> System {
+        let mut system = empty_system();
+        system.memory.map(0x1000, 0x2000).unwrap();
+        system.kernel.tls = crate::kernel::tls::Tls::new(Default::default());
+        for _ in 0..3 {
+            create_thread(
+                &mut system.memory,
+                &mut system.data,
+                &mut system.kernel,
+                4096,
+                0x1000,
+                &[],
+                false,
+            )
+            .unwrap();
+        }
+        system
+    }
+
+    /// A worker runs the ready thread of the highest priority; equals take turns
+    #[test]
+    fn a_worker_picks_the_ready_thread_of_the_highest_priority() {
+        const WORKERS: usize = 6;
+        let mut system = three_threads();
+        let scheduler = &mut system.kernel.scheduler;
+        let mut cursor = 0;
+        assert_eq!(
+            scheduler.next_runnable_for(0, 0, WORKERS, &mut cursor),
+            Some(0)
+        );
+        assert_eq!(
+            scheduler.next_runnable_for(0, 0, WORKERS, &mut cursor),
+            Some(1)
+        );
+        scheduler.threads[2].priority = 1;
+        for _ in 0..2 {
+            assert_eq!(
+                scheduler.next_runnable_for(0, 0, WORKERS, &mut cursor),
+                Some(2)
+            );
+        }
+        // Not ready: the others take turns again
+        scheduler.threads[2].suspend_count = 1;
+        let first = scheduler.next_runnable_for(0, 0, WORKERS, &mut cursor);
+        let second = scheduler.next_runnable_for(0, 0, WORKERS, &mut cursor);
+        assert!(matches!(
+            (first, second),
+            (Some(0), Some(1)) | (Some(1), Some(0))
+        ));
+    }
+
+    /// A ready thread asks for its processor's worker only when the thread running there has
+    /// a lower priority; that thread is the one run in slices
+    #[test]
+    fn a_ready_thread_preempts_only_a_running_thread_of_a_lower_priority() {
+        const WORKERS: usize = 6;
+        let mut system = three_threads();
+        let scheduler = &mut system.kernel.scheduler;
+        scheduler.threads[0].running = true;
+        assert_eq!(
+            scheduler.worker_masks::<WORKERS>(0).1,
+            0,
+            "equal priorities"
+        );
+        assert!(!scheduler.outranked(0, WORKERS));
+        scheduler.threads[1].priority = 2;
+        assert_eq!(scheduler.worker_masks::<WORKERS>(0).1, 1);
+        assert!(scheduler.outranked(0, WORKERS));
+        assert!(!scheduler.outranked(1, WORKERS));
+        // On another processor it preempts no one there
+        scheduler.threads[1].affinity = 1 << 3;
+        assert_eq!(scheduler.worker_masks::<WORKERS>(0).1, 0);
+        assert!(!scheduler.outranked(0, WORKERS));
+        scheduler.threads[1].affinity = 0;
+        // Not ready, or the running thread ranks as high: no one to preempt
+        scheduler.threads[1].suspend_count = 1;
+        assert_eq!(scheduler.worker_masks::<WORKERS>(0).1, 0);
+        scheduler.threads[1].suspend_count = 0;
+        scheduler.threads[0].priority = 2;
+        assert_eq!(scheduler.worker_masks::<WORKERS>(0).1, 0);
     }
 
     /// A wait satisfied while the waiter's registers are still out on a worker holds even if
@@ -1780,6 +1940,129 @@ mod audit_deep {
         }
     }
 
+    /// KeInsertQueueDpc below DISPATCH_LEVEL runs the routine at once through the DPC
+    /// trampoline, on the guest CPU: the routine sees DISPATCH_LEVEL and its four arguments,
+    /// the caller gets TRUE back with its IRQL and stack restored
+    #[test]
+    fn a_dpc_queued_at_passive_level_runs_at_dispatch_level_and_returns_true() {
+        use crate::kernel::layout::pcr;
+        use frey_cpu::interpreter::Interpreter;
+
+        let (mut system, mut state) = import_test_system();
+        // The routine stores KPCR.CurrentIrql and r3-r6 at r31
+        const ROUTINE: [u32; 7] = [
+            0x894D_0018, // lbz r10,0x18(r13)
+            0x915F_0000, // stw r10,0(r31)
+            0x907F_0004, // stw r3,4(r31)
+            0x909F_0008, // stw r4,8(r31)
+            0x90BF_000C, // stw r5,12(r31)
+            0x90DF_0010, // stw r6,16(r31)
+            0x4E80_0020, // blr
+        ];
+        const CONTEXT: u32 = 0xC0FF_EE00;
+        const ARGUMENTS: [u32; 2] = [0x1111_1111, 0x2222_2222];
+        const RETURN: u32 = 0x0000_1F00;
+        let routine = system
+            .data
+            .allocate_code(&mut system.memory, 4 * ROUTINE.len() as u32)
+            .unwrap();
+        for (index, word) in ROUTINE.iter().enumerate() {
+            system
+                .memory
+                .write_u32(routine + 4 * index as u32, *word)
+                .unwrap();
+        }
+        let dpc = system.data.allocate(&mut system.memory, 0x20).unwrap();
+        let seen = system.data.allocate(&mut system.memory, 0x14).unwrap();
+        system.memory.write_u32(dpc + 0x0C, routine).unwrap();
+        system.memory.write_u32(dpc + 0x10, CONTEXT).unwrap();
+        let irql = state.gpr[13] as u32 + pcr::CURRENT_IRQL;
+        system.memory.write_u8(irql, 0).unwrap();
+        let insert = add_test_import(&mut system, "KeInsertQueueDpc");
+        let stack = state.gpr[1];
+        state.gpr[31] = seen.into();
+        state.lr = RETURN.into();
+        state.gpr[3] = dpc.into();
+        state.gpr[4] = ARGUMENTS[0].into();
+        state.gpr[5] = ARGUMENTS[1].into();
+        assert!(matches!(
+            system.call_import(0, &mut state, insert),
+            AfterCall::Continue
+        ));
+        let mut cpu = Interpreter::new();
+        for _ in 0..100 {
+            if state.pc == RETURN {
+                break;
+            }
+            assert!(cpu.step(&mut state, &mut system.memory).is_none());
+        }
+        assert_eq!(state.pc, RETURN);
+        assert_eq!(state.gpr[3], 1);
+        assert_eq!(state.gpr[1], stack);
+        assert_eq!(system.memory.read_u8(irql).unwrap(), 0);
+        let seen: Vec<u32> = (0..5)
+            .map(|index| system.memory.read_u32(seen + 4 * index).unwrap())
+            .collect();
+        assert_eq!(seen, [2, dpc, CONTEXT, ARGUMENTS[0], ARGUMENTS[1]]);
+        // At DISPATCH_LEVEL the queuing stops with a reason
+        system.memory.write_u8(irql, 2).unwrap();
+        state.gpr[3] = dpc.into();
+        assert!(!matches!(
+            system.call_import(0, &mut state, insert),
+            AfterCall::Continue
+        ));
+    }
+
+    #[test]
+    fn a_pulse_readies_the_waiters_and_leaves_the_event_reset() {
+        use crate::kernel::scheduler::{Wait, WaitKind};
+
+        let (mut system, mut state) = import_test_system();
+        let waiter = create_thread(
+            &mut system.memory,
+            &mut system.data,
+            &mut system.kernel,
+            0x1000,
+            0x2000,
+            &[],
+            false,
+        )
+        .unwrap();
+        let event = system
+            .data
+            .allocate(&mut system.memory, objects::EVENT_SIZE)
+            .unwrap();
+        let previous = system.data.allocate(&mut system.memory, 4).unwrap();
+        let handle = system.kernel.handles.insert(event);
+        objects::initialize(&mut system.memory, event, ObjectType::NotificationEvent, 0).unwrap();
+        system.kernel.scheduler.threads[waiter].status = ThreadStatus::Waiting(Wait {
+            objects: vec![event],
+            kind: WaitKind::Any,
+            deadline: None,
+        });
+        let pulse = add_test_import(&mut system, "NtPulseEvent");
+        state.gpr[3] = handle as u64;
+        state.gpr[4] = previous as u64;
+        assert!(matches!(
+            system.call_import(0, &mut state, pulse),
+            AfterCall::Continue
+        ));
+        assert_eq!(state.gpr[3], u64::from(crate::hle::status::SUCCESS));
+        assert!(matches!(
+            system.kernel.scheduler.threads[waiter].status,
+            ThreadStatus::Ready
+        ));
+        assert_eq!(objects::signal_state(&mut system.memory, event).unwrap(), 0);
+        assert_eq!(system.memory.read_u32(previous).unwrap(), 0);
+        // Set before the pulse: reported, and reset after it
+        objects::set_signal_state(&mut system.memory, event, 1).unwrap();
+        state.gpr[3] = handle as u64;
+        state.gpr[4] = previous as u64;
+        system.call_import(0, &mut state, pulse);
+        assert_eq!(system.memory.read_u32(previous).unwrap(), 1);
+        assert_eq!(objects::signal_state(&mut system.memory, event).unwrap(), 0);
+    }
+
     #[test]
     fn a_query_preserves_the_wake_requested_by_an_event_signal() {
         use crate::kernel::scheduler::{Wait, WaitKind};
@@ -1835,6 +2118,119 @@ mod audit_deep {
                 system.kernel.scheduler.threads[waiter].status,
                 ThreadStatus::Ready
             ));
+        }
+    }
+
+    /// Guest threads entering one critical section, again while inside now and then, with
+    /// quanta that end anywhere in the routines: every thread gets its turns (no wake is
+    /// lost) and the section keeps them apart
+    #[test]
+    fn contended_critical_sections_lose_no_wake_and_no_exclusion() {
+        use crate::enhancements::powerpc::{Block, Condition, CR0};
+        use frey_cpu::memory::Memory;
+
+        const THREADS: u32 = 4;
+        const ROUNDS: u32 = 3_000;
+        const SECTION: u32 = 0x3000;
+        const COUNTER: u32 = 0x3040;
+        const CODE: u32 = 0x4000;
+        const THUNKS: [(u32, &str); 2] = [
+            (0x3100, "RtlEnterCriticalSection"),
+            (0x3110, "RtlLeaveCriticalSection"),
+        ];
+        for seed in 1..=8u64 {
+            let mut system = empty_system();
+            system.memory.map(0x3000, 0x2000).unwrap();
+            system.kernel.tls = crate::kernel::tls::Tls::new(Default::default());
+            hle::critical_section_initialize(&mut system.memory, SECTION, 0).unwrap();
+            let routines = SectionRoutines::install(&mut system.memory, &mut system.data).unwrap();
+            for (thunk, name) in THUNKS {
+                let site = routines
+                    .route_thunk(&mut system.memory, thunk, "xboxkrnl.exe", Some(name))
+                    .unwrap()
+                    .flatten()
+                    .unwrap();
+                add_test_import(&mut system, name);
+                system.import_by_site.insert(site, system.imports.len() - 1);
+            }
+            let mut code = Block::default();
+            code.load_immediate(31, ROUNDS);
+            code.label("round");
+            for (thunk, count) in [
+                (THUNKS[0].0, false),
+                (THUNKS[0].0, true),
+                (THUNKS[1].0, true),
+                (THUNKS[1].0, false),
+            ] {
+                code.load_immediate(3, SECTION);
+                code.call(thunk);
+                if count {
+                    // Torn when two threads are inside at once
+                    code.load_immediate(9, COUNTER);
+                    code.lwz(8, 0, 9);
+                    code.addi(8, 8, 1);
+                    code.stw(8, 0, 9);
+                }
+            }
+            code.addi(31, 31, -1);
+            code.cmpwi(CR0, 31, 0);
+            code.branch_if(Condition::NotEqual, CR0, "round");
+            code.label("done");
+            code.branch("done");
+            for (index, word) in code.finish().into_iter().enumerate() {
+                system
+                    .memory
+                    .write_u32(CODE + 4 * index as u32, word)
+                    .unwrap();
+            }
+            for _ in 0..THREADS {
+                create_thread(
+                    &mut system.memory,
+                    &mut system.data,
+                    &mut system.kernel,
+                    0x1000,
+                    CODE,
+                    &[],
+                    false,
+                )
+                .unwrap();
+            }
+            let mut random = seed;
+            let expected = 2 * THREADS * ROUNDS;
+            let mut turns = 0;
+            while system.memory.read_u32(COUNTER).unwrap() < expected {
+                turns += 1;
+                assert!(
+                    turns < 4_000_000,
+                    "seed {seed}: the threads stopped\n{}",
+                    system.critical_section_waits().join("\n")
+                );
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                if std::mem::take(&mut system.wake_pending) {
+                    system.kernel.scheduler.wake(&mut system.memory, 0).unwrap();
+                }
+                // Any ready thread, not the next: priorities and wakes come in any order
+                let ready: Vec<usize> = (0..THREADS as usize)
+                    .filter(|&index| system.kernel.scheduler.threads[index].runnable())
+                    .collect();
+                assert!(
+                    !ready.is_empty(),
+                    "seed {seed}: every thread waits\n{}",
+                    system.critical_section_waits().join("\n")
+                );
+                let index = ready[(random >> 32) as usize % ready.len()];
+                let (_, stop) = system.run_thread(index, 1 + random % 60);
+                assert!(stop.is_none(), "seed {seed}: {stop:?}");
+            }
+            for index in 0..THREADS as usize {
+                let rounds = system.kernel.scheduler.threads[index].state.gpr[31];
+                assert!(
+                    rounds <= 1,
+                    "seed {seed}: thread {index} has {rounds} rounds left"
+                );
+            }
         }
     }
 
@@ -1912,6 +2308,48 @@ mod audit_deep {
             system.kernel.graphics.pending.len(),
             1,
             "Coalescing missed vblanks must advance to a future deadline"
+        );
+    }
+
+    #[test]
+    fn audit_deep_mftb_advances_within_single_thread_quantum() {
+        let mut system = empty_system();
+        system.kernel.tls = crate::kernel::tls::Tls::new(Default::default());
+        let code_base = 0x8201_0000u32;
+        system.memory.map(code_base, 0x1_0000).unwrap();
+        let spr_268 = ((268u32 & 0x1F) << 16) | ((268u32 >> 5) << 11);
+        let mftb_r3 = (31 << 26) | (3 << 21) | spr_268 | (371 << 1);
+        let mftb_r4 = (31 << 26) | (4 << 21) | spr_268 | (371 << 1);
+        let cmpld_r4_r3 = (31 << 26) | (1 << 21) | (4 << 16) | (3 << 11) | (32 << 1);
+        let ble_loop = (16 << 26) | (4 << 21) | (1 << 16) | ((-8i32 as u32) & 0xFFFC);
+        let blr = 0x4E80_0020u32;
+        for (i, word) in [mftb_r3, mftb_r4, cmpld_r4_r3, ble_loop, blr]
+            .into_iter()
+            .enumerate()
+        {
+            system
+                .memory
+                .write_u32(code_base + (i as u32) * 4, word)
+                .unwrap();
+        }
+        let index = create_thread(
+            &mut system.memory,
+            &mut system.data,
+            &mut system.kernel,
+            4096,
+            code_base,
+            &[],
+            false,
+        )
+        .unwrap();
+        system.kernel.scheduler.threads[index].state.lr = (code_base + 16) as u64;
+        let (_ran, _stop) = system.run_thread(index, 200_000);
+        let state = &system.kernel.scheduler.threads[index].state;
+        assert!(
+            state.gpr[4] > state.gpr[3],
+            "guest thread must observe mftb advance inside one quantum: start={}, end={}",
+            state.gpr[3],
+            state.gpr[4],
         );
     }
 }

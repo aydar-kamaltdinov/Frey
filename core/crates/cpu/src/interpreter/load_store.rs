@@ -41,15 +41,15 @@ impl<M: Memory> Core<'_, M> {
     }
 
     #[inline(always)]
-    fn load(
+    fn load<const N: usize>(
         &mut self,
         word: u32,
         form: Address,
         update: bool,
-        read: fn(&mut Core<M>, u32) -> Result<u64, MemoryFault>,
+        decode: fn([u8; N]) -> u64,
     ) -> ExecResult {
         let address = self.address(word, form);
-        let value = read(self, address)?;
+        let value = decode(self.memory.load_array(address)?);
         self.set_gpr(rt(word), value);
         if update {
             self.set_gpr(ra(word), address as u64);
@@ -73,60 +73,6 @@ impl<M: Memory> Core<'_, M> {
         }
         Ok(Flow::Next)
     }
-}
-
-// Readers and writers by size
-
-#[inline(always)]
-fn read_byte<M: Memory>(core: &mut Core<M>, address: u32) -> Result<u64, MemoryFault> {
-    core.memory.read_u8(address).map(u64::from)
-}
-
-#[inline(always)]
-fn read_half<M: Memory>(core: &mut Core<M>, address: u32) -> Result<u64, MemoryFault> {
-    core.memory.read_u16(address).map(u64::from)
-}
-
-#[inline(always)]
-fn read_half_signed<M: Memory>(core: &mut Core<M>, address: u32) -> Result<u64, MemoryFault> {
-    core.memory
-        .read_u16(address)
-        .map(|v| v as i16 as i64 as u64)
-}
-
-#[inline(always)]
-fn read_word<M: Memory>(core: &mut Core<M>, address: u32) -> Result<u64, MemoryFault> {
-    core.memory.read_u32(address).map(u64::from)
-}
-
-#[inline(always)]
-fn read_word_signed<M: Memory>(core: &mut Core<M>, address: u32) -> Result<u64, MemoryFault> {
-    core.memory
-        .read_u32(address)
-        .map(|v| v as i32 as i64 as u64)
-}
-
-#[inline(always)]
-fn read_doubleword<M: Memory>(core: &mut Core<M>, address: u32) -> Result<u64, MemoryFault> {
-    core.memory.read_u64(address)
-}
-
-#[inline(always)]
-fn read_half_reversed<M: Memory>(core: &mut Core<M>, address: u32) -> Result<u64, MemoryFault> {
-    core.memory.read_u16(address).map(|v| v.swap_bytes() as u64)
-}
-
-#[inline(always)]
-fn read_word_reversed<M: Memory>(core: &mut Core<M>, address: u32) -> Result<u64, MemoryFault> {
-    core.memory.read_u32(address).map(|v| v.swap_bytes() as u64)
-}
-
-#[inline(always)]
-fn read_doubleword_reversed<M: Memory>(
-    core: &mut Core<M>,
-    address: u32,
-) -> Result<u64, MemoryFault> {
-    core.memory.read_u64(address).map(u64::swap_bytes)
 }
 
 #[inline(always)]
@@ -180,44 +126,52 @@ fn write_doubleword_reversed<M: Memory>(
     core.memory.write_u64(address, value.swap_bytes())
 }
 
-/// Declares load/store handlers: `name => form, update, accessor`.
+/// Loads decode the bytes only after the complete access succeeds.
 macro_rules! accesses {
-    ($($kind:ident $name:ident => $form:ident, $update:literal, $access:ident;)*) => {
+    (
+        $(load $load:ident => $lf:ident, $lu:literal, $decode:path;)*
+        $(store $store:ident => $sf:ident, $su:literal, $write:ident;)*
+    ) => {
         $(
-            pub fn $name<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
-                core.$kind(word, Address::$form, $update, $access)
+            pub fn $load<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
+                core.load(word, Address::$lf, $lu, |bytes| $decode(bytes) as u64)
+            }
+        )*
+        $(
+            pub fn $store<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
+                core.store(word, Address::$sf, $su, $write)
             }
         )*
     };
 }
 
 accesses! {
-    load lbz => Displacement, false, read_byte;
-    load lbzu => Displacement, true, read_byte;
-    load lhz => Displacement, false, read_half;
-    load lhzu => Displacement, true, read_half;
-    load lha => Displacement, false, read_half_signed;
-    load lhau => Displacement, true, read_half_signed;
-    load lwz => Displacement, false, read_word;
-    load lwzu => Displacement, true, read_word;
-    load ld => DisplacementDs, false, read_doubleword;
-    load ldu => DisplacementDs, true, read_doubleword;
-    load lwa => DisplacementDs, false, read_word_signed;
-    load lbzx => Indexed, false, read_byte;
-    load lbzux => Indexed, true, read_byte;
-    load lhzx => Indexed, false, read_half;
-    load lhzux => Indexed, true, read_half;
-    load lhax => Indexed, false, read_half_signed;
-    load lhaux => Indexed, true, read_half_signed;
-    load lwzx => Indexed, false, read_word;
-    load lwzux => Indexed, true, read_word;
-    load lwax => Indexed, false, read_word_signed;
-    load lwaux => Indexed, true, read_word_signed;
-    load ldx => Indexed, false, read_doubleword;
-    load ldux => Indexed, true, read_doubleword;
-    load lhbrx => Indexed, false, read_half_reversed;
-    load lwbrx => Indexed, false, read_word_reversed;
-    load ldbrx => Indexed, false, read_doubleword_reversed;
+    load lbz => Displacement, false, u8::from_be_bytes;
+    load lbzu => Displacement, true, u8::from_be_bytes;
+    load lhz => Displacement, false, u16::from_be_bytes;
+    load lhzu => Displacement, true, u16::from_be_bytes;
+    load lha => Displacement, false, i16::from_be_bytes;
+    load lhau => Displacement, true, i16::from_be_bytes;
+    load lwz => Displacement, false, u32::from_be_bytes;
+    load lwzu => Displacement, true, u32::from_be_bytes;
+    load ld => DisplacementDs, false, u64::from_be_bytes;
+    load ldu => DisplacementDs, true, u64::from_be_bytes;
+    load lwa => DisplacementDs, false, i32::from_be_bytes;
+    load lbzx => Indexed, false, u8::from_be_bytes;
+    load lbzux => Indexed, true, u8::from_be_bytes;
+    load lhzx => Indexed, false, u16::from_be_bytes;
+    load lhzux => Indexed, true, u16::from_be_bytes;
+    load lhax => Indexed, false, i16::from_be_bytes;
+    load lhaux => Indexed, true, i16::from_be_bytes;
+    load lwzx => Indexed, false, u32::from_be_bytes;
+    load lwzux => Indexed, true, u32::from_be_bytes;
+    load lwax => Indexed, false, i32::from_be_bytes;
+    load lwaux => Indexed, true, i32::from_be_bytes;
+    load ldx => Indexed, false, u64::from_be_bytes;
+    load ldux => Indexed, true, u64::from_be_bytes;
+    load lhbrx => Indexed, false, u16::from_le_bytes;
+    load lwbrx => Indexed, false, u32::from_le_bytes;
+    load ldbrx => Indexed, false, u64::from_le_bytes;
     store stb => Displacement, false, write_byte;
     store stbu => Displacement, true, write_byte;
     store sth => Displacement, false, write_half;
@@ -326,8 +280,8 @@ fn load_reserved<M: Memory>(core: &mut Core<M>, word: u32, size: usize) -> ExecR
     // between the two then fails this one (read after, it slipped through)
     let generation = crate::state::reservation_generation();
     let value = match size {
-        4 => core.memory.read_u32(address)? as u64,
-        _ => core.memory.read_u64(address)?,
+        4 => u32::from_be_bytes(core.memory.load_array(address)?) as u64,
+        _ => u64::from_be_bytes(core.memory.load_array(address)?),
     };
     core.state.reservation = Reservation {
         address,

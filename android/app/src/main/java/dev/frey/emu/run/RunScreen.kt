@@ -10,6 +10,7 @@ import android.provider.DocumentsContract
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
@@ -99,6 +100,8 @@ private const val SCANOUT_HEIGHT = 720
 /** The session's report, in the app's external files directory (reachable by `adb pull`). */
 private const val REPORT_FILE = "report.txt"
 private const val LOG_FILE = "log.txt"
+// Frame recordings of the menu's "Record frames" (frey-replay input)
+private const val RECORDINGS_FOLDER = "recordings"
 /** The previous run's log and report, kept when a game starts (one run back) */
 private const val PREVIOUS_LOG_FILE = "log.prev.txt"
 private const val PREVIOUS_REPORT_FILE = "report.prev.txt"
@@ -192,6 +195,10 @@ fun RunScreen(path: String, onBack: () -> Unit) {
                 )
                 NativeCore.setProfileDirectory(Profiles.directory(context).absolutePath)
                 NativeCore.setDirectPresent(true)
+                // The menu's "Record frames" writes here (adb pull, then frey-replay on the Mac)
+                NativeCore.setRecordingFolder(
+                    File(context.getExternalFilesDir(null), RECORDINGS_FOLDER).absolutePath,
+                )
                 // Next to the report: why a game stopped is in it (the report only names the stop)
                 keepPreviousLogs(context.getExternalFilesDir(null))
                 NativeCore.setLogFile(File(context.getExternalFilesDir(null), LOG_FILE).absolutePath)
@@ -296,6 +303,21 @@ fun RunScreen(path: String, onBack: () -> Unit) {
             onLog = {
                 showLog = it
                 showLogAtomic.set(it)
+            },
+            onRecordFrames = if (session != 0L) {
+                {
+                    NativeCore.recordFrames(session, settings.recordedFrames)
+                    showMenu = false
+                    focus.requestFocus()
+                    Toast.makeText(
+                        context,
+                        "Recording ${settings.recordedFrames} frames into " +
+                            "Android/data/${context.packageName}/files/$RECORDINGS_FOLDER",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            } else {
+                null
             },
             onClose = {
                 showMenu = false
@@ -429,6 +451,7 @@ private fun RunMenu(
     onTouchControls: (Boolean) -> Unit,
     log: Boolean,
     onLog: (Boolean) -> Unit,
+    onRecordFrames: (() -> Unit)?,
     onClose: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -440,6 +463,10 @@ private fun RunMenu(
                 MenuSwitch("Show FPS", fps, onFps)
                 MenuSwitch("On-screen controls", touchControls, onTouchControls)
                 MenuSwitch("Report over the game", log, onLog)
+                // The scene as it is now, replayed on the Mac (frey-replay): for picture bugs
+                if (onRecordFrames != null) {
+                    TextButton(onClick = onRecordFrames) { Text("Record frames") }
+                }
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("Resume") } },

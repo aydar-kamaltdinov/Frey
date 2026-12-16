@@ -26,7 +26,8 @@ use std::sync::Arc;
 use frey_gpu::bus::GpuBus;
 use frey_gpu::registers::Registers;
 
-use frey_cpu::fastmem::Fastmem;
+use frey_cpu::fastmem::{Fastmem, Protection};
+pub use frey_cpu::memory::PAGE_GPU_READ;
 
 use super::map::*;
 
@@ -206,8 +207,21 @@ pub fn watch_costs_report() -> String {
 
 /// One protection change of one view, counted and timed (`WatchCosts::protect_calls`)
 fn change_protection(fastmem: &Fastmem, address: u32, bytes: usize, writable: bool) {
+    change_protection_mode(
+        fastmem,
+        address,
+        bytes,
+        if writable {
+            Protection::ReadWrite
+        } else {
+            Protection::Read
+        },
+    );
+}
+
+fn change_protection_mode(fastmem: &Fastmem, address: u32, bytes: usize, mode: Protection) {
     let began = std::time::Instant::now();
-    fastmem.protect(address, bytes, writable);
+    fastmem.protect_mode(address, bytes, mode);
     WATCH_COSTS.protect_calls.fetch_add(1, Ordering::Relaxed);
     WATCH_COSTS
         .protect_call_nanos
@@ -225,7 +239,23 @@ fn texture_range_pages(word: u64) -> Option<std::ops::RangeInclusive<usize>> {
     Some((word >> 32) as usize..=last as usize)
 }
 
+type ReadWaiters = Vec<(usize, Box<dyn FnOnce() + Send>)>;
+
+// Low bits count changes in flight. The remaining bits are a sequence that
+// advances after each change, even when two changes overlapped.
+const RAM_CHANGE_BITS: u32 = 16;
+const RAM_CHANGE_STEP: u64 = 1 << RAM_CHANGE_BITS;
+
+pub(super) struct RamChange<'a>(&'a AtomicU64);
+
+impl Drop for RamChange<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(RAM_CHANGE_STEP - 1, Ordering::AcqRel);
+    }
+}
+
 pub struct PageState {
+    ram_epoch: AtomicU64,
     /// Per physical page: PAGE_CODE, PAGE_GPU
     flags: Box<[AtomicU8]>,
     /// Per GPU resource page: how many times it was written (wrapping)
@@ -236,6 +266,10 @@ pub struct PageState {
     /// Per physical page: watched for a texture (`watch_for_textures`); and the count writes
     /// to such pages change (`texture_epoch`)
     texture_pages: Box<[AtomicBool]>,
+    /// Per physical page: armed by a GPU `WAIT_REG_MEM` fence packet (`set_wake`); kept
+    /// read-only in fastmem until freed so fence stores patch directly to `helpers.write`
+    /// instead of ping-ponging `mprotect` and `SIGSEGV` on every GPU wait.
+    wake_pages: Box<[AtomicBool]>,
     texture_epoch: AtomicU64,
     /// Per physical page: what the last watch that protected it holds there (`HOLDS`)
     holds: Box<[AtomicU8]>,
@@ -260,9 +294,16 @@ pub struct PageState {
     /// Per physical page: its writable views, a bit of `VIEWS` each (fastmem). Changed
     /// under `views`
     open_views: Box<[AtomicU8]>,
+    /// Per physical page: views currently protected with `PROT_NONE` for GPU-resident resolve
+    /// readback (`PAGE_GPU_READ`), a bit of `VIEWS` each (fastmem). Changed under `views`.
+    read_blocked_views: Box<[AtomicU8]>,
     /// Flag changes that change protection and the mappings, one at a time (fastmem): a
     /// flagged page never has a writable view
     views: std::sync::Mutex<()>,
+    /// Number of physical pages currently marked `PAGE_GPU_READ`.
+    gpu_read_pages: AtomicU32,
+    /// Single-instruction loads wake the scheduler. Synchronous users wait on the condvar.
+    gpu_read_cleared: (std::sync::Mutex<ReadWaiters>, std::sync::Condvar),
 }
 
 /// FREY_TRACE_PAGE=<physical page, hex>: every event of that page goes to the log (watches,
@@ -316,6 +357,17 @@ impl Default for PageState {
 }
 
 impl PageState {
+    pub(super) fn change_ram_view(&self) -> RamChange<'_> {
+        let before = self.ram_epoch.fetch_add(1, Ordering::AcqRel);
+        debug_assert_ne!(before & (RAM_CHANGE_STEP - 1), RAM_CHANGE_STEP - 1);
+        RamChange(&self.ram_epoch)
+    }
+
+    pub(super) fn direct_ram_epoch(&self) -> Option<u64> {
+        let value = self.ram_epoch.load(Ordering::Acquire);
+        (value & (RAM_CHANGE_STEP - 1) == 0).then_some(value)
+    }
+
     pub fn new(fastmem: Option<Fastmem>) -> Self {
         let virtual_count = if fastmem.is_some() {
             PHYSICAL_PAGE_COUNT
@@ -328,6 +380,7 @@ impl PageState {
             open_views: (0..PHYSICAL_PAGE_COUNT)
                 .map(|_| AtomicU8::new(PHYSICAL_VIEWS))
                 .collect(),
+            read_blocked_views: (0..PHYSICAL_PAGE_COUNT).map(|_| AtomicU8::new(0)).collect(),
             views: Default::default(),
             flags: (0..PHYSICAL_PAGE_COUNT).map(|_| AtomicU8::new(0)).collect(),
             gpu_versions: (0..PHYSICAL_PAGE_COUNT)
@@ -335,6 +388,9 @@ impl PageState {
                 .collect(),
             gpu_epoch: AtomicU64::new(0),
             texture_pages: (0..PHYSICAL_PAGE_COUNT)
+                .map(|_| AtomicBool::new(false))
+                .collect(),
+            wake_pages: (0..PHYSICAL_PAGE_COUNT)
                 .map(|_| AtomicBool::new(false))
                 .collect(),
             texture_epoch: AtomicU64::new(0),
@@ -348,6 +404,9 @@ impl PageState {
             code_epoch: Arc::new(AtomicU64::new(0)),
             code_pages: Default::default(),
             gpu_thread: std::sync::OnceLock::new(),
+            gpu_read_pages: AtomicU32::new(0),
+            ram_epoch: AtomicU64::new(0),
+            gpu_read_cleared: Default::default(),
         };
         if let Some(fastmem) = &state.fastmem {
             // The physical windows: the 64 KiB and 16 MiB ones show physical memory as is, the
@@ -483,38 +542,57 @@ impl PageState {
         });
     }
 
-    /// The runs (address, bytes) of writable views of `pages` (ascending), each view's bit
-    /// cleared: what `close_views` makes read-only
-    fn closed_runs(&self, pages: &[usize], mut close: impl FnMut(u32, usize)) {
+    /// Coalesces consecutive addresses of each view in `VIEWS` across `pages` (ascending)
+    /// for which `take(page, view, address)` returns true.
+    fn view_runs(
+        &self,
+        pages: &[usize],
+        mut take: impl FnMut(usize, u8, u32) -> bool,
+        mut apply: impl FnMut(u32, usize),
+    ) {
         let size = PAGE_SIZE as usize;
         for view in VIEWS {
-            // (start, bytes) of the current run of consecutive addresses
             let mut run: Option<(u32, usize)> = None;
             for &page in pages {
-                if self.open_views[page].fetch_and(!view, Ordering::Relaxed) & view == 0 {
-                    continue;
-                }
                 let Some(address) = self.view_address(page, view) else {
                     continue;
                 };
-                trace_page([page], || {
-                    format!("view {view:#06b} at {address:08X} closed")
-                });
+                if !take(page, view, address) {
+                    continue;
+                }
                 run = match run {
                     Some((start, bytes)) if start as usize + bytes == address as usize => {
                         Some((start, bytes + size))
                     }
                     Some((start, bytes)) => {
-                        close(start, bytes);
+                        apply(start, bytes);
                         Some((address, size))
                     }
                     None => Some((address, size)),
                 };
             }
             if let Some((start, bytes)) = run {
-                close(start, bytes);
+                apply(start, bytes);
             }
         }
+    }
+
+    /// The runs (address, bytes) of writable views of `pages` (ascending), each view's bit
+    /// cleared: what `close_views` makes read-only
+    fn closed_runs(&self, pages: &[usize], close: impl FnMut(u32, usize)) {
+        self.view_runs(
+            pages,
+            |page, view, address| {
+                let open = self.open_views[page].fetch_and(!view, Ordering::Relaxed) & view != 0;
+                if open {
+                    trace_page([page], || {
+                        format!("view {view:#06b} at {address:08X} closed")
+                    });
+                }
+                open
+            },
+            close,
+        );
     }
 
     /// The view of physical page `page` that shows guest address `address`
@@ -540,7 +618,9 @@ impl PageState {
         let size = PAGE_SIZE as usize;
         let mut run: Option<(u32, usize)> = None;
         for page in pages {
-            if self.flags[page].load(Ordering::Acquire) != 0 {
+            if self.flags[page].load(Ordering::Acquire) != 0
+                || self.wake_pages[page].load(Ordering::Acquire)
+            {
                 continue;
             }
             let Some(shown) = self.view_address(page, view) else {
@@ -586,7 +666,8 @@ impl PageState {
         let fastmem = self.fastmem.as_ref()?;
         let base = fastmem.base() as usize;
         let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
-        // Writable mappings inside the reservation, as guest address ranges (ascending)
+        // Readable and writable mappings inside the reservation, as guest address ranges (ascending)
+        let mut readable: Vec<(u64, u64)> = Vec::new();
         let mut writable: Vec<(u64, u64)> = Vec::new();
         for line in maps.lines() {
             let mut parts = line.split_whitespace();
@@ -602,22 +683,27 @@ impl PageState {
             ) else {
                 continue;
             };
-            if permissions.as_bytes().get(1) == Some(&b'w')
-                && end > base
-                && start < base + (1 << 32)
-            {
-                writable.push((
+            if end > base && start < base + (1 << 32) {
+                let guest_range = (
                     start.saturating_sub(base) as u64,
                     (end - base).min(1 << 32) as u64,
-                ));
+                );
+                if permissions.as_bytes().first() == Some(&b'r') {
+                    readable.push(guest_range);
+                }
+                if permissions.as_bytes().get(1) == Some(&b'w') {
+                    writable.push(guest_range);
+                }
             }
         }
-        let is_writable = |address: u32| {
-            let index = writable.partition_point(|&(_, end)| end <= u64::from(address));
-            writable
+        let in_ranges = |ranges: &[(u64, u64)], address: u32| {
+            let index = ranges.partition_point(|&(_, end)| end <= u64::from(address));
+            ranges
                 .get(index)
                 .is_some_and(|&(start, _)| start <= u64::from(address))
         };
+        let is_readable = |address: u32| in_ranges(&readable, address);
+        let is_writable = |address: u32| in_ranges(&writable, address);
         let (mut unseen, mut wrong_open, mut wrong_closed, mut flagged) = (0u64, 0u64, 0u64, 0u64);
         let mut named = Vec::new();
         for page in 0..self.flags.len() {
@@ -633,6 +719,9 @@ impl PageState {
                 let fault = if flags != 0 && really {
                     unseen += 1;
                     "a flagged page with a writable view"
+                } else if flags & PAGE_GPU_READ != 0 && is_readable(shown) {
+                    unseen += 1;
+                    "a GPU-read-protected page with a readable view"
                 } else if said && !really {
                     wrong_open += 1;
                     "said open, read-only"
@@ -661,9 +750,12 @@ impl PageState {
 
     /// A store of generated code through guest address `address` faulted and its slow path
     /// has stored to physical page `page` (`Memory::store_faulted`): that view becomes
-    /// writable unless the page is flagged (again), so the next store through it runs free
-    pub fn store_faulted(&self, page: usize, address: u32, entered: u64) {
-        let Some(fastmem) = &self.fastmem else { return };
+    /// writable unless the page is flagged (again), so the next store through it runs free.
+    /// Returns `true` when `address`'s fastmem view is now writable (transient watch fault).
+    pub fn store_faulted(&self, page: usize, address: u32, entered: u64) -> bool {
+        let Some(fastmem) = &self.fastmem else {
+            return false;
+        };
         trace_page([page], || {
             format!(
                 "a store through {address:08X} faulted ({})",
@@ -671,13 +763,17 @@ impl PageState {
             )
         });
         let mut opened = false;
-        {
+        let writable = {
             let _views = self.lock_views_counted();
             self.opened_runs(page, address, |shown, bytes| {
                 change_protection(fastmem, shown, bytes, true);
                 opened = true;
             });
-        }
+            opened
+                || self
+                    .view_of(page, address)
+                    .is_some_and(|view| self.open_views[page].load(Ordering::Relaxed) & view != 0)
+        };
         let costs = &WATCH_COSTS;
         costs.faulted_stores.fetch_add(1, Ordering::Relaxed);
         costs.faulted_store_nanos.fetch_add(
@@ -687,6 +783,16 @@ impl PageState {
         costs
             .views_opened
             .fetch_add(opened as u64, Ordering::Relaxed);
+        writable
+    }
+
+    /// Returns `true` when physical page `page` at guest `address` is mapped readable in fastmem
+    /// (e.g. a `PAGE_GPU_READ` page that was just materialized), so the faulting load should not
+    /// be permanently patched to its slow path.
+    pub fn load_faulted(&self, page: usize, address: u32) -> bool {
+        self.fastmem.is_some()
+            && self.view_of(page, address).is_some()
+            && self.flags[page].load(Ordering::Acquire) & PAGE_GPU_READ == 0
     }
 
     /// Fastmem: shows physical pages `frame..frame + count` at virtual page `page` on (as many
@@ -701,13 +807,22 @@ impl PageState {
             true,
         );
         for index in 0..count {
-            self.virtual_page[frame + index].store((page + index) as u32 + 1, Ordering::Relaxed);
-            if self.flags(frame + index) != 0 {
+            let frame_idx = frame + index;
+            self.virtual_page[frame_idx].store((page + index) as u32 + 1, Ordering::Relaxed);
+            let flags = self.flags(frame_idx);
+            if flags & PAGE_GPU_READ != 0 {
                 let address = ((page + index) << PAGE_SHIFT) as u32;
-                fastmem.protect(address, PAGE_SIZE as usize, false);
-                self.open_views[frame + index].fetch_and(!VIEW_VIRTUAL, Ordering::Relaxed);
+                fastmem.protect_mode(address, PAGE_SIZE as usize, Protection::None);
+                self.open_views[frame_idx].fetch_and(!VIEW_VIRTUAL, Ordering::Relaxed);
+                self.read_blocked_views[frame_idx].fetch_or(VIEW_VIRTUAL, Ordering::Relaxed);
+            } else if flags != 0 || self.wake_pages[frame_idx].load(Ordering::Acquire) {
+                let address = ((page + index) << PAGE_SHIFT) as u32;
+                fastmem.protect_mode(address, PAGE_SIZE as usize, Protection::Read);
+                self.open_views[frame_idx].fetch_and(!VIEW_VIRTUAL, Ordering::Relaxed);
+                self.read_blocked_views[frame_idx].fetch_and(!VIEW_VIRTUAL, Ordering::Relaxed);
             } else {
-                self.open_views[frame + index].fetch_or(VIEW_VIRTUAL, Ordering::Relaxed);
+                self.open_views[frame_idx].fetch_or(VIEW_VIRTUAL, Ordering::Relaxed);
+                self.read_blocked_views[frame_idx].fetch_and(!VIEW_VIRTUAL, Ordering::Relaxed);
             }
         }
     }
@@ -721,7 +836,165 @@ impl PageState {
         for &frame in frames {
             self.virtual_page[frame].store(0, Ordering::Relaxed);
             self.open_views[frame].fetch_and(!VIEW_VIRTUAL, Ordering::Relaxed);
+            self.read_blocked_views[frame].fetch_and(!VIEW_VIRTUAL, Ordering::Relaxed);
         }
+    }
+
+    fn page_bounds(start: usize, end: usize) -> Option<(usize, usize)> {
+        (start < end && start < PHYSICAL_SIZE).then(|| {
+            let first = start >> PAGE_SHIFT;
+            let last = ((end.min(PHYSICAL_SIZE) - 1) >> PAGE_SHIFT).min(PHYSICAL_PAGE_COUNT - 1);
+            (first, last)
+        })
+    }
+
+    /// Marks physical bytes `start..end` as GPU-resident resolve data (`PAGE_GPU_READ`),
+    /// trapping guest CPU reads and writes via `PROT_NONE` until materialized into RAM.
+    pub fn protect_gpu_read(&self, start: usize, end: usize) {
+        let Some((first, last)) = Self::page_bounds(start, end) else {
+            return;
+        };
+        if (first..=last).all(|page| self.flags[page].load(Ordering::Acquire) & PAGE_GPU_READ != 0)
+        {
+            return;
+        }
+        let _views = if self.fastmem.is_some() {
+            self.lock_views_counted()
+        } else {
+            self.views.lock().unwrap_or_else(|p| p.into_inner())
+        };
+        let _ram_change = self.change_ram_view();
+        let newly: Vec<usize> = (first..=last)
+            .filter(|&page| {
+                self.flags[page].fetch_or(PAGE_GPU_READ, Ordering::AcqRel) & PAGE_GPU_READ == 0
+            })
+            .collect();
+        if !newly.is_empty() {
+            self.gpu_read_pages
+                .fetch_add(newly.len() as u32, Ordering::Release);
+        }
+        let Some(fastmem) = self.fastmem.as_ref().filter(|_| !newly.is_empty()) else {
+            return;
+        };
+        self.view_runs(
+            &newly,
+            |page, view, _| {
+                self.open_views[page].fetch_and(!view, Ordering::Relaxed);
+                self.read_blocked_views[page].fetch_or(view, Ordering::Relaxed);
+                true
+            },
+            |address, bytes| change_protection_mode(fastmem, address, bytes, Protection::None),
+        );
+    }
+
+    /// Lifts `PAGE_GPU_READ` on physical bytes `start..end`, restoring `PROT_READ` before
+    /// clearing the flag so no CPU thread sees `PAGE_GPU_READ == 0` while a view is `PROT_NONE`.
+    pub fn unprotect_gpu_read(&self, start: usize, end: usize) {
+        if self.gpu_read_pages.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let Some((first, last)) = Self::page_bounds(start, end) else {
+            return;
+        };
+        if (first..=last).all(|page| self.flags[page].load(Ordering::Acquire) & PAGE_GPU_READ == 0)
+        {
+            return;
+        }
+        {
+            let _views = if self.fastmem.is_some() {
+                self.lock_views_counted()
+            } else {
+                self.views.lock().unwrap_or_else(|p| p.into_inner())
+            };
+            let cleared: Vec<usize> = (first..=last)
+                .filter(|&page| self.flags[page].load(Ordering::Acquire) & PAGE_GPU_READ != 0)
+                .collect();
+            if cleared.is_empty() {
+                return;
+            }
+            let _ram_change = self.change_ram_view();
+            if let Some(fastmem) = &self.fastmem {
+                self.view_runs(
+                    &cleared,
+                    |page, view, _| {
+                        self.read_blocked_views[page].fetch_and(!view, Ordering::Relaxed) & view
+                            != 0
+                    },
+                    |address, bytes| {
+                        change_protection_mode(fastmem, address, bytes, Protection::Read)
+                    },
+                );
+            }
+            for &page in &cleared {
+                self.flags[page].fetch_and(!PAGE_GPU_READ, Ordering::Release);
+            }
+            self.gpu_read_pages
+                .fetch_sub(cleared.len() as u32, Ordering::Release);
+        }
+        let mut readers = self
+            .gpu_read_cleared
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.gpu_read_cleared.1.notify_all();
+        for index in (0..readers.len()).rev() {
+            if (first..=last).contains(&readers[index].0) {
+                let (_, wake) = readers.swap_remove(index);
+                wake();
+            }
+        }
+    }
+
+    /// Recheck under the same lock used at completion. A page that cleared
+    /// before registration must never leave a guest asleep.
+    pub(super) fn on_readable(&self, page: usize, wake: Box<dyn FnOnce() + Send>) -> bool {
+        let mut readers = self
+            .gpu_read_cleared
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !self.has_gpu_read_page(page) {
+            wake();
+            return false;
+        }
+        let request = !readers.iter().any(|&(p, _)| p == page);
+        readers.push((page, wake));
+        request
+    }
+
+    /// Blocks until `PAGE_GPU_READ` is lifted from `page` by `unprotect_gpu_read`.
+    pub fn wait_gpu_read_cleared(&self, page: usize) {
+        let mut guard = self
+            .gpu_read_cleared
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        while self.has_gpu_read_page(page) {
+            guard = self
+                .gpu_read_cleared
+                .1
+                .wait(guard)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    #[inline(always)]
+    pub fn has_gpu_read_page(&self, page: usize) -> bool {
+        page < self.flags.len() && self.flags[page].load(Ordering::Acquire) & PAGE_GPU_READ != 0
+    }
+
+    pub fn has_gpu_read(&self, start: usize, end: usize) -> bool {
+        if self.gpu_read_pages.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        Self::page_bounds(start, end).is_some_and(|(first, last)| {
+            let mut bits = 0u8;
+            for flag in &self.flags[first..=last] {
+                bits |= flag.load(Ordering::Relaxed);
+            }
+            std::sync::atomic::fence(Ordering::Acquire);
+            bits & PAGE_GPU_READ != 0
+        })
     }
 
     /// The flag bytes as generated code reads them
@@ -751,9 +1024,18 @@ impl PageState {
     /// Marks (`on`) or unmarks the page a GPU wait packet watches
     pub fn set_wake(&self, page: usize, on: bool) {
         if on {
+            self.wake_pages[page].store(true, Ordering::Release);
             self.set_flags(page, PAGE_WAKE);
         } else {
             self.clear_flags(page, PAGE_WAKE);
+        }
+    }
+
+    /// Clears the sticky fence-page mark when physical frames are freed or recycled.
+    pub fn clear_wake_pages(&self, range: std::ops::Range<usize>) {
+        let end = range.end.min(self.wake_pages.len());
+        for page in range.start.min(end)..end {
+            self.wake_pages[page].store(false, Ordering::Release);
         }
     }
 
@@ -811,7 +1093,20 @@ impl PageState {
     /// Pages with other marks (code, a wait packet's page, debugging) go the CPU's way.
     /// Call after storing the bytes so a reader cannot observe a new epoch with old data.
     pub fn written_by_gpu(&self, range: std::ops::Range<usize>) {
-        if range.clone().any(|page| self.flags(page) & !PAGE_GPU != 0) {
+        self.note_gpu_write(range, true);
+    }
+
+    /// Records a resolve materialization into guest RAM when no cached memory texture overlaps
+    /// `range`: advances `gpu_versions` and `gpu_epoch` without invalidating `texture_epoch`.
+    pub fn materialized_by_gpu(&self, range: std::ops::Range<usize>) {
+        self.note_gpu_write(range, false);
+    }
+
+    fn note_gpu_write(&self, range: std::ops::Range<usize>, bump_texture_epoch: bool) {
+        if range
+            .clone()
+            .any(|page| self.flags(page) & !(PAGE_GPU | PAGE_GPU_READ) != 0)
+        {
             return self.written(range);
         }
         let mut changed = false;
@@ -820,7 +1115,9 @@ impl PageState {
             if self.flags(page) & PAGE_GPU != 0 {
                 self.gpu_versions[page].fetch_add(1, Ordering::AcqRel);
                 changed = true;
-                texture |= self.texture_pages[page].load(Ordering::Acquire);
+                if bump_texture_epoch {
+                    texture |= self.texture_pages[page].load(Ordering::Acquire);
+                }
             }
         }
         if changed {
@@ -960,9 +1257,13 @@ impl PageState {
 
     /// The summed versions of the pages of `start..end`: changes with any write to them
     pub fn range_version(&self, start: usize, end: usize) -> u32 {
-        (start >> PAGE_SHIFT..=(end - 1) >> PAGE_SHIFT)
-            .map(|page| self.gpu_versions[page].load(Ordering::Acquire))
-            .fold(0u32, u32::wrapping_add)
+        let sum = self.gpu_versions[start >> PAGE_SHIFT..=(end - 1) >> PAGE_SHIFT]
+            .iter()
+            .fold(0u32, |sum, version| {
+                sum.wrapping_add(version.load(Ordering::Relaxed))
+            });
+        std::sync::atomic::fence(Ordering::Acquire);
+        sum
     }
 
     /// Borrow existing GPU watches for an optional reader. Read the version before the flag:
@@ -1113,6 +1414,7 @@ pub struct GpuView {
     /// at: the renderer asks for each texture of each draw, and a 1280×720 output is 900
     /// pages (4 % of the GPU thread in Forza Horizon 2's level before this)
     range_versions: std::cell::RefCell<frey_gpu::fast_hash::FastMap<(usize, usize), (u64, u32)>>,
+    readbacks: Option<Arc<crate::gpu_thread::ReadbackRequests>>,
 }
 
 /// Ranges of at most this many pages are summed each time (cheaper than the lookup)
@@ -1132,7 +1434,15 @@ impl GpuView {
             registers,
             range_versions: Default::default(),
             data_written: false,
+            readbacks: None,
         }
+    }
+
+    pub(crate) fn set_readback_requests(
+        &mut self,
+        readbacks: Arc<crate::gpu_thread::ReadbackRequests>,
+    ) {
+        self.readbacks = Some(readbacks);
     }
 
     /// `length` physical bytes from `start`, clamped to physical memory
@@ -1149,7 +1459,7 @@ impl GpuView {
         std::mem::take(&mut self.data_written)
     }
 
-    fn store(&mut self, physical: u32, data: &[u8]) -> bool {
+    fn store(&mut self, physical: u32, data: &[u8], bump_texture_epoch: bool) -> bool {
         let (start, end) = self.span(super::gpu_address(physical), data.len());
         if end == start {
             return false;
@@ -1158,8 +1468,12 @@ impl GpuView {
         unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr(), self.physical.add(start), end - start);
         }
-        self.pages
-            .written_by_gpu(start >> PAGE_SHIFT..((end - 1) >> PAGE_SHIFT) + 1);
+        let pages = start >> PAGE_SHIFT..((end - 1) >> PAGE_SHIFT) + 1;
+        if bump_texture_epoch {
+            self.pages.written_by_gpu(pages);
+        } else {
+            self.pages.materialized_by_gpu(pages);
+        }
         true
     }
 
@@ -1210,11 +1524,15 @@ impl GpuBus for GpuView {
     }
 
     fn write_bytes(&mut self, physical: u32, data: &[u8]) {
-        self.data_written |= self.store(physical, data);
+        self.data_written |= self.store(physical, data, true);
+    }
+
+    fn materialize_gpu_bytes(&mut self, physical: u32, data: &[u8]) {
+        self.data_written |= self.store(physical, data, false);
     }
 
     fn write_ring_read_pointer(&mut self, physical: u32, pointer: u32) {
-        self.store(physical, &pointer.to_be_bytes());
+        self.store(physical, &pointer.to_be_bytes(), true);
     }
 
     fn physical_bytes(&self, physical: u32, length: usize) -> Option<&[u8]> {
@@ -1261,6 +1579,38 @@ impl GpuBus for GpuView {
         let (start, end) = self.span(super::gpu_address(physical), length.max(1) as usize);
         if end > start {
             self.pages.watch_for_textures(start, end);
+        }
+    }
+
+    fn protect_gpu_read(&mut self, physical: u32, length: u32) {
+        let (start, end) = self.span(super::gpu_address(physical), length.max(1) as usize);
+        if end > start {
+            self.pages.protect_gpu_read(start, end);
+        }
+    }
+
+    fn unprotect_gpu_read(&mut self, physical: u32, length: u32) {
+        let (start, end) = self.span(super::gpu_address(physical), length.max(1) as usize);
+        if end > start {
+            self.pages.unprotect_gpu_read(start, end);
+        }
+    }
+
+    fn has_gpu_read(&self, physical: u32, length: u32) -> bool {
+        let (start, end) = self.span(super::gpu_address(physical), length.max(1) as usize);
+        end > start && self.pages.has_gpu_read(start, end)
+    }
+
+    #[inline]
+    fn has_gpu_read_requests(&self) -> bool {
+        self.readbacks
+            .as_ref()
+            .is_some_and(|requests| requests.has_pending())
+    }
+
+    fn take_gpu_read_requests(&mut self, out: &mut Vec<u32>) {
+        if let Some(requests) = &self.readbacks {
+            requests.drain_into(out);
         }
     }
 
@@ -1641,5 +1991,83 @@ mod epoch_tests {
         let texture = pages.texture_epoch();
         pages.written_by_gpu(4..5);
         assert!(pages.texture_epoch() > texture);
+        // Materializing a non-overlapping resolve output advances `gpu_epoch` and page versions
+        // without invalidating `texture_epoch`.
+        let (texture, general, version) = (
+            pages.texture_epoch(),
+            pages.gpu_epoch(),
+            pages.range_version(4 * page, 6 * page),
+        );
+        pages.materialized_by_gpu(4..5);
+        assert_eq!(pages.texture_epoch(), texture);
+        assert!(pages.gpu_epoch() > general);
+        assert_ne!(pages.range_version(4 * page, 6 * page), version);
+    }
+
+    #[test]
+    fn pending_load_joins_one_request_per_page_and_cannot_miss_completion() {
+        let pages = PageState::new(None);
+        let start = 12usize << PAGE_SHIFT;
+        let next = 13usize << PAGE_SHIFT;
+        pages.protect_gpu_read(start, next + 1);
+        let count = Arc::new(AtomicU32::new(0));
+        let register = |p| {
+            let count = count.clone();
+            pages.on_readable(
+                p,
+                Box::new(move || {
+                    count.fetch_add(1, Ordering::Release);
+                }),
+            )
+        };
+        for i in 0..4 {
+            assert_eq!(register(12), i == 0);
+        }
+        assert!(register(13));
+        pages.unprotect_gpu_read(start, next);
+        assert_eq!(count.load(Ordering::Acquire), 4);
+        assert!(!register(12));
+        assert_eq!(count.load(Ordering::Acquire), 5);
+        pages.protect_gpu_read(start, next);
+        assert!(register(12));
+        pages.unprotect_gpu_read(next, next + 1);
+        assert_eq!(count.load(Ordering::Acquire), 6);
+        pages.unprotect_gpu_read(start, next);
+        assert_eq!(count.load(Ordering::Acquire), 7);
+    }
+
+    #[test]
+    fn wait_gpu_read_cleared_wakes_on_unprotect() {
+        let pages = Arc::new(PageState::new(None));
+        let page = 12usize;
+        let start = page << PAGE_SHIFT;
+        let end = (page + 1) << PAGE_SHIFT;
+        pages.protect_gpu_read(start, end);
+        assert_eq!(pages.gpu_read_pages.load(Ordering::Acquire), 1);
+
+        let publisher = pages.clone();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            publisher.unprotect_gpu_read(start, end);
+        });
+
+        pages.wait_gpu_read_cleared(page);
+        thread.join().unwrap();
+        assert!(!pages.has_gpu_read_page(page));
+        assert_eq!(pages.gpu_read_pages.load(Ordering::Acquire), 0);
+        assert!(!pages.has_gpu_read(start, end));
+    }
+
+    #[test]
+    fn overlapping_ram_changes_cannot_return_an_old_epoch() {
+        let state = PageState::new(None);
+        let old = state.direct_ram_epoch().unwrap();
+        let first = state.change_ram_view();
+        let second = state.change_ram_view();
+        assert!(state.direct_ram_epoch().is_none());
+        drop(first);
+        assert!(state.direct_ram_epoch().is_none());
+        drop(second);
+        assert_ne!(state.direct_ram_epoch().unwrap(), old);
     }
 }

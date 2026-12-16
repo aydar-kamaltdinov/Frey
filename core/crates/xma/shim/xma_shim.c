@@ -78,27 +78,6 @@ int frey_xma_decode(FreyXma *xma, const uint8_t *data, int size, float *out, int
     return written;
 }
 
-// The end of a stream: the frames the decoder still holds (its overlap with the next frame,
-// which never comes) are taken out with an empty packet, then the decoder is made ready for a
-// new stream. Writes them as frey_xma_decode does; the floats written or a negative error.
-int frey_xma_drain(FreyXma *xma, float *out, int capacity) {
-    int result = avcodec_send_packet(xma->context, NULL);
-    if (result < 0 && result != AVERROR_EOF) return result;
-    int written = 0;
-    while (avcodec_receive_frame(xma->context, xma->frame) >= 0) {
-        int channels = xma->frame->ch_layout.nb_channels;
-        for (int i = 0; i < xma->frame->nb_samples; i++) {
-            for (int c = 0; c < channels; c++) {
-                if (written < capacity)
-                    out[written++] = ((const float *)xma->frame->extended_data[c])[i];
-            }
-        }
-        av_frame_unref(xma->frame);
-    }
-    avcodec_flush_buffers(xma->context);
-    return written;
-}
-
 // Frame by frame: frey_xma_send hands the decoder one packet, frey_xma_receive takes the next
 // frame out of it (512 samples a channel), decoding it then and no earlier, so a caller that
 // stops receiving has consumed the stream only up to the frames it took.

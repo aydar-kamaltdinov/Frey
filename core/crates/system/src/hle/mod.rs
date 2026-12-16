@@ -15,6 +15,7 @@ pub(crate) mod xam;
 pub(crate) mod xboxkrnl;
 
 pub(crate) use xboxkrnl::critical_section::initialize_section as critical_section_initialize;
+pub(crate) use xboxkrnl::critical_section::waits_report as critical_section_waits;
 pub(crate) use xboxkrnl::critical_section::{leave_section_uncontended, try_enter_section};
 pub(crate) use xboxkrnl::process::PROCESS_TYPE_TITLE;
 

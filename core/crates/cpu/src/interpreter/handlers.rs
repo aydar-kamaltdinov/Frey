@@ -8,7 +8,20 @@ use super::{branch, float, integer, load_store, rotate, system, vector, Handler}
 use crate::memory::Memory;
 
 pub(super) fn handlers<M: Memory>() -> Vec<(&'static str, Handler<M>)> {
-    vec![
+    macro_rules! table {
+        ($(($name:literal, $handler:path)),* $(,)?) => {
+            vec![$(($name, |state, memory, pc, word, exit| {
+                match $handler(&mut super::Core { state, memory, pc }, word) {
+                    Ok(flow) => Some(flow),
+                    Err(reason) => {
+                        *exit = Some(reason);
+                        None
+                    }
+                }
+            })),*]
+        };
+    }
+    table![
         // integer
         ("add", integer::add_),
         ("addc", integer::addc),
@@ -334,6 +347,8 @@ pub(super) fn handlers<M: Memory>() -> Vec<(&'static str, Handler<M>)> {
         ("vmaxub", vector::vmaxub),
         ("vmaxuh", vector::vmaxuh),
         ("vmaxuw", vector::vmaxuw),
+        ("vmhaddshs", vector::vmhaddshs),
+        ("vmhraddshs", vector::vmhraddshs),
         ("vminfp", vector::vminfp),
         ("vminfp128", vector::vminfp128),
         ("vminsb", vector::vminsb),
@@ -342,6 +357,7 @@ pub(super) fn handlers<M: Memory>() -> Vec<(&'static str, Handler<M>)> {
         ("vminub", vector::vminub),
         ("vminuh", vector::vminuh),
         ("vminuw", vector::vminuw),
+        ("vmladduhm", vector::vmladduhm),
         ("vmrghb", vector::vmrghb),
         ("vmrghh", vector::vmrghh),
         ("vmrghw", vector::vmrghw),
@@ -352,6 +368,12 @@ pub(super) fn handlers<M: Memory>() -> Vec<(&'static str, Handler<M>)> {
         ("vmrglw128", vector::vmrglw128),
         ("vmsum3fp128", vector::vmsum3fp128),
         ("vmsum4fp128", vector::vmsum4fp128),
+        ("vmsummbm", vector::vmsummbm),
+        ("vmsumshm", vector::vmsumshm),
+        ("vmsumshs", vector::vmsumshs),
+        ("vmsumubm", vector::vmsumubm),
+        ("vmsumuhm", vector::vmsumuhm),
+        ("vmsumuhs", vector::vmsumuhs),
         ("vmulesb", vector::vmulesb),
         ("vmulesh", vector::vmulesh),
         ("vmuleub", vector::vmuleub),
@@ -370,6 +392,7 @@ pub(super) fn handlers<M: Memory>() -> Vec<(&'static str, Handler<M>)> {
         ("vperm", vector::vperm),
         ("vperm128", vector::vperm128),
         ("vpermwi128", vector::vpermwi128),
+        ("vpkpx", vector::vpkpx),
         ("vpkshss", vector::vpkshss),
         ("vpkshss128", vector::vpkshss128),
         ("vpkshus", vector::vpkshus),
@@ -445,12 +468,21 @@ pub(super) fn handlers<M: Memory>() -> Vec<(&'static str, Handler<M>)> {
         ("vsubuhs", vector::vsubuhs),
         ("vsubuwm", vector::vsubuwm),
         ("vsubuws", vector::vsubuws),
+        ("vsum2sws", vector::vsum2sws),
+        ("vsum4sbs", vector::vsum4sbs),
+        ("vsum4shs", vector::vsum4shs),
+        ("vsum4ubs", vector::vsum4ubs),
+        ("vsumsws", vector::vsumsws),
+        ("vupkhpx", vector::vupkhpx),
         ("vupkhsb", vector::vupkhsb),
         ("vupkhsb128", vector::vupkhsb128),
         ("vupkhsh", vector::vupkhsh),
+        ("vupkhsh128", vector::vupkhsh128),
+        ("vupklpx", vector::vupklpx),
         ("vupklsb", vector::vupklsb),
         ("vupklsb128", vector::vupklsb128),
         ("vupklsh", vector::vupklsh),
+        ("vupklsh128", vector::vupklsh128),
         ("vxor", vector::vxor),
         ("vxor128", vector::vxor128),
         ("vupkd3d128", vector::vupkd3d128),

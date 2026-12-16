@@ -74,8 +74,42 @@ pub(crate) struct Counters {
     pub gpu_work: u64,
 }
 
+/// GPU-thread wall time per frame. The phase totals are disjoint. Submission and
+/// fence waits can happen inside any phase and are reported as nested durations.
+#[derive(Default)]
+pub(crate) struct UploadCosts {
+    pub materialize: u64,
+    pub watch: u64,
+    pub read: u64,
+    pub prepare: u64,
+    pub image: u64,
+    pub record: u64,
+    pub submit_wait: u64,
+    pub fence_wait: u64,
+    pub longest: (u64, u32, u32, u32),
+}
+
+impl UploadCosts {
+    fn describe(&self, total: u64) -> String {
+        let (longest, format, width, height) = self.longest;
+        if longest == 0 {
+            return String::new();
+        }
+        let parts =
+            self.materialize + self.watch + self.read + self.prepare + self.image + self.record;
+        let ms = |ns: u64| ns as f64 / 1e6;
+        format!(
+            "; texture ms: materialize {:.2}, watch {:.2}, read {:.2}, prepare {:.2}, image {:.2}, record {:.2}, other {:.2}; included waits: submit {:.2}, fence {:.2}; longest {:.2} ms fmt {format} {width}x{height}",
+            ms(self.materialize), ms(self.watch), ms(self.read), ms(self.prepare), ms(self.image),
+            ms(self.record), ms(total.saturating_sub(parts)), ms(self.submit_wait), ms(self.fence_wait),
+            ms(longest)
+        )
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct FrameCosts {
+    pub(crate) uploads: UploadCosts,
     last_end: Option<std::time::Instant>,
     at_last_end: Counters,
     long_frames: u64,
@@ -94,6 +128,7 @@ impl FrameCosts {
     pub(crate) fn frame_end(&mut self, now: Counters, frame: u64, presenting: bool) {
         let time = std::time::Instant::now();
         let before = std::mem::replace(&mut self.at_last_end, now);
+        let uploads = std::mem::take(&mut self.uploads);
         let Some(last) = self.last_end.replace(time) else {
             return;
         };
@@ -105,8 +140,8 @@ impl FrameCosts {
         }
         self.long_frames += 1;
         let ms = |nanos: u64| nanos as f64 / 1e6;
-        let line = format!(
-            "frame {frame}: {interval:.0} ms; outside the renderer (commands, waiting for the title) {:.1} ms; renderer {:.1} ms (submission wait {:.1} ms, fence wait {:.1} ms), shaders {} ({:.1} ms), pipelines {} ({:.1} ms), texture uploads {} ({:.1} ms), resolve outputs made {}, submissions {}, draws {}, recording thread {:.1} ms (of it waiting for pipelines {:.1} ms), completed device intervals {:.1} ms",
+        let mut line = format!(
+            "frame {frame}: {interval:.0} ms; outside the renderer (commands, waiting for the title) {:.1} ms; renderer {:.1} ms (submission wait {:.1} ms, fence wait {:.1} ms), shaders {} ({:.1} ms), pipelines {} ({:.1} ms), texture uploads {} ({:.1} ms), resolve outputs made {}, submissions {}, draws {}, recording thread {:.1} ms, pipeline waits reported {:.1} ms, completed device intervals {:.1} ms",
             (interval - ms(now.busy - before.busy)).max(0.0),
             ms(now.busy - before.busy),
             ms(now.submission_waits - before.submission_waits),
@@ -124,6 +159,7 @@ impl FrameCosts {
             ms(now.pipeline_waits - before.pipeline_waits),
             ms(now.gpu_work - before.gpu_work),
         );
+        line += &uploads.describe(now.texture_nanos - before.texture_nanos);
         let end = frey_gpu::freeze_journal::seconds();
         // Debugging (env FREY_LONG_FRAME_LOG=1): every long frame printed as it ends (frey-run
         // has no freeze journal)
@@ -184,6 +220,21 @@ impl FrameCosts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_waits_are_included_and_short_frames_reset_the_peak() {
+        let mut costs = FrameCosts::default();
+        costs.uploads.longest = (9_000_000, 6, 32, 32);
+        costs.frame_end(Counters::default(), 1, true);
+        assert!(costs.uploads.describe(0).is_empty());
+        costs.uploads.longest = (5_000_000, 18, 512, 256);
+        costs.uploads.watch = 1_000_000;
+        costs.uploads.read = 3_000_000;
+        costs.uploads.submit_wait = 2_000_000;
+        let detail = costs.uploads.describe(5_000_000);
+        assert!(detail.contains("other 1.00; included waits: submit 2.00"));
+        assert!(detail.contains("longest 5.00 ms fmt 18 512x256"));
+    }
 
     #[test]
     fn only_long_frames_are_described_with_their_own_costs() {

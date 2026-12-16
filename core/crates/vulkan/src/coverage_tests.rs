@@ -133,7 +133,7 @@ fn alpha_to_coverage_uses_shader_alpha_and_is_part_of_pipeline_state() {
         (true, 1.0, [255, 0, 0, 255]),
         (false, 0.0, [255, 0, 0, 255]),
     ] {
-        bus.registers.set(reg::RB_COLOR_CLEAR, 0xFF00_00FF);
+        bus.registers.set(reg::RB_COLOR_CLEAR, 0xFFFF_0000);
         renderer
             .clear_rect(&mut bus, target, rect, true, false)
             .unwrap();

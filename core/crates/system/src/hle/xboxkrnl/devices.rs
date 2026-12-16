@@ -100,3 +100,11 @@ pub fn stfs_device(call: &mut Call) -> Result<Outcome, Failure> {
         .note_once("StfsCreateDevice/StfsControlDevice: no STFS devices, STATUS_UNSUCCESSFUL");
     Ok(Outcome::Return(UNSUCCESSFUL as u64))
 }
+
+/// IoDismountVolume(device) / IoDismountVolumeByFileHandle(handle): volumes are backed directly
+/// by host storage or in-memory content packages with no cached volume state to dismount
+pub fn io_dismount_volume(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel
+        .note_once("IoDismountVolume: accepted, no guest volume state to dismount");
+    Ok(Outcome::Return(status::SUCCESS as u64))
+}

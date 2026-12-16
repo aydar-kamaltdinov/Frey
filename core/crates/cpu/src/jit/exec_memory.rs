@@ -178,6 +178,12 @@ impl ExecMemory {
         Self::with_capacity(CODE_CAPACITY)
     }
 
+    pub(super) fn stub_page() -> Option<Self> {
+        // SAFETY: _SC_PAGESIZE only queries the host's page alignment.
+        let bytes = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        Self::with_capacity(usize::try_from(bytes).ok()?)
+    }
+
     fn with_capacity(capacity: usize) -> Option<Self> {
         #[cfg(target_os = "macos")]
         {

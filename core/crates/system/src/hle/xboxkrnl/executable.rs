@@ -22,17 +22,21 @@ pub fn xex_check_executable_privilege(call: &mut Call) -> Result<Outcome, Failur
     ))
 }
 
-/// XexGetModuleHandle(name, HANDLE*): a module the title loaded (XexLoadImage); other names,
-/// system modules among them, are not found (titles fall back: Beyond Good & Evil HD asks for
-/// xam.xex to find NetDll_XNetStartupEx and uses its own path without it, 82809884)
+/// XexGetModuleHandle(name, HANDLE*): a module the title loaded (XexLoadImage) or xam.xex,
+/// whose functions are then looked up by ordinal (`xam_procedure`): NHL Legacy creates its
+/// saves with XamContentCreateInternal found so (836FB170) and could not save without it.
+/// Other names are not found.
 pub fn xex_get_module_handle(call: &mut Call) -> Result<Outcome, Failure> {
     let (name_at, out) = (call.argument_u32(0), call.argument_u32(1));
     let name = read_name(call, name_at)?;
-    let handle = call
-        .kernel
-        .modules
-        .by_name(&name)
-        .map(|module| module.handle);
+    let handle = if crate::kernel::modules::file_name(&name) == XAM {
+        Some(xam_handle(call)?)
+    } else {
+        call.kernel
+            .modules
+            .by_name(&name)
+            .map(|module| module.handle)
+    };
     if out != 0 {
         call.memory.write_u32(out, handle.unwrap_or(0))?;
     }
@@ -44,8 +48,9 @@ pub fn xex_get_module_handle(call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(status::DLL_NOT_FOUND as u64))
 }
 
+const XAM: &str = "xam.xex";
 /// System modules a title may ask for by name; they are not loaded as guest code
-const SYSTEM_MODULES: [&str; 2] = ["xam.xex", "xboxkrnl.exe"];
+const SYSTEM_MODULES: [&str; 2] = [XAM, "xboxkrnl.exe"];
 /// Longest module name read
 const MODULE_NAME_LENGTH: u32 = 260;
 /// Block behind a module handle
@@ -168,7 +173,48 @@ fn read_module(call: &mut Call, name: &str) -> Option<frey_formats::xex::Xex> {
 /// The device of the title's own files
 const TITLE_DEVICE: &str = "game:";
 
-/// XexGetProcedureAddress(module, ordinal, address*): an export of a loaded module by ordinal
+/// The handle of xam.xex: a zeroed block, like a loaded module's
+fn xam_handle(call: &mut Call) -> Result<u32, Failure> {
+    if call.kernel.modules.xam_handle == 0 {
+        call.kernel.modules.xam_handle = call.data.allocate(call.memory, MODULE_HANDLE_SIZE)?;
+    }
+    Ok(call.kernel.modules.xam_handle)
+}
+
+/// The address of xam.xex's function `ordinal`: a thunk into the HLE, made when first asked
+/// for. None for a function the HLE lacks: titles look up what older systems may not have and
+/// go on without it (Beyond Good & Evil HD and NetDll_XNetStartupEx, 82809884)
+fn xam_procedure(call: &mut Call, ordinal: u16) -> Result<Option<u32>, Failure> {
+    use crate::loader::{write_thunk, Import, THUNK_SIZE};
+    if let Some(&address) = call.kernel.modules.xam_thunks.get(&ordinal) {
+        return Ok(Some(address));
+    }
+    let name = super::super::names::lookup(XAM, ordinal);
+    if name
+        .and_then(|name| super::super::find(XAM, name))
+        .is_none()
+    {
+        call.kernel.note_once(&format!(
+            "XexGetProcedureAddress: {XAM} {ordinal:#06x} ({}) reported not found",
+            name.unwrap_or("unknown")
+        ));
+        return Ok(None);
+    }
+    let address = call.data.allocate(call.memory, THUNK_SIZE)?;
+    write_thunk(call.memory, address)?;
+    let import = Import {
+        library: XAM.into(),
+        ordinal,
+        name,
+    };
+    let modules = &mut call.kernel.modules;
+    modules.new_thunks.push((address, import));
+    modules.xam_thunks.insert(ordinal, address);
+    Ok(Some(address))
+}
+
+/// XexGetProcedureAddress(module, ordinal, address*): an export of a loaded module, or a
+/// function of xam.xex, by ordinal
 pub fn xex_get_procedure_address(call: &mut Call) -> Result<Outcome, Failure> {
     const ORDINAL_LIMIT: u32 = 0x1_0000;
     let (handle, ordinal, out) = (
@@ -179,12 +225,16 @@ pub fn xex_get_procedure_address(call: &mut Call) -> Result<Outcome, Failure> {
     if ordinal >= ORDINAL_LIMIT {
         return Err(Failure::Unsupported("procedures by name".into()));
     }
-    let Some(module) = call.kernel.modules.by_handle(handle) else {
-        return Err(Failure::Unsupported(format!(
-            "procedures of module handle {handle:08X}"
-        )));
+    let address = if handle != 0 && handle == call.kernel.modules.xam_handle {
+        xam_procedure(call, ordinal as u16)?
+    } else {
+        let Some(module) = call.kernel.modules.by_handle(handle) else {
+            return Err(Failure::Unsupported(format!(
+                "procedures of module handle {handle:08X}"
+            )));
+        };
+        module.exports.address(ordinal)
     };
-    let address = module.exports.address(ordinal);
     if out != 0 {
         call.memory.write_u32(out, address.unwrap_or(0))?;
     }

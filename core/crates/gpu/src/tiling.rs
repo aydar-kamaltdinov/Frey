@@ -15,11 +15,98 @@ pub const TILE: u32 = 32;
 
 /// Texel index (in 32-bit words from the base) of texel (`x`, `y`) in a tiled surface `width`
 /// texels wide (padded to a multiple of 32).
-pub fn tiled_offset_32(x: u32, y: u32, width: u32) -> u32 {
-    let width = width.next_multiple_of(TILE);
-    let tile = (y & !31) * width + (x & !31) * 32;
-    let inside = ((x & 3) + ((y & 1) << 2) + ((x & 28) << 1) + ((y & 30) << 5)) ^ ((y & 8) << 2);
-    tile + inside
+pub const fn tiled_offset_32(x: u32, y: u32, width: u32) -> u32 {
+    TiledRow32::new(y, width).offset(x)
+}
+
+/// Row-invariant terms of [`tiled_offset_32`], for scanning one row of 32-bit texels.
+/// Within any 4-texel aligned run (`x & 3 == 0`), texels `x..x + 4` are contiguous in memory.
+#[derive(Clone, Copy, Debug)]
+pub struct TiledRow32 {
+    base: u32,
+    xor: u32,
+}
+
+impl TiledRow32 {
+    #[inline(always)]
+    pub const fn new(y: u32, width: u32) -> Self {
+        let aligned = width.next_multiple_of(TILE);
+        Self {
+            base: (y & !31) * aligned + ((y & 1) << 2) + ((y & 30) << 5),
+            xor: (y & 8) << 2,
+        }
+    }
+
+    /// Texel index (in 32-bit words) of column `x` in this row.
+    #[inline(always)]
+    pub const fn offset(self, x: u32) -> u32 {
+        self.base + (x & !31) * 32 + (((x & 28) << 1) ^ self.xor) + (x & 3)
+    }
+
+    /// Byte offset of column `x` in this row.
+    #[inline(always)]
+    pub const fn byte_offset(self, x: u32) -> usize {
+        self.offset(x) as usize * 4
+    }
+}
+
+/// Visit the unaligned ends one texel at a time. The aligned loop always copies
+/// exactly 16 bytes, even on a row that starts inside a packed mip.
+#[inline]
+fn tiled_runs(start: u32, width: u32, mut copy: impl FnMut(u32, usize)) {
+    let first = (start.wrapping_neg() & 3).min(width);
+    let end = first + ((width - first) & !3);
+    for x in 0..first {
+        copy(x, 4);
+    }
+    for x in (first..end).step_by(4) {
+        copy(x, 16);
+    }
+    for x in end..width {
+        copy(x, 4);
+    }
+}
+
+/// Unpacks 32-bit texels for `rows` from a tiled surface (`pitch` texels wide, optional
+/// packed-mip offset `tail`) into linear `dst` (`dst_width` texels per row, starting at row
+/// `rows.start`). Copies contiguous 4-texel runs (`x & 3 == 0`).
+pub fn unpack_tiled_32_rows(
+    src: &[u8],
+    dst: &mut [u8],
+    count_x: u32,
+    dst_width: u32,
+    pitch: u32,
+    tail: (u32, u32),
+    rows: std::ops::Range<u32>,
+) {
+    let (tail_x, tail_y) = tail;
+    let dst_stride = dst_width as usize * 4;
+    for y in rows.clone() {
+        let row = TiledRow32::new(y + tail_y, pitch);
+        let dst_row = &mut dst[(y - rows.start) as usize * dst_stride..];
+        tiled_runs(tail_x, count_x, |x, bytes| {
+            let from = row.byte_offset(x + tail_x);
+            let to = x as usize * 4;
+            dst_row[to..to + bytes].copy_from_slice(&src[from..from + bytes]);
+        });
+    }
+}
+
+/// Packs a linear `width × height` surface of 32-bit texels into tiled `dst`, returning the
+/// exclusive byte end written. Copies contiguous 4-texel runs (`x & 3 == 0`).
+pub fn pack_tiled_32(src: &[u8], dst: &mut [u8], width: u32, height: u32) -> usize {
+    let mut end = 0usize;
+    for y in 0..height {
+        let row = TiledRow32::new(y, width);
+        let src_row = &src[(y * width) as usize * 4..];
+        tiled_runs(0, width, |x, bytes| {
+            let from = x as usize * 4;
+            let to = row.byte_offset(x);
+            dst[to..to + bytes].copy_from_slice(&src_row[from..from + bytes]);
+            end = end.max(to + bytes);
+        });
+    }
+    end
 }
 
 /// Element index of element (`x`, `y`) in a tiled surface `width` elements wide whose elements
@@ -275,5 +362,32 @@ mod tests {
     fn tiles_follow_each_other_along_a_row() {
         assert_eq!(tiled_offset_32(32, 0, 1280), 1024);
         assert_eq!(tiled_offset_32(0, 32, 1280), 1280 * 32);
+    }
+
+    #[test]
+    fn pack_and_unpack_tiled_32_match_tiled_offset_32() {
+        for (width, height) in [(37u32, 41u32), (64, 32), (128, 128)] {
+            let linear: Vec<u8> = (0..(width * height * 4) as usize)
+                .map(|i| (i.wrapping_mul(31) ^ (i >> 5)) as u8)
+                .collect();
+            let mut tiled = vec![0u8; tiled_extent(width, height, 4) as usize];
+            let end = pack_tiled_32(&linear, &mut tiled, width, height);
+            let mut expected = vec![0u8; tiled.len()];
+            let mut expected_end = 0usize;
+            for y in 0..height {
+                for x in 0..width {
+                    let dst = tiled_offset_32(x, y, width) as usize * 4;
+                    let src = (y * width + x) as usize * 4;
+                    expected[dst..dst + 4].copy_from_slice(&linear[src..src + 4]);
+                    expected_end = expected_end.max(dst + 4);
+                }
+            }
+            assert_eq!(end, expected_end);
+            assert_eq!(tiled, expected);
+
+            let mut unpacked = vec![0u8; linear.len()];
+            unpack_tiled_32_rows(&tiled, &mut unpacked, width, width, width, (0, 0), 0..height);
+            assert_eq!(unpacked, linear);
+        }
     }
 }

@@ -82,7 +82,9 @@ class LibraryRepository(private val context: Context) {
             if (titleId !in gameTitles) warnings += "DLC for a game not in the library ($titleId): ${packages.joinToString { it.name }}"
         }
         val withCovers = games.map { it.copy(dlc = dlc[it.titleId].orEmpty().sortedBy { p -> p.name.lowercase(Locale.ROOT) }) }
-            .distinctBy { it.uri }.sortedBy { it.title.lowercase(Locale.ROOT) }.map { game ->
+            .distinctBy { it.uri }
+            .sortedWith(compareBy<Game> { it.title.lowercase(Locale.ROOT) }.thenBy { it.disc })
+            .map { game ->
             if (cancelled()) throw CancellationException()
             progress("Cover: ${game.title}")
             val cover = covers.cover(game.titleId, cancelled) { warnings += "${game.title}: $it" }

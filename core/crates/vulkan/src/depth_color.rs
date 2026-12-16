@@ -12,7 +12,12 @@
 
 use ash::vk;
 
-const VERTEX_SPIRV: &[u8] = include_bytes!("copy/copy.vert.spv");
+use crate::copy::{
+    allocate_sampler_set, fragment_pipeline_layout, fragment_sampler_set_layout,
+    fullscreen_pipeline_with, fullscreen_vertex, nearest_sampler, shader_module, viewport_of,
+    STENCIL_BIT_PASSES,
+};
+
 const FRAGMENT_SPIRV: &[u8] = include_bytes!("copy/depth_color.frag.spv");
 // Build this variant with glslangValidator -V --target-env vulkan1.2
 // -DNUMERIC_DEPTH=1 depth_color.frag -o depth_resolve.frag.spv.
@@ -52,7 +57,7 @@ pub(crate) fn clear_depth(bits: u32, floating: bool) -> f32 {
 /// The stencil byte of the packed colour
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stencil {
-    /// The draw wrote none: the colour's low byte (blue) is left as it is
+    /// The draw wrote none: the colour's low byte (red) is left as it is
     Kept,
     /// The draw replaced every pixel's with this value
     Constant(u32),
@@ -65,7 +70,7 @@ pub enum Stencil {
 pub struct DepthColorPipeline {
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
-    /// All channels, and all but blue (`Stencil::Kept`)
+    /// All channels, and all but red (`Stencil::Kept`)
     pipelines: [vk::Pipeline; 2],
     /// None before the first resolve, a null pipeline when dual output is unavailable.
     resolve: Option<vk::Pipeline>,
@@ -73,15 +78,6 @@ pub struct DepthColorPipeline {
     sampler: vk::Sampler,
 }
 
-fn words(bytes: &[u8]) -> Vec<u32> {
-    bytes
-        .chunks_exact(4)
-        .map(|chunk| u32::from_le_bytes(chunk.try_into().expect("4 bytes")))
-        .collect()
-}
-
-/// The pipelines share the same triangle, descriptors and layout. A depth resolve also
-/// writes the sampled D32 value unmodified to its R32_SFLOAT colour attachment.
 fn depth_pipeline(
     device: &ash::Device,
     layout: vk::PipelineLayout,
@@ -90,129 +86,46 @@ fn depth_pipeline(
     formats: &[vk::Format],
     mask: vk::ColorComponentFlags,
 ) -> Result<vk::Pipeline, vk::Result> {
-    let stages = [
-        vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::VERTEX)
-            .module(vertex)
-            .name(c"main"),
-        vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::FRAGMENT)
-            .module(fragment)
-            .name(c"main"),
-    ];
-    let mut rendering =
-        vk::PipelineRenderingCreateInfo::default().color_attachment_formats(formats);
-    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
-    let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-    let viewport = vk::PipelineViewportStateCreateInfo::default()
-        .viewport_count(1)
-        .scissor_count(1);
-    let raster = vk::PipelineRasterizationStateCreateInfo::default()
-        .polygon_mode(vk::PolygonMode::FILL)
-        .cull_mode(vk::CullModeFlags::NONE)
-        .line_width(1.0);
-    let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-    let depth = vk::PipelineDepthStencilStateCreateInfo::default();
-    let attachments = [vk::PipelineColorBlendAttachmentState::default().color_write_mask(mask); 2];
-    let blend =
-        vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments[..formats.len()]);
-    let info = vk::GraphicsPipelineCreateInfo::default()
-        .stages(&stages)
-        .vertex_input_state(&vertex_input)
-        .input_assembly_state(&assembly)
-        .viewport_state(&viewport)
-        .rasterization_state(&raster)
-        .multisample_state(&multisample)
-        .color_blend_state(&blend)
-        .depth_stencil_state(&depth)
-        .dynamic_state(&dynamic)
-        .layout(layout)
-        .push_next(&mut rendering);
-    // SAFETY: layouts and shader modules are live on this device, and the fixed-function
-    // state matches dynamic rendering's attachment formats.
-    unsafe {
-        match device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) {
-            Ok(pipelines) => Ok(pipelines[0]),
-            Err((pipelines, error)) => {
-                for pipeline in pipelines {
-                    device.destroy_pipeline(pipeline, None);
-                }
-                Err(error)
-            }
-        }
-    }
+    fullscreen_pipeline_with(
+        device,
+        layout,
+        vertex,
+        fragment,
+        formats,
+        mask,
+        None,
+        vk::PipelineDepthStencilStateCreateInfo::default(),
+        &[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR],
+    )
 }
 
 impl DepthColorPipeline {
     pub fn new(device: &ash::Device) -> Result<Self, vk::Result> {
-        // SAFETY: object creation with valid infos; destroyed in `destroy`
+        let set_layout = fragment_sampler_set_layout(device, 2)?;
+        let layout = fragment_pipeline_layout(device, set_layout, PUSH_BYTES)?;
+        let vertex = fullscreen_vertex(device)?;
+        let fragment = shader_module(device, FRAGMENT_SPIRV)?;
+        let masks = [
+            vk::ColorComponentFlags::RGBA,
+            vk::ColorComponentFlags::G | vk::ColorComponentFlags::B | vk::ColorComponentFlags::A,
+        ];
+        let mut pipelines = [vk::Pipeline::null(); 2];
+        for (pipeline, mask) in pipelines.iter_mut().zip(masks) {
+            *pipeline = depth_pipeline(device, layout, vertex, fragment, &[TARGET_FORMAT], mask)?;
+        }
+        // SAFETY: shader modules are no longer needed once pipelines are created
         unsafe {
-            let binding = |index: u32| {
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(index)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-            };
-            let bindings = [binding(0), binding(1)];
-            let set_layout = device.create_descriptor_set_layout(
-                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
-                None,
-            )?;
-            let set_layouts = [set_layout];
-            let ranges = [vk::PushConstantRange::default()
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-                .size(PUSH_BYTES)];
-            let layout = device.create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default()
-                    .set_layouts(&set_layouts)
-                    .push_constant_ranges(&ranges),
-                None,
-            )?;
-            let (vertex_words, fragment_words) = (words(VERTEX_SPIRV), words(FRAGMENT_SPIRV));
-            let vertex = device.create_shader_module(
-                &vk::ShaderModuleCreateInfo::default().code(&vertex_words),
-                None,
-            )?;
-            let fragment = device.create_shader_module(
-                &vk::ShaderModuleCreateInfo::default().code(&fragment_words),
-                None,
-            )?;
-            let masks = [
-                vk::ColorComponentFlags::RGBA,
-                vk::ColorComponentFlags::R
-                    | vk::ColorComponentFlags::G
-                    | vk::ColorComponentFlags::A,
-            ];
-            let mut pipelines = [vk::Pipeline::null(); 2];
-            for (pipeline, mask) in pipelines.iter_mut().zip(masks) {
-                *pipeline =
-                    depth_pipeline(device, layout, vertex, fragment, &[TARGET_FORMAT], mask)?;
-            }
             device.destroy_shader_module(vertex, None);
             device.destroy_shader_module(fragment, None);
-            let sampler = device.create_sampler(
-                &vk::SamplerCreateInfo::default()
-                    .mag_filter(vk::Filter::NEAREST)
-                    .min_filter(vk::Filter::NEAREST)
-                    .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
-                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
-                None,
-            )?;
-            Ok(Self {
-                set_layout,
-                layout,
-                pipelines,
-                resolve: None,
-                sampler,
-            })
         }
+        let sampler = nearest_sampler(device)?;
+        Ok(Self {
+            set_layout,
+            layout,
+            pipelines,
+            resolve: None,
+            sampler,
+        })
     }
 
     /// Makes the depth resolve's pipeline on its first use: one drawing writes the numeric
@@ -235,7 +148,7 @@ impl DepthColorPipeline {
         context: &crate::context::Context,
     ) -> Result<vk::Pipeline, vk::Result> {
         let device = context.vk();
-        // SAFETY: query the selected device and create shader modules from validated SPIR-V.
+        // SAFETY: query the selected device for R32_SFLOAT support.
         unsafe {
             let _ = context
                 .device
@@ -248,29 +161,24 @@ impl DepthColorPipeline {
                     NUMERIC_RESOLVE_USAGE,
                     vk::ImageCreateFlags::empty(),
                 )?;
-            let make_module = |source| {
-                device.create_shader_module(
-                    &vk::ShaderModuleCreateInfo::default().code(&words(source)),
-                    None,
-                )
-            };
-            let vertex = make_module(VERTEX_SPIRV)?;
-            let fragment = make_module(RESOLVE_SPIRV);
-            let result = fragment.and_then(|fragment| {
-                let result = depth_pipeline(
-                    device,
-                    self.layout,
-                    vertex,
-                    fragment,
-                    &[TARGET_FORMAT, vk::Format::R32_SFLOAT],
-                    vk::ColorComponentFlags::RGBA,
-                );
-                device.destroy_shader_module(fragment, None);
-                result
-            });
-            device.destroy_shader_module(vertex, None);
-            result
         }
+        let vertex = fullscreen_vertex(device)?;
+        let result = shader_module(device, RESOLVE_SPIRV).and_then(|fragment| {
+            let result = depth_pipeline(
+                device,
+                self.layout,
+                vertex,
+                fragment,
+                &[TARGET_FORMAT, vk::Format::R32_SFLOAT],
+                vk::ColorComponentFlags::RGBA,
+            );
+            // SAFETY: fragment module created above
+            unsafe { device.destroy_shader_module(fragment, None) };
+            result
+        });
+        // SAFETY: vertex module created above
+        unsafe { device.destroy_shader_module(vertex, None) };
+        result
     }
 
     /// Whether it can write a target of `format` with `samples` samples a pixel: 8:8:8:8
@@ -290,35 +198,14 @@ impl DepthColorPipeline {
         depth: vk::ImageView,
         stencil: vk::ImageView,
     ) -> Result<vk::DescriptorSet, vk::Result> {
-        let layouts = [self.set_layout];
-        // SAFETY: allocation from a pool of the caller's, then valid writes into the new set
-        unsafe {
-            let set = device.allocate_descriptor_sets(
-                &vk::DescriptorSetAllocateInfo::default()
-                    .descriptor_pool(pool)
-                    .set_layouts(&layouts),
-            )?[0];
-            let info = |view: vk::ImageView| {
-                [vk::DescriptorImageInfo::default()
-                    .sampler(self.sampler)
-                    .image_view(view)
-                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)]
-            };
-            let images = [info(depth), info(stencil)];
-            let writes: Vec<vk::WriteDescriptorSet> = images
-                .iter()
-                .enumerate()
-                .map(|(binding, image)| {
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(binding as u32)
-                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                        .image_info(image)
-                })
-                .collect();
-            device.update_descriptor_sets(&writes, &[]);
-            Ok(set)
-        }
+        allocate_sampler_set(
+            device,
+            pool,
+            self.set_layout,
+            self.sampler,
+            &[depth, stencil],
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        )
     }
 
     /// Records the conversion into `target` (a COLOR_ATTACHMENT_OPTIMAL 8:8:8:8 view) over
@@ -429,14 +316,17 @@ impl DepthColorPipeline {
         } else {
             pipeline
         };
-        let push = [
+        let words = [
             delta[0] as u32,
             delta[1] as u32,
             use_constant,
             constant,
             floating_depth as u32,
         ];
-        let push: Vec<u8> = push.iter().flat_map(|value| value.to_le_bytes()).collect();
+        let mut push = [0u8; PUSH_BYTES as usize];
+        for (out, word) in push.chunks_exact_mut(4).zip(words) {
+            out.copy_from_slice(&word.to_le_bytes());
+        }
         let attachments = [target, numeric.unwrap_or_default()].map(|view| {
             vk::RenderingAttachmentInfo::default()
                 .image_view(view)
@@ -470,16 +360,7 @@ impl DepthColorPipeline {
                 &push,
             );
             for &area in areas {
-                device.cmd_set_viewport(
-                    command,
-                    0,
-                    &[vk::Viewport::default()
-                        .x(area.offset.x as f32)
-                        .y(area.offset.y as f32)
-                        .width(area.extent.width as f32)
-                        .height(area.extent.height as f32)
-                        .max_depth(1.0)],
-                );
+                device.cmd_set_viewport(command, 0, &[viewport_of(area)]);
                 device.cmd_set_scissor(command, 0, &[area]);
                 device.cmd_draw(command, VERTICES, 1, 0, 0);
             }
@@ -521,179 +402,78 @@ pub struct ColorDepthPipeline {
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
-    /// Writes the stencil (`STENCIL_PASSES`), depth untouched
+    /// Writes the stencil (`STENCIL_BIT_PASSES`), depth untouched
     stencil_pipeline: vk::Pipeline,
     sampler: vk::Sampler,
 }
 
 /// Its push constants: the depth number format, then the stencil pass's bit
 const COLOR_DEPTH_PUSH_BYTES: u32 = 8;
-/// The stencil passes: (bit, reference, write mask); bit 8 zeroes the byte first
-/// (`copy/color_stencil.frag` CLEAR_PASS)
-const STENCIL_PASSES: [(u32, u32, u32); 9] = [
-    (8, 0, 0xFF),
-    (0, 0xFF, 1),
-    (1, 0xFF, 2),
-    (2, 0xFF, 4),
-    (3, 0xFF, 8),
-    (4, 0xFF, 16),
-    (5, 0xFF, 32),
-    (6, 0xFF, 64),
-    (7, 0xFF, 128),
-];
 
 impl ColorDepthPipeline {
     pub fn new(device: &ash::Device, depth_format: vk::Format) -> Result<Self, vk::Result> {
-        // SAFETY: object creation with valid infos; destroyed in `destroy`
-        unsafe {
-            let bindings = [vk::DescriptorSetLayoutBinding::default()
-                .binding(0)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
-            let set_layout = device.create_descriptor_set_layout(
-                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
-                None,
-            )?;
-            let set_layouts = [set_layout];
-            let ranges = [vk::PushConstantRange::default()
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-                .size(COLOR_DEPTH_PUSH_BYTES)];
-            let layout = device.create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default()
-                    .set_layouts(&set_layouts)
-                    .push_constant_ranges(&ranges),
-                None,
-            )?;
-            let vertex_words = words(VERTEX_SPIRV);
-            let vertex = device.create_shader_module(
-                &vk::ShaderModuleCreateInfo::default().code(&vertex_words),
-                None,
-            )?;
-            let fragment_words = words(COLOR_DEPTH_SPIRV);
-            let fragment = device.create_shader_module(
-                &vk::ShaderModuleCreateInfo::default().code(&fragment_words),
-                None,
-            )?;
-            let stencil_words = words(COLOR_STENCIL_SPIRV);
-            let stencil_fragment = device.create_shader_module(
-                &vk::ShaderModuleCreateInfo::default().code(&stencil_words),
-                None,
-            )?;
-            let stages = [
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::VERTEX)
-                    .module(vertex)
-                    .name(c"main"),
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::FRAGMENT)
-                    .module(fragment)
-                    .name(c"main"),
-            ];
-            let stencil_stages = [
-                stages[0],
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::FRAGMENT)
-                    .module(stencil_fragment)
-                    .name(c"main"),
-            ];
-            let mut rendering = vk::PipelineRenderingCreateInfo::default()
-                .depth_attachment_format(depth_format)
-                .stencil_attachment_format(depth_format);
-            let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
-            let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-                .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-            let viewport = vk::PipelineViewportStateCreateInfo::default()
-                .viewport_count(1)
-                .scissor_count(1);
-            let raster = vk::PipelineRasterizationStateCreateInfo::default()
-                .polygon_mode(vk::PolygonMode::FILL)
-                .cull_mode(vk::CullModeFlags::NONE)
-                .line_width(1.0);
-            let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-                .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-            let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-            let dynamic =
-                vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-            let depth = vk::PipelineDepthStencilStateCreateInfo::default()
-                .depth_test_enable(true)
-                .depth_write_enable(true)
-                .depth_compare_op(vk::CompareOp::ALWAYS);
-            let blend = vk::PipelineColorBlendStateCreateInfo::default();
-            let info = vk::GraphicsPipelineCreateInfo::default()
-                .stages(&stages)
-                .vertex_input_state(&vertex_input)
-                .input_assembly_state(&assembly)
-                .viewport_state(&viewport)
-                .rasterization_state(&raster)
-                .multisample_state(&multisample)
-                .color_blend_state(&blend)
-                .depth_stencil_state(&depth)
-                .dynamic_state(&dynamic)
-                .layout(layout)
-                .push_next(&mut rendering);
-            let pipeline = device
-                .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
-                .map_err(|(_, e)| e)?[0];
-            // The stencil passes: the reference written through the write mask wherever the
-            // shader keeps the pixel, depth neither tested nor written
-            let stencil_op = vk::StencilOpState::default()
-                .fail_op(vk::StencilOp::KEEP)
-                .pass_op(vk::StencilOp::REPLACE)
-                .depth_fail_op(vk::StencilOp::REPLACE)
-                .compare_op(vk::CompareOp::ALWAYS)
-                .compare_mask(0xFF);
-            let stencil_depth = vk::PipelineDepthStencilStateCreateInfo::default()
-                .stencil_test_enable(true)
-                .front(stencil_op)
-                .back(stencil_op);
-            let stencil_dynamic_states = [
+        let set_layout = fragment_sampler_set_layout(device, 1)?;
+        let layout = fragment_pipeline_layout(device, set_layout, COLOR_DEPTH_PUSH_BYTES)?;
+        let vertex = fullscreen_vertex(device)?;
+        let fragment = shader_module(device, COLOR_DEPTH_SPIRV)?;
+        let stencil_fragment = shader_module(device, COLOR_STENCIL_SPIRV)?;
+        let depth = vk::PipelineDepthStencilStateCreateInfo::default()
+            .depth_test_enable(true)
+            .depth_write_enable(true)
+            .depth_compare_op(vk::CompareOp::ALWAYS);
+        let pipeline = fullscreen_pipeline_with(
+            device,
+            layout,
+            vertex,
+            fragment,
+            &[],
+            vk::ColorComponentFlags::empty(),
+            Some(depth_format),
+            depth,
+            &[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR],
+        )?;
+        // The stencil passes: the reference written through the write mask wherever the
+        // shader keeps the pixel, depth neither tested nor written
+        let stencil_op = vk::StencilOpState::default()
+            .fail_op(vk::StencilOp::KEEP)
+            .pass_op(vk::StencilOp::REPLACE)
+            .depth_fail_op(vk::StencilOp::REPLACE)
+            .compare_op(vk::CompareOp::ALWAYS)
+            .compare_mask(0xFF);
+        let stencil_depth = vk::PipelineDepthStencilStateCreateInfo::default()
+            .stencil_test_enable(true)
+            .front(stencil_op)
+            .back(stencil_op);
+        let stencil_pipeline = fullscreen_pipeline_with(
+            device,
+            layout,
+            vertex,
+            stencil_fragment,
+            &[],
+            vk::ColorComponentFlags::empty(),
+            Some(depth_format),
+            stencil_depth,
+            &[
                 vk::DynamicState::VIEWPORT,
                 vk::DynamicState::SCISSOR,
                 vk::DynamicState::STENCIL_WRITE_MASK,
                 vk::DynamicState::STENCIL_REFERENCE,
-            ];
-            let stencil_dynamic = vk::PipelineDynamicStateCreateInfo::default()
-                .dynamic_states(&stencil_dynamic_states);
-            let mut stencil_rendering = vk::PipelineRenderingCreateInfo::default()
-                .depth_attachment_format(depth_format)
-                .stencil_attachment_format(depth_format);
-            let stencil_info = vk::GraphicsPipelineCreateInfo::default()
-                .stages(&stencil_stages)
-                .vertex_input_state(&vertex_input)
-                .input_assembly_state(&assembly)
-                .viewport_state(&viewport)
-                .rasterization_state(&raster)
-                .multisample_state(&multisample)
-                .color_blend_state(&blend)
-                .depth_stencil_state(&stencil_depth)
-                .dynamic_state(&stencil_dynamic)
-                .layout(layout)
-                .push_next(&mut stencil_rendering);
-            let stencil_pipeline = device
-                .create_graphics_pipelines(vk::PipelineCache::null(), &[stencil_info], None)
-                .map_err(|(_, e)| e)?[0];
+            ],
+        )?;
+        // SAFETY: shader modules are no longer needed once pipelines are created
+        unsafe {
             device.destroy_shader_module(vertex, None);
             device.destroy_shader_module(fragment, None);
             device.destroy_shader_module(stencil_fragment, None);
-            let sampler = device.create_sampler(
-                &vk::SamplerCreateInfo::default()
-                    .mag_filter(vk::Filter::NEAREST)
-                    .min_filter(vk::Filter::NEAREST)
-                    .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
-                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
-                None,
-            )?;
-            Ok(Self {
-                set_layout,
-                layout,
-                pipeline,
-                stencil_pipeline,
-                sampler,
-            })
         }
+        let sampler = nearest_sampler(device)?;
+        Ok(Self {
+            set_layout,
+            layout,
+            pipeline,
+            stencil_pipeline,
+            sampler,
+        })
     }
 
     /// Whether colour of `format` can be read as depth
@@ -708,26 +488,14 @@ impl ColorDepthPipeline {
         pool: vk::DescriptorPool,
         color: vk::ImageView,
     ) -> Result<vk::DescriptorSet, vk::Result> {
-        let layouts = [self.set_layout];
-        // SAFETY: allocation from a pool of the caller's, then a valid write into the new set
-        unsafe {
-            let set = device.allocate_descriptor_sets(
-                &vk::DescriptorSetAllocateInfo::default()
-                    .descriptor_pool(pool)
-                    .set_layouts(&layouts),
-            )?[0];
-            let image = [vk::DescriptorImageInfo::default()
-                .sampler(self.sampler)
-                .image_view(color)
-                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-            let write = vk::WriteDescriptorSet::default()
-                .dst_set(set)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&image);
-            device.update_descriptor_sets(&[write], &[]);
-            Ok(set)
-        }
+        allocate_sampler_set(
+            device,
+            pool,
+            self.set_layout,
+            self.sampler,
+            &[color],
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        )
     }
 
     /// Records the conversion into `depth` (a view of both aspects of a depth image in
@@ -780,16 +548,7 @@ impl ColorDepthPipeline {
                 0,
                 &push(0),
             );
-            device.cmd_set_viewport(
-                command,
-                0,
-                &[vk::Viewport::default()
-                    .x(area.offset.x as f32)
-                    .y(area.offset.y as f32)
-                    .width(area.extent.width as f32)
-                    .height(area.extent.height as f32)
-                    .max_depth(1.0)],
-            );
+            device.cmd_set_viewport(command, 0, &[viewport_of(area)]);
             device.cmd_set_scissor(command, 0, &[area]);
             device.cmd_draw(command, VERTICES, 1, 0, 0);
             // The stencil byte, a bit a pass (same set and layout)
@@ -798,7 +557,7 @@ impl ColorDepthPipeline {
                 vk::PipelineBindPoint::GRAPHICS,
                 self.stencil_pipeline,
             );
-            for (bit, reference, mask) in STENCIL_PASSES {
+            for (bit, reference, mask) in STENCIL_BIT_PASSES {
                 device.cmd_push_constants(
                     command,
                     self.layout,
@@ -1118,9 +877,9 @@ mod tests {
                 .enumerate()
             {
                 let expected = [
-                    (encoded >> 8) as u8,
-                    encoded as u8,
                     stencil,
+                    encoded as u8,
+                    (encoded >> 8) as u8,
                     (encoded >> 16) as u8,
                 ];
                 assert_eq!(pixel, expected, "pixel {index}, depth {}", depths[index]);

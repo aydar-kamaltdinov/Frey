@@ -10,6 +10,8 @@
 pub const DMB_ISH: u32 = 0xD503_3BBF;
 /// DMB ISHST: stores before ordered before stores after
 pub const DMB_ISHST: u32 = 0xD503_3ABF;
+/// DMB ISHLD: loads before ordered before loads and stores after
+pub const DMB_ISHLD: u32 = 0xD503_39BF;
 
 pub type Reg = u32;
 pub const ZR: Reg = 31;
@@ -38,6 +40,11 @@ pub mod cond {
     pub const MI: u32 = 4;
     pub const VS: u32 = 6;
     pub const VC: u32 = 7;
+
+    /// Negates a condition code (EQ ↔ NE, LT ↔ GE, LO ↔ HS, GT ↔ LE, HI ↔ LS).
+    pub const fn invert(condition: u32) -> u32 {
+        condition ^ 1
+    }
 }
 
 /// Scalar double-precision data processing (ARM ARM C7.2): FADD/FSUB/FMUL Dd, Dn, Dm
@@ -100,6 +107,10 @@ pub fn fcvtzs_doubleword(d: Reg, n: Reg) -> u32 {
 pub fn fcvtns_doubleword(d: Reg, n: Reg) -> u32 {
     0x9E60_0000 | (n << 5) | d
 }
+/// FRINTI Dd, Dn: round double to integral value using current FPCR.RMode
+pub fn frinti_double(d: Reg, n: Reg) -> u32 {
+    0x1E67_C000 | (n << 5) | d
+}
 
 /// FMOV Xd, Dn and FMOV Dd, Xn
 pub fn fmov_double_to_general(d: Reg, n: Reg) -> u32 {
@@ -141,6 +152,19 @@ pub fn ldaddal(wide: bool, s: Reg, t: Reg, n: Reg) -> u32 {
 /// LDAR Wt/Xt, [Xn]: a load with acquire.
 pub fn ldar(wide: bool, t: Reg, n: Reg) -> u32 {
     (if wide { 0xC8DF_FC00 } else { 0x88DF_FC00 }) | (n << 5) | t
+}
+
+/// LDAPR (`rcpc`, FEAT_LRCPC) or LDAR of `bytes` at [Xn], aligned: later loads and stores are
+/// seen after it. LDAR also waits for this thread's earlier STLR
+pub fn load_acquire(bytes: u32, rcpc: bool, t: Reg, n: Reg) -> u32 {
+    let size = bytes.trailing_zeros() << 30;
+    let load = if rcpc { 0x38BF_C000 } else { 0x08DF_FC00 };
+    load | size | (n << 5) | t
+}
+
+/// STLR Wt/Xt, [Xn]: an aligned store with release.
+pub fn stlr(wide: bool, t: Reg, n: Reg) -> u32 {
+    (if wide { 0xC89F_FC00 } else { 0x889F_FC00 }) | (n << 5) | t
 }
 
 pub fn str_x(t: Reg, n: Reg, offset: u32) -> u32 {
@@ -250,9 +274,25 @@ pub fn sdiv(wide: bool, d: Reg, n: Reg, m: Reg) -> u32 {
 pub fn smull(d: Reg, n: Reg, m: Reg) -> u32 {
     0x9B20_7C00 | (m << 16) | (n << 5) | d
 }
+/// UMULL Xd, Wn, Wm (unsigned 32 × 32 → 64)
+pub fn umull(d: Reg, n: Reg, m: Reg) -> u32 {
+    0x9BA0_7C00 | (m << 16) | (n << 5) | d
+}
+/// SMULH Xd, Xn, Xm (high doubleword of the signed 64 × 64 product)
+pub fn smulh(d: Reg, n: Reg, m: Reg) -> u32 {
+    0x9B40_7C00 | (m << 16) | (n << 5) | d
+}
 /// MUL Rd, Rn, Rm (MADD with ZR).
 pub fn mul(wide: bool, d: Reg, n: Reg, m: Reg) -> u32 {
     sf(wide) | 0x1B00_7C00 | (m << 16) | (n << 5) | d
+}
+/// UMULH Xd, Xn, Xm (unsigned 64 × 64 → high 64).
+pub fn umulh(d: Reg, n: Reg, m: Reg) -> u32 {
+    0x9BC0_7C00 | (m << 16) | (n << 5) | d
+}
+/// MRS Xt, CNTVCT_EL0.
+pub fn mrs_cntvct(t: Reg) -> u32 {
+    0xD53B_E040 | t
 }
 
 /// Logical shifted register: AND, ORR, EOR, and their inverted-operand forms.
@@ -324,9 +364,9 @@ pub fn bitmask_immediate(value: u64, wide: bool) -> Option<(u32, u32, u32)> {
     Some((big_n, immr, imms))
 }
 
-/// ROR Wd, Wn, #shift (EXTR Wd, Wn, Wn).
-pub fn ror_w(d: Reg, n: Reg, shift: u32) -> u32 {
-    0x1380_0000 | (n << 16) | (shift << 10) | (n << 5) | d
+/// ROR Rd, Rn, #shift (EXTR Rd, Rn, Rn).
+pub fn ror(wide: bool, d: Reg, n: Reg, shift: u32) -> u32 {
+    sf(wide) | ((wide as u32) << 22) | 0x1380_0000 | (n << 16) | (shift << 10) | (n << 5) | d
 }
 
 /// <op> Rd, Rn, Rm (`invert`: BIC / ORN / EON — Rm inverted).
@@ -396,6 +436,52 @@ pub fn lsl(wide: bool, d: Reg, n: Reg, shift: u32) -> u32 {
 pub fn ubfx(wide: bool, d: Reg, n: Reg, lsb: u32, bits: u32) -> u32 {
     ubfm(wide, d, n, lsb, lsb + bits - 1)
 }
+/// One instruction for a left rotate and contiguous mask when it is an extraction,
+/// insertion into a zero word, or whole-word rotate.
+pub fn rotate_mask(wide: bool, d: Reg, n: Reg, rotate: u32, low: u32, bits: u32) -> Option<u32> {
+    let size = width(wide);
+    let source_low = low.wrapping_sub(rotate) & (size - 1);
+    if low == 0 && source_low + bits <= size {
+        Some(ubfx(wide, d, n, source_low, bits))
+    } else if source_low == 0 {
+        Some(ubfm(wide, d, n, size - low, bits - 1))
+    } else if bits == size {
+        Some(ror(wide, d, n, size - rotate))
+    } else {
+        None
+    }
+}
+
+#[test]
+fn rotate_and_mask_word_encodings_select_the_same_bits() {
+    for rotate in 0..32 {
+        for low in 0..32 {
+            for len in 1..=32 - low {
+                let Some(op) = rotate_mask(false, 0, 1, rotate, low, len) else {
+                    continue;
+                };
+                let mask = (((1u64 << len) - 1) << low) as u32;
+                for bit in 0..32 {
+                    let input = 1u32 << bit;
+                    let actual = if op & 0x7f80_0000 == 0x5300_0000 {
+                        let r = (op >> 16) & 31;
+                        let end = (op >> 10) & 31;
+                        if r <= end {
+                            (input >> r) & (((1u64 << (end - r + 1)) - 1) as u32)
+                        } else {
+                            (input & (((1u64 << (end + 1)) - 1) as u32)) << (32 - r)
+                        }
+                    } else {
+                        assert_eq!(op & 0x7f80_0000, 0x1380_0000);
+                        input.rotate_right((op >> 10) & 31)
+                    };
+                    assert_eq!(actual, input.rotate_left(rotate) & mask);
+                }
+            }
+        }
+    }
+}
+
 /// BFI Rd, Rn, #lsb, #width.
 pub fn bfi(wide: bool, d: Reg, n: Reg, lsb: u32, bits: u32) -> u32 {
     let total = width(wide);
@@ -405,11 +491,6 @@ pub fn bfi(wide: bool, d: Reg, n: Reg, lsb: u32, bits: u32) -> u32 {
 pub fn sign_extend(d: Reg, n: Reg, bits: u32) -> u32 {
     sbfm(true, d, n, 0, bits - 1)
 }
-/// ROR Xd, Xn, #shift (EXTR Xd, Xn, Xn).
-pub fn ror_x(d: Reg, n: Reg, shift: u32) -> u32 {
-    0x93C0_0000 | (n << 16) | (shift << 10) | (n << 5) | d
-}
-
 /// REV of the low `bytes` (2, 4, 8): REV16 W, REV W, REV X.
 pub fn rev(bytes: u32, d: Reg, n: Reg) -> u32 {
     match bytes {
@@ -427,6 +508,11 @@ pub fn eor_one(d: Reg, n: Reg) -> u32 {
 /// CSET Wd, cond (CSINC Wd, WZR, WZR, !cond).
 pub fn cset(d: Reg, condition: u32) -> u32 {
     0x1A9F_07E0 | ((condition ^ 1) << 12) | d
+}
+
+/// CINC Wd, Wn, condition: conditional increment without changing NZCV.
+pub fn cinc(d: Reg, n: Reg, condition: u32) -> u32 {
+    0x1A80_0400 | (n << 16) | ((condition ^ 1) << 12) | (n << 5) | d
 }
 /// CSEL Rd, Rn, Rm, cond.
 pub fn csel(wide: bool, d: Reg, n: Reg, m: Reg, condition: u32) -> u32 {
@@ -446,16 +532,22 @@ pub fn ret() -> u32 {
     0xD65F_03C0
 }
 
-/// LSLV/LSRV/ASRV Xd, Xn, Xm (64-bit; the amount is taken modulo 64)
-pub fn lslv(d: Reg, n: Reg, m: Reg) -> u32 {
-    0x9AC0_2000 | (m << 16) | (n << 5) | d
+/// TST Wn, #mask, a contiguous field of 1-31 bits.
+pub fn tst_w(n: Reg, low: u32, bits: u32) -> u32 {
+    debug_assert!((1..32).contains(&bits) && low + bits <= 32);
+    0x7200_001F | (((32 - low) & 31) << 16) | ((bits - 1) << 10) | (n << 5)
+}
+
+/// Variable shifts take the amount modulo the register width.
+pub fn lslv(wide: bool, d: Reg, n: Reg, m: Reg) -> u32 {
+    sf(wide) | 0x1AC0_2000 | (m << 16) | (n << 5) | d
 }
 /// RORV Xd, Xn, Xm: rotated right by Xm modulo 64
 pub fn rorv(d: Reg, n: Reg, m: Reg) -> u32 {
     0x9AC0_2C00 | (m << 16) | (n << 5) | d
 }
-pub fn lsrv(d: Reg, n: Reg, m: Reg) -> u32 {
-    0x9AC0_2400 | (m << 16) | (n << 5) | d
+pub fn lsrv(wide: bool, d: Reg, n: Reg, m: Reg) -> u32 {
+    sf(wide) | 0x1AC0_2400 | (m << 16) | (n << 5) | d
 }
 pub fn asrv(d: Reg, n: Reg, m: Reg) -> u32 {
     0x9AC0_2800 | (m << 16) | (n << 5) | d
@@ -569,6 +661,10 @@ pub mod simd {
     pub const EOR: u32 = 0x6E20_1C00;
     /// Vd = (Vd & Vn) | (!Vd & Vm)
     pub const BSL: u32 = 0x6E60_1C00;
+    /// Vd = (Vm & Vn) | (!Vm & Vd)
+    pub const BIT: u32 = 0x6EA0_1C00;
+    /// Vd = (!Vm & Vn) | (Vm & Vd)
+    pub const BIF: u32 = 0x6EE0_1C00;
     pub const NEG: u32 = 0x6E20_B800;
     pub const NOT: u32 = 0x6E20_5800;
     pub const REV64: u32 = 0x4E20_0800;
@@ -610,6 +706,31 @@ pub fn sshr_words(d: Reg, n: Reg, shift: u32) -> u32 {
     0x4F00_0400 | ((WORD_LANES - shift) << 16) | (n << 5) | d
 }
 
+/// SHL Vd.4S, Vn.4S, #shift (0-31): words shifted left
+pub fn shl_words(d: Reg, n: Reg, shift: u32) -> u32 {
+    /// immh:immb of 32-bit lanes: 32 + shift
+    const WORD_LANES: u32 = 32;
+    debug_assert!(shift < 32);
+    0x4F00_5400 | ((WORD_LANES + shift) << 16) | (n << 5) | d
+}
+
+/// UXTL Vd.4S, Vn.4H (USHLL #0): the four low halfwords zero-extended to words
+pub fn uxtl_halves(d: Reg, n: Reg) -> u32 {
+    0x2F10_A400 | (n << 5) | d
+}
+
+/// SXTL Vd.4S, Vn.4H (SSHLL #0): the four low halfwords sign-extended to words
+pub fn sxtl_halves(d: Reg, n: Reg) -> u32 {
+    0x0F10_A400 | (n << 5) | d
+}
+
+/// MVNI Vd.4S, #imm8, LSL #shift (`shift` in `{0, 8, 16, 24}`): every word !(imm8 << shift)
+pub fn mvni_words_shifted(d: Reg, imm8: u32, shift: u32) -> u32 {
+    /// The op bit turning MOVI into MVNI
+    const INVERT: u32 = 1 << 29;
+    movi_words_shifted(d, imm8, shift) | INVERT
+}
+
 /// FMOV Vd.4S, #1.0
 pub fn one_single_lanes(d: Reg) -> u32 {
     0x4F03_F600 | d
@@ -648,12 +769,19 @@ pub fn scvtf_vector(d: Reg, n: Reg, fbits: u32) -> u32 {
     }
 }
 
-/// FCVTZS Vd.4S, Vn.4S (with `fbits` fraction bits: fixed point, 0..=32), saturating
+/// FCVTZS / FCVTZU Vd.4S, Vn.4S (with `fbits` fraction bits: fixed point, 0..=32), saturating
 pub fn fcvtzs_vector(d: Reg, n: Reg, fbits: u32) -> u32 {
     if fbits == 0 {
         0x4EA1_B800 | (n << 5) | d
     } else {
         0x4F00_FC00 | ((64 - fbits) << 16) | (n << 5) | d
+    }
+}
+pub fn fcvtzu_vector(d: Reg, n: Reg, fbits: u32) -> u32 {
+    if fbits == 0 {
+        0x6EA1_B800 | (n << 5) | d
+    } else {
+        0x6F00_FC00 | ((64 - fbits) << 16) | (n << 5) | d
     }
 }
 
@@ -718,6 +846,29 @@ pub fn movi(size: u32, d: Reg, imm8: u32) -> u32 {
     0x4F00_0400 | ((imm8 >> 5) << 16) | (cmode << 12) | ((imm8 & 0x1F) << 5) | d
 }
 
+/// MOVI Vd.4S, #imm8, LSL #shift (`shift` in `{0, 8, 16, 24}`).
+pub fn movi_words_shifted(d: Reg, imm8: u32, shift: u32) -> u32 {
+    debug_assert!(imm8 <= 0xFF && matches!(shift, 0 | 8 | 16 | 24));
+    let cmode = (shift / 8) << 1;
+    0x4F00_0400 | ((imm8 >> 5) << 16) | (cmode << 12) | ((imm8 & 0x1F) << 5) | d
+}
+
+/// FCVTL / FCVTL2 Vd.2D, Vn.2S/4S (`upper`: `FCVTL2` widening lanes 2..3).
+pub fn fcvtl_single_to_double(upper: bool, d: Reg, n: Reg) -> u32 {
+    0x0E61_7800 | ((upper as u32) << 30) | (n << 5) | d
+}
+
+/// FADDP Dd, Vn.2D: scalar sum of the two double-precision lanes of `Vn`.
+pub fn faddp_double_pair(d: Reg, n: Reg) -> u32 {
+    0x7E70_D800 | (n << 5) | d
+}
+
+/// DUP Dd, Vn.D[index] (scalar double lane extraction, `index` in `0..=1`).
+pub fn dup_scalar_double(d: Reg, n: Reg, index: u32) -> u32 {
+    debug_assert!(index < 2);
+    0x5E00_0400 | (((index << 4) | 0b1000) << 16) | (n << 5) | d
+}
+
 /// UMAXV Bd, Vn.16B
 pub fn umaxv_bytes(d: Reg, n: Reg) -> u32 {
     0x6E30_A800 | (n << 5) | d
@@ -753,24 +904,21 @@ pub fn msr_fpcr(t: Reg) -> u32 {
     0xD51B_4400 | t
 }
 
-/// FPCR.FZ: flush-to-zero of single and double precision denormal inputs and outputs (output
-/// underflow detected before rounding)
-pub const FPCR_FLUSH_TO_ZERO_BIT: u32 = 24;
-
-/// TBZ / TBNZ (`nonzero`) Rt, #bit, by `offset` instructions
-pub fn test_bit_branch(nonzero: bool, t: Reg, bit: u32, offset: i32) -> u32 {
-    0x3600_0000
-        | ((bit >> 5) << 31)
-        | ((nonzero as u32) << 24)
-        | ((bit & 31) << 19)
-        | (((offset as u32) & 0x3fff) << 5)
-        | t
-}
+/// FPCR[24:22]: bit 24 = FZ (flush-to-zero), bits 23:22 = RMode (rounding mode: 00=RN,
+/// 01=RP, 10=RM, 11=RZ).
+pub const FPCR_MODE_SHIFT: u32 = 22;
+pub const FPCR_MODE_WIDTH: u32 = 3;
+pub const FPCR_MODE_MASK: u64 = 0b111 << FPCR_MODE_SHIFT;
 
 /// B by `offset` instructions
 pub fn b(offset: i32) -> u32 {
     0x1400_0000 | ((offset as u32) & 0x03ff_ffff)
 }
+
+pub fn bl(offset: i32) -> u32 {
+    b(offset) | 0x8000_0000
+}
+
 fn b_cond(condition: u32, offset: i32) -> u32 {
     0x5400_0000 | (((offset as u32) & 0x7ffff) << 5) | condition
 }
@@ -922,7 +1070,7 @@ fn written_register_file(word: u32) -> Written {
         || word & 0xFF00_0010 == 0x5400_0000
         || word & 0x7E00_0000 == 0x3400_0000
         || word & 0xFFFF_FC1F == 0xD61F_0000
-        || matches!(word, RET | NOP | DMB_ISH | DMB_ISHST)
+        || matches!(word, RET | NOP | DMB_ISH | DMB_ISHST | DMB_ISHLD)
         || word & 0xFFE0_FC1F == fcmp(0, 0);
     if no_register {
         return Written::Nothing;
@@ -993,6 +1141,28 @@ impl Assembler {
     /// registers
     pub fn snapshot(&self) -> Vec<Known> {
         self.known.clone()
+    }
+
+    /// Keep the same register facts for a fast path and the fault stub emitted
+    /// later. The caller owns the backing storage for the entire translation.
+    pub(super) fn save_except(
+        &self,
+        out: &mut Vec<Known>,
+        changed: &[(bool, Reg)],
+    ) -> std::ops::Range<usize> {
+        let start = out.len();
+        out.extend(
+            self.known
+                .iter()
+                .copied()
+                .filter(|k| !changed.contains(&(k.vector, k.register))),
+        );
+        start..out.len()
+    }
+
+    pub(super) fn restore_saved(&mut self, saved: &[Known]) {
+        self.known.clear();
+        self.known.extend_from_slice(saved);
     }
 
     /// At a label just bound (`bind` forgot everything): what was known at `snapshot`, but
@@ -1399,6 +1569,8 @@ mod system_assembler {
             (sub_reg(true, 9, 10, 11), "sub x9, x10, x11"),
             (cmp_reg(false, 9, 10), "cmp w9, w10"),
             (mul(false, 9, 10, 11), "mul w9, w10, w11"),
+            (umulh(9, 10, 11), "umulh x9, x10, x11"),
+            (mrs_cntvct(9), "mrs x9, cntvct_el0"),
             (
                 logic_reg(true, Logic::And, false, 9, 10, 11),
                 "and x9, x10, x11",
@@ -1433,7 +1605,7 @@ mod system_assembler {
             (sign_extend(9, 9, 16), "sxth x9, w9"),
             (sign_extend(9, 9, 32), "sxtw x9, w9"),
             (sign_extend(9, 9, 8), "sxtb x9, w9"),
-            (ror_x(9, 9, 60), "ror x9, x9, #60"),
+            (ror(true, 9, 9, 60), "ror x9, x9, #60"),
             (rev(2, 13, 12), "rev16 w13, w12"),
             (rev(4, 13, 12), "rev w13, w12"),
             (rev(8, 13, 12), "rev x13, x12"),
@@ -1446,8 +1618,12 @@ mod system_assembler {
             (br(14), "br x14"),
             (cmp_reg(true, 13, 11), "cmp x13, x11"),
             (ubfx(false, 12, 11, 2, 16), "ubfx w12, w11, #2, #16"),
-            (lslv(9, 10, 11), "lsl x9, x10, x11"),
-            (lsrv(9, 10, 11), "lsr x9, x10, x11"),
+            (tst_w(10, 0, 31), "tst w10, #0x7fffffff"),
+            (tst_w(10, 6, 1), "tst w10, #64"),
+            (lslv(false, 9, 10, 11), "lsl w9, w10, w11"),
+            (lsrv(false, 9, 10, 11), "lsr w9, w10, w11"),
+            (lslv(true, 9, 10, 11), "lsl x9, x10, x11"),
+            (lsrv(true, 9, 10, 11), "lsr x9, x10, x11"),
             (asr_x(9, 9, 7), "asr x9, x9, #7"),
             (adds_w(11, 9, 10), "adds w11, w9, w10"),
             (subs_w(11, 10, 9), "subs w11, w10, w9"),
@@ -1492,6 +1668,8 @@ mod system_assembler {
             (simd3(simd::ORR, 0, 0, 1, 2), "orr v0.16b, v1.16b, v2.16b"),
             (simd3(simd::EOR, 0, 5, 5, 0), "eor v5.16b, v5.16b, v0.16b"),
             (simd3(simd::BSL, 0, 0, 2, 1), "bsl v0.16b, v2.16b, v1.16b"),
+            (simd3(simd::BIT, 0, 0, 2, 1), "bit v0.16b, v2.16b, v1.16b"),
+            (simd3(simd::BIF, 0, 0, 2, 1), "bif v0.16b, v2.16b, v1.16b"),
             (simd2(simd::NEG, 1, 3, 3), "neg v3.8h, v3.8h"),
             (simd2(simd::NOT, 0, 0, 0), "mvn v0.16b, v0.16b"),
             (simd2(simd::REV64, 0, 0, 0), "rev64 v0.16b, v0.16b"),
@@ -1587,15 +1765,17 @@ mod system_assembler {
 mod fpcr_tests {
     use super::*;
 
-    /// Words from clang's assembler (`mrs x16, fpcr`, `msr fpcr, x16`, `tbz w16, #24, .+16`,
-    /// `tbnz w16, #16, .+12`, `tbnz x16, #24, .+20`)
+    /// Words from clang's assembler (`mrs x16, fpcr`, `msr fpcr, x16`, `frinti d0, d1`,
+    /// `frinti d3, d2`)
     #[test]
-    fn fpcr_access_and_bit_tests_encode_as_the_assembler_does() {
+    fn fpcr_access_and_rounding_encode_as_the_assembler_does() {
         assert_eq!(mrs_fpcr(16), 0xD53B_4410);
         assert_eq!(msr_fpcr(16), 0xD51B_4410);
-        assert_eq!(test_bit_branch(false, 16, 24, 4), 0x36C0_0090);
-        assert_eq!(test_bit_branch(true, 16, 16, 3), 0x3780_0070);
-        assert_eq!(test_bit_branch(true, 16, 24, 5), 0x37C0_00B0);
+        assert_eq!(frinti_double(0, 1), 0x1E67_C020);
+        assert_eq!(frinti_double(3, 2), 0x1E67_C043);
+        assert_eq!(fcvtzu_vector(0, 1, 0), 0x6EA1_B820);
+        assert_eq!(fcvtzu_vector(0, 1, 1), 0x6F3F_FC20);
+        assert_eq!(fcvtzu_vector(0, 1, 31), 0x6F21_FC20);
     }
 }
 

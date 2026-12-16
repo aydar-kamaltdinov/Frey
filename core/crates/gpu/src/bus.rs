@@ -92,6 +92,29 @@ pub trait GpuBus {
         self.watch(physical, length);
     }
 
+    /// Marks guest pages `[physical, physical + length)` as holding GPU-resident resolve data
+    /// (`PROT_NONE` in fastmem / `PAGE_GPU_READ`): any guest CPU access traps and triggers
+    /// on-demand readback before proceeding.
+    fn protect_gpu_read(&mut self, _physical: u32, _length: u32) {}
+
+    /// Clears GPU-read protection on `[physical, physical + length)` once the GPU materialized
+    /// those bytes into guest RAM (or dropped the resolve).
+    fn unprotect_gpu_read(&mut self, _physical: u32, _length: u32) {}
+
+    /// Whether any guest page in `[physical, physical + length)` currently holds unmaterialized
+    /// GPU resolve data.
+    fn has_gpu_read(&self, _physical: u32, _length: u32) -> bool {
+        false
+    }
+
+    /// Whether a guest CPU thread is blocked waiting on `PAGE_GPU_READ` materialization.
+    fn has_gpu_read_requests(&self) -> bool {
+        false
+    }
+
+    /// Drains physical page addresses queued by trapped guest CPU reads into `out`.
+    fn take_gpu_read_requests(&mut self, _out: &mut Vec<u32>) {}
+
     /// Like `gpu_epoch`, changed only by writes to memory watched for textures: a texture
     /// found unchanged at one count is unchanged while it stays, whatever else (vertex
     /// buffers the title rewrites every frame) is written. None: not kept
@@ -130,5 +153,11 @@ pub trait GpuBus {
             word[..chunk.len()].copy_from_slice(chunk);
             self.write_physical(physical + 4 * index as u32, u32::from_be_bytes(word));
         }
+    }
+
+    /// Writes GPU-materialized resolve bytes back to physical memory without bumping
+    /// `texture_epoch` when the caller knows no cached memory texture overlaps the range.
+    fn materialize_gpu_bytes(&mut self, physical: u32, data: &[u8]) {
+        self.write_bytes(physical, data);
     }
 }

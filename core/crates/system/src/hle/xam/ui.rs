@@ -55,6 +55,12 @@ pub fn xam_show_signin_ui(call: &mut Call) -> Result<Outcome, Failure> {
     ));
     if !call.kernel.profiles.prompt_open {
         call.kernel.profiles.prompt_open = true;
+        let _held = call
+            .kernel
+            .scheduler
+            .contended
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         call.kernel.notifications.post(call.memory, XN_SYS_UI, 1)?;
     }
     Ok(Outcome::Return(ERROR_SUCCESS))
@@ -107,11 +113,12 @@ pub fn xam_show_keyboard_ui(call: &mut Call) -> Result<Outcome, Failure> {
 }
 
 /// XamShowGamerCardUIForXUID / XamShowAchievementsUI / XamShowMarketplaceUI /
-/// XamShowFriendsUI / XamShowMarketplaceDownloadItemsUI: the screen is
+/// XamShowFriendsUI / XamShowMarketplaceDownloadItemsUI / XamShowGameInviteUI /
+/// XamShowPlayerReviewUI: the screen is
 /// closed at once (the title goes on as after the player left it); noted once each
 pub fn xam_show_closed_at_once(call: &mut Call) -> Result<Outcome, Failure> {
     call.kernel
-        .note_once("XamShow{GamerCard,Achievements,Marketplace,Friends,MarketplaceDownloadItems}UI: no UI, closed at once");
+        .note_once("XamShow{GamerCard,Achievements,Marketplace,Friends,MarketplaceDownloadItems,GameInvite,PlayerReview}UI: no UI, closed at once");
     Ok(Outcome::Return(ERROR_SUCCESS))
 }
 
@@ -173,4 +180,30 @@ pub fn xam_reset_inactivity(_call: &mut Call) -> Result<Outcome, Failure> {
 /// an error
 pub fn xam_enable_inactivity_processing(_call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(0))
+}
+
+/// XBACKGROUND_DOWNLOAD_MODE_AUTO (XDK): default background download policy
+const BACKGROUND_DOWNLOAD_MODE_AUTO: u64 = 2;
+
+/// XamBackgroundDownloadSetMode(mode): sets the dashboard background downloader's priority
+/// mode (NHL Legacy calls it through 83067A18 and ignores the return value). No background
+/// downloads run here
+pub fn xam_background_download_set_mode(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel
+        .note_once("XamBackgroundDownloadSetMode: accepted, no background downloads");
+    Ok(Outcome::Return(0))
+}
+
+/// XamBackgroundDownloadGetMode() → XBACKGROUND_DOWNLOAD_MODE_AUTO (Shadow of Mordor 82C17748)
+pub fn xam_background_download_get_mode(_call: &mut Call) -> Result<Outcome, Failure> {
+    Ok(Outcome::Return(BACKGROUND_DOWNLOAD_MODE_AUTO))
+}
+
+/// XamBackgroundDownloadItemGetStatus / XamBackgroundDownloadItemGetHistoryStatus →
+/// ERROR_NOT_FOUND (Shadow of Mordor 82C176D4..82C17718): no items queued in the downloader
+pub fn xam_background_download_item_not_found(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel.note_once(
+        "XamBackgroundDownloadItemGet{,History}Status: no background downloads, answered ERROR_NOT_FOUND",
+    );
+    Ok(Outcome::Return(ERROR_NOT_FOUND))
 }

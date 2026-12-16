@@ -118,14 +118,14 @@ fn check_reopen(across_submission: bool) {
         for x in 0..WIDTH {
             let at = ((y * WIDTH + x) * 4) as usize;
             let (color, depth, packed) = if x >= WIDTH / 2 && y >= HEIGHT / 2 {
-                ([0, 0, 255, 255], 0.25, [0, 0, 0x5A, 0xD0])
+                ([0, 0, 255, 255], 0.25, [0x5A, 0, 0, 0xD0])
             } else {
                 let color = if x < WIDTH / 2 {
                     [255, 0, 0, 255]
                 } else {
                     [0, 255, 0, 255]
                 };
-                (color, 0.5, [0, 0, 0xA5, 0xE0])
+                (color, 0.5, [0xA5, 0, 0, 0xE0])
             };
             assert_eq!(color_bytes[at..at + 4], color, "color ({x}, {y})");
             assert_eq!(
@@ -181,7 +181,7 @@ fn a_clear_stays_with_its_image_when_another_surface_takes_its_place() {
         .draw(&mut scene, &rectangle_draw(&program))
         .unwrap();
     let key = renderer.color_target(&mut scene).unwrap();
-    scene.registers.set(reg::RB_COLOR_CLEAR, 0xFFFF_0000);
+    scene.registers.set(reg::RB_COLOR_CLEAR, 0xFF00_00FF);
     renderer
         .clear_rect(
             &mut scene,
@@ -234,7 +234,7 @@ fn overlapping_colour_clears_preserve_both_bands_across_a_draw() {
     let mut bus = rectangle_bus(WIDTH, HEIGHT);
     let key = renderer.color_target(&mut bus).unwrap();
     for (rect, color) in [
-        (rectangle(0, 0, WIDTH, HEIGHT), 0xFFFF_0000),
+        (rectangle(0, 0, WIDTH, HEIGHT), 0xFF00_00FF),
         (rectangle(WIDTH / 2, 0, WIDTH / 2, HEIGHT), 0xFF00_FF00),
     ] {
         bus.registers.set(reg::RB_COLOR_CLEAR, color);
@@ -458,6 +458,40 @@ fn msaa_4x_depth_only_clear_reads_white_through_the_wide_shadow_mask() {
                 &[255, 255, 255, 255],
                 "shadow mask pixel ({x}, {y}) must be cleared to white"
             );
+        }
+    }
+}
+
+/// A clear inside an open pass leaves the next draw its buffers, even when that draw binds
+/// nothing new. MoltenVK loses descriptor set 0 there (`recorder::Leave::KeptByClears`): NHL
+/// Legacy Edition's line-up screen stayed black
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn a_draw_after_a_clear_inside_the_pass_still_reads_its_buffers() {
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    let program = constant_color_program();
+    let mut bus = rectangle_bus(WIDTH, HEIGHT);
+    constant_color(&mut bus, [1.0, 0.0, 0.0, 1.0]);
+    renderer.draw(&mut bus, &rectangle_draw(&program)).unwrap();
+    let target = renderer.color_target(&mut bus).unwrap();
+    renderer.pending_clears.push(PendingClear {
+        key: target,
+        rect: rectangle(0, 0, WIDTH, HEIGHT),
+        color: [0.0, 1.0, 0.0, 1.0],
+    });
+    renderer.draw(&mut bus, &rectangle_draw(&program)).unwrap();
+    assert_eq!(renderer.clears_inside_open_pass, 1);
+    renderer.finish().unwrap();
+
+    let image = &renderer.targets[&target];
+    let pixels = renderer
+        .context
+        .read_image(&image.image, image.layout)
+        .unwrap();
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let at = ((y * WIDTH + x) * 4) as usize;
+            assert_eq!(&pixels[at..at + 4], &[255, 0, 0, 255], "pixel ({x}, {y})");
         }
     }
 }

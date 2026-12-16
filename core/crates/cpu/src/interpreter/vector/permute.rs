@@ -137,6 +137,54 @@ pub fn unpack_low_i16(b: u128) -> u128 {
     from_words(std::array::from_fn(|i| b[i + 4] as i16 as i32 as u32))
 }
 
+// Pixels (AltiVec PEM vpkpx, vupkhpx, vupklpx): a 32-bit pixel is four bytes, a 16-bit pixel
+// one bit and three 5-bit channels
+
+/// Bit 7 of a word's first byte (IBM numbering) and the top five bits of the other three
+const PIXEL_FIRST_BIT_SHIFT: u32 = 24;
+const PIXEL_CHANNEL_SHIFTS: [u32; 3] = [19, 11, 3];
+const PIXEL_CHANNEL_BITS: u32 = 5;
+const PIXEL_CHANNEL_MASK: u32 = (1 << PIXEL_CHANNEL_BITS) - 1;
+const PIXEL_HALF_FIRST_BIT: u16 = 0x8000;
+const PIXEL_HALF_SHIFTS: [u32; 3] = [10, 5, 0];
+
+fn pack_pixel(word: u32) -> u16 {
+    let first = (word >> PIXEL_FIRST_BIT_SHIFT) & 1;
+    PIXEL_CHANNEL_SHIFTS.iter().fold(first, |half, &shift| {
+        half << PIXEL_CHANNEL_BITS | (word >> shift) & PIXEL_CHANNEL_MASK
+    }) as u16
+}
+
+fn unpack_pixel(half: u16) -> u32 {
+    let first: u32 = if half & PIXEL_HALF_FIRST_BIT != 0 {
+        0xFF
+    } else {
+        0
+    };
+    PIXEL_HALF_SHIFTS.iter().fold(first, |word, &shift| {
+        word << 8 | (u32::from(half) >> shift) & PIXEL_CHANNEL_MASK
+    })
+}
+
+/// vpkpx: the words of a then of b, each packed to a 16-bit pixel
+pub fn pack_pixel_words(a: u128, b: u128, _: &mut Context) -> u128 {
+    let (a, b) = (words(a), words(b));
+    from_halves(std::array::from_fn(|i| {
+        pack_pixel(if i < 4 { a[i] } else { b[i - 4] })
+    }))
+}
+
+/// vupkhpx / vupklpx: the 16-bit pixels of b's high (or low) half, each to a 32-bit pixel
+pub fn unpack_high_pixels(b: u128) -> u128 {
+    let b = halves(b);
+    from_words(std::array::from_fn(|i| unpack_pixel(b[i])))
+}
+
+pub fn unpack_low_pixels(b: u128) -> u128 {
+    let b = halves(b);
+    from_words(std::array::from_fn(|i| unpack_pixel(b[i + 4])))
+}
+
 /// vpermwi128: element i takes element `(control >> (6 - 2i)) & 3` of b
 pub fn permute_words_immediate(b: u128, control: u32) -> u128 {
     let b = words(b);
@@ -162,6 +210,38 @@ pub fn rotate_left_insert_words(d: u128, b: u128, mask: u32, rotate: u32) -> u12
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pixels_pack_one_bit_and_three_top_fives() {
+        let mut context = Context::default();
+        // first byte bit 0 set (IBM bit 7), then 0xF8 -> 31, 0x08 -> 1, 0x17 -> 2
+        let a = from_words([0x01F8_0817, 0xFE07_F700, 0, 0]);
+        let b = from_words([0, 0, 0, 0x0100_0000]);
+        let packed = halves(pack_pixel_words(a, b, &mut context));
+        assert_eq!(packed[0], 0x8000 | 31 << 10 | 1 << 5 | 2);
+        assert_eq!(packed[1], 0 << 15 | 0 << 10 | 30 << 5);
+        assert_eq!(packed[7], 0x8000);
+    }
+
+    #[test]
+    fn pixels_unpack_a_sign_byte_and_three_fives() {
+        let b = from_halves([
+            0x8000 | 31 << 10 | 1 << 5 | 2,
+            0x7FFF,
+            0,
+            0,
+            0x0421,
+            0,
+            0,
+            0x8000,
+        ]);
+        let high = words(unpack_high_pixels(b));
+        assert_eq!(high[0], 0xFF1F_0102);
+        assert_eq!(high[1], 0x001F_1F1F);
+        let low = words(unpack_low_pixels(b));
+        assert_eq!(low[0], 0x0001_0101);
+        assert_eq!(low[3], 0xFF00_0000);
+    }
 
     #[test]
     fn permute_picks_from_both_sources() {

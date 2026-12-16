@@ -23,8 +23,8 @@ mod usage;
 
 pub use shared::{SharedCodeCache, SharedJitWorker};
 
-use crate::interpreter::{Core, Exit, Flow, Handler, Interpreter};
-use crate::memory::{FastTables, Memory, MemoryFault};
+use crate::interpreter::{invoke, Exit, Flow, Handler, Interpreter};
+use crate::memory::{FastTables, Memory};
 use crate::state::ThreadState;
 use exec_memory::ExecMemory;
 
@@ -36,10 +36,9 @@ const SLOTS: usize = 1 << (PAGE_SHIFT - 2);
 /// first three fields at fixed offsets (`translate::CONTEXT_*`).
 #[repr(C)]
 pub struct Context<M: Memory> {
-    pages: *const u32,
-    physical: *mut u8,
-    code_pages: *const u8,
-    lookup: *const Lookup<M>,
+    /// Initial x21-x23: RAM tables or the fastmem counter and hash multiplier.
+    frame_registers: [u64; 3],
+    lookup: *const Lookup,
     /// Retired count at which chained blocks return
     limit: u64,
     /// Set by helpers when guest code changed: blocks return instead of chaining
@@ -48,9 +47,7 @@ pub struct Context<M: Memory> {
     scratch: [u64; 2],
     /// The fastmem base (`FastTables::fastmem`), null without
     fastmem: *mut u8,
-    /// `translate::LOOKUP_MULTIPLIER`, loaded into a register by fastmem blocks' prologue
-    /// (`translate::host::MULTIPLIER`)
-    lookup_multiplier: u64,
+    return_address: u64,
     /// Counter owned by the run loop and the epoch of this compiled entry, loaded together
     /// by generated `isync`. Null when the memory has no directly readable counter.
     code_epoch_counter: *const std::sync::atomic::AtomicU64,
@@ -87,16 +84,8 @@ fn is_system_call(word: u32) -> bool {
 
 const _: () = {
     assert!(
-        std::mem::offset_of!(Context<crate::memory::FlatMemory>, pages)
-            == translate::CONTEXT_PAGES as usize
-    );
-    assert!(
-        std::mem::offset_of!(Context<crate::memory::FlatMemory>, physical)
-            == translate::CONTEXT_PHYSICAL as usize
-    );
-    assert!(
-        std::mem::offset_of!(Context<crate::memory::FlatMemory>, code_pages)
-            == translate::CONTEXT_CODE_PAGES as usize
+        std::mem::offset_of!(Context<crate::memory::FlatMemory>, frame_registers)
+            == translate::CONTEXT_FRAME_REGISTERS as usize
     );
     assert!(
         std::mem::offset_of!(Context<crate::memory::FlatMemory>, lookup)
@@ -119,8 +108,8 @@ const _: () = {
             == translate::CONTEXT_FASTMEM as usize
     );
     assert!(
-        std::mem::offset_of!(Context<crate::memory::FlatMemory>, lookup_multiplier)
-            == translate::CONTEXT_LOOKUP_MULTIPLIER as usize
+        std::mem::offset_of!(Context<crate::memory::FlatMemory>, return_address)
+            == translate::CONTEXT_RETURN_ADDRESS as usize
     );
     assert!(
         std::mem::offset_of!(Context<crate::memory::FlatMemory>, code_epoch_counter)
@@ -135,17 +124,11 @@ const _: () = {
 /// One slot of the lookup cache generated code chains through: guest pc (zero-extended) and
 /// block entry. repr(C), 16 bytes (`translate::finish_block`).
 #[repr(C)]
-pub struct Lookup<M: Memory> {
+#[derive(Clone, Copy)]
+pub struct Lookup {
     pc: u64,
-    entry: Option<BlockFunction<M>>,
+    entry: Option<BlockEntry>,
 }
-
-impl<M: Memory> Clone for Lookup<M> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-impl<M: Memory> Copy for Lookup<M> {}
 
 const LOOKUP_ENTRIES: usize = 1 << translate::LOOKUP_BITS;
 /// No guest pc: the generated comparison never matches
@@ -464,7 +447,8 @@ thread_local! {
 /// Orders guest stores on this host thread (code translated here from now on, and the
 /// interpreter's stores): a barrier after each. For guest threads on several host threads:
 /// titles release locks with plain stores that the console's in-order cores never reorder,
-/// ARM does (Fable II's loader corrupted its lists 3 runs in 5 without it).
+/// ARM does (Fable II's loader corrupted its lists 3 runs in 5 without it). Translated loads
+/// that decide a branch are ordered before later ones too (`translate::acquire`).
 pub fn set_ordered_stores(on: bool) {
     ORDERED_STORES.with(|ordered| ordered.set(on));
 }
@@ -539,9 +523,13 @@ extern "C" fn fallback<M: Memory>(
     pc: u64,
     index: u64,
 ) -> u64 {
-    // Helpers run with FPCR.FZ clear (`translate::Emitter::call`)
+    // Helpers run with FPCR[24:22] (FZ and RMode) clear (`translate::Emitter::call`)
     #[cfg(all(test, target_arch = "aarch64"))]
-    assert!(!flush_to_zero_set(), "helper called with FPCR.FZ set");
+    assert_eq!(
+        fpcr_mode_bits(),
+        0,
+        "helper called with non-zero FPCR mode bits"
+    );
     // SAFETY: generated code passes the context `run` made and a handler address the
     // translator took from this interpreter's table for this memory type
     let context = unsafe { &mut *context };
@@ -560,9 +548,14 @@ extern "C" fn fallback<M: Memory>(
     if trace::traced(pc) && trace::note(pc, state) {
         trace::print_all(pc, state, |address| memory.read_u32(address).ok());
     }
-    if !is_system_call(word as u32) {
+    let fault = if !is_system_call(word as u32) {
         note_slow_work(|work| work.fallbacks += 1);
-    }
+        // Consume any fastmem fault that routed this instruction (e.g. a vector load/store)
+        // to the interpreter so it cannot leak to a later scalar `write_memory`.
+        crate::fastmem::take_last_fault()
+    } else {
+        None
+    };
     // A kernel call the run's hook makes here: no exit from guest code, no return through the
     // run loop and back into the block (~2.8 million calls a second in Fable II)
     if let Some(hook) = context.calls.filter(|_| is_system_call(word as u32)) {
@@ -592,8 +585,13 @@ extern "C" fn fallback<M: Memory>(
     memory.note_instruction(pc, state.lr as u32);
     let epoch = memory.code_epoch();
     let mode = interpreted_mode(state);
-    let mut core = Core { state, memory, pc };
-    let mut result = handler(&mut core, word as u32);
+    let mut result = invoke(handler, state, memory, pc, word as u32);
+    if let (Ok(_), Some(fault)) = (&result, fault) {
+        let memory = unsafe { &mut *context.memory };
+        if !memory.store_faulted(fault.guest, fault.entered) && !memory.load_faulted(fault.guest) {
+            crate::fastmem::record_persistent_fault(fault.site);
+        }
+    }
     let mode_changed = interpreted_mode(unsafe { &*context.state }) != mode;
     if unsafe { &*context.memory }.code_epoch() != epoch || mode_changed {
         context.stop_chaining = 1;
@@ -631,12 +629,12 @@ extern "C" fn fallback<M: Memory>(
 
 /// Records a failed access as the interpreter would: pc at the instruction, the ones before
 /// it retired.
-fn fail<M: Memory>(context: &mut Context<M>, fault: MemoryFault, pc: u64, index: u64) {
+fn fail<M: Memory>(context: &mut Context<M>, fault: impl Into<Exit>, pc: u64, index: u64) {
     // SAFETY: as in `fallback`
     let state = unsafe { &mut *context.state };
     state.pc = pc as u32;
     state.retired_instructions += index;
-    context.exit = Some(Exit::MemoryFault(fault));
+    context.exit = Some(fault.into());
 }
 
 /// A read helper's result: the value and nonzero when the access failed (x0, x1).
@@ -659,14 +657,24 @@ extern "C" fn read_memory<M: Memory>(
     let memory = unsafe { &mut *context.memory };
     let address = address as u32;
     note_slow_work(|work| work.slow_reads += 1);
-    // A load's fault is nobody's to take: not left for the next store
-    crate::fastmem::take_last_fault();
+    let fault = crate::fastmem::take_last_fault();
     let value = match bytes {
-        1 => memory.read_u8(address).map(u64::from),
-        2 => memory.read_u16(address).map(u64::from),
-        4 => memory.read_u32(address).map(u64::from),
-        _ => memory.read_u64(address),
+        1 => memory
+            .load_array(address)
+            .map(|b| u8::from_be_bytes(b) as u64),
+        2 => memory
+            .load_array(address)
+            .map(|b| u16::from_be_bytes(b) as u64),
+        4 => memory
+            .load_array(address)
+            .map(|b| u32::from_be_bytes(b) as u64),
+        _ => memory.load_array(address).map(u64::from_be_bytes),
     };
+    if let (Ok(_), Some(fault)) = (&value, fault) {
+        if !memory.load_faulted(fault.guest) {
+            crate::fastmem::record_persistent_fault(fault.site);
+        }
+    }
     match value {
         Ok(value) => ReadResult { value, failed: 0 },
         Err(fault) => {
@@ -704,8 +712,10 @@ extern "C" fn write_memory<M: Memory>(
         4 => memory.write_u32(address, value as u32),
         _ => memory.write_u64(address, value),
     };
-    if let (Ok(()), Some((entered, faulted))) = (&written, fault) {
-        memory.store_faulted(faulted, entered);
+    if let (Ok(()), Some(fault)) = (&written, fault) {
+        if !memory.store_faulted(fault.guest, fault.entered) {
+            crate::fastmem::record_persistent_fault(fault.site);
+        }
     }
     let code_changed = memory.code_epoch() != epoch;
     if code_changed {
@@ -724,15 +734,74 @@ extern "C" fn write_memory<M: Memory>(
     }
 }
 
-type BlockFunction<M> = unsafe extern "C" fn(*mut ThreadState, *mut Context<M>) -> u64;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MemoryMode {
+    Calls,
+    Paged,
+    Fastmem,
+}
 
-/// Whether FPCR.FZ is set on this thread
+impl MemoryMode {
+    fn from_tables(tables: Option<FastTables>) -> Self {
+        match tables {
+            Some(tables) if !tables.fastmem.is_null() => Self::Fastmem,
+            Some(_) => Self::Paged,
+            None => Self::Calls,
+        }
+    }
+}
+
+type BlockEntry = std::num::NonZeroUsize;
+
+/// One entry and exit frame shared by every generated block.
+struct JitFrame {
+    _memory: ExecMemory,
+    enter: usize,
+    leave: u64,
+}
+
+// SAFETY: the installed stub is immutable; the mapping remains live until drop.
+unsafe impl Sync for JitFrame {}
+
+fn jit_frame() -> Option<&'static JitFrame> {
+    static FRAME: std::sync::OnceLock<Option<JitFrame>> = std::sync::OnceLock::new();
+    FRAME
+        .get_or_init(|| {
+            let (code, exit) = translate::shared_frame();
+            let mut memory = ExecMemory::stub_page()?;
+            let bases = memory.block_addresses(code.len() * 4, 0)?;
+            memory.install(bases, &code, &[]);
+            Some(JitFrame {
+                _memory: memory,
+                enter: bases.0 as usize,
+                leave: bases.0 + exit as u64,
+            })
+        })
+        .as_ref()
+}
+
+impl JitFrame {
+    /// # Safety
+    /// The entry and its associated context must be live for the whole call.
+    unsafe fn run<M: Memory>(
+        &self,
+        state: *mut ThreadState,
+        context: *mut Context<M>,
+        block: BlockEntry,
+    ) -> u64 {
+        let entry: unsafe extern "C" fn(*mut ThreadState, *mut Context<M>, BlockEntry) -> u64 =
+            unsafe { std::mem::transmute(self.enter) };
+        unsafe { entry(state, context, block) }
+    }
+}
+
+/// FPCR[24:22] (`FZ` and `RMode`) on this thread; must be 0 in Rust code.
 #[cfg(all(test, target_arch = "aarch64"))]
-pub(crate) fn flush_to_zero_set() -> bool {
+pub(crate) fn fpcr_mode_bits() -> u64 {
     let fpcr: u64;
     // SAFETY: reads FPCR only
     unsafe { std::arch::asm!("mrs {}, fpcr", out(reg) fpcr) };
-    fpcr >> arm64::FPCR_FLUSH_TO_ZERO_BIT & 1 != 0
+    (fpcr & arm64::FPCR_MODE_MASK) >> arm64::FPCR_MODE_SHIFT
 }
 
 /// Counters for reports.
@@ -761,10 +830,11 @@ pub struct Jit<M: Memory> {
     /// None: interpreter only (other hosts, `FREY_INTERPRETER=1`, no executable memory)
     code: Option<ExecMemory>,
     /// Block entries by guest page and slot
-    blocks: Box<[Option<Box<[Option<BlockFunction<M>>; SLOTS]>>]>,
+    blocks: Box<[Option<Box<[Option<BlockEntry>; SLOTS]>>]>,
     filled: Vec<u32>,
     /// Direct-mapped cache in front of `blocks`, also read by generated code to chain
-    lookup: Box<[Lookup<M>]>,
+    lookup: Box<[Lookup]>,
+    memory_mode: Option<MemoryMode>,
     epoch: u64,
     statistics: JitStatistics,
     profile: bool,
@@ -925,6 +995,13 @@ impl BlockMap {
         let _ = std::io::Write::write_all(&mut self.lines, b"flush\n");
     }
 
+    /// `starts <entry> <host index of each guest instruction, comma separated>` in hex
+    fn starts(&mut self, entry: usize, starts: &[u32]) {
+        let list: Vec<String> = starts.iter().map(|start| format!("{start:x}")).collect();
+        let line = format!("starts {entry:x} {}\n", list.join(","));
+        let _ = std::io::Write::write_all(&mut self.lines, line.as_bytes());
+    }
+
     /// What a block translates: `info <pc> <guest instructions> <main bytes> <slow-path
     /// bytes> <memory accesses>` (for the arena analysis: repeated or overlapping guest code)
     fn block_info(
@@ -949,7 +1026,7 @@ impl<M: Memory> Default for Jit<M> {
 impl<M: Memory> Jit<M> {
     pub fn new() -> Self {
         let forced_off = std::env::var("FREY_INTERPRETER").is_ok_and(|value| value == "1");
-        let code = (cfg!(target_arch = "aarch64") && !forced_off)
+        let code = (cfg!(target_arch = "aarch64") && !forced_off && jit_frame().is_some())
             .then(ExecMemory::new)
             .flatten();
         Self {
@@ -967,6 +1044,7 @@ impl<M: Memory> Jit<M> {
                 LOOKUP_ENTRIES
             ]
             .into_boxed_slice(),
+            memory_mode: None,
             epoch: 0,
             statistics: JitStatistics::default(),
             fault_sites: Default::default(),
@@ -1027,7 +1105,7 @@ impl<M: Memory> Jit<M> {
         }
     }
 
-    fn lookup(&mut self, pc: u32) -> Option<BlockFunction<M>> {
+    fn lookup(&mut self, pc: u32) -> Option<BlockEntry> {
         let cached = self.lookup[lookup_slot(pc)];
         if cached.pc == pc as u64 {
             return cached.entry;
@@ -1041,7 +1119,7 @@ impl<M: Memory> Jit<M> {
         Some(entry)
     }
 
-    fn insert(&mut self, pc: u32, entry: BlockFunction<M>) {
+    fn insert(&mut self, pc: u32, entry: BlockEntry) {
         let index = (pc >> PAGE_SHIFT) as usize;
         let page = self.blocks[index].get_or_insert_with(|| {
             self.filled.push(index as u32);
@@ -1060,7 +1138,7 @@ impl<M: Memory> Jit<M> {
         memory: &mut M,
         fast: bool,
         fastmem: bool,
-    ) -> Option<BlockFunction<M>> {
+    ) -> Option<BlockEntry> {
         if let Some((low, high)) = jit_range() {
             if pc < low || pc >= high {
                 return None;
@@ -1082,7 +1160,7 @@ impl<M: Memory> Jit<M> {
             let blocks = &self.blocks;
             let linked = |target: u32| -> Option<u64> {
                 let page = blocks[(target >> PAGE_SHIFT) as usize].as_deref()?;
-                page[(target >> 2) as usize & (SLOTS - 1)].map(|entry| entry as usize as u64)
+                page[(target >> 2) as usize & (SLOTS - 1)].map(|entry| entry.get() as u64)
             };
             // The block stays inside its page, including all analysis passes.
             memory.watch_code(pc).ok()?;
@@ -1101,6 +1179,7 @@ impl<M: Memory> Jit<M> {
                 fastmem,
                 self.count_yield_hints,
                 &linked,
+                |_| false,
             )?;
             if memory.code_epoch() != self.epoch {
                 // The run loop will discard code and links from the previous epoch.
@@ -1127,7 +1206,7 @@ impl<M: Memory> Jit<M> {
             );
         }
         // This block's exits to blocks not translated yet wait for them; exits that waited
-        // for this block jump into it now (past its prologue, as chained jumps do)
+        // for this block jump into it now
         for &(at, target) in &translation.pending_links {
             self.pending_links
                 .entry(target)
@@ -1135,7 +1214,7 @@ impl<M: Memory> Jit<M> {
                 .push(placed.address(at) as usize);
         }
         if let Some(waiting) = self.pending_links.remove(&pc) {
-            let into = entry as u64 + u64::from(translate::PROLOGUE_BYTES);
+            let into = entry as u64;
             for site in waiting {
                 if let Some(word) = arm64::Branch::Always.encode((into as i64 - site as i64) / 4) {
                     if let Some(code) = &mut self.code {
@@ -1148,6 +1227,7 @@ impl<M: Memory> Jit<M> {
         if let Some(map) = &mut self.map {
             map.block(entry, pc, &placed.hot);
             map.block(cold_base as usize, pc, &placed.cold);
+            map.starts(entry, &translation.starts);
         }
         self.statistics.blocks += 1;
         self.statistics.guest_instructions += translation.instructions as u64;
@@ -1155,8 +1235,7 @@ impl<M: Memory> Jit<M> {
         self.statistics.main_words += translation.main_words as u64;
         self.statistics.memory_words += translation.memory_words as u64;
         self.statistics.memory_accesses += translation.memory_accesses as u64;
-        // SAFETY: the translator emitted a function with the BlockFunction signature
-        let entry: BlockFunction<M> = unsafe { std::mem::transmute(entry) };
+        let entry = BlockEntry::new(entry as usize).expect("installed block address");
         self.insert(pc, entry);
         Some(entry)
     }
@@ -1205,6 +1284,14 @@ impl<M: Memory> Jit<M> {
             .as_ref()
             .map_or(std::ptr::null(), std::sync::Arc::as_ptr);
         let tables = memory.fast_tables();
+        let mode = MemoryMode::from_tables(tables);
+        if self
+            .memory_mode
+            .replace(mode)
+            .is_some_and(|previous| previous != mode)
+        {
+            self.flush();
+        }
         let fast = tables.is_some();
         let tables = tables.unwrap_or(FastTables {
             pages: std::ptr::null(),
@@ -1269,16 +1356,20 @@ impl<M: Memory> Jit<M> {
                 },
             };
             let state_pointer: *mut ThreadState = state;
+            let frame = jit_frame().expect("enabled JIT has a frame");
+            let limit = start.saturating_add(budget).saturating_sub(hinted);
             let mut context = Context {
-                pages: tables.pages,
-                physical: tables.physical,
-                code_pages: tables.code_pages,
+                frame_registers: translate::frame_registers(
+                    &tables,
+                    state.retired_instructions,
+                    limit,
+                ),
                 lookup: self.lookup.as_ptr(),
-                limit: start.saturating_add(budget).saturating_sub(hinted),
+                limit,
                 stop_chaining: 0,
                 scratch: [0; 2],
                 fastmem: tables.fastmem,
-                lookup_multiplier: u64::from(translate::LOOKUP_MULTIPLIER),
+                return_address: frame.leave,
                 code_epoch_counter: epoch_pointer,
                 entry_epoch: epoch,
                 state: state_pointer,
@@ -1289,13 +1380,13 @@ impl<M: Memory> Jit<M> {
             };
             // SAFETY: the block was generated for this state layout and memory type; the
             // context outlives the call and nothing else touches the state or memory meanwhile
-            let result = unsafe { entry(state_pointer, &mut context) };
-            // Generated code returns with FPCR.FZ clear (`translate::Flush::Hardware` sets it
-            // only while its blocks run)
+            let result = unsafe { frame.run(state_pointer, &mut context, entry) };
+            // Generated code returns with FPCR[24:22] (FZ and RMode) clear
             #[cfg(all(test, target_arch = "aarch64"))]
-            assert!(
-                !flush_to_zero_set(),
-                "generated code returned with FPCR.FZ set"
+            assert_eq!(
+                fpcr_mode_bits(),
+                0,
+                "generated code returned with non-zero FPCR mode bits"
             );
             if fastmem && self.fault_sites.has_hot() {
                 self.patch_hot_accesses();

@@ -102,19 +102,29 @@ pub struct CopyPipeline {
     pipelines: [vk::Pipeline; FORMATS.len()],
 }
 
-fn words(bytes: &[u8]) -> Vec<u32> {
-    bytes
-        .chunks_exact(4)
-        .map(|chunk| u32::from_le_bytes(chunk.try_into().expect("4 bytes")))
-        .collect()
-}
+/// The draws of a stencil plane load without shader stencil export: (bit, reference, write mask).
+/// Bit 8 zeroes the byte first; bits 0..7 set each bit where the source has it.
+pub(crate) const STENCIL_BIT_PASSES: [(u32, u32, u32); 9] = [
+    (8, 0, 0xFF),
+    (0, 0xFF, 1),
+    (1, 0xFF, 2),
+    (2, 0xFF, 4),
+    (3, 0xFF, 8),
+    (4, 0xFF, 16),
+    (5, 0xFF, 32),
+    (6, 0xFF, 64),
+    (7, 0xFF, 128),
+];
 
 /// A shader module from SPIR-V bytes
 pub(crate) fn shader_module(
     device: &ash::Device,
     bytes: &[u8],
 ) -> Result<vk::ShaderModule, vk::Result> {
-    let code = words(bytes);
+    let code: Vec<u32> = bytes
+        .chunks_exact(4)
+        .map(|chunk| u32::from_le_bytes(chunk.try_into().expect("4 bytes")))
+        .collect();
     // SAFETY: valid SPIR-V compiled from this crate's sources; the caller destroys the module
     unsafe { device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }
 }
@@ -124,14 +134,131 @@ pub(crate) fn fullscreen_vertex(device: &ash::Device) -> Result<vk::ShaderModule
     shader_module(device, VERTEX_SPIRV)
 }
 
-/// A pipeline drawing one triangle over the viewport into one colour attachment of
-/// `format` with `fragment` (dynamic rendering; viewport and scissor dynamic, no blending)
-pub(crate) fn fullscreen_pipeline(
+/// Nearest-filtered, clamp-to-edge sampler shared by texel-fetching helper passes
+pub(crate) fn nearest_sampler(device: &ash::Device) -> Result<vk::Sampler, vk::Result> {
+    // SAFETY: valid sampler info; the caller destroys the sampler
+    unsafe {
+        device.create_sampler(
+            &vk::SamplerCreateInfo::default()
+                .mag_filter(vk::Filter::NEAREST)
+                .min_filter(vk::Filter::NEAREST)
+                .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
+            None,
+        )
+    }
+}
+
+/// Descriptor set layout with `count` fragment combined-image-sampler bindings (0..count)
+pub(crate) fn fragment_sampler_set_layout(
+    device: &ash::Device,
+    count: u32,
+) -> Result<vk::DescriptorSetLayout, vk::Result> {
+    let bindings: Vec<_> = (0..count)
+        .map(|binding| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(binding)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+        })
+        .collect();
+    // SAFETY: valid descriptor set layout info; the caller destroys the layout
+    unsafe {
+        device.create_descriptor_set_layout(
+            &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+            None,
+        )
+    }
+}
+
+/// Pipeline layout with one descriptor set and a fragment push-constant range of `push_bytes`
+pub(crate) fn fragment_pipeline_layout(
+    device: &ash::Device,
+    set_layout: vk::DescriptorSetLayout,
+    push_bytes: u32,
+) -> Result<vk::PipelineLayout, vk::Result> {
+    let set_layouts = [set_layout];
+    let ranges = [vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+        .size(push_bytes)];
+    // SAFETY: valid pipeline layout info; the caller destroys the layout
+    unsafe {
+        device.create_pipeline_layout(
+            &vk::PipelineLayoutCreateInfo::default()
+                .set_layouts(&set_layouts)
+                .push_constant_ranges(&ranges),
+            None,
+        )
+    }
+}
+
+/// Allocates one descriptor set from `pool` and writes `views` to bindings `0..views.len()`
+pub(crate) fn allocate_sampler_set(
+    device: &ash::Device,
+    pool: vk::DescriptorPool,
+    layout: vk::DescriptorSetLayout,
+    sampler: vk::Sampler,
+    views: &[vk::ImageView],
+    image_layout: vk::ImageLayout,
+) -> Result<vk::DescriptorSet, vk::Result> {
+    let layouts = [layout];
+    // SAFETY: allocation from a pool of the caller's, then valid writes into the new set
+    unsafe {
+        let set = device.allocate_descriptor_sets(
+            &vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(pool)
+                .set_layouts(&layouts),
+        )?[0];
+        let infos: Vec<_> = views
+            .iter()
+            .map(|&view| {
+                [vk::DescriptorImageInfo::default()
+                    .sampler(sampler)
+                    .image_view(view)
+                    .image_layout(image_layout)]
+            })
+            .collect();
+        let writes: Vec<_> = infos
+            .iter()
+            .enumerate()
+            .map(|(binding, info)| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(binding as u32)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(info)
+            })
+            .collect();
+        device.update_descriptor_sets(&writes, &[]);
+        Ok(set)
+    }
+}
+
+/// A full-depth viewport matching `area`
+pub(crate) fn viewport_of(area: vk::Rect2D) -> vk::Viewport {
+    vk::Viewport::default()
+        .x(area.offset.x as f32)
+        .y(area.offset.y as f32)
+        .width(area.extent.width as f32)
+        .height(area.extent.height as f32)
+        .max_depth(1.0)
+}
+
+/// A pipeline drawing one triangle over the viewport with dynamic rendering.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fullscreen_pipeline_with(
     device: &ash::Device,
     layout: vk::PipelineLayout,
     vertex: vk::ShaderModule,
     fragment: vk::ShaderModule,
-    format: vk::Format,
+    color_formats: &[vk::Format],
+    color_mask: vk::ColorComponentFlags,
+    depth_stencil_format: Option<vk::Format>,
+    depth_stencil: vk::PipelineDepthStencilStateCreateInfo<'_>,
+    dynamic_states: &[vk::DynamicState],
 ) -> Result<vk::Pipeline, vk::Result> {
     let stages = [
         vk::PipelineShaderStageCreateInfo::default()
@@ -143,9 +270,13 @@ pub(crate) fn fullscreen_pipeline(
             .module(fragment)
             .name(c"main"),
     ];
-    let formats = [format];
     let mut rendering =
-        vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
+        vk::PipelineRenderingCreateInfo::default().color_attachment_formats(color_formats);
+    if let Some(format) = depth_stencil_format {
+        rendering = rendering
+            .depth_attachment_format(format)
+            .stencil_attachment_format(format);
+    }
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
     let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
         .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
@@ -158,12 +289,11 @@ pub(crate) fn fullscreen_pipeline(
         .line_width(1.0);
     let multisample = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-    let attachments = [vk::PipelineColorBlendAttachmentState::default()
-        .color_write_mask(vk::ColorComponentFlags::RGBA)];
-    let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
-    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-    let depth = vk::PipelineDepthStencilStateCreateInfo::default();
+    let attachments =
+        [vk::PipelineColorBlendAttachmentState::default().color_write_mask(color_mask); 2];
+    let blend = vk::PipelineColorBlendStateCreateInfo::default()
+        .attachments(&attachments[..color_formats.len()]);
+    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(dynamic_states);
     let info = vk::GraphicsPipelineCreateInfo::default()
         .stages(&stages)
         .vertex_input_state(&vertex_input)
@@ -172,56 +302,66 @@ pub(crate) fn fullscreen_pipeline(
         .rasterization_state(&raster)
         .multisample_state(&multisample)
         .color_blend_state(&blend)
-        .depth_stencil_state(&depth)
+        .depth_stencil_state(&depth_stencil)
         .dynamic_state(&dynamic)
         .layout(layout)
         .push_next(&mut rendering);
     // SAFETY: valid infos; the caller destroys the pipeline
     unsafe {
-        device
-            .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
-            .map_err(|(_, error)| error)
-            .map(|pipelines| pipelines[0])
+        match device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) {
+            Ok(pipelines) => Ok(pipelines[0]),
+            Err((pipelines, error)) => {
+                for pipeline in pipelines {
+                    device.destroy_pipeline(pipeline, None);
+                }
+                Err(error)
+            }
+        }
     }
+}
+
+/// A pipeline drawing one triangle over the viewport into one colour attachment of
+/// `format` with `fragment` (dynamic rendering; viewport and scissor dynamic, no blending)
+pub(crate) fn fullscreen_pipeline(
+    device: &ash::Device,
+    layout: vk::PipelineLayout,
+    vertex: vk::ShaderModule,
+    fragment: vk::ShaderModule,
+    format: vk::Format,
+) -> Result<vk::Pipeline, vk::Result> {
+    fullscreen_pipeline_with(
+        device,
+        layout,
+        vertex,
+        fragment,
+        &[format],
+        vk::ColorComponentFlags::RGBA,
+        None,
+        vk::PipelineDepthStencilStateCreateInfo::default(),
+        &[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR],
+    )
 }
 
 impl CopyPipeline {
     pub fn new(device: &ash::Device) -> Result<Self, vk::Result> {
-        // SAFETY: object creation with valid infos; destroyed in `destroy`
+        let set_layout = fragment_sampler_set_layout(device, 1)?;
+        let layout = fragment_pipeline_layout(device, set_layout, PUSH_BYTES)?;
+        let vertex = fullscreen_vertex(device)?;
+        let fragment = shader_module(device, FRAGMENT_SPIRV)?;
+        let mut pipelines = [vk::Pipeline::null(); FORMATS.len()];
+        for (pipeline, &format) in pipelines.iter_mut().zip(FORMATS.iter()) {
+            *pipeline = fullscreen_pipeline(device, layout, vertex, fragment, format)?;
+        }
+        // SAFETY: shader modules are no longer needed once pipelines are created
         unsafe {
-            let bindings = [vk::DescriptorSetLayoutBinding::default()
-                .binding(0)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
-            let set_layout = device.create_descriptor_set_layout(
-                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
-                None,
-            )?;
-            let set_layouts = [set_layout];
-            let ranges = [vk::PushConstantRange::default()
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-                .size(PUSH_BYTES)];
-            let layout = device.create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default()
-                    .set_layouts(&set_layouts)
-                    .push_constant_ranges(&ranges),
-                None,
-            )?;
-            let vertex = shader_module(device, VERTEX_SPIRV)?;
-            let fragment = shader_module(device, FRAGMENT_SPIRV)?;
-            let mut pipelines = [vk::Pipeline::null(); FORMATS.len()];
-            for (pipeline, &format) in pipelines.iter_mut().zip(FORMATS.iter()) {
-                *pipeline = fullscreen_pipeline(device, layout, vertex, fragment, format)?;
-            }
             device.destroy_shader_module(vertex, None);
             device.destroy_shader_module(fragment, None);
-            Ok(Self {
-                set_layout,
-                layout,
-                pipelines,
-            })
         }
+        Ok(Self {
+            set_layout,
+            layout,
+            pipelines,
+        })
     }
 
     /// A descriptor set for sampling `view` (in SHADER_READ_ONLY_OPTIMAL), from `pool`.
@@ -232,26 +372,14 @@ impl CopyPipeline {
         view: vk::ImageView,
         sampler: vk::Sampler,
     ) -> Result<vk::DescriptorSet, vk::Result> {
-        let layouts = [self.set_layout];
-        // SAFETY: allocation from a pool of the caller's, then a valid write into the new set
-        unsafe {
-            let set = device.allocate_descriptor_sets(
-                &vk::DescriptorSetAllocateInfo::default()
-                    .descriptor_pool(pool)
-                    .set_layouts(&layouts),
-            )?[0];
-            let image = [vk::DescriptorImageInfo::default()
-                .sampler(sampler)
-                .image_view(view)
-                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-            let writes = [vk::WriteDescriptorSet::default()
-                .dst_set(set)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&image)];
-            device.update_descriptor_sets(&writes, &[]);
-            Ok(set)
-        }
+        allocate_sampler_set(
+            device,
+            pool,
+            self.set_layout,
+            sampler,
+            &[view],
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        )
     }
 
     /// Records the copy of the source behind `set` into `target` (a COLOR_ATTACHMENT_OPTIMAL
@@ -283,10 +411,12 @@ impl CopyPipeline {
             .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
             .load_op(vk::AttachmentLoadOp::DONT_CARE)
             .store_op(vk::AttachmentStoreOp::STORE)];
-        let mut push: Vec<u8> = delta.iter().flat_map(|value| value.to_le_bytes()).collect();
-        push.extend_from_slice(&scale.to_le_bytes());
         let gather = gather.code() | (clamp as u32) << CLAMP_SHIFT;
-        push.extend_from_slice(&gather.to_le_bytes());
+        let mut push = [0u8; PUSH_BYTES as usize];
+        push[0..4].copy_from_slice(&delta[0].to_le_bytes());
+        push[4..8].copy_from_slice(&delta[1].to_le_bytes());
+        push[8..12].copy_from_slice(&scale.to_le_bytes());
+        push[12..16].copy_from_slice(&gather.to_le_bytes());
         // SAFETY: recording into a command buffer being recorded, outside rendering
         unsafe {
             device.cmd_begin_rendering(
@@ -312,16 +442,7 @@ impl CopyPipeline {
                 0,
                 &push,
             );
-            device.cmd_set_viewport(
-                command,
-                0,
-                &[vk::Viewport::default()
-                    .x(area.offset.x as f32)
-                    .y(area.offset.y as f32)
-                    .width(area.extent.width as f32)
-                    .height(area.extent.height as f32)
-                    .max_depth(1.0)],
-            );
+            device.cmd_set_viewport(command, 0, &[viewport_of(area)]);
             device.cmd_set_scissor(command, 0, &[area]);
             device.cmd_draw(command, VERTICES, 1, 0, 0);
             device.cmd_end_rendering(command);

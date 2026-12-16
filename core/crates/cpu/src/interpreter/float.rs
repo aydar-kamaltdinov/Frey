@@ -105,9 +105,44 @@ fn negate_unless_nan(value: f64) -> f64 {
 
 // Loads and stores
 
+const DOUBLE_FRACTION_BITS: u32 = 52;
+const DOUBLE_EXPONENT_MASK: u64 = 0x7FF;
+const SINGLE_FRACTION_MASK: u32 = 0x7F_FFFF;
+/// The fraction lies 29 bits higher in a double than in a single
+const FRACTION_WIDTH_DIFFERENCE: u32 = 29;
+
+/// lfs: the single's bits widened as the book says (Book I 4.6.2). The same value, and a NaN
+/// keeps its quiet bit: the host's conversion makes a signaling NaN quiet, which changed data
+/// games copy through FPRs with lfs and stfs (any word 7F800001-7FBFFFFF, FF800001-FFBFFFFF).
+pub(crate) fn single_bits_to_double(bits: u32) -> f64 {
+    let value = f32::from_bits(bits);
+    if !value.is_nan() {
+        return value as f64;
+    }
+    let sign = u64::from(bits >> 31) << 63;
+    let exponent = DOUBLE_EXPONENT_MASK << DOUBLE_FRACTION_BITS;
+    let fraction = u64::from(bits & SINGLE_FRACTION_MASK) << FRACTION_WIDTH_DIFFERENCE;
+    f64::from_bits(sign | exponent | fraction)
+}
+
+/// stfs: a NaN narrowed by selection (Book I 4.6.3): sign, the exponent's top bit and the next
+/// 30 bits, so a signaling NaN stays signaling (the host's conversion makes it quiet, which
+/// changed data games copy through FPRs). Other values are rounded to single in the FPSCR
+/// mode, as the JIT's FCVT does. The book selects bits for them too (truncating), which differs
+/// only for doubles a single cannot hold, stored without frsp first: rare in game code (7 of
+/// 48,000 stfs in NHL), and exact selection made every stfs in the JIT about twice as costly.
+pub(crate) fn double_to_single_bits(value: f64, mode: u32) -> u32 {
+    if value.is_nan() {
+        let bits = value.to_bits();
+        let top = (bits >> 32) as u32 & 0xC000_0000;
+        return top | ((bits >> FRACTION_WIDTH_DIFFERENCE) as u32 & 0x3FFF_FFFF);
+    }
+    (single_rounded(value, mode) as f32).to_bits()
+}
+
 fn load_single<M: Memory>(core: &mut Core<M>, word: u32, address: u32, update: bool) -> ExecResult {
-    let bits = core.memory.read_u32(address)?;
-    core.state.fpr[rt(word)] = f32::from_bits(bits) as f64;
+    let bits = u32::from_be_bytes(core.memory.load_array(address)?);
+    core.state.fpr[rt(word)] = single_bits_to_double(bits);
     if update {
         core.set_gpr(ra(word), address as u64);
     }
@@ -115,7 +150,7 @@ fn load_single<M: Memory>(core: &mut Core<M>, word: u32, address: u32, update: b
 }
 
 fn load_double<M: Memory>(core: &mut Core<M>, word: u32, address: u32, update: bool) -> ExecResult {
-    let bits = core.memory.read_u64(address)?;
+    let bits = u64::from_be_bytes(core.memory.load_array(address)?);
     core.state.fpr[rt(word)] = f64::from_bits(bits);
     if update {
         core.set_gpr(ra(word), address as u64);
@@ -129,7 +164,7 @@ fn store_single<M: Memory>(
     address: u32,
     update: bool,
 ) -> ExecResult {
-    let bits = (core.fpr(rt(word)) as f32).to_bits();
+    let bits = double_to_single_bits(core.fpr(rt(word)), core.rounding_mode());
     core.memory.write_u32(address, bits)?;
     if update {
         core.set_gpr(ra(word), address as u64);
@@ -269,15 +304,24 @@ fn directed(nearest: f64, error: f64, mode: u32) -> f64 {
     }
 }
 
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let sum = a + b;
+    let b_part = sum - a;
+    let error = (a - (sum - b_part)) + (b - b_part);
+    (sum, error)
+}
+
 fn rounded_add(a: f64, b: f64, mode: u32) -> f64 {
     let sum = a + b;
     if mode == ROUND_NEAREST || !a.is_finite() || !b.is_finite() {
         return sum;
     }
+    if sum == 0.0 && mode == ROUND_DOWN && a.is_sign_negative() != b.is_sign_negative() {
+        return -0.0;
+    }
     // TwoSum: the exact error of the rounded sum
     let error = if sum.is_finite() {
-        let b_part = sum - a;
-        (a - (sum - b_part)) + (b - b_part)
+        two_sum(a, b).1
     } else {
         0.0
     };
@@ -365,15 +409,54 @@ macro_rules! fused {
     };
 }
 
+fn rounded_fma(a: f64, c: f64, b: f64, mode: u32) -> f64 {
+    let nearest = a.mul_add(c, b);
+    if mode == ROUND_NEAREST || !a.is_finite() || !c.is_finite() || !b.is_finite() {
+        return nearest;
+    }
+    if !nearest.is_finite() {
+        return directed(nearest, 0.0, mode);
+    }
+    let product = a * c;
+    if nearest == 0.0 && mode == ROUND_DOWN && product.is_sign_negative() != b.is_sign_negative() {
+        return -0.0;
+    }
+    // TwoProd + TwoSum gives the sign of (a*c + b) - nearest for normal finite products.
+    let error = if product.is_finite() {
+        let ep = a.mul_add(c, -product);
+        let (s1, e1) = two_sum(product, b);
+        let (s2, e2) = two_sum(s1, -nearest);
+        let (t, et) = two_sum(e1, ep);
+        (s2 + t) + (e2 + et)
+    } else {
+        0.0
+    };
+    directed(nearest, error, mode)
+}
+
+fn rounded_fcfid(value: i64, mode: u32) -> f64 {
+    let nearest = value as f64;
+    if mode == ROUND_NEAREST {
+        return nearest;
+    }
+    // If `value` rounded up to 2^63, `nearest as i64` saturates to i64::MAX, so exact < nearest.
+    let error = if nearest == 9_223_372_036_854_775_808.0 {
+        -1.0
+    } else {
+        (value as i128 - (nearest as i64) as i128) as f64
+    };
+    directed(nearest, error, mode)
+}
+
 fused! {
-    fmadd => |_core, a, c, b| propagate(&[a, b, c], || a.mul_add(c, b));
-    fmsub => |_core, a, c, b| propagate(&[a, b, c], || a.mul_add(c, -b));
-    fnmadd => |_core, a, c, b| negate_unless_nan(propagate(&[a, b, c], || a.mul_add(c, b)));
-    fnmsub => |_core, a, c, b| negate_unless_nan(propagate(&[a, b, c], || a.mul_add(c, -b)));
-    fmadds => |core, a, c, b| single_rounded(propagate(&[a, b, c], || a.mul_add(c, b)), core.rounding_mode());
-    fmsubs => |core, a, c, b| single_rounded(propagate(&[a, b, c], || a.mul_add(c, -b)), core.rounding_mode());
-    fnmadds => |core, a, c, b| single_rounded(negate_unless_nan(propagate(&[a, b, c], || a.mul_add(c, b))), core.rounding_mode());
-    fnmsubs => |core, a, c, b| single_rounded(negate_unless_nan(propagate(&[a, b, c], || a.mul_add(c, -b))), core.rounding_mode());
+    fmadd => |core, a, c, b| propagate(&[a, b, c], || rounded_fma(a, c, b, core.rounding_mode()));
+    fmsub => |core, a, c, b| propagate(&[a, b, c], || rounded_fma(a, c, -b, core.rounding_mode()));
+    fnmadd => |core, a, c, b| negate_unless_nan(propagate(&[a, b, c], || rounded_fma(a, c, b, core.rounding_mode())));
+    fnmsub => |core, a, c, b| negate_unless_nan(propagate(&[a, b, c], || rounded_fma(a, c, -b, core.rounding_mode())));
+    fmadds => |core, a, c, b| single_rounded(propagate(&[a, b, c], || rounded_fma(a, c, b, core.rounding_mode())), core.rounding_mode());
+    fmsubs => |core, a, c, b| single_rounded(propagate(&[a, b, c], || rounded_fma(a, c, -b, core.rounding_mode())), core.rounding_mode());
+    fnmadds => |core, a, c, b| single_rounded(negate_unless_nan(propagate(&[a, b, c], || rounded_fma(a, c, b, core.rounding_mode()))), core.rounding_mode());
+    fnmsubs => |core, a, c, b| single_rounded(negate_unless_nan(propagate(&[a, b, c], || rounded_fma(a, c, -b, core.rounding_mode()))), core.rounding_mode());
     fsel => |_core, a, c, b| if a >= 0.0 { c } else { b };
 }
 
@@ -401,7 +484,7 @@ unary! {
     fneg => |_core, b| f64::from_bits(b.to_bits() ^ (1 << 63));
     fabs => |_core, b| f64::from_bits(b.to_bits() & !(1 << 63));
     fnabs => |_core, b| f64::from_bits(b.to_bits() | (1 << 63));
-    fcfid => |_core, b| b.to_bits() as i64 as f64;
+    fcfid => |core, b| rounded_fcfid(b.to_bits() as i64, core.rounding_mode());
 }
 
 // Conversions to integer
@@ -417,12 +500,15 @@ fn round(value: f64, mode: u32) -> f64 {
     }
 }
 
+/// The word sign-extended to the register's 64 bits. The architecture leaves the high half
+/// undefined, but the console's compiler converts it back with `fcfid`, which reads all 64 bits
+/// (angles wrapped to one turn: fctiwz, fcfid), so a negative word must stay negative.
 fn to_word(value: f64, mode: u32) -> u64 {
     if value.is_nan() {
-        return i32::MIN as u32 as u64;
+        return i32::MIN as i64 as u64;
     }
     // `as` saturates, which is the architected result for out-of-range values
-    round(value, mode) as i32 as u32 as u64
+    round(value, mode) as i32 as i64 as u64
 }
 
 fn to_doubleword(value: f64, mode: u32) -> u64 {
@@ -548,7 +634,42 @@ mod tests {
         assert_eq!(to_word(2.5, fpscr::RN_NEAREST), 2);
         assert_eq!(to_word(-2.5, fpscr::RN_NEGATIVE) as u32, (-3i32) as u32);
         assert_eq!(to_word(3e10, fpscr::RN_ZERO), 0x7FFF_FFFF);
-        assert_eq!(to_word(f64::NAN, fpscr::RN_ZERO), 0x8000_0000);
+        assert_eq!(to_word(f64::NAN, fpscr::RN_ZERO), 0xFFFF_FFFF_8000_0000);
+    }
+
+    #[test]
+    fn single_loads_and_stores_move_bits_as_the_book_says() {
+        // A signaling NaN stays signaling both ways, with its payload and sign
+        let narrow = |value| double_to_single_bits(value, ROUND_NEAREST);
+        // A signaling NaN stays signaling both ways, with its payload and sign
+        for bits in [
+            0x7F80_0001u32,
+            0xFFBF_FFFF,
+            0x7FC0_0001,
+            0x7F80_0000,
+            0x0000_0001,
+            0x8000_0000,
+        ] {
+            assert_eq!(narrow(single_bits_to_double(bits)), bits, "{bits:08x}");
+        }
+        assert_eq!(
+            single_bits_to_double(0x7F80_0001).to_bits(),
+            0x7FF0_0000_2000_0000
+        );
+        assert_eq!(single_bits_to_double(0x3FC0_0000), 1.5);
+        // Every single comes back as it went in
+        for bits in (0..=u32::MAX).step_by(65_537) {
+            assert_eq!(narrow(single_bits_to_double(bits)), bits, "{bits:08x}");
+        }
+        // A double NaN keeps the selected bits: its payload below them is dropped
+        assert_eq!(narrow(f64::from_bits(0x7FF4_0000_0000_0001)), 0x7FA0_0000);
+        // Other values round by the mode
+        let above_half = 1.0 + 2f64.powi(-24) + 2f64.powi(-30);
+        assert_eq!(narrow(above_half), 1.0f32.next_up().to_bits());
+        assert_eq!(
+            double_to_single_bits(above_half, ROUND_TOWARD_ZERO),
+            1.0f32.to_bits()
+        );
     }
 
     #[test]
@@ -578,5 +699,26 @@ mod tests {
         let single_down = single_rounded(third(ROUND_DOWN), ROUND_DOWN) as f32;
         assert_eq!(single_up, single_down.next_up());
         assert_eq!(single_rounded(f64::MAX, ROUND_TOWARD_ZERO), f32::MAX as f64);
+        // FMA and fcfid follow the rounding mode too
+        assert_eq!(
+            rounded_fma(1.0, 1.0 / 3.0, 3.0, ROUND_UP),
+            rounded_fma(1.0, 1.0 / 3.0, 3.0, ROUND_DOWN).next_up()
+        );
+        assert_eq!(
+            rounded_fma(1.0, 1.0 / 3.0, 3.0, ROUND_TOWARD_ZERO),
+            rounded_fma(1.0, 1.0 / 3.0, 3.0, ROUND_DOWN)
+        );
+        let big = (1i64 << 60) + 1;
+        assert_eq!(
+            rounded_fcfid(big, ROUND_UP),
+            rounded_fcfid(big, ROUND_DOWN).next_up()
+        );
+        assert_eq!(
+            rounded_fcfid(i64::MAX, ROUND_TOWARD_ZERO),
+            (9_223_372_036_854_775_808.0f64).next_down()
+        );
+        // Exact cancellation of opposite signs yields -0.0 in ROUND_DOWN (IEEE-754)
+        assert!(rounded_add(1.0, -1.0, ROUND_DOWN).is_sign_negative());
+        assert!(rounded_fma(1.0, 2.0, -2.0, ROUND_DOWN).is_sign_negative());
     }
 }

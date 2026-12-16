@@ -38,7 +38,7 @@ fn row_eligible(
         return false;
     }
     if exports {
-        return !alu.relative_address()
+        return !alu.has_relative_constant()
             && alu.scalar_write_mask() == 0
             && matches!(scalar_opcode, RETAIN_PREVIOUS | SCALAR_NONE);
     }
@@ -215,7 +215,7 @@ impl Builder {
             if alu.vector_clamp() {
                 let (zero, one) = (self.fconst(0.0), self.fconst(1.0));
                 let float = self.float;
-                output = self.glsl(float, glsl::F_CLAMP, &[output, zero, one]);
+                output = self.glsl(float, glsl::N_CLAMP, &[output, zero, one]);
             }
             self.write_scalar(
                 alu.vector_dest(),
@@ -312,7 +312,7 @@ mod tests {
             slot.0 &= !(1 << 15); // write R62.{z, x, w, y}
         }
         // Enable C[a0 + index] on row 0 and co-issued MAXs writing R10.x on row 1.
-        slots[0].0 |= 1u128 << (32 + 29); // relative_address
+        slots[0].0 |= (1u128 << (32 + 31)) | (1u128 << (32 + 29)); // const_0_relative + a0 mode
         slots[1].0 = (slots[1].0 & !(0x3fu128 << 26))
             | (5u128 << 26) // MAXs
             | (1u128 << 20) // scalar_write_mask = .x
@@ -427,14 +427,14 @@ mod tests {
                     insts[1]
                 );
             }
-            if opc == op::EXT_INST && insts.get(4) == Some(&glsl::F_CLAMP) {
+            if opc == op::EXT_INST && insts.get(4) == Some(&glsl::N_CLAMP) {
                 clamps += 1;
             }
             insts = &insts[size..];
         }
         assert!(
             clamps >= 1,
-            "expected FClamp on clamped DOT4 lane, got {clamps}"
+            "expected NClamp on clamped DOT4 lane, got {clamps}"
         );
     }
 }

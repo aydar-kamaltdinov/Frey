@@ -13,6 +13,11 @@
 //! (`objects::acquire`). Timeouts: none = infinite, 0 = poll, negative = relative in 100 ns,
 //! positive = absolute FILETIME.
 
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+
 use frey_cpu::memory::{Memory, MemoryFault};
 use frey_cpu::state::ThreadState;
 
@@ -20,6 +25,8 @@ use super::objects;
 use super::thread_block::ThreadBlock;
 use crate::hle::status;
 use crate::memory::GuestMemory;
+
+mod swap;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WaitKind {
@@ -40,6 +47,8 @@ pub struct Wait {
 #[derive(Clone, Debug)]
 pub enum ThreadStatus {
     Ready,
+    /// Suspended at a restartable load. Does not consume a guest wait object or change r3.
+    PendingLoad(Arc<AtomicBool>),
     Waiting(Wait),
     Exited(u32),
 }
@@ -47,7 +56,7 @@ pub enum ThreadStatus {
 pub struct GuestThread {
     pub block: ThreadBlock,
     pub handle: u32,
-    pub state: ThreadState,
+    pub state: Box<ThreadState>,
     pub status: ThreadStatus,
     pub suspend_count: u32,
     pub priority: i32,
@@ -62,9 +71,10 @@ pub struct GuestThread {
     pub backoff_until: u64,
     /// Not run before this time: it polls a module for a video frame (`parallel`)
     pub poll_until: u64,
-    /// Where its last full quanta ended (a ring, `quantum_end_count` written so far): a thread
-    /// whose full quanta keep ending at the same few places is polling in a loop
-    pub quantum_ends: [u32; SPIN_WINDOW],
+    /// Where its last full quanta ended and whether those loops stored outside the stack (a
+    /// ring, `quantum_end_count` written so far): a thread whose full quanta keep ending at the
+    /// same few places without storing results is polling in a loop
+    pub quantum_ends: [SpinEnd; SPIN_WINDOW],
     pub quantum_end_count: usize,
     /// Quanta it ran on workers
     pub quanta: u64,
@@ -218,11 +228,21 @@ pub const WAKE_HOLD_TICKS: u64 = 10_000;
 /// Quantum ends each thread keeps (`GuestThread::recent_ends`)
 pub const RECENT_ENDS: usize = 16;
 
-/// Full quanta looked at, and at most this many distinct end addresses among them, for a
-/// thread to count as polling (NFS MW's render thread waiting for ring space ends its quanta
-/// at two addresses)
+/// Full quanta looked at to detect a repeating poll cycle (`GuestThread::note_quantum_end`).
 pub const SPIN_WINDOW: usize = 8;
-const SPIN_DISTINCT_ENDS: usize = 2;
+/// At most half the window in distinct end addresses (by pigeonhole, addresses repeat).
+const SPIN_DISTINCT_ENDS: usize = SPIN_WINDOW / 2;
+
+/// A full quantum's end. Two quanta can end at the same PC while a pure search
+/// advances a cursor, or while a helper is called from different work.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpinEnd {
+    pub pc: u32,
+    pub stores: bool,
+    gpr: [u64; 32],
+    lr: u64,
+    ctr: u64,
+}
 
 impl GuestThread {
     /// Its registers are back from a worker: a wait satisfied while they were out
@@ -238,26 +258,48 @@ impl GuestThread {
         }
     }
 
-    /// Notes where a full quantum ended; true when the last `SPIN_WINDOW` full quanta ended at
-    /// no more than `SPIN_DISTINCT_ENDS` addresses.
-    pub fn note_quantum_end(&mut self, pc: u32) -> bool {
-        self.quantum_ends[self.quantum_end_count % SPIN_WINDOW] = pc;
+    /// Notes where a full quantum ended and whether that loop stores outside the stack.
+    /// Counts as polling when the last `SPIN_WINDOW` full quanta stay within `SPIN_DISTINCT_ENDS`
+    /// addresses. A strict majority do not store and any storing end already repeats
+    /// within the window. A changed scalar state at the same read-only PC means
+    /// the thread may still be advancing a search or visiting a new call site.
+    pub fn note_quantum_end(&mut self, pc: u32, stores: bool) -> bool {
+        let state = &self.state;
+        let end = SpinEnd {
+            pc,
+            stores,
+            gpr: state.gpr,
+            lr: state.lr,
+            ctr: state.ctr,
+        };
+        self.quantum_ends[self.quantum_end_count % SPIN_WINDOW] = end;
         self.quantum_end_count += 1;
         if self.quantum_end_count < SPIN_WINDOW {
             return false;
         }
         let mut distinct = [0u32; SPIN_DISTINCT_ENDS];
-        let mut count = 0usize;
-        for &end in &self.quantum_ends {
-            if !distinct[..count].contains(&end) {
-                if count == SPIN_DISTINCT_ENDS {
+        let mut distinct_count = 0usize;
+        let mut non_storing = 0usize;
+        let mut same_pc = 0usize;
+        for previous in &self.quantum_ends {
+            if !previous.stores {
+                if !stores && previous.pc == pc && *previous != end {
                     return false;
                 }
-                distinct[count] = end;
-                count += 1;
+                non_storing += 1;
+            }
+            if previous.pc == pc {
+                same_pc += 1;
+            }
+            if !distinct[..distinct_count].contains(&previous.pc) {
+                if distinct_count == SPIN_DISTINCT_ENDS {
+                    return false;
+                }
+                distinct[distinct_count] = previous.pc;
+                distinct_count += 1;
             }
         }
-        true
+        non_storing > SPIN_WINDOW / 2 && (!stores || same_pc >= 2)
     }
 
     /// Notes how a quantum on a worker ended
@@ -274,7 +316,12 @@ impl GuestThread {
     }
 
     pub fn runnable(&self) -> bool {
-        self.suspend_count == 0 && matches!(self.status, ThreadStatus::Ready)
+        self.suspend_count == 0
+            && match &self.status {
+                ThreadStatus::Ready => true,
+                ThreadStatus::PendingLoad(ready) => ready.load(Ordering::Acquire),
+                _ => false,
+            }
     }
 
     /// The processor it runs on: the lowest bit of its affinity, processor 0 without one (the
@@ -297,6 +344,7 @@ impl GuestThread {
 
 #[derive(Default)]
 pub struct Scheduler {
+    pub(crate) swaps: swap::Swaps,
     pub threads: Vec<GuestThread>,
     /// Finished waits by (thread id, return address, its caller): count and total FILETIME ticks — where
     /// threads spend their time when they are not running (reports)
@@ -448,32 +496,53 @@ impl Scheduler {
         hold: Option<WakeHold>,
         check: WakeCheck,
     ) -> Result<(), MemoryFault> {
-        let contended = self.contended.clone();
+        let mut set = self.contended.lock().unwrap_or_else(|p| p.into_inner());
+        let target = match check {
+            WakeCheck::GuestCall { event, .. } => event,
+            _ => None,
+        };
+        if let Some(obj) = target {
+            if !set.is_empty() && !set.contains(&obj) {
+                return Ok(());
+            }
+        }
+        let mut woke = false;
+        let mut waiting_objects = false;
         for (index, thread) in self.threads.iter_mut().enumerate() {
             let ThreadStatus::Waiting(wait) = &thread.status else {
                 continue;
             };
+            if target.is_some_and(|obj| !wait.objects.contains(&obj)) {
+                waiting_objects |= !wait.objects.is_empty();
+                continue;
+            }
             // Its registers are out on a worker that has not given them back since the wait
             // began (`System::run_parallel`): a result written now would be lost under them.
             // The wait is satisfied now all the same and its result kept for them
             // (`satisfied_wait`)
             if thread.running {
                 if thread.satisfied_wait.is_none() {
-                    thread.satisfied_wait =
-                        evaluate_marking(memory, wait, thread.block.kthread, now, &contended)?;
+                    thread.satisfied_wait = evaluate_held(memory, wait, thread.block.kthread, now)?;
+                    if thread.satisfied_wait.is_some() {
+                        woke = true;
+                        if let Some((_, _, caller)) = thread.waiting_since {
+                            self.swaps.end_wait(thread.block.id, caller);
+                        }
+                    }
                 }
+                waiting_objects |= !wait.objects.is_empty();
                 continue;
             }
             let deadline = wait.deadline;
-            if let Some(result) =
-                evaluate_marking(memory, wait, thread.block.kthread, now, &contended)?
-            {
+            if let Some(result) = evaluate_held(memory, wait, thread.block.kthread, now)? {
+                woke = true;
                 if let Some((since, call, caller)) = thread.waiting_since.take() {
                     let entry = self
                         .wait_profile
                         .entry((thread.block.id, call, caller))
                         .or_default();
                     let ticks = now.saturating_sub(since);
+                    self.swaps.end_wait(thread.block.id, caller);
                     if JOURNAL_WAIT_TICKS.contains(&ticks) {
                         let end = frey_gpu::freeze_journal::seconds();
                         let id = thread.block.id;
@@ -510,14 +579,17 @@ impl Scheduler {
                 thread.state.gpr[3] = result as u64;
                 thread.status = ThreadStatus::Ready;
                 thread.held_for = hold.filter(|hold| hold.waker != index);
+            } else {
+                waiting_objects |= !wait.objects.is_empty();
             }
         }
-        // The waits left: their objects stay marked, the rest are free for fast calls again
-        let mut set = contended.lock().unwrap_or_else(|p| p.into_inner());
-        set.clear();
-        for thread in &self.threads {
-            if let ThreadStatus::Waiting(wait) = &thread.status {
-                set.extend(wait.objects.iter().copied());
+        // Rebuild the contended set only when a wait was satisfied (or populated synthetically).
+        if woke || (set.is_empty() && waiting_objects) {
+            set.clear();
+            for thread in &self.threads {
+                if let ThreadStatus::Waiting(wait) = &thread.status {
+                    set.extend(wait.objects.iter().copied());
+                }
             }
         }
         Ok(())
@@ -547,8 +619,10 @@ impl Scheduler {
     }
 
     /// The next thread host worker `worker` of `workers` may run (`GuestThread::runs_on`) that
-    /// no worker runs now, round-robin from `cursor` (the worker's own); spinning threads in
-    /// backoff only when nothing else is ready.
+    /// no worker runs now: one of the highest priority among them, round-robin from `cursor`
+    /// (the worker's own) among equals; spinning threads in backoff only when nothing else is
+    /// ready. Threads of a lower priority run only when no higher one of the processor can
+    /// (NT's rule, docs/reference/scheduling).
     pub fn next_runnable_for(
         &self,
         now: u64,
@@ -557,21 +631,82 @@ impl Scheduler {
         cursor: &mut usize,
     ) -> Option<usize> {
         let count = self.threads.len();
-        let order = |start: usize| (0..count).map(move |offset| (start + offset) % count);
-        let eligible = |index: &usize| {
-            let thread = &self.threads[*index];
-            thread.runnable()
+        if count == 0 {
+            return None;
+        }
+        let mut best_active: Option<(usize, i32)> = None;
+        let mut best_backoff: Option<(usize, i32)> = None;
+        let mut index = *cursor % count;
+        for _ in 0..count {
+            let thread = &self.threads[index];
+            if thread.runnable()
                 && !thread.running
                 && thread.poll_until <= now
                 && thread.runs_on(worker, workers)
-                && !self.held(*index, now)
-        };
-        let found = order(*cursor)
-            .filter(eligible)
-            .find(|&index| self.threads[index].backoff_until <= now)
-            .or_else(|| order(*cursor).find(eligible))?;
-        *cursor = (found + 1) % count;
+                && !self.held(index, now)
+            {
+                let priority = thread.priority;
+                if thread.backoff_until <= now {
+                    if best_active.is_none_or(|(_, best)| priority > best) {
+                        best_active = Some((index, priority));
+                    }
+                } else if best_active.is_none()
+                    && best_backoff.is_none_or(|(_, best)| priority > best)
+                {
+                    best_backoff = Some((index, priority));
+                }
+            }
+            index += 1;
+            if index == count {
+                index = 0;
+            }
+        }
+        let (found, _) = best_active.or(best_backoff)?;
+        *cursor = if found + 1 == count { 0 } else { found + 1 };
         Some(found)
+    }
+
+    /// Whether another thread of thread `index`'s worker has a higher priority and has not
+    /// exited: such a thread takes the processor as soon as it is ready, so `index` runs in
+    /// slices that look for it (`parallel::PREEMPTION_SLICE`)
+    pub fn outranked(&self, index: usize, workers: usize) -> bool {
+        let thread = &self.threads[index];
+        let worker = thread.processor() as usize % workers;
+        self.threads.iter().any(|other| {
+            other.priority > thread.priority
+                && other.runs_on(worker, workers)
+                && !matches!(other.status, ThreadStatus::Exited(_))
+        })
+    }
+
+    /// Workers with a runnable thread, and those where one outranks a running thread.
+    /// A polling thread wakes its worker but cannot preempt until its poll is due.
+    /// Scan once under the kernel lock. Several processors can share a worker.
+    /// Immediate preemption matters for FC3: an audio buffer can expire before the
+    /// current quantum ends (0.7 ms from wake versus a 3.3 ms quantum).
+    pub(crate) fn worker_masks<const N: usize>(&self, now: u64) -> (u32, u32) {
+        let mut wake = 0;
+        let mut running = [i32::MAX; N];
+        let mut ready = [i32::MIN; N];
+        for (index, thread) in self.threads.iter().enumerate() {
+            if !thread.running && !thread.runnable() {
+                continue;
+            }
+            let worker = thread.processor() as usize % N;
+            if thread.running {
+                running[worker] = running[worker].min(thread.priority);
+            } else if !self.held(index, now) {
+                wake |= 1 << worker;
+                if thread.poll_until <= now {
+                    ready[worker] = ready[worker].max(thread.priority);
+                }
+            }
+        }
+        let mut preempt = 0;
+        for worker in 0..N {
+            preempt |= u32::from(ready[worker] > running[worker]) << worker;
+        }
+        (wake, preempt)
     }
 
     /// Whether thread `index` still waits for its waker's quantum to end (`WakeHold`)
@@ -740,5 +875,109 @@ mod tests {
         memory.write_u64(A, (-100i64) as u64).unwrap();
         assert_eq!(deadline(&mut memory, A, 1000).unwrap(), Some(1100));
         assert_eq!(deadline(&mut memory, 0, 1000).unwrap(), None);
+    }
+
+    fn blank_thread() -> GuestThread {
+        GuestThread {
+            block: ThreadBlock {
+                kthread: 0x9F00_0000,
+                pcr: 0x9F00_1000,
+                stack_base: 0x7001_0000,
+                stack_limit: 0x7000_0000,
+                tls_data: 0,
+                id: 1,
+            },
+            handle: 1,
+            state: Box::default(),
+            status: ThreadStatus::Ready,
+            suspend_count: 0,
+            priority: 0,
+            affinity: 1,
+            disable_boost: false,
+            waiting_since: None,
+            backoff_until: 0,
+            poll_until: 0,
+            quantum_ends: [SpinEnd::default(); SPIN_WINDOW],
+            quantum_end_count: 0,
+            quanta: 0,
+            held_for: None,
+            recent_ends: [QuantumEnd::default(); RECENT_ENDS],
+            recent_end_count: 0,
+            running: false,
+            satisfied_wait: None,
+        }
+    }
+
+    #[test]
+    fn worker_masks_distinguish_a_poll_from_a_held_thread() {
+        let mut s = Scheduler {
+            threads: (0..4).map(|_| blank_thread()).collect(),
+            ..Default::default()
+        };
+        s.threads[0].running = true;
+        s.threads[0].priority = i32::MIN;
+        s.threads[1].affinity = 1 << 3;
+        s.threads[1].priority = i32::MAX;
+        s.threads[1].poll_until = 2;
+        s.threads[2].affinity = 1 << 2;
+        s.threads[2].held_for = Some(WakeHold {
+            waker: 0,
+            quanta: 0,
+            until: 3,
+        });
+        s.threads[3].suspend_count = 1;
+        assert_eq!(s.worker_masks::<3>(1), (1, 0));
+        assert_eq!(s.worker_masks::<3>(2), (1, 1));
+        assert_eq!(s.worker_masks::<3>(3), (5, 1));
+        assert_eq!(s.worker_masks::<6>(3), (12, 0));
+    }
+
+    #[test]
+    fn a_read_only_search_that_advances_is_not_polling() {
+        let mut thread = blank_thread();
+        for i in 0..2 * SPIN_WINDOW {
+            thread.state.gpr[9] = i as u64;
+            assert!(!thread.note_quantum_end(0x8200_0000, false));
+        }
+        thread.state.gpr[9] = u64::MAX;
+        for _ in 0..SPIN_WINDOW - 1 {
+            assert!(!thread.note_quantum_end(0x8200_0000, false));
+        }
+        assert!(thread.note_quantum_end(0x8200_0000, false));
+        thread.state.lr = 0x8200_0010;
+        assert!(!thread.note_quantum_end(0x8200_0000, false));
+    }
+
+    #[test]
+    fn multi_helper_poll_loop_enters_polling_and_exits_on_first_new_storing_pc() {
+        let mut thread = blank_thread();
+        // Far Cry 3's 4-helper fiber wait loop: three leaf pollers only read, one outer frame
+        // toggles its fiber recursion guard (`stores = true`), and real work leaves immediately.
+        let poll_cycle = [
+            (0x8238_3CD8, false),
+            (0x8235_73C0, false),
+            (0x8237_D63C, true),
+            (0x8238_3CD8, false),
+            (0x8237_A0DC, false),
+            (0x8238_3CD8, false),
+            (0x8235_73C0, false),
+            (0x8238_3CD8, false),
+        ];
+        for &(pc, stores) in &poll_cycle[..SPIN_WINDOW - 1] {
+            assert!(!thread.note_quantum_end(pc, stores));
+        }
+        assert!(
+            thread.note_quantum_end(poll_cycle[SPIN_WINDOW - 1].0, poll_cycle[SPIN_WINDOW - 1].1)
+        );
+        // Landing on the outer guard-toggling PC inside the established poll loop stays polling.
+        assert!(thread.note_quantum_end(0x8237_D63C, true));
+        // Breaking out into new storing work exits polling on that very first quantum.
+        assert!(!thread.note_quantum_end(0x8291_4200, true));
+
+        // A tight storing compute loop (Far Cry 3's 8354029C occlusion worker) never polls.
+        let mut worker = blank_thread();
+        for _ in 0..16 {
+            assert!(!worker.note_quantum_end(0x8354_029C, true));
+        }
     }
 }

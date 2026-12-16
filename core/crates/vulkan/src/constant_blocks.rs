@@ -26,9 +26,7 @@ const MASK_WORDS: usize = 4;
 /// What a draw asks of its stage's block
 pub(crate) struct Asked<'a> {
     pub submission: u64,
-    /// The stage's count of constant writes (`Registers::constant_writes`) and the vectors
-    /// written since the draw before (`Registers::take_constant_dirty`)
-    pub writes: u64,
+    /// Vectors written since the previous draw (`Registers::take_constant_dirty`).
     pub written: &'a [u64],
     /// The stage's constants as the registers hold them, from vector 0: all of the stage's
     /// (`STAGE_CONSTANTS` vectors), not only those the shader reads, so that a held vector
@@ -48,14 +46,13 @@ pub(crate) struct Answer {
 
 /// One stage's latest constant block
 pub(crate) struct StageBlock {
-    writes: u64,
     submission: u64,
     /// Byte offset of the block in the submission's upload buffer
     pub offset: u64,
     /// The vectors the block holds with the registers' current values
     held: [u64; MASK_WORDS],
     /// Their values as written into the block
-    pub data: Box<[u32; STAGE_WORDS]>,
+    pub data: [u32; STAGE_WORDS],
     /// The texture gains the block holds, and their values (the current ones of the
     /// textures the last asking draw reads)
     textures_held: u32,
@@ -65,11 +62,10 @@ pub(crate) struct StageBlock {
 impl StageBlock {
     pub(crate) fn new() -> Self {
         Self {
-            writes: u64::MAX,
             submission: u64::MAX,
             offset: 0,
             held: [0; MASK_WORDS],
-            data: Box::new([0; STAGE_WORDS]),
+            data: [0; STAGE_WORDS],
             textures_held: 0,
             texture_gains: [[0; VECTOR_WORDS]; TEXTURES],
         }
@@ -87,9 +83,7 @@ impl StageBlock {
         if self.submission != asked.submission {
             self.held = [0; MASK_WORDS];
             self.textures_held = 0;
-            self.writes = asked.writes;
-        } else if self.writes != asked.writes {
-            self.writes = asked.writes;
+        } else if asked.written.iter().any(|&bits| bits != 0) {
             by_equal_values = !drop_changed(
                 &mut self.held,
                 &self.data[..],
@@ -121,6 +115,14 @@ impl StageBlock {
         self.submission = asked.submission;
         self.held = *asked.vectors;
         self.textures_held = asked.textures;
+    }
+
+    /// Drops all held state in place without reallocating `data` when an out-of-band header
+    /// field of the block (alpha test or colour bias) changes.
+    pub(crate) fn invalidate(&mut self) {
+        self.submission = u64::MAX;
+        self.held = [0; MASK_WORDS];
+        self.textures_held = 0;
     }
 }
 
@@ -161,14 +163,12 @@ mod tests {
 
     fn asked<'a>(
         submission: u64,
-        writes: u64,
         written: &'a [u64],
         constants: &'a [u32],
         vectors: &'a [u64; MASK_WORDS],
     ) -> Asked<'a> {
         Asked {
             submission,
-            writes,
             written,
             constants,
             vectors,
@@ -207,28 +207,44 @@ mod tests {
         let none = [0u64; MASK_WORDS];
         let (wide, narrow) = ([0b111u64, 0, 0, 0], [0b011u64, 0, 0, 0]);
         let no_gain = |_: usize| [0u32; VECTOR_WORDS];
-        let first = asked(1, 5, &none, &constants, &wide);
+        let first = asked(1, &none, &constants, &wide);
         assert!(!block.serves(&first, no_gain).serves);
         block.wrote(&first, 256);
         assert!(
             block
-                .serves(&asked(1, 5, &none, &constants, &narrow), no_gain)
+                .serves(&asked(1, &none, &constants, &narrow), no_gain)
                 .serves
         );
         constants[8] = 7;
         let written = [0b100u64, 0, 0, 0];
-        let answer = block.serves(&asked(1, 6, &written, &constants, &narrow), no_gain);
+        let answer = block.serves(&asked(1, &written, &constants, &narrow), no_gain);
         assert!(answer.serves && !answer.by_equal_values);
         assert!(
             !block
-                .serves(&asked(1, 6, &none, &constants, &wide), no_gain)
+                .serves(&asked(1, &none, &constants, &wide), no_gain)
                 .serves
         );
         assert!(
             !block
-                .serves(&asked(2, 6, &none, &constants, &narrow), no_gain)
+                .serves(&asked(2, &none, &constants, &narrow), no_gain)
                 .serves
         );
+    }
+
+    #[test]
+    fn repeated_writes_recheck_the_same_vector_on_each_draw() {
+        let mut block = StageBlock::new();
+        let mut constants = [0; STAGE_WORDS];
+        let vector = [1, 0, 0, 0];
+        let no_gain = |_: usize| [0; VECTOR_WORDS];
+        let draw = asked(1, &vector, &constants, &vector);
+        block.wrote(&draw, 128);
+        let same = block.serves(&draw, no_gain);
+        assert!(same.serves && same.by_equal_values);
+
+        constants[0] = 42;
+        let next = asked(1, &vector, &constants, &vector);
+        assert!(!block.serves(&next, no_gain).serves);
     }
 
     #[test]
@@ -238,7 +254,7 @@ mod tests {
         let none = [0u64; MASK_WORDS];
         let with_texture = |textures| Asked {
             textures,
-            ..asked(1, 0, &none, &constants, &none)
+            ..asked(1, &none, &constants, &none)
         };
         let gain = |texture: usize| [texture as u32 + 1; VECTOR_WORDS];
         assert!(!block.serves(&with_texture(0b01), gain).serves);
@@ -249,6 +265,31 @@ mod tests {
             !block
                 .serves(&with_texture(0b01), |_| [9; VECTOR_WORDS])
                 .serves
+        );
+    }
+
+    #[test]
+    fn invalidate_forces_a_new_block_even_for_a_shader_reading_no_float_vectors() {
+        let mut block = StageBlock::new();
+        let data_ptr = block.data.as_ptr();
+        let constants = vec![0u32; STAGE_WORDS];
+        let none = [0u64; MASK_WORDS];
+        let no_gain = |_: usize| [0u32; VECTOR_WORDS];
+        let empty = asked(1, &none, &constants, &none);
+
+        assert!(!block.serves(&empty, no_gain).serves);
+        block.wrote(&empty, 128);
+        assert!(block.serves(&empty, no_gain).serves);
+
+        block.invalidate();
+        assert_eq!(
+            block.data.as_ptr(),
+            data_ptr,
+            "invalidate must keep the existing mirror"
+        );
+        assert!(
+            !block.serves(&empty, no_gain).serves,
+            "header invalidation must force a new block even when no float vectors are read"
         );
     }
 }

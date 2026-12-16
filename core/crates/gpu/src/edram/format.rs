@@ -9,14 +9,13 @@
 //!
 //! Channel order, from the data of titles (the a2xx rnndb and the homebrew gpu-005 say nothing
 //! of it):
-//! - 8:8:8:8 keeps alpha, red, green, blue from the top byte down, as RB_COLOR_CLEAR orders
-//!   them. Depth read through such a colour target has its stencil in blue and its depth in
-//!   alpha, red, green: Fable II marks its passes that way, and Fallout: New Vegas restores
-//!   its depth through colour (`VulkanRenderer` drew both right with this order before the
-//!   tiles were tracked).
-//! - The other formats keep their first channel (red) in the low bits of the word, then the
-//!   others upwards (RB_COLOR_CLEAR of 2:10:10:10; memory export packs 16-bit pairs
-//!   component 0 low, Gears of War 3).
+//! - Every format keeps its first channel (red) in the low bits of the word, then the others
+//!   upwards: 8:8:8:8 has red, green, blue, alpha from bits 7-0 up to 31-24 (an unswapped D24S8
+//!   depth resolve read ZYXW has its stencil in Z and depth[15:8] in X — Forza Horizon 2 and Far
+//!   Cry 3 — and Far Cry 3 restores stencil/depth into an 8:8:8:8 target at the depth buffer's
+//!   base by trading X and Z back or writing stencil alone with RB_COLOR_MASK = 1); 2:10:10:10
+//!   and 16-bit formats order red low as well (RB_COLOR_CLEAR of 2:10:10:10; memory export packs
+//!   16-bit pairs component 0 low, Gears of War 3).
 //! - D24S8: depth in the high 24 bits, stencil in the low 8 (RB_DEPTH_CLEAR's layout; gpu-005
 //!   clears to 0xFFFFFF00, depth all ones and stencil 0). Float depth (RB_DEPTH_INFO bit 16) is
 //!   R6xx's unsigned E4M20, exponent bias 15.
@@ -103,7 +102,7 @@ impl ColorFormat {
         let [r, g, b, a] = value;
         match self {
             ColorFormat::Unorm8 | ColorFormat::Unorm8Gamma => [
-                [a, r, g, b]
+                [a, b, g, r]
                     .iter()
                     .fold(0, |word, &c| word << 8 | unorm(c, 8)),
                 0,
@@ -137,7 +136,7 @@ impl ColorFormat {
         };
         match self {
             ColorFormat::Unorm8 | ColorFormat::Unorm8Gamma => {
-                [16, 8, 0, 24].map(|shift| unorm_of(low, shift, 8))
+                [0, 8, 16, 24].map(|shift| unorm_of(low, shift, 8))
             }
             ColorFormat::Unorm10 | ColorFormat::Unorm10As16 => [
                 unorm_of(low, 0, 10),
@@ -337,10 +336,10 @@ mod tests {
     #[test]
     fn channels_lie_where_the_formats_keep_them() {
         let to = |c: u32| c as f32 / 255.0;
-        // 8:8:8:8: alpha, red, green, blue from the top
+        // 8:8:8:8: red in the low byte, alpha in the top byte, like the other formats
         assert_eq!(
             ColorFormat::Unorm8.encode([to(1), to(2), to(3), to(4)]),
-            [0x0401_0203, 0]
+            [0x0403_0201, 0]
         );
         assert_eq!(
             ColorFormat::Unorm10.encode([1.0, 0.0, 0.0, 0.0]),
@@ -365,10 +364,10 @@ mod tests {
     }
 
     #[test]
-    fn a_depth_word_read_as_colour_has_its_stencil_in_blue() {
+    fn a_depth_word_read_as_colour_has_its_stencil_in_red() {
         let word = DepthFormat::Float24.encode(0.13615, 0x84);
         let colour = ColorFormat::Unorm8.decode([word, 0]);
-        assert_eq!((colour[2] * 255.0).round(), 132.0);
+        assert_eq!((colour[0] * 255.0).round(), 132.0);
         assert_eq!(ColorFormat::Unorm8.encode(colour), [word, 0]);
         let (depth, stencil) = DepthFormat::Float24.decode(word);
         assert_eq!(stencil, 0x84);
@@ -473,5 +472,23 @@ mod tests {
             |steps: u32| DepthFormat::Float24.encode(0.5 + steps as f32 * 2f32.powi(-22), 0) >> 8;
         assert_eq!(half_up(1), 14 << 20);
         assert_eq!(half_up(3), 14 << 20 | 2);
+    }
+
+    /// D24S8 `(depth << 8) | stencil` aliased as 8:8:8:8 colour in EDRAM keeps stencil in red
+    /// (bits 7-0) and depth[7:0], depth[15:8], depth[23:16] in green, blue, alpha upwards.
+    #[test]
+    fn depth_stencil_word_aliases_unorm8_with_stencil_in_red_and_depth_in_gba() {
+        const DEPTH_BITS: u32 = 0xD8_96_3C;
+        const STENCIL: u8 = 0x41;
+        const WORD: u32 = (DEPTH_BITS << 8) | STENCIL as u32;
+        let (depth, stencil) = DepthFormat::Float24.decode(WORD);
+        assert_eq!(stencil, STENCIL);
+        assert_eq!(DepthFormat::Float24.encode(depth, stencil), WORD);
+        let rgba = ColorFormat::Unorm8.decode([WORD, 0]);
+        assert_eq!(
+            rgba,
+            [0x41, 0x3C, 0x96, 0xD8].map(|byte| byte as f32 / 255.0)
+        );
+        assert_eq!(ColorFormat::Unorm8.encode(rgba), [WORD, 0]);
     }
 }

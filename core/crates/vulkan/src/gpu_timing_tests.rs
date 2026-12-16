@@ -90,7 +90,7 @@ fn timestamp_intervals_complete_after_existing_fences_and_slot_reuse() {
     for y in 0..HEIGHT {
         for x in 0..WIDTH {
             let at = ((y * target.image.width + x) * 4) as usize;
-            assert_eq!(&pixels[at..at + 4], &[0x12, 0x34, 0x56, 0xFF]);
+            assert_eq!(&pixels[at..at + 4], &[0x56, 0x34, 0x12, 0xFF]);
         }
     }
     eprintln!(

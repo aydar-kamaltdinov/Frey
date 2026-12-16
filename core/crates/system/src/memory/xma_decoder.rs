@@ -43,21 +43,21 @@ const PACKET_BYTES: u32 = frey_xma::PACKET_BYTES as u32;
 /// Steps `next_frame` takes at most for one frame: packets sent and frames passed over
 const NEXT_FRAME_STEPS: u32 = 64;
 const BLOCK_BYTES: u32 = 256;
+/// Samples a channel the console's decoder puts out for every frame it takes, from the first
+const FRAME_SAMPLES: usize = 512;
+/// Samples a channel FFmpeg leaves out of a new stream besides its first frame
+const FFMPEG_SKIPPED_SAMPLES: usize = 64;
 const SAMPLE_RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
 
-const INPUT_VALID: [u32; 2] = [1 << 20, 1 << 21];
-const OUTPUT_VALID: u32 = 1 << 31;
-const STEREO: u32 = 1 << 29;
-const CURRENT_BUFFER: u32 = 1 << 31;
-const OFFSET_MASK: u32 = 0x03FF_FFFF;
-const PACKET_COUNT_MASK: u32 = 0xFFF;
+pub(crate) const INPUT_VALID: [u32; 2] = [1 << 20, 1 << 21];
+pub(crate) const OUTPUT_VALID: u32 = 1 << 31;
+pub(crate) const STEREO: u32 = 1 << 29;
+pub(crate) const CURRENT_BUFFER: u32 = 1 << 31;
+pub(crate) const OFFSET_MASK: u32 = 0x03FF_FFFF;
+pub(crate) const PACKET_COUNT_MASK: u32 = 0xFFF;
 /// w0 bits 12-19 once shifted down
 const LOOP_COUNT_MASK: u32 = 0xFF;
 const WRITE_OFFSET_MASK: u32 = 31 << 27;
-/// Consecutive empty audio frames (~5.3 ms each) before draining the FFmpeg decoder at stream
-/// end, so brief double-buffer refill latency does not flush a live dialogue stream mid-line.
-const DRAIN_DELAY_FRAMES: u32 = 4;
-
 /// A context's host side: its decoder and the samples decoded but not yet in the ring
 struct Stream {
     decoder: frey_xma::Decoder,
@@ -66,10 +66,11 @@ struct Stream {
     /// Output ring physical address this stream was decoding into (a change means a new voice)
     ring: u32,
     pending: VecDeque<i16>,
-    /// Consecutive audio frames with no valid input packets
-    empty_frames: u32,
-    /// The input ran out and the decoder was drained; a new packet clears it
-    drained: bool,
+    /// Nothing came from the decoder yet: FFmpeg gives nothing for a stream's first frame (it
+    /// only overlaps the next) and 64 samples less for the second. The console gives 512 for
+    /// each, so silence stands for them (`next_frame`). Titles count on it: Fight Night Round
+    /// 3 (8243D790) waits in a loop for every sample of a stream, skipping its lead-in itself
+    fresh: bool,
     /// Samples written to the output ring so far
     delivered: u64,
     /// The last look for a packet found none (the title's input is used up)
@@ -115,6 +116,7 @@ impl Stream {
         self.frames.clear();
         if self.reported.is_some() && self.start_bit != PACKET_HEADER_BITS {
             self.decoder.flush();
+            self.fresh = true;
             self.pending.clear();
         }
         self.reported = Some(position);
@@ -131,16 +133,19 @@ impl Stream {
     }
 }
 
+/// What the decoder does around a change of a context (`GuestMemory::with_xma_context`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Then {
+    /// Goes on with the context after it, if it is enabled
+    Decode,
+    /// Leaves it alone
+    Nothing,
+}
+
 /// What the decoder did, for the report
 #[derive(Default, Clone, Copy)]
 pub struct XmaCounts {
     pub packets: u64,
-    /// Streams whose input ran out, drained then
-    pub drains: u64,
-    /// Samples the drains gave back (the last frames' tails, lost before)
-    pub drained_samples: u64,
-    /// Silence added to complete a last block
-    pub padded_samples: u64,
     /// Streams begun: a context decoded for the first time, or again with another ring,
     /// rate or channel count
     pub streams: u64,
@@ -304,7 +309,7 @@ impl XmaDecoder {
         let channels = if words[1] & STEREO != 0 { 2 } else { 1 };
         let rate = SAMPLE_RATES[((words[1] >> 27) & 3) as usize];
         // A different output ring means the context was repurposed for a new voice without
-        // hitting RESET: recreate the stream so leftover drained samples never leak into it.
+        // hitting RESET: recreate the stream so leftover samples never leak into it.
         let stream = match self.streams.get_mut(&number) {
             Some(stream)
                 if stream.channels == channels && stream.rate == rate && stream.ring == ring =>
@@ -332,8 +337,7 @@ impl XmaDecoder {
                         rate,
                         ring,
                         pending: VecDeque::new(),
-                        empty_frames: 0,
-                        drained: false,
+                        fresh: true,
                         delivered: 0,
                         input_ended: false,
                         frames: VecDeque::new(),
@@ -351,7 +355,12 @@ impl XmaDecoder {
         let block_samples = (BLOCK_BYTES / 2) as usize;
         let mut write = ((words[0] >> 27) & 31) % size;
         let read = (words[9] & 31) % size;
-        let mut output_valid = true;
+        // A title on the kernel's calls gets all blocks but one: equal offsets mean an empty
+        // ring to it. Filled up to the read offset, NFS MW's voices never took the samples
+        // and loading a race hung, now and then
+        let reserved = u32::from(memory.xma().kernel_driven.contains(&number));
+        let full = (read + size - reserved) % size;
+        let mut output_valid = reserved == 0 || write != full;
         while output_valid {
             // Enough samples for a block: decode frames until there are
             while stream.pending.len() < block_samples {
@@ -362,37 +371,10 @@ impl XmaDecoder {
                     &mut self.errors,
                     &mut self.counts,
                 )? {
-                    stream.empty_frames = 0;
-                    stream.drained = false;
                     stream.input_ended = false;
                     continue;
                 }
                 stream.input_ended = true;
-                // Wait a few empty audio frames before draining so brief double-buffer refill
-                // latency does not flush FFmpeg mid-line.
-                if !stream.drained {
-                    stream.empty_frames += 1;
-                    if stream.empty_frames >= DRAIN_DELAY_FRAMES {
-                        stream.drained = true;
-                        let tail: Vec<i16> = match stream.decoder.drain() {
-                            Ok(samples) => samples
-                                .iter()
-                                .map(|v| (v.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
-                                .collect(),
-                            Err(_) => Vec::new(),
-                        };
-                        stream.frames.clear();
-                        self.counts.drains += 1;
-                        self.counts.drained_samples += tail.len() as u64;
-                        stream.pending.extend(tail);
-                        let partial = stream.pending.len() % block_samples;
-                        if partial != 0 {
-                            let padding = block_samples - partial;
-                            self.counts.padded_samples += padding as u64;
-                            stream.pending.extend(std::iter::repeat_n(0, padding));
-                        }
-                    }
-                }
                 break;
             }
             if stream.pending.len() < block_samples {
@@ -406,7 +388,7 @@ impl XmaDecoder {
             dump_block(number, stream, memory, at, self.runs);
             stream.delivered += block_samples as u64;
             write = (write + 1) % size;
-            if write == read {
+            if write == full {
                 output_valid = false;
             }
         }
@@ -503,6 +485,17 @@ fn next_frame(
             return Ok(false);
         }
         counts.packets += 1;
+        if stream.fresh && !stream.frames.is_empty() {
+            stream.fresh = false;
+            let skipped = stream.frames.pop_front().is_some_and(|frame| frame.skipped);
+            let frame = if skipped { 0 } else { FRAME_SAMPLES };
+            let silence = (frame + FFMPEG_SKIPPED_SAMPLES) * stream.channels as usize;
+            stream.pending.extend(std::iter::repeat_n(0, silence));
+            show_read_offset(words, stream);
+            if !skipped {
+                return Ok(true);
+            }
+        }
     }
     Ok(false)
 }

@@ -89,23 +89,23 @@ pub(super) fn build_pipeline_from(
     pixel_spec: Option<[u32; 3]>,
     tessellation: Option<crate::tessellation::PatchStages>,
 ) -> Result<vk::Pipeline, String> {
-    let mut spec_entries: Vec<vk::SpecializationMapEntry> = Vec::new();
-    let mut spec_words: Vec<u32> = Vec::new();
-    if let Some(ps) = pixel_spec {
+    let mut spec_entries = [vk::SpecializationMapEntry::default(); 3];
+    let mut spec_data = [0u8; 12];
+    let spec_len = if let Some(ps) = pixel_spec {
         for (i, &val) in ps.iter().enumerate() {
-            spec_entries.push(
-                vk::SpecializationMapEntry::default()
-                    .constant_id(i as u32)
-                    .offset(4 * spec_words.len() as u32)
-                    .size(4),
-            );
-            spec_words.push(val);
+            spec_entries[i] = vk::SpecializationMapEntry::default()
+                .constant_id(i as u32)
+                .offset(4 * i as u32)
+                .size(4);
+            spec_data[4 * i..4 * (i + 1)].copy_from_slice(&val.to_le_bytes());
         }
-    }
-    let spec_data: Vec<u8> = spec_words.iter().flat_map(|v| v.to_le_bytes()).collect();
+        ps.len()
+    } else {
+        0
+    };
     let spec_info = vk::SpecializationInfo::default()
-        .map_entries(&spec_entries)
-        .data(&spec_data);
+        .map_entries(&spec_entries[..spec_len])
+        .data(&spec_data[..spec_len * 4]);
     let stage = |stage, module| {
         vk::PipelineShaderStageCreateInfo::default()
             .stage(stage)
@@ -115,15 +115,27 @@ pub(super) fn build_pipeline_from(
     let pixel_stage = stage(vk::ShaderStageFlags::FRAGMENT, pixel).specialization_info(&spec_info);
     // Tessellated patches: the fixed vertex and control stages, the title's vertex shader as
     // the evaluation stage (`crate::tessellation`)
-    let stages: Vec<vk::PipelineShaderStageCreateInfo> = match tessellation {
-        Some(fixed) => vec![
-            stage(vk::ShaderStageFlags::VERTEX, fixed.vertex),
-            stage(vk::ShaderStageFlags::TESSELLATION_CONTROL, fixed.control),
-            stage(vk::ShaderStageFlags::TESSELLATION_EVALUATION, vertex),
-            pixel_stage,
-        ],
-        None => vec![stage(vk::ShaderStageFlags::VERTEX, vertex), pixel_stage],
+    let (stage_buf, stage_count) = match tessellation {
+        Some(fixed) => (
+            [
+                stage(vk::ShaderStageFlags::VERTEX, fixed.vertex),
+                stage(vk::ShaderStageFlags::TESSELLATION_CONTROL, fixed.control),
+                stage(vk::ShaderStageFlags::TESSELLATION_EVALUATION, vertex),
+                pixel_stage,
+            ],
+            4,
+        ),
+        None => (
+            [
+                stage(vk::ShaderStageFlags::VERTEX, vertex),
+                pixel_stage,
+                vk::PipelineShaderStageCreateInfo::default(),
+                vk::PipelineShaderStageCreateInfo::default(),
+            ],
+            2,
+        ),
     };
+    let stages = &stage_buf[..stage_count];
     let tessellation_state = vk::PipelineTessellationStateCreateInfo::default()
         .patch_control_points(crate::tessellation::CONTROL_POINTS);
     let formats = color_formats(&key, eds3.color_slots(key.targets));
@@ -199,6 +211,12 @@ pub(super) fn build_pipeline_from(
     } else {
         vk::PipelineCreateFlags::empty()
     };
+    let statistics = EXECUTABLE_STATISTICS.get();
+    let flags = if statistics.is_some() {
+        flags | vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR
+    } else {
+        flags
+    };
     let info = vk::GraphicsPipelineCreateInfo::default()
         .flags(flags | extra)
         .base_pipeline_handle(base)
@@ -221,7 +239,61 @@ pub(super) fn build_pipeline_from(
     };
     // SAFETY: a pipeline from validated modules and our layout; the cache synchronizes
     // itself (no EXTERNALLY_SYNCHRONIZED flag)
-    unsafe { crate::pipeline_pool::create_graphics_pipeline(device, cache, info) }
+    let made = unsafe { crate::pipeline_pool::create_graphics_pipeline(device, cache, info) };
+    if let (Some(loader), Ok(pipeline)) = (statistics, &made) {
+        log_executables(loader, *pipeline, &key);
+    }
+    made
+}
+
+/// Measuring (env FREY_EXECUTABLE_STATISTICS=1): the driver's executables of every whole
+/// pipeline (its programs: vertex, pixel and any it adds, such as a binning pass) with their
+/// statistics, to see what the driver compiles for one pipeline. Set once by the renderer.
+pub(crate) static EXECUTABLE_STATISTICS: std::sync::OnceLock<
+    ash::khr::pipeline_executable_properties::Device,
+> = std::sync::OnceLock::new();
+
+fn log_executables(
+    loader: &ash::khr::pipeline_executable_properties::Device,
+    pipeline: vk::Pipeline,
+    key: &PipelineKey,
+) {
+    // SAFETY: the pipeline was just made with CAPTURE_STATISTICS and is not destroyed
+    let properties = unsafe {
+        loader
+            .get_pipeline_executable_properties(&vk::PipelineInfoKHR::default().pipeline(pipeline))
+    }
+    .unwrap_or_default();
+    let mut line = format!(
+        "pipeline executables {:016x}/{:016x}: {}",
+        key.vertex,
+        key.pixel,
+        properties.len()
+    );
+    for (index, executable) in properties.iter().enumerate() {
+        let info = vk::PipelineExecutableInfoKHR::default()
+            .pipeline(pipeline)
+            .executable_index(index as u32);
+        // SAFETY: as above, `index` below the executable count
+        let statistics =
+            unsafe { loader.get_pipeline_executable_statistics(&info) }.unwrap_or_default();
+        let name = executable
+            .name_as_c_str()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        line.push_str(&format!(" | {name} [{:?}]", executable.stages));
+        for statistic in &statistics {
+            let statistic_name = statistic
+                .name_as_c_str()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            line.push_str(&format!(
+                " {statistic_name}={}",
+                crate::pipeline_library::statistic_value(statistic)
+            ));
+        }
+    }
+    eprintln!("{line}");
 }
 
 /// Measuring (env FREY_PIPELINE_NO_OPT=1): `build_pipeline` asks the driver not to optimize

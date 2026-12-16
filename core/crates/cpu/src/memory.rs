@@ -8,11 +8,30 @@
 
 use std::sync::{atomic::AtomicU64, Arc};
 
+/// Bit in [`FastTables::code_pages`] marking physical pages whose latest contents live on
+/// the GPU (resolve outputs not yet materialized in guest RAM). Loads on the non-fastmem
+/// page-table path take the slow path when this bit is set; fastmem uses `PROT_NONE`.
+pub const PAGE_GPU_READ_BIT: u32 = 4;
+pub const PAGE_GPU_READ: u8 = 1 << PAGE_GPU_READ_BIT;
+
 /// An access the memory refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemoryFault {
     pub address: u32,
     pub write: bool,
+}
+
+/// A single CPU load can fault or wait for a physical page without retiring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadError {
+    Fault(MemoryFault),
+    Pending(u32),
+}
+
+impl From<MemoryFault> for LoadError {
+    fn from(fault: MemoryFault) -> Self {
+        Self::Fault(fault)
+    }
 }
 
 /// Host pointers that generated code accesses guest memory through directly (decision F8):
@@ -32,13 +51,58 @@ pub struct FastTables {
 }
 
 pub trait Memory {
+    /// Restartable instruction loads only. Fetches and multi-register transfers use
+    /// synchronous `read` because they cannot suspend after partially updating state.
+    #[inline]
+    fn load(&mut self, address: u32, bytes: &mut [u8]) -> Result<(), LoadError> {
+        self.read(address, bytes).map_err(Into::into)
+    }
+
+    #[inline(always)]
+    fn load_array<const N: usize>(&mut self, address: u32) -> Result<[u8; N], LoadError>
+    where
+        Self: Sized,
+    {
+        let mut bytes = [0; N];
+        self.load(address, &mut bytes)?;
+        Ok(bytes)
+    }
+
     fn read(&mut self, address: u32, buffer: &mut [u8]) -> Result<(), MemoryFault>;
     fn write(&mut self, address: u32, data: &[u8]) -> Result<(), MemoryFault>;
 
     /// A store of generated code faulted at guest address `address` and was then done by
     /// its slow path; `entered` is when the fault handler was entered
-    /// (`fastmem::monotonic_nanos`). Fastmem memory opens the view the store came through
-    fn store_faulted(&mut self, _address: u32, _entered: u64) {}
+    /// (`fastmem::monotonic_nanos`). Fastmem memory opens the view the store came through and
+    /// returns `true` when that address is now writable directly in fastmem (a transient watch
+    /// fault, not a persistent MMIO/wait/code fault).
+    fn store_faulted(&mut self, _address: u32, _entered: u64) -> bool {
+        false
+    }
+
+    /// A load of generated code faulted at guest address `address` and was then done by its slow
+    /// path. Returns `true` when `address` is now readable directly in fastmem (e.g. a
+    /// `PAGE_GPU_READ` page materialized on demand) and `false` for persistent faults (MMIO).
+    fn load_faulted(&mut self, _address: u32) -> bool {
+        false
+    }
+
+    /// Mapping and device ownership version for direct RAM reads. Equal versions
+    /// before and after a batch certify that all reads used stable mappings.
+    /// None disables batch reads while a mapping or ownership change is in flight.
+    fn direct_ram_epoch(&self) -> Option<u64> {
+        None
+    }
+
+    /// An opt-in, side-effect-free view of plain RAM within one guest page.
+    /// Native atomic loads return the bytes in host order. Never retain across requests.
+    fn direct_ram_words(
+        &self,
+        _address: u32,
+        _count: usize,
+    ) -> Option<&[std::sync::atomic::AtomicU32]> {
+        None
+    }
 
     fn read_u8(&mut self, address: u32) -> Result<u8, MemoryFault> {
         let mut bytes = [0; 1];

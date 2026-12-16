@@ -45,6 +45,17 @@ pub struct Fastmem {
 unsafe impl Send for Fastmem {}
 unsafe impl Sync for Fastmem {}
 
+/// Host page protection applied to fastmem guest views.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protection {
+    /// Neither loads nor stores succeed directly (GPU-resident resolve pages awaiting readback).
+    None,
+    /// Loads succeed directly; stores fault into the slow path (code, watched GPU inputs/waits).
+    Read,
+    /// Both loads and stores succeed directly.
+    ReadWrite,
+}
+
 impl Fastmem {
     /// The physical memory object of `physical_size` bytes and the reservation, when the host
     /// supports fastmem (and it is not turned off).
@@ -167,13 +178,27 @@ impl Fastmem {
 
     /// Write protection of a mapped range.
     pub fn protect(&self, address: u32, bytes: usize, writable: bool) {
+        self.protect_mode(
+            address,
+            bytes,
+            if writable {
+                Protection::ReadWrite
+            } else {
+                Protection::Read
+            },
+        );
+    }
+
+    /// Sets host memory protection (`PROT_NONE`, `PROT_READ`, or `PROT_READ | PROT_WRITE`) on
+    /// a mapped fastmem range.
+    pub fn protect_mode(&self, address: u32, bytes: usize, mode: Protection) {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         // SAFETY: inside our reservation
         unsafe {
-            let protection = if writable {
-                libc::PROT_READ | libc::PROT_WRITE
-            } else {
-                libc::PROT_READ
+            let protection = match mode {
+                Protection::None => libc::PROT_NONE,
+                Protection::Read => libc::PROT_READ,
+                Protection::ReadWrite => libc::PROT_READ | libc::PROT_WRITE,
             };
             libc::mprotect(
                 self.base.add(address as usize).cast::<c_void>(),
@@ -182,7 +207,7 @@ impl Fastmem {
             );
         }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let _ = (address, bytes, writable);
+        let _ = (address, bytes, mode);
     }
 }
 
@@ -379,9 +404,12 @@ impl FaultSites {
         }
     }
 
-    /// The slow path of the access at host address `pc` (the signal handler: counts the fault).
-    pub fn resume(&self, pc: usize) -> Option<usize> {
-        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    /// Looks up the slow-path resume address and opaque site entry for a fault at host `pc`.
+    /// Does NOT increment the hot-fault counter: transient faults (watched RAM pages opened back
+    /// to RW or GPU-read pages materialized) must not permanently degrade the access into a slow
+    /// path. Callers invoke `record_persistent_fault` only when the access remains faulting.
+    pub fn resume(&self, pc: usize) -> Option<(usize, usize)> {
+        use std::sync::atomic::Ordering::Acquire;
         let (part, list) = self.list_of(pc)?;
         let len = list.len.load(Acquire);
         if len == 0 {
@@ -397,24 +425,38 @@ impl FaultSites {
             } else if access > pc {
                 high = mid;
             } else {
-                let counter = list.fault_counter_at(mid);
-                if counter.fetch_add(1, Relaxed) + 1 == HOT_FAULTS {
-                    let slot = self.pending_head.fetch_add(1, Relaxed) % PENDING;
-                    let entry = (part << PENDING_LIST_SHIFT) | mid;
-                    if self.pending[slot]
-                        .compare_exchange(PENDING_EMPTY, entry, Release, Relaxed)
-                        .is_ok()
-                    {
-                        self.pending_any.store(true, Release);
-                    } else {
-                        // Full: counted again from the start, listed by a later fault
-                        counter.store(0, Relaxed);
-                    }
-                }
-                return Some(resume);
+                return Some((resume, (part << PENDING_LIST_SHIFT) | mid));
             }
         }
         None
+    }
+
+    /// Counts a persistent fault (e.g. MMIO, GPU wait, unmapped or code page that stays protected
+    /// after the slow path finishes) against `entry`, queueing it for direct slow-path patching
+    /// once it reaches `HOT_FAULTS`.
+    pub fn record_persistent_fault(&self, entry: usize) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        let part = entry >> PENDING_LIST_SHIFT;
+        let mid = entry & ((1 << PENDING_LIST_SHIFT) - 1);
+        let Some(list) = self.lists.get(part) else {
+            return;
+        };
+        if mid >= list.len.load(Acquire) {
+            return;
+        }
+        let counter = list.fault_counter_at(mid);
+        if counter.fetch_add(1, Relaxed) + 1 == HOT_FAULTS {
+            let slot = self.pending_head.fetch_add(1, Relaxed) % PENDING;
+            if self.pending[slot]
+                .compare_exchange(PENDING_EMPTY, entry, Release, Relaxed)
+                .is_ok()
+            {
+                self.pending_any.store(true, Release);
+            } else {
+                // Full: counted again from the start, listed by a later fault
+                counter.store(0, Relaxed);
+            }
+        }
     }
 
     /// The accesses that became hot since the last call: (access, slow path) host addresses.
@@ -464,10 +506,20 @@ thread_local! {
     static ACTIVE_SITES: std::cell::Cell<*const FaultSites> = const { std::cell::Cell::new(std::ptr::null()) };
 }
 
+/// Details of a fastmem fault routed to its slow path on this thread.
+#[derive(Clone, Copy)]
+pub struct FaultInfo {
+    /// Timestamp (`monotonic_nanos`) when the signal handler was entered.
+    pub entered: u64,
+    /// Faulting guest address.
+    pub guest: u32,
+    /// Opaque site entry returned by `FaultSites::resume` for `record_persistent_fault`.
+    pub site: usize,
+}
+
 thread_local! {
-    /// This thread's last fault sent to a slow path, until taken: when the handler was
-    /// entered (`monotonic_nanos`) and the guest address (`take_last_fault`)
-    static LAST_FAULT: std::cell::Cell<Option<(u64, u32)>> = const { std::cell::Cell::new(None) };
+    /// This thread's last fault sent to a slow path, until taken (`take_last_fault`).
+    static LAST_FAULT: std::cell::Cell<Option<FaultInfo>> = const { std::cell::Cell::new(None) };
 }
 
 /// The monotonic clock the handler stamps faults with, in nanoseconds
@@ -483,10 +535,18 @@ pub fn monotonic_nanos() -> u64 {
     0
 }
 
-/// This thread's last fault sent to a slow path, once: (handler entry in `monotonic_nanos`,
-/// guest address). A store's slow path takes it to open the view the store came through
-pub fn take_last_fault() -> Option<(u64, u32)> {
+/// This thread's last fault sent to a slow path, once.
+pub fn take_last_fault() -> Option<FaultInfo> {
     LAST_FAULT.with(|last| last.take())
+}
+
+/// Records a persistent fault against the currently active `FaultSites` on this thread.
+pub fn record_persistent_fault(site: usize) {
+    let sites = ACTIVE_SITES.with(|active| active.get());
+    if !sites.is_null() {
+        // SAFETY: `ACTIVE_SITES` points to the live `FaultSites` for this thread's active JIT run.
+        unsafe { (*sites).record_persistent_fault(site) };
+    }
 }
 
 /// The fault sites the signal handler consults on this thread (the JIT sets them as it runs).
@@ -529,14 +589,20 @@ extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *mut c_v
             let pc = context.uc_mcontext.pc as usize;
             let sites = ACTIVE_SITES.with(|active| active.get());
             if !sites.is_null() {
-                if let Some(resume) = (*sites).resume(pc) {
+                if let Some((resume, site)) = (*sites).resume(pc) {
                     context.uc_mcontext.pc = resume as u64;
                     FAULTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let guest = (context.uc_mcontext.fault_address as usize)
                         .wrapping_sub(BASE.load(std::sync::atomic::Ordering::Relaxed));
                     FAULTS_BY_REGION[(guest >> 28) & 15]
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    LAST_FAULT.with(|last| last.set(Some((entered, guest as u32))));
+                    LAST_FAULT.with(|last| {
+                        last.set(Some(FaultInfo {
+                            entered,
+                            guest: guest as u32,
+                            site,
+                        }))
+                    });
                     return;
                 }
             }

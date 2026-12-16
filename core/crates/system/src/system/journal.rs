@@ -33,8 +33,10 @@ fn printed_events() -> usize {
         Err(_) => PRINTED_EVENTS,
     }
 }
-/// Registers whose pointed-at memory is printed after a fault
-const POINTER_REGISTERS: [usize; 6] = [3, 4, 5, 29, 30, 31];
+/// Registers whose pointed-at memory is printed after a fault, each address once: all but the
+/// stack pointer and the fixed ones. The slot a wrong function pointer came from was in r11
+/// alone (Shadow of Mordor's command ring) while only six registers were printed
+const POINTER_REGISTERS: std::ops::RangeInclusive<usize> = 3..=31;
 /// Bytes printed at each such pointer
 const POINTED_BYTES: u32 = 64;
 
@@ -73,15 +75,18 @@ struct Entry {
 /// One worker's ring
 pub(super) struct Ring {
     worker: usize,
+    capacity: usize,
     entries: Vec<Entry>,
     next: usize,
 }
 
 impl Ring {
     pub(super) fn new(worker: usize) -> Self {
+        let capacity = ring_events().max(1);
         Self {
             worker,
-            entries: Vec::with_capacity(ring_events()),
+            capacity,
+            entries: Vec::with_capacity(capacity),
             next: 0,
         }
     }
@@ -97,12 +102,15 @@ impl Ring {
             worker: self.worker,
             event,
         };
-        if self.entries.len() < ring_events() {
+        if self.entries.len() < self.capacity {
             self.entries.push(entry);
         } else {
             self.entries[self.next] = entry;
         }
-        self.next = (self.next + 1) % ring_events();
+        self.next += 1;
+        if self.next == self.capacity {
+            self.next = 0;
+        }
     }
 }
 
@@ -236,8 +244,13 @@ impl System {
             .map(|n| format!("r{n}={:08X}", gpr[n] as u32))
             .collect();
         eprintln!("journal: thread {id} registers: {}", registers.join(" "));
+        let mut printed = Vec::new();
         for register in POINTER_REGISTERS {
             let address = gpr[register] as u32;
+            if printed.contains(&address) || self.memory.read_u32(address).is_err() {
+                continue;
+            }
+            printed.push(address);
             let words: Vec<String> = (0..POINTED_BYTES / 4)
                 .map(|word| {
                     self.memory

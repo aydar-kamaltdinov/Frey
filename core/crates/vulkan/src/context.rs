@@ -675,6 +675,7 @@ impl Context {
         depth: u32,
         format: vk::Format,
         usage: vk::ImageUsageFlags,
+        components: vk::ComponentMapping,
     ) -> Result<Image, vk::Result> {
         // SAFETY: object creation with valid infos; the memory is bound once
         unsafe {
@@ -701,6 +702,7 @@ impl Context {
                     .image(image)
                     .view_type(vk::ImageViewType::TYPE_3D)
                     .format(format)
+                    .components(components)
                     .subresource_range(range(vk::ImageAspectFlags::COLOR)),
                 None,
             )?;
@@ -798,7 +800,9 @@ impl Context {
         // Bytes a texel: reading every format as 4 left half of a 16:16:16:16 float image out
         // (Fable II's scene dumps read as black where the ground was)
         let texel = match image.format {
-            vk::Format::R16G16B16A16_SFLOAT | vk::Format::R32G32_SFLOAT => 8,
+            vk::Format::R16G16B16A16_SFLOAT
+            | vk::Format::R16G16B16A16_SNORM
+            | vk::Format::R32G32_SFLOAT => 8,
             vk::Format::R32G32B32A32_SFLOAT => 16,
             vk::Format::R8_UNORM => 1,
             vk::Format::R16_SFLOAT | vk::Format::R16_UNORM | vk::Format::R8G8_UNORM => 2,

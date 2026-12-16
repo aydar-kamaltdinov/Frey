@@ -8,16 +8,16 @@
 //! Each worker has its own JIT and memory view (`GuestMemory::view`). Guest code runs without
 //! any lock; the kernel (calls, scheduling, timers, graphics interrupts) is the `System` behind
 //! one lock (a "big kernel lock"), taken to pick a thread, for each kernel call and to give
-//! the thread back. A thread with an affinity runs on its processor's worker, one without on
-//! any (`GuestThread::runs_on`).
+//! the thread back. A guest thread runs on its processor's worker, defaulting to processor
+//! zero without affinity (`GuestThread::processor`).
 //!
 //! Invariants: a thread's registers are out on at most one worker (`GuestThread::running`);
 //! they go back to the scheduler under the lock before another worker may pick it.
 //!
 //! On with env `FREY_PARALLEL=1` and the GPU on its own thread (`gpu_thread`).
 
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use frey_cpu::interpreter::Exit;
@@ -30,7 +30,7 @@ use super::{
     AfterCall, Stop, System, DEBUG_PRINT_TRAP, IDLE_TURN_INSTRUCTIONS, QUANTUM, SPIN_BACKOFF_TICKS,
     TICKS_PER_MICROSECOND, WAKE_CHECK_TURNS, YIELD_HINT_COST,
 };
-use crate::kernel::scheduler::{WakeHold, WAKE_HOLD_TICKS};
+use crate::kernel::scheduler::{ThreadStatus, WakeHold, WAKE_HOLD_TICKS};
 use crate::memory::GuestMemory;
 
 mod guest_profile;
@@ -52,6 +52,10 @@ const WORKER_QUANTUM: u64 = 16 * QUANTUM;
 /// Longest an idle worker sleeps before looking again (wake-ups also come from timeouts and
 /// devices that do not notify)
 const IDLE_WAIT: Duration = Duration::from_millis(1);
+/// Instructions a thread runs between looks for a preemption while a thread of a higher
+/// priority shares its processor (`Scheduler::outranked`): ~22 µs at ~900M inst/s, cutting
+/// JIT re-entries in half while still preempting well within a millisecond.
+const PREEMPTION_SLICE: u64 = 2 * QUANTUM;
 /// How often (FILETIME ticks, 100 µs) workers service graphics interrupts and check waits
 /// when nothing readied a thread
 const HOUSEKEEPING_TICKS: u64 = 100 * TICKS_PER_MICROSECOND;
@@ -103,19 +107,6 @@ pub struct WorkerTime {
 /// read several times a kernel call)
 fn now() -> u64 {
     frey_cpu::jit::trace::now_nanos()
-}
-
-/// CPU time of the calling host thread, in nanoseconds (0 when the host cannot tell)
-fn thread_cpu_nanos() -> u64 {
-    let mut time = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: writes only `time`
-    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) } != 0 {
-        return 0;
-    }
-    time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
 }
 
 impl WorkerTime {
@@ -173,7 +164,7 @@ struct Run<'s, 'a> {
     shared: &'s Mutex<Locked<'a>>,
     time: &'s WorkerTime,
     fast: &'s FastCalls,
-    wake: &'s Wake,
+    wake: &'s Arc<Wake>,
     steps: &'s AtomicU64,
     max_steps: u64,
     /// Longest this run of the workers lasts
@@ -211,14 +202,13 @@ impl<'s, 'a> Run<'s, 'a> {
         }
     }
 
-    fn over(&self) -> bool {
+    fn over_at(&self, at: u64) -> bool {
         self.steps.load(Ordering::Relaxed) >= self.max_steps
-            || now().saturating_sub(self.started) >= self.limit.as_nanos() as u64
+            || at.saturating_sub(self.started) >= self.limit.as_nanos() as u64
     }
 
-    /// When the run was first found over (now, if this is the first look that finds it so)
-    fn over_since(&self) -> u64 {
-        let at = now();
+    /// When the run was first found over (at, if this is the first look that finds it so)
+    fn over_since(&self, at: u64) -> u64 {
         match self
             .over_at
             .compare_exchange(0, at, Ordering::Relaxed, Ordering::Relaxed)
@@ -235,8 +225,17 @@ const LOCK_JOURNAL_NANOS: u64 = 5_000_000;
 const WORKER_JOURNAL_NANOS: u64 = 20_000_000;
 
 thread_local! {
+    // The pick time includes backoff. Use the actual start for an in-progress quantum.
+    static RUN_BEGAN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// This thread's worker number (none on other threads)
     static WORKER_NUMBER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Elapsed host time of the caller's quantum, not yet in System::thread_time.
+pub(super) fn current_quantum_nanos() -> Option<u64> {
+    WORKER_ID
+        .get()
+        .map(|_| now().saturating_sub(RUN_BEGAN.get()))
 }
 
 struct WorkerId;
@@ -265,6 +264,27 @@ static CALL_SITE: [std::sync::atomic::AtomicU32; WORKERS] =
 /// that (`another_quantum_before`)
 static QUANTUM_BEGAN: [AtomicU64; WORKERS] = [const { AtomicU64::new(0) }; WORKERS];
 
+/// A thread of a higher priority is ready for the worker's processor: its quantum ends at the
+/// next look (`run_quantum`). Set and cleared under the kernel's lock
+static PREEMPT: [std::sync::atomic::AtomicBool; WORKERS] =
+    [const { std::sync::atomic::AtomicBool::new(false) }; WORKERS];
+/// Quanta ended by a preemption (report)
+static PREEMPTIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Quanta of this process ended early for a thread of a higher priority
+pub fn preemptions() -> u64 {
+    PREEMPTIONS.load(Ordering::Relaxed)
+}
+
+/// What a settling of waits asks of the workers (`System::ready_workers`)
+#[derive(Clone, Copy, Default)]
+struct Readied {
+    /// Bit n: worker n has a thread to run that is on no worker
+    wake: u32,
+    /// Bit n: worker n runs a thread of a lower priority than one now ready for it
+    preempt: u32,
+}
+
 /// The KTHREAD the calling host thread runs as a worker (0: not a worker, or between threads)
 pub(crate) fn current_kthread() -> u32 {
     WORKER_ID
@@ -288,9 +308,13 @@ const DOING_NAMES: [&str; 6] = [
 /// `DOING_NAMES` index of guest code running
 const RUNNING_GUEST_CODE: u8 = 4;
 
-fn doing(worker: usize, what: u8) {
+fn doing_at(worker: usize, what: u8, at: u64) {
     WORKER_DOING[worker].store(what, Ordering::Relaxed);
-    WORKER_SINCE[worker].store(now(), Ordering::Relaxed);
+    WORKER_SINCE[worker].store(at, Ordering::Relaxed);
+}
+
+fn doing(worker: usize, what: u8) {
+    doing_at(worker, what, now());
 }
 
 /// The other workers' states, for a journal line
@@ -346,7 +370,7 @@ impl Drop for Held<'_, '_> {
                 held as f64 / 1e6
             )
         });
-        WorkerTime::add(&self.time.locked, self.since);
+        self.time.locked.fetch_add(held, Ordering::Relaxed);
     }
 }
 
@@ -371,16 +395,19 @@ enum SleepKind {
 #[derive(Default)]
 pub(super) struct Wake {
     workers: [WorkerWake; WORKERS],
+    /// Incremented by events that may unblock spinning threads (`notify_backoff`): wakes only
+    /// workers currently sleeping in `SleepKind::Backoff` without locking any mutex when none are.
+    backoff_seq: AtomicU64,
+    /// Bit `worker` is set while that worker is sleeping in `SleepKind::Backoff` (Dekker SeqCst).
+    backoff_sleepers: AtomicU8,
 }
 
 #[derive(Default)]
 struct WorkerWake {
     /// Incremented by events that may ready a parked thread (`notify*`)
     wake_seq: AtomicU64,
-    /// Incremented by GPU ring progress (`notify_backoff`): wakes only spinning/backoff threads
-    backoff_seq: AtomicU64,
-    /// Current sleep state; updates to `wake_seq`/`backoff_seq` serialize under this mutex so
-    /// an event arriving between `seen` and `wait_after` is never missed
+    /// Current sleep state; updates to `wake_seq` serialize under this mutex so an event
+    /// arriving between `seen` and `wait_after` is never missed
     sleeping: Mutex<SleepKind>,
     changed: Condvar,
 }
@@ -408,17 +435,6 @@ impl WorkerWake {
     fn notify(&self) {
         let _ = self.notify_checking_idle();
     }
-
-    /// GPU ring progress without an interrupt: wakes only a worker waiting out spin backoff,
-    /// leaving genuinely idle processors asleep instead of hammering the kernel lock.
-    /// (The count goes up under the lock, as in `notify_checking_idle`)
-    fn notify_backoff(&self) {
-        let sleeping = self.sleeping();
-        self.backoff_seq.fetch_add(1, Ordering::Release);
-        if *sleeping == SleepKind::Backoff {
-            self.changed.notify_all();
-        }
-    }
 }
 
 impl Wake {
@@ -427,9 +443,22 @@ impl Wake {
         self.workers.iter().for_each(WorkerWake::notify);
     }
 
-    /// GPU ring progress without an interrupt: wakes only workers in spin backoff.
+    /// GPU ring progress or finished work without an interrupt: wakes only workers in spin
+    /// backoff. Fast-paths with zero mutex acquisitions when no worker is in `SleepKind::Backoff`.
     pub(super) fn notify_backoff(&self) {
-        self.workers.iter().for_each(WorkerWake::notify_backoff);
+        self.backoff_seq.fetch_add(1, Ordering::SeqCst);
+        let sleepers = self.backoff_sleepers.load(Ordering::SeqCst);
+        if sleepers == 0 {
+            return;
+        }
+        for (worker, wake) in self.workers.iter().enumerate() {
+            if sleepers & (1 << worker) != 0 {
+                let sleeping = wake.sleeping();
+                if *sleeping == SleepKind::Backoff {
+                    wake.changed.notify_all();
+                }
+            }
+        }
     }
 
     /// GPU interrupt raised: wakes any workers in spin backoff plus `preferred` (the graphics
@@ -450,10 +479,14 @@ impl Wake {
         }
     }
 
-    /// Wakes the workers of `mask` (bit n: worker n) but `except`
-    fn notify_workers(&self, mask: u32, except: usize) {
+    /// Wakes the workers with a thread to run but `except` (the caller looks itself), and
+    /// asks those running a thread of a lower priority to end its quantum
+    fn notify_workers(&self, readied: Readied, except: usize) {
         for (worker, wake) in self.workers.iter().enumerate() {
-            if worker != except && mask & (1 << worker) != 0 {
+            if readied.preempt & (1 << worker) != 0 {
+                PREEMPT[worker].store(true, Ordering::Relaxed);
+            }
+            if worker != except && readied.wake & (1 << worker) != 0 {
                 wake.notify();
             }
         }
@@ -464,7 +497,7 @@ impl Wake {
         let wake = &self.workers[worker];
         (
             wake.wake_seq.load(Ordering::Acquire),
-            wake.backoff_seq.load(Ordering::Acquire),
+            self.backoff_seq.load(Ordering::Acquire),
         )
     }
 
@@ -473,17 +506,23 @@ impl Wake {
         let mut sleeping = wake.sleeping();
         let unchanged = || {
             wake.wake_seq.load(Ordering::Acquire) == seen.0
-                && (kind != SleepKind::Backoff
-                    || wake.backoff_seq.load(Ordering::Acquire) == seen.1)
+                && (kind != SleepKind::Backoff || self.backoff_seq.load(Ordering::SeqCst) == seen.1)
         };
         if !unchanged() {
             return;
         }
         *sleeping = kind;
+        let bit = 1u8 << worker;
+        if kind == SleepKind::Backoff {
+            self.backoff_sleepers.fetch_or(bit, Ordering::SeqCst);
+        }
         let (mut sleeping, _) = wake
             .changed
             .wait_timeout_while(sleeping, timeout, |_| unchanged())
             .unwrap_or_else(|poison| poison.into_inner());
+        if kind == SleepKind::Backoff {
+            self.backoff_sleepers.fetch_and(!bit, Ordering::Relaxed);
+        }
         *sleeping = SleepKind::Awake;
     }
 }
@@ -493,11 +532,16 @@ enum Pick {
     Stop,
     /// Nothing to run: sleep at most this long
     Idle(Duration),
-    /// Run thread `index` (its registers taken out); first wait this long when it spins
+    /// Run thread `index` (its boxed registers swapped into the worker's slot); first wait this
+    /// long when it spins, and probe with a base `QUANTUM` while in backoff
     Thread {
         index: usize,
-        state: ThreadState,
+        kthread: u32,
         delay: Duration,
+        /// It runs in slices that look for a preemption (`PREEMPTION_SLICE`)
+        sliced: bool,
+        /// Currently in spin-backoff: wakeups probe with `QUANTUM` until work resumes
+        probing: bool,
     },
 }
 
@@ -505,14 +549,12 @@ enum Pick {
 struct Quantum {
     /// Host time it took
     nanos: u64,
-    /// Of it, CPU time of the worker's host thread: the rest it waited for a core (the OS ran
-    /// other threads there) or slept in the kernel
-    cpu_nanos: u64,
     /// What its generated code left the fast paths for (compiles, interpreter, slow accesses)
     slow: frey_cpu::jit::SlowWork,
-    state: ThreadState,
     /// The thread's retired instruction count when the quantum began
     before: u64,
+    /// Initial instruction budget of this quantum (`QUANTUM` when probing, else `WORKER_QUANTUM`)
+    budget: u64,
     /// Instructions counted against the budget
     steps: u64,
     /// Ended by a yield or a call that ends the quantum
@@ -520,11 +562,17 @@ struct Quantum {
     /// Ended polling a module: runs again at the display's next refresh
     poll_wait: bool,
     stop: Option<Stop>,
+    /// Set by the GPU when the instruction at the current PC may be retried.
+    pending_load: Option<Arc<AtomicBool>>,
 }
 
 /// What an exit means for the quantum
 enum AfterExit {
     Continue,
+    /// A woken thread waits on `WakeHold`: cap the waker's remaining budget to one base
+    /// `QUANTUM` so it finishes its post-signal instructions without holding the woken thread
+    /// for a full `WORKER_QUANTUM`.
+    WakeHold,
     End,
     /// End: the thread waits or exited (never goes on, whatever its IRQL)
     Blocked,
@@ -563,7 +611,7 @@ impl System {
     /// `run`); the current time
     /// Waits satisfied since the last look (timers, sign-in, signalled objects) make their
     /// threads ready; the workers that now have a thread to run (`ready_workers`)
-    fn settle_waits(&mut self, now: u64) -> Result<u32, Stop> {
+    fn settle_waits(&mut self, now: u64) -> Result<Readied, Stop> {
         self.settle_waits_after(now, None, crate::kernel::scheduler::WakeCheck::Scheduler)
     }
 
@@ -574,41 +622,42 @@ impl System {
         now: u64,
         waker: Option<usize>,
         check: crate::kernel::scheduler::WakeCheck,
-    ) -> Result<u32, Stop> {
+    ) -> Result<Readied, Stop> {
         let hold = waker.map(|waker| WakeHold {
             waker,
             quanta: self.kernel.scheduler.threads[waker].quanta,
             until: now + WAKE_HOLD_TICKS,
         });
+        let targeted_signal = matches!(
+            check,
+            crate::kernel::scheduler::WakeCheck::GuestCall { event: Some(_), .. }
+        );
+        if !targeted_signal {
+            self.kernel
+                .timers
+                .fire(&mut self.memory, now)
+                .map_err(fault_stop)?;
+            self.kernel
+                .service_signin(&mut self.memory)
+                .map_err(fault_stop)?;
+        }
         self.kernel
-            .timers
-            .fire(&mut self.memory, now)
-            .and_then(|()| self.kernel.service_signin(&mut self.memory))
-            .and_then(|()| {
-                self.kernel
-                    .scheduler
-                    .wake_held(&mut self.memory, now, hold, check)
-            })
+            .scheduler
+            .wake_held(&mut self.memory, now, hold, check)
             .map_err(fault_stop)?;
         Ok(self.ready_workers(now))
     }
 
-    /// Bit n: worker n has a thread that can run and is on no worker now. Every way a thread
-    /// becomes ready shows here (waits, new and resumed threads), whatever made it so
-    fn ready_workers(&self, now: u64) -> u32 {
-        let scheduler = &self.kernel.scheduler;
-        (0..scheduler.threads.len())
-            .filter(|&index| {
-                let thread = &scheduler.threads[index];
-                thread.runnable() && !thread.running && !scheduler.held(index, now)
-            })
-            .fold(0, |mask, index| {
-                mask | 1 << (scheduler.threads[index].processor() as usize % WORKERS)
-            })
+    /// The workers that have a thread that can run and is on no worker now, and those of them
+    /// that run a thread of a lower priority. Every way a thread becomes ready shows here
+    /// (waits, new and resumed threads), whatever made it so
+    fn ready_workers(&self, now: u64) -> Readied {
+        let (wake, preempt) = self.kernel.scheduler.worker_masks::<WORKERS>(now);
+        Readied { wake, preempt }
     }
 
     /// The current time, and the workers to wake when waits were settled
-    fn housekeeping(&mut self) -> Result<(u64, u32), Stop> {
+    fn housekeeping(&mut self) -> Result<(u64, Readied), Stop> {
         self.kernel.clock.refresh();
         let now = self.kernel.clock.system_time();
         if self.housekeeping_seen != 0 && now - self.housekeeping_seen > self.housekeeping_gap.0 {
@@ -642,7 +691,7 @@ impl System {
             && !due
             && now < self.last_housekeeping + HOUSEKEEPING_TICKS
         {
-            return Ok((now, 0));
+            return Ok((now, Readied::default()));
         }
         self.last_housekeeping = now;
         if let Some(controls) = &self.controls {
@@ -651,7 +700,7 @@ impl System {
         }
         self.service_graphics(now).map_err(fault_stop)?;
         self.turns += 1;
-        let mut ready = 0;
+        let mut ready = Readied::default();
         if std::mem::take(&mut self.wake_pending) || due || self.turns % WAKE_CHECK_TURNS == 0 {
             ready = self.settle_waits(now)?;
         }
@@ -712,18 +761,22 @@ fn run_worker(
         .then(|| guest_profile::register(worker))
         .flatten();
     let mut cursor = 0;
+    // Worker-local boxed ThreadState swapped in O(1) with `thread.state` at pick/finish.
+    let mut state = Box::new(ThreadState::default());
     run.fast.reset_counts(counts);
     // The lock kept from giving a thread back to the next pick: one round trip a quantum
     let mut held = None;
     loop {
         let seen = run.wake.seen(worker);
-        match pick(run, held.take(), worker, &mut cursor) {
+        match pick(run, held.take(), worker, &mut cursor, &mut state) {
             Pick::Stop => return,
             Pick::Idle(wait) => idle(run, worker, seen, wait, SleepKind::Idle),
             Pick::Thread {
                 index,
-                state,
+                kthread,
                 delay,
+                sliced,
+                probing,
             } => {
                 idle(run, worker, seen, delay, SleepKind::Backoff);
                 // Debugging (env FREY_PARALLEL_SERIAL=1): one quantum at a time (the workers'
@@ -752,7 +805,10 @@ fn run_worker(
                 if let Some(sampler) = &sampler {
                     sampler.quantum_began();
                 }
-                let quantum = run_quantum(run, worker, cpu, &mut view, ring, counts, index, state);
+                let quantum = run_quantum(
+                    run, worker, cpu, &mut view, ring, counts, index, kthread, &mut state, sliced,
+                    probing,
+                );
                 let stacks = sampler.as_ref().and_then(|sampler| sampler.quantum_ended());
                 for record in frey_cpu::jit::trace::take_traces() {
                     ring.record_at(
@@ -780,11 +836,10 @@ fn run_worker(
                 }
                 journal(quantum.nanos, WORKER_JOURNAL_NANOS, || {
                     format!(
-                        "worker {worker} ran guest thread index {index} {:.1} ms, its host thread on a core {:.1} ms ({} instructions, ended at {:08X}, spin lock {}; compiled {} blocks in {:.1} ms, interpreted {}, slow reads {}, slow writes {}); others now: {}",
+                        "worker {worker} ran guest thread index {index} {:.1} ms ({} instructions, ended at {:08X}, spin lock {}; compiled {} blocks in {:.1} ms, interpreted {}, slow reads {}, slow writes {}); others now: {}",
                         quantum.nanos as f64 / 1e6,
-                        quantum.cpu_nanos as f64 / 1e6,
                         quantum.steps,
-                        quantum.state.pc,
+                        state.pc,
                         crate::system::fast_calls::last_contended_spin_lock(),
                         quantum.slow.compiles,
                         quantum.slow.compile_nanos as f64 / 1e6,
@@ -796,10 +851,10 @@ fn run_worker(
                 });
                 ring.record(Event::GiveBack {
                     thread: index,
-                    pc: quantum.state.pc,
+                    pc: state.pc,
                     steps: quantum.steps,
                 });
-                held = Some(finish(run, index, quantum));
+                held = Some(finish(run, index, &mut state, quantum));
             }
         }
     }
@@ -847,14 +902,16 @@ fn pick<'s, 'a>(
     held: Option<Held<'s, 'a>>,
     worker: usize,
     cursor: &mut usize,
+    state: &mut Box<ThreadState>,
 ) -> Pick {
     let mut guard = held.unwrap_or_else(|| run.lock());
-    doing(worker, 2);
     let began = now();
-    let pick = pick_locked(run, &mut guard, worker, cursor);
-    let held = now().saturating_sub(began);
+    doing_at(worker, 2, began);
+    let pick = pick_locked(run, &mut guard, worker, cursor, state, began);
+    let ended = now();
+    let held = ended.saturating_sub(began);
     run.time.locked_picks.fetch_add(held, Ordering::Relaxed);
-    note_hold(guard.system, 0, held, run.started);
+    note_hold(guard.system, 0, held, ended);
     let counter = if matches!(pick, Pick::Thread { .. }) {
         &run.time.picks
     } else {
@@ -866,7 +923,7 @@ fn pick<'s, 'a>(
 
 /// Records a hold of the workers' lock (`System::longest_hold`, `System::long_holds`): `site`
 /// the call site, 0 for a pick
-fn note_hold(system: &mut System, site: u32, nanos: u64, _run_started: u64) {
+fn note_hold(system: &mut System, site: u32, nanos: u64, ended: u64) {
     // The freeze journal: holds of 5 ms and more stop every other worker's kernel calls
     if nanos >= 5_000_000 {
         let end = frey_gpu::freeze_journal::seconds();
@@ -875,7 +932,7 @@ fn note_hold(system: &mut System, site: u32, nanos: u64, _run_started: u64) {
             format!("kernel lock held by {name}")
         });
     }
-    let at = now() as f32 / 1e9;
+    let at = ended as f32 / 1e9;
     let longest = system.longest_hold.entry(site).or_default();
     if nanos > longest.0 {
         *longest = (nanos, at);
@@ -902,11 +959,18 @@ fn another_quantum_before(over: u64, worker: usize) -> bool {
     })
 }
 
-fn pick_locked(run: &Run, guard: &mut Held, worker: usize, cursor: &mut usize) -> Pick {
+fn pick_locked(
+    run: &Run,
+    guard: &mut Held,
+    worker: usize,
+    cursor: &mut usize,
+    state: &mut Box<ThreadState>,
+    began: u64,
+) -> Pick {
     if guard.stop.is_some() {
         return Pick::Stop;
     }
-    if run.over() && !another_quantum_before(run.over_since(), worker) {
+    if run.over_at(began) && !another_quantum_before(run.over_since(began), worker) {
         guard.stop = Some(Stop::StepLimit);
         run.wake.notify_all();
         return Pick::Stop;
@@ -930,24 +994,35 @@ fn pick_locked(run: &Run, guard: &mut Held, worker: usize, cursor: &mut usize) -
     else {
         return Pick::Idle(system.idle_wait_for(worker, now));
     };
-    let time_base = system.kernel.clock.time_base();
+    let time_base_anchor = system.kernel.clock.time_base_anchor();
+    // The thread picked is the highest ready one of the processor: nothing preempts it yet
+    PREEMPT[worker].store(false, Ordering::Relaxed);
+    let sliced = system.kernel.scheduler.outranked(index, WORKERS);
     let thread = &mut system.kernel.scheduler.threads[index];
     thread.running = true;
+    if matches!(thread.status, ThreadStatus::PendingLoad(_)) {
+        thread.status = ThreadStatus::Ready;
+    }
     thread.held_for = None;
-    RUNNING_KTHREAD[worker].store(thread.block.kthread, Ordering::Relaxed);
+    let kthread = thread.block.kthread;
+    RUNNING_KTHREAD[worker].store(kthread, Ordering::Relaxed);
     RUNNING_THREAD_ID[worker].store(thread.block.id, Ordering::Relaxed);
-    QUANTUM_BEGAN[worker].store(self::now(), Ordering::Relaxed);
+    QUANTUM_BEGAN[worker].store(began, Ordering::Relaxed);
     // A spinning thread waits out its backoff here (events cut it short): on the console it
-    // would spin on a hardware thread of its own; here it would take the worker's host core
+    // would spin on a hardware thread of its own; here it would take the worker's host core,
+    // and wakeups probe with a base `QUANTUM` rather than burning a full `WORKER_QUANTUM`.
+    let probing = thread.backoff_until > 0;
     let delay =
         Duration::from_micros(thread.backoff_until.saturating_sub(now) / TICKS_PER_MICROSECOND)
             .min(IDLE_WAIT);
-    let mut state = std::mem::take(&mut thread.state);
-    state.time_base = time_base;
+    std::mem::swap(&mut thread.state, state);
+    state.time_base = time_base_anchor;
     Pick::Thread {
         index,
-        state,
+        kthread,
         delay,
+        sliced,
+        probing,
     }
 }
 
@@ -961,10 +1036,13 @@ fn run_quantum(
     ring: &mut Ring,
     counts: &mut [u64],
     index: usize,
-    mut state: ThreadState,
+    kthread: u32,
+    state: &mut ThreadState,
+    sliced: bool,
+    probing: bool,
 ) -> Quantum {
     let began = now();
-    let cpu_began = thread_cpu_nanos();
+    RUN_BEGAN.set(began);
     frey_cpu::jit::take_slow_work();
     // The quantum's time outside the kernel's lock counts as guest code (`ended`)
     let kernel_before = run.time.in_kernel();
@@ -980,14 +1058,23 @@ fn run_quantum(
     let mut steps = 0;
     let mut yielded = false;
     let mut poll_wait = false;
-    let mut budget = WORKER_QUANTUM;
+    let mut pending_load = None;
+    let mut stop = None;
+    let initial_budget = if probing { QUANTUM } else { WORKER_QUANTUM };
+    let mut budget = initial_budget;
+    let slice = if sliced { PREEMPTION_SLICE } else { u64::MAX };
+    // A thread of a higher priority is ready for the processor and this one may be switched
+    // out (not at DPC level: NT switches threads below it only)
+    let preempted = |state: &ThreadState, view: &mut GuestMemory| {
+        PREEMPT[worker].load(Ordering::Relaxed) && !raised_irql(state, view)
+    };
     // A failed spin lock of an earlier quantum says nothing about this one
     crate::system::fast_calls::take_failed_spin_owner();
     loop {
         if steps >= budget {
             // At DPC level no other thread of the processor may run (code guards per-processor
             // data by raising the IRQL alone): the quantum goes on until it is lowered
-            if budget < RAISED_IRQL_LIMIT && raised_irql(&state, view) {
+            if budget < RAISED_IRQL_LIMIT && raised_irql(state, view) {
                 budget += WORKER_QUANTUM;
                 continue;
             }
@@ -997,15 +1084,11 @@ fn run_quantum(
         // guest code and no way back into it through the run loop for each
         let (ran, exit) = if CALLS_AT_SC.with(|on| *on) {
             let mut hook = |state: &mut ThreadState, view: &mut GuestMemory, site: u32| {
-                let after = call_at_sc(run, ring, counts, index, state, view, site);
-                // Back in guest code (a kernel call left the worker "in a kernel call": its
-                // profile samples put the guest code that followed on the call)
-                doing(worker, RUNNING_GUEST_CODE);
-                after
+                call_at_sc(run, ring, counts, index, kthread, state, view, site)
             };
-            cpu.run_with_calls(&mut state, view, budget - steps, Some(&mut hook))
+            cpu.run_with_calls(state, view, (budget - steps).min(slice), Some(&mut hook))
         } else {
-            cpu.run(&mut state, view, budget - steps)
+            cpu.run(state, view, (budget - steps).min(slice))
         };
         steps += ran;
         // Spin-wait hints generated code counted: each costs what a reported one does
@@ -1013,28 +1096,63 @@ fn run_quantum(
         let hints = std::mem::take(&mut state.yield_hints);
         steps += hints * YIELD_HINT_COST;
         let Some(exit) = exit else {
+            // A slice ran out before the budget: the quantum goes on unless it is preempted
+            if steps < budget && (ran > 0 || hints > 0) {
+                if preempted(state, view) {
+                    PREEMPTIONS.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+                continue;
+            }
             // The budget ran out in guest code: at DPC level the quantum goes on (the check
             // above extends the budget), as after a reported hint. Ending it there took the
             // processor from a thread holding a spin lock: another thread of the processor
             // then spun out its whole extension on that lock (GoW: 150–200 ms freezes)
-            if (ran > 0 || hints > 0) && steps < RAISED_IRQL_LIMIT && raised_irql(&state, view) {
+            if (ran > 0 || hints > 0) && steps < RAISED_IRQL_LIMIT && raised_irql(state, view) {
                 continue;
             }
-            if hints > 0 && steps >= WORKER_QUANTUM {
+            if hints > 0 && steps >= initial_budget {
                 yielded = true;
             }
             break;
         };
+        // Keep the load at its original PC, with no retired step or spin penalty.
+        // Other threads on this processor may run only below dispatch level.
+        if let Exit::PendingLoad { page } = exit {
+            let wake = (!raised_irql(state, view)).then(|| {
+                let ready = Arc::new(AtomicBool::new(false));
+                pending_load = Some(ready.clone());
+                let workers = run.wake.clone();
+                move || {
+                    ready.store(true, Ordering::Release);
+                    workers.workers[worker].notify();
+                }
+            });
+            view.await_load(page, wake);
+            if pending_load.is_some() {
+                break;
+            }
+            continue;
+        }
         if !exit.after_instruction() {
             steps += 1;
         }
         match handle_exit(
-            run, worker, view, ring, counts, index, &mut state, exit, &mut steps,
+            run, worker, view, ring, counts, index, kthread, state, exit, &mut steps,
         ) {
+            // Back from a kernel call: a look for a preemption costs nothing here
+            AfterExit::Continue | AfterExit::WakeHold if preempted(state, view) => {
+                PREEMPTIONS.fetch_add(1, Ordering::Relaxed);
+                break;
+            }
             AfterExit::Continue => doing(worker, RUNNING_GUEST_CODE),
+            AfterExit::WakeHold => {
+                budget = budget.min(steps + QUANTUM);
+                doing(worker, RUNNING_GUEST_CODE);
+            }
             // Yields and spin lock retries at DPC level go on too (waits at DPC level do not
             // occur: NT forbids them)
-            AfterExit::End if steps < RAISED_IRQL_LIMIT && raised_irql(&state, view) => {
+            AfterExit::End if steps < RAISED_IRQL_LIMIT && raised_irql(state, view) => {
                 doing(worker, RUNNING_GUEST_CODE)
             }
             AfterExit::End | AfterExit::Blocked => {
@@ -1046,31 +1164,22 @@ fn run_quantum(
                 poll_wait = true;
                 break;
             }
-            AfterExit::Stop(stop) => {
-                return Quantum {
-                    nanos: ended(run),
-                    cpu_nanos: thread_cpu_nanos().saturating_sub(cpu_began),
-                    slow: frey_cpu::jit::take_slow_work(),
-                    state,
-                    before,
-                    steps,
-                    yielded,
-                    poll_wait,
-                    stop: Some(stop),
-                }
+            AfterExit::Stop(reason) => {
+                stop = Some(reason);
+                break;
             }
         }
     }
     Quantum {
         nanos: ended(run),
-        cpu_nanos: thread_cpu_nanos().saturating_sub(cpu_began),
         slow: frey_cpu::jit::take_slow_work(),
-        state,
         before,
+        budget: initial_budget,
         steps,
         yielded,
         poll_wait,
-        stop: None,
+        stop,
+        pending_load,
     }
 }
 
@@ -1096,6 +1205,7 @@ fn note_raised_wait(site: u32, lr: u32) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_exit(
     run: &Run,
     worker: usize,
@@ -1103,6 +1213,7 @@ fn handle_exit(
     ring: &mut Ring,
     counts: &mut [u64],
     index: usize,
+    kthread: u32,
     state: &mut ThreadState,
     exit: Exit,
     steps: &mut u64,
@@ -1137,7 +1248,7 @@ fn handle_exit(
             arguments,
             fast,
         });
-        if let Some(after) = fast_call(run, view, state, counts) {
+        if let Some(after) = fast_call(run, view, kthread, state, counts) {
             return after;
         }
     }
@@ -1175,11 +1286,11 @@ fn handle_exit(
             import_slot.and_then(|slot| match system.imports[slot].import.name {
                 Some("NtReadFile") => Some((
                     slot,
-                    crate::hle::xboxkrnl::files::ReadTarget::Buffer(state.gpr[8] as u32),
+                    crate::hle::xboxkrnl::files::FileBuffer::Buffer(state.gpr[8] as u32),
                 )),
                 Some("NtReadFileScatter") => Some((
                     slot,
-                    crate::hle::xboxkrnl::files::ReadTarget::Segments(state.gpr[8] as u32),
+                    crate::hle::xboxkrnl::files::FileBuffer::Segments(state.gpr[8] as u32),
                 )),
                 _ => None,
             })
@@ -1188,7 +1299,7 @@ fn handle_exit(
         };
     if let Some((slot, target)) = read_target {
         system.imports[slot].calls += 1;
-        if matches!(target, crate::hle::xboxkrnl::files::ReadTarget::Segments(_)) {
+        if matches!(target, crate::hle::xboxkrnl::files::FileBuffer::Segments(_)) {
             system.kernel.note_once(
                 "NtReadFileScatter: 4 KiB per element, the address in its low word (assumed as on Win32)",
             );
@@ -1208,38 +1319,37 @@ fn handle_exit(
         entry.0 += 1;
         entry.1 += held;
         note_hold(system, call_site, held, run.started);
+        let to_stop = |failure: crate::hle::Failure, system: Option<&System>| -> AfterExit {
+            let import = || match system {
+                Some(system) => system.imports[slot].import.clone(),
+                None => run.lock().system.imports[slot].import.clone(),
+            };
+            AfterExit::Stop(match failure {
+                crate::hle::Failure::Memory(fault) => Stop::Cpu {
+                    exit: Exit::MemoryFault(fault),
+                    pc: call_site,
+                    thread,
+                },
+                crate::hle::Failure::Unsupported(reason) => Stop::ImportFailed {
+                    import: import(),
+                    reason,
+                    thread,
+                },
+                crate::hle::Failure::TitleStopped(reason) => Stop::TitleStopped {
+                    import: import(),
+                    reason,
+                    caller,
+                    thread,
+                },
+            })
+        };
         match prepared {
             Ok(Ok(prepared)) => {
                 drop(guard);
                 if let Err(failure) =
                     crate::hle::xboxkrnl::files::execute_prepared_read(&prepared, view)
                 {
-                    return match failure {
-                        crate::hle::Failure::Memory(fault) => AfterExit::Stop(Stop::Cpu {
-                            exit: Exit::MemoryFault(fault),
-                            pc: call_site,
-                            thread,
-                        }),
-                        crate::hle::Failure::Unsupported(reason) => {
-                            let guard = run.lock();
-                            let import = guard.system.imports[slot].import.clone();
-                            AfterExit::Stop(Stop::ImportFailed {
-                                import,
-                                reason,
-                                thread,
-                            })
-                        }
-                        crate::hle::Failure::TitleStopped(reason) => {
-                            let guard = run.lock();
-                            let import = guard.system.imports[slot].import.clone();
-                            AfterExit::Stop(Stop::TitleStopped {
-                                import,
-                                reason,
-                                caller: state.lr as u32,
-                                thread,
-                            })
-                        }
-                    };
+                    return to_stop(failure, None);
                 }
                 if prepared.event != 0 {
                     let mut guard = run.lock();
@@ -1249,10 +1359,11 @@ fn handle_exit(
                         &prepared,
                         &mut system.memory,
                         &system.kernel.handles,
+                        &system.kernel.scheduler.contended,
                     ) {
                         Ok(crate::hle::Outcome::Return(value)) => {
                             state.gpr[3] = value;
-                            state.pc = state.lr as u32;
+                            state.pc = caller;
                             let now = system.kernel.clock.system_time();
                             let check = crate::kernel::scheduler::WakeCheck::FileCompletion {
                                 thread,
@@ -1264,76 +1375,30 @@ fn handle_exit(
                                 Ok(ready) => run.wake.notify_workers(ready, worker),
                                 Err(stop) => return AfterExit::Stop(stop),
                             }
-                            return AfterExit::Continue;
                         }
-                        Ok(_) => return AfterExit::Continue,
-                        Err(crate::hle::Failure::Memory(fault)) => {
-                            return AfterExit::Stop(Stop::Cpu {
-                                exit: Exit::MemoryFault(fault),
-                                pc: call_site,
-                                thread,
-                            });
-                        }
-                        Err(crate::hle::Failure::Unsupported(reason)) => {
-                            let import = system.imports[slot].import.clone();
-                            return AfterExit::Stop(Stop::ImportFailed {
-                                import,
-                                reason,
-                                thread,
-                            });
-                        }
-                        Err(crate::hle::Failure::TitleStopped(reason)) => {
-                            let import = system.imports[slot].import.clone();
-                            return AfterExit::Stop(Stop::TitleStopped {
-                                import,
-                                reason,
-                                caller: state.lr as u32,
-                                thread,
-                            });
-                        }
+                        Ok(_) => {}
+                        Err(failure) => return to_stop(failure, Some(system)),
                     }
+                    return AfterExit::Continue;
                 }
                 state.gpr[3] = if prepared.pending {
                     crate::hle::status::PENDING as u64
                 } else {
                     crate::hle::status::SUCCESS as u64
                 };
-                state.pc = state.lr as u32;
+                state.pc = caller;
                 return AfterExit::Continue;
             }
             Ok(Err(crate::hle::Outcome::Return(value))) => {
                 state.gpr[3] = value;
-                state.pc = state.lr as u32;
+                state.pc = caller;
                 return AfterExit::Continue;
             }
             Ok(Err(_)) => return AfterExit::Continue,
-            Err(crate::hle::Failure::Memory(fault)) => {
-                return AfterExit::Stop(Stop::Cpu {
-                    exit: Exit::MemoryFault(fault),
-                    pc: call_site,
-                    thread,
-                });
-            }
-            Err(crate::hle::Failure::Unsupported(reason)) => {
-                let import = system.imports[slot].import.clone();
-                return AfterExit::Stop(Stop::ImportFailed {
-                    import,
-                    reason,
-                    thread,
-                });
-            }
-            Err(crate::hle::Failure::TitleStopped(reason)) => {
-                let import = system.imports[slot].import.clone();
-                return AfterExit::Stop(Stop::TitleStopped {
-                    import,
-                    reason,
-                    caller: state.lr as u32,
-                    thread,
-                });
-            }
+            Err(failure) => return to_stop(failure, Some(system)),
         }
     }
-    let after = if call_site == system.kernel.thread_exit_stub {
+    let mut after = if call_site == system.kernel.thread_exit_stub {
         match system.exit_thread(index, state.gpr[3] as u32) {
             Some(stop) => AfterExit::Stop(stop),
             None => AfterExit::Blocked,
@@ -1361,7 +1426,7 @@ fn handle_exit(
         let import = import_slot.and_then(|slot| system.imports[slot].import.name);
         let event = match (import, &after) {
             (Some("KeSetEvent"), AfterExit::Continue) => Some(first_argument),
-            (Some("NtSetEvent"), AfterExit::Continue)
+            (Some("NtSetEvent" | "NtReleaseSemaphore"), AfterExit::Continue)
                 if state.gpr[3] == u64::from(crate::hle::status::SUCCESS) =>
             {
                 system.kernel.handles.object(first_argument)
@@ -1378,12 +1443,19 @@ fn handle_exit(
             Ok(ready) => run.wake.notify_workers(ready, worker),
             Err(stop) => return AfterExit::Stop(stop),
         }
+        let quanta = system.kernel.scheduler.threads[index].quanta;
+        if matches!(after, AfterExit::Continue)
+            && system.kernel.scheduler.held_for_quantum(index, quanta)
+        {
+            after = AfterExit::WakeHold;
+        }
     }
-    let held = now().saturating_sub(began);
+    let ended = now();
+    let held = ended.saturating_sub(began);
     let entry = system.locked_call_time.entry(call_site).or_default();
     entry.0 += 1;
     entry.1 += held;
-    note_hold(system, call_site, held, run.started);
+    note_hold(system, call_site, held, ended);
     after
 }
 
@@ -1395,25 +1467,24 @@ thread_local! {
 /// The JIT's call hook (`frey_cpu::jit::CallHook`): a call with a fast form made where its `sc`
 /// runs, journaled as `handle_exit` journals it; anything else (no fast form, the fast form
 /// declined, a fault) leaves guest code as before
+#[allow(clippy::too_many_arguments)]
 fn call_at_sc(
     run: &Run,
     ring: &mut Ring,
     counts: &mut [u64],
     index: usize,
+    kthread: u32,
     state: &mut ThreadState,
     view: &mut GuestMemory,
     site: u32,
 ) -> frey_cpu::jit::CallAnswer {
     use frey_cpu::jit::CallAnswer;
-    if !run.fast.has(site) {
-        return CallAnswer::NotHandled;
-    }
     let arguments = [
         state.gpr[3] as u32,
         state.gpr[4] as u32,
         state.gpr[5] as u32,
     ];
-    let answer = match run.fast.run(site, state, view, counts) {
+    let answer = match run.fast.run(site, Some(kthread), state, view, counts) {
         Some(Ok(FastExit::Continue)) => CallAnswer::Continue,
         Some(Ok(FastExit::EndQuantum)) => CallAnswer::EndQuantum,
         Some(Ok(FastExit::PollWait)) => CallAnswer::PollWait,
@@ -1432,34 +1503,48 @@ fn call_at_sc(
 fn fast_call(
     run: &Run,
     view: &mut GuestMemory,
+    kthread: u32,
     state: &mut ThreadState,
     counts: &mut [u64],
 ) -> Option<AfterExit> {
     let call_site = state.pc.wrapping_sub(4);
-    Some(match run.fast.run(call_site, state, view, counts)? {
-        Ok(FastExit::Continue) => AfterExit::Continue,
-        Ok(FastExit::EndQuantum) => AfterExit::End,
-        Ok(FastExit::PollWait) => AfterExit::PollWait,
-        Err(fault) => AfterExit::Stop(Stop::Cpu {
-            exit: Exit::MemoryFault(fault),
-            pc: call_site,
-            thread: 0,
-        }),
-    })
+    Some(
+        match run
+            .fast
+            .run(call_site, Some(kthread), state, view, counts)?
+        {
+            Ok(FastExit::Continue) => AfterExit::Continue,
+            Ok(FastExit::EndQuantum) => AfterExit::End,
+            Ok(FastExit::PollWait) => AfterExit::PollWait,
+            Err(fault) => AfterExit::Stop(Stop::Cpu {
+                exit: Exit::MemoryFault(fault),
+                pc: call_site,
+                thread: 0,
+            }),
+        },
+    )
 }
 
 /// Under the lock: thread `index`'s registers back to the scheduler, its accounting, the
 /// run's stop
-fn finish<'s, 'a>(run: &Run<'s, 'a>, index: usize, quantum: Quantum) -> Held<'s, 'a> {
+fn finish<'s, 'a>(
+    run: &Run<'s, 'a>,
+    index: usize,
+    state: &mut Box<ThreadState>,
+    quantum: Quantum,
+) -> Held<'s, 'a> {
     let mut guard = run.lock();
     let began = self::now();
     let system = &mut *guard.system;
     let now = system.kernel.clock.system_time();
-    let instructions = quantum.state.retired_instructions - quantum.before;
+    let instructions = state.retired_instructions - quantum.before;
     let thread = &mut system.kernel.scheduler.threads[index];
-    let (id, pc) = (thread.block.id, quantum.state.pc);
-    thread.state = quantum.state;
+    let (id, pc) = (thread.block.id, state.pc);
+    std::mem::swap(&mut thread.state, state);
     thread.running = false;
+    if let (Some(ready), ThreadStatus::Ready) = (quantum.pending_load, &thread.status) {
+        thread.status = ThreadStatus::PendingLoad(ready);
+    }
     thread.take_satisfied_wait();
     if let Some(worker) = WORKER_ID.get() {
         RUNNING_KTHREAD[worker].store(0, Ordering::Relaxed);
@@ -1470,8 +1555,11 @@ fn finish<'s, 'a>(run: &Run<'s, 'a>, index: usize, quantum: Quantum) -> Held<'s,
     // were out wait for this, `Scheduler::wake`): checked at the next pick
     let waiting = matches!(
         thread.status,
-        crate::kernel::scheduler::ThreadStatus::Waiting(_)
+        ThreadStatus::Waiting(_) | ThreadStatus::PendingLoad(_)
     );
+    if waiting {
+        thread.quantum_end_count = 0;
+    }
     thread.quanta += 1;
     thread.note_end(crate::kernel::scheduler::QuantumEnd {
         at: now,
@@ -1512,9 +1600,12 @@ fn finish<'s, 'a>(run: &Run<'s, 'a>, index: usize, quantum: Quantum) -> Held<'s,
     }
     // A yield after (almost) no work, or full quanta ending in the same loop: spinning
     // (and that loop stores no results: a computing loop ends its quanta in one place too)
-    let polling = quantum.steps >= WORKER_QUANTUM
-        && thread.note_quantum_end(pc)
-        && !crate::kernel::spin_loops::loop_stores(&mut system.memory, pc);
+    let polling = if quantum.steps >= quantum.budget {
+        let stores = crate::kernel::spin_loops::loop_stores(&system.memory, pc);
+        system.kernel.scheduler.threads[index].note_quantum_end(pc, stores)
+    } else {
+        false
+    };
     let thread = &mut system.kernel.scheduler.threads[index];
     // (a fast yield only reaches here after `YIELDS_PER_TURN` of them: the turn's steps are that
     // many spins, not work)
@@ -1543,8 +1634,11 @@ fn finish<'s, 'a>(run: &Run<'s, 'a>, index: usize, quantum: Quantum) -> Held<'s,
     // (settled at this worker's pick, which follows with the lock still held; threads held
     // for this quantum's end run now, `WakeHold`)
     let ended = system.kernel.scheduler.threads[index].quanta - 1;
-    if waiting || system.kernel.scheduler.held_for_quantum(index, ended) {
+    if waiting {
         system.wake_pending = true;
+    } else if system.kernel.scheduler.held_for_quantum(index, ended) {
+        let worker = WORKER_ID.get().unwrap_or(usize::MAX);
+        run.wake.notify_workers(system.ready_workers(now), worker);
     }
     if let Some(stop) = quantum.stop {
         guard.stop.get_or_insert(stop);

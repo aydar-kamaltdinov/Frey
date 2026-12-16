@@ -9,7 +9,7 @@
 //! (`window::Display`), at most `MAX_SHOWN_PER_SECOND` a second.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,9 @@ pub struct Session {
     presented: Arc<AtomicU64>,
     /// A RenderDoc capture asked for from the UI thread, taken by `run`
     capture: Arc<std::sync::atomic::AtomicBool>,
+    /// The frames of a recording asked for from the UI thread (`recordFrames`; 0: none), taken
+    /// by the recorder at the next frame end
+    record: Arc<AtomicU32>,
     /// RenderDoc capture requests: refused (RenderDoc not in the process), taken
     captures: [u32; 2],
     /// Last VdSwap request seen by a UI poll while native presentation was active.
@@ -155,8 +158,9 @@ fn load(path: &Path) -> Result<(Xex, Option<Arc<dyn Volume>>), String> {
 }
 
 /// Everything a loaded executable needs before it runs in the app: the live view, the Vulkan
-/// renderer (or its recording) and the GPU thread; the renderer's device name
-fn prepare(system: &mut System) -> Result<String, String> {
+/// renderer (wrapped in the recorder `record` starts) and the GPU thread; the renderer's
+/// device name
+fn prepare(system: &mut System, record: &Arc<AtomicU32>) -> Result<String, String> {
     // The live view on the device's loopback (reach it with adb forward); a busy port only
     // leaves it off
     let _ = system.start_live(frey_system::live::DEFAULT_PORT, "");
@@ -165,26 +169,7 @@ fn prepare(system: &mut System) -> Result<String, String> {
     system
         .kernel
         .graphics
-        .attach_renderer(match recording_spec() {
-            Some((path, when, frames)) => {
-                let after = match when {
-                    When::Seconds(seconds) => Duration::from_secs_f64(seconds),
-                    _ => Duration::ZERO,
-                };
-                let recorder = frey_gpu::replay::RecordingRenderer::new(
-                    Box::new(renderer),
-                    &path,
-                    after,
-                    frames,
-                );
-                Box::new(match when {
-                    When::File(trigger) => recorder.when_file(&trigger),
-                    When::Frames(frame) => recorder.after_frames(frame),
-                    When::Seconds(_) => recorder,
-                })
-            }
-            None => Box::new(renderer),
-        });
+        .attach_renderer(crate::frame_recording::wrap(Box::new(renderer), record));
     if frey_system::gpu_thread::wanted() {
         system.start_gpu_thread();
     }
@@ -208,7 +193,8 @@ impl Session {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .host = true;
-        let name = prepare(&mut system)?;
+        let record: Arc<AtomicU32> = Arc::default();
+        let name = prepare(&mut system, &record)?;
         #[cfg(target_os = "android")]
         let sound = crate::sound::Sound::start(system.kernel.audio.output.clone());
         let controls: Arc<Mutex<Controls>> = Arc::default();
@@ -221,6 +207,7 @@ impl Session {
             display: Arc::default(),
             presented: Arc::default(),
             capture: Arc::default(),
+            record,
             captures: [0; 2],
             controls,
             native_swaps_seen: 0,
@@ -274,6 +261,9 @@ impl Session {
                 return Some(false);
             }
         };
+        // The next executable owns fresh kernel and file logs with independent cursors.
+        self.log_lines
+            .write_new(&self.system, &mut std::io::stderr().lock());
         eprintln!("frey: the title starts {:?} in its place", launch.path);
         let signin = self.system.kernel.profiles.signin.clone();
         let output = self.system.kernel.audio.output.clone();
@@ -288,7 +278,7 @@ impl Session {
         };
         system.kernel.profiles.signin = signin;
         system.kernel.audio.output = output;
-        match prepare(&mut system) {
+        match prepare(&mut system, &self.record) {
             Ok(name) => self.renderer = name,
             Err(error) => {
                 self.stop = Some(format!("launch: renderer: {error}"));
@@ -297,6 +287,7 @@ impl Session {
         }
         system.controls = Some(self.controls.clone());
         self.system = system;
+        self.log_lines = Default::default();
         self.native_swaps_seen = 0;
         self.cpu_frame_shown = 0;
         self.native_swap_observations = 0;
@@ -580,6 +571,7 @@ impl Session {
         let backtraces: Vec<Vec<u32>> = (0..self.system.kernel.scheduler.threads.len())
             .map(|index| self.system.backtrace(index))
             .collect();
+        let section_waits = self.system.critical_section_waits();
         let system = &self.system;
         let mut lines = vec![match system.kernel.graphics.try_processor() {
             Some(processor) => format!(
@@ -591,7 +583,7 @@ impl Session {
                 frey_vulkan::stall::describe()
             ),
         }];
-        lines.push("threads (id, instructions, pc, lr, status):".into());
+        lines.push("threads (id, processor, priority, instructions, pc, lr, status):".into());
         for (thread, calls) in system.kernel.scheduler.threads.iter().zip(&backtraces) {
             if matches!(
                 thread.status,
@@ -601,8 +593,10 @@ impl Session {
             }
             let calls: Vec<String> = calls.iter().map(|a| format!("{a:08X}")).collect();
             lines.push(format!(
-                "  t{:<2} {:>6.2}G  pc {:08X}  lr {:08X}  {:?}  calls {}",
+                "  t{:<2} cpu {} prio {:>3} {:>6.2}G  pc {:08X}  lr {:08X}  {:?}  calls {}",
                 thread.block.id,
+                thread.processor(),
+                thread.priority,
                 thread.state.retired_instructions as f64 / 1e9,
                 thread.state.pc,
                 thread.state.lr,
@@ -610,6 +604,7 @@ impl Session {
                 calls.join(" ")
             ));
         }
+        lines.extend(section_waits);
         let mut samples: Vec<_> = system.samples.iter().collect();
         samples.sort_by_key(|(_, count)| std::cmp::Reverse(**count));
         lines.push("hot spots (count, thread, pc at quantum end):".into());
@@ -628,6 +623,11 @@ impl Session {
             lines.push(format!("  {count:>12}  {name}"));
         }
         lines
+    }
+
+    /// The frame recording request flag, set from the UI thread (`recordFrames`).
+    pub fn record_flag(&self) -> Arc<AtomicU32> {
+        self.record.clone()
     }
 
     /// The capture request flag, set from the UI thread (`captureFrame`).
@@ -688,8 +688,8 @@ impl Session {
             {
                 let xma = self.system.memory.xma_decoder();
                 format!(
-                    "xma: {} packets decoded, {} failed; {} stream ends drained ({} samples of last frames recovered, {} of silence completing a block)",
-                    xma.counts.packets, xma.errors, xma.counts.drains, xma.counts.drained_samples, xma.counts.padded_samples
+                    "xma: {} packets decoded, {} failed",
+                    xma.counts.packets, xma.errors
                 )
             },
             {
@@ -794,37 +794,4 @@ impl Session {
         lines.extend(self.state_lines());
         lines.join("\n")
     }
-}
-
-/// When a recording begins (`recording_spec`)
-enum When {
-    Seconds(f64),
-    Frames(u64),
-    /// At the first frame end after this file appears
-    File(String),
-}
-
-/// Debugging (env `FREY_RECORD=<file>,<seconds | f<frame> | file:<trigger>>,<frames>`, set
-/// through the `debug.frey.env` property): record the renderer's inputs for frey-replay, as
-/// frey-run does; `file:` begins when the trigger file appears (`adb shell touch` once the
-/// player reached the scene; a relative trigger lies next to the recording)
-fn recording_spec() -> Option<(String, When, u32)> {
-    let spec = std::env::var("FREY_RECORD").ok()?;
-    let mut parts = spec.split(',');
-    let path = parts.next()?.to_string();
-    let when = parts.next()?;
-    let when = if let Some(trigger) = when.strip_prefix("file:") {
-        // A relative trigger lies next to the recording (the property holds 92 bytes)
-        let trigger = std::path::Path::new(&path)
-            .parent()
-            .filter(|_| !trigger.starts_with('/'))
-            .map_or(trigger.into(), |folder| folder.join(trigger));
-        When::File(trigger.to_string_lossy().into_owned())
-    } else if let Some(frame) = when.strip_prefix('f') {
-        When::Frames(frame.parse().ok()?)
-    } else {
-        When::Seconds(when.parse().ok()?)
-    };
-    let frames = parts.next().and_then(|n| n.parse().ok()).unwrap_or(1);
-    Some((path, when, frames))
 }

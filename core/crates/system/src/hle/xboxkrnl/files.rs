@@ -158,7 +158,7 @@ fn open(
                     FILE_SUPERSEDE | FILE_OVERWRITE | FILE_OVERWRITE_IF
                 );
                 if let (true, Some(file)) = (truncate, &writable) {
-                    file.set_len(0);
+                    file.truncate();
                     information = if disposition == FILE_SUPERSEDE {
                         FILE_SUPERSEDED
                     } else {
@@ -255,18 +255,42 @@ fn open_file<'a>(call: &'a mut Call, handle: u32) -> Option<&'a mut OpenFile> {
     call.kernel.files.open.get_mut(&object)
 }
 
-/// Bytes each FILE_SEGMENT_ELEMENT of NtReadFileScatter receives (a page)
-const SCATTER_SEGMENT_BYTES: usize = 0x1000;
+/// Bytes each FILE_SEGMENT_ELEMENT of NtReadFileScatter / NtWriteFileGather holds (a page)
+const SEGMENT_BYTES: usize = 0x1000;
 /// FILE_SEGMENT_ELEMENT: a 64-bit pointer (PVOID64), the address in its low word
 const SEGMENT_ELEMENT_BYTES: u32 = 8;
 
-/// Where a read's bytes go
+/// The guest memory a read fills or a write takes its bytes from
 #[derive(Clone, Copy)]
-pub enum ReadTarget {
-    /// NtReadFile: one buffer
+pub enum FileBuffer {
+    /// NtReadFile / NtWriteFile: one buffer
     Buffer(u32),
-    /// NtReadFileScatter: a FILE_SEGMENT_ELEMENT array, a page per element
+    /// NtReadFileScatter / NtWriteFileGather: a FILE_SEGMENT_ELEMENT array, a page per element
     Segments(u32),
+}
+
+fn segment_address(memory: &mut impl Memory, array: u32, index: usize) -> Result<u32, Failure> {
+    let element = array.wrapping_add(SEGMENT_ELEMENT_BYTES * index as u32);
+    Ok(memory.read_u32(element.wrapping_add(4))?)
+}
+
+/// Read the entire source before changing the file. A fault on the last page
+/// must leave both the file and its position untouched.
+fn gather(memory: &mut impl Memory, source: FileBuffer, length: u32) -> Result<Vec<u8>, Failure> {
+    if length == 0 {
+        return Ok(Vec::new());
+    }
+    let mut bytes = vec![0; length as usize];
+    match source {
+        FileBuffer::Buffer(address) => memory.read(address, &mut bytes)?,
+        FileBuffer::Segments(array) => {
+            for (index, page) in bytes.chunks_mut(SEGMENT_BYTES).enumerate() {
+                let address = segment_address(memory, array, index)?;
+                memory.read(address, page)?;
+            }
+        }
+    }
+    Ok(bytes)
 }
 
 /// A validated file read whose blocking storage I/O can execute outside the kernel lock.
@@ -274,7 +298,7 @@ pub struct PreparedRead {
     pub storage: std::sync::Arc<dyn frey_formats::storage::ReadAt>,
     pub position: u64,
     pub count: usize,
-    pub target: ReadTarget,
+    pub target: FileBuffer,
     pub io_status: u32,
     pub event: u32,
     pub pending: bool,
@@ -284,7 +308,7 @@ pub struct PreparedRead {
 /// PLARGE_INTEGER offset)
 pub fn nt_read_file(call: &mut Call) -> Result<Outcome, Failure> {
     let buffer = call.argument_u32(5);
-    read_file(call, ReadTarget::Buffer(buffer))
+    read_file(call, FileBuffer::Buffer(buffer))
 }
 
 /// NtReadFileScatter(handle, event, APC routine, APC context, io status, FILE_SEGMENT_ELEMENT
@@ -296,14 +320,14 @@ pub fn nt_read_file_scatter(call: &mut Call) -> Result<Outcome, Failure> {
     call.kernel.note_once(
         "NtReadFileScatter: 4 KiB per element, the address in its low word (assumed as on Win32)",
     );
-    read_file(call, ReadTarget::Segments(segments))
+    read_file(call, FileBuffer::Segments(segments))
 }
 
 /// Validates arguments and advances file state under the kernel lock, returning either a
 /// `PreparedRead` ready for lock-free I/O or an immediate `Outcome` (invalid handle / EOF).
 pub fn prepare_read_file(
     call: &mut Call,
-    target: ReadTarget,
+    target: FileBuffer,
 ) -> Result<Result<PreparedRead, Outcome>, Failure> {
     let handle = call.argument_u32(0);
     let event = call.argument_u32(1);
@@ -367,8 +391,8 @@ pub fn prepare_read_file(
             "read {:?} at {position:#x} length {length:#x} -> {count:#x} into {} (thread {thread}, event {event:08X}, calls {}) at {:.2} s",
             file.path,
             match target {
-                ReadTarget::Buffer(buffer) => format!("{buffer:08X}"),
-                ReadTarget::Segments(array) => format!("segments {array:08X}"),
+                FileBuffer::Buffer(buffer) => format!("{buffer:08X}"),
+                FileBuffer::Segments(array) => format!("segments {array:08X}"),
             },
             callers.join(" "),
             seconds
@@ -414,12 +438,11 @@ pub fn execute_prepared_read(
     match read.target {
         // A read of nothing leaves the buffer alone: Gears of War 3 reads 0 bytes into a null
         // buffer after START (829803E0) and the empty write faulted at address 0
-        ReadTarget::Buffer(_) if bytes.is_empty() => {}
-        ReadTarget::Buffer(buffer) => memory.write_bytes(buffer, &bytes)?,
-        ReadTarget::Segments(array) => {
-            for (index, page) in bytes.chunks(SCATTER_SEGMENT_BYTES).enumerate() {
-                let element = array + SEGMENT_ELEMENT_BYTES * index as u32;
-                let address = memory.read_u32(element + 4)?;
+        FileBuffer::Buffer(_) if bytes.is_empty() => {}
+        FileBuffer::Buffer(buffer) => memory.write_bytes(buffer, &bytes)?,
+        FileBuffer::Segments(array) => {
+            for (index, page) in bytes.chunks(SEGMENT_BYTES).enumerate() {
+                let address = segment_address(memory, array, index)?;
                 memory.write_bytes(address, page)?;
             }
         }
@@ -436,9 +459,11 @@ pub fn finish_prepared_read(
     read: &PreparedRead,
     memory: &mut crate::memory::GuestMemory,
     handles: &crate::kernel::handles::Handles,
+    contended: &crate::kernel::scheduler::Contended,
 ) -> Result<Outcome, Failure> {
     if read.event != 0 {
         if let Some(object) = handles.object(read.event) {
+            let _held = contended.lock().unwrap_or_else(|p| p.into_inner());
             crate::kernel::objects::set_signal_state(memory, object, 1)?;
         }
     }
@@ -451,13 +476,18 @@ pub fn finish_prepared_read(
     Ok(Outcome::Return(status::SUCCESS as u64))
 }
 
-fn read_file(call: &mut Call, target: ReadTarget) -> Result<Outcome, Failure> {
+fn read_file(call: &mut Call, target: FileBuffer) -> Result<Outcome, Failure> {
     let prepared = match prepare_read_file(call, target)? {
         Ok(prepared) => prepared,
         Err(outcome) => return Ok(outcome),
     };
     execute_prepared_read(&prepared, call.memory)?;
-    finish_prepared_read(&prepared, call.memory, &call.kernel.handles)
+    finish_prepared_read(
+        &prepared,
+        call.memory,
+        &call.kernel.handles,
+        &call.kernel.scheduler.contended,
+    )
 }
 
 /// NtFlushBuffersFile(handle, io status): writes reach their package at once, nothing waits
@@ -473,11 +503,26 @@ pub fn nt_flush_buffers_file(call: &mut Call) -> Result<Outcome, Failure> {
 /// NtWriteFile(handle, event, APC routine, APC context, io status, buffer, length,
 /// PLARGE_INTEGER offset): files of content packages only (the disc is read-only)
 pub fn nt_write_file(call: &mut Call) -> Result<Outcome, Failure> {
+    let buffer = call.argument_u32(5);
+    write_file(call, FileBuffer::Buffer(buffer))
+}
+
+/// NtWriteFileGather(handle, event, APC routine, APC context, io status, FILE_SEGMENT_ELEMENT
+/// array, length, PLARGE_INTEGER offset): NtWriteFile from pages listed one per element
+/// (NT's NtWriteFileGather; the element layout as NtReadFileScatter's)
+pub fn nt_write_file_gather(call: &mut Call) -> Result<Outcome, Failure> {
+    let segments = call.argument_u32(5);
+    call.kernel.note_once(
+        "NtWriteFileGather: 4 KiB per element, the address in its low word (assumed as on Win32)",
+    );
+    write_file(call, FileBuffer::Segments(segments))
+}
+
+fn write_file(call: &mut Call, source: FileBuffer) -> Result<Outcome, Failure> {
     let handle = call.argument_u32(0);
     let event = call.argument_u32(1);
     let routine = call.argument_u32(2);
     let io_status = call.argument_u32(4);
-    let buffer = call.argument_u32(5);
     let length = call.argument_u32(6);
     let offset_pointer = call.argument_u32(7);
     if routine != 0 {
@@ -494,10 +539,7 @@ pub fn nt_write_file(call: &mut Call) -> Result<Outcome, Failure> {
     } else {
         None
     };
-    let mut bytes = Vec::with_capacity(length as usize);
-    for index in 0..length {
-        bytes.push(call.memory.read_u8(buffer + index)?);
-    }
+    let bytes = gather(call.memory, source, length)?;
     let Some(file) = open_file(call, handle) else {
         return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
     };
@@ -505,17 +547,32 @@ pub fn nt_write_file(call: &mut Call) -> Result<Outcome, Failure> {
         return Ok(Outcome::Return(status::MEDIA_WRITE_PROTECTED as u64));
     };
     let position = offset.unwrap_or(file.position);
-    writable.write_at(position, &bytes);
-    file.position = position + length as u64;
-    let note = format!("write {:?} at {position:#x} length {length:#x}", file.path);
-    call.kernel.files.log.push(note);
-    call.write_io_status(io_status, status::SUCCESS, length)?;
+    let status = match writable.write_at(position, &bytes) {
+        Ok(()) => {
+            file.position = position + length as u64;
+            let note = format!("write {:?} at {position:#x} length {length:#x}", file.path);
+            call.kernel.files.log.push(note);
+            call.write_io_status(io_status, status::SUCCESS, length)?;
+            status::SUCCESS
+        }
+        Err(error) => {
+            call.kernel.note_once(&format!("NtWriteFile: {error}"));
+            call.write_io_status(io_status, status::IO_DEVICE_ERROR, 0)?;
+            status::IO_DEVICE_ERROR
+        }
+    };
     if event != 0 {
         if let Some(object) = call.kernel.handles.object(event) {
+            let _held = call
+                .kernel
+                .scheduler
+                .contended
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             crate::kernel::objects::set_signal_state(call.memory, object, 1)?;
         }
     }
-    Ok(Outcome::Return(status::SUCCESS as u64))
+    Ok(Outcome::Return(status as u64))
 }
 
 /// NtQueryInformationFile class 26: the file's physical sort key (assumed), 4 bytes
@@ -619,7 +676,8 @@ pub fn nt_query_information_file(call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(status::SUCCESS as u64))
 }
 
-/// NtSetInformationFile(handle, io status, buffer, length, class): positions only (read-only disc)
+/// NtSetInformationFile(handle, io status, buffer, length, class): the position of any file;
+/// the size, times and removal of a package's
 pub fn nt_set_information_file(call: &mut Call) -> Result<Outcome, Failure> {
     let handle = call.argument_u32(0);
     let io_status = call.argument_u32(1);
@@ -632,9 +690,23 @@ pub fn nt_set_information_file(call: &mut Call) -> Result<Outcome, Failure> {
     match class {
         FILE_POSITION_INFORMATION => file.position = value,
         FILE_END_OF_FILE_INFORMATION => match &file.writable {
-            Some(writable) => writable.set_len(value),
+            Some(writable) => {
+                if let Err(error) = writable.set_len(value) {
+                    call.kernel
+                        .note_once(&format!("NtSetInformationFile: {error}"));
+                    call.write_io_status(io_status, status::IO_DEVICE_ERROR, 0)?;
+                    return Ok(Outcome::Return(status::IO_DEVICE_ERROR as u64));
+                }
+            }
             None => return Ok(Outcome::Return(status::MEDIA_WRITE_PROTECTED as u64)),
         },
+        // Times and attributes: packages keep neither, queries answer times of 0. Shadow of
+        // Mordor's installer dates each file it has copied
+        FILE_BASIC_INFORMATION if file.content.is_some() => {
+            call.kernel
+                .note_once("NtSetInformationFile: file times and attributes are not kept");
+        }
+        FILE_BASIC_INFORMATION => return Ok(Outcome::Return(status::MEDIA_WRITE_PROTECTED as u64)),
         // Packages grow as they are written: nothing to set aside (Forza Horizon 2 saves)
         FILE_ALLOCATION_INFORMATION if file.writable.is_some() => {}
         FILE_ALLOCATION_INFORMATION => {
@@ -689,6 +761,23 @@ pub fn fsc_set_cache_element_count(call: &mut Call) -> Result<Outcome, Failure> 
     call.kernel
         .note_once("FscSetCacheElementCount: accepted, no file system cache");
     Ok(Outcome::Return(status::SUCCESS as u64))
+}
+
+/// NtDeviceIoControlFile(handle, event, apc, apc context, io status, ioctl, input, input len,
+/// [stack] output, [stack] output len): raw device/disk IOCTLs are not served by host volumes →
+/// STATUS_INVALID_HANDLE on an unknown handle, STATUS_INVALID_DEVICE_REQUEST otherwise
+pub fn nt_device_io_control_file(call: &mut Call) -> Result<Outcome, Failure> {
+    let handle = call.argument_u32(0);
+    let io_status = call.argument_u32(4);
+    let ioctl = call.argument_u32(5);
+    if open_file(call, handle).is_none() {
+        return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
+    }
+    call.kernel.note_once(&format!(
+        "NtDeviceIoControlFile: ioctl {ioctl:#x} unsupported, STATUS_INVALID_DEVICE_REQUEST"
+    ));
+    call.write_io_status(io_status, status::INVALID_DEVICE_REQUEST, 0)?;
+    Ok(Outcome::Return(status::INVALID_DEVICE_REQUEST as u64))
 }
 
 /// Volume information classes (FS_INFORMATION_CLASS)
@@ -899,4 +988,173 @@ pub fn nt_query_directory_file(call: &mut Call) -> Result<Outcome, Failure> {
         .write_bytes(out + DIRECTORY_INFORMATION_NAME, name.as_bytes())?;
     call.write_io_status(io_status, status::SUCCESS, needed)?;
     Ok(Outcome::Return(status::SUCCESS as u64))
+}
+
+#[cfg(test)]
+mod gather_tests {
+    use super::*;
+    use crate::kernel::content::ContentVolume;
+    use crate::kernel::Kernel;
+    use crate::memory::GuestMemory;
+    use frey_cpu::state::ThreadState;
+    use std::sync::Arc;
+
+    const MEMORY: u32 = 0x4000_0000;
+    const SEGMENTS: u32 = MEMORY;
+    const OFFSET: u32 = MEMORY + 0x100;
+    const PAGES: [u32; 2] = [MEMORY + 0x3000, MEMORY + 0x1000];
+
+    #[test]
+    fn ordinary_writes_read_unaligned_buffers_across_pages() {
+        let mut memory = GuestMemory::new();
+        memory.map(MEMORY, 0x2000).unwrap();
+        let data = vec![0xA5; SEGMENT_BYTES + 1];
+        let source = FileBuffer::Buffer(MEMORY + 0xFFF);
+        memory.write_bytes(MEMORY + 0xFFF, &data).unwrap();
+        assert_eq!(
+            gather(&mut memory, source, data.len() as u32).unwrap(),
+            data
+        );
+        assert!(
+            matches!(gather(&mut memory, source, 0x1002), Err(Failure::Memory(fault))
+            if fault.address == MEMORY + 0x2000 && !fault.write)
+        );
+    }
+
+    #[test]
+    fn empty_writes_never_read_the_pointer_or_segment_array() {
+        let mut memory = GuestMemory::new();
+        for source in [FileBuffer::Buffer(0), FileBuffer::Segments(0)] {
+            assert!(gather(&mut memory, source, 0).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_missing_final_segment_fails_the_whole_gather() {
+        let mut memory = GuestMemory::new();
+        memory.map(MEMORY, 0x2000).unwrap();
+        memory.write_u32(SEGMENTS + 4, PAGES[1]).unwrap();
+        memory.write_u32(SEGMENTS + 12, PAGES[0]).unwrap();
+        let result = gather(&mut memory, FileBuffer::Segments(SEGMENTS), 0x1001);
+        assert!(matches!(result, Err(Failure::Memory(fault)) if fault.address == PAGES[0]));
+    }
+
+    /// Two pages listed in reverse order, the second written only in part: the file gets the
+    /// first page whole, then the start of the second, at the offset given
+    #[test]
+    fn a_gathered_write_takes_a_page_from_each_element_in_turn() {
+        let mut memory = GuestMemory::new();
+        memory.map(MEMORY, 0x10000).unwrap();
+        for (index, page) in PAGES.iter().enumerate() {
+            memory.write_u32(SEGMENTS + 8 * index as u32, 0).unwrap();
+            memory
+                .write_u32(SEGMENTS + 8 * index as u32 + 4, *page)
+                .unwrap();
+            memory
+                .write_bytes(*page, &[index as u8 + 1; SEGMENT_BYTES])
+                .unwrap();
+        }
+        memory.write_u64(OFFSET, 0x10).unwrap();
+        let package = Arc::new(ContentVolume::default());
+        let file = package.create("save.bin", false);
+        let mut kernel = Kernel::default();
+        let object = MEMORY + 0x8000;
+        kernel.files.open.insert(
+            object,
+            OpenFile {
+                volume: package.clone(),
+                content: Some(package.clone()),
+                writable: Some(file.clone()),
+                path: "save.bin".into(),
+                node: Node::File(file.clone()),
+                position: 0,
+                asynchronous: false,
+                enumeration: 0,
+                enumeration_mask: None,
+                enumeration_entries: None,
+                enumeration_returned: 0,
+            },
+        );
+        let handle = kernel.handles.insert(object);
+        let length = SEGMENT_BYTES as u32 + 0x20;
+        let mut state = ThreadState::default();
+        for (index, value) in [handle, 0, 0, 0, 0, SEGMENTS, length, OFFSET]
+            .into_iter()
+            .enumerate()
+        {
+            state.gpr[3 + index] = value.into();
+        }
+        let (mut data, image) = (Default::default(), Default::default());
+        let outcome = nt_write_file_gather(&mut Call {
+            state: &mut state,
+            memory: &mut memory,
+            data: &mut data,
+            kernel: &mut kernel,
+            image: &image,
+        });
+        assert!(matches!(outcome, Ok(Outcome::Return(code)) if code == status::SUCCESS as u64));
+        use frey_formats::storage::ReadAt;
+        let written = file.read_vec(0, file.len() as usize).unwrap();
+        let mut expected = vec![0; 0x10];
+        expected.extend([1; SEGMENT_BYTES]);
+        expected.extend([2; 0x20]);
+        assert_eq!(written, expected);
+    }
+
+    #[test]
+    fn a_package_file_can_be_dated_and_a_disc_file_cannot() {
+        let mut memory = GuestMemory::new();
+        memory.map(MEMORY, 0x10000).unwrap();
+        let package = Arc::new(ContentVolume::default());
+        let file = package.create("layer01.arch05", false);
+        file.write_at(0, &[1, 2, 3]).unwrap();
+        let mut kernel = Kernel::default();
+        let (mut data, image) = (Default::default(), Default::default());
+        for (index, (in_package, expected)) in [
+            (true, status::SUCCESS),
+            (false, status::MEDIA_WRITE_PROTECTED),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let object = MEMORY + 0x8000 + 0x100 * index as u32;
+            kernel.files.open.insert(
+                object,
+                OpenFile {
+                    volume: package.clone(),
+                    content: in_package.then(|| package.clone()),
+                    writable: in_package.then(|| file.clone()),
+                    path: "layer01.arch05".into(),
+                    node: Node::File(file.clone()),
+                    position: 0,
+                    asynchronous: false,
+                    enumeration: 0,
+                    enumeration_mask: None,
+                    enumeration_entries: None,
+                    enumeration_returned: 0,
+                },
+            );
+            let handle = kernel.handles.insert(object);
+            let mut state = ThreadState::default();
+            let arguments = [
+                handle,
+                MEMORY,
+                MEMORY + 0x100,
+                BASIC_SIZE,
+                FILE_BASIC_INFORMATION,
+            ];
+            for (index, value) in arguments.into_iter().enumerate() {
+                state.gpr[3 + index] = value.into();
+            }
+            let outcome = nt_set_information_file(&mut Call {
+                state: &mut state,
+                memory: &mut memory,
+                data: &mut data,
+                kernel: &mut kernel,
+                image: &image,
+            });
+            assert!(matches!(outcome, Ok(Outcome::Return(code)) if code == expected as u64));
+        }
+        assert_eq!(frey_formats::storage::ReadAt::len(&*file), 3);
+    }
 }

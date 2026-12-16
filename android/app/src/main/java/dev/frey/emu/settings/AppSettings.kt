@@ -30,11 +30,20 @@ class AppSettings(context: Context) {
         get() = prefs.getString(TU_DEBUG, "").orEmpty()
         set(value) = prefs.edit { putString(TU_DEBUG, value) }
 
-    private companion object {
-        const val PREFERENCES = "settings"
-        const val TU_DEBUG = "tu_debug"
-        const val VULKAN_DRIVER = "vulkan_driver"
-        const val SHOW_FPS = "show_fps"
-        const val SHOW_REPORT = "show_report"
+    /** Frames the run menu's "Record frames" records after its snapshot (one of [RECORDED_FRAMES_CHOICES]). */
+    var recordedFrames: Int
+        get() = prefs.getInt(RECORDED_FRAMES, DEFAULT_RECORDED_FRAMES)
+        set(value) = prefs.edit { putInt(RECORDED_FRAMES, value) }
+
+    companion object {
+        /** The frame counts the settings offer for a recording: short ones stay small to pull */
+        val RECORDED_FRAMES_CHOICES = listOf(8, 30, 60, 120, 300)
+        const val DEFAULT_RECORDED_FRAMES = 30
+        private const val RECORDED_FRAMES = "recorded_frames"
+        private const val PREFERENCES = "settings"
+        private const val TU_DEBUG = "tu_debug"
+        private const val VULKAN_DRIVER = "vulkan_driver"
+        private const val SHOW_FPS = "show_fps"
+        private const val SHOW_REPORT = "show_report"
     }
 }

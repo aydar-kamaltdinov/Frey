@@ -40,8 +40,7 @@ pub(crate) fn patch_segments(level: f32) -> u32 {
 }
 
 /// Writes the final index list into `source` (reusing `words` as scratch) and returns its
-/// Vulkan topology and largest emitted index. Restart expansion tracks the maximum before
-/// duplicate triangle corners are emitted.
+/// Vulkan topology and largest emitted index.
 pub(crate) fn indices(
     bus: &mut dyn GpuBus,
     draw: &Draw,
@@ -118,6 +117,97 @@ pub(crate) fn read_indices(
     Ok(())
 }
 
+/// The triangles of a strip
+fn append_strip(strip: &[u32], triangles: &mut Vec<u32>) {
+    for (number, corners) in strip.windows(3).enumerate() {
+        // A strip's odd triangles wind the other way: two corners swapped turn them back
+        let (first, second) = if number % 2 == 0 { (0, 1) } else { (1, 0) };
+        triangles.extend([corners[first], corners[second], corners[2]]);
+    }
+}
+
+/// The triangles of a fan: its first vertex with each edge of its rim
+fn append_fan(fan: &[u32], triangles: &mut Vec<u32>) {
+    for edge in fan.windows(2).skip(1) {
+        triangles.extend([fan[0], edge[0], edge[1]]);
+    }
+}
+
+/// The triangles of a quad list: each quad cut along its first and third corners
+fn append_quads(quads: &[u32], triangles: &mut Vec<u32>) {
+    for quad in quads.chunks_exact(4) {
+        triangles.extend([quad[0], quad[1], quad[2], quad[0], quad[2], quad[3]]);
+    }
+}
+
+/// The lines of a line strip
+fn append_line_strip(strip: &[u32], lines: &mut Vec<u32>) {
+    for line in strip.windows(2) {
+        lines.extend([line[0], line[1]]);
+    }
+}
+
+/// Each run of `source` between reset indices as a list. Generic, not a function pointer: a
+/// call for every run doubled the cost of runs of four indices
+fn append_runs(
+    source: &[u32],
+    reset: u32,
+    list: &mut Vec<u32>,
+    append: impl Fn(&[u32], &mut Vec<u32>),
+) {
+    for run in source.split(|&index| index == reset) {
+        append(run, list);
+    }
+}
+
+/// Debugging (env FREY_LOG_PATCHES): a patch draw's distinct tessellation factors, and with
+/// the value `all` every factor
+fn log_patch_draw(bus: &mut dyn GpuBus, draw: &Draw, factors: &[u32], mode: &str) {
+    const SHOWN_FACTORS: usize = 8;
+    let as_floats =
+        |words: &[u32]| -> Vec<f32> { words.iter().map(|&word| f32::from_bits(word)).collect() };
+    if mode == "all" {
+        eprintln!(
+            "patch factors ib {:08X}: {:?}",
+            draw.payload.first().copied().unwrap_or(0),
+            as_floats(factors)
+        );
+    }
+    let mut distinct = factors.to_vec();
+    distinct.sort_unstable();
+    distinct.dedup();
+    distinct.truncate(SHOWN_FACTORS);
+    eprintln!(
+        "patch draw: {} values, mode {:08X}, factors {:?} vs {:016x} ps {:016x}",
+        factors.len(),
+        bus.registers().get(reg::VGT_HOS_CNTL),
+        as_floats(&distinct),
+        draw.vertex_hash,
+        draw.pixel_hash
+    );
+}
+
+/// The first draws with a primitive type the renderer doesn't know, or every one of them
+/// (`all`, env FREY_LOG_UNKNOWN_PRIMITIVES)
+fn log_unknown_primitive(bus: &mut dyn GpuBus, draw: &Draw, indices: &[u32], all: bool) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    const LOGGED_DRAWS: u32 = 8;
+    const SHOWN_INDICES: usize = 6;
+    static LOGGED: AtomicU32 = AtomicU32::new(0);
+    if !all && LOGGED.fetch_add(1, Ordering::Relaxed) >= LOGGED_DRAWS {
+        return;
+    }
+    eprintln!(
+        "primitive {}: vs {:016x} ps {:016x} count {} indices {:?} mode {:08X}",
+        draw.primitive(),
+        draw.vertex_hash,
+        draw.pixel_hash,
+        draw.count(),
+        &indices[..indices.len().min(SHOWN_INDICES)],
+        bus.registers().get(reg::PA_SU_SC_MODE_CNTL)
+    );
+}
+
 /// `indices` past reading: the list for Vulkan made from the raw indices in `source`
 fn indices_from_source(
     bus: &mut dyn GpuBus,
@@ -159,57 +249,26 @@ fn indices_from_source(
     let offset = bus.registers().get(reg::VGT_INDX_OFFSET);
     if restarted {
         words.clear();
-        let mut maximum = None;
-        for run in source.split(|&index| index == reset) {
-            // Only vertices that reach an emitted primitive contribute to the maximum.
-            // Offset after splitting: a wrapped index may equal the raw reset value.
-            let minimum = if draw.primitive() == LINE_STRIP { 2 } else { 3 };
-            if run.len() < minimum {
-                continue;
+        let topology = match draw.primitive() {
+            TRIANGLE_STRIP => {
+                append_runs(source, reset, words, append_strip);
+                vk::PrimitiveTopology::TRIANGLE_LIST
             }
-            let (mut a, mut b) = (run[0].wrapping_add(offset), run[1].wrapping_add(offset));
-            let mut run_maximum = a.max(b);
-            match draw.primitive() {
-                TRIANGLE_STRIP => {
-                    for (i, &index) in run[2..].iter().enumerate() {
-                        let c = index.wrapping_add(offset);
-                        run_maximum = run_maximum.max(c);
-                        // Every other triangle swaps two corners to keep the winding
-                        if i % 2 == 0 {
-                            words.extend([a, b, c]);
-                        } else {
-                            words.extend([b, a, c]);
-                        }
-                        (a, b) = (b, c);
-                    }
-                }
-                TRIANGLE_FAN => {
-                    for &index in &run[2..] {
-                        let c = index.wrapping_add(offset);
-                        run_maximum = run_maximum.max(c);
-                        words.extend([a, b, c]);
-                        b = c;
-                    }
-                }
-                _ => {
-                    words.extend([a, b]);
-                    for &index in &run[2..] {
-                        let c = index.wrapping_add(offset);
-                        run_maximum = run_maximum.max(c);
-                        words.extend([b, c]);
-                        b = c;
-                    }
-                }
+            TRIANGLE_FAN => {
+                append_runs(source, reset, words, append_fan);
+                vk::PrimitiveTopology::TRIANGLE_LIST
             }
-            maximum = Some(maximum.unwrap_or(0).max(run_maximum));
+            _ => {
+                append_runs(source, reset, words, append_line_strip);
+                vk::PrimitiveTopology::LINE_LIST
+            }
+        };
+        // After splitting: an index with the offset may equal the reset value
+        for index in words.iter_mut() {
+            *index = index.wrapping_add(offset);
         }
         std::mem::swap(words, source);
-        let topology = if draw.primitive() == LINE_STRIP {
-            vk::PrimitiveTopology::LINE_LIST
-        } else {
-            vk::PrimitiveTopology::TRIANGLE_LIST
-        };
-        return Ok((topology, maximum));
+        return Ok((topology, source.iter().copied().max()));
     }
     let adaptive_quad_patch = draw.primitive() == QUAD_PATCH
         && bus.registers().get(reg::VGT_HOS_CNTL) & TESS_MODE_MASK == TESS_MODE_ADAPTIVE;
@@ -220,20 +279,22 @@ fn indices_from_source(
             *index = index.wrapping_add(offset);
         }
     }
+    words.clear();
     let topology = match draw.primitive() {
         POINT_LIST => vk::PrimitiveTopology::POINT_LIST,
         LINE_LIST => vk::PrimitiveTopology::LINE_LIST,
         LINE_STRIP => vk::PrimitiveTopology::LINE_STRIP,
         TRIANGLE_LIST => vk::PrimitiveTopology::TRIANGLE_LIST,
         TRIANGLE_STRIP => vk::PrimitiveTopology::TRIANGLE_STRIP,
-        TRIANGLE_FAN => vk::PrimitiveTopology::TRIANGLE_FAN,
+        // Metal has no fans: MoltenVK lost half of Fight Night Round 3's full-screen quads
+        TRIANGLE_FAN => {
+            append_fan(source, words);
+            std::mem::swap(words, source);
+            vk::PrimitiveTopology::TRIANGLE_LIST
+        }
+        // Vulkan has no quads
         QUAD_LIST => {
-            words.clear();
-            words.extend(
-                source
-                    .chunks_exact(4)
-                    .flat_map(|q| [q[0], q[1], q[2], q[0], q[2], q[3]]),
-            );
+            append_quads(source, words);
             std::mem::swap(words, source);
             vk::PrimitiveTopology::TRIANGLE_LIST
         }
@@ -242,27 +303,8 @@ fn indices_from_source(
         // Quad patches tessellated into grids (`shader::quad_patch_vertex`; the vertex
         // shader makes each vertex's (u, v), `shader::ControlConstants::patch`)
         QUAD_PATCH => {
-            // Debugging (env FREY_LOG_PATCHES): each patch draw's factors (distinct values)
             if let Some(mode) = dbg.log_patches {
-                let mut factors: Vec<u32> = source.clone();
-                factors.sort_unstable();
-                factors.dedup();
-                let shown: Vec<f32> = factors.iter().take(8).map(|&f| f32::from_bits(f)).collect();
-                if mode == "all" {
-                    let all: Vec<f32> = source.iter().map(|&f| f32::from_bits(f)).collect();
-                    eprintln!(
-                        "patch factors ib {:08X}: {all:?}",
-                        draw.payload.first().copied().unwrap_or(0)
-                    );
-                }
-                eprintln!(
-                    "patch draw: {} values, mode {:08X}, factors {:?} vs {:016x} ps {:016x}",
-                    source.len(),
-                    bus.registers().get(reg::VGT_HOS_CNTL),
-                    shown,
-                    draw.vertex_hash,
-                    draw.pixel_hash
-                );
+                log_patch_draw(bus, draw, source, mode);
             }
             let patches = patch_cells(bus, source);
             let quad = dbg.patch.unwrap_or(shader::PATCH_QUAD) & shader::PATCH_QUAD != 0;
@@ -270,30 +312,7 @@ fn indices_from_source(
             vk::PrimitiveTopology::TRIANGLE_LIST
         }
         other => {
-            // Log a few unknown draws by default, or all of them when explicitly tracing.
-            static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if dbg.log_unknown_primitives
-                || SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8
-            {
-                let r = bus.registers();
-                eprintln!(
-                    "primitive {other}: vs {:016x} count {count} indices {:?} mode {:08X} vgt {:08X?}",
-                    {
-                        use std::hash::{Hash, Hasher};
-                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                        draw.vertex_shader.to_vec().hash(&mut hasher);
-                        hasher.finish()
-                    },
-                    &source[..source.len().min(6)],
-                    r.get(reg::PA_SU_SC_MODE_CNTL),
-                    (0x2100..0x2108).map(|i| r.get(i)).collect::<Vec<_>>()
-                );
-                for constant in [8u32, 11, 46, 47, 72, 113, 114, 115, 254, 255] {
-                    let base = reg::FLOAT_CONSTANTS + 4 * constant;
-                    let value: Vec<f32> = (0..4).map(|i| f32::from_bits(r.get(base + i))).collect();
-                    eprintln!("  C{constant} = {value:?}");
-                }
-            }
+            log_unknown_primitive(bus, draw, source, dbg.log_unknown_primitives);
             return Err(format!("primitive type {other}"));
         }
     };
@@ -403,7 +422,7 @@ pub(crate) fn expand_rectangles(
                 .collect();
             if slot == position_slot {
                 if let Some((fields, half)) = &packed {
-                    for &(word, shift, bits) in fields {
+                    for &(word, shift, bits) in fields.iter() {
                         let at = position_offset as usize + word as usize;
                         if at >= stride {
                             return Err("rectangle position attribute outside its stride".into());

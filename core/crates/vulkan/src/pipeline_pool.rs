@@ -15,14 +15,14 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
 use ash::vk;
 
 mod trace;
-pub(crate) use trace::create_graphics_pipeline;
+pub(crate) use trace::{create_graphics_pipeline, record_shader_part};
 
 /// Threads making pipelines (the title's threads and the render threads keep the other cores)
 const THREADS: usize = 4;
@@ -167,7 +167,9 @@ pub(crate) struct Statistics {
 /// Slowest pipelines kept for the report
 const SLOWEST_KEPT: usize = 12;
 
-type Make = Box<dyn FnOnce() -> Result<vk::Pipeline, String> + Send>;
+pub(crate) type Waiters = Vec<Box<dyn FnOnce() + Send>>;
+type Build = (Result<vk::Pipeline, String>, Waiters);
+type Make = Box<dyn FnOnce() -> Build + Send>;
 
 struct Job {
     make: Make,
@@ -209,7 +211,13 @@ pub(crate) struct PoolStats {
 
 impl PoolStats {
     pub(crate) fn record(&self, nanos: u64, describe: String) {
-        record_stats(&self.statistics, &self.counters, nanos, describe);
+        record_stats(
+            &self.statistics,
+            &self.counters,
+            Instant::now(),
+            nanos,
+            describe,
+        );
     }
 }
 
@@ -237,42 +245,49 @@ fn serve(jobs: &Jobs, statistics: &Mutex<Statistics>, counters: &Counters) {
         };
         let began = Instant::now();
         let make = job.make;
-        let (result, vulkan) = match &job.pending.trace {
+        let ((result, waiters), vulkan) = match &job.pending.trace {
             Some(trace) => {
                 trace.begin(began);
                 trace::capture_vulkan(make)
             }
             None => (make(), None),
         };
-        let nanos = began.elapsed().as_nanos() as u64;
+        let finished = Instant::now();
+        let nanos = finished.duration_since(began).as_nanos() as u64;
         // Publish the compiled pipeline immediately so any waiting draw thread resumes without
         // waiting on statistics bookkeeping
         job.pending.set(result);
+        // A completed shader part can link several dependent pipelines inline.
+        // They have their own timers and must not wait for the statistics lock.
+        for waiter in waiters {
+            waiter();
+        }
         if let Some(trace) = &job.pending.trace {
             trace.built(&job.describe, vulkan);
         }
-        record_stats(statistics, counters, nanos, job.describe);
+        record_stats(statistics, counters, finished, nanos, job.describe);
     }
 }
 
-fn record_stats(statistics: &Mutex<Statistics>, counters: &Counters, nanos: u64, describe: String) {
+fn record_stats(
+    statistics: &Mutex<Statistics>,
+    counters: &Counters,
+    finished: Instant,
+    nanos: u64,
+    describe: String,
+) {
     counters.made.fetch_add(1, Ordering::Relaxed);
     counters.nanos.fetch_add(nanos, Ordering::Relaxed);
+    let end = frey_gpu::freeze_journal::seconds() - finished.elapsed().as_secs_f64();
+    let start = end - nanos as f64 / 1e9;
     if nanos >= crate::recorder::JOURNAL_NANOS {
-        let end = frey_gpu::freeze_journal::seconds();
-        frey_gpu::freeze_journal::note(end - nanos as f64 / 1e9, end, || {
-            format!("pipeline thread made {describe}")
-        });
+        frey_gpu::freeze_journal::note(start, end, || format!("pipeline thread made {describe}"));
     }
     let mut statistics = statistics.lock().unwrap_or_else(|p| p.into_inner());
     statistics.made += 1;
     statistics.nanos += nanos;
     statistics.longest = statistics.longest.max(nanos);
-    statistics.all.push((
-        frey_gpu::freeze_journal::seconds() - nanos as f64 / 1e9,
-        nanos,
-        describe.clone(),
-    ));
+    statistics.all.push((start, nanos, describe.clone()));
     statistics.slowest.push((nanos, describe));
     statistics
         .slowest
@@ -309,6 +324,14 @@ impl PipelinePool {
         make: impl FnOnce() -> Result<vk::Pipeline, String> + Send + 'static,
         describe: String,
     ) -> Arc<Pending> {
+        self.make_with_waiters(move || (make(), Vec::new()), describe)
+    }
+
+    pub(crate) fn make_with_waiters(
+        &self,
+        make: impl FnOnce() -> Build + Send + 'static,
+        describe: String,
+    ) -> Arc<Pending> {
         let pending = Arc::new(Pending::traced(trace::Kind::Worker));
         self.queue_job(self.new_job(pending, make, describe))
     }
@@ -324,18 +347,32 @@ impl PipelinePool {
         if let Some(trace) = &pending.trace {
             trace.queue();
         }
-        self.queue_job(self.new_job(pending, make, describe))
+        self.queue_job(self.new_job(pending, move || (make(), Vec::new()), describe))
     }
 
     fn queue_job(&self, job: Job) -> Arc<Pending> {
-        let queue = self.jobs.queue.lock().unwrap_or_else(|p| p.into_inner());
-        self.enqueue(queue, job)
+        let pending = job.pending.clone();
+        let closed = {
+            let mut queue = self.jobs.queue.lock().unwrap_or_else(|p| p.into_inner());
+            if queue.closed {
+                true
+            } else {
+                queue.jobs.push_back(job);
+                false
+            }
+        };
+        if closed {
+            pending.set(Err("pipeline threads gone".into()));
+        } else {
+            self.jobs.added.notify_one();
+        }
+        pending
     }
 
     fn new_job(
         &self,
         pending: Arc<Pending>,
-        make: impl FnOnce() -> Result<vk::Pipeline, String> + Send + 'static,
+        make: impl FnOnce() -> Build + Send + 'static,
         describe: String,
     ) -> Job {
         self.prioritize_dependencies(&pending, [Arc::downgrade(&pending), Weak::new()]);
@@ -344,19 +381,6 @@ impl PipelinePool {
             describe,
             pending,
         }
-    }
-
-    fn enqueue(&self, mut queue: MutexGuard<'_, Queue>, job: Job) -> Arc<Pending> {
-        let pending = job.pending.clone();
-        if queue.closed {
-            drop(queue);
-            pending.set(Err("pipeline threads gone".into()));
-            return pending;
-        }
-        queue.jobs.push_back(job);
-        drop(queue);
-        self.jobs.added.notify_one();
-        pending
     }
 
     pub(crate) fn prioritize_dependencies(&self, pending: &Pending, targets: [Weak<Pending>; 2]) {

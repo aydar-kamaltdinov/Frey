@@ -80,3 +80,20 @@ pub fn ke_set_current_process_type(call: &mut Call) -> Result<Outcome, Failure> 
         .note_once("KeSetCurrentProcessType: the type is not kept (one title process)");
     Ok(Outcome::Return(0))
 }
+
+/// ERROR_DEVICE_NOT_CONNECTED (winerror.h)
+const ERROR_DEVICE_NOT_CONNECTED: u64 = 1167;
+
+/// XUsbcamGetState() → 0 (disconnected): NHL Legacy checks for 2 to start the USB camera
+/// driver (830D6140) and for 1 to report a camera connected (82ED77A0)
+pub fn x_usbcam_get_state(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel.note_once("XUsbcamGetState: no USB camera");
+    Ok(Outcome::Return(0))
+}
+
+/// XUsbcamSetConfig(...) → ERROR_DEVICE_NOT_CONNECTED: there is no USB camera
+pub fn x_usbcam_set_config(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel
+        .note_once("XUsbcamSetConfig: no USB camera, ERROR_DEVICE_NOT_CONNECTED");
+    Ok(Outcome::Return(ERROR_DEVICE_NOT_CONNECTED))
+}

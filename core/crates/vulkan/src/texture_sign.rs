@@ -20,8 +20,9 @@
 use ash::vk;
 
 use crate::xenos_formats::{
-    FORMAT_16, FORMAT_16_16, FORMAT_16_16_16_16, FORMAT_1_5_5_5, FORMAT_2_10_10_10, FORMAT_4_4_4_4,
-    FORMAT_5_6_5, FORMAT_8_8,
+    FORMAT_10_10_10_2, FORMAT_16, FORMAT_16_16, FORMAT_16_16_16_16, FORMAT_1_5_5_5,
+    FORMAT_2_10_10_10, FORMAT_32, FORMAT_32_32, FORMAT_32_32_32_32, FORMAT_4_4_4_4, FORMAT_5_5_5_1,
+    FORMAT_5_6_5, FORMAT_6_5_5, FORMAT_8_8,
 };
 use frey_gpu::texture::{FORMAT_8, FORMAT_8_8_8_8};
 
@@ -79,6 +80,14 @@ pub(crate) fn element(format: u32) -> Option<Element> {
         FORMAT_2_10_10_10 => element(4, [10, 10, 10, 2], false),
         FORMAT_16_16 => element(4, [16, 16, 0, 0], false),
         FORMAT_16_16_16_16 => element(8, [16, 16, 16, 16], false),
+        // `xenos_formats::FORMAT_6_5_5` and the rest: X from the lowest bits
+        FORMAT_6_5_5 => element(2, [5, 5, 6, 0], false),
+        FORMAT_5_5_5_1 => element(2, [1, 5, 5, 5], false),
+        FORMAT_10_10_10_2 => element(4, [2, 10, 10, 10], false),
+        // One component in every component, as 8 and 16
+        FORMAT_32 => element(4, [32, 0, 0, 0], true),
+        FORMAT_32_32 => element(8, [32, 32, 0, 0], false),
+        FORMAT_32_32_32_32 => element(16, [32, 32, 32, 32], false),
         _ => None,
     }
 }
@@ -138,12 +147,12 @@ pub(crate) fn component(raw: u32, bits: u32, sign: Sign, component: usize) -> f3
 }
 
 /// The four components of one element's little-endian value (after the endian swap)
-pub(crate) fn raw_components(value: u64, element: &Element) -> [u32; 4] {
+pub(crate) fn raw_components(value: u128, element: &Element) -> [u32; 4] {
     let mut shift = 0;
     let mut raw = [0u32; 4];
     for (out, &bits) in raw.iter_mut().zip(&element.bits) {
         if bits > 0 {
-            *out = ((value >> shift) & ((1u64 << bits) - 1)) as u32;
+            *out = ((value >> shift) & ((1u128 << bits) - 1)) as u32;
             shift += bits;
         }
     }
@@ -151,6 +160,38 @@ pub(crate) fn raw_components(value: u64, element: &Element) -> [u32; 4] {
         raw = [raw[0]; 4];
     }
     raw
+}
+
+fn snorm(value: f32) -> [u8; 2] {
+    ((value.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16).to_le_bytes()
+}
+
+/// Decoded BC channels have exactly 256 possible values. Reuse the scalar
+/// conversion (including its rounding) before filtering or mip generation.
+pub(crate) fn convert_blocks(
+    out: &mut Vec<u8>,
+    rgba: &[[u8; 4]],
+    bits: [u32; 4],
+    signs: [Sign; 4],
+) {
+    type Table = [[u8; 2]; 256];
+    static TABLES: std::sync::OnceLock<[Table; 4]> = std::sync::OnceLock::new();
+    const ZERO: Table = [[0; 2]; 256];
+    const ONE: Table = [i16::MAX.to_le_bytes(); 256];
+    let tables = TABLES.get_or_init(|| {
+        [Sign::Unsigned, Sign::Signed, Sign::Biased, Sign::Gamma]
+            .map(|sign| std::array::from_fn(|raw| snorm(component(raw as u32, 8, sign, 0))))
+    });
+    let [r, g, b, a] = std::array::from_fn(|i| match bits[i] {
+        8 => &tables[signs[i] as usize],
+        0 if i == 3 => &ONE,
+        0 => &ZERO,
+        _ => unreachable!("decoded block channel width"),
+    });
+    for &[x, y, z, w] in rgba {
+        let texel = [r[x as usize], g[y as usize], b[z as usize], a[w as usize]];
+        out.extend_from_slice(texel.as_flattened());
+    }
 }
 
 /// Appends one converted texel (`raw` components of `bits`, signs `signs`) in `format`
@@ -166,8 +207,7 @@ pub(crate) fn push_texel(
         if format == vk::Format::R32G32B32A32_SFLOAT {
             out.extend_from_slice(&value.to_le_bytes());
         } else {
-            let snorm = (value.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
-            out.extend_from_slice(&snorm.to_le_bytes());
+            out.extend_from_slice(&snorm(value));
         }
     }
 }
@@ -175,6 +215,24 @@ pub(crate) fn push_texel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoded_bc_matches_scalar_for_every_byte_and_sign_field() {
+        let pixels: Vec<_> = (0..=255u8).map(|x| [x, !x, x ^ 85, x ^ 170]).collect();
+        for bits in [[8; 4], [8, 8, 0, 0], [8, 0, 0, 0]] {
+            for field in 0..=255 {
+                let signs = signs(field);
+                let format = converted_format(bits);
+                let mut want = Vec::new();
+                for p in &pixels {
+                    push_texel(&mut want, p.map(u32::from), bits, &signs, format);
+                }
+                let mut got = Vec::new();
+                convert_blocks(&mut got, &pixels, bits, signs);
+                assert_eq!(got, want, "sign field {field}, layout {bits:?}");
+            }
+        }
+    }
 
     #[test]
     fn the_sign_field_gives_each_component_its_reading() {

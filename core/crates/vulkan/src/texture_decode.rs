@@ -32,6 +32,15 @@ pub(crate) struct TextureDecoder {
     sets: frey_gpu::fast_hash::FastMap<vk::Buffer, vk::DescriptorSet>,
 }
 
+/// What the compute pass writes. For biased channels the image view applies
+/// the fetch swizzle after conversion, as it does on the CPU path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Output {
+    Blocks,
+    Rgba8 { swizzle: u32 },
+    Snorm16 { signs: u32 },
+}
+
 /// One decode pass: word offsets in the upload buffer and the level's size (`decode.comp`)
 #[derive(Clone, Copy)]
 pub(crate) struct Pass {
@@ -42,15 +51,13 @@ pub(crate) struct Pass {
     pub width: u32,
     pub height: u32,
     pub format: u32,
-    pub swizzle: u32,
+    pub output: Output,
     pub tiled: bool,
     pub tail: (u32, u32),
     pub pitch_blocks: u32,
     pub endian: u32,
     /// Words of the texture's bytes from `source_word`
     pub words: u32,
-    /// Blocks only (swapped, untiled, in row order) for a native BC image, not texels
-    pub blocks_only: bool,
 }
 
 /// Bytes of the push constants (`decode.comp`)
@@ -182,7 +189,12 @@ impl TextureDecoder {
     fn push_bytes(pass: Pass) -> [u8; PUSH_BYTES as usize] {
         // In blocks_only mode (`decode.comp` p.mode == 1), the shader only distinguishes
         // 8-byte blocks (p.format == FORMAT_DXT1) from 16-byte blocks (all other formats).
-        let shader_format = if pass.blocks_only && pass.format == FORMAT_DXT5A {
+        let (mode, channels) = match pass.output {
+            Output::Rgba8 { swizzle } => (0, swizzle),
+            Output::Blocks => (1, 0),
+            Output::Snorm16 { signs } => (2, signs),
+        };
+        let shader_format = if pass.output == Output::Blocks && pass.format == FORMAT_DXT5A {
             FORMAT_DXT1
         } else {
             pass.format
@@ -195,14 +207,14 @@ impl TextureDecoder {
             pass.width,
             pass.height,
             shader_format,
-            pass.swizzle,
+            channels,
             pass.tiled as u32,
             pass.tail.0,
             pass.tail.1,
             pass.pitch_blocks,
             pass.endian,
             pass.words,
-            pass.blocks_only as u32,
+            mode,
         ];
         let mut bytes = [0u8; PUSH_BYTES as usize];
         for (dst, word) in bytes.chunks_exact_mut(4).zip(push) {
@@ -219,45 +231,7 @@ impl TextureDecoder {
         buffer: vk::Buffer,
         pass: Pass,
     ) -> Option<impl FnOnce(&ash::Device, vk::CommandBuffer) + Send + 'static> {
-        let set = self.set(device, buffer)?;
-        let (pipeline, layout) = (self.pipeline, self.layout);
-        let bytes = Self::push_bytes(pass);
-        let groups = (pass.blocks_x * pass.blocks_y).div_ceil(GROUP);
-        Some(move |device: &ash::Device, command: vk::CommandBuffer| {
-            let barrier = vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
-            // SAFETY: outside any rendering pass; the buffer lives until the submission ends;
-            // the blocks were written by the host before the submission
-            unsafe {
-                device.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, pipeline);
-                device.cmd_bind_descriptor_sets(
-                    command,
-                    vk::PipelineBindPoint::COMPUTE,
-                    layout,
-                    0,
-                    &[set],
-                    &[],
-                );
-                device.cmd_push_constants(
-                    command,
-                    layout,
-                    vk::ShaderStageFlags::COMPUTE,
-                    0,
-                    &bytes,
-                );
-                device.cmd_dispatch(command, groups, 1, 1);
-                device.cmd_pipeline_barrier(
-                    command,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::DependencyFlags::empty(),
-                    &[barrier],
-                    &[],
-                    &[],
-                );
-            }
-        })
+        self.prepare_passes(device, buffer, [pass])
     }
 
     /// Batches multiple decode passes over the same `buffer` with a single pipeline/descriptor
@@ -271,6 +245,15 @@ impl TextureDecoder {
         if passes.is_empty() {
             return None;
         }
+        self.prepare_passes(device, buffer, passes)
+    }
+
+    fn prepare_passes<I: IntoIterator<Item = Pass> + Send + 'static>(
+        &mut self,
+        device: &ash::Device,
+        buffer: vk::Buffer,
+        passes: I,
+    ) -> Option<impl FnOnce(&ash::Device, vk::CommandBuffer) + Send + 'static> {
         let set = self.set(device, buffer)?;
         let (pipeline, layout) = (self.pipeline, self.layout);
         Some(move |device: &ash::Device, command: vk::CommandBuffer| {
@@ -334,26 +317,64 @@ mod tests {
     #[test]
     #[ignore = "requires an available headless Vulkan device with compute"]
     fn compute_decoder_uploads_a_solid_bc1_block() {
-        const SOURCE_BYTES: u64 = 8;
-        const TEXEL_BYTES: u64 = 16 * 4;
+        check_decode(
+            FORMAT_DXT1,
+            Output::Rgba8 { swizzle: 0x688 },
+            &[0, 0xf8, 0, 0, 0, 0, 0, 0],
+            &[255, 0, 0, 255].repeat(16),
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an available headless Vulkan device with compute"]
+    fn biased_blocks_match_cpu_before_swizzle_and_filtering() {
+        use crate::texture_sign::{convert_blocks, signs};
+        use frey_gpu::compressed::{block_bytes, decode_block};
+        for (format, field) in [
+            (FORMAT_DXT1, 0x0a),
+            (FORMAT_DXT2_3, 0xa2),
+            (FORMAT_DXT4_5, 0x88),
+        ] {
+            let mut source = Vec::new();
+            let mut texels = Vec::new();
+            for byte in 0..=255u8 {
+                // Vary endpoints and selectors, including transparent BC1. Select
+                // the first BC3 alpha endpoint to cover all 256 conversion inputs.
+                let mut block = [byte; 16];
+                block[1] = !byte;
+                block[2] = 0;
+                block[3] = byte;
+                let data = &block[..block_bytes(format).unwrap() as usize];
+                source.extend_from_slice(data);
+                texels.extend(decode_block(format, data));
+            }
+            let mut expected = Vec::new();
+            convert_blocks(&mut expected, &texels, [8; 4], signs(field));
+            check_decode(format, Output::Snorm16 { signs: field }, &source, &expected);
+        }
+    }
+
+    fn check_decode(format: u32, output: Output, source: &[u8], expected: &[u8]) {
+        let blocks = source.len() as u32 / frey_gpu::compressed::block_bytes(format).unwrap();
+        let source_bytes = source.len() as u64;
+        let texel_bytes = expected.len() as u64;
         let context = Context::new().expect("headless Vulkan required");
         let mut decoder = TextureDecoder::new(context.vk(), vk::PipelineCache::null())
             .expect("texture compute pipeline required");
         let upload = context
             .buffer(
-                SOURCE_BYTES + TEXEL_BYTES,
+                source_bytes + texel_bytes,
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
                 true,
             )
             .unwrap();
         let readback = context
-            .buffer(TEXEL_BYTES, vk::BufferUsageFlags::TRANSFER_DST, true)
+            .buffer(texel_bytes, vk::BufferUsageFlags::TRANSFER_DST, true)
             .unwrap();
-        // SAFETY: an unused coherent host mapping. A solid red BC1 block uses selector zero
-        // for every pixel and places RGB565 red in the first endpoint.
+        // SAFETY: the coherent mapping is unused and covers the input and output.
         unsafe {
-            std::slice::from_raw_parts_mut(upload.mapped.unwrap(), SOURCE_BYTES as usize)
-                .copy_from_slice(&[0, 0xf8, 0, 0, 0, 0, 0, 0]);
+            std::slice::from_raw_parts_mut(upload.mapped.unwrap(), source.len())
+                .copy_from_slice(source);
         }
         let decode = decoder
             .prepare(
@@ -361,19 +382,18 @@ mod tests {
                 upload.buffer,
                 Pass {
                     source_word: 0,
-                    target_word: (SOURCE_BYTES / 4) as u32,
+                    target_word: (source_bytes / 4) as u32,
                     blocks_x: 1,
-                    blocks_y: 1,
+                    blocks_y: blocks,
                     width: 4,
-                    height: 4,
-                    format: FORMAT_DXT1,
-                    swizzle: 0x688, // X, Y, Z, W
+                    height: 4 * blocks,
+                    format,
+                    output,
                     tiled: false,
                     tail: (0, 0),
                     pitch_blocks: 1,
                     endian: 0,
-                    words: (SOURCE_BYTES / 4) as u32,
-                    blocks_only: false,
+                    words: (source_bytes / 4) as u32,
                 },
             )
             .expect("descriptor allocation");
@@ -381,8 +401,8 @@ mod tests {
             .submit_and_wait(|device, command| {
                 decode(device, command);
                 let copy = vk::BufferCopy::default()
-                    .src_offset(SOURCE_BYTES)
-                    .size(TEXEL_BYTES);
+                    .src_offset(source_bytes)
+                    .size(texel_bytes);
                 let to_host = vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                     .dst_access_mask(vk::AccessFlags::HOST_READ);
@@ -403,10 +423,8 @@ mod tests {
             .unwrap();
         // SAFETY: the transfer finished and the coherent buffer belongs to this test.
         let texels =
-            unsafe { std::slice::from_raw_parts(readback.mapped.unwrap(), TEXEL_BYTES as usize) };
-        assert!(texels
-            .chunks_exact(4)
-            .all(|pixel| pixel == [255, 0, 0, 255]));
+            unsafe { std::slice::from_raw_parts(readback.mapped.unwrap(), texel_bytes as usize) };
+        assert_eq!(texels, expected);
         decoder.destroy(context.vk());
         context.destroy_buffer(&readback);
         context.destroy_buffer(&upload);

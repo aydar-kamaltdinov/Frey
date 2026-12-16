@@ -103,6 +103,64 @@ fn retries_a_first_instruction_fetch_invalidated_by_a_write() {
 }
 
 #[test]
+fn cached_load_retry_keeps_its_exit_and_retires_only_on_completion() {
+    use crate::memory::LoadError;
+
+    struct Retry(FlatMemory, Option<LoadError>);
+    impl Memory for Retry {
+        fn code_epoch(&self) -> u64 {
+            self.0.code_epoch()
+        }
+        fn read(&mut self, address: u32, bytes: &mut [u8]) -> Result<(), MemoryFault> {
+            self.0.read(address, bytes)
+        }
+        fn write(&mut self, address: u32, bytes: &[u8]) -> Result<(), MemoryFault> {
+            self.0.write(address, bytes)
+        }
+        fn load(&mut self, address: u32, bytes: &mut [u8]) -> Result<(), LoadError> {
+            if let Some(error) = self.1 {
+                return Err(error);
+            }
+            self.0.load(address, bytes)
+        }
+    }
+
+    let _engines = crate::test_engines::shared();
+    let mut cpu = Interpreter::new();
+    let mut memory = Retry(FlatMemory::new(BASE, SIZE), None);
+    memory.write_u32(BASE, 0x84A4_0004).unwrap(); // lwzu r5,4(r4)
+    memory.write_u32(BASE + 4, 0x4400_0002).unwrap(); // sc
+    memory.write_u32(DATA, 42).unwrap();
+    let fault = MemoryFault {
+        address: DATA,
+        write: false,
+    };
+    for _ in 0..2 {
+        let mut state = ThreadState {
+            pc: BASE,
+            ..ThreadState::default()
+        };
+        state.gpr[4] = u64::from(DATA - 4);
+        for error in [LoadError::Pending(7), LoadError::Fault(fault)] {
+            memory.1 = Some(error);
+            assert_eq!(
+                cpu.run_block(&mut state, &mut memory, 64),
+                (0, Some(error.into()))
+            );
+            assert_eq!((state.pc, state.retired_instructions), (BASE, 0));
+            assert_eq!((state.gpr[4], state.gpr[5]), (u64::from(DATA - 4), 0));
+        }
+        memory.1 = None;
+        assert_eq!(
+            cpu.run_block(&mut state, &mut memory, 64),
+            (2, Some(Exit::SystemCall { level: 0 }))
+        );
+        assert_eq!((state.pc, state.retired_instructions), (BASE + 8, 2));
+        assert_eq!((state.gpr[4], state.gpr[5]), (u64::from(DATA), 42));
+    }
+}
+
+#[test]
 fn every_handler_name_is_a_table_row() {
     for (name, _) in super::handlers::handlers::<FlatMemory>() {
         assert!(
@@ -257,6 +315,26 @@ fn float_multiply_add_is_fused() {
     assert_eq!(state.fpr[1], 7.0);
 }
 
+/// fctiwz then fcfid, the way the console's compiler truncates a double (`fcfid` reads all 64
+/// bits): the pair gives the truncated value for negative numbers too
+#[test]
+fn a_word_conversion_read_back_as_a_doubleword_keeps_its_sign() {
+    const FCTIWZ_F8_F11: u32 = 0xFD00_581E;
+    const FCFID_F8_F8: u32 = 0xFD00_469C;
+    for (value, truncated) in [
+        (-1.0, -1.0),
+        (-1.75, -1.0),
+        (2.5, 2.0),
+        (-3.0e9, i32::MIN as f64),
+        (f64::NAN, i32::MIN as f64),
+    ] {
+        let (state, _) = run(&[FCTIWZ_F8_F11, FCFID_F8_F8], |state, _| {
+            state.fpr[11] = value
+        });
+        assert_eq!(state.fpr[8], truncated, "{value}");
+    }
+}
+
 #[test]
 fn single_load_converts_to_double() {
     // lfs f1,0(r3)
@@ -324,6 +402,20 @@ fn vpkd3d128_pack_3_puts_four_halves_after_the_first_four() {
         state.vr[56] = floats([5.0, 6.0, 7.0, 8.0]);
     });
     assert_eq!(state.vr[59], 0x3C00_4000_4200_4400_4500_4600_4700_4800_u128);
+}
+
+#[test]
+fn vpkd3d128_64bit_pack_with_32bit_type_zeroes_upper_word() {
+    // Red Dead Redemption 82942578: vpkd3d128 v51,v59,0,2,2 -> [0, 0, -1, -1]
+    // Red Dead Redemption 8239939C: vpkd3d128 v50,v63,0,3,0 -> [-1, -1, 0, 0]
+    let (state, _) = run(&[0x1A62_DE95, 0x1A43_FE15], |state, _| {
+        state.vr[51] = u128::MAX;
+        state.vr[59] = u128::MAX;
+        state.vr[50] = u128::MAX;
+        state.vr[63] = u128::MAX;
+    });
+    assert_eq!(state.vr[51], 0x0000_0000_0000_0000_FFFF_FFFF_FFFF_FFFF_u128);
+    assert_eq!(state.vr[50], 0xFFFF_FFFF_FFFF_FFFF_0000_0000_0000_0000_u128);
 }
 
 /// Handler results must fit two registers (decision F8)
@@ -487,4 +579,95 @@ fn non_java_mode_flushes_results_tiny_before_rounding() {
             assert_eq!(state.vr[3], expected, "{word:08X} vscr {vscr:#x}");
         }
     }
+}
+
+/// Every row of the decoder outside Book III (privileged: games run in user mode) has a
+/// handler: an instruction the decoder knows never stops a game as unimplemented
+#[test]
+fn every_user_mode_instruction_has_a_handler() {
+    use super::dispatch::InstructionDispatch;
+    use crate::isa::Source;
+    let dispatch = InstructionDispatch::<FlatMemory>::new();
+    let decoder = dispatch.decoder();
+    let missing: Vec<&str> = (0..decoder.row_count() as u16)
+        .filter(|&index| decoder.row(index).source != Source::PowerPcBook3)
+        .filter(|&index| dispatch.handler(index).is_none())
+        .map(|index| decoder.row(index).mnemonic)
+        .collect();
+    assert!(missing.is_empty(), "rows without a handler: {missing:?}");
+}
+
+/// The VA-form multiply-sums read vA, vB and vC from their fields and set VSCR[SAT] when they
+/// saturate; vsumsws (VX form) clears words 0-2. vmsumshs v3,v1,v2,v4 (xo 41) and
+/// vsumsws v5,v1,v4 (xo 1928), AltiVec PEM
+#[test]
+fn integer_multiply_sums_take_their_operands_and_saturate() {
+    const VSCR_SATURATED: u32 = 1;
+    let multiply_sum = (4 << 26) | (3 << 21) | (1 << 16) | (2 << 11) | (4 << 6) | 41;
+    let sum_across = (4 << 26) | (5 << 21) | (1 << 16) | (4 << 11) | 1928;
+    let decoder = crate::isa::decode::Decoder::new();
+    assert_eq!(
+        decoder.decode(multiply_sum).unwrap().opcode.mnemonic,
+        "vmsumshs"
+    );
+    assert_eq!(
+        decoder.decode(sum_across).unwrap().opcode.mnemonic,
+        "vsumsws"
+    );
+    let words = |w: [u32; 4]| w.iter().fold(0u128, |v, &x| (v << 32) | u128::from(x));
+    let (state, _) = run(&[multiply_sum, sum_across], |state, _| {
+        // halfwords (2, 3) and (-1, 0) in each word of v1; (4, 5) and (1, 0) in v2
+        state.vr[1] = words([0x0002_0003, 0xFFFF_0000, 0x0002_0003, 0x0002_0003]);
+        state.vr[2] = words([0x0004_0005, 0x0001_0000, 0x0004_0005, 0x0004_0005]);
+        state.vr[4] = words([100, 7, 0x7FFF_FFFF, 0]);
+    });
+    assert_eq!(state.vr[3], words([123, 6, 0x7FFF_FFFF, 23]));
+    // v1's words as signed (three 0x0002_0003 and -0x1_0000) and v4's word 3 (0)
+    assert_eq!(state.vr[5], words([0, 0, 0, 3 * 0x0002_0003 - 0x1_0000]));
+    assert_eq!(state.vscr & VSCR_SATURATED, VSCR_SATURATED);
+}
+
+#[test]
+fn single_block_stops_at_a_branch_to_the_next_instruction_cold_and_warm() {
+    let _engines = crate::test_engines::shared();
+    let mut memory = FlatMemory::new(BASE, SIZE);
+    memory.write_u32(BASE, 0x4800_0004).unwrap(); // b .+4
+    memory.write_u32(BASE + 4, 0x3860_0007).unwrap(); // li r3,7
+    let mut interpreter = Interpreter::new();
+    let mut state = ThreadState::default();
+    for retired in 1..=2 {
+        state.pc = BASE;
+        assert_eq!(interpreter.run_block(&mut state, &mut memory, 2), (1, None));
+        assert_eq!((state.pc, state.retired_instructions), (BASE + 4, retired));
+        assert_eq!(state.gpr[3], 0);
+    }
+    state.pc = BASE;
+    assert_eq!(interpreter.run(&mut state, &mut memory, 2), (2, None));
+    assert_eq!(state.gpr[3], 7);
+}
+
+#[test]
+fn vmx128_unpacks_tell_bytes_from_halfwords() {
+    // Far Cry 4 838A1B58, 838A1B6C: vupkhsb128 v62,v62 ; vupkhsh128 v62,v62 (byte indices to
+    // words), then the low forms
+    let bytes = 0x0009_01FE_0A0B_0C0D_1011_8013_1415_1617_u128;
+    let (state, _) = run(&[0x1BC0_F385, 0x1BC0_F7A5], |state, _| state.vr[62] = bytes);
+    assert_eq!(state.vr[62], 0x0000_0000_0000_0009_0000_0001_FFFF_FFFE_u128);
+    let (state, _) = run(&[0x1BC0_F3C5, 0x1BC0_F7E5], |state, _| state.vr[62] = bytes);
+    assert_eq!(state.vr[62], 0x0000_0014_0000_0015_0000_0016_0000_0017_u128);
+}
+
+#[test]
+fn vupkd3d128_normshort4_biases_four_signed_halves_into_three() {
+    // NHL Legacy Edition 83729174: vupkd3d128 v57,v0,16 of zero is 3.0 in every element
+    let (state, _) = run(&[0x1B30_07F4], |state, _| {
+        state.vr[0] = 0;
+        state.vr[57] = u128::MAX;
+    });
+    assert_eq!(state.vr[57], 0x4040_0000_4040_0000_4040_0000_4040_0000_u128);
+    // Words 2 and 3, high half first; words 0 and 1 are not read
+    let (state, _) = run(&[0x1B30_07F4], |state, _| {
+        state.vr[0] = 0x1234_5678_9ABC_DEF0_0001_FFFF_7FFF_8001_u128;
+    });
+    assert_eq!(state.vr[57], 0x4040_0001_403F_FFFF_4040_7FFF_403F_8001_u128);
 }

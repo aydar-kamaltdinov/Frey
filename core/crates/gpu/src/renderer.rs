@@ -130,6 +130,18 @@ pub trait Renderer: Send {
     /// captured draws and writes their extents where `extents_event` named
     fn write_extents(&mut self, _bus: &mut dyn GpuBus) {}
 
+    /// A guest CPU access touched a page protected by `GpuBus::protect_gpu_read` at `physical`:
+    /// materialize any GPU-resident resolve output covering `physical` into guest RAM and lift
+    /// its read protection before the CPU access completes.
+    fn materialize_gpu_read(&mut self, _bus: &mut dyn GpuBus, _physical: u32) {}
+
+    /// An asynchronous guest CPU access is parked waiting for `PAGE_GPU_READ` to clear on the
+    /// page containing `physical`. Ensures the readback copy is submitted to the GPU without
+    /// stalling command-ring recording while earlier draws are still in flight.
+    fn request_gpu_read(&mut self, bus: &mut dyn GpuBus, physical: u32) {
+        self.materialize_gpu_read(bus, physical);
+    }
+
     /// The command processor has nothing more to do for now: results the title may poll for
     /// (`sample_count`) are completed and written.
     fn idle(&mut self, _bus: &mut dyn GpuBus) {}

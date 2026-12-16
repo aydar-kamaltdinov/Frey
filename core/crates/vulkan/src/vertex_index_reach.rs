@@ -48,11 +48,12 @@ const ELEMENT_LIMIT: f32 = 16_777_216.0;
 const RELATIVE_ERROR: f32 = 1.0 / 1_048_576.0;
 
 /// The opcodes `Definitions::scalar` reads: the instructions worth collecting for it
-pub(crate) const READ_OPCODES: [u16; 12] = [
+pub(crate) const READ_OPCODES: [u16; 13] = [
     op::COMPOSITE_EXTRACT,
     op::COMPOSITE_INSERT,
     op::COMPOSITE_CONSTRUCT,
     op::VECTOR_SHUFFLE,
+    op::SELECT,
     op::F_ADD,
     op::F_SUB,
     op::F_MUL,
@@ -78,6 +79,8 @@ pub enum Expr {
     Subtract(Box<Expr>, Box<Expr>),
     Multiply(Box<Expr>, Box<Expr>),
     Divide(Box<Expr>, Box<Expr>),
+    /// Either of two values (a conditional selection, independent of its condition)
+    Select(Box<Expr>, Box<Expr>),
     Negate(Box<Expr>),
     Floor(Box<Expr>),
     Truncate(Box<Expr>),
@@ -232,7 +235,11 @@ impl Expr {
                     found.push(*field);
                 }
             }
-            Expr::Add(a, b) | Expr::Subtract(a, b) | Expr::Multiply(a, b) | Expr::Divide(a, b) => {
+            Expr::Add(a, b)
+            | Expr::Subtract(a, b)
+            | Expr::Multiply(a, b)
+            | Expr::Divide(a, b)
+            | Expr::Select(a, b) => {
                 a.fields(found);
                 b.fields(found);
             }
@@ -286,6 +293,10 @@ impl Expr {
                     a.high / b.high,
                 ];
                 Interval::rounded(&corners, Interval::of(&corners)?.magnitude())
+            }
+            Expr::Select(a, b) => {
+                let (a, b) = (of(a)?, of(b)?);
+                Interval::of(&[a.low, a.high, b.low, b.high])
             }
             Expr::Negate(a) => {
                 let a = of(a)?;
@@ -509,6 +520,7 @@ impl Definitions<'_> {
             op::COMPOSITE_EXTRACT if operands.len() == 2 => {
                 return self.component_within(operands[0], operands[1], left)
             }
+            op::SELECT if operands.len() == 3 => Expr::Select(scalar(1, left)?, scalar(2, left)?),
             op::F_ADD => Expr::Add(scalar(0, left)?, scalar(1, left)?),
             op::F_SUB => Expr::Subtract(scalar(0, left)?, scalar(1, left)?),
             op::F_MUL => Expr::Multiply(scalar(0, left)?, scalar(1, left)?),
@@ -572,6 +584,11 @@ impl Definitions<'_> {
                     from @ 4..=7 => self.component_within(operands[1], from - 4, left),
                     _ => None,
                 }
+            }
+            op::SELECT if operands.len() == 3 => {
+                let a = self.component_within(operands[1], component, left)?;
+                let b = self.component_within(operands[2], component, left)?;
+                Some(Expr::Select(Box::new(a), Box::new(b)))
             }
             op::F_ADD => both(Expr::Add, left),
             op::F_SUB => both(Expr::Subtract, left),
@@ -961,5 +978,28 @@ mod tests {
         let mut fields = Vec::new();
         Expr::Add(boxed(index.clone()), boxed(index)).fields(&mut fields);
         assert_eq!(fields, vec![field]);
+    }
+
+    #[test]
+    fn a_selected_index_covers_both_branches() {
+        let (float, vec4) = (1, 2);
+        let (zero, one, cond, vec_cond) = (3, 4, 5, 6);
+        let words: Vec<(u16, Vec<u32>)> = vec![
+            (op::SELECT, vec![float, 20, cond, one, zero]),
+            (op::COMPOSITE_CONSTRUCT, vec![vec4, 21, one, zero, zero, zero]),
+            (op::COMPOSITE_CONSTRUCT, vec![vec4, 22, zero, one, zero, zero]),
+            (op::SELECT, vec![vec4, 23, vec_cond, 21, 22]),
+            (op::COMPOSITE_EXTRACT, vec![float, 24, 23, 0]),
+        ];
+        let mut definitions = Definitions::default();
+        for (opcode, words) in &words {
+            definitions.instructions.insert(words[1], (*opcode, words));
+        }
+        definitions.literals.insert(zero, 0.0);
+        definitions.literals.insert(one, 1.0);
+        for id in [20, 24] {
+            let expr = definitions.scalar(id).expect("select expression");
+            assert_eq!(expr.elements(0, 1000, &none), Some((0, 2)));
+        }
     }
 }

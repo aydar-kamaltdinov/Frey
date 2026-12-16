@@ -5,8 +5,9 @@
 //! the queue of interrupt sources delivered to it.
 //!
 //! Interrupt sources (assumption, Obsidian "Frey/10 GPU Xenos"): 0 = vertical blank (60 Hz),
-//! 1 = a PM4 INTERRUPT packet. The callback runs on a system guest thread when it is scheduled
-//! (no preemption yet), like the console's ISR → DPC path but without its latency guarantees.
+//! 1 = a PM4 INTERRUPT packet. The callback runs on a system guest thread of the highest
+//! priority (`hle::xboxkrnl::video::INTERRUPT_PRIORITY`), which takes its processor from the
+//! title's threads below DPC level at the end of their slice.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -31,6 +32,8 @@ pub struct Graphics {
     pub gpu_thread: Option<GpuThread>,
     /// The frame count at the last service, to notice new frames
     pub last_frames: u64,
+    /// Shared code of the interrupt thread, installed once.
+    pub interrupt_stub: u32,
     /// (function, context) from VdSetGraphicsInterruptCallback
     pub interrupt_callback: Option<(u32, u32)>,
     /// Interrupts waiting for the callback: (source, the processor it is delivered on)

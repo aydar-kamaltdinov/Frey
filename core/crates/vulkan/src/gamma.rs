@@ -29,37 +29,29 @@ pub struct GammaPipeline {
 
 impl GammaPipeline {
     pub fn new(device: &ash::Device) -> Result<Self, vk::Result> {
-        let binding = |index| {
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(index)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-        };
-        let bindings = [binding(0), binding(1)];
+        let set_layout = crate::copy::fragment_sampler_set_layout(device, 2)?;
+        let set_layouts = [set_layout];
         // SAFETY: object creation with valid infos; destroyed in `destroy`
-        unsafe {
-            let set_layout = device.create_descriptor_set_layout(
-                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
-                None,
-            )?;
-            let set_layouts = [set_layout];
-            let layout = device.create_pipeline_layout(
+        let layout = unsafe {
+            device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts),
                 None,
-            )?;
-            let vertex = crate::copy::fullscreen_vertex(device)?;
-            let fragment = crate::copy::shader_module(device, FRAGMENT_SPIRV)?;
-            let pipeline =
-                crate::copy::fullscreen_pipeline(device, layout, vertex, fragment, OUTPUT_FORMAT);
+            )?
+        };
+        let vertex = crate::copy::fullscreen_vertex(device)?;
+        let fragment = crate::copy::shader_module(device, FRAGMENT_SPIRV)?;
+        let pipeline =
+            crate::copy::fullscreen_pipeline(device, layout, vertex, fragment, OUTPUT_FORMAT);
+        // SAFETY: shader modules are no longer needed once the pipeline is created
+        unsafe {
             device.destroy_shader_module(vertex, None);
             device.destroy_shader_module(fragment, None);
-            Ok(Self {
-                set_layout,
-                layout,
-                pipeline: pipeline?,
-            })
         }
+        Ok(Self {
+            set_layout,
+            layout,
+            pipeline: pipeline?,
+        })
     }
 
     /// The pass's descriptor set, from `pool`: `source` and `ramp` (both
@@ -72,31 +64,14 @@ impl GammaPipeline {
         source: vk::ImageView,
         ramp: vk::ImageView,
     ) -> Result<vk::DescriptorSet, vk::Result> {
-        let layouts = [self.set_layout];
-        let image_info = |view| {
-            [vk::DescriptorImageInfo::default()
-                .sampler(sampler)
-                .image_view(view)
-                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)]
-        };
-        let (source_info, ramp_info) = (image_info(source), image_info(ramp));
-        // SAFETY: allocation from the caller's pool, then valid writes into the new set
-        unsafe {
-            let set = device.allocate_descriptor_sets(
-                &vk::DescriptorSetAllocateInfo::default()
-                    .descriptor_pool(pool)
-                    .set_layouts(&layouts),
-            )?[0];
-            let writes = [(0, &source_info), (1, &ramp_info)].map(|(binding, info)| {
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(binding)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(info)
-            });
-            device.update_descriptor_sets(&writes, &[]);
-            Ok(set)
-        }
+        crate::copy::allocate_sampler_set(
+            device,
+            pool,
+            self.set_layout,
+            sampler,
+            &[source, ramp],
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        )
     }
 
     /// Records the pass with `set` (`set`) into `target` (an `OUTPUT_FORMAT` image and view
@@ -149,14 +124,7 @@ impl GammaPipeline {
                 &[set],
                 &[],
             );
-            device.cmd_set_viewport(
-                command,
-                0,
-                &[vk::Viewport::default()
-                    .width(width as f32)
-                    .height(height as f32)
-                    .max_depth(1.0)],
-            );
+            device.cmd_set_viewport(command, 0, &[crate::copy::viewport_of(area)]);
             device.cmd_set_scissor(command, 0, &[area]);
             device.cmd_draw(command, VERTICES, 1, 0, 0);
             device.cmd_end_rendering(command);

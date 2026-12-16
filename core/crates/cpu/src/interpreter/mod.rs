@@ -24,12 +24,13 @@ mod load_store;
 mod rotate;
 mod system;
 mod vector;
+pub(crate) use vector::scan_result;
 
 #[cfg(test)]
 mod tests;
 
 use crate::isa::Decoder;
-use crate::memory::{Memory, MemoryFault};
+use crate::memory::{LoadError, Memory, MemoryFault};
 use crate::state::ThreadState;
 
 /// Why the interpreter stopped. Unless noted, `pc` still points at the instruction.
@@ -44,14 +45,17 @@ pub enum Exit {
         word: u32,
     },
     MemoryFault(MemoryFault),
+    /// The load has not executed. Retry it at the same PC once the page is ready.
+    PendingLoad {
+        page: u32,
+    },
     /// No table row matches the word
     Undefined {
         word: u32,
     },
     /// The row exists but has no handler yet
     Unimplemented {
-        /// A thin pointer (not `&str`) keeps `Exit` at 16 bytes, so handler results come back
-        /// in registers
+        /// A thin pointer keeps `Exit` at 16 bytes.
         mnemonic: &'static &'static str,
         word: u32,
     },
@@ -88,6 +92,15 @@ impl From<MemoryFault> for Exit {
     }
 }
 
+impl From<LoadError> for Exit {
+    fn from(error: LoadError) -> Self {
+        match error {
+            LoadError::Fault(fault) => Self::MemoryFault(fault),
+            LoadError::Pending(page) => Self::PendingLoad { page },
+        }
+    }
+}
+
 /// How the PC moves after an instruction.
 pub(crate) enum Flow {
     Next,
@@ -95,7 +108,21 @@ pub(crate) enum Flow {
 }
 
 pub(crate) type ExecResult = Result<Flow, Exit>;
-pub(crate) type Handler<M> = fn(&mut Core<M>, u32) -> ExecResult;
+// Return the common path in registers. Only faults and exits touch the out-parameter.
+pub(crate) type Handler<M> =
+    fn(&mut ThreadState, &mut M, u32, u32, &mut Option<Exit>) -> Option<Flow>;
+
+#[inline(always)]
+pub(crate) fn invoke<M: Memory>(
+    handler: Handler<M>,
+    state: &mut ThreadState,
+    memory: &mut M,
+    pc: u32,
+    word: u32,
+) -> ExecResult {
+    let mut exit = None;
+    handler(state, memory, pc, word, &mut exit).ok_or_else(|| exit.expect("missing exit"))
+}
 
 const INSTRUCTION_BYTES: u32 = 4;
 
@@ -118,6 +145,20 @@ impl<M: Memory> Interpreter<M> {
             dispatch: InstructionDispatch::new(),
             cache: cache::DecodeCache::new(),
         }
+    }
+
+    /// Only words already fetched under the code watch. A partial decode is not a loop.
+    pub(crate) fn decoded_words(&self, pc: u32, words: &mut [u32]) -> Option<()> {
+        if !break_points().is_empty() {
+            return None;
+        }
+        for (i, w) in words.iter_mut().enumerate() {
+            *w = self
+                .cache
+                .get(pc.checked_add(i as u32 * INSTRUCTION_BYTES)?)?
+                .1;
+        }
+        Some(())
     }
 
     pub fn decoder(&self) -> &Decoder {
@@ -146,68 +187,7 @@ impl<M: Memory> Interpreter<M> {
         memory: &mut M,
         max_steps: u64,
     ) -> (u64, Option<Exit>) {
-        crate::state::note_running_thread(state);
-        let mut steps = 0;
-        let mut exit = None;
-        'pages: while steps < max_steps {
-            let epoch = memory.code_epoch();
-            self.cache.sync(epoch);
-            let mut pc = state.pc;
-            if let Some(page) = self.cache.page(pc) {
-                let mut index = (pc >> 2) as usize & (cache::SLOTS - 1);
-                while let (Some(handler), word) = page[index] {
-                    let mut core = Core { state, memory, pc };
-                    match handler(&mut core, word) {
-                        Ok(Flow::Next) => {
-                            steps += 1;
-                            pc = pc.wrapping_add(INSTRUCTION_BYTES);
-                            index += 1;
-                            if index == cache::SLOTS
-                                || steps >= max_steps
-                                || memory.code_epoch() != epoch
-                            {
-                                state.pc = pc;
-                                continue 'pages;
-                            }
-                        }
-                        Ok(Flow::Branch(target)) => {
-                            steps += 1;
-                            // Loops mostly stay in their page
-                            if (target ^ pc) >> cache::PAGE_SHIFT != 0
-                                || steps >= max_steps
-                                || memory.code_epoch() != epoch
-                            {
-                                state.pc = target;
-                                continue 'pages;
-                            }
-                            pc = target;
-                            index = (pc >> 2) as usize & (cache::SLOTS - 1);
-                        }
-                        Err(stop) if stop.after_instruction() => {
-                            steps += 1;
-                            state.pc = pc.wrapping_add(INSTRUCTION_BYTES);
-                            exit = Some(stop);
-                            break 'pages;
-                        }
-                        Err(stop) => {
-                            state.pc = pc;
-                            exit = Some(stop);
-                            break 'pages;
-                        }
-                    }
-                }
-                state.pc = pc;
-            }
-            // Not decoded yet: one instruction through the decoding path
-            if let Some(stop) = self.execute(state, memory) {
-                steps += stop.after_instruction() as u64;
-                exit = Some(stop);
-                break;
-            }
-            steps += 1;
-        }
-        state.retired_instructions += steps;
-        (steps, exit)
+        self.run_inner::<false>(state, memory, max_steps)
     }
 
     /// Runs one basic block (up to the first branch, exit, page boundary or `max_steps`):
@@ -219,22 +199,29 @@ impl<M: Memory> Interpreter<M> {
         memory: &mut M,
         max_steps: u64,
     ) -> (u64, Option<Exit>) {
+        self.run_inner::<true>(state, memory, max_steps)
+    }
+
+    // Specialize the cached loop so the full interpreter can follow in-page branches
+    // without a runtime mode check. Both paths honor the same Flow on a cache miss.
+    fn run_inner<const SINGLE_BLOCK: bool>(
+        &mut self,
+        state: &mut ThreadState,
+        memory: &mut M,
+        max_steps: u64,
+    ) -> (u64, Option<Exit>) {
         crate::state::note_running_thread(state);
-        if max_steps == 0 {
-            return (0, None);
-        }
-        let epoch = memory.code_epoch();
-        self.cache.sync(epoch);
         let mut steps = 0;
-        let mut pc = state.pc;
-        let page_of_start = pc >> cache::PAGE_SHIFT;
-        while steps < max_steps {
+        let mut exit = None;
+        'pages: while steps < max_steps {
+            let epoch = memory.code_epoch();
+            self.cache.sync(epoch);
+            let mut pc = state.pc;
             if let Some(page) = self.cache.page(pc) {
                 let mut index = (pc >> 2) as usize & (cache::SLOTS - 1);
                 while let (Some(handler), word) = page[index] {
-                    let mut core = Core { state, memory, pc };
-                    match handler(&mut core, word) {
-                        Ok(Flow::Next) => {
+                    match handler(state, memory, pc, word, &mut exit) {
+                        Some(Flow::Next) => {
                             steps += 1;
                             pc = pc.wrapping_add(INSTRUCTION_BYTES);
                             index += 1;
@@ -243,55 +230,69 @@ impl<M: Memory> Interpreter<M> {
                                 || memory.code_epoch() != epoch
                             {
                                 state.pc = pc;
-                                state.retired_instructions += steps;
-                                return (steps, None);
+                                if SINGLE_BLOCK {
+                                    break 'pages;
+                                }
+                                continue 'pages;
                             }
                         }
-                        Ok(Flow::Branch(target)) => {
+                        Some(Flow::Branch(target)) => {
                             steps += 1;
-                            state.pc = target;
-                            state.retired_instructions += steps;
-                            return (steps, None);
+                            if SINGLE_BLOCK {
+                                state.pc = target;
+                                break 'pages;
+                            }
+                            // Loops mostly stay in their page
+                            if (target ^ pc) >> cache::PAGE_SHIFT != 0
+                                || steps >= max_steps
+                                || memory.code_epoch() != epoch
+                            {
+                                state.pc = target;
+                                continue 'pages;
+                            }
+                            pc = target;
+                            index = (pc >> 2) as usize & (cache::SLOTS - 1);
                         }
-                        Err(stop) if stop.after_instruction() => {
-                            steps += 1;
-                            state.pc = pc.wrapping_add(INSTRUCTION_BYTES);
-                            state.retired_instructions += steps;
-                            return (steps, Some(stop));
-                        }
-                        Err(stop) => {
+                        None => {
+                            if exit.is_some_and(|reason| reason.after_instruction()) {
+                                steps += 1;
+                                pc = pc.wrapping_add(INSTRUCTION_BYTES);
+                            }
                             state.pc = pc;
-                            state.retired_instructions += steps;
-                            return (steps, Some(stop));
+                            break 'pages;
                         }
                     }
                 }
                 state.pc = pc;
             }
-            // Decode and run one instruction; stop if it branched, exited, or left the page.
+            // Not decoded yet: one instruction through the decoding path
             let before = state.pc;
-            if let Some(stop) = self.execute(state, memory) {
-                steps += stop.after_instruction() as u64;
-                state.retired_instructions += steps;
-                return (steps, Some(stop));
-            }
-            steps += 1;
-            pc = state.pc;
-            if pc != before.wrapping_add(INSTRUCTION_BYTES)
-                || (pc >> cache::PAGE_SHIFT) != page_of_start
-                || memory.code_epoch() != epoch
-            {
-                break;
+            match self.execute(state, memory) {
+                Ok(flow) => {
+                    steps += 1;
+                    if SINGLE_BLOCK
+                        && (matches!(flow, Flow::Branch(_))
+                            || (state.pc ^ before) >> cache::PAGE_SHIFT != 0
+                            || memory.code_epoch() != epoch)
+                    {
+                        break;
+                    }
+                }
+                Err(stop) => {
+                    steps += stop.after_instruction() as u64;
+                    exit = Some(stop);
+                    break;
+                }
             }
         }
         state.retired_instructions += steps;
-        (steps, None)
+        (steps, exit)
     }
 
     /// Executes one instruction.
     pub fn step(&mut self, state: &mut ThreadState, memory: &mut M) -> Option<Exit> {
         crate::state::note_running_thread(state);
-        let exit = self.execute(state, memory);
+        let exit = self.execute(state, memory).err();
         if exit.is_none() || exit.is_some_and(|exit| exit.after_instruction()) {
             state.retired_instructions += 1;
         }
@@ -305,37 +306,26 @@ impl<M: Memory> Interpreter<M> {
 
     /// Executes one instruction without counting it.
     #[inline(always)]
-    fn execute(&mut self, state: &mut ThreadState, memory: &mut M) -> Option<Exit> {
+    fn execute(&mut self, state: &mut ThreadState, memory: &mut M) -> ExecResult {
         let pc = state.pc;
         self.cache.sync(memory.code_epoch());
         let (handler, word) = match self.cache.get(pc) {
             Some(decoded) => decoded,
-            None => match self.decode_at(pc, memory) {
-                Ok(decoded) => decoded,
-                Err(exit) => return Some(exit),
-            },
+            None => self.decode_at(pc, memory)?,
         };
         let next = pc.wrapping_add(INSTRUCTION_BYTES);
         memory.note_instruction(pc, state.lr as u32);
         if !break_points().is_empty() {
             report_break(pc, state, memory);
         }
-        let mut core = Core { state, memory, pc };
-        match handler(&mut core, word) {
-            Ok(Flow::Next) => {
-                state.pc = next;
-                None
-            }
-            Ok(Flow::Branch(target)) => {
-                state.pc = target;
-                None
-            }
-            Err(exit) if exit.after_instruction() => {
-                state.pc = next;
-                Some(exit)
-            }
-            Err(exit) => Some(exit),
+        let result = invoke(handler, state, memory, pc, word);
+        match &result {
+            Ok(Flow::Next) => state.pc = next,
+            Ok(Flow::Branch(target)) => state.pc = *target,
+            Err(exit) if exit.after_instruction() => state.pc = next,
+            Err(_) => {}
         }
+        result
     }
 }
 

@@ -8,6 +8,11 @@
 //! frey-disasm <dump|file.xex> --at <hex address> [--count N]   listing
 //! ```
 //!
+//! `--update <package or its directory>` lists the executable as that title update makes it.
+//!
+//! ```text
+//! ```
+//!
 //! The coverage report answers "which table rows does this game use, and which code words does
 //! the table not decode" — the to-do list for the interpreter. Every word of a code section is
 //! counted, so data embedded in code (jump tables, constants) shows up as undecoded words too.
@@ -42,7 +47,7 @@ fn main() -> ExitCode {
 
 fn usage() -> Error {
     Error::malformed(
-        "usage: frey-disasm <dump|xex> (--coverage [--out file] | --at <hex> [--count N])",
+        "usage: frey-disasm <dump|xex> [--update <package>] (--coverage [--out file] | --at <hex> [--count N])",
     )
 }
 
@@ -57,9 +62,7 @@ fn load(path: &Path) -> Result<Xex> {
 
 fn run(arguments: &[String]) -> Result<()> {
     let path = arguments.first().ok_or_else(usage)?;
-    let xex = load(Path::new(path))?;
-    let image = xex.decode_image()?.data;
-    let base = xex.image_base()?;
+    let mut xex = load(Path::new(path))?;
     let mut rest = arguments[1..].iter();
     let mut out = None;
     let mut at = None;
@@ -69,6 +72,15 @@ fn run(arguments: &[String]) -> Result<()> {
         match argument.as_str() {
             "--coverage" => coverage = true,
             "--out" => out = rest.next().cloned(),
+            "--update" => {
+                let package = rest.next().ok_or_else(usage)?;
+                let (update, log) =
+                    frey_system::kernel::title_update::apply(&[package.into()], &xex);
+                log.iter().for_each(|line| eprintln!("{line}"));
+                xex = update
+                    .and_then(|update| update.executable)
+                    .ok_or_else(|| Error::malformed("no title update with an executable patch"))?;
+            }
             "--at" => {
                 at = rest
                     .next()
@@ -83,6 +95,8 @@ fn run(arguments: &[String]) -> Result<()> {
             _ => return Err(usage()),
         }
     }
+    let image = xex.decode_image()?.data;
+    let base = xex.image_base()?;
     let interpreter = Interpreter::<frey_cpu::memory::FlatMemory>::new();
     let decoder = interpreter.decoder();
     if let Some(address) = at {

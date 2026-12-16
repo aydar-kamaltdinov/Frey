@@ -209,7 +209,7 @@ mod tests {
     fn program(combined: bool) -> Translated {
         let ctrl = ControlConstants::default();
         let mut b = Builder::new(Stage::Vertex, 0, &ctrl);
-        let input = b.load_constant_at(0, false);
+        let input = b.load_constant_at(0, ConstantAddress::Absolute);
         let x = b.component(input, 0);
         let zero = b.fconst(0.0);
         let condition = b.compare(op::F_ORD_GREATER_THAN, x, zero, false);
@@ -264,7 +264,7 @@ mod tests {
     fn single_exec_clause_with_per_instruction_predication_merges_into_one_selection() {
         let ctrl = ControlConstants::default();
         let mut b = Builder::new(Stage::Vertex, 0, &ctrl);
-        let input = b.load_constant_at(0, false);
+        let input = b.load_constant_at(0, ConstantAddress::Absolute);
         let x = b.component(input, 0);
         let zero = b.fconst(0.0);
         let condition = b.compare(op::F_ORD_GREATER_THAN, x, zero, false);

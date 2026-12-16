@@ -11,19 +11,25 @@
 //! whose bytes changed since recorded, the complete gamma LUT when it changes, and the call
 //! itself. After `frames` frame ends the file
 //! is finished and calls only pass through; with a trigger file (`when_file`) the next time it
-//! appears begins the next recording, numbered (`numbered_path`).
+//! appears begins the next recording, numbered (`numbered_path`); the same goes for each request
+//! (`when_requested`, the app's "Record frames" button).
 //!
 //! [`Replay`] reads a recording back: [`Replay::next`] applies registers and memory to its own
 //! [`ReplayBus`] and returns the call to make on a fresh renderer.
 //!
-//! File: "FREYREC1", then an lz4 frame of events (little-endian): tag u8 —
+//! File: "FREYREC2" (also reads legacy "FREYREC1"), then an lz4 frame of events (little-endian): tag u8 —
 //! 1 memory (address u32, length u32, bytes), 2 registers (count u32, then index u32 + value u32
 //! each), 3 draw (opcode u8, initiator u32, then payload, vertex shader, pixel shader as count
 //! u32 + words), 4 frame end (front buffer u32), 5 sample-count event (address u32),
-//! 6 gamma snapshot (GAMMA_SNAPSHOT_WORDS u32 words, including its version).
+//! 6 gamma snapshot (GAMMA_SNAPSHOT_WORDS u32 words, including its version),
+//! 7 synchronous materialization (address u32), 8 asynchronous CPU read request
+//! (address u32), 9 renderer idle. Version 1 omitted the last three and did not
+//! track GPU ownership. Replaying it keeps that behavior.
 
 use crate::fast_hash::FastMap as HashMap;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::bus::GpuBus;
@@ -31,7 +37,8 @@ use crate::display::{GammaLut, GAMMA_SNAPSHOT_WORDS};
 use crate::registers::{Registers, REGISTER_COUNT};
 use crate::renderer::{Draw, FrameInfo, Renderer, RendererWork};
 
-const MAGIC: &[u8; 8] = b"FREYREC1";
+const LEGACY: &[u8; 8] = b"FREYREC1";
+const MAGIC: &[u8; 8] = b"FREYREC2";
 /// Debugging: env FREY_REPLAY_LOG_MEMORY set
 fn log_memory() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -50,6 +57,9 @@ const TAG_FRAME_END: u8 = 4;
 const TAG_SAMPLE_COUNT: u8 = 5;
 /// Complete indexed LUT state: port values alone lose every write except the last one.
 const TAG_GAMMA: u8 = 6;
+const TAG_MATERIALIZE: u8 = 7;
+const TAG_REQUEST: u8 = 8;
+const TAG_IDLE: u8 = 9;
 
 type Encoder = lz4_flex::frame::FrameEncoder<std::io::BufWriter<std::fs::File>>;
 
@@ -79,6 +89,12 @@ pub struct RecordingRenderer {
     finished: bool,
     /// Recordings begun (with a trigger file each appearance of it begins one)
     recordings: u32,
+    /// Set from another thread to a frame count (the app's "Record frames" button): begins a
+    /// recording of that many frames at the next frame end and is cleared to 0 then
+    request: Option<Arc<AtomicU32>>,
+    /// Whether the time, frame count or trigger file begins recordings; false for a recorder
+    /// that records only on `request`
+    automatic: bool,
 }
 
 /// The file of recording `number` (counted from 1): `path` itself for the first, then
@@ -101,6 +117,76 @@ fn numbered_path(path: &str, number: u32) -> String {
     }
 }
 
+/// Condition that starts a [`RecordingRenderer`] capture.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RecordingTrigger {
+    /// Begins at the first frame end after this elapsed duration.
+    Seconds(f64),
+    /// Begins at the first frame end after this many presented frames.
+    Frames(u64),
+    /// Begins at the first frame end after this trigger file appears (and removes it).
+    File(String),
+}
+
+/// Parsed `FREY_RECORD=<file>,<seconds | f<frame> | file:<trigger>>[,<frames>]` specification.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordingSpec {
+    pub path: String,
+    pub trigger: RecordingTrigger,
+    pub frames: u32,
+}
+
+impl RecordingSpec {
+    pub fn parse(spec: &str) -> Option<Self> {
+        let mut parts = spec.split(',');
+        let path = parts.next()?.to_string();
+        if path.is_empty() {
+            return None;
+        }
+        let when = parts.next()?;
+        let trigger = if let Some(trigger) = when.strip_prefix("file:") {
+            if trigger.is_empty() {
+                return None;
+            }
+            // A relative trigger lies next to the recording (Android properties hold 92 bytes).
+            let resolved = std::path::Path::new(&path)
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty() && !trigger.starts_with('/'))
+                .map_or_else(
+                    || std::path::PathBuf::from(trigger),
+                    |folder| folder.join(trigger),
+                );
+            RecordingTrigger::File(resolved.to_string_lossy().into_owned())
+        } else if let Some(frame) = when.strip_prefix('f') {
+            RecordingTrigger::Frames(frame.parse().ok()?)
+        } else {
+            let seconds: f64 = when.parse().ok()?;
+            if !seconds.is_finite() || seconds < 0.0 {
+                return None;
+            }
+            RecordingTrigger::Seconds(seconds)
+        };
+        let frames = match parts.next() {
+            Some(count) => count.parse().ok()?,
+            None => 1,
+        };
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            path,
+            trigger,
+            frames,
+        })
+    }
+
+    pub fn from_env() -> Option<Self> {
+        std::env::var("FREY_RECORD")
+            .ok()
+            .and_then(|spec| Self::parse(&spec))
+    }
+}
+
 impl RecordingRenderer {
     /// Begins at the first frame end after `frames` frames instead of after a time.
     pub fn after_frames(mut self, frames: u64) -> Self {
@@ -114,6 +200,34 @@ impl RecordingRenderer {
     pub fn when_file(mut self, path: &str) -> Self {
         self.trigger = Some(path.into());
         self
+    }
+
+    /// Also begins a recording of `request` frames at the first frame end after it is set to a
+    /// non-zero count (and clears it); each request begins one more
+    pub fn when_requested(mut self, request: Arc<AtomicU32>) -> Self {
+        self.request = Some(request);
+        self
+    }
+
+    /// Records into `path` only when `request` is set to a frame count, never on its own
+    pub fn on_request(inner: Box<dyn Renderer>, path: &str, request: Arc<AtomicU32>) -> Self {
+        let mut recorder = Self::new(inner, path, Duration::ZERO, 1).when_requested(request);
+        recorder.automatic = false;
+        recorder
+    }
+
+    /// Builds a recorder from a parsed [`RecordingSpec`].
+    pub fn from_spec(inner: Box<dyn Renderer>, spec: RecordingSpec) -> Self {
+        let after = match spec.trigger {
+            RecordingTrigger::Seconds(seconds) => Duration::from_secs_f64(seconds),
+            _ => Duration::ZERO,
+        };
+        let recorder = Self::new(inner, &spec.path, after, spec.frames);
+        match spec.trigger {
+            RecordingTrigger::File(trigger) => recorder.when_file(&trigger),
+            RecordingTrigger::Frames(frames) => recorder.after_frames(frames),
+            RecordingTrigger::Seconds(_) => recorder,
+        }
     }
 
     /// Records `frames` frames into `path`, beginning at the first frame end `after` from now.
@@ -130,6 +244,8 @@ impl RecordingRenderer {
             recording: None,
             finished: false,
             recordings: 0,
+            request: None,
+            automatic: true,
         }
     }
 
@@ -137,6 +253,16 @@ impl RecordingRenderer {
     /// when seen; one that cannot be removed ends the recordings (it would begin one at every
     /// frame end)
     fn due(&mut self) -> bool {
+        if let Some(request) = &self.request {
+            let frames = request.swap(0, Ordering::Relaxed);
+            if frames > 0 {
+                self.frames = frames;
+                return true;
+            }
+        }
+        if !self.automatic {
+            return false;
+        }
         match &self.trigger {
             Some(file) if file.exists() => match std::fs::remove_file(file) {
                 Ok(()) => true,
@@ -195,8 +321,9 @@ impl RecordingRenderer {
                 Err(error) => println!("recording failed: {error}"),
             }
         }
-        // A trigger file begins one recording each time it appears (it was removed when seen)
-        self.finished = self.trigger.is_none();
+        // A trigger file begins one recording each time it appears (it was removed when seen),
+        // and so does each request
+        self.finished = self.trigger.is_none() && self.request.is_none();
     }
 }
 
@@ -312,6 +439,18 @@ impl GpuBus for RecordingBus<'_> {
         self.inner.watch_for_textures(physical, length);
     }
 
+    fn protect_gpu_read(&mut self, physical: u32, length: u32) {
+        self.inner.protect_gpu_read(physical, length);
+    }
+
+    fn unprotect_gpu_read(&mut self, physical: u32, length: u32) {
+        self.inner.unprotect_gpu_read(physical, length);
+    }
+
+    fn has_gpu_read(&self, physical: u32, length: u32) -> bool {
+        self.inner.has_gpu_read(physical, length)
+    }
+
     fn texture_epoch(&self) -> Option<u64> {
         self.inner.texture_epoch()
     }
@@ -334,6 +473,10 @@ impl GpuBus for RecordingBus<'_> {
 
     fn write_bytes(&mut self, physical: u32, data: &[u8]) {
         self.inner.write_bytes(physical, data);
+    }
+
+    fn materialize_gpu_bytes(&mut self, physical: u32, data: &[u8]) {
+        self.inner.materialize_gpu_bytes(physical, data);
     }
 }
 
@@ -386,6 +529,15 @@ impl Renderer for RecordingRenderer {
     }
 
     fn idle(&mut self, bus: &mut dyn GpuBus) {
+        // Idle polls can be frequent. They retire work but do not consume
+        // draw state, so avoid scanning the register file here.
+        if let Some(recording) = &mut self.recording {
+            if let Err(error) = recording.out.write_all(&[TAG_IDLE]) {
+                println!("recording failed: {error}");
+                self.recording = None;
+                self.finished = true;
+            }
+        }
         self.inner.idle(bus)
     }
 
@@ -407,6 +559,28 @@ impl Renderer for RecordingRenderer {
 
     fn write_extents(&mut self, bus: &mut dyn GpuBus) {
         self.inner.write_extents(bus)
+    }
+
+    fn materialize_gpu_read(&mut self, bus: &mut dyn GpuBus, physical: u32) {
+        self.recorded(
+            bus,
+            |renderer, bus| renderer.materialize_gpu_read(bus, physical),
+            |out| {
+                out.write_all(&[TAG_MATERIALIZE])?;
+                out.write_all(&physical.to_le_bytes())
+            },
+        )
+    }
+
+    fn request_gpu_read(&mut self, bus: &mut dyn GpuBus, physical: u32) {
+        self.recorded(
+            bus,
+            |renderer, bus| renderer.request_gpu_read(bus, physical),
+            |out| {
+                out.write_all(&[TAG_REQUEST])?;
+                out.write_all(&physical.to_le_bytes())
+            },
+        )
     }
 
     fn sample_count(&mut self, bus: &mut dyn GpuBus, address: u32) -> bool {
@@ -497,6 +671,8 @@ pub struct ReplayBus {
     /// memory event: range checks scan adjacent words rather than hashing every page. The
     /// fixed 512 MiB address space bounds this table to 1 MiB, independently of the input.
     page_epochs: Vec<u64>,
+    /// Ownership flag per 4 KiB page. Empty for legacy recordings.
+    gpu_owned: Vec<bool>,
     epoch: u64,
     /// Pages watched for textures and the count writes to them change (`texture_epoch`)
     texture_pages: Vec<bool>,
@@ -536,14 +712,30 @@ impl ReplayBus {
         }
     }
 
-    /// Epochs of the physical pages intersecting a request. Bytes outside physical memory
-    /// have always read as zero and cannot have changed; use wide arithmetic so a request
-    /// at the end of the u32 address space cannot wrap back into physical memory.
+    /// Intersect with RAM before narrowing so an address plus size cannot wrap.
+    fn page_range(physical: u32, length: u32, limit: usize) -> std::ops::Range<usize> {
+        let start = (physical as usize / PAGE).min(limit);
+        if length == 0 {
+            return start..start;
+        }
+        let end = (u64::from(physical) + u64::from(length)).div_ceil(PAGE as u64);
+        start..end.min(limit as u64) as usize
+    }
+
     fn epochs(&self, physical: u32, length: u32) -> &[u64] {
-        let first = (physical as usize / PAGE).min(self.page_epochs.len());
-        let end = ((u64::from(physical) + u64::from(length.max(1)) - 1) / PAGE as u64 + 1)
-            .min(self.page_epochs.len() as u64) as usize;
-        &self.page_epochs[first..end]
+        &self.page_epochs[Self::page_range(physical, length.max(1), self.page_epochs.len())]
+    }
+
+    /// Measuring: all of physical memory as it is now (512 MiB)
+    pub fn memory_copy(&self) -> Vec<u8> {
+        let mut copy = vec![0u8; PHYSICAL_SIZE];
+        for (&number, page) in &self.pages {
+            let start = number as usize * PAGE;
+            if let Some(slot) = copy.get_mut(start..start + PAGE) {
+                slot.copy_from_slice(&page[..]);
+            }
+        }
+        copy
     }
 
     fn load(&self, physical: u32, out: &mut [u8]) {
@@ -563,6 +755,20 @@ impl ReplayBus {
 }
 
 impl GpuBus for ReplayBus {
+    fn protect_gpu_read(&mut self, physical: u32, length: u32) {
+        let pages = Self::page_range(physical, length, self.gpu_owned.len());
+        self.gpu_owned[pages].fill(true);
+    }
+
+    fn unprotect_gpu_read(&mut self, physical: u32, length: u32) {
+        let pages = Self::page_range(physical, length, self.gpu_owned.len());
+        self.gpu_owned[pages].fill(false);
+    }
+
+    fn has_gpu_read(&self, physical: u32, length: u32) -> bool {
+        self.gpu_owned[Self::page_range(physical, length, self.gpu_owned.len())].contains(&true)
+    }
+
     fn read_physical(&mut self, physical: u32) -> u32 {
         let mut word = [0u8; 4];
         self.load(physical, &mut word);
@@ -640,6 +846,11 @@ impl GpuBus for ReplayBus {
 
 /// A renderer call read back from a recording
 pub enum Call {
+    Idle,
+    GpuRead {
+        physical: u32,
+        wait: bool,
+    },
     Draw {
         opcode: u8,
         initiator: u32,
@@ -668,12 +879,17 @@ impl Replay {
         let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);
         let mut magic = [0u8; 8];
         reader.read_exact(&mut magic)?;
-        if &magic != MAGIC {
-            return Err(std::io::Error::other("not a Frey recording"));
-        }
+        let gpu_owned = match &magic {
+            MAGIC => vec![false; PHYSICAL_SIZE / PAGE],
+            LEGACY => Vec::new(),
+            _ => return Err(std::io::Error::other("not a Frey recording")),
+        };
         Ok(Self {
             input: lz4_flex::frame::FrameDecoder::new(reader),
-            bus: ReplayBus::default(),
+            bus: ReplayBus {
+                gpu_owned,
+                ..Default::default()
+            },
             gamma_snapshot_seen: false,
             gamma_warning_shown: false,
         })
@@ -754,6 +970,13 @@ impl Replay {
                         front_buffer: self.u32()?,
                     }));
                 }
+                TAG_IDLE if !self.bus.gpu_owned.is_empty() => return Ok(Some(Call::Idle)),
+                tag @ (TAG_REQUEST | TAG_MATERIALIZE) if !self.bus.gpu_owned.is_empty() => {
+                    return Ok(Some(Call::GpuRead {
+                        physical: self.u32()?,
+                        wait: tag == TAG_MATERIALIZE,
+                    }));
+                }
                 TAG_SAMPLE_COUNT => {
                     self.warn_legacy_gamma();
                     return Ok(Some(Call::SampleCount {
@@ -791,6 +1014,22 @@ mod tests {
     }
 
     #[test]
+    fn a_requested_recorder_records_only_when_asked() {
+        let request = Arc::new(AtomicU32::new(0));
+        let mut recorder =
+            RecordingRenderer::on_request(Box::new(NoRenderer), "s1.rec", request.clone());
+        assert!(!recorder.due(), "never begins on its own");
+        request.store(120, Ordering::Relaxed);
+        assert!(recorder.due());
+        assert_eq!(recorder.frames, 120, "records the frames asked for");
+        assert_eq!(request.load(Ordering::Relaxed), 0, "the request is taken");
+        assert!(!recorder.due());
+        recorder.recordings = 1;
+        recorder.end();
+        assert!(!recorder.finished, "waits for the next request");
+    }
+
+    #[test]
     fn a_trigger_file_begins_a_recording_each_time_it_appears() {
         let mut timed = RecordingRenderer::new(Box::new(NoRenderer), "s1.rec", Duration::ZERO, 10);
         timed.recordings = 1;
@@ -807,6 +1046,52 @@ mod tests {
         assert!(!triggered.finished, "waits for the trigger file again");
         triggered.recordings = 2;
         assert_eq!(triggered.current_path(), "s1-2.rec");
+    }
+
+    #[test]
+    fn recording_spec_parses_seconds_frames_and_trigger_files() {
+        assert_eq!(
+            RecordingSpec::parse("/tmp/s1.rec,12.5,8"),
+            Some(RecordingSpec {
+                path: "/tmp/s1.rec".into(),
+                trigger: RecordingTrigger::Seconds(12.5),
+                frames: 8,
+            })
+        );
+        assert_eq!(
+            RecordingSpec::parse("/tmp/s1.rec,f12400,12"),
+            Some(RecordingSpec {
+                path: "/tmp/s1.rec".into(),
+                trigger: RecordingTrigger::Frames(12400),
+                frames: 12,
+            })
+        );
+        assert_eq!(
+            RecordingSpec::parse("/sdcard/files/s1.rec,file:go"),
+            Some(RecordingSpec {
+                path: "/sdcard/files/s1.rec".into(),
+                trigger: RecordingTrigger::File("/sdcard/files/go".into()),
+                frames: 1,
+            })
+        );
+        assert_eq!(
+            RecordingSpec::parse("s1.rec,file:/data/local/tmp/go,10"),
+            Some(RecordingSpec {
+                path: "s1.rec".into(),
+                trigger: RecordingTrigger::File("/data/local/tmp/go".into()),
+                frames: 10,
+            })
+        );
+        for bad in [
+            "",
+            ",1,1",
+            "s1.rec",
+            "s1.rec,-1",
+            "s1.rec,file:",
+            "s1.rec,f10,2,extra",
+        ] {
+            assert_eq!(RecordingSpec::parse(bad), None, "rejected {bad:?}");
+        }
     }
 
     #[test]
@@ -1010,8 +1295,11 @@ mod tests {
             )
         }
         fn recording(&self) -> Recording {
+            self.version(MAGIC)
+        }
+        fn version(&self, magic: &[u8; 8]) -> Recording {
             let mut writer = std::io::BufWriter::new(std::fs::File::create(&self.0).unwrap());
-            writer.write_all(MAGIC).unwrap();
+            writer.write_all(magic).unwrap();
             Recording {
                 out: lz4_flex::frame::FrameEncoder::new(writer),
                 memory: Vec::new(),
@@ -1188,9 +1476,50 @@ mod tests {
     }
 
     #[test]
+    fn readback_calls_and_idle_round_trip_in_order() {
+        let file = TestFile::new();
+        let mut recorder = RecordingRenderer::new(Box::new(NoRenderer), "", Duration::ZERO, 1);
+        recorder.recording = Some(file.recording());
+        let mut bus = ReplayBus::default();
+        recorder.request_gpu_read(&mut bus, 0x1000);
+        recorder.idle(&mut bus);
+        recorder.materialize_gpu_read(&mut bus, 0x2456);
+        finish(recorder.recording.take().unwrap());
+        let mut replay = file.replay();
+        assert!(matches!(
+            replay.next().unwrap(),
+            Some(Call::GpuRead {
+                physical: 0x1000,
+                wait: false
+            })
+        ));
+        assert!(matches!(replay.next().unwrap(), Some(Call::Idle)));
+        assert!(matches!(
+            replay.next().unwrap(),
+            Some(Call::GpuRead {
+                physical: 0x2456,
+                wait: true
+            })
+        ));
+        assert!(replay.next().unwrap().is_none());
+
+        let bus = &mut replay.bus;
+        bus.protect_gpu_read(4095, 2);
+        assert!(bus.has_gpu_read(0, 1));
+        assert!(!bus.has_gpu_read(4095, 0));
+        bus.unprotect_gpu_read(1, 1);
+        assert!(!bus.has_gpu_read(0, 4096));
+        assert!(bus.has_gpu_read(4096, 1));
+        bus.unprotect_gpu_read(4096, u32::MAX);
+        assert!(!bus.has_gpu_read(0, u32::MAX));
+        bus.protect_gpu_read(u32::MAX, u32::MAX);
+        assert!(!bus.has_gpu_read(0, u32::MAX));
+    }
+
+    #[test]
     fn older_recordings_remain_readable_and_warn_about_missing_gamma() {
         let file = TestFile::new();
-        let mut recording = file.recording();
+        let mut recording = file.version(LEGACY);
         recording.out.write_all(&[TAG_REGISTERS]).unwrap();
         for word in [1, DC_LUT_30_COLOR / 4, 0x3FFFFFFF] {
             recording.out.write_all(&word.to_le_bytes()).unwrap();
@@ -1198,6 +1527,8 @@ mod tests {
         frame(&mut recording);
         finish(recording);
         let mut replay = file.replay();
+        replay.bus.protect_gpu_read(0, 4096);
+        assert!(!replay.bus.has_gpu_read(0, 1));
         assert!(matches!(
             replay.next().unwrap(),
             Some(Call::FrameEnd { .. })

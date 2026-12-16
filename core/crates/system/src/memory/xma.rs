@@ -64,6 +64,8 @@ pub struct XmaHardware {
     pub used: BTreeSet<u32>,
     /// Contexts enabled (+1940) and not disabled since (+1A40): the decoder may work on them
     pub enabled: BTreeSet<u32>,
+    /// Contexts the title works on through the kernel's calls (XMAInitializeContext)
+    pub kernel_driven: BTreeSet<u32>,
     /// The context the decoder is working on (`begin`, `end`)
     busy: Option<u32>,
     /// Contexts enabled since a debugging dump last looked (`FREY_XMA_DUMP`)
@@ -166,5 +168,21 @@ impl XmaHardware {
         self.used.remove(&number);
         self.enabled.remove(&number);
         self.kicked.remove(&number);
+        self.kernel_driven.remove(&number);
+    }
+
+    /// The number of the context at physical address `physical`, if it is one of the array
+    pub fn number_of(&self, physical: u32) -> Option<u32> {
+        let offset = physical
+            .checked_sub(self.array)
+            .filter(|_| self.array != 0)?;
+        let number = offset / CONTEXT_BYTES;
+        (offset % CONTEXT_BYTES == 0 && number < CONTEXT_COUNT).then_some(number)
+    }
+
+    /// XMAEnableContext, as a driver's own write to +1940 does it
+    pub fn enable(&mut self, number: u32) {
+        self.enabled.insert(number);
+        self.kicked.insert(number);
     }
 }

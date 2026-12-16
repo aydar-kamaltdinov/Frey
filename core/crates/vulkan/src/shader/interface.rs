@@ -70,7 +70,14 @@ impl Builder {
             value::DECORATION_BINDING,
             &[BINDING_VERTICES],
         );
-        self.vertex_cache = self.m.global(pointer, value::STORAGE_UNIFORM);
+        let cache_pointer = if self.indexed_vertex_buffers {
+            self.m.enable_storage_buffer_array_indexing();
+            let buffers = self.m.array(block, 2);
+            self.m.pointer(value::STORAGE_UNIFORM, buffers)
+        } else {
+            pointer
+        };
+        self.vertex_cache = self.m.global(cache_pointer, value::STORAGE_UNIFORM);
         self.m
             .decorate(self.vertex_cache, value::DECORATION_DESCRIPTOR_SET, &[0]);
         self.m.decorate(

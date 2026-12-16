@@ -209,6 +209,31 @@ pub(super) fn capture_vulkan<T>(make: impl FnOnce() -> T) -> (T, Option<VulkanTi
     (result, completed.timing)
 }
 
+/// Shader libraries already request feedback. Reuse it for the same per-job
+/// trace as monolithic pipelines without adding a second Vulkan pNext node.
+pub(crate) fn record_shader_part(
+    began: Instant,
+    elapsed: Duration,
+    pipeline: vk::PipelineCreationFeedback,
+    stage: vk::PipelineCreationFeedback,
+) {
+    if !CAPTURE.get().active {
+        return;
+    }
+    let mut stages = [vk::PipelineCreationFeedback::default(); MAX_STAGES];
+    stages[0] = stage;
+    CAPTURE.set(Capture {
+        active: true,
+        timing: Some(VulkanTiming {
+            began,
+            elapsed,
+            pipeline,
+            stages,
+            stage_count: 1,
+        }),
+    });
+}
+
 /// Creates a pipeline and requests Vulkan 1.3 feedback for diagnostically traced worker jobs.
 /// The stage feedback indices follow the order of the stages in the create info.
 ///
@@ -257,6 +282,24 @@ pub(crate) unsafe fn create_graphics_pipeline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_feedback_is_scoped_to_a_single_job() {
+        let record = || {
+            record_shader_part(
+                Instant::now(),
+                Duration::from_millis(7),
+                vk::PipelineCreationFeedback::default(),
+                vk::PipelineCreationFeedback::default(),
+            )
+        };
+        record();
+        assert!(capture_vulkan(|| ()).1.is_none());
+        let timing = capture_vulkan(record).1.unwrap();
+        assert_eq!(timing.elapsed, Duration::from_millis(7));
+        assert_eq!(timing.stage_count, 1);
+        assert!(capture_vulkan(|| ()).1.is_none());
+    }
 
     #[test]
     fn recorder_wait_excludes_time_spent_reporting_it() {

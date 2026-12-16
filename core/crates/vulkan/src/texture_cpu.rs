@@ -25,8 +25,9 @@ fn decode_threads() -> usize {
             .max(1)
     })
 }
-/// Blocks (or texels) from which a texture's decoding is split over threads
-const PARALLEL_DECODE_BLOCKS: u32 = 16 * 1024;
+/// Blocks (or texels) from which a texture's decoding is split over threads: below 256×256
+/// uncompressed (or 1024×1024 compressed), spawning OS threads costs more than decoding inline.
+const PARALLEL_DECODE_BLOCKS: u32 = 64 * 1024;
 
 /// Dimensions and addressing of one texture level, in source blocks and output texels.
 pub(crate) struct Level {
@@ -64,16 +65,16 @@ impl Level {
         }
         let per_thread = self.blocks_y.div_ceil(threads);
         std::thread::scope(|scope| {
-            let mut rest = texels;
-            let mut first = 0;
-            while first < self.blocks_y {
+            // Decode the last band on the calling thread instead of parking it.
+            let band = (per_thread * self.block * self.width * 4) as usize;
+            for (i, mine) in texels.chunks_mut(band).enumerate() {
+                let first = i as u32 * per_thread;
                 let last = (first + per_thread).min(self.blocks_y);
-                let pixel_rows = (last * self.block).min(self.height) - first * self.block;
-                let bytes = (pixel_rows * self.width * 4) as usize;
-                let (mine, after) = std::mem::take(&mut rest).split_at_mut(bytes);
-                rest = after;
-                scope.spawn(move || self.decode_rows(source, mine, first, last));
-                first = last;
+                if last == self.blocks_y {
+                    self.decode_rows(source, mine, first, last);
+                } else {
+                    scope.spawn(move || self.decode_rows(source, mine, first, last));
+                }
             }
         });
     }
@@ -81,116 +82,95 @@ impl Level {
     /// Decodes block rows `first..last` of `source` into `texels`, which starts at the first
     /// texel row of block row `first`
     fn decode_rows(&self, source: &[u8], texels: &mut [u8], first: u32, last: u32) {
-        let Level {
-            tiled,
-            format,
-            tail: (tail_x, tail_y),
-            pitch_blocks,
-            element,
-            block,
-            width,
-            height,
-            blocks_x,
-            ..
-        } = *self;
-        let fetch_format = format;
+        let bytes = self.element as usize;
+        if self.block == 1 && bytes == 4 && !matches!(self.format, FORMAT_2_10_10_10 | FORMAT_24_8)
+        {
+            self.decode_rgba8_rows(source, texels, first, last);
+            return;
+        }
+        let stride = self.width as usize * 4;
         for by in first..last {
-            for bx in 0..blocks_x {
-                let index = if tiled {
-                    tiling::tiled_offset(bx + tail_x, by + tail_y, pitch_blocks, element)
+            let row = (by - first) as usize * self.block as usize * stride;
+            for bx in 0..self.blocks_x {
+                let index = if self.tiled {
+                    tiling::tiled_offset(
+                        bx + self.tail.0,
+                        by + self.tail.1,
+                        self.pitch_blocks,
+                        self.element,
+                    )
                 } else {
-                    by * pitch_blocks + bx
+                    by * self.pitch_blocks + bx
                 } as usize;
-                let data = &source[index * element as usize..(index + 1) * element as usize];
-                if element == 1 {
-                    // 8: its one channel in every component, before the fetch swizzle. Fable
-                    // II's font (identity swizzle) is white with the glyphs in alpha this way,
-                    // red on black boxes with the value in X alone; NFS MW's movie planes
-                    // (XXX1) read the same either way
-                    let at = (((by - first) * width + bx) * 4) as usize;
-                    texels[at..at + 4].copy_from_slice(&[data[0]; 4]);
-                    continue;
-                }
-                if fetch_format == FORMAT_8_8 {
-                    // X in the low byte after the endian swap (component 0 lowest)
-                    let at = (((by - first) * width + bx) * 4) as usize;
-                    texels[at..at + 4].copy_from_slice(&[data[0], data[1], 0, 0xFF]);
-                    continue;
-                }
-                if fetch_format == FORMAT_1_5_5_5 {
-                    // X in the low five bits, as packed vertex formats; W the top bit
-                    let value = u16::from_le_bytes([data[0], data[1]]) as u32;
-                    let five = |shift: u32| (((value >> shift) & 31) * 255 / 31) as u8;
-                    let at = (((by - first) * width + bx) * 4) as usize;
-                    texels[at..at + 4].copy_from_slice(&[
-                        five(0),
-                        five(5),
-                        five(10),
-                        if value & 0x8000 != 0 { 255 } else { 0 },
-                    ]);
-                    continue;
-                }
-                if fetch_format == FORMAT_5_6_5 {
-                    // X in the low five bits, Y the middle six, Z the top five: the channel
-                    // order of 1:5:5:5 and 4:4:4:4 (component 0 lowest); no W, read as 1.
-                    // DOOM 3 BFG's 128x128 tables in its lit passes
-                    let value = u16::from_le_bytes([data[0], data[1]]) as u32;
-                    let at = (((by - first) * width + bx) * 4) as usize;
-                    texels[at..at + 4].copy_from_slice(&[
-                        ((value & 31) * 255 / 31) as u8,
-                        (((value >> 5) & 63) * 255 / 63) as u8,
-                        (((value >> 11) & 31) * 255 / 31) as u8,
-                        0xFF,
-                    ]);
-                    continue;
-                }
-                if fetch_format == FORMAT_4_4_4_4 {
-                    // X in the low four bits, then Y and Z, W the top four: the channel order
-                    // of 1:5:5:5 (Mesa's fd2_util.c gives both formats in component order)
-                    let value = u16::from_le_bytes([data[0], data[1]]) as u32;
-                    let four = |shift: u32| (((value >> shift) & 15) * 17) as u8;
-                    let at = (((by - first) * width + bx) * 4) as usize;
-                    texels[at..at + 4].copy_from_slice(&[four(0), four(4), four(8), four(12)]);
-                    continue;
-                }
-                if fetch_format == FORMAT_2_10_10_10 {
-                    // X in the low ten bits (component 0 lowest, as the vertex format), W the
-                    // top two; kept to 8 bits a channel like every memory texture here
-                    let value = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                    let ten = |shift: u32| (((value >> shift) & 0x3FF) * 255 / 0x3FF) as u8;
-                    let at = (((by - first) * width + bx) * 4) as usize;
-                    texels[at..at + 4].copy_from_slice(&[
-                        ten(0),
-                        ten(10),
-                        ten(20),
-                        ((value >> 30) * 255 / 3) as u8,
-                    ]);
-                    continue;
-                }
-                if fetch_format == FORMAT_24_8 {
-                    // Depth 24 (high bits) and stencil 8: depth is not emulated yet, so its top
-                    // 8 bits stand for it in every channel (counted in the report)
-                    let at = (((by - first) * width + bx) * 4) as usize;
-                    texels[at..at + 4].copy_from_slice(&[data[0], data[0], data[0], 0xFF]);
-                    continue;
-                }
-                if block == 1 {
-                    // 8:8:8:8 after the endian swap: X in the least significant byte, as packed
-                    // vertex formats (component 0 lowest); D3D's ARGB textures read it through
-                    // a ZYXW fetch swizzle. NFS MW's car livery template is blue this way.
-                    let at = (((by - first) * width + bx) * 4) as usize;
-                    texels[at..at + 4].copy_from_slice(&[data[0], data[1], data[2], data[3]]);
-                    continue;
-                }
-                let decoded = frey_gpu::compressed::decode_block(fetch_format, data);
-                for (i, texel) in decoded.iter().enumerate() {
-                    let (x, y) = (bx * 4 + i as u32 % 4, by * 4 + i as u32 / 4);
-                    if x < width && y < height {
-                        let at = (((y - first * 4) * width + x) * 4) as usize;
-                        texels[at..at + 4].copy_from_slice(texel);
+                let data = &source[index * bytes..(index + 1) * bytes];
+                if self.block == 1 {
+                    let at = row + bx as usize * 4;
+                    texels[at..at + 4].copy_from_slice(&self.rgba(data));
+                } else {
+                    let decoded = frey_gpu::compressed::decode_block(self.format, data);
+                    let columns = (self.width - bx * 4).min(4) as usize;
+                    let rows = (self.height - by * 4).min(4) as usize;
+                    for (y, line) in decoded.as_chunks::<4>().0.iter().take(rows).enumerate() {
+                        let at = row + y * stride + bx as usize * 16;
+                        texels[at..at + columns * 4]
+                            .copy_from_slice(line[..columns].as_flattened());
                     }
                 }
             }
+        }
+    }
+
+    /// X starts in the low bits after the endian swap. Keep integer truncation, including
+    /// 5:6:5 (different rounding from a BC palette). Replicate 8-bit glyphs into alpha.
+    fn rgba(&self, data: &[u8]) -> [u8; 4] {
+        if data.len() == 1 {
+            return [data[0]; 4];
+        }
+        let word = u16::from_le_bytes([data[0], data[1]]) as u32;
+        let five = |shift: u32| (((word >> shift) & 31) * 255 / 31) as u8;
+        match self.format {
+            FORMAT_8_8 => [data[0], data[1], 0, 255],
+            FORMAT_1_5_5_5 => [five(0), five(5), five(10), (word >> 15) as u8 * 255],
+            FORMAT_5_6_5 => [
+                five(0),
+                (((word >> 5) & 63) * 255 / 63) as u8,
+                five(11),
+                255,
+            ],
+            FORMAT_4_4_4_4 => [0u32, 4, 8, 12].map(|shift| ((word >> shift) & 15) as u8 * 17),
+            FORMAT_2_10_10_10 => {
+                let value = u32::from_le_bytes(data[..4].try_into().unwrap());
+                let ten = |shift: u32| (((value >> shift) & 1023) * 255 / 1023) as u8;
+                [ten(0), ten(10), ten(20), (value >> 30) as u8 * 85]
+            }
+            // D24S8 arrives unswapped. Keep the existing high-byte depth approximation.
+            FORMAT_24_8 => [data[0], data[0], data[0], 255],
+            _ => data[..4].try_into().unwrap(),
+        }
+    }
+
+    /// Fast path for 32-bit 8:8:8:8 texels (`block == 1, element == 4`). Linear rows copy in one
+    /// slice; tiled rows exploit `tiled_offset_32`'s contiguous 4-texel (16-byte) micro-runs.
+    fn decode_rgba8_rows(&self, source: &[u8], texels: &mut [u8], first: u32, last: u32) {
+        if self.tiled {
+            tiling::unpack_tiled_32_rows(
+                source,
+                texels,
+                self.blocks_x,
+                self.width,
+                self.pitch_blocks,
+                self.tail,
+                first..last,
+            );
+            return;
+        }
+        let row_bytes = (self.blocks_x * 4) as usize;
+        let dst_stride = (self.width * 4) as usize;
+        let src_stride = (self.pitch_blocks * 4) as usize;
+        for by in first..last {
+            let src_at = by as usize * src_stride;
+            let dst_at = (by - first) as usize * dst_stride;
+            texels[dst_at..dst_at + row_bytes].copy_from_slice(&source[src_at..src_at + row_bytes]);
         }
     }
 }
@@ -234,6 +214,36 @@ mod tests {
                 _ => [0, 255, 0, 255],
             };
             assert_eq!(texel, expected);
+        }
+    }
+
+    #[test]
+    fn tiled_rgba8_fast_path_matches_tiled_offset() {
+        let (width, height, pitch, tail_x, tail_y) = (67u32, 39u32, 96u32, 3u32, 5u32);
+        let source_bytes = tiling::tiled_extent(pitch + tail_x, height + tail_y, 4) as usize;
+        let source: Vec<u8> = (0..source_bytes)
+            .map(|i| (i.wrapping_mul(37) ^ (i >> 5)) as u8)
+            .collect();
+        let level = Level {
+            tiled: true,
+            format: 6,
+            tail: (tail_x, tail_y),
+            pitch_blocks: pitch,
+            element: 4,
+            block: 1,
+            width,
+            height,
+            blocks_x: width,
+            blocks_y: height,
+        };
+        let mut actual = vec![0u8; (width * height * 4) as usize];
+        level.decode_faces(&source, source.len(), &mut actual);
+        for y in 0..height {
+            for x in 0..width {
+                let idx = tiling::tiled_offset(x + tail_x, y + tail_y, pitch, 4) as usize * 4;
+                let at = ((y * width + x) * 4) as usize;
+                assert_eq!(&actual[at..at + 4], &source[idx..idx + 4], "({x}, {y})");
+            }
         }
     }
 }

@@ -28,14 +28,15 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 
 mod ring;
+mod scan;
 
 use super::arm64;
 use super::exec_memory::{self, ExecMemory, PATH_ALIGNMENT, RING_PARTS};
 use super::translate;
 use super::{
     fallback, interpret_for_mode, interpreted_mode, jit_range, lookup_slot, place_split,
-    read_memory, split_bytes, write_memory, BlockFunction, BlockMap, CallAnswer, CallHook, Context,
-    JitStatistics, Lookup, EMPTY_PC, LOOKUP_ENTRIES, PAGE_COUNT, PAGE_SHIFT, SLOTS,
+    read_memory, split_bytes, write_memory, BlockEntry, BlockMap, CallAnswer, CallHook, Context,
+    JitStatistics, Lookup, MemoryMode, EMPTY_PC, LOOKUP_ENTRIES, PAGE_COUNT, PAGE_SHIFT, SLOTS,
 };
 use crate::fastmem::FaultSites;
 use crate::interpreter::{Exit, InstructionDispatch, Interpreter};
@@ -201,11 +202,13 @@ struct CompileQueue {
 
 struct SharedInner<M: Memory + Send + 'static> {
     arena: RwLock<Option<Arc<CodeArena<M>>>>,
+    memory_mode: MemoryMode,
     arena_gen: AtomicU64,
     queue: Mutex<CompileQueue>,
     wake: Condvar,
     stats: Mutex<JitStatistics>,
     profile: bool,
+    scans: scan::Caches,
     /// Arenas the workers stopped using, released by the compiler thread off the workers.
     /// Releasing one (two 32 MiB code views unmapped, block tables and fault sites freed)
     /// took 30–45 ms on the phone: on a worker it stalled a guest thread mid-frame (Fable
@@ -349,19 +352,22 @@ impl<M: Memory + Send + 'static> SharedCodeCache<M> {
     pub fn new(mut compiler_memory: M, count_yield_hints: bool) -> Self {
         let forced_off = std::env::var("FREY_INTERPRETER").is_ok_and(|value| value == "1");
         let initial_epoch = compiler_memory.code_epoch();
-        let initial_arena = (cfg!(target_arch = "aarch64") && !forced_off)
-            .then(|| CodeArena::<M>::new(initial_epoch))
-            .flatten()
-            .map(Arc::new);
+        let initial_arena =
+            (cfg!(target_arch = "aarch64") && !forced_off && super::jit_frame().is_some())
+                .then(|| CodeArena::<M>::new(initial_epoch))
+                .flatten()
+                .map(Arc::new);
         let profile = std::env::var("FREY_JIT_PROFILE").is_ok_and(|value| value == "1");
 
         let inner = Arc::new(SharedInner {
             arena: RwLock::new(initial_arena.clone()),
+            memory_mode: MemoryMode::from_tables(compiler_memory.fast_tables()),
             arena_gen: AtomicU64::new(if initial_arena.is_some() { 1 } else { 0 }),
             queue: Mutex::new(CompileQueue::default()),
             wake: Condvar::new(),
             stats: Mutex::new(JitStatistics::default()),
             profile,
+            scans: scan::Caches::default(),
             retired: Mutex::new(Vec::new()),
             drop_epoch: AtomicU64::new(0),
             workers: Mutex::new(Vec::new()),
@@ -410,6 +416,7 @@ impl<M: Memory + Send + 'static> SharedCodeCache<M> {
             seen,
             drop_epoch: 0,
             dispatch_fills: 0,
+            scan: scan::Local::default(),
             lookup: vec![
                 Lookup {
                     pc: EMPTY_PC,
@@ -461,6 +468,8 @@ fn compiler_loop<M: Memory + Send + 'static>(
     mut arena: Arc<CodeArena<M>>,
     count_yield_hints: bool,
 ) {
+    // Match the guest workers' ordering policy when emitting their shared code.
+    super::set_ordered_stores(true);
     let dispatch = InstructionDispatch::<M>::new();
     // The arena's ring of parts: what each part holds, the link sites (`ring`)
     let mut ring = ring::Ring::new();
@@ -474,7 +483,7 @@ fn compiler_loop<M: Memory + Send + 'static>(
         usage_mark: 0,
     };
 
-    'jobs: loop {
+    loop {
         let (pc, background, check_epoch, check_hot) = {
             let mut q = cache
                 .queue
@@ -569,6 +578,10 @@ fn compiler_loop<M: Memory + Send + 'static>(
         }
 
         let tables = memory.fast_tables();
+        if MemoryMode::from_tables(tables) != cache.memory_mode {
+            arena.publish_slot(pc, SLOT_EMPTY);
+            continue;
+        }
         let fast = tables.is_some();
         let fastmem = tables.is_some_and(|t| !t.fastmem.is_null());
 
@@ -578,102 +591,102 @@ fn compiler_loop<M: Memory + Send + 'static>(
             usage_mark: usage.map_or(0, |(_, mark)| mark),
             ..helpers
         };
-        // Every way through ends it: a translation to place, none, or the next job
-        let translation = loop {
-            // Translation fetches only this guest page, including its loop-analysis passes.
-            // Watch before any fetch so a first write cannot evade the epoch check.
-            if memory.watch_code(pc).is_err() {
-                arena.publish_slot(pc, SLOT_EMPTY);
-                continue 'jobs;
-            }
-            // No link is made at translation: every jump to another block is a link site
-            // the ring links and unlinks again when its target's part is dropped (`ring`)
-            let linked = |_: u32| -> Option<u64> { None };
-            let mut entry_fault = false;
-            let attempt = translate::translate(
-                pc,
-                |address| {
-                    memory
-                        .read_u32(address)
-                        .inspect_err(|_| entry_fault |= address == pc)
-                        .ok()
-                },
-                |word| {
-                    let (mnemonic, handler) = dispatch.lookup(word)?;
-                    Some(translate::Decoded {
-                        mnemonic,
-                        handler: handler as *const () as usize as u64,
-                    })
-                },
-                helpers,
-                fast,
-                fastmem,
-                count_yield_hints,
-                &linked,
-            );
-            // A failed decode is cached too, so verify the epoch before publishing either
-            // a compiled block or a slot marked untranslatable.
-            let epoch = memory.code_epoch();
-            if epoch != arena.epoch {
-                if let Some(fresh) = rollover_arena(
-                    &cache,
-                    &arena,
-                    epoch,
-                    "guest code changed during a translation",
-                    &mut ring,
-                    &mut map,
-                ) {
-                    arena = fresh;
+        // Translation fetches only this guest page, including its loop-analysis passes.
+        // Watch before any fetch so a first write cannot evade the epoch check.
+        if memory.watch_code(pc).is_err() {
+            arena.publish_slot(pc, SLOT_EMPTY);
+            continue;
+        }
+        // No link is made at translation: every jump to another block is a link site
+        // the ring links and unlinks again when its target's part is dropped (`ring`)
+        let linked = |_: u32| -> Option<u64> { None };
+        // Once a loop has its own reusable entry, link the preheader to it.
+        // Keep this boundary the same over all translation passes.
+        let boundary = cache.scans.next_entry(pc, arena.epoch);
+        let mut entry_fault = false;
+        let attempt = translate::translate(
+            pc,
+            |address| {
+                if Some(address) == boundary {
+                    return None;
                 }
-                continue 'jobs;
+                memory
+                    .read_u32(address)
+                    .inspect_err(|_| entry_fault |= address == pc)
+                    .ok()
+            },
+            |word| {
+                let (mnemonic, handler) = dispatch.lookup(word)?;
+                Some(translate::Decoded {
+                    mnemonic,
+                    handler: handler as *const () as usize as u64,
+                })
+            },
+            helpers,
+            fast,
+            fastmem,
+            count_yield_hints,
+            &linked,
+            |address| matches!(arena.load_slot(address), SLOT_QUEUED | 4..),
+        );
+        // A failed decode is cached too, so verify the epoch before publishing either
+        // a compiled block or a slot marked untranslatable.
+        let epoch = memory.code_epoch();
+        if epoch != arena.epoch {
+            if let Some(fresh) = rollover_arena(
+                &cache,
+                &arena,
+                epoch,
+                "guest code changed during a translation",
+                &mut ring,
+                &mut map,
+            ) {
+                arena = fresh;
             }
-            let Some(attempt) = attempt else {
-                // An instruction fetch fault is transient: mapping a new page need not
-                // change the epoch. Only a readable but unsupported entry is memoized.
-                let slot = if entry_fault {
-                    SLOT_EMPTY
-                } else {
-                    SLOT_UNCOMPILABLE
-                };
-                arena.publish_slot(pc, slot);
-                break None;
+            continue;
+        }
+        let Some(translation) = attempt else {
+            // An instruction fetch fault is transient: mapping a new page need not
+            // change the epoch. Only a readable but unsupported entry is memoized.
+            let slot = if entry_fault {
+                SLOT_EMPTY
+            } else {
+                SLOT_UNCOMPILABLE
             };
-            let (hot, cold) = split_bytes(&attempt);
-            // SAFETY: the compiler is the sole writer. Rotation changes only
-            // placement. No target address is baked into this translation yet.
-            let addresses = || unsafe { &*arena.code.get() }.block_addresses(hot, cold);
-            if let Some(bases) = addresses() {
-                break Some((attempt, bases));
-            }
+            arena.publish_slot(pc, slot);
+            continue;
+        };
+        let (hot, cold) = split_bytes(&translation);
+        // SAFETY: the compiler is the sole writer. Rotation changes only
+        // placement. No target address is baked into this translation yet.
+        let addresses = || unsafe { &*arena.code.get() }.block_addresses(hot, cold);
+        let (hot_base, cold_base) = if let Some(bases) = addresses() {
+            bases
+        } else {
             let part_bytes = exec_memory::RING_PART_BYTES;
             let required =
                 hot.next_multiple_of(PATH_ALIGNMENT) + cold.next_multiple_of(PATH_ALIGNMENT);
             if required > part_bytes {
                 arena.publish_slot(pc, SLOT_UNCOMPILABLE);
-                break None;
+                continue;
             }
-            if ring.advance(&cache, &arena, !background) {
-                let bases = addresses().expect("block fits an empty part");
-                break Some((attempt, bases));
+            if !ring.advance(&cache, &arena, !background) {
+                if background {
+                    let left = std::mem::take(
+                        &mut cache
+                            .queue
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner())
+                            .background,
+                    );
+                    eprintln!(
+                        "warning: jit: background compiling stopped, the code ring is full: {} functions left to compile on demand",
+                        left.len() + 1
+                    );
+                }
+                continue;
             }
-            if background {
-                let left = std::mem::take(
-                    &mut cache
-                        .queue
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner())
-                        .background,
-                );
-                eprintln!(
-                    "warning: jit: background compiling stopped, the code ring is full: {} functions left to compile on demand",
-                    left.len() + 1
-                );
-            }
-            break None;
-        };
-
-        let Some((translation, (hot_base, cold_base))) = translation else {
-            continue;
+            addresses().expect("block fits an empty part")
         };
 
         // SAFETY: compiler thread is the sole writer to `arena.code`.
@@ -701,6 +714,7 @@ fn compiler_loop<M: Memory + Send + 'static>(
         if let Some(map) = &mut map {
             map.block(entry, pc, &placed.hot);
             map.block(cold_base as usize, pc, &placed.cold);
+            map.starts(entry, &translation.starts);
             map.block_info(
                 pc,
                 translation.instructions,
@@ -824,7 +838,8 @@ pub struct SharedJitWorker<M: Memory + Send + 'static> {
     drop_epoch: u64,
     /// Worker-local counter for sampling dispatch-cache fills.
     dispatch_fills: u8,
-    lookup: Box<[Lookup<M>]>,
+    scan: scan::Local,
+    lookup: Box<[Lookup]>,
     interpreter: Interpreter<M>,
 }
 
@@ -875,7 +890,7 @@ impl<M: Memory + Send + 'static> SharedJitWorker<M> {
     }
 
     #[inline]
-    fn lookup_compiled(&mut self, pc: u32) -> Option<BlockFunction<M>> {
+    fn lookup_compiled(&mut self, pc: u32, resume: bool) -> Option<BlockEntry> {
         let slot_idx = lookup_slot(pc);
         let cached = self.lookup[slot_idx];
         if cached.pc == pc as u64 {
@@ -892,14 +907,17 @@ impl<M: Memory + Send + 'static> SharedJitWorker<M> {
             // Synchronize this core's instruction pipeline once before executing a block
             // compiled on the background compiler core (ARM ARM B2.2.5).
             exec_memory::instruction_barrier();
-            // SAFETY: published by the compiler thread as a valid `BlockFunction<M>` inside
-            // `arena.code`, kept alive by `self.arena`.
-            let entry: BlockFunction<M> = unsafe { std::mem::transmute(raw) };
+            let entry = BlockEntry::new(raw).expect("published block address");
             self.lookup[slot_idx] = Lookup {
                 pc: pc as u64,
                 entry: Some(entry),
             };
             return Some(entry);
+        }
+        // A quantum can end on any instruction in a known scan. Run that short
+        // tail to the next branch instead of compiling overlapping suffixes.
+        if raw == SLOT_EMPTY && resume && self.scan.inside(pc, arena.epoch) {
+            return None;
         }
         if raw == SLOT_EMPTY && arena.try_claim_slot(pc) {
             super::usage::first_miss(pc);
@@ -984,6 +1002,9 @@ impl<M: Memory + Send + 'static> SharedJitWorker<M> {
         let epoch_counter = memory.code_epoch_counter();
         let epoch_pointer = epoch_counter.as_ref().map_or(std::ptr::null(), Arc::as_ptr);
         let tables = memory.fast_tables();
+        if MemoryMode::from_tables(tables) != self.cache.memory_mode {
+            return self.interpreter.run(state, memory, budget);
+        }
         let tables = tables.unwrap_or(FastTables {
             pages: std::ptr::null(),
             physical: std::ptr::null_mut(),
@@ -1014,7 +1035,7 @@ impl<M: Memory + Send + 'static> SharedJitWorker<M> {
             let pc = state.pc;
 
             let entry = if arena_ready {
-                self.lookup_compiled(pc)
+                self.lookup_compiled(pc, steps == 0)
             } else {
                 None
             };
@@ -1023,7 +1044,22 @@ impl<M: Memory + Send + 'static> SharedJitWorker<M> {
                 // Tier-0: execute one basic block immediately without blocking on compilation.
                 let remaining = budget.saturating_sub(steps.saturating_add(hinted));
                 let block_budget = remaining.min(TIER0_BLOCK_LIMIT).max(1);
-                let (_, exit) = self.interpreter.run_block(state, memory, block_budget);
+                let (ran, exit) = self.interpreter.run_block(state, memory, block_budget);
+                // Only after a complete taken back edge. A published native entry always
+                // wins on the next dispatch, even when another worker prepared the data.
+                if ran >= scan::MIN_BODY && state.pc == pc && exit.is_none() && arena_ready {
+                    self.scan.advance(
+                        &self.cache.scans,
+                        &self.interpreter,
+                        state,
+                        memory,
+                        scan::Run {
+                            budget: remaining - ran,
+                            epoch,
+                            ran,
+                        },
+                    );
+                }
                 let Some(exit) = exit else {
                     continue;
                 };
@@ -1065,16 +1101,20 @@ impl<M: Memory + Send + 'static> SharedJitWorker<M> {
                 });
 
             let state_pointer: *mut ThreadState = state;
+            let frame = super::jit_frame().expect("enabled JIT has a frame");
+            let limit = start.saturating_add(budget).saturating_sub(hinted);
             let mut context = Context {
-                pages: tables.pages,
-                physical: tables.physical,
-                code_pages: tables.code_pages,
+                frame_registers: translate::frame_registers(
+                    &tables,
+                    state.retired_instructions,
+                    limit,
+                ),
                 lookup: self.lookup.as_ptr(),
-                limit: start.saturating_add(budget).saturating_sub(hinted),
+                limit,
                 stop_chaining: 0,
                 scratch: [0; 2],
                 fastmem: tables.fastmem,
-                lookup_multiplier: translate::LOOKUP_MULTIPLIER as u64,
+                return_address: frame.leave,
                 code_epoch_counter: epoch_pointer,
                 entry_epoch: epoch,
                 state: state_pointer,
@@ -1086,7 +1126,7 @@ impl<M: Memory + Send + 'static> SharedJitWorker<M> {
 
             // SAFETY: `entry` is a valid compiled block inside `self.arena`, kept alive for
             // the entire call.
-            let result = unsafe { entry(state_pointer, &mut context) };
+            let result = unsafe { frame.run(state_pointer, &mut context, entry) };
             if fastmem {
                 if let Some(arena) = &self.arena {
                     if arena.fault_sites.has_hot() {
@@ -1113,6 +1153,7 @@ mod tests {
         data: Arc<RwLock<Vec<u8>>>,
         epoch: Arc<AtomicU64>,
         watched_pc: Arc<AtomicUsize>,
+        ordered_at_watch: Arc<AtomicBool>,
     }
 
     impl SharedTestMem {
@@ -1121,6 +1162,7 @@ mod tests {
                 data: Arc::new(RwLock::new(vec![0u8; size])),
                 epoch: Arc::new(AtomicU64::new(0)),
                 watched_pc: Arc::new(AtomicUsize::new(usize::MAX)),
+                ordered_at_watch: Arc::new(AtomicBool::new(false)),
             }
         }
 
@@ -1168,6 +1210,8 @@ mod tests {
         }
 
         fn watch_code(&mut self, address: u32) -> Result<(), MemoryFault> {
+            self.ordered_at_watch
+                .store(super::super::ordered_stores(), Ordering::Relaxed);
             self.watched_pc.store(address as usize, Ordering::Relaxed);
             Ok(())
         }
@@ -1197,12 +1241,14 @@ mod tests {
         };
         let arenas = [Arc::new(first), Arc::new(second)];
         let cache = SharedInner {
+            memory_mode: MemoryMode::Calls,
             arena: RwLock::new(Some(arenas[0].clone())),
             arena_gen: AtomicU64::new(0),
             queue: Mutex::new(CompileQueue::default()),
             wake: Condvar::new(),
             stats: Mutex::new(JitStatistics::default()),
             profile: false,
+            scans: scan::Caches::default(),
             retired: Mutex::new(Vec::new()),
             drop_epoch: AtomicU64::new(0),
             workers: Mutex::new(Vec::new()),
@@ -1282,6 +1328,48 @@ mod tests {
     }
 
     #[test]
+    fn shared_entries_reuse_linear_tails_and_keep_back_edges_local() {
+        const LIMIT: usize = translate::MAX_BLOCK_INSTRUCTIONS;
+        const ADD: u32 = 0x3863_0001;
+        const SC: u32 = 0x4400_0002;
+        let mut mem = SharedTestMem::new(0x4000);
+        let mut body = [ADD; LIMIT + 1];
+        body[LIMIT] = SC;
+        mem.write_code(0x1000, &body);
+        // A back edge discovered only after the ordinary block limit.
+        body[LIMIT] = 0x4200_0000 | (0u32.wrapping_sub(4 * LIMIT as u32) & 0xfffc);
+        mem.write_code(0x2000, &body);
+        let cache = SharedCodeCache::new(mem.clone(), true);
+        if !cache.enabled() {
+            return;
+        }
+        cache.precompile(&[0x1004, 0x1000, 0x2004, 0x2000]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while cache.statistics().blocks < 4 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        // Both suffixes have LIMIT words. Only the straight prefix can be shortened.
+        assert_eq!(
+            cache.statistics().guest_instructions,
+            (3 * LIMIT + 2) as u64
+        );
+        let mut worker = cache.worker();
+        let mut state = state_at(0x1000);
+        assert_eq!(worker.run(&mut state, &mut mem, 1), (1, None));
+        assert_eq!((state.pc, state.gpr[3]), (0x1004, 1));
+        let limit = LIMIT as u64;
+        let exit = Some(Exit::SystemCall { level: 0 });
+        assert_eq!(worker.run(&mut state, &mut mem, limit), (limit, exit));
+        assert_eq!(state.gpr[3], limit);
+        state = state_at(0x2000);
+        state.ctr = 3;
+        let budget = 2 * (limit + 1);
+        assert_eq!(worker.run(&mut state, &mut mem, budget), (budget, None));
+        assert_eq!((state.pc, state.gpr[3], state.ctr), (0x2000, 2 * limit, 1));
+    }
+
+    #[test]
     fn compiler_watches_code_before_caching_an_untranslatable_block() {
         const PC: u32 = 0x1000;
         let mem = SharedTestMem::new(0x10000);
@@ -1299,6 +1387,7 @@ mod tests {
             std::thread::yield_now();
         }
         assert_eq!(mem.watched_pc.load(Ordering::Relaxed), PC as usize);
+        assert!(mem.ordered_at_watch.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -1426,7 +1515,7 @@ mod tests {
                     for round in 0..2000 {
                         let i = (round * 13) % COUNT;
                         let access = 0x1000_0000 + i * 16;
-                        if let Some(resume) = reader_sites.resume(access) {
+                        if let Some((resume, _)) = reader_sites.resume(access) {
                             assert_eq!(resume, 0x2000_0000 + i * 16);
                         }
                     }
@@ -1436,11 +1525,24 @@ mod tests {
 
         for i in 0..COUNT {
             let access = 0x1000_0000 + i * 16;
-            assert_eq!(sites.resume(access), Some(0x2000_0000 + i * 16));
+            assert_eq!(
+                sites.resume(access).map(|(r, _)| r),
+                Some(0x2000_0000 + i * 16)
+            );
         }
         let target_access = 0x1000_0000 + 42 * 16;
+        // Transient faults (resume without record_persistent_fault) must never make a site hot.
         for _ in 0..16 {
-            assert_eq!(sites.resume(target_access), Some(0x2000_0000 + 42 * 16));
+            assert_eq!(
+                sites.resume(target_access).map(|(r, _)| r),
+                Some(0x2000_0000 + 42 * 16)
+            );
+        }
+        assert!(sites.take_hot().is_empty());
+        // Persistent faults promote the site once it reaches HOT_FAULTS.
+        let (_, entry) = sites.resume(target_access).unwrap();
+        for _ in 0..16 {
+            sites.record_persistent_fault(entry);
         }
         let hot = sites.take_hot();
         assert!(hot.contains(&(target_access, 0x2000_0000 + 42 * 16)));
@@ -1477,12 +1579,14 @@ mod tests {
             return; // This host cannot allocate executable memory.
         };
         let cache = SharedInner {
+            memory_mode: MemoryMode::Calls,
             arena: RwLock::new(None),
             arena_gen: AtomicU64::new(1),
             queue: Mutex::new(CompileQueue::default()),
             wake: Condvar::new(),
             stats: Mutex::new(JitStatistics::default()),
             profile: false,
+            scans: scan::Caches::default(),
             retired: Mutex::new(Vec::new()),
             drop_epoch: AtomicU64::new(0),
             workers: Mutex::new(Vec::new()),
@@ -1510,12 +1614,14 @@ mod tests {
         let arena = Arc::new(arena);
         let released = Arc::downgrade(&arena);
         let cache = SharedInner {
+            memory_mode: MemoryMode::Calls,
             arena: RwLock::new(None),
             arena_gen: AtomicU64::new(0),
             queue: Mutex::new(CompileQueue::default()),
             wake: Condvar::new(),
             stats: Mutex::new(JitStatistics::default()),
             profile: false,
+            scans: scan::Caches::default(),
             retired: Mutex::new(Vec::new()),
             drop_epoch: AtomicU64::new(0),
             workers: Mutex::new(Vec::new()),
@@ -1574,12 +1680,14 @@ mod tests {
             return; // This host cannot allocate executable memory.
         };
         let cache = SharedInner {
+            memory_mode: MemoryMode::Calls,
             arena: RwLock::new(None),
             arena_gen: AtomicU64::new(0),
             queue: Mutex::new(CompileQueue::default()),
             wake: Condvar::new(),
             stats: Mutex::new(JitStatistics::default()),
             profile: false,
+            scans: scan::Caches::default(),
             retired: Mutex::new(Vec::new()),
             drop_epoch: AtomicU64::new(0),
             workers: Mutex::new(Vec::new()),
@@ -1590,7 +1698,7 @@ mod tests {
         let code = || unsafe { &mut *arena.code.get() };
         let word = |at: usize| unsafe { std::ptr::read_volatile(at as *const u32) };
         let branch_to = |at: usize, entry: usize| {
-            let into = entry as i64 + i64::from(translate::PROLOGUE_BYTES);
+            let into = entry as i64;
             arm64::b(((into - at as i64) / 4) as i32)
         };
         // A block of nops (a link site's B +1 at word 1); placed, published, its entry
@@ -1648,7 +1756,7 @@ mod tests {
         // Compiled again in part 63 (> 128 MiB above part 1): linked via lower veneer slot 0
         let again = place(&mut ring, 0x1000, None);
         assert_eq!(ring.regenerated, 1);
-        let into_again = again as i64 + i64::from(translate::PROLOGUE_BYTES);
+        let into_again = again as i64;
         assert!(
             arm64::Branch::Always
                 .encode((into_again - site as i64) / 4)
@@ -1713,12 +1821,14 @@ mod tests {
         };
         let arena = Arc::new(arena);
         let cache = Arc::new(SharedInner {
+            memory_mode: MemoryMode::Calls,
             arena: RwLock::new(Some(arena.clone())),
             arena_gen: AtomicU64::new(1),
             queue: Mutex::new(CompileQueue::default()),
             wake: Condvar::new(),
             stats: Mutex::new(JitStatistics::default()),
             profile: false,
+            scans: scan::Caches::default(),
             retired: Mutex::new(Vec::new()),
             drop_epoch: AtomicU64::new(0),
             workers: Mutex::new(Vec::new()),
@@ -1754,6 +1864,7 @@ mod tests {
                 false,
                 true,
                 &linked,
+                |_| false,
             )
             .expect("translate block");
             let (hot, cold) = split_bytes(&translation);
@@ -1824,6 +1935,7 @@ mod tests {
             seen: seen.clone(),
             drop_epoch: 0,
             dispatch_fills: 0,
+            scan: scan::Local::default(),
             lookup: vec![
                 Lookup {
                     pc: EMPTY_PC,
@@ -1868,7 +1980,7 @@ mod tests {
         // Place two new callers in part 0? We are in part 63 (upper half). Place 0x4000 in part 63
         // and link a waiting lower-half site to it while `seen == 0 < drop_epoch`: lower_veneer_0
         // is still retiring, so slot 1 must be allocated instead of overwriting slot 0!
-        let fake_site_a = entry_1000 + 8; // inside part 0's prologue instructions
+        let fake_site_a = entry_1000 + 8; // inside part 0's block
         let saved_a = word(fake_site_a);
         let (entry_4000, _) = compile_and_place(&mut ring, 0x4000);
         let _ = entry_4000;
@@ -1923,14 +2035,16 @@ mod tests {
         let sites = FaultSites::parts(0x10_0000, 0x1000, 2);
         sites.add(0x10_0010, 0x10_0800);
         sites.add(0x10_1010, 0x10_1800);
-        // Part 0's access turns hot (listed for patching)
+        // Part 0's access turns hot after persistent faults (listed for patching)
+        let (resume, entry) = sites.resume(0x10_0010).unwrap();
+        assert_eq!(resume, 0x10_0800);
         for _ in 0..8 {
-            assert_eq!(sites.resume(0x10_0010), Some(0x10_0800));
+            sites.record_persistent_fault(entry);
         }
         assert!(sites.has_hot());
         sites.clear_part(0);
         assert_eq!(sites.resume(0x10_0010), None);
-        assert_eq!(sites.resume(0x10_1010), Some(0x10_1800));
+        assert_eq!(sites.resume(0x10_1010).map(|(r, _)| r), Some(0x10_1800));
         assert!(
             sites.take_hot().is_empty(),
             "a cleared part's hot access was kept"

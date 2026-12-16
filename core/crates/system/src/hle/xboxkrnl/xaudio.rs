@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Aydar Kamaltdinov
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! The audio render driver (XAudioRegisterRenderDriverClient and friends) — silent for now.
+//! The audio render driver (XAudioRegisterRenderDriverClient and friends).
 //!
 //! A title registers a callback `{function, context}`; the console's driver calls it once per
 //! audio frame (256 samples at 48 kHz = 5.33 ms) and the title submits each mixed frame with
@@ -9,9 +9,8 @@
 //! stub, so the title's audio engine advances; submitted frames go to the host's output
 //! (`kernel::audio::AudioOutput`), mixed down to stereo.
 //!
-//! Stub (in system data, `r31` = the client block `{function, context}`):
-//! `sc` (wait for the next frame) · `lwz r12,0(r31)` · `addi r3,r31,4` · `mtctr r12` · `bctrl` ·
-//! `b` back to the `sc`.
+//! All client threads execute the same code. Each has its own r31 pointing to
+//! its client block, so replacing a client never rewrites executable memory.
 //!
 //! The callback gets the address of the context word in the driver's copy of the callback
 //! block, not the context itself: Beyond Good & Evil HD's callback (82765410) loads its object
@@ -24,6 +23,7 @@ use frey_cpu::memory::Memory;
 
 use super::super::{status, Call, Failure, Outcome};
 use crate::kernel::scheduler::{Wait, WaitKind};
+use crate::loader::SC;
 use crate::system::create_thread;
 
 /// FILETIME ticks of one render frame: 256 / 48000 s
@@ -31,7 +31,6 @@ const FRAME_TICKS: u64 = 53_333;
 /// The client thread's loop: `sc` (wait for the next frame, `wait_for_frame`), `sc` (end if
 /// the title unregistered the client meanwhile, `end_if_unregistered`), then the callback with
 /// its context and back to the top
-const SC: u32 = 0x4400_0002;
 const STUB: [u32; 7] = [
     SC,
     SC,
@@ -48,6 +47,13 @@ const CLIENT_REGISTER: usize = 31;
 /// Base of driver handles given to titles
 const DRIVER_HANDLE_BASE: u32 = 0x4155_0000;
 const STUB_STACK_SIZE: u32 = 0x4000;
+/// The priority of a client's thread: above every thread of the title on its processor, so it
+/// runs as soon as its wait ends. Our choice: no document found states the priority (or the
+/// hardware thread) of the console's thread that calls a render driver client
+/// (docs/reference/scheduling). 31 is NT's highest level; titles set small increments.
+/// Far Cry 3 frees a client's buffer 0.7 ms after its mixer wakes the client's thread and
+/// counts on the copy having been made by then.
+const CLIENT_PRIORITY: i32 = 31;
 
 /// Frames the schedule may fall behind before it restarts from now (instead of calling the
 /// title back in a burst)
@@ -112,17 +118,15 @@ pub fn x_audio_register_render_driver_client(call: &mut Call) -> Result<Outcome,
     let client = call.data.allocate(call.memory, 8)?;
     call.memory.write_u32(client, function)?;
     call.memory.write_u32(client + 4, context)?;
-    let stub = call
-        .data
-        .allocate_code(call.memory, 4 * STUB.len() as u32)?;
-    for (index, word) in STUB.iter().enumerate() {
-        call.memory.write_u32(stub + 4 * index as u32, *word)?;
+    if call.kernel.audio.render_stub == 0 {
+        let stub = super::sync::guest_stub(call, &STUB, "audio render")?;
+        call.kernel.internal_calls.insert(stub, wait_for_frame);
+        call.kernel
+            .internal_calls
+            .insert(stub + STUB_CHECK_OFFSET, end_if_unregistered);
+        call.kernel.audio.render_stub = stub;
     }
-    call.kernel.internal_calls.insert(stub, wait_for_frame);
-    call.kernel
-        .internal_calls
-        .insert(stub + STUB_CHECK_OFFSET, end_if_unregistered);
-
+    let stub = call.kernel.audio.render_stub;
     let index = create_thread(
         call.memory,
         call.data,
@@ -134,6 +138,7 @@ pub fn x_audio_register_render_driver_client(call: &mut Call) -> Result<Outcome,
     )?;
     let thread = &mut call.kernel.scheduler.threads[index];
     thread.state.gpr[CLIENT_REGISTER] = client as u64;
+    thread.priority = CLIENT_PRIORITY;
     let driver = DRIVER_HANDLE_BASE + thread.block.id;
     call.kernel.audio.render_clients.insert(driver, client);
     let clients = call.kernel.audio.render_clients.len();
@@ -316,6 +321,53 @@ pub(crate) fn write_speaker_config(
     Ok(())
 }
 
+/// Fixed voice-chat ducker parameters returned in `f1` (PowerPC single-precision return ABI).
+/// NHL Legacy's XAudio2 mastering voice stores `f1` directly (`stfs f1, 0(r31)` at 830DFBF8)
+/// and divides by the level, hold, attack, and release times (830E3A94..830E3BE0), so every
+/// time and level must be strictly positive.
+const DUCKER_LEVEL: f32 = 0.251_188_64; // -12 dB
+const DUCKER_THRESHOLD: f32 = 0.063_095_73; // -24 dB
+const DUCKER_ATTACK_SECONDS: f32 = 0.05;
+const DUCKER_RELEASE_SECONDS: f32 = 0.30;
+const DUCKER_HOLD_SECONDS: f32 = 0.50;
+
+fn return_ducker_float(call: &mut Call, value: f32) -> Result<Outcome, Failure> {
+    call.state.fpr[1] = f64::from(value);
+    Ok(Outcome::Return(0))
+}
+
+/// XAudioEnableDucker(BOOL enable) → S_OK
+pub fn x_audio_enable_ducker(call: &mut Call) -> Result<Outcome, Failure> {
+    call.kernel
+        .note_once("XAudioEnableDucker: accepted, voice ducker is inactive");
+    Ok(Outcome::Return(0))
+}
+
+/// XAudioGetDuckerLevel() → float in f1
+pub fn x_audio_get_ducker_level(call: &mut Call) -> Result<Outcome, Failure> {
+    return_ducker_float(call, DUCKER_LEVEL)
+}
+
+/// XAudioGetDuckerThreshold() → float in f1
+pub fn x_audio_get_ducker_threshold(call: &mut Call) -> Result<Outcome, Failure> {
+    return_ducker_float(call, DUCKER_THRESHOLD)
+}
+
+/// XAudioGetDuckerAttackTime() → float seconds in f1
+pub fn x_audio_get_ducker_attack_time(call: &mut Call) -> Result<Outcome, Failure> {
+    return_ducker_float(call, DUCKER_ATTACK_SECONDS)
+}
+
+/// XAudioGetDuckerReleaseTime() → float seconds in f1
+pub fn x_audio_get_ducker_release_time(call: &mut Call) -> Result<Outcome, Failure> {
+    return_ducker_float(call, DUCKER_RELEASE_SECONDS)
+}
+
+/// XAudioGetDuckerHoldTime() → float seconds in f1
+pub fn x_audio_get_ducker_hold_time(call: &mut Call) -> Result<Outcome, Failure> {
+    return_ducker_float(call, DUCKER_HOLD_SECONDS)
+}
+
 /// Debugging (env FREY_XMA_DUMP=<frames>): every that many audio frames, the words of the
 /// contexts the title's XMA code kicked since (`memory::xma`)
 fn dump_xma_contexts(call: &mut Call) -> Result<(), Failure> {
@@ -344,4 +396,53 @@ fn dump_xma_contexts(call: &mut Call) -> Result<(), Failure> {
         eprintln!("xma frame {frame} context {number}: {words:08X?}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::GuestMemory;
+    use frey_cpu::state::ThreadState;
+
+    #[test]
+    fn ducker_queries_return_positive_floats_in_f1() {
+        let mut memory = GuestMemory::new();
+        let mut data = Default::default();
+        let mut kernel = Default::default();
+        let image = Default::default();
+
+        for (query, expected) in [
+            (x_audio_get_ducker_level as fn(&mut Call) -> _, DUCKER_LEVEL),
+            (x_audio_get_ducker_threshold, DUCKER_THRESHOLD),
+            (x_audio_get_ducker_attack_time, DUCKER_ATTACK_SECONDS),
+            (x_audio_get_ducker_release_time, DUCKER_RELEASE_SECONDS),
+            (x_audio_get_ducker_hold_time, DUCKER_HOLD_SECONDS),
+        ] {
+            let mut state = ThreadState::default();
+            let outcome = query(&mut Call {
+                state: &mut state,
+                memory: &mut memory,
+                data: &mut data,
+                kernel: &mut kernel,
+                image: &image,
+            })
+            .unwrap();
+            assert!(matches!(outcome, Outcome::Return(0)));
+            let returned = state.fpr[1] as f32;
+            assert!(returned.is_finite() && returned > 0.0);
+            assert_eq!(returned.to_bits(), expected.to_bits());
+        }
+
+        let mut state = ThreadState::default();
+        state.gpr[3] = 1;
+        let outcome = x_audio_enable_ducker(&mut Call {
+            state: &mut state,
+            memory: &mut memory,
+            data: &mut data,
+            kernel: &mut kernel,
+            image: &image,
+        })
+        .unwrap();
+        assert!(matches!(outcome, Outcome::Return(0)));
+    }
 }

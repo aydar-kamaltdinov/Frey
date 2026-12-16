@@ -55,7 +55,9 @@ pub(crate) type Commands = Box<dyn FnOnce(&ash::Device, vk::CommandBuffer) + Sen
 /// what changed since the last draw
 #[derive(Clone)]
 pub(crate) struct DrawOp {
-    /// Made, or being made on the pipeline threads: waited for here (`pipeline_pool`)
+    /// Made, or being made on the pipeline threads: waited for here (`pipeline_pool`). A draw
+    /// is never left out while its pipeline compiles: frames stay complete (a left-out draw
+    /// was not issued again and left black tiles in outputs used later)
     pub pipeline: crate::pipeline_pool::PipelineRef,
     pub layout: vk::PipelineLayout,
     /// Set 0 (constants, vertices) with dynamic offsets for binding 0 (vertex) and binding 5 (pixel)
@@ -141,6 +143,18 @@ struct PendingPresent {
     frame: u64,
 }
 
+/// What recorded commands leave of the bound graphics state (`Bound`)
+enum Leave {
+    /// Anything may have changed: the next draw binds all of it again
+    Unknown,
+    /// Nothing changed
+    Kept,
+    /// vkCmdClearAttachments ran: it keeps the state by the specification, but MoltenVK (1.4.2)
+    /// puts its own vertices in place of descriptor set 0 and does not bind the set again. Draws
+    /// after it read wrong buffers (NHL Legacy Edition's line-up screen was black)
+    KeptByClears,
+}
+
 enum Op {
     /// Recording of `command` begins (its pool was reset); `early` goes before it in the
     /// same submission (`Recorder::early_commands`)
@@ -151,7 +165,7 @@ enum Op {
     ),
     Commands {
         commands: Commands,
-        preserves_graphics: bool,
+        leave: Leave,
     },
     /// Commands for the early command buffer, submitted before the main one
     Early(Commands),
@@ -369,7 +383,7 @@ impl Recorder {
     ) {
         self.push(Op::Commands {
             commands: Box::new(commands),
-            preserves_graphics: false,
+            leave: Leave::Unknown,
         });
     }
 
@@ -381,7 +395,18 @@ impl Recorder {
     ) {
         self.push(Op::Commands {
             commands: Box::new(commands),
-            preserves_graphics: true,
+            leave: Leave::Kept,
+        });
+    }
+
+    /// `preserve_graphics` for commands that clear attachments inside a rendering pass
+    pub(crate) fn clear_in_pass(
+        &mut self,
+        commands: impl FnOnce(&ash::Device, vk::CommandBuffer) + Send + 'static,
+    ) {
+        self.push(Op::Commands {
+            commands: Box::new(commands),
+            leave: Leave::KeptByClears,
         });
     }
 
@@ -743,13 +768,14 @@ impl Side {
                 }
                 commands(&self.device.device, self.early);
             }
-            Op::Commands {
-                commands,
-                preserves_graphics,
-            } => {
+            Op::Commands { commands, leave } => {
                 commands(&self.device.device, self.command);
-                if !preserves_graphics {
-                    self.bound = Bound::default();
+                match leave {
+                    Leave::Unknown => self.bound = Bound::default(),
+                    Leave::KeptByClears if self.device.driver_id == vk::DriverId::MOLTENVK => {
+                        self.bound.buffers = Default::default();
+                    }
+                    Leave::Kept | Leave::KeptByClears => {}
                 }
             }
             Op::Draw(draw) => self.draw(&draw),

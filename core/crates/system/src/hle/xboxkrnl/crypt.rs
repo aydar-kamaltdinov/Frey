@@ -127,6 +127,77 @@ pub fn xe_crypt_sha256_final(call: &mut Call) -> Result<Outcome, Failure> {
     final_call(call, &SHA256)
 }
 
+/// XECRYPT_SHA512_STATE (0xC8 bytes, shared by SHA-384 and SHA-512; confirmed in NHL Legacy at
+/// 83068874..830688B8): u64 byte count (+0), eight big-endian u64 state words (+8), 128-byte
+/// block buffer (+72)
+const STATE512_COUNT: u32 = 0;
+const STATE512_WORDS: u32 = 8;
+const STATE512_BUFFER: u32 = 72;
+const BLOCK512: usize = 128;
+
+struct Hash512 {
+    initial: [u64; 8],
+    digest_bytes: u32,
+}
+
+const SHA384: Hash512 = Hash512 {
+    initial: [
+        0xCBBB_9D5D_C105_9ED8,
+        0x629A_292A_367C_D507,
+        0x9159_015A_3070_DD17,
+        0x152F_ECD8_F70E_5939,
+        0x6733_2667_FFC0_0B31,
+        0x8EB4_4A87_6858_1511,
+        0xDB0C_2E0D_64F9_8FA7,
+        0x47B5_481D_BEFA_4FA4,
+    ],
+    digest_bytes: 48,
+};
+
+const SHA512: Hash512 = Hash512 {
+    initial: [
+        0x6A09_E667_F3BC_C908,
+        0xBB67_AE85_84CA_A73B,
+        0x3C6E_F372_FE94_F82B,
+        0xA54F_F53A_5F1D_36F1,
+        0x510E_527F_ADE6_82D1,
+        0x9B05_688C_2B3E_6C1F,
+        0x1F83_D9AB_FB41_BD6B,
+        0x5BE0_CD19_137E_2179,
+    ],
+    digest_bytes: 64,
+};
+
+/// XeCryptSha384Init(state)
+pub fn xe_crypt_sha384_init(call: &mut Call) -> Result<Outcome, Failure> {
+    init512(call, &SHA384)
+}
+
+/// XeCryptSha384Update(state, data, size)
+pub fn xe_crypt_sha384_update(call: &mut Call) -> Result<Outcome, Failure> {
+    update512_call(call)
+}
+
+/// XeCryptSha384Final(state, out, out size)
+pub fn xe_crypt_sha384_final(call: &mut Call) -> Result<Outcome, Failure> {
+    final512_call(call, &SHA384)
+}
+
+/// XeCryptSha512Init(state)
+pub fn xe_crypt_sha512_init(call: &mut Call) -> Result<Outcome, Failure> {
+    init512(call, &SHA512)
+}
+
+/// XeCryptSha512Update(state, data, size)
+pub fn xe_crypt_sha512_update(call: &mut Call) -> Result<Outcome, Failure> {
+    update512_call(call)
+}
+
+/// XeCryptSha512Final(state, out, out size)
+pub fn xe_crypt_sha512_final(call: &mut Call) -> Result<Outcome, Failure> {
+    final512_call(call, &SHA512)
+}
+
 /// The console's own key behind XeKeysObscureKey: ours is fixed (a real console's is secret
 /// and differs per console; titles only need the same key back each time)
 const CONSOLE_KEY: [u8; 16] = *b"Frey console key";
@@ -285,6 +356,94 @@ fn write_words(memory: &mut GuestMemory, state: u32, words: &[u32]) -> Result<()
     Ok(())
 }
 
+fn init512(call: &mut Call, hash: &Hash512) -> Result<Outcome, Failure> {
+    let state = call.argument_u32(0);
+    call.memory.write_u64(state + STATE512_COUNT, 0)?;
+    write_words512(call.memory, state, &hash.initial)?;
+    Ok(Outcome::Return(0))
+}
+
+fn update512_call(call: &mut Call) -> Result<Outcome, Failure> {
+    let (state, data, size) = (
+        call.argument_u32(0),
+        call.argument_u32(1),
+        call.argument_u32(2),
+    );
+    let mut input = vec![0u8; size as usize];
+    call.memory.read(data, &mut input)?;
+    update512(call.memory, state, &input)?;
+    Ok(Outcome::Return(0))
+}
+
+fn final512_call(call: &mut Call, hash: &Hash512) -> Result<Outcome, Failure> {
+    let (state, out, out_size) = (
+        call.argument_u32(0),
+        call.argument_u32(1),
+        call.argument_u32(2),
+    );
+    let digest = finish512(call.memory, hash, state)?;
+    call.memory
+        .write_bytes(out, &digest[..out_size.min(hash.digest_bytes) as usize])?;
+    Ok(Outcome::Return(0))
+}
+
+fn finish512(memory: &mut GuestMemory, hash: &Hash512, state: u32) -> Result<Vec<u8>, Failure> {
+    let count = memory.read_u64(state + STATE512_COUNT)?;
+    let used = (count % BLOCK512 as u64) as usize;
+    let padding = if used < BLOCK512 - 16 {
+        BLOCK512 - 16 - used
+    } else {
+        2 * BLOCK512 - 16 - used
+    };
+    let mut tail = vec![0u8; padding];
+    tail[0] = 0x80;
+    tail.extend_from_slice(&(u128::from(count) * 8).to_be_bytes());
+    update512(memory, state, &tail)?;
+    let full: Vec<u8> = read_words512(memory, state)?
+        .into_iter()
+        .flat_map(u64::to_be_bytes)
+        .collect();
+    Ok(full[..hash.digest_bytes as usize].to_vec())
+}
+
+fn update512(memory: &mut GuestMemory, state: u32, input: &[u8]) -> Result<(), Failure> {
+    let count = memory.read_u64(state + STATE512_COUNT)?;
+    let mut buffer = [0u8; BLOCK512];
+    memory.read(state + STATE512_BUFFER, &mut buffer)?;
+    let mut words = read_words512(memory, state)?;
+    let mut filled = (count % BLOCK512 as u64) as usize;
+    for &byte in input {
+        buffer[filled] = byte;
+        filled += 1;
+        if filled == BLOCK512 {
+            sha2::compress512(&mut words, &[GenericArray::clone_from_slice(&buffer)]);
+            filled = 0;
+        }
+    }
+    memory.write_bytes(state + STATE512_BUFFER, &buffer)?;
+    write_words512(memory, state, &words)?;
+    memory.write_u64(
+        state + STATE512_COUNT,
+        count.wrapping_add(input.len() as u64),
+    )?;
+    Ok(())
+}
+
+fn read_words512(memory: &mut GuestMemory, state: u32) -> Result<[u64; 8], Failure> {
+    let mut words = [0u64; 8];
+    for (index, word) in words.iter_mut().enumerate() {
+        *word = memory.read_u64(state + STATE512_WORDS + 8 * index as u32)?;
+    }
+    Ok(words)
+}
+
+fn write_words512(memory: &mut GuestMemory, state: u32, words: &[u64; 8]) -> Result<(), Failure> {
+    for (index, &word) in words.iter().enumerate() {
+        memory.write_u64(state + STATE512_WORDS + 8 * index as u32, word)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,6 +458,22 @@ mod tests {
             update(&mut memory, hash, STATE, part).unwrap();
         }
         finish(&mut memory, hash, STATE)
+            .unwrap()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    fn digest512(hash: &Hash512, parts: &[&[u8]]) -> String {
+        const STATE: u32 = 0x4000_0000;
+        let mut memory = GuestMemory::new();
+        memory.map(STATE, 0x1000).unwrap();
+        memory.write_u64(STATE + STATE512_COUNT, 0).unwrap();
+        write_words512(&mut memory, STATE, &hash.initial).unwrap();
+        for part in parts {
+            update512(&mut memory, STATE, part).unwrap();
+        }
+        finish512(&mut memory, hash, STATE)
             .unwrap()
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -324,6 +499,24 @@ mod tests {
         assert_eq!(
             digest(&SHA1, &[head, tail]),
             "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+        );
+        let long_512 = b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+        let (long_head, long_tail) = long_512.split_at(73);
+        assert_eq!(
+            digest512(&SHA384, &[b"abc"]),
+            "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+        );
+        assert_eq!(
+            digest512(&SHA384, &[long_head, long_tail]),
+            "09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039"
+        );
+        assert_eq!(
+            digest512(&SHA512, &[b"abc"]),
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+        );
+        assert_eq!(
+            digest512(&SHA512, &[long_head, long_tail]),
+            "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909"
         );
     }
 

@@ -6,7 +6,7 @@
 //! bits. Shared by the classic and VMX128 encodings, which differ only in the register field.
 
 use super::lanes::{bytes, from_bytes};
-use crate::interpreter::Core;
+use crate::interpreter::{Core, Exit};
 use crate::isa::fields::{ra, rb};
 use crate::memory::{Memory, MemoryFault};
 
@@ -19,8 +19,10 @@ impl<M: Memory> Core<'_, M> {
     }
 }
 
-pub fn load<M: Memory>(core: &mut Core<M>, address: u32) -> Result<u128, MemoryFault> {
-    core.memory.read_u128(address & ALIGNMENT_MASK)
+pub fn load<M: Memory>(core: &mut Core<M>, address: u32) -> Result<u128, Exit> {
+    Ok(u128::from_be_bytes(
+        core.memory.load_array(address & ALIGNMENT_MASK)?,
+    ))
 }
 
 pub fn store<M: Memory>(core: &mut Core<M>, address: u32, value: u128) -> Result<(), MemoryFault> {
@@ -29,7 +31,7 @@ pub fn store<M: Memory>(core: &mut Core<M>, address: u32, value: u128) -> Result
 
 /// lvebx/lvehx/lvewx: the element lands in its own position; the other elements are undefined,
 /// so the whole aligned block is loaded.
-pub fn load_element<M: Memory>(core: &mut Core<M>, address: u32) -> Result<u128, MemoryFault> {
+pub fn load_element<M: Memory>(core: &mut Core<M>, address: u32) -> Result<u128, Exit> {
     load(core, address)
 }
 
@@ -62,21 +64,21 @@ pub fn shift_right_control(address: u32) -> u128 {
 }
 
 /// lvlx: the bytes from the address to the end of its block, at the left; zeros after.
-pub fn load_left<M: Memory>(core: &mut Core<M>, address: u32) -> Result<u128, MemoryFault> {
+pub fn load_left<M: Memory>(core: &mut Core<M>, address: u32) -> Result<u128, Exit> {
     let offset = address % VECTOR_BYTES;
     let mut bytes = [0u8; 16];
     core.memory
-        .read(address, &mut bytes[..(VECTOR_BYTES - offset) as usize])?;
+        .load(address, &mut bytes[..(VECTOR_BYTES - offset) as usize])?;
     Ok(from_bytes(bytes))
 }
 
 /// lvrx: the bytes from the start of the block up to the address, at the right; zeros before.
-pub fn load_right<M: Memory>(core: &mut Core<M>, address: u32) -> Result<u128, MemoryFault> {
+pub fn load_right<M: Memory>(core: &mut Core<M>, address: u32) -> Result<u128, Exit> {
     let offset = (address % VECTOR_BYTES) as usize;
     let mut bytes = [0u8; 16];
     if offset != 0 {
         core.memory
-            .read(address & ALIGNMENT_MASK, &mut bytes[16 - offset..])?;
+            .load(address & ALIGNMENT_MASK, &mut bytes[16 - offset..])?;
     }
     Ok(from_bytes(bytes))
 }

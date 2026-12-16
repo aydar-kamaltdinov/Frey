@@ -58,6 +58,7 @@ pub mod op {
     pub const COPY_OBJECT: u16 = 83;
     pub const IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
     pub const IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
+    pub const IMAGE_QUERY_LOD: u16 = 105;
     pub const IMAGE_FETCH: u16 = 95;
     pub const IMAGE: u16 = 100;
     pub const IMAGE_QUERY_SIZE_LOD: u16 = 103;
@@ -136,6 +137,7 @@ pub mod op {
 pub mod value {
     pub const CAPABILITY_SHADER: u32 = 1;
     pub const CAPABILITY_TESSELLATION: u32 = 3;
+    pub const CAPABILITY_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 30;
     pub const CAPABILITY_CLIP_DISTANCE: u32 = 32;
     pub const CAPABILITY_IMAGE_QUERY: u32 = 50;
     pub const CAPABILITY_DERIVATIVE_CONTROL: u32 = 51;
@@ -192,6 +194,7 @@ pub mod value {
     pub const DIM_CUBE: u32 = 3;
     pub const IMAGE_OPERANDS_BIAS: u32 = 0x1;
     pub const IMAGE_OPERANDS_LOD: u32 = 0x2;
+    pub const IMAGE_OPERANDS_GRAD: u32 = 0x4;
     pub const FUNCTION_CONTROL_NONE: u32 = 0;
     pub const SELECTION_CONTROL_NONE: u32 = 0;
     pub const LOOP_CONTROL_NONE: u32 = 0;
@@ -303,6 +306,11 @@ impl Module {
             &[value::ADDRESSING_LOGICAL, value::MEMORY_MODEL_GLSL450],
         );
         module
+    }
+
+    /// Exclusive upper bound of allocated SPIR-V IDs.
+    pub fn id_bound(&self) -> Id {
+        self.next_id
     }
 
     #[inline]
@@ -525,6 +533,13 @@ impl Module {
         self.constant_of(int, value as u32)
     }
 
+    /// An int constant under an id reserved earlier (`id`), for a value known only once the
+    /// code using it is written; not shared with `int_constant`
+    pub fn define_int_constant(&mut self, id: Id, value: i32) {
+        let int = self.int();
+        instruction(&mut self.globals, op::CONSTANT, &[int, id, value as u32]);
+    }
+
     /// A composite constant (e.g. vec4 / uvec4), emitted once in the global section.
     pub fn constant_composite(&mut self, type_id: Id, constituents: &[Id]) -> Id {
         let key = (type_id, constituents.to_vec());
@@ -573,6 +588,14 @@ impl Module {
             &mut self.capabilities,
             op::CAPABILITY,
             &[value::CAPABILITY_TRANSFORM_FEEDBACK],
+        );
+    }
+
+    pub fn enable_storage_buffer_array_indexing(&mut self) {
+        instruction(
+            &mut self.capabilities,
+            op::CAPABILITY,
+            &[value::CAPABILITY_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING],
         );
     }
 

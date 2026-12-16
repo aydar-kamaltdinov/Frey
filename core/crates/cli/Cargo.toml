@@ -29,3 +29,11 @@ path = "src/run.rs"
 [[bin]]
 name = "frey-replay"
 path = "src/replay.rs"
+
+[[bin]]
+name = "frey-shader-words"
+path = "src/shader_words.rs"
+
+[[bin]]
+name = "frey-shader-bench"
+path = "src/shader_bench.rs"

@@ -4,8 +4,9 @@
 //! Guest memory the system itself owns: kernel variables, thread blocks, stacks. A simple bump
 //! allocator over `map::SYSTEM_DATA_BASE..SYSTEM_DATA_END`; blocks are never freed yet.
 //!
-//! System code stubs come from the top of the range, on their own pages: data written next to
-//! code would make the interpreter drop its decoded instructions on every write.
+//! Each distinct kernel stub gets a private page. Appending code to a page already
+//! executed by any thread invalidates the entire JIT, even for an unused part of that
+//! page. Clients of the same service share the stub and keep separate data blocks.
 
 use frey_cpu::memory::MemoryFault;
 
@@ -19,9 +20,6 @@ pub struct SystemData {
     next: u32,
     /// Lowest page taken for code; data must stay below it
     code_floor: u32,
-    /// Free part of the current code pages
-    code_next: u32,
-    code_end: u32,
 }
 
 impl Default for SystemData {
@@ -29,8 +27,6 @@ impl Default for SystemData {
         Self {
             next: SYSTEM_DATA_BASE,
             code_floor: SYSTEM_DATA_END,
-            code_next: SYSTEM_DATA_END,
-            code_end: SYSTEM_DATA_END,
         }
     }
 }
@@ -58,24 +54,17 @@ impl SystemData {
         memory: &mut GuestMemory,
         size: u32,
     ) -> Result<u32, MemoryFault> {
-        let size = size.next_multiple_of(4);
-        if self.code_next + size > self.code_end {
-            let span = size.next_multiple_of(PAGE_SIZE);
-            let base = self
-                .code_floor
-                .checked_sub(span)
-                .filter(|&base| base >= self.next)
-                .ok_or(MemoryFault {
-                    address: self.code_floor,
-                    write: true,
-                })?;
-            memory.map(base, span)?;
-            self.code_floor = base;
-            self.code_next = base;
-            self.code_end = base + span;
-        }
-        let address = self.code_next;
-        self.code_next += size;
-        Ok(address)
+        let fault = MemoryFault {
+            address: self.code_floor,
+            write: true,
+        };
+        let base = size
+            .checked_next_multiple_of(PAGE_SIZE)
+            .and_then(|span| self.code_floor.checked_sub(span))
+            .filter(|&base| base >= self.next)
+            .ok_or(fault)?;
+        memory.map(base, self.code_floor - base)?;
+        self.code_floor = base;
+        Ok(base)
     }
 }

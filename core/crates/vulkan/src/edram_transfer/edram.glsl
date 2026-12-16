@@ -180,8 +180,8 @@ uvec2 encode_colour(uint format, vec4 value) {
     switch (format) {
     case UNORM8:
     case UNORM8_GAMMA:
-        return uvec2(unorm(value.a, 8u) << 24 | unorm(value.r, 8u) << 16
-            | unorm(value.g, 8u) << 8 | unorm(value.b, 8u), 0u);
+        return uvec2(unorm(value.a, 8u) << 24 | unorm(value.b, 8u) << 16
+            | unorm(value.g, 8u) << 8 | unorm(value.r, 8u), 0u);
     case UNORM10:
     case UNORM10_AS_16:
         return uvec2(unorm(value.a, 2u) << 30 | unorm(value.b, 10u) << 20
@@ -213,8 +213,8 @@ vec4 decode_colour(uint format, uvec2 words) {
     switch (format) {
     case UNORM8:
     case UNORM8_GAMMA:
-        return vec4(from_unorm(low, 16u, 8u), from_unorm(low, 8u, 8u),
-            from_unorm(low, 0u, 8u), from_unorm(low, 24u, 8u));
+        return vec4(from_unorm(low, 0u, 8u), from_unorm(low, 8u, 8u),
+            from_unorm(low, 16u, 8u), from_unorm(low, 24u, 8u));
     case UNORM10:
     case UNORM10_AS_16:
         return vec4(from_unorm(low, 0u, 10u), from_unorm(low, 10u, 10u),

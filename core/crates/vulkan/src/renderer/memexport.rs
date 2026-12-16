@@ -11,7 +11,7 @@ use frey_gpu::texture::FetchConstant;
 use crate::geometry_state::{primitive, reg, SOURCE_DMA, TESS_MODE_ADAPTIVE, TESS_MODE_MASK};
 use crate::shader;
 
-use super::{debug, memory_export_words, DrawStages, PassEnd, VulkanRenderer};
+use super::{debug, memory_export_words, DrawStage, DrawStages, PassEnd, VulkanRenderer};
 
 /// A readback region of memory-export records written by one submission.
 pub(super) struct Pending {
@@ -93,21 +93,21 @@ impl VulkanRenderer {
             } else {
                 None
             };
-            stages.mark(4);
+            stages.mark(DrawStage::ExportOverlap);
             if let Some(last) = last {
                 self.settle_exports_through(bus, last)?;
-                stages.mark(5);
+                stages.mark(DrawStage::ExportWait);
             } else if !exporting {
                 self.export_waits_skipped += 1;
                 self.send_exports_ahead()?;
-                stages.mark(6);
+                stages.mark(DrawStage::ExportsSentAhead);
             }
         }
         if exporting && self.exports_pending.is_empty() && self.draws > self.draws_at_submit {
             // Separate earlier passes so the export submission can complete sooner.
             self.flush()?;
         }
-        stages.mark(7);
+        stages.mark(DrawStage::ExportsApplied);
         Ok(())
     }
 

@@ -7,7 +7,7 @@
 
 use frey_gpu::shader::disasm::slots;
 pub(crate) use frey_gpu::shader::ucode::control_flow;
-use frey_gpu::shader::ucode::{CfOpcode, Fetch, FETCH_TEXTURE};
+use frey_gpu::shader::ucode::{CfOpcode, Fetch, FETCH_GET_COMPUTED_LOD, FETCH_TEXTURE};
 
 /// Texture fetch constants in a stage.
 pub const TEXTURE_CONSTANTS: u32 = 32;
@@ -99,7 +99,8 @@ pub fn control_constants_used(words: &[u32]) -> (Vec<u32>, Vec<u32>) {
     (bools, loops)
 }
 
-/// Texture fetch constants (`0..32`) referenced by `FETCH_TEXTURE` or `FETCH_GET_WEIGHTS`
+/// Texture fetch constants (`0..32`) referenced by `FETCH_TEXTURE`, `FETCH_GET_WEIGHTS` or
+/// `FETCH_GET_COMPUTED_LOD`
 /// instructions in `words`, paired with `Some((bool_address, expected))` when the enclosing
 /// clause is bool-conditioned (`CondExec`/`CondExecEnd`) or `None` when unconditional/predicated.
 /// Used by the renderer to compute 3D/cube texture dimension masks before translating and
@@ -125,7 +126,10 @@ pub fn texture_constants_used(words: &[u32]) -> Vec<(u32, Option<(u32, bool)>)> 
                 let address = (clause.exec_address() + i) as usize;
                 if let Some(&slot) = slots.get(address) {
                     let fetch = Fetch(slot);
-                    if matches!(fetch.opcode(), FETCH_TEXTURE | FETCH_GET_WEIGHTS) {
+                    if matches!(
+                        fetch.opcode(),
+                        FETCH_TEXTURE | FETCH_GET_WEIGHTS | FETCH_GET_COMPUTED_LOD
+                    ) {
                         let constant = fetch.texture_constant();
                         if constant < TEXTURE_CONSTANTS {
                             if cond.is_none() {

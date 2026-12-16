@@ -20,9 +20,37 @@ pub const BINDING_PROGRAMS: u32 = 4;
 /// two vec4s (`vport`, `su_vtx`) for pre-window-offset subpixel quantization (128 bytes total)
 pub const PUSH_BYTES: u32 = crate::shader::PUSH_BYTES + 48;
 
-const VERTEX_SPIRV: &[u8] = include_bytes!("interpreter/vertex.spv");
-const PIXEL_SPIRV: &[u8] = include_bytes!("interpreter/pixel.spv");
-const PIXEL_DEPTH_SPIRV: &[u8] = include_bytes!("interpreter/pixel_depth.spv");
+/// Register file sizes the interpreter is built for (`REGISTER_COUNT` in common.glsl), the
+/// smallest first: a program runs in the smallest file holding every register it uses.
+/// Adreno keeps the file in registers only while it fits a thread's 48 vec4 registers; 64
+/// lands in scratch memory (FC3 menu, all draws interpreted: 543 ms a frame with 64, 195
+/// with 16; every FC3 shader uses at most 32)
+pub(crate) const REGISTER_FILES: [u32; 3] = [16, 32, 64];
+
+/// Modules per register file size (`REGISTER_FILES` order)
+const VERTEX_SPIRV: [&[u8]; 3] = [
+    include_bytes!("interpreter/vertex-16.spv"),
+    include_bytes!("interpreter/vertex-32.spv"),
+    include_bytes!("interpreter/vertex-64.spv"),
+];
+const PIXEL_SPIRV: [&[u8]; 3] = [
+    include_bytes!("interpreter/pixel-16.spv"),
+    include_bytes!("interpreter/pixel-32.spv"),
+    include_bytes!("interpreter/pixel-64.spv"),
+];
+const PIXEL_DEPTH_SPIRV: [&[u8]; 3] = [
+    include_bytes!("interpreter/pixel_depth-16.spv"),
+    include_bytes!("interpreter/pixel_depth-32.spv"),
+    include_bytes!("interpreter/pixel_depth-64.spv"),
+];
+
+/// The smallest register file (index into `REGISTER_FILES`) holding `registers` registers
+pub(crate) fn register_file(registers: u32) -> usize {
+    REGISTER_FILES
+        .iter()
+        .position(|&size| registers <= size)
+        .unwrap_or(REGISTER_FILES.len() - 1)
+}
 
 pub(crate) const SHOW_DISABLED: [i32; 3] = [-1, -1, 0.0625f32.to_bits() as i32];
 
@@ -46,13 +74,13 @@ pub(crate) fn show_constants(selector: &str, scale: f32) -> Option<[i32; 3]> {
     Some([register, component, scale.to_bits() as i32])
 }
 
-/// The interpreter's shader modules
+/// The interpreter's shader modules, per register file size (`REGISTER_FILES` order)
 #[derive(Clone, Copy)]
 pub(crate) struct Interpreter {
-    pub vertex: vk::ShaderModule,
-    pub pixel: vk::ShaderModule,
+    pub vertex: [vk::ShaderModule; 3],
+    pub pixel: [vk::ShaderModule; 3],
     /// The pixel shader that exports depth (gl_FragDepth: no early depth test)
-    pub pixel_depth: vk::ShaderModule,
+    pub pixel_depth: [vk::ShaderModule; 3],
 }
 
 fn words(bytes: &[u8]) -> Vec<u32> {
@@ -73,19 +101,54 @@ impl Interpreter {
             }
             .map_err(|e| format!("interpreter module: {e}"))
         };
-        Ok(Self {
-            vertex: module(VERTEX_SPIRV)?,
-            pixel: module(PIXEL_SPIRV)?,
-            pixel_depth: module(PIXEL_DEPTH_SPIRV)?,
-        })
+        // Debugging (env FREY_INTERPRETER_SPIRV=<dir>): modules found there under the
+        // built-in names (vertex-16.spv, ...) replace the built-in ones (measuring variants)
+        let replaced = |name: String, built_in: &'static [u8]| -> std::borrow::Cow<'static, [u8]> {
+            std::env::var_os("FREY_INTERPRETER_SPIRV")
+                .and_then(|dir| std::fs::read(std::path::Path::new(&dir).join(name)).ok())
+                .map_or(
+                    std::borrow::Cow::Borrowed(built_in),
+                    std::borrow::Cow::Owned,
+                )
+        };
+        let mut made = Self {
+            vertex: [vk::ShaderModule::null(); 3],
+            pixel: [vk::ShaderModule::null(); 3],
+            pixel_depth: [vk::ShaderModule::null(); 3],
+        };
+        for (file, size) in REGISTER_FILES.iter().enumerate() {
+            let result = (|| {
+                made.vertex[file] =
+                    module(&replaced(format!("vertex-{size}.spv"), VERTEX_SPIRV[file]))?;
+                made.pixel[file] =
+                    module(&replaced(format!("pixel-{size}.spv"), PIXEL_SPIRV[file]))?;
+                made.pixel_depth[file] = module(&replaced(
+                    format!("pixel_depth-{size}.spv"),
+                    PIXEL_DEPTH_SPIRV[file],
+                ))?;
+                Ok::<(), String>(())
+            })();
+            if let Err(error) = result {
+                made.destroy(device);
+                return Err(error);
+            }
+        }
+        Ok(made)
     }
 
     pub(crate) fn destroy(&self, device: &ash::Device) {
         // SAFETY: no pipeline is being made from them (the renderer finished its pool)
         unsafe {
-            device.destroy_shader_module(self.vertex, None);
-            device.destroy_shader_module(self.pixel, None);
-            device.destroy_shader_module(self.pixel_depth, None);
+            for module in self
+                .vertex
+                .iter()
+                .chain(&self.pixel)
+                .chain(&self.pixel_depth)
+            {
+                if *module != vk::ShaderModule::null() {
+                    device.destroy_shader_module(*module, None);
+                }
+            }
         }
     }
 }
@@ -104,6 +167,10 @@ const KIND_WEIGHTS: u32 = 5;
 const KIND_JUMP: u32 = 6;
 const KIND_END_CLAUSE: u32 = 7;
 const KIND_STOP: u32 = 8;
+/// A texture fetch's image dimension (second aux word; `common.glsl` DIM_*)
+const DIMENSION_2D: u32 = 0;
+const DIMENSION_3D: u32 = 1;
+const DIMENSION_CUBE: u32 = 2;
 const GUARD_PREDICATE: u32 = 1 << 8;
 const GUARD_WANTED: u32 = 1 << 9;
 const GUARD_SKIP: u32 = 1 << 10;
@@ -126,13 +193,17 @@ pub(crate) struct Program {
     pub words: Vec<u32>,
     /// The pixel shader exports depth (`Interpreter::pixel_depth`)
     pub writes_depth: bool,
+    /// Registers it uses: its highest register number + 1 (`register_file`)
+    pub registers: u32,
 }
 
 /// What `lower` needs from the shader's translation: the order of its vertex buffers and
 /// textures (the interpreter binds the same descriptors as the translated pipeline)
 pub(crate) struct Layout<'a> {
     pub vertex_slots: &'a [u32],
-    pub textures: &'a [u32],
+    /// The translation's texture bindings in binding order (`Translated::texture_bindings`):
+    /// a fetch constant appears once per instruction sampler override it is sampled with
+    pub texture_bindings: &'a [crate::sampler_cache::TextureBinding],
     /// Fetch constants drawn as 3D or cube textures (bit per constant)
     pub volumes: u32,
     pub cubes: u32,
@@ -178,6 +249,46 @@ impl Lowering<'_> {
         head
     }
 
+    /// Notes register `index` as used (`Program::registers`)
+    fn uses(&mut self, index: u32) {
+        self.out.registers = self.out.registers.max(index + 1);
+    }
+
+    /// The registers an ALU instruction reads and writes (destinations after relative
+    /// resolution), as common.glsl's `alu` uses them
+    fn note_alu_registers(&mut self, alu: frey_gpu::shader::ucode::Alu) {
+        use frey_gpu::shader::ucode::{
+            CONSTANT_SCALAR_FIRST, CONSTANT_SCALAR_LAST, VECTOR_OPCODES,
+        };
+        let vector_opcode = alu.vector_opcode();
+        let vector_active = alu.vector_write_mask() != 0 || (20..=27).contains(&vector_opcode);
+        let scalar_opcode = alu.scalar_opcode();
+        let scalar_active = scalar_opcode != 63;
+        let mut sources = Vec::with_capacity(3);
+        if vector_active {
+            sources.extend(1..=VECTOR_OPCODES[vector_opcode as usize].1);
+        }
+        if (CONSTANT_SCALAR_FIRST..=CONSTANT_SCALAR_LAST).contains(&scalar_opcode) {
+            self.uses(alu.constant_scalar_operands().register);
+        } else if scalar_active {
+            sources.push(3);
+        }
+        for number in sources {
+            let source = alu.source(number);
+            if source.temporary {
+                self.uses(source.index);
+            }
+        }
+        if !alu.export() {
+            if alu.vector_write_mask() != 0 {
+                self.uses(alu.vector_dest());
+            }
+            if alu.scalar_write_mask() != 0 {
+                self.uses(alu.scalar_dest());
+            }
+        }
+    }
+
     fn alu(&mut self, head: u32, slot: frey_gpu::shader::ucode::Slot) -> Result<(), String> {
         use frey_gpu::shader::ucode::Alu;
         let alu = Alu(slot);
@@ -210,6 +321,9 @@ impl Lowering<'_> {
                 }
             }
         }
+        self.note_alu_registers(Alu(frey_gpu::shader::ucode::Slot(
+            u128::from(words[0]) | u128::from(words[1]) << 32 | u128::from(words[2]) << 64,
+        )));
         self.push(head | KIND_ALU, words, [0; 4])
     }
 
@@ -218,6 +332,8 @@ impl Lowering<'_> {
         use frey_gpu::shader::ucode::{Fetch, FETCH_TEXTURE, FETCH_VERTEX};
         let fetch = Fetch(slot);
         let words = Self::words(slot);
+        self.uses(fetch.source_register());
+        self.uses(fetch.dest_register());
         let vertex = self.stage == Stage::Vertex;
         match fetch.opcode() {
             FETCH_VERTEX => {
@@ -227,12 +343,7 @@ impl Lowering<'_> {
                 if fetch.vertex_exponent_adjust() != 0 {
                     return Err("vertex fetch exponent adjust".into());
                 }
-                let mini = fetch.0.bit(crate::shader::VERTEX_FETCH_MINI_BIT);
-                let (constant, stride) = match (mini, self.last_fetch) {
-                    (true, Some(previous)) => previous,
-                    _ => (fetch.vertex_constant(), fetch.vertex_stride()),
-                };
-                self.last_fetch = Some((constant, stride));
+                let (constant, stride) = crate::shader::vertex_binding(fetch, &mut self.last_fetch);
                 let slot_index =
                     self.layout
                         .vertex_slots
@@ -241,10 +352,10 @@ impl Lowering<'_> {
                         .ok_or("vertex buffer not in the translation")? as u32;
                 use crate::shader::format;
                 let (count, half, float32, fields) = match fetch.vertex_format() {
-                    format::K_32_FLOAT => (1, false, true, vec![]),
-                    format::K_32_32_FLOAT => (2, false, true, vec![]),
-                    format::K_32_32_32_FLOAT => (3, false, true, vec![]),
-                    format::K_32_32_32_32_FLOAT => (4, false, true, vec![]),
+                    format::K_32_FLOAT => (1, false, true, &[][..]),
+                    format::K_32_32_FLOAT => (2, false, true, &[][..]),
+                    format::K_32_32_32_FLOAT => (3, false, true, &[][..]),
+                    format::K_32_32_32_32_FLOAT => (4, false, true, &[][..]),
                     other => {
                         let (fields, half) = crate::shader::packed_layout(other)
                             .ok_or_else(|| format!("vertex format {other}"))?;
@@ -265,17 +376,25 @@ impl Lowering<'_> {
             }
             FETCH_TEXTURE | FETCH_GET_WEIGHTS => {
                 let constant = fetch.texture_constant();
-                if (self.layout.volumes | self.layout.cubes) & (1 << constant) != 0 {
-                    return Err("3D or cube texture".into());
+                let bit = 1 << constant;
+                let dimension = if self.layout.volumes & bit != 0 {
+                    DIMENSION_3D
+                } else if self.layout.cubes & bit != 0 {
+                    DIMENSION_CUBE
+                } else {
+                    DIMENSION_2D
+                };
+                // As the translator (`fetch::texture_plan`)
+                if vertex && dimension != DIMENSION_2D {
+                    return Err("cube or 3D texture fetch in a vertex shader".into());
+                }
+                if dimension == DIMENSION_CUBE && fetch.texture_unnormalized() {
+                    return Err("unnormalized cube texture coordinates".into());
                 }
                 if fetch.texture_register_gradients() {
                     return Err("register gradients".into());
                 }
-                let position = self
-                    .layout
-                    .textures
-                    .iter()
-                    .position(|&c| c == constant)
+                let position = binding_position(self.layout.texture_bindings, fetch, dimension)
                     .ok_or("texture not in the translation")? as u32;
                 let binding = position
                     + if vertex {
@@ -288,7 +407,7 @@ impl Lowering<'_> {
                 } else {
                     KIND_WEIGHTS
                 };
-                self.push(head | kind, words, [binding, 0, 0, 0])
+                self.push(head | kind, words, [binding, dimension, 0, 0])
             }
             FETCH_SET_TEXTURE_LOD => self.push(head | KIND_SET_LOD, words, [0; 4]),
             FETCH_GET_GRADIENTS if !vertex => self.push(head | KIND_GRADIENTS, words, [0; 4]),
@@ -410,6 +529,32 @@ impl Lowering<'_> {
     }
 }
 
+/// The binding a texture fetch was translated to sample through (`fetch::texture_plan`): with
+/// instruction sampler overrides a 2D or cube texel fetch has one of its own, else the fetch
+/// constant's plain binding
+fn binding_position(
+    bindings: &[crate::sampler_cache::TextureBinding],
+    fetch: frey_gpu::shader::ucode::Fetch,
+    dimension: u32,
+) -> Option<usize> {
+    use crate::sampler_cache::{SamplerOverride, TextureBinding};
+    let constant = fetch.texture_constant();
+    let overridden =
+        fetch.opcode() == frey_gpu::shader::ucode::FETCH_TEXTURE && dimension != DIMENSION_3D;
+    let wanted = TextureBinding {
+        constant,
+        sampler: SamplerOverride::from_fetch(fetch),
+    };
+    let plain = TextureBinding {
+        constant,
+        sampler: SamplerOverride::default(),
+    };
+    overridden
+        .then(|| bindings.iter().position(|&b| b == wanted))
+        .flatten()
+        .or_else(|| bindings.iter().position(|&b| b == plain))
+}
+
 /// Prepares a shader's microcode for the interpreter, or says why it cannot run there (then
 /// its draws wait for their own pipeline, as before)
 pub(crate) fn lower(
@@ -442,6 +587,14 @@ pub(crate) fn lower(
         // The fragment shader reads the draw's generated input before executing instructions.
         out.words.resize(ENTRY_WORDS, 0);
         out.words[0] = param_gen;
+        if param_gen != 0 {
+            out.registers = (param_gen & 0xFF).max(out.registers);
+        }
+        // Interpolants arrive in r0-r15
+        out.registers = out.registers.max(16);
+    } else {
+        // The vertex index arrives in r0
+        out.registers = 1;
     }
     let mut lowering = Lowering {
         stage,
@@ -464,6 +617,65 @@ pub(crate) fn lower(
 mod tests {
     use super::*;
 
+    /// A texture fetch of `constant` with mag / min / mip filters `filters` (3: the
+    /// constant's) and the constant's anisotropy
+    fn texture_fetch(
+        opcode: u32,
+        constant: u32,
+        filters: [u32; 3],
+    ) -> frey_gpu::shader::ucode::Fetch {
+        let word = u128::from(opcode)
+            | u128::from(constant) << 20
+            | u128::from(filters[0]) << 44
+            | u128::from(filters[1]) << 46
+            | u128::from(filters[2]) << 48
+            | 7u128 << 50;
+        frey_gpu::shader::ucode::Fetch(frey_gpu::shader::ucode::Slot(word))
+    }
+
+    #[test]
+    fn fetches_find_the_binding_the_translation_sampled_through() {
+        use crate::sampler_cache::{SamplerOverride, TextureBinding};
+        use frey_gpu::shader::ucode::FETCH_TEXTURE;
+        let point = texture_fetch(FETCH_TEXTURE, 3, [0, 0, 3]);
+        let plain = texture_fetch(FETCH_TEXTURE, 3, [3, 3, 3]);
+        let bindings = [
+            TextureBinding {
+                constant: 5,
+                sampler: SamplerOverride::default(),
+            },
+            TextureBinding {
+                constant: 3,
+                sampler: SamplerOverride::default(),
+            },
+            TextureBinding {
+                constant: 3,
+                sampler: SamplerOverride::from_fetch(point),
+            },
+        ];
+        // An overriding 2D or cube fetch: its own binding; the plain fetch: the constant's
+        assert_eq!(binding_position(&bindings, point, DIMENSION_2D), Some(2));
+        assert_eq!(binding_position(&bindings, point, DIMENSION_CUBE), Some(2));
+        assert_eq!(binding_position(&bindings, plain, DIMENSION_2D), Some(1));
+        // 3D fetches and weights never override: the constant's binding
+        assert_eq!(binding_position(&bindings, point, DIMENSION_3D), Some(1));
+        let weights = texture_fetch(FETCH_GET_WEIGHTS, 3, [0, 0, 3]);
+        assert_eq!(binding_position(&bindings, weights, DIMENSION_2D), Some(1));
+        // Translated without overrides: the plain binding
+        assert_eq!(
+            binding_position(&bindings[..2], point, DIMENSION_2D),
+            Some(1)
+        );
+        assert_eq!(
+            binding_position(
+                &bindings,
+                texture_fetch(FETCH_TEXTURE, 9, [3; 3]),
+                DIMENSION_2D
+            ),
+            None
+        );
+    }
+
     // The translator test's NFS vertex shader (`shader.rs` VERTEX)
     const VERTEX: [u32; 24] = [
         0x30052003, 0x00001200, 0xc4000000, 0x00001005, 0x00001200, 0xc2000000, 0x00001006,
@@ -479,7 +691,7 @@ mod tests {
         let translated = crate::shader::translate(&VERTEX, stage, 0, 0, 0, &control).unwrap();
         let layout = Layout {
             vertex_slots: &translated.vertex_slots,
-            textures: &translated.textures,
+            texture_bindings: &translated.texture_bindings,
             volumes: 0,
             cubes: 0,
         };
@@ -506,7 +718,7 @@ mod tests {
         let stage = frey_gpu::shader::disasm::Stage::Pixel;
         let layout = Layout {
             vertex_slots: &[],
-            textures: &[],
+            texture_bindings: &[],
             volumes: 0,
             cubes: 0,
         };
@@ -531,8 +743,51 @@ mod tests {
     }
 
     #[test]
+    fn programs_run_in_the_smallest_register_file_holding_their_registers() {
+        assert_eq!(register_file(1), 0);
+        assert_eq!(register_file(16), 0);
+        assert_eq!(register_file(17), 1);
+        assert_eq!(register_file(32), 1);
+        assert_eq!(register_file(33), 2);
+        assert_eq!(register_file(64), 2);
+        // The NFS vertex shader uses r0-r7 (its listing in `shader.rs`)
+        let control = crate::shader::ControlConstants::default();
+        let translated = crate::shader::translate(
+            &VERTEX,
+            frey_gpu::shader::disasm::Stage::Vertex,
+            0,
+            0,
+            0,
+            &control,
+        )
+        .unwrap();
+        let layout = Layout {
+            vertex_slots: &translated.vertex_slots,
+            texture_bindings: &translated.texture_bindings,
+            volumes: 0,
+            cubes: 0,
+        };
+        let program = lower(
+            &VERTEX,
+            frey_gpu::shader::disasm::Stage::Vertex,
+            &layout,
+            &control,
+        )
+        .unwrap();
+        assert!(
+            (1..=16).contains(&program.registers),
+            "{}",
+            program.registers
+        );
+    }
+
+    #[test]
     fn embedded_modules_are_spirv() {
-        for bytes in [VERTEX_SPIRV, PIXEL_SPIRV, PIXEL_DEPTH_SPIRV] {
+        for bytes in VERTEX_SPIRV
+            .iter()
+            .chain(&PIXEL_SPIRV)
+            .chain(&PIXEL_DEPTH_SPIRV)
+        {
             assert_eq!(words(bytes)[0], 0x0723_0203, "SPIR-V magic");
         }
     }
@@ -572,7 +827,8 @@ mod tests {
         std::fs::create_dir_all(&directory).unwrap();
         let input = directory.join("input.spv");
         let specialized = directory.join("specialized.spv");
-        for (name, shader) in [("pixel", PIXEL_SPIRV), ("pixel_depth", PIXEL_DEPTH_SPIRV)] {
+        let modules = PIXEL_SPIRV.iter().map(|m| ("pixel", m));
+        for (name, shader) in modules.chain(PIXEL_DEPTH_SPIRV.iter().map(|m| ("pixel_depth", m))) {
             std::fs::write(&input, shader).unwrap();
             for values in [
                 "0:-1 1:-1",

@@ -5,7 +5,7 @@
 
 use std::collections::hash_map::Entry;
 
-use frey_gpu::fast_hash::{FastMap, FastSet};
+use frey_gpu::fast_hash::FastMap;
 
 use crate::spirv::{op, Id, Module};
 
@@ -148,47 +148,33 @@ fn removable(opcode: u16, operands: &[u32]) -> bool {
         )
 }
 
-/// The function's instructions without the values nothing reads. A single reverse pass suffices
-/// whenever definitions precede uses; if a kept `OpPhi` references a back-edge value defined
-/// later in a loop, repeat until the live set stabilizes so dead `OpPhi` subtrees still vanish.
-pub(super) fn remove_unused(function: Vec<Instruction>) -> Vec<Instruction> {
-    let mut defined_at: FastMap<u32, usize> = FastMap::default();
-    for (index, (opcode, words)) in function.iter().enumerate() {
+/// Trace operands from side effects through dense module IDs. Each definition enters the
+/// worklist at most once, including loop-carried Phi inputs. As before, literal operands
+/// aliasing an ID conservatively keep that value. Never size the table from an operand.
+pub(super) fn remove_unused(mut function: Vec<Instruction>, bound: Id) -> Vec<Instruction> {
+    let mut definitions = vec![usize::MAX; bound as usize];
+    let mut live = vec![false; function.len()];
+    let mut pending = Vec::new();
+    for (i, (opcode, words)) in function.iter().enumerate() {
         if words.len() >= 2 && removable(*opcode, &words[2..]) {
-            defined_at.insert(words[1], index);
+            definitions[words[1] as usize] = i;
+        } else {
+            pending.push((i, 0));
         }
     }
-    let mut read: FastSet<u32> = FastSet::default();
-    let mut keep = vec![true; function.len()];
-    loop {
-        let mut back_edge_added = false;
-        for (index, (opcode, words)) in function.iter().enumerate().rev() {
-            // Result type and ID prefix the operands in the encoded instruction.
-            let can_remove = words.len() >= 2 && removable(*opcode, &words[2..]);
-            if can_remove && !read.contains(&words[1]) {
-                keep[index] = false;
-                continue;
-            }
-            keep[index] = true;
-            let operands = if can_remove { &words[2..] } else { &words[..] };
-            for &op_id in operands {
-                if read.insert(op_id)
-                    && *opcode == op::PHI
-                    && defined_at.get(&op_id).is_some_and(|&def| def > index)
-                {
-                    back_edge_added = true;
+    while let Some((i, prefix)) = pending.pop() {
+        live[i] = true;
+        for &operand in &function[i].1[prefix..] {
+            if let Some(def) = definitions.get_mut(operand as usize) {
+                if *def != usize::MAX {
+                    pending.push((std::mem::replace(def, usize::MAX), 2));
                 }
             }
         }
-        if !back_edge_added {
-            break;
-        }
     }
+    let mut keep = live.into_iter();
+    function.retain(|_| keep.next().unwrap());
     function
-        .into_iter()
-        .zip(keep)
-        .filter_map(|(instruction, kept)| kept.then_some(instruction))
-        .collect()
 }
 
 #[cfg(test)]
@@ -196,7 +182,24 @@ mod tests {
     use super::*;
     use crate::spirv::glsl;
 
+    fn remove_unused(code: Vec<Instruction>) -> Vec<Instruction> {
+        super::remove_unused(code, 64)
+    }
+
     const MODF: u32 = 35;
+
+    #[test]
+    fn nested_back_edges_keep_only_the_live_cycle() {
+        let outer = (op::PHI, vec![1, 10, 2, 20, 11, 21]);
+        let inner = (op::PHI, vec![1, 11, 10, 22, 12, 23]);
+        let add = (op::F_ADD, vec![1, 12, 11, 3]);
+        let store = (op::STORE, vec![30, 10]);
+        let live = vec![outer, inner, add, store];
+        let mut code = live.clone();
+        code.push((op::PHI, vec![1, 13, 14, 20, 2, 21]));
+        code.push((op::F_ADD, vec![1, 14, 13, 3]));
+        assert_eq!(remove_unused(code), live);
+    }
 
     #[test]
     fn unused_glsl_sqrt_is_removed_when_its_result_id_matches_modf() {

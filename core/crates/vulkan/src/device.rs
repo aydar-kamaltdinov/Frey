@@ -105,6 +105,8 @@ pub struct Device {
     pub depth_clamp: bool,
     /// Vertex clip distances for draws that clip depth before polygon offset.
     pub clip_distance: bool,
+    /// The cache binding also exposes the upload buffer to dynamically uniform reads.
+    pub(crate) indexed_vertex_buffers: bool,
     /// The largest anisotropy of a sampler (the device's limit), 0 without the feature
     pub max_anisotropy: f32,
     /// The largest absolute LOD bias of a sampler (the device's limit)
@@ -150,6 +152,12 @@ pub struct Device {
     pub stencil_export: bool,
     /// `VK_KHR_load_store_op_none` or `VK_EXT_load_store_op_none` enabled (`LOAD_OP_NONE`).
     pub load_op_none: bool,
+    /// Measuring (env FREY_PIPELINE_DEVICES=n): more logical devices on the same GPU, made
+    /// with the device's own create info, where the pipeline threads compile
+    /// (`helper_compile`). Qualcomm's driver compiles one pipeline at a time per process or per
+    /// device (two processes compiled side by side at full speed, six threads in one at 2.4x
+    /// the time per pipeline); these tell which
+    pub helper_devices: Vec<ash::Device>,
 }
 
 fn load_entry() -> Result<ash::Entry, DeviceError> {
@@ -177,6 +185,19 @@ fn has_extension(available: &[vk::ExtensionProperties], name: &CStr) -> bool {
     available
         .iter()
         .any(|extension| extension.extension_name_as_c_str() == Ok(name))
+}
+
+// The original four storage descriptors stay in place for the interpreter
+// and memory exports. A second element of the cache binding aliases the upload.
+fn can_index_vertex_buffers(
+    features: &vk::PhysicalDeviceFeatures,
+    limits: &vk::PhysicalDeviceLimits,
+) -> bool {
+    const STORAGE: u32 = 5;
+    features.shader_storage_buffer_array_dynamic_indexing != 0
+        && limits.max_per_stage_descriptor_storage_buffers >= STORAGE
+        && limits.max_descriptor_set_storage_buffers >= STORAGE
+        && limits.max_per_stage_resources >= STORAGE + 2 + crate::shader::TEXTURE_BINDINGS
 }
 
 impl Device {
@@ -237,6 +258,13 @@ impl Device {
             instance.get_physical_device_properties2(
                 physical,
                 &mut vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup),
+            );
+            eprintln!(
+                "subgroups: size {}, stages {:?}, operations {:?}, quad operations in all stages {}",
+                subgroup.subgroup_size,
+                subgroup.supported_stages,
+                subgroup.supported_operations,
+                subgroup.quad_operations_in_all_stages
             );
             let quad_operations = subgroup
                 .supported_stages
@@ -620,7 +648,9 @@ impl Device {
                 }
             );
             // Pixel shader stores: probes (debugging) write their logs with them
+            let indexed_vertex_buffers = can_index_vertex_buffers(&supported, &properties.limits);
             let features = vk::PhysicalDeviceFeatures::default()
+                .shader_storage_buffer_array_dynamic_indexing(indexed_vertex_buffers)
                 .tessellation_shader(tessellation)
                 .fragment_stores_and_atomics(supported.fragment_stores_and_atomics != 0)
                 .vertex_pipeline_stores_and_atomics(
@@ -698,6 +728,24 @@ impl Device {
                 device_info = device_info.push_next(&mut transform_feedback_features);
             }
             let device = instance.create_device(physical, &device_info, None)?;
+            let helper_count = std::env::var("FREY_PIPELINE_DEVICES")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0)
+                .min(8);
+            let mut helper_devices = Vec::with_capacity(helper_count);
+            for _ in 0..helper_count {
+                match instance.create_device(physical, &device_info, None) {
+                    Ok(helper) => helper_devices.push(helper),
+                    Err(error) => {
+                        eprintln!("pipeline helper device: {error:?}");
+                        break;
+                    }
+                }
+            }
+            if helper_count > 0 {
+                eprintln!("pipeline helper devices: {}", helper_devices.len());
+            }
             let map_memory2 = placed_maps.and_then(|map2_extension| {
                 let name: &CStr = if map2_extension {
                     c"vkMapMemory2KHR"
@@ -752,6 +800,7 @@ impl Device {
                 precise_occlusion,
                 depth_clamp,
                 clip_distance,
+                indexed_vertex_buffers,
                 max_anisotropy,
                 max_lod_bias: properties.limits.max_sampler_lod_bias,
                 sampler_lod_bias_in_shader,
@@ -769,6 +818,7 @@ impl Device {
                 supported_samples,
                 stencil_export,
                 load_op_none,
+                helper_devices,
             })
         }
     }
@@ -805,12 +855,26 @@ impl Device {
     }
 }
 
+impl Device {
+    /// What shader translations for this device may use
+    pub(crate) fn shader_options(&self) -> crate::shader::DeviceOptions {
+        crate::shader::DeviceOptions {
+            sampler_lod_bias_limit: self.sampler_lod_bias_in_shader,
+            indexed_vertex_buffers: self.indexed_vertex_buffers,
+        }
+    }
+}
+
 impl Drop for Device {
     fn drop(&mut self) {
         // SAFETY: the renderer destroys its objects before the device (field order)
         unsafe {
             let _held = self.queue.lock();
             let _ = self.device.device_wait_idle();
+            for helper in &self.helper_devices {
+                let _ = helper.device_wait_idle();
+                helper.destroy_device(None);
+            }
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }
@@ -820,6 +884,25 @@ impl Drop for Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dynamic_vertex_sources_need_an_extra_storage_descriptor() {
+        let features = vk::PhysicalDeviceFeatures::default()
+            .shader_storage_buffer_array_dynamic_indexing(true);
+        let mut limits = vk::PhysicalDeviceLimits {
+            max_per_stage_descriptor_storage_buffers: 5,
+            max_descriptor_set_storage_buffers: 5,
+            max_per_stage_resources: 128,
+            ..Default::default()
+        };
+        assert!(can_index_vertex_buffers(&features, &limits));
+        assert!(!can_index_vertex_buffers(&Default::default(), &limits));
+        limits.max_per_stage_descriptor_storage_buffers = 4;
+        assert!(!can_index_vertex_buffers(&features, &limits));
+        limits.max_per_stage_descriptor_storage_buffers = 5;
+        limits.max_descriptor_set_storage_buffers = 4;
+        assert!(!can_index_vertex_buffers(&features, &limits));
+    }
 
     /// A capability probe only; support here does not enable a compressed upload path.
     #[test]

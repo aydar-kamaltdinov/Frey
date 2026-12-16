@@ -4,6 +4,8 @@
 //! Modules (DLLs) the title loads at run time with XexLoadImage: their handles, exports and
 //! reference counts. The images stay mapped after XexUnloadImage (titles load them once).
 
+use std::collections::HashMap;
+
 use frey_formats::xex::exports::Exports;
 
 use crate::loader::Import;
@@ -25,6 +27,10 @@ pub struct Modules {
     pub variables: Vec<(Import, u32)>,
     /// Thunks of modules loaded by the last call, not yet bound to the HLE (`System`)
     pub new_thunks: Vec<(u32, Import)>,
+    /// The handle of xam.xex, whose functions the HLE stands for (0 until asked for)
+    pub xam_handle: u32,
+    /// Thunks made for functions of xam.xex a title looked up, by ordinal
+    pub xam_thunks: HashMap<u16, u32>,
 }
 
 impl Modules {

@@ -518,7 +518,7 @@ mod tests {
 
     #[test]
     fn floats_follow_c() {
-        assert_eq!(float(3.14159, b'f', 2, false), "3.14");
+        assert_eq!(float(std::f64::consts::PI, b'f', 2, false), "3.14");
         assert_eq!(float(1234.5, b'e', 3, false), "1.234e+03");
         assert_eq!(float(0.0001, b'g', 6, false), "0.0001");
         assert_eq!(float(1e-5, b'g', 6, false), "1e-05");

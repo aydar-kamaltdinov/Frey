@@ -174,7 +174,12 @@ fn run_with_frames(system: &mut System, steps: u64, directory: &str) -> Stop {
     let started = Instant::now();
     let mut saved = 0;
     let mut last_swaps = 0;
-    let script = PressScript::from_env();
+    let script = PressScript::from_env().or_else(|| {
+        system.live.is_some().then(|| PressScript {
+            presses: Vec::new(),
+            started,
+        })
+    });
     let slice = if script.is_some() {
         SCRIPT_SLICE
     } else {
@@ -814,32 +819,17 @@ fn prepare(system: &mut System) {
         match frey_vulkan::renderer::VulkanRenderer::new() {
             Ok(renderer) => {
                 println!("renderer: vulkan on {}", renderer.device_name());
-                // FREY_RECORD=<file>,<seconds or f<frame>>,<frames>: record the renderer's inputs
-                // for frey-replay, beginning at the first frame end after <seconds> (or after
-                // that many presented frames: independent of the host's speed)
-                let recording = std::env::var("FREY_RECORD").ok().and_then(|spec| {
-                    let mut parts = spec.split(',');
-                    let path = parts.next()?.to_string();
-                    let when = parts.next()?;
-                    let (seconds, after_frames) = match when.strip_prefix('f') {
-                        Some(frame) => (0.0, frame.parse().ok()?),
-                        None => (when.parse().ok()?, 0u64),
-                    };
-                    let frames: u32 = parts.next().and_then(|n| n.parse().ok()).unwrap_or(1);
-                    Some((path, seconds, frames, after_frames))
-                });
-                system.kernel.graphics.attach_renderer(match recording {
-                    Some((path, seconds, frames, after_frames)) => Box::new(
-                        frey_gpu::replay::RecordingRenderer::new(
+                // FREY_RECORD=<file>,<seconds | f<frame> | file:<trigger>>[,<frames>]: record
+                // the renderer's inputs for frey-replay
+                system.kernel.graphics.attach_renderer(
+                    match frey_gpu::replay::RecordingSpec::from_env() {
+                        Some(spec) => Box::new(frey_gpu::replay::RecordingRenderer::from_spec(
                             Box::new(renderer),
-                            &path,
-                            std::time::Duration::from_secs_f64(seconds),
-                            frames,
-                        )
-                        .after_frames(after_frames),
-                    ),
-                    None => Box::new(renderer),
-                });
+                            spec,
+                        )),
+                        None => Box::new(renderer),
+                    },
+                );
             }
             Err(reason) => println!("renderer: none ({reason})"),
         }
@@ -884,7 +874,13 @@ fn run(arguments: &[String]) -> Result<()> {
         let Some(launch) = system.take_launch() else {
             break;
         };
-        let launch = launch.map_err(|error| Error::malformed(format!("launch: {error}")))?;
+        let launch = match launch {
+            Ok(launch) => launch,
+            Err(error) => {
+                print_outgoing_title(&system);
+                return Err(Error::malformed(format!("launch: {error}")));
+            }
+        };
         println!(
             "launch: the title starts {:?} in its place (launch data: {} bytes)",
             launch.path,
@@ -1095,6 +1091,9 @@ fn run(arguments: &[String]) -> Result<()> {
             calls.join(" ")
         );
     }
+    for line in system.critical_section_waits() {
+        println!("{line}");
+    }
     let state = &system.kernel.scheduler.threads[focus].state;
     let pc = state.pc;
     println!(
@@ -1245,6 +1244,9 @@ fn run(arguments: &[String]) -> Result<()> {
     for line in &system.kernel.log {
         println!("kernel: {line}");
     }
+    for enhancement in &system.enhancements {
+        println!("{}", enhancement.summary(&system.memory));
+    }
     if std::env::var("FREY_SHOW_TOP_IBS").is_ok() {
         for base in &top_buffers {
             print_wait_context(&mut system, *base, 0x40, 0x40, false);
@@ -1291,8 +1293,8 @@ fn run(arguments: &[String]) -> Result<()> {
         let xma = system.memory.xma_decoder();
         let counts = xma.counts;
         println!(
-            "xma: {} packets decoded, {} failed; {} stream ends drained",
-            counts.packets, xma.errors, counts.drains
+            "xma: {} packets decoded, {} failed",
+            counts.packets, xma.errors
         );
         println!(
             "xma streams: {} begun ({} ask for loops: not applied; {} start inside a packet; {} without a decoder), most contexts at once {}; {} frames decoded, the largest {} samples; cut by reset or release with samples left: {} ({} samples), of them after their input ended {} ({} samples) and with nothing delivered {}; contexts enabled that the decoder left alone (disabled again or locked): {}; output rings filled: {}",
@@ -1301,21 +1303,6 @@ fn run(arguments: &[String]) -> Result<()> {
         );
         drop(xma);
     }
-    let contexts = system
-        .kernel
-        .audio
-        .contexts
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    if !contexts.is_empty() {
-        println!("xma contexts:");
-        let mut contexts: Vec<_> = contexts.iter().collect();
-        contexts.sort_by_key(|(address, _)| **address);
-        for (address, context) in contexts {
-            println!("  {address:08X} {context:?}");
-        }
-    }
-    drop(contexts);
     if let Ok(path) = std::env::var("FREY_RENDER_LOG_FILE") {
         if let Some(renderer) = system.kernel.graphics.processor().renderer.as_ref() {
             let _ = std::fs::write(&path, renderer.log_lines().join("\n"));

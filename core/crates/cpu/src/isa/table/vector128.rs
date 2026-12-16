@@ -14,7 +14,7 @@ use crate::isa::encoding::*;
 use crate::isa::Group::{Vector128, Vector128LoadStore};
 use crate::isa::Opcode;
 use crate::isa::Operand::*;
-use crate::isa::Source::BinutilsVmx128;
+use crate::isa::Source::{BinutilsVmx128, Unconfirmed};
 
 pub const TABLE: &[Opcode] = &[
     row(
@@ -563,18 +563,34 @@ pub const TABLE: &[Opcode] = &[
         Vector128,
         BinutilsVmx128,
     ),
+    // The unpacks have no VA: its high bits (0x420) tell the byte forms from the halfword ones,
+    // which the patch does not list
     row(
         "vupkhsb128",
-        vx128(6, 896),
+        vx128_3(6, 896),
         &[Vd128, Vb128],
         Vector128,
         BinutilsVmx128,
     ),
     row(
         "vupklsb128",
-        vx128(6, 960),
+        vx128_3(6, 960),
         &[Vd128, Vb128],
         Vector128,
         BinutilsVmx128,
+    ),
+    row(
+        "vupkhsh128",
+        vx128_3(6, 1952),
+        &[Vd128, Vb128],
+        Vector128,
+        Unconfirmed,
+    ),
+    row(
+        "vupklsh128",
+        vx128_3(6, 2016),
+        &[Vd128, Vb128],
+        Vector128,
+        Unconfirmed,
     ),
 ];

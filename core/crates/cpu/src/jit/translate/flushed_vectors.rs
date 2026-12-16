@@ -43,6 +43,22 @@ impl FlushedVectors {
         self.flushed[register]
     }
 
+    /// Adds every register `other` holds
+    pub fn add_all(&mut self, other: &Self) {
+        for (mine, &theirs) in self.flushed.iter_mut().zip(&other.flushed) {
+            *mine |= theirs;
+        }
+    }
+
+    /// The registers this set holds that `other` does not
+    pub fn missing_from(&self, other: &Self) -> Self {
+        let mut missing = Self::default();
+        for (index, (&mine, &theirs)) in self.flushed.iter().zip(&other.flushed).enumerate() {
+            missing.flushed[index] = mine && !theirs;
+        }
+        missing
+    }
+
     /// Whether every register this set holds flushed is flushed in `other` too
     pub fn within(&self, other: &Self) -> bool {
         self.flushed

@@ -56,6 +56,12 @@ object NativeCore {
     /** The console language sessions opened from now on report (1-12; 0: the default, English). */
     external fun setGameLanguage(language: Int)
 
+    /** The enhancements sessions opened from now on apply: ids, comma separated (empty: none; null: defaults). */
+    external fun setEnhancements(ids: String?)
+
+    /** Every enhancement: one line each, id, name, description and 1/0 (on by default) separated by tabs. */
+    external fun enhancements(): String?
+
     /**
      * The languages of the game at [path] (dump folder, disc image or package): the console's
      * language ids its string tables are in. Throws IllegalArgumentException when not readable.
@@ -129,6 +135,15 @@ object NativeCore {
 
     /** A RenderDoc capture of the next whole frame; false unless started from RenderDoc. */
     external fun captureFrame(session: Long): Boolean
+
+    /** The folder the next sessions write frame recordings into (null: none). */
+    external fun setRecordingFolder(path: String?)
+
+    /**
+     * Records the guest memory and GPU registers at the next frame end and the [frames] frames
+     * after it into the recording folder, for frey-replay on the Mac. Any thread.
+     */
+    external fun recordFrames(session: Long, frames: Int): Boolean
 
     /** The sign-in prompt the game waits on (it opened the sign-in UI): its id, 0 when none. */
     external fun signinPrompt(session: Long): Long

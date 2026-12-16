@@ -23,6 +23,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+mod file;
+pub use file::StoredFile;
+
 use super::profiles::Profile;
 
 static DIRECTORY: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -60,14 +63,17 @@ pub struct SettingValue {
     pub bytes: Vec<u8>,
 }
 
+/// Shared snapshots let storage write a package without copying its files.
+pub type StoredFiles = Vec<(String, StoredFile)>;
+
 /// A stored package: its content type, file name, display name (UTF-16 units) and files
 /// (path with `/`, bytes) and directories
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Default)]
 pub struct StoredPackage {
     pub content_type: u32,
     pub file_name: String,
     pub display_name: Vec<u16>,
-    pub files: Vec<(String, Vec<u8>)>,
+    pub files: StoredFiles,
     pub directories: Vec<String>,
 }
 
@@ -300,12 +306,12 @@ impl Storage {
         for path in &package.directories {
             std::fs::create_dir_all(host_path(&files, path))?;
         }
-        for (path, bytes) in &package.files {
+        for (path, file) in &package.files {
             let host = host_path(&files, path);
             if let Some(parent) = host.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(host, bytes)?;
+            file.save(&host)?;
         }
         if directory.exists() {
             std::fs::remove_dir_all(&directory)?;
@@ -392,7 +398,7 @@ fn read_tree(host: &Path, prefix: &str, package: &mut StoredPackage) -> io::Resu
             package.directories.push(path.clone());
             read_tree(&entry.path(), &path, package)?;
         } else {
-            package.files.push((path, std::fs::read(entry.path())?));
+            package.files.push((path, StoredFile::open(&entry.path())?));
         }
     }
     Ok(())
@@ -401,6 +407,7 @@ fn read_tree(host: &Path, prefix: &str, package: &mut StoredPackage) -> io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use frey_formats::storage::ReadAt;
 
     /// A fresh directory for one test (removed when it ends)
     struct Scratch(PathBuf);
@@ -501,6 +508,54 @@ mod tests {
     }
 
     #[test]
+    fn installed_archive_survives_package_replacement_and_deletion() {
+        let scratch = Scratch::new("archive");
+        let storage = Storage::at(scratch.0.clone());
+        let mut package = StoredPackage {
+            content_type: 1,
+            file_name: "Install".into(),
+            ..Default::default()
+        };
+        storage.save_package(5, 1, &package).unwrap();
+        let path = storage
+            .package_directory(5, 1, 1, "Install")
+            .join(FILES_DIRECTORY)
+            .join("data");
+        let last = 2 * 1024 * 1024;
+        let mut bytes = vec![0; last + 1];
+        bytes[last] = 7;
+        std::fs::write(&path, &bytes).unwrap();
+        package = storage.packages(5, 1).pop().unwrap();
+        let old = package.files[0].1.clone();
+        assert!(matches!(old, StoredFile::Disk(_)));
+        package.files.push(("slot".into(), StoredFile::default()));
+        storage.save_package(5, 1, &package).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        storage.delete_package(5, 1, 1, "Install").unwrap();
+        assert_eq!(old.read_vec(last as u64, 1).unwrap(), [7]);
+        assert!(old.read_vec(last as u64, 2).is_err());
+    }
+
+    #[test]
+    fn large_files_read_only_the_retained_prefix_on_resize() {
+        let scratch = Scratch::new("sparse");
+        std::fs::create_dir(&scratch.0).unwrap();
+        let path = scratch.0.join("archive");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(4 * 1024 * 1024 * 1024 + 1).unwrap();
+        let data = StoredFile::open(&path).unwrap();
+        assert!(matches!(data, StoredFile::Disk(_)));
+        assert_eq!(data.read_vec(1 << 32, 1).unwrap(), [0]);
+        let mut edited = data.clone();
+        file.set_len(3).unwrap();
+        assert!(edited.edit(4, |_| panic!()).is_err());
+        assert_eq!(edited.len(), data.len());
+        edited.edit(3, |bytes| bytes[2] = 7).unwrap();
+        assert_eq!(edited.read_vec(0, 3).unwrap(), [0, 0, 7]);
+        assert_eq!(data.read_vec(0, 3).unwrap(), [0, 0, 0]);
+    }
+
+    #[test]
     fn packages_round_trip_and_delete() {
         let scratch = Scratch::new("packages");
         let storage = Storage::at(scratch.0.clone());
@@ -509,8 +564,11 @@ mod tests {
             file_name: "Save../01".into(),
             display_name: "Глава 1".encode_utf16().collect(),
             files: vec![
-                ("Data/Slot 1.sav".into(), vec![9, 8, 7]),
-                ("root.bin".into(), vec![]),
+                (
+                    "Data/Slot 1.sav".into(),
+                    StoredFile::Memory(vec![9, 8, 7].into()),
+                ),
+                ("root.bin".into(), StoredFile::default()),
             ],
             directories: vec!["Data".into(), "Empty".into()],
         };
@@ -519,9 +577,18 @@ mod tests {
         let mut back = storage.packages(5, 0x4D53_0842);
         assert_eq!(back.len(), 1);
         let mut found = back.remove(0);
-        found.files.sort();
+        found.files.sort_by(|a, b| a.0.cmp(&b.0));
         found.directories.sort();
-        assert_eq!(found, package);
+        assert_eq!(found.content_type, package.content_type);
+        assert_eq!(found.file_name, package.file_name);
+        assert_eq!(found.display_name, package.display_name);
+        assert_eq!(found.directories, package.directories);
+        assert_eq!(found.files.len(), 2);
+        assert_eq!(found.files[0].0, "Data/Slot 1.sav");
+        assert_eq!(found.files[0].1.len(), 3);
+        assert_eq!(found.files[0].1.read_vec(0, 3).unwrap(), [9, 8, 7]);
+        assert_eq!(found.files[1].0, "root.bin");
+        assert!(found.files[1].1.is_empty());
         storage
             .delete_package(5, 0x4D53_0842, 1, "Save../01")
             .unwrap();

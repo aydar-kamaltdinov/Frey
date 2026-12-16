@@ -20,7 +20,8 @@ const WAIT_ALL: u32 = 0;
 /// Most objects one wait may name (MAXIMUM_WAIT_OBJECTS)
 const MAXIMUM_WAIT_OBJECTS: u32 = 64;
 
-/// Starts a wait: completes at once when possible, else parks the thread.
+/// Starts a wait with an NT timeout (PLARGE_INTEGER, 0 for none): completes at once when
+/// possible, else parks the thread.
 fn wait(
     call: &mut Call,
     objects: Vec<u32>,
@@ -29,6 +30,17 @@ fn wait(
 ) -> Result<Outcome, Failure> {
     let now = call.kernel.clock.system_time();
     let deadline = scheduler::deadline(call.memory, timeout, now)?;
+    wait_until(call, objects, kind, deadline)
+}
+
+/// Starts a wait that ends by `deadline` (system time; None: never)
+pub(crate) fn wait_until(
+    call: &mut Call,
+    objects: Vec<u32>,
+    kind: WaitKind,
+    deadline: Option<u64>,
+) -> Result<Outcome, Failure> {
+    let now = call.kernel.clock.system_time();
     let thread = call.current_thread();
     let wait = Wait {
         objects,
@@ -48,7 +60,7 @@ fn wait(
     }
 }
 
-fn read_list(call: &mut Call, pointer: u32, count: u32) -> Result<Vec<u32>, Failure> {
+pub(crate) fn read_list(call: &mut Call, pointer: u32, count: u32) -> Result<Vec<u32>, Failure> {
     if count == 0 || count > MAXIMUM_WAIT_OBJECTS {
         return Err(Failure::Unsupported(format!("wait on {count} objects")));
     }
@@ -66,7 +78,7 @@ fn wait_kind(raw: u32) -> WaitKind {
 }
 
 /// The object a handle names, or None
-fn object(call: &mut Call, handle: u32) -> Option<u32> {
+pub(crate) fn object(call: &mut Call, handle: u32) -> Option<u32> {
     call.thread_of_handle(handle)
 }
 
@@ -253,6 +265,12 @@ pub fn nt_create_mutant(call: &mut Call) -> Result<Outcome, Failure> {
 
 /// Sets `event` to `state`; returns the previous state.
 fn set_event_state(call: &mut Call, event: u32, state: i32) -> Result<i32, Failure> {
+    let _held = call
+        .kernel
+        .scheduler
+        .contended
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let previous = objects::signal_state(call.memory, event)?;
     objects::set_signal_state(call.memory, event, state)?;
     Ok(previous)
@@ -294,9 +312,32 @@ pub fn nt_set_event(call: &mut Call) -> Result<Outcome, Failure> {
     nt_event(call, 1, Some(1))
 }
 
+/// The event `handle` set, its previous state not asked for: STATUS_SUCCESS or
+/// STATUS_INVALID_HANDLE
+pub fn set_event(call: &mut Call) -> Result<Outcome, Failure> {
+    nt_event(call, 1, None)
+}
+
 /// NtClearEvent(handle)
 pub fn nt_clear_event(call: &mut Call) -> Result<Outcome, Failure> {
     nt_event(call, 0, None)
+}
+
+/// NtPulseEvent(handle, PLONG previous) (NT's ZwPulseEvent): the event is set, the waits it
+/// satisfies complete now, and it is reset; the previous state goes to `previous`
+pub fn nt_pulse_event(call: &mut Call) -> Result<Outcome, Failure> {
+    let (handle, out) = (call.argument_u32(0), call.argument_u32(1));
+    let Some(event) = object(call, handle) else {
+        return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
+    };
+    let previous = set_event_state(call, event, 1)?;
+    let now = call.kernel.clock.system_time();
+    call.kernel.scheduler.wake(call.memory, now)?;
+    set_event_state(call, event, 0)?;
+    if out != 0 {
+        call.memory.write_u32(out, previous as u32)?;
+    }
+    Ok(Outcome::Return(status::SUCCESS as u64))
 }
 
 // Semaphores
@@ -306,6 +347,12 @@ fn release_semaphore(call: &mut Call, semaphore: u32, count: i32) -> Result<Opti
     if count <= 0 {
         return Ok(None);
     }
+    let _held = call
+        .kernel
+        .scheduler
+        .contended
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let previous = objects::signal_state(call.memory, semaphore)?;
     let limit = call.memory.read_u32(semaphore + SEMAPHORE_LIMIT)? as i32;
     let Some(next) = previous.checked_add(count) else {
@@ -475,6 +522,20 @@ const APC_STUB: [u32; 10] = [
     0x4E80_0020, // blr
 ];
 
+/// Writes kernel-made guest code (a trampoline) into code memory; returns its address
+pub(crate) fn guest_stub(call: &mut Call, words: &[u32], name: &str) -> Result<u32, Failure> {
+    let stub = call
+        .data
+        .allocate_code(call.memory, 4 * words.len() as u32)?;
+    for (index, word) in words.iter().enumerate() {
+        call.memory.write_u32(stub + 4 * index as u32, *word)?;
+    }
+    call.kernel
+        .log
+        .push(format!("{name} trampoline at {stub:08X}"));
+    Ok(stub)
+}
+
 /// An alertable wait with a user APC queued for its thread runs that APC instead of waiting
 /// and returns STATUS_USER_APC (NT); one APC a wait (the caller waits again)
 pub fn deliver_apc(call: &mut Call, alertable: u32) -> Result<Option<Outcome>, Failure> {
@@ -491,16 +552,7 @@ pub fn deliver_apc(call: &mut Call, alertable: u32) -> Result<Option<Outcome>, F
         return Ok(None);
     };
     if call.kernel.apc_stub == 0 {
-        let stub = call
-            .data
-            .allocate_code(call.memory, 4 * APC_STUB.len() as u32)?;
-        for (index, word) in APC_STUB.iter().enumerate() {
-            call.memory.write_u32(stub + 4 * index as u32, *word)?;
-        }
-        call.kernel.apc_stub = stub;
-        call.kernel
-            .log
-            .push(format!("APC trampoline at {stub:08X}"));
+        call.kernel.apc_stub = guest_stub(call, &APC_STUB, "APC")?;
     }
     Ok(Some(Outcome::TailCall {
         target: call.kernel.apc_stub,

@@ -16,13 +16,13 @@ layout(std430, set = 0, binding = 0) buffer Upload {
 
 layout(push_constant) uniform Push {
     uint source;    // first word of the texture's bytes (this face's)
-    uint target;    // first word of the texels (one word = one RGBA8 texel, R lowest)
+    uint target;    // first output word, one per RGBA8 texel or two per RGBA16_SNORM
     uint blocks_x;
     uint blocks_y;
     uint width;
     uint height;
     uint format;    // 18 DXT1, 19 DXT2_3, 20 DXT4_5
-    uint swizzle;   // SQ_TEX_3 SWIZ_X..W: 3 bits each, 0-3 a component, 4 zero, else one
+    uint channels;  // mode 0: SWIZ_X..W, mode 2: SIGN_X..W (unsigned or biased)
     uint tiled;     // 1: tiled layout
     uint tail_x;    // the packed mip tail's corner, in blocks
     uint tail_y;
@@ -30,7 +30,7 @@ layout(push_constant) uniform Push {
     uint endian;    // 0 none, 1 8-in-16, 2 8-in-32, 3 16-in-32
     uint words;     // words of the texture's bytes from `source` (reads past them give zero)
     uint mode;      // 0: decode to texels; 1: blocks only, swapped and untiled, in row order
-                    // (native BC images: `VulkanRenderer::texture_native`)
+                    // 2: convert to RGBA16_SNORM before filtering and mip generation
 } p;
 
 // `frey_gpu::tiling::tiled_offset`: element index of element (x, y), `width` elements wide,
@@ -148,11 +148,20 @@ void main() {
         } else if (!dxt1) {
             texel.a = alpha_value(a0, a1, alpha_index(w0, w1, i));
         }
+        if (p.mode == 2u) {
+            // Round c or 2*c-1 to SNORM16. The denominator is odd: no ties.
+            uvec4 bias = (uvec4(p.channels) >> uvec4(1, 3, 5, 7)) & 1u;
+            uvec4 s = ((texel * (1u + bias) * 32767u + 127u) / 255u - bias * 32767u) & 65535u;
+            uint dst = p.target + 2u * (y * p.width + x);
+            upload.words[dst] = s.x | (s.y << 16);
+            upload.words[dst + 1u] = s.z | (s.w << 16);
+            continue;
+        }
         uvec4 out_texel = uvec4(
-            select_component(texel, p.swizzle & 7u),
-            select_component(texel, (p.swizzle >> 3) & 7u),
-            select_component(texel, (p.swizzle >> 6) & 7u),
-            select_component(texel, (p.swizzle >> 9) & 7u));
+            select_component(texel, p.channels & 7u),
+            select_component(texel, (p.channels >> 3) & 7u),
+            select_component(texel, (p.channels >> 6) & 7u),
+            select_component(texel, (p.channels >> 9) & 7u));
         upload.words[p.target + y * p.width + x] =
             out_texel.r | (out_texel.g << 8) | (out_texel.b << 16) | (out_texel.a << 24);
     }

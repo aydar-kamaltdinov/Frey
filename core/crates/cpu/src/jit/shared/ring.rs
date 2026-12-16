@@ -12,7 +12,7 @@
 //!   256 MiB ring jumps to a block in the opposite half whose entry is beyond `±128 MiB`, the
 //!   ring allocates a 16-byte veneer in the caller's outer 2 MiB veneer pool (`L` or `U`),
 //!   deduplicated per target guest `pc` and half (`veneers`).
-//! - The 16-byte veneer loads `entry + PROLOGUE_BYTES` into `x16` (`IP0`, scratch and dead at
+//! - The 16-byte veneer loads `entry` into `x16` (`IP0`, scratch and dead at
 //!   every chained block entry) and branches via `BR x16`, with instruction-cache maintenance
 //!   completed before patching the caller's single 32-bit `B` instruction.
 //! - Unlinking still patches only the caller's single 32-bit `B` back to `B +1`. Freed veneer
@@ -38,7 +38,6 @@ use frey_hash::{FastMap, FastSet};
 
 use super::super::arm64;
 use super::super::exec_memory::{ExecMemory, RING_PARTS};
-use super::super::translate;
 use super::{CodeArena, SharedInner};
 use crate::memory::Memory;
 
@@ -51,7 +50,7 @@ const SLOW_LEAVE_NANOS: u64 = 50_000_000;
 /// wake the compiler when they leave; this bounds a missed wake and the shutdown check)
 const LEAVE_LOOK_EVERY: Duration = Duration::from_millis(10);
 
-/// Scratch register `IP0` (`x16`), dead at `entry + PROLOGUE_BYTES` (`translate::host::CALL`).
+/// Scratch register `IP0` (`x16`), dead at `entry` (`translate::host::CALL`).
 const VENEER_REG: arm64::Reg = 16;
 
 /// A direct jump in generated code (a B at `at`), in part `part` of generation `generation`
@@ -252,7 +251,7 @@ impl Ring {
     }
 
     /// Links `at` to `(target_pc, entry)`, either directly via `B imm26` or through a shared
-    /// per-half 16-byte veneer when `entry + PROLOGUE_BYTES` lies beyond `±128 MiB`.
+    /// per-half 16-byte veneer when `entry` lies beyond `±128 MiB`.
     fn link_site<M: Memory + Send + 'static>(
         &mut self,
         cache: &SharedInner<M>,
@@ -261,7 +260,7 @@ impl Ring {
         target_pc: u32,
         entry: usize,
     ) {
-        let into = entry as u64 + u64::from(translate::PROLOGUE_BYTES);
+        let into = entry as u64;
         if let Some(word) = arm64::Branch::Always.encode((into as i64 - at as i64) / 4) {
             code.patch_instruction(at as *const u8, word);
             return;

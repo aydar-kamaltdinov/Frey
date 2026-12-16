@@ -4,8 +4,9 @@
 //! The vertex buffer cache: copies of guest vertex buffers kept in one GPU buffer across
 //! submissions and frames, so a draw binds the copy instead of copying its buffer again.
 //!
-//! Entries are keyed by (guest address, endian swap) and hold their place in the buffer, the
-//! word count copied, the guest memory's page version when copied (`GpuBus::range_version`)
+//! Entries are keyed by [`VertexBufferKey`] (guest address and endian swap) and hold their
+//! place in the buffer, the word count copied, the guest memory's page version when copied
+//! (`GpuBus::range_version`)
 //! and the last submission that read them. A changed buffer is copied to a new place (the
 //! GPU may still read the old one): the old place is freed once that submission retired.
 //! When the buffer is full, entries no submission in flight reads are evicted, least recently
@@ -24,11 +25,227 @@ pub const WORDS: u32 = 64 << 20;
 /// Places start at multiples of this many words
 const ALIGN_WORDS: u32 = 64;
 
+/// Physical memory page count (512 MiB / 4 KiB).
+const PHYSICAL_PAGES: usize = (512 << 20) >> 12;
+const VOLATILE_WORDS: usize = PHYSICAL_PAGES / 64;
+
+/// Per-page rewrite history used by [`PageVolatility`].
+#[derive(Clone, Copy, Default)]
+struct PageRewrite {
+    last_version: u32,
+    last_write_frame: u64,
+    streak: u8,
+    retry_shift: u8,
+    volatile_until: u64,
+}
+
+/// Tracks volatility per physical 4 KiB page for dynamic vertex and index ring buffers.
+///
+/// `mprotect` write-watching operates at 4 KiB page granularity. A ring buffer that writes
+/// to different byte offsets inside the same physical pages every frame never trips a
+/// key-level rewrite counter, causing repeated `mprotect` + SIGSEGV storms. Tracking
+/// page-version changes per physical page catches dynamic ring-buffer pages regardless of
+/// sub-page offset or draw key, while an L1-cached bitset keeps clean-page hit checks
+/// branch-free and allocation-free.
+pub(crate) struct PageVolatility {
+    volatile_bits: Box<[u64; VOLATILE_WORDS]>,
+    volatile_count: u32,
+    next_expiry: u64,
+    pages: HashMap<u32, PageRewrite>,
+}
+
+impl Default for PageVolatility {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PageVolatility {
+    const MAX_FRAME_GAP: u64 = 64;
+    const REWRITES: u8 = 4;
+    const RETRY_AFTER_FRAMES: u64 = 300;
+    const MAX_RETRY_SHIFT: u8 = 4;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            volatile_bits: Box::new([0u64; VOLATILE_WORDS]),
+            volatile_count: 0,
+            next_expiry: u64::MAX,
+            pages: HashMap::default(),
+        }
+    }
+
+    fn page_bounds(address: u32, bytes: u32) -> Option<(u32, u32)> {
+        if bytes == 0 {
+            return None;
+        }
+        let start = frey_gpu::bus::physical_address(address);
+        let first = start >> 12;
+        let last = ((u64::from(start) + u64::from(bytes) - 1) >> 12)
+            .min((PHYSICAL_PAGES - 1) as u64) as u32;
+        (first <= last).then_some((first, last))
+    }
+
+    #[inline(always)]
+    fn bit_is_set(&self, page: u32) -> bool {
+        let p = page as usize;
+        (self.volatile_bits[p >> 6] >> (p & 63)) & 1 != 0
+    }
+
+    #[inline(always)]
+    fn set_bit(&mut self, page: u32) {
+        let p = page as usize;
+        let mask = 1u64 << (p & 63);
+        if self.volatile_bits[p >> 6] & mask == 0 {
+            self.volatile_bits[p >> 6] |= mask;
+            self.volatile_count += 1;
+        }
+    }
+
+    /// Clears expired volatile page flags once `frame` reaches `next_expiry`.
+    pub(crate) fn expire(&mut self, frame: u64) {
+        if self.volatile_count == 0 || frame < self.next_expiry {
+            return;
+        }
+        let mut next = u64::MAX;
+        for (&page, state) in &mut self.pages {
+            if state.volatile_until == 0 {
+                continue;
+            }
+            if frame >= state.volatile_until {
+                state.volatile_until = 0;
+                let p = page as usize;
+                let mask = 1u64 << (p & 63);
+                if self.volatile_bits[p >> 6] & mask != 0 {
+                    self.volatile_bits[p >> 6] &= !mask;
+                    self.volatile_count -= 1;
+                }
+            } else {
+                next = next.min(state.volatile_until);
+            }
+        }
+        self.next_expiry = next;
+    }
+
+    /// Whether any physical page overlapping `[address, address + bytes)` is currently volatile.
+    #[inline]
+    pub(crate) fn is_volatile(&self, address: u32, bytes: u32, frame: u64) -> bool {
+        if self.volatile_count == 0 {
+            return false;
+        }
+        let Some((first, last)) = Self::page_bounds(address, bytes) else {
+            return false;
+        };
+        for page in first..=last {
+            if self.bit_is_set(page)
+                && self
+                    .pages
+                    .get(&page)
+                    .is_some_and(|s| frame < s.volatile_until)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Resets rewrite streaks and backoff on pages whose cached entry survived into a later frame.
+    pub(crate) fn record_clean_hit(&mut self, address: u32, bytes: u32, frame: u64) {
+        if self.pages.is_empty() {
+            return;
+        }
+        let Some((first, last)) = Self::page_bounds(address, bytes) else {
+            return;
+        };
+        for page in first..=last {
+            if let Some(state) = self.pages.get_mut(&page) {
+                if state.last_write_frame != frame {
+                    state.streak = 0;
+                    state.retry_shift = 0;
+                }
+            }
+        }
+    }
+
+    /// Observes current page versions right before placing a watch on `[address, address + bytes)`.
+    /// Returns `true` if any covered page is (or just became) volatile and must not be watched.
+    pub(crate) fn observe_before_watch(
+        &mut self,
+        address: u32,
+        bytes: u32,
+        frame: u64,
+        mut page_version: impl FnMut(u32) -> Option<u32>,
+    ) -> bool {
+        self.expire(frame);
+        if self.is_volatile(address, bytes, frame) {
+            return true;
+        }
+        let Some((first, last)) = Self::page_bounds(address, bytes) else {
+            return false;
+        };
+        let mut any_volatile = false;
+        for page in first..=last {
+            let Some(ver) = page_version(page) else {
+                continue;
+            };
+            let became_volatile = match self.pages.get_mut(&page) {
+                Some(state) => {
+                    if ver != state.last_version {
+                        state.last_version = ver;
+                        state.streak = if state.streak > 0
+                            && frame.saturating_sub(state.last_write_frame) <= Self::MAX_FRAME_GAP
+                        {
+                            state.streak.saturating_add(1)
+                        } else {
+                            1
+                        };
+                        state.last_write_frame = frame;
+                        if state.streak >= Self::REWRITES {
+                            state.volatile_until =
+                                frame + (Self::RETRY_AFTER_FRAMES << state.retry_shift);
+                            state.retry_shift = (state.retry_shift + 1).min(Self::MAX_RETRY_SHIFT);
+                            state.streak = 0;
+                            Some(state.volatile_until)
+                        } else {
+                            None
+                        }
+                    } else {
+                        if state.last_write_frame != frame {
+                            state.streak = 0;
+                        }
+                        None
+                    }
+                }
+                None => {
+                    self.pages.insert(
+                        page,
+                        PageRewrite {
+                            last_version: ver,
+                            last_write_frame: 0,
+                            streak: 0,
+                            retry_shift: 0,
+                            volatile_until: 0,
+                        },
+                    );
+                    None
+                }
+            };
+            if let Some(until) = became_volatile {
+                self.set_bit(page);
+                self.next_expiry = self.next_expiry.min(until);
+                any_volatile = true;
+            }
+        }
+        any_volatile
+    }
+}
+
 /// Whether an upload confined to one submission can serve this buffer's observed uses.
 #[derive(Default)]
 pub(crate) struct RewriteHistory {
     last_write_frame: u64,
     rewrite_streak: u32,
+    retry_shift: u8,
     volatile_until: u64,
     /// Words uploaded for single draws since the cached copy was found written over
     /// (`rents`)
@@ -62,9 +279,10 @@ impl RewriteHistory {
         self.rented = 0;
     }
 
-    pub(crate) fn reused(&mut self, frame: u64, first_hit_in_frame: bool, later_submission: bool) {
-        if later_submission || (first_hit_in_frame && self.last_write_frame != frame) {
+    pub(crate) fn reused(&mut self, frame: u64, first_hit_in_frame: bool) {
+        if first_hit_in_frame && self.last_write_frame != frame {
             self.rewrite_streak = 0;
+            self.retry_shift = 0;
         }
     }
 
@@ -72,6 +290,7 @@ impl RewriteHistory {
         const MAX_FRAME_GAP: u64 = 64;
         const REWRITES: u32 = 4;
         const RETRY_AFTER_FRAMES: u64 = 300;
+        const MAX_RETRY_SHIFT: u8 = 4;
 
         if rewritten && self.last_write_frame != frame {
             self.rewrite_streak = if frame.saturating_sub(self.last_write_frame) <= MAX_FRAME_GAP {
@@ -81,7 +300,8 @@ impl RewriteHistory {
             };
             self.last_write_frame = frame;
             if self.rewrite_streak >= REWRITES {
-                self.volatile_until = frame + RETRY_AFTER_FRAMES;
+                self.volatile_until = frame + (RETRY_AFTER_FRAMES << self.retry_shift);
+                self.retry_shift = (self.retry_shift + 1).min(MAX_RETRY_SHIFT);
                 self.rewrite_streak = 0;
             }
         }
@@ -136,9 +356,16 @@ pub struct PlaceCache<K, T = ()> {
 /// Evicted keys kept for `take_evicted` between calls (more are only counted)
 const EVICTED_KEYS_KEPT: usize = 64;
 
-/// The vertex buffer cache, by (guest address, endian swap); each entry keeps the frame of
-/// its last hit (`u32::MAX`: none yet)
-pub type VertexCache = PlaceCache<(u32, u32), u32>;
+/// Guest vertex buffer: physical address and the fetch constant's endian swap.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct VertexBufferKey {
+    pub address: u32,
+    pub endian: u32,
+}
+
+/// The vertex buffer cache, by [`VertexBufferKey`]; each entry keeps the frame of its last
+/// hit (`u32::MAX`: none yet)
+pub type VertexCache = PlaceCache<VertexBufferKey, u32>;
 
 /// Words a place of `words` takes
 fn aligned(words: u32) -> u32 {
@@ -300,20 +527,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn submission_local_reuse_and_cross_submission_reuse_have_different_lifetimes() {
-        let mut local = RewriteHistory::default();
-        let mut shared = RewriteHistory::default();
+    fn same_frame_reuse_keeps_rewrite_streak_while_cross_frame_reuse_resets_it() {
+        let mut dynamic = RewriteHistory::default();
+        let mut persistent = RewriteHistory::default();
         for frame in 1..=4 {
-            assert_eq!(local.is_volatile(frame, true), frame == 4);
-            assert!(!shared.is_volatile(frame, true));
-            // First hit since replacement, still in the writing submission.
-            local.reused(frame, true, false);
-            shared.reused(frame, true, false);
-            // Only this copy is read again after a submission boundary.
-            shared.reused(frame, false, true);
+            assert_eq!(dynamic.is_volatile(frame, true), frame == 4);
+            // Same-frame hits (even across submissions) must not clear a per-frame rewrite streak.
+            dynamic.reused(frame, true);
+            dynamic.reused(frame, false);
         }
-        assert!(local.is_volatile(303, false));
-        assert!(!local.is_volatile(304, false));
+        assert!(dynamic.is_volatile(303, false));
+        assert!(!dynamic.is_volatile(304, false));
+        // Second volatility window backs off to 600 frames.
+        for frame in 305..=308 {
+            assert_eq!(dynamic.is_volatile(frame, true), frame == 308);
+        }
+        assert!(dynamic.is_volatile(907, false));
+        assert!(!dynamic.is_volatile(908, false));
+
+        // Reusing an entry cleanly on a later frame resets the rewrite streak.
+        for cycle in 0..4u64 {
+            let write_frame = cycle * 2 + 1;
+            assert!(!persistent.is_volatile(write_frame, true));
+            persistent.reused(write_frame + 1, true);
+        }
     }
 
     /// Parts are uploaded until they have cost a whole copy; a new copy starts the count
@@ -461,5 +698,56 @@ mod tests {
         // Replaced after its touch: the stale filing goes with it
         cache.insert((1, 0), entry(a, 6));
         assert_eq!(cache.get((1, 0)).map(|e| e.last_used), Some(6));
+    }
+
+    #[test]
+    fn page_volatility_catches_ring_buffer_rewrites_across_different_offsets_and_expires() {
+        let mut vol = PageVolatility::new();
+        let mut ver = 0u32;
+        // Initial watch on page 0x0700C at offset 0x000
+        assert!(!vol.observe_before_watch(0x0700_C000, 256, 1, |_| Some(ver)));
+        // CPU rewrites page 0x0700C every 3 frames, drawn from a different offset each time
+        for step in 1..=4u32 {
+            ver += 1;
+            let frame = u64::from(step) * 3 + 1;
+            let offset = 0x0700_C000 + step * 0x90;
+            let volatile = vol.observe_before_watch(offset, 256, frame, |_| Some(ver));
+            assert_eq!(volatile, step == 4);
+        }
+        // Any offset on page 0x0700C is now volatile without watching
+        assert!(vol.is_volatile(0x0700_C5A0, 128, 15));
+        assert!(!vol.is_volatile(0x0700_D000, 128, 15));
+        // Still volatile before expiry, expires at 13 + 300 = 313
+        vol.expire(312);
+        assert!(vol.is_volatile(0x0700_C000, 128, 312));
+        vol.expire(313);
+        assert!(!vol.is_volatile(0x0700_C000, 128, 313));
+        // Re-entering volatility backs off to 600 frames (317 + 600 = 917).
+        for step in 1..=4u32 {
+            ver += 1;
+            let frame = 313 + u64::from(step);
+            assert_eq!(
+                vol.observe_before_watch(0x0700_C000, 256, frame, |_| Some(ver)),
+                step == 4
+            );
+        }
+        vol.expire(916);
+        assert!(vol.is_volatile(0x0700_C000, 128, 916));
+        vol.expire(917);
+        assert!(!vol.is_volatile(0x0700_C000, 128, 917));
+        // Clean reuse on a later frame resets backoff to the base 300-frame window.
+        vol.record_clean_hit(0x0700_C000, 256, 918);
+        for step in 1..=4u32 {
+            ver += 1;
+            let frame = 918 + u64::from(step);
+            assert_eq!(
+                vol.observe_before_watch(0x0700_C000, 256, frame, |_| Some(ver)),
+                step == 4
+            );
+        }
+        vol.expire(1221);
+        assert!(vol.is_volatile(0x0700_C000, 128, 1221));
+        vol.expire(1222);
+        assert!(!vol.is_volatile(0x0700_C000, 128, 1222));
     }
 }

@@ -53,116 +53,59 @@ pub(crate) fn read_swapped_words(
     words
 }
 
-/// Guest bytes to words as `read_swapped_words` makes them (little-endian loads, then the
-/// endian swap `endian`), written into `out` in one pass
-pub(crate) fn copy_swapped_words(bytes: &[u8], out: &mut [u32], endian: u32) {
-    let count = out.len().min(bytes.len() / 4);
-    let out = &mut out[..count];
-    let bytes = &bytes[..count * 4];
+fn swap_word(word: u32, endian: u32) -> u32 {
     match endian {
-        ENDIAN_NONE => {
-            // SAFETY: `bytes` and `out` do not overlap and both cover `count * 4` bytes.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    out.as_mut_ptr().cast::<u8>(),
-                    count * 4,
-                );
-            }
-        }
-        ENDIAN_8_IN_32 => {
-            // Process 4 words (16 bytes) at a time so LLVM emits 128-bit NEON loads,
-            // rev32, and wide write-combining stores into mapped GPU buffers.
-            let mut in_chunks = bytes.chunks_exact(16);
-            let mut out_chunks = out.chunks_exact_mut(4);
-            for (dst, src) in out_chunks.by_ref().zip(in_chunks.by_ref()) {
-                dst[0] = u32::from_be_bytes([src[0], src[1], src[2], src[3]]);
-                dst[1] = u32::from_be_bytes([src[4], src[5], src[6], src[7]]);
-                dst[2] = u32::from_be_bytes([src[8], src[9], src[10], src[11]]);
-                dst[3] = u32::from_be_bytes([src[12], src[13], src[14], src[15]]);
-            }
-            for (dst, src) in out_chunks
-                .into_remainder()
-                .iter_mut()
-                .zip(in_chunks.remainder().chunks_exact(4))
-            {
-                *dst = u32::from_be_bytes([src[0], src[1], src[2], src[3]]);
-            }
-        }
-        ENDIAN_8_IN_16 => {
-            let mut in_chunks = bytes.chunks_exact(16);
-            let mut out_chunks = out.chunks_exact_mut(4);
-            let swap16 = |b: &[u8]| {
-                let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                ((v & 0x00FF_00FF) << 8) | ((v >> 8) & 0x00FF_00FF)
-            };
-            for (dst, src) in out_chunks.by_ref().zip(in_chunks.by_ref()) {
-                dst[0] = swap16(&src[0..4]);
-                dst[1] = swap16(&src[4..8]);
-                dst[2] = swap16(&src[8..12]);
-                dst[3] = swap16(&src[12..16]);
-            }
-            for (dst, src) in out_chunks
-                .into_remainder()
-                .iter_mut()
-                .zip(in_chunks.remainder().chunks_exact(4))
-            {
-                *dst = swap16(src);
-            }
-        }
-        _ => {
-            for (dst, src) in out.iter_mut().zip(bytes.chunks_exact(4)) {
-                *dst = u32::from_le_bytes([src[0], src[1], src[2], src[3]]).rotate_left(16);
-            }
-        }
+        ENDIAN_NONE => word,
+        ENDIAN_8_IN_16 => ((word & 0x00FF_00FF) << 8) | ((word >> 8) & 0x00FF_00FF),
+        ENDIAN_8_IN_32 => word.swap_bytes(),
+        _ => word.rotate_left(16),
     }
 }
 
-/// Whether `words` holds what `copy_swapped_words(bytes, words, endian)` would write: an
-/// upload of these bytes is still current without a page watch on them. Compared four words
-/// (16 bytes) at a time, like the copy.
+/// Guest bytes to words as `read_swapped_words` makes them. Decode only complete words.
+pub(crate) fn copy_swapped_words(bytes: &[u8], out: &mut [u32], endian: u32) {
+    let (source, _) = bytes.as_chunks::<4>();
+    for (dst, &src) in out.iter_mut().zip(source) {
+        *dst = swap_word(u32::from_le_bytes(src), endian);
+    }
+}
+
+/// A volatile upload is reusable only if every guest word still decodes to its stored value.
 pub(crate) fn swapped_words_equal(bytes: &[u8], words: &[u32], endian: u32) -> bool {
-    let Some(bytes) = bytes.get(..words.len() * 4) else {
+    let Some(bytes) = bytes.get(..std::mem::size_of_val(words)) else {
         return false;
     };
-    let swapped = |b: &[u8]| {
-        let value = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-        match endian {
-            ENDIAN_NONE => value,
-            ENDIAN_8_IN_32 => value.swap_bytes(),
-            ENDIAN_8_IN_16 => ((value & 0x00FF_00FF) << 8) | ((value >> 8) & 0x00FF_00FF),
-            _ => value.rotate_left(16),
+    if endian == ENDIAN_NONE {
+        // SAFETY: `words` is initialized u32 storage with no padding.
+        let stored =
+            unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), bytes.len()) };
+        return bytes == stored;
+    }
+    let (source, _) = bytes.as_chunks::<4>();
+    // Compare a block at a time so the common equal case can vectorize. Stop at the
+    // first changed block without scanning the rest of a rewritten buffer.
+    const BLOCK_WORDS: usize = 16;
+    let (blocks, tail) = source.as_chunks::<BLOCK_WORDS>();
+    let (stored, rest) = words.as_chunks::<BLOCK_WORDS>();
+    for (block, expected) in blocks.iter().zip(stored) {
+        let mut diff = 0;
+        for i in 0..BLOCK_WORDS {
+            diff |= swap_word(u32::from_le_bytes(block[i]), endian) ^ expected[i];
         }
-    };
-    words.chunks(4).zip(bytes.chunks(16)).all(|(words, bytes)| {
-        let differing = words
-            .iter()
-            .zip(bytes.chunks_exact(4))
-            .fold(0, |bits, (&word, bytes)| bits | (word ^ swapped(bytes)));
-        differing == 0
-    })
+        if diff != 0 {
+            return false;
+        }
+    }
+    tail.iter()
+        .zip(rest)
+        .all(|(&src, &word)| swap_word(u32::from_le_bytes(src), endian) == word)
 }
 
 /// Words read as little-endian from guest bytes, after the endian swap `endian`
 /// (sq_tex_endian: none, 8-in-16, 8-in-32, 16-in-32) for the whole buffer
 fn swap_words(words: &mut [u32], endian: u32) {
-    match endian {
-        ENDIAN_NONE => {}
-        ENDIAN_8_IN_16 => {
-            for v in words {
-                *v = ((*v & 0x00FF_00FF) << 8) | ((*v >> 8) & 0x00FF_00FF);
-            }
-        }
-        ENDIAN_8_IN_32 => {
-            for v in words {
-                *v = v.swap_bytes();
-            }
-        }
-        _ => {
-            for v in words {
-                *v = v.rotate_left(16);
-            }
-        }
+    for word in words {
+        *word = swap_word(*word, endian);
     }
 }
 
@@ -173,28 +116,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn swapped_words_equal_matches_the_copy_in_every_endian_mode() {
-        let bytes: Vec<u8> = (0..44u8)
-            .map(|i| i.wrapping_mul(37).wrapping_add(0x5A))
-            .collect();
-        for endian in 0..=3 {
-            let mut words = [0u32; 11];
-            copy_swapped_words(&bytes, &mut words, endian);
-            assert!(
-                swapped_words_equal(&bytes, &words, endian),
-                "endian {endian}"
-            );
-            assert!(
-                !swapped_words_equal(&bytes[..40], &words, endian),
-                "short source"
-            );
-            for changed in [0, 15, 16, 43] {
-                let mut written = bytes.clone();
-                written[changed] ^= 1;
-                assert!(
-                    !swapped_words_equal(&written, &words, endian),
-                    "byte {changed} written (endian {endian})"
-                );
+    fn fetch_endian_modes_agree_for_copies_and_in_place_swaps() {
+        let bytes = [0x12, 0x34, 0x56, 0x78, 0xAA];
+        let expected = [0x78563412, 0x56781234, 0x12345678, 0x34127856];
+        for (endian, word) in expected.into_iter().enumerate() {
+            let mut copied = [0, u32::MAX];
+            copy_swapped_words(&bytes, &mut copied, endian as u32);
+            assert_eq!(copied, [word, u32::MAX]);
+            let mut in_place = [expected[0]];
+            swap_words(&mut in_place, endian as u32);
+            assert_eq!(in_place, [word]);
+        }
+    }
+
+    #[test]
+    fn volatile_upload_checks_every_byte_across_block_boundaries() {
+        for count in [0, 1, 15, 16, 17, 31, 32, 37] {
+            let mut storage: Vec<u8> = (0..count * 4 + 2)
+                .map(|i| (i as u8).wrapping_mul(37).wrapping_add(0x5A))
+                .collect();
+            let bytes = &mut storage[1..];
+            for endian in 0..=3 {
+                let mut words = vec![0; count];
+                copy_swapped_words(bytes, &mut words, endian);
+                assert!(swapped_words_equal(bytes, &words, endian));
+                if count != 0 {
+                    assert!(!swapped_words_equal(
+                        &bytes[..count * 4 - 1],
+                        &words,
+                        endian
+                    ));
+                }
+                for i in 0..count * 4 {
+                    bytes[i] ^= 1;
+                    assert!(
+                        !swapped_words_equal(bytes, &words, endian),
+                        "byte {i} written (endian {endian} count {count})"
+                    );
+                    bytes[i] ^= 1;
+                }
             }
         }
     }

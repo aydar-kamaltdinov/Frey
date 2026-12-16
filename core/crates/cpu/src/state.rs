@@ -145,8 +145,8 @@ pub struct ThreadState {
     /// Address of the next instruction
     pub pc: u32,
     pub reservation: Reservation,
-    /// Time base, advanced by the system layer; read by mftb
-    pub time_base: u64,
+    /// Architectural Time Base (`mftb` / `mfspr 268|269`), initialized by the system layer.
+    pub time_base: TimeBase,
     pub retired_instructions: u64,
     /// Spin-wait hints (`or r31,r31,r31`) generated code passed without leaving
     /// (`Jit::count_yield_hints`); whoever runs the thread takes the count and charges each
@@ -157,6 +157,179 @@ pub struct ThreadState {
 /// Instructions of the quantum a spin-wait hint (`or r31,r31,r31`) uses up: spin delays issue
 /// dozens in a row, so a hint costs part of the quantum rather than ending it
 pub const YIELD_HINT_COST: u64 = 512;
+
+/// Xenon architectural time base frequency (49.875 MHz).
+pub const GUEST_TIME_BASE_HZ: u64 = 49_875_000;
+
+/// PowerPC Time Base special-purpose register selector (Book II 4.2 `mftb` / `mfspr`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimeBaseSpr {
+    /// SPR 268 (`TB` / `TBL` — full 64-bit counter on 64-bit PowerPC).
+    Full,
+    /// SPR 269 (`TBU` — upper 32 bits zero-extended to 64 bits).
+    Upper,
+}
+
+impl TimeBaseSpr {
+    pub const SPR_FULL: u16 = 268;
+    pub const SPR_UPPER: u16 = 269;
+
+    #[inline]
+    pub const fn from_spr(spr: u16) -> Option<Self> {
+        match spr {
+            Self::SPR_FULL => Some(Self::Full),
+            Self::SPR_UPPER => Some(Self::Upper),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn extract(self, ticks: u64) -> u64 {
+        match self {
+            Self::Full => ticks,
+            Self::Upper => ticks >> 32,
+        }
+    }
+}
+
+/// Fixed-point 64.64 multiplier (`whole + frac / 2^64`) converting host hardware counter
+/// deltas into 49.875 MHz Xenon time base ticks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimeBaseScale {
+    pub whole: u64,
+    pub frac: u64,
+}
+
+impl TimeBaseScale {
+    pub const fn for_host_hz(host_hz: u64) -> Self {
+        if host_hz == 0 {
+            return Self { whole: 1, frac: 0 };
+        }
+        let whole = GUEST_TIME_BASE_HZ / host_hz;
+        let rem = GUEST_TIME_BASE_HZ % host_hz;
+        let frac = (((rem as u128) << 64) / (host_hz as u128)) as u64;
+        Self { whole, frac }
+    }
+
+    /// Cached multiplier for the current host hardware counter frequency.
+    #[inline]
+    pub fn host() -> Self {
+        static SCALE: std::sync::OnceLock<TimeBaseScale> = std::sync::OnceLock::new();
+        *SCALE.get_or_init(|| Self::for_host_hz(host_time_base_frequency()))
+    }
+
+    /// Scales a host counter delta using the exact `mul + umulh` formula emitted by the JIT.
+    #[inline]
+    pub const fn scale(self, delta: u64) -> u64 {
+        let high = ((delta as u128 * self.frac as u128) >> 64) as u64;
+        delta.wrapping_mul(self.whole).wrapping_add(high)
+    }
+}
+
+/// Guest 49.875 MHz Time Base anchor paired with an unprivileged host counter origin.
+///
+/// `#[repr(C)]` allows generated AArch64 code to load `base` and `origin` directly via
+/// `offset_of!`. When `origin == 0`, the value stays frozen at `base` for deterministic tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct TimeBase {
+    pub base: u64,
+    pub origin: u64,
+}
+
+impl TimeBase {
+    /// Frozen value (`origin == 0`) for deterministic differential tests.
+    #[inline]
+    pub const fn fixed(ticks: u64) -> Self {
+        Self {
+            base: ticks,
+            origin: 0,
+        }
+    }
+
+    /// Live time base starting at `base` ticks from the current host hardware counter.
+    #[inline]
+    pub fn live_now(base: u64) -> Self {
+        Self {
+            base,
+            origin: new_time_base_origin(),
+        }
+    }
+
+    /// Current 64-bit time base value in 49.875 MHz ticks.
+    #[inline]
+    pub fn current(self) -> u64 {
+        if self.origin == 0 {
+            return self.base;
+        }
+        let delta = host_time_base_counter().saturating_sub(self.origin);
+        self.base.wrapping_add(TimeBaseScale::host().scale(delta))
+    }
+
+    /// Reads either the full 64-bit time base (`SPR 268`) or upper 32 bits (`SPR 269`).
+    #[inline]
+    pub fn read(self, reg: TimeBaseSpr) -> u64 {
+        reg.extract(self.current())
+    }
+}
+
+/// Reads the unprivileged monotonic host hardware counter (`CNTVCT_EL0` on AArch64).
+#[inline]
+pub fn host_time_base_counter() -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let count: u64;
+        // SAFETY: CNTVCT_EL0 is an unprivileged read-only monotonic counter in EL0.
+        unsafe {
+            std::arch::asm!(
+                "mrs {}, cntvct_el0",
+                out(reg) count,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        count
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        0
+    }
+}
+
+#[inline]
+fn host_time_base_frequency() -> u64 {
+    static FREQ: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FREQ.get_or_init(|| {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let freq: u64;
+            // SAFETY: CNTFRQ_EL0 is an unprivileged read-only register in EL0.
+            unsafe {
+                std::arch::asm!(
+                    "mrs {}, cntfrq_el0",
+                    out(reg) freq,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+            freq.max(1)
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            GUEST_TIME_BASE_HZ
+        }
+    })
+}
+
+#[inline]
+fn new_time_base_origin() -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        host_time_base_counter().max(1)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        0
+    }
+}
 
 impl Default for ThreadState {
     fn default() -> Self {
@@ -174,7 +347,7 @@ impl Default for ThreadState {
             msr: 0,
             pc: 0,
             reservation: Reservation::default(),
-            time_base: 0,
+            time_base: TimeBase::default(),
             retired_instructions: 0,
             yield_hints: 0,
         }
@@ -235,5 +408,20 @@ mod tests {
         };
         assert_eq!(Xer::from_bits(xer.to_bits()), xer);
         assert_eq!(xer.to_bits(), 0xA000_0005);
+    }
+
+    #[test]
+    fn time_base_scale_is_exact_for_apple_and_snapdragon_counters() {
+        // Apple Silicon CNTVCT_EL0: 24 MHz -> 49_875_000 / 24_000_000 = 2 + 5/64
+        let apple = TimeBaseScale::for_host_hz(24_000_000);
+        assert_eq!(apple.whole, 2);
+        assert_eq!(apple.frac, 0x1400_0000_0000_0000);
+        assert_eq!(apple.scale(24_000_000), GUEST_TIME_BASE_HZ);
+
+        // Qualcomm Snapdragon CNTVCT_EL0: 19.2 MHz -> 49_875_000 / 19_200_000 = 2 + 153/256
+        let qc = TimeBaseScale::for_host_hz(19_200_000);
+        assert_eq!(qc.whole, 2);
+        assert_eq!(qc.frac, 0x9900_0000_0000_0000);
+        assert_eq!(qc.scale(19_200_000), GUEST_TIME_BASE_HZ);
     }
 }

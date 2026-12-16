@@ -5,7 +5,7 @@ use super::*;
 
 fn reset_register(structured: bool) -> Translated {
     let mut shader = Builder::new(Stage::Vertex, 0, &ControlConstants::default());
-    let row = shader.load_constant_at(0, false);
+    let row = shader.load_constant_at(0, ConstantAddress::Absolute);
     let x = shader.component(row, 0);
     let zero = shader.fconst(0.0);
     let condition = shader.compare(op::F_ORD_GREATER_THAN, x, zero, false);
@@ -359,4 +359,61 @@ fn vertex_skip_span_coalesces_predicated_clauses_and_batches_cross_clause_dot4s(
         no_contract, 25,
         "4 DOT4 rows across CONDPREDEXEC + NOP inside skip-span must batch into one 25-op vec4 compensated reduction (instead of 4 * 15 = 60)"
     );
+}
+
+/// Instructions of `opcode` in a module (after the 5-word header)
+fn count_opcode(spirv: &[u32], opcode: u16) -> usize {
+    let mut index = 5;
+    let mut count = 0;
+    while index < spirv.len() {
+        let word = spirv[index];
+        if word as u16 == opcode {
+            count += 1;
+        }
+        index += ((word >> 16) as usize).max(1);
+    }
+    count
+}
+
+/// A register written where a predicate holds, guarded as `guarded` chooses for `stage`
+fn guarded_write(stage: Stage, samples: bool) -> Translated {
+    let mut shader = Builder::new(stage, 0, &ControlConstants::default());
+    let row = shader.load_constant_at(0, ConstantAddress::Absolute);
+    let x = shader.component(row, 0);
+    let zero = shader.fconst(0.0);
+    let condition = shader.compare(op::F_ORD_GREATER_THAN, x, zero, false);
+    shader
+        .guarded(condition, samples, |b| b.write(2, 0xf, false, row))
+        .unwrap();
+    let result = shader.load_register(2);
+    if stage == Stage::Vertex {
+        shader.memory_export(EXPORT_ADDRESS, 0xf, row).unwrap();
+        shader
+            .memory_export(EXPORT_DATA_FIRST, 0xf, result)
+            .unwrap();
+    } else {
+        shader.write(0, 0xf, true, result).unwrap();
+    }
+    shader.finish()
+}
+
+#[test]
+fn pixel_guards_without_samples_branch_and_with_samples_keep_the_lane_mask() {
+    // With samples every lane of the quad keeps running: the lane mask's select
+    let masked = guarded_write(Stage::Pixel, true);
+    super::tests::validate(&masked.spirv);
+    // Without samples: one more selection (the branch), a select less per written channel
+    // (the shader's own end adds selections and selects to both)
+    let branch = guarded_write(Stage::Pixel, false);
+    super::tests::validate(&branch.spirv);
+    let merges = |t: &Translated| count_opcode(&t.spirv, op::SELECTION_MERGE);
+    let selects = |t: &Translated| count_opcode(&t.spirv, op::SELECT);
+    assert_eq!(merges(&branch), merges(&masked) + 1);
+    assert!(selects(&branch) < selects(&masked));
+    // Vertex shaders keep the lane mask
+    let vertex = guarded_write(Stage::Vertex, false);
+    let vertex_masked = guarded_write(Stage::Vertex, true);
+    super::tests::validate(&vertex.spirv);
+    assert_eq!(merges(&vertex), merges(&vertex_masked));
+    assert_eq!(vertex.spirv, vertex_masked.spirv);
 }

@@ -97,6 +97,34 @@ fn an_overlapped_result_reads_what_completion_wrote() {
     assert_eq!(pending, 996);
 }
 
+/// An enumeration with nothing left completes its XOVERLAPPED with ERROR_NO_MORE_FILES and
+/// the extended error as its HRESULT (Red Dead Redemption's save check reads only that)
+#[test]
+fn an_empty_enumeration_ends_with_the_hresult_of_no_more_files() {
+    const ERROR_NO_MORE_FILES: u32 = 18;
+    const EXTENDED_ERROR: u32 = 24;
+    let (buffer, returned, overlapped) = (MEMORY, MEMORY + 0x400, MEMORY + 0x500);
+    let (value, mut memory) = run(
+        super::content::xam_enumerate,
+        &[
+            0,
+            0,
+            buffer as u64,
+            0x400,
+            returned as u64,
+            overlapped as u64,
+        ],
+        |_| {},
+    );
+    assert_eq!(value, super::overlapped::ERROR_IO_PENDING);
+    assert_eq!(memory.read_u32(overlapped).unwrap(), ERROR_NO_MORE_FILES);
+    assert_eq!(
+        memory.read_u32(overlapped + EXTENDED_ERROR).unwrap(),
+        0x8007_0012
+    );
+    assert_eq!(memory.read_u32(returned).unwrap(), 0);
+}
+
 #[test]
 fn nobody_is_a_friend() {
     let result = MEMORY;
@@ -241,4 +269,80 @@ fn a_binary_setting_keeps_its_bytes_whatever_its_type_field() {
     let pointer = session.memory.read_u32(first + 36).unwrap();
     assert!((results..results + results_size).contains(&pointer));
     assert_eq!(session.memory.read_u32(pointer).unwrap(), VALUE);
+}
+
+#[test]
+fn a_title_finds_the_internal_content_functions_in_xam_and_saves_with_them() {
+    use super::super::xboxkrnl::executable::{xex_get_module_handle, xex_get_procedure_address};
+    const CREATE_ORDINAL: u64 = 0x271;
+    const CREATE_NEW: u64 = 1;
+    const ERROR_ALREADY_EXISTS: u64 = 0xB7;
+    let (name, out, data) = (MEMORY, MEMORY + 0x100, MEMORY + 0x200);
+    let mut memory = GuestMemory::new();
+    memory.map(MEMORY, 0x10000).unwrap();
+    let (mut system, mut kernel, image): (_, crate::kernel::Kernel, _) =
+        (Default::default(), Default::default(), Default::default());
+    let mut run = |function: fn(&mut Call) -> Result<Outcome, Failure>,
+                   memory: &mut GuestMemory,
+                   kernel: &mut crate::kernel::Kernel,
+                   arguments: &[u64]| {
+        let mut state = ThreadState::default();
+        for (index, value) in arguments.iter().enumerate() {
+            state.gpr[3 + index] = *value;
+        }
+        match function(&mut Call {
+            state: &mut state,
+            memory,
+            data: &mut system,
+            kernel,
+            image: &image,
+        }) {
+            Ok(Outcome::Return(value)) => value,
+            other => panic!("not a return: {:?}", other.err()),
+        }
+    };
+    memory.write_bytes(name, b"xam.xex\0").unwrap();
+    let asked = [name as u64, out as u64];
+    assert_eq!(
+        run(xex_get_module_handle, &mut memory, &mut kernel, &asked),
+        0
+    );
+    let handle = memory.read_u32(out).unwrap() as u64;
+    assert_ne!(handle, 0);
+    // The same function has one address; its thunk waits for the system to bind it
+    let mut address = [0; 2];
+    for address in &mut address {
+        let asked = [handle, CREATE_ORDINAL, out as u64];
+        assert_eq!(
+            run(xex_get_procedure_address, &mut memory, &mut kernel, &asked),
+            0
+        );
+        *address = memory.read_u32(out).unwrap();
+    }
+    assert_eq!(address[0], address[1]);
+    assert_eq!(kernel.modules.new_thunks.len(), 1);
+    assert_eq!(kernel.modules.new_thunks[0].0, address[0]);
+    // A function the HLE lacks is not found (NetDll_XNetStartupEx)
+    let asked = [handle, 0x50, out as u64];
+    assert_ne!(
+        run(xex_get_procedure_address, &mut memory, &mut kernel, &asked),
+        0
+    );
+    assert_eq!(memory.read_u32(out).unwrap(), 0);
+
+    memory.write_bytes(name, b"save\0").unwrap();
+    memory.write_u32(data + 4, 1).unwrap();
+    memory.write_bytes(data + 0x108, b"PROFILE1\0").unwrap();
+    memory.write_u64(data + 0x138, 0xE000_0001).unwrap();
+    let asked = [name as u64, data as u64, CREATE_NEW, 0, 0, 0, 0, 0];
+    let create = super::content::xam_content_create_internal;
+    assert_eq!(run(create, &mut memory, &mut kernel, &asked), 0);
+    assert_eq!(
+        run(create, &mut memory, &mut kernel, &asked),
+        ERROR_ALREADY_EXISTS
+    );
+    let delete = super::content::xam_content_delete_internal;
+    let asked = [data as u64, 0];
+    assert_eq!(run(delete, &mut memory, &mut kernel, &asked), 0);
+    assert!(kernel.files.content.list(0xE000_0001, 1).is_empty());
 }

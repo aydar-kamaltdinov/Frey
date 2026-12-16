@@ -3,8 +3,8 @@
 
 // 8:8:8:8 colour read as depth (crates/vulkan/src/depth_color.rs, `ColorDepthPipeline`): the
 // reverse of depth_color.frag. EDRAM is one memory, so colour drawn at a depth buffer's place
-// is that buffer's D24S8 bits: depth in the top 24 (A, R, G from the top, as RB_COLOR_CLEAR
-// orders the bytes), stencil in the low 8 (B, not written here). Within each EDRAM tile
+// is that buffer's D24S8 bits: depth in the top 24 (A, B, G from the top), stencil in the low
+// 8 (R, not written here). Within each EDRAM tile
 // (80 pixels wide at one sample) the depth surface keeps its two 40-pixel halves the other
 // way round from a colour surface: Fallout: New Vegas's depth restored through colour came
 // out in 40-pixel strips, each its neighbour's (seams 20 times the steps inside the strips;
@@ -31,6 +31,6 @@ void main() {
     at.x = (at.x / TILE_WIDTH) * TILE_WIDTH + (at.x % TILE_WIDTH + TILE_WIDTH / 2) % TILE_WIDTH;
     vec4 value = texelFetch(color, at, 0);
     uvec4 bytes = uvec4(round(clamp(value, 0.0, 1.0) * 255.0));
-    uint depth = (bytes.a << 16u) | (bytes.r << 8u) | bytes.g;
+    uint depth = (bytes.a << 16u) | (bytes.b << 8u) | bytes.g;
     gl_FragDepth = push.floating_depth != 0u ? from_float24(depth) : float(depth) / 16777215.0;
 }

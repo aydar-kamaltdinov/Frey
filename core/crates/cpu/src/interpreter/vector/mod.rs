@@ -4,7 +4,7 @@
 //! Vector instructions: classic VMX (32 registers) and VMX128 (128 registers).
 //!
 //! The operations are pure functions of register values (`integer`, `float`, `permute`,
-//! `compare`, `load_store`); the handlers below only read operands from the right fields and
+//! `compare`, `load_store`, `multiply_sum`); the handlers below only read operands from the right fields and
 //! write the result. Classic forms use VD/VA/VB/VC in the usual fields; VMX128 forms use the
 //! split fields of `isa::fields::{vd128, va128, vb128}`.
 //!
@@ -18,9 +18,10 @@ mod float;
 mod integer;
 pub(super) mod lanes;
 mod load_store;
+mod multiply_sum;
 mod permute;
 
-use super::{Core, ExecResult, Flow};
+use super::{Core, ExecResult, Exit, Flow};
 use crate::isa::fields::{bit21, field, ra, rb, rc, rt, sign_extend, va128, vb128, vd128};
 use crate::memory::{Memory, MemoryFault};
 
@@ -39,8 +40,31 @@ pub struct Context {
     pub saturated: bool,
 }
 
+/// Live vector results of a skipped rectangle test, including the unused Z/W lanes.
+/// The caller checked the permutation and the zero comparison operand.
+pub(crate) fn scan_result(
+    point: u128,
+    low: u128,
+    high: u128,
+    control: u128,
+    vscr: u32,
+) -> (u128, u128) {
+    let mut context = Context {
+        non_java: vscr & VSCR_NON_JAVA != 0,
+        saturated: false,
+    };
+    let lo = float::subtract(point, low, &mut context);
+    let hi = float::subtract(high, point, &mut context);
+    let differences = permute::permute(lo, hi, control);
+    (
+        compare::greater_float(context.flush_lanes(differences), 0),
+        hi,
+    )
+}
+
 type Binary = fn(u128, u128, &mut Context) -> u128;
 type Unary = fn(u128, &mut Context) -> u128;
+type Ternary = fn(u128, u128, u128, &mut Context) -> u128;
 
 impl<M: Memory> Core<'_, M> {
     fn vector_context(&self) -> Context {
@@ -62,6 +86,14 @@ impl<M: Memory> Core<'_, M> {
         let mut context = self.vector_context();
         let value = operation(self.state.vr[a], self.state.vr[b], &mut context);
         self.finish_vector(d, value, context)
+    }
+
+    /// VA forms: vD from vA, vB and vC
+    fn ternary(&mut self, word: u32, operation: Ternary) -> ExecResult {
+        let mut context = self.vector_context();
+        let vr = &self.state.vr;
+        let value = operation(vr[ra(word)], vr[rb(word)], vr[rc(word)], &mut context);
+        self.finish_vector(rt(word), value, context)
     }
 
     fn unary(&mut self, (d, b): (usize, usize), operation: Unary) -> ExecResult {
@@ -120,7 +152,7 @@ impl<M: Memory> Core<'_, M> {
         &mut self,
         word: u32,
         d: usize,
-        load: fn(&mut Core<M>, u32) -> Result<u128, MemoryFault>,
+        load: fn(&mut Core<M>, u32) -> Result<u128, Exit>,
     ) -> ExecResult {
         let address = self.vector_address(word);
         let value = load(self, address)?;
@@ -180,6 +212,29 @@ macro_rules! binary_handlers {
             }
         )*
     };
+}
+
+macro_rules! ternary_handlers {
+    ($($name:ident => $operation:path;)*) => {
+        $(
+            pub fn $name<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
+                core.ternary(word, $operation)
+            }
+        )*
+    };
+}
+
+// VA forms of the integer multiply-add and multiply-sum operations
+ternary_handlers! {
+    vmhaddshs => multiply_sum::multiply_high_add_i16;
+    vmhraddshs => multiply_sum::multiply_high_round_add_i16;
+    vmladduhm => multiply_sum::multiply_low_add_u16;
+    vmsumubm => multiply_sum::multiply_sum_u8;
+    vmsummbm => multiply_sum::multiply_sum_mixed_u8;
+    vmsumuhm => multiply_sum::multiply_sum_u16;
+    vmsumuhs => multiply_sum::multiply_sum_saturate_u16;
+    vmsumshm => multiply_sum::multiply_sum_i16;
+    vmsumshs => multiply_sum::multiply_sum_saturate_i16;
 }
 
 macro_rules! unary_handlers {
@@ -274,6 +329,12 @@ binary_handlers! { dab:
     vpkswus => permute::pack_i32_unsigned_saturate;
     vpkshss => permute::pack_i16_signed_saturate;
     vpkswss => permute::pack_i32_signed_saturate;
+    vpkpx => permute::pack_pixel_words;
+    vsum4ubs => multiply_sum::sum4_u8;
+    vsum4sbs => multiply_sum::sum4_i8;
+    vsum4shs => multiply_sum::sum4_i16;
+    vsum2sws => multiply_sum::sum2_i32;
+    vsumsws => multiply_sum::sum_i32;
     vaddfp => float::add;
     vsubfp => float::subtract;
     vmaxfp => float::maximum;
@@ -327,11 +388,21 @@ fn unpack_low_i16(b: u128, _: &mut Context) -> u128 {
     permute::unpack_low_i16(b)
 }
 
+fn unpack_high_pixels(b: u128, _: &mut Context) -> u128 {
+    permute::unpack_high_pixels(b)
+}
+
+fn unpack_low_pixels(b: u128, _: &mut Context) -> u128 {
+    permute::unpack_low_pixels(b)
+}
+
 unary_handlers! { db:
     vupkhsb => unpack_high_i8;
     vupklsb => unpack_low_i8;
     vupkhsh => unpack_high_i16;
     vupklsh => unpack_low_i16;
+    vupkhpx => unpack_high_pixels;
+    vupklpx => unpack_low_pixels;
     vrefp => float::reciprocal_estimate;
     vrsqrtefp => float::reciprocal_square_root_estimate;
     vexptefp => float::exp2_estimate;
@@ -343,11 +414,12 @@ unary_handlers! { db:
 }
 
 unary_handlers! { db128:
-    // Despite their names these unpack signed halfwords to words: Beyond Good & Evil HD's
-    // XAudio converts 16-bit samples with `vupkhsb128` then `vcsxwfp128 ..,15` (82752ED8);
-    // as bytes, the sound came out 256 times too loud with 8-bit steps
-    vupkhsb128 => unpack_high_i16;
-    vupklsb128 => unpack_low_i16;
+    vupkhsb128 => unpack_high_i8;
+    vupklsb128 => unpack_low_i8;
+    // XAudio converts 16-bit samples with these, then `vcsxwfp128 ..,15`. Far Cry 4 widens
+    // byte indices with `vupkhsb128` followed by `vupkhsh128` (838A1B58, 838A1B6C)
+    vupkhsh128 => unpack_high_i16;
+    vupklsh128 => unpack_low_i16;
     vrefp128 => float::reciprocal_estimate;
     vrsqrtefp128 => float::reciprocal_square_root_estimate;
     vexptefp128 => float::exp2_estimate;
@@ -608,11 +680,11 @@ fn vd128_index(word: u32) -> usize {
     vd128(word) as usize
 }
 
-fn lvsl_load<M: Memory>(_: &mut Core<M>, address: u32) -> Result<u128, MemoryFault> {
+fn lvsl_load<M: Memory>(_: &mut Core<M>, address: u32) -> Result<u128, Exit> {
     Ok(load_store::shift_left_control(address))
 }
 
-fn lvsr_load<M: Memory>(_: &mut Core<M>, address: u32) -> Result<u128, MemoryFault> {
+fn lvsr_load<M: Memory>(_: &mut Core<M>, address: u32) -> Result<u128, Exit> {
     Ok(load_store::shift_right_control(address))
 }
 
@@ -790,6 +862,10 @@ const VUPKD3D_D3DCOLOR: u32 = 0;
 /// (1, 1, 1, 1): the occlusion pass collapsed to a point and culled the ground). Most uses
 /// (Fable II 8217F168, NFS 82635760) splat w for 1.0.
 const VUPKD3D_NORMSHORT2: u32 = 4;
+/// vupkd3d128 immediate 16: NORMSHORT4 (16 = 4 << 2), the inverse of vpkd3d128 type 4: the four
+/// signed halves of words 2 and 3 (high first), each as `3.0 + n * 2^-22`. NHL Legacy Edition
+/// 83729174 unpacks zero for 3.0 in every element: the 3 of `t * t * (3 - 2 * t)` (83729258)
+const VUPKD3D_NORMSHORT4: u32 = 16;
 const ONE_BITS: u32 = 0x3F80_0000;
 /// vupkd3d128 immediate 20: FLOAT16_4, the four halves of words 2 and 3 (high half first) to
 /// (x, y, z, w) as floats — the inverse of vpkd3d128 type 5 pack 2 (20 = 5 << 2). Fable II
@@ -814,6 +890,10 @@ pub fn vupkd3d128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
             lanes::from_words([r, g, bl, a].map(|byte| ONE_BITS | byte as u32))
         }
         VUPKD3D_NORMSHORT2 => lanes::from_words(normshort2(lanes::words(core.state.vr[b])[3])),
+        VUPKD3D_NORMSHORT4 => {
+            let [_, _, first, second] = lanes::words(core.state.vr[b]);
+            lanes::from_words([first >> 16, first, second >> 16, second].map(biased_half))
+        }
         VUPKD3D_FLOAT16_2 => {
             let word = lanes::words(core.state.vr[b])[3];
             lanes::from_words([
@@ -839,10 +919,19 @@ pub fn vupkd3d128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     core.finish_vector(d, value, Context::default())
 }
 
+/// The signed low half n of `word` as `3.0 + n * 2^-22`
+fn biased_half(word: u32) -> u32 {
+    THREE_BITS.wrapping_add(word as u16 as i16 as i32) as u32
+}
+
 /// vupkd3d128 NORMSHORT2: `word`'s halves (high first) as `3.0 + n * 2^-22`, then 0 and 1
 fn normshort2(word: u32) -> [u32; 4] {
-    let field = |half: u32| THREE_BITS.wrapping_add(half as u16 as i16 as i32) as u32;
-    [field(word >> 16), field(word), ZERO_BITS, ONE_BITS]
+    [
+        biased_half(word >> 16),
+        biased_half(word),
+        ZERO_BITS,
+        ONE_BITS,
+    ]
 }
 
 /// vpkd3d128 data types. Derived from NFS MW's code around each use:
@@ -878,9 +967,10 @@ fn biased_field(word: u32, min: i32, max: i32) -> u32 {
 /// What a type packs to: the words (the second unused for 32-bit types) and how many
 type PackedWords = ([u32; 2], usize);
 
-/// A 32-bit type's result (D3DCOLOR, NORMSHORT2, NORMPACKED32, FLOAT16_2)
+/// A 32-bit type's result (D3DCOLOR, NORMSHORT2, NORMPACKED32, FLOAT16_2). Its upper word is
+/// zero when a 64-bit pack (pack 2 or 3) inserts two words.
 fn one_word(word: u32) -> PackedWords {
-    ([word, 0], 1)
+    ([0, word], 1)
 }
 
 /// A 64-bit type's result (NORMSHORT4, FLOAT16_4)
@@ -962,13 +1052,15 @@ fn float_to_half(bits: u32) -> u16 {
     sign | round((biased as u32) << 23 | mantissa, 13).min(HALF_MAX as u32) as u16
 }
 
-/// vpkd3d128 vD,vB,type,pack,shift: packs vB into `pack` words (1: 32 bits, 2: 64 bits), put
-/// at the end of a vector, rotated left by `shift` words and inserted into vD. NFS MW uses
+/// vpkd3d128 vD,vB,type,pack,shift: packs vB into `pack` words (1: 32 bits, 2 or 3: 64 bits),
+/// put at the end of a vector, rotated left by `shift` words and inserted into vD. NFS MW uses
 /// pack 1 shift 3 and pack 2 shift 2, then reads words 0 (and 1), which fixes this placement
-/// for them. Pack 3 with a 64-bit type places its two words the same way: Fallout: New Vegas
-/// turns floats into halves eight at a time (824596F4), `5,2,2` of the first four then
-/// `5,3,0` of the next four into the same register, and stores the vector as eight halves in
-/// a row, so the second pair is words 2 and 3. Other packs of other sizes are not known.
+/// for them. Pack 3 places two words the same way: Fallout: New Vegas turns floats into halves
+/// eight at a time (824596F4), `5,2,2` of the first four then `5,3,0` of the next four into
+/// the same register, so the second pair is words 2 and 3. Red Dead Redemption uses D3DCOLOR
+/// (a 32-bit type) with pack 2 shift 2 (82942578) and pack 3 shift 0 (8239939C) on `-1` to
+/// zero two words of an all-ones vector mask (`[0, 0, -1, -1]` and `[-1, -1, 0, 0]`), where
+/// the 32-bit packed word sits in the lower word of the 64-bit pair with zero above it.
 pub fn vpkd3d128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let (d, b) = db128(word);
     let (kind, pack, shift) = (field(word, 18, 3), field(word, 16, 2), field(word, 6, 2));
@@ -987,21 +1079,20 @@ pub fn vpkd3d128<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
             })
         }
     };
-    // Pack 3 of a 64-bit type: two words as pack 2 (above)
-    let pack = if pack == VPKD3D_PACK_64_HIGH && len == 2 {
-        2
-    } else {
-        pack
+    let words_written = match pack {
+        1 if len == 1 => 1,
+        2 | VPKD3D_PACK_64_HIGH => 2,
+        _ => {
+            return Err(crate::interpreter::Exit::Unimplemented {
+                mnemonic: &"vpkd3d128 pack size other than the type's",
+                word,
+            });
+        }
     };
-    if pack as usize != len {
-        return Err(crate::interpreter::Exit::Unimplemented {
-            mnemonic: &"vpkd3d128 pack size other than the type's",
-            word,
-        });
-    }
     let mut value = lanes::words(core.state.vr[d]);
-    let start = 4 - len;
-    for (index, &packed_word) in packed[..len].iter().enumerate() {
+    let start = 4 - words_written;
+    let slice = &packed[2 - words_written..];
+    for (index, &packed_word) in slice.iter().enumerate() {
         value[(start + index + 4 - shift as usize) % 4] = packed_word;
     }
     core.finish_vector(d, lanes::from_words(value), Context::default())

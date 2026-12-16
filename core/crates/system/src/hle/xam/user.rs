@@ -362,3 +362,27 @@ pub fn xam_get_execution_id(call: &mut Call) -> Result<Outcome, Failure> {
     call.memory.write_u32(out, call.kernel.execution_id)?;
     Ok(Outcome::Return(0))
 }
+
+/// XAGEGROUP_ADULT (XDK): adult local profile with no parental age restriction
+const XAGEGROUP_ADULT: u32 = 2;
+
+/// XamUserGetAgeGroup(user index, DWORD* age_group_out, XOVERLAPPED*) (Shadow of Mordor
+/// 823427D4 overlapped, 82B50368 synchronous): local profiles report adult age group.
+pub fn xam_user_get_age_group(call: &mut Call) -> Result<Outcome, Failure> {
+    let (user, out, overlapped) = (
+        call.argument_u32(0),
+        call.argument_u32(1),
+        call.argument_u32(2),
+    );
+    if call.kernel.profiles.user(user).is_none() {
+        return Ok(Outcome::Return(ERROR_NOT_LOGGED_ON));
+    }
+    if out != 0 {
+        call.memory.write_u32(out, XAGEGROUP_ADULT)?;
+    }
+    if overlapped != 0 {
+        complete_overlapped(call, overlapped, ERROR_SUCCESS as u32, 0)?;
+        return Ok(Outcome::Return(ERROR_IO_PENDING));
+    }
+    Ok(Outcome::Return(ERROR_SUCCESS))
+}

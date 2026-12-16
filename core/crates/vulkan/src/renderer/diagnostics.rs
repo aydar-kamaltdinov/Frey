@@ -39,12 +39,18 @@ impl VulkanRenderer {
         };
         let position_cull = {
             let [early, late] = self.position_culled;
-            let [clears, pass, height, query, depth_alias, color_encoding] =
-                self.position_early_blocked;
+            let blocked = self.position_early_blocked;
             format!(
-                "position culling: {} draws, {} guest indices skipped (early: {} draws, late: {} draws; early skip blocked by clears {}, pass {}, height {}, query {}, depth alias {}, color encoding {})\n",
-                early[0] + late[0], early[1] + late[1], early[0], late[0], clears, pass, height,
-                query, depth_alias, color_encoding
+                "position culling: {} draws, {} guest indices skipped (early: {} draws, late: {} draws; early skip blocked by clears {}, pass {}, height {}, query {}, color encoding {})\n",
+                early[0] + late[0],
+                early[1] + late[1],
+                early[0],
+                late[0],
+                blocked.clears,
+                blocked.pass,
+                blocked.height,
+                blocked.query,
+                blocked.color_encoding
             )
         };
         stages + &position_cull + &format!(

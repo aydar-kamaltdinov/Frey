@@ -294,8 +294,50 @@ impl Alu {
     pub fn predicate_select(self) -> u32 {
         self.0.bits(32 + 27, 2)
     }
+    /// Addressing mode for relative constant operands (bit 61): `true` selects `a0` (`MOVA*`),
+    /// `false` selects the loop counter `aL` (`LOOP_START`).
     pub fn relative_address(self) -> bool {
         self.0.bit(32 + 29)
+    }
+    /// Bit 63 (`const_0_rel_abs`): first constant operand is indexed by `a0` or `aL`.
+    pub fn const_0_relative(self) -> bool {
+        self.0.bit(32 + 31)
+    }
+    /// Bit 62 (`const_1_rel_abs`): second constant operand is indexed by `a0` or `aL`.
+    pub fn const_1_relative(self) -> bool {
+        self.0.bit(32 + 30)
+    }
+    /// Whether either constant operand uses relative addressing (`a0` or `aL`).
+    pub fn has_relative_constant(self) -> bool {
+        self.const_0_relative() || self.const_1_relative()
+    }
+    /// Whether constant operand `number` (1..=3) is indexed by `a0` or `aL`. There are two bits,
+    /// for the first two constant operands in order. A third one shares the bit of the earlier
+    /// operand that names the same constant: Shadow of Mordor's skinning multiplies c61[a0] in
+    /// both units at once, and as plain c61 its faces lost a part of the bones' rotations.
+    pub fn constant_relative(self, number: u32) -> bool {
+        let constants = || (1..number).filter(|&earlier| !self.source(earlier).temporary);
+        match constants().count() {
+            0 => self.const_0_relative(),
+            1 => self.const_1_relative(),
+            _ => {
+                let index = self.source(number).index;
+                constants()
+                    .zip([self.const_0_relative(), self.const_1_relative()])
+                    .any(|(earlier, relative)| relative && self.source(earlier).index == index)
+            }
+        }
+    }
+    /// Whether source 3 is a third constant, different from both earlier ones, in an instruction
+    /// with a relative constant: no bit says how it is addressed
+    pub fn third_constant_unaddressed(self) -> bool {
+        let third = self.source(3);
+        self.has_relative_constant()
+            && !third.temporary
+            && [1, 2].into_iter().all(|number| {
+                let earlier = self.source(number);
+                !earlier.temporary && earlier.index != third.index
+            })
     }
     pub fn vector_opcode(self) -> u32 {
         self.0.bits(64 + 24, 5)
@@ -459,6 +501,13 @@ pub struct Fetch(pub Slot);
 
 pub const FETCH_VERTEX: u32 = 0;
 pub const FETCH_TEXTURE: u32 = 1;
+/// TEX_GET_COMP_TEX_LOD (`instr_fetch_opc_t`): X = the LOD computed for the pixels in the
+/// quad (AMD R600 ISA, TEX_DWORD0 TEX_INST_GET_COMP_TEX_LOD)
+pub const FETCH_GET_COMPUTED_LOD: u32 = 17;
+/// TEX_SET_GRADIENTS_H, _V (`instr_fetch_opc_t`): "XYZ set horizontal (vertical) gradients"
+/// (AMD R600 ISA, TEX_INST_SET_GRADIENTS_H/V), used by fetches with USE_REG_GRADIENTS
+pub const FETCH_SET_GRADIENTS_HORIZONTAL: u32 = 25;
+pub const FETCH_SET_GRADIENTS_VERTICAL: u32 = 26;
 
 impl Fetch {
     pub fn opcode(self) -> u32 {
@@ -619,5 +668,29 @@ mod tests {
             ..source
         };
         assert_eq!(broadcast.channels(), [0, 0, 0, 0]);
+    }
+
+    /// Shadow of Mordor, vs 87fc8a2e slot 1d: MULv r3.x__w = c61[a0], c61[a0] with
+    /// MULs r11.__z_ = c61[a0]: three constant operands and two relative bits
+    #[test]
+    fn a_third_constant_shares_the_relative_bit_of_the_same_constant() {
+        let alu = |words: [u32; 3]| {
+            Alu(Slot(
+                u128::from(words[0]) | u128::from(words[1]) << 32 | u128::from(words[2]) << 64,
+            ))
+        };
+        let same = alu([0x0849_0b03, 0xE0C5_186C, 0x013D_3D3D]);
+        assert_eq!([1, 2, 3].map(|n| same.constant_relative(n)), [true; 3]);
+        assert!(!same.third_constant_unaddressed());
+
+        // Only the second operand relative; the third names the first, plain one
+        let first = alu([0x0849_0b03, 0x60C5_186C, 0x013D_3E3D]);
+        assert_eq!(
+            [1, 2, 3].map(|n| first.constant_relative(n)),
+            [false, true, false]
+        );
+        let other = alu([0x0849_0b03, 0xE0C5_186C, 0x013D_3D3E]);
+        assert!(!other.constant_relative(3));
+        assert!(other.third_constant_unaddressed());
     }
 }

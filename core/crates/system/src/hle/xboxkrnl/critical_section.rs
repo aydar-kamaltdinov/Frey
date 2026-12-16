@@ -21,19 +21,22 @@
 //! threads wait; a guest trampoline loops "enter or wait" until it holds the section. Retrying every quantum instead (before) spent
 //! Fable II's loading on 93 million failed enters a minute.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use frey_cpu::memory::{Memory, MemoryFault};
 
 use super::super::{Call, Failure, Outcome};
 use crate::kernel::objects;
 use crate::kernel::scheduler::{Wait, WaitKind};
+use crate::kernel::Kernel;
 use crate::memory::GuestMemory;
 
 const HEADER_SIZE: u32 = 0x10;
 const SPIN_COUNT: u32 = 0x02;
-const LOCK_COUNT: u32 = 0x10;
-const RECURSION_COUNT: u32 = 0x14;
-const OWNING_THREAD: u32 = 0x18;
-const FREE: u32 = u32::MAX;
+pub(super) const LOCK_COUNT: u32 = 0x10;
+pub(super) const RECURSION_COUNT: u32 = 0x14;
+pub(super) const OWNING_THREAD: u32 = 0x18;
+pub(super) const FREE: u32 = u32::MAX;
 /// DISPATCHER_HEADER type of a synchronization event (NT KOBJECTS)
 const SYNCHRONIZATION_EVENT: u8 = 1;
 
@@ -102,6 +105,47 @@ fn take_ownership(memory: &mut GuestMemory, section: u32, thread: u32) -> Result
     memory.write_u32(section + OWNING_THREAD, thread)
 }
 
+/// Direct big-endian atomic view of `LockCount`, `RecursionCount`, and `OwningThread` when the
+/// critical section lies inside one unflagged physical RAM page.
+struct DirectSection<'a> {
+    lock_count: &'a AtomicU32,
+    recursion_count: &'a AtomicU32,
+    owning_thread: &'a AtomicU32,
+}
+
+impl<'a> DirectSection<'a> {
+    #[inline(always)]
+    fn from_memory(memory: &'a GuestMemory, section: u32) -> Option<Self> {
+        let words = memory.direct_ram_words(section + LOCK_COUNT, 3)?;
+        Some(Self {
+            lock_count: &words[0],
+            recursion_count: &words[1],
+            owning_thread: &words[2],
+        })
+    }
+
+    #[inline(always)]
+    fn add_lock_count(&self, delta: u32) {
+        loop {
+            let count_be = self.lock_count.load(Ordering::Relaxed);
+            let next_be = u32::from_be(count_be).wrapping_add(delta).to_be();
+            if self
+                .lock_count
+                .compare_exchange_weak(count_be, next_be, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn take_ownership(&self, thread_be: u32) {
+        self.recursion_count.store(1u32.to_be(), Ordering::Relaxed);
+        self.owning_thread.store(thread_be, Ordering::Release);
+    }
+}
+
 /// Takes the section for `thread`; false when it is held for another thread or handed to a
 /// waiter. Safe beside other workers: the lock count decides, and only the owner sees its own
 /// id in the owner field.
@@ -110,6 +154,26 @@ pub fn try_enter_section(
     section: u32,
     thread: u32,
 ) -> Result<bool, MemoryFault> {
+    if let Some(direct) = DirectSection::from_memory(memory, section) {
+        let thread_be = thread.to_be();
+        if direct.owning_thread.load(Ordering::Relaxed) == thread_be {
+            direct.add_lock_count(1);
+            let recursion = u32::from_be(direct.recursion_count.load(Ordering::Relaxed));
+            direct
+                .recursion_count
+                .store(recursion.wrapping_add(1).to_be(), Ordering::Relaxed);
+            return Ok(true);
+        }
+        if direct
+            .lock_count
+            .compare_exchange(FREE, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(false);
+        }
+        direct.take_ownership(thread_be);
+        return Ok(true);
+    }
     if memory.read_u32(section + OWNING_THREAD)? == thread {
         add_lock_count(memory, section, 1)?;
         let recursion = memory.read_u32(section + RECURSION_COUNT)?;
@@ -130,6 +194,35 @@ pub fn leave_section_uncontended(
     memory: &mut GuestMemory,
     section: u32,
 ) -> Result<bool, MemoryFault> {
+    if let Some(direct) = DirectSection::from_memory(memory, section) {
+        let recursion = u32::from_be(direct.recursion_count.load(Ordering::Relaxed));
+        if recursion > 1 {
+            direct
+                .recursion_count
+                .store((recursion - 1).to_be(), Ordering::Relaxed);
+            direct.add_lock_count(FREE);
+            return Ok(true);
+        }
+        let count_be = direct.lock_count.load(Ordering::Acquire);
+        if count_be == FREE {
+            return Ok(true);
+        }
+        if count_be != 0 {
+            return Ok(false);
+        }
+        let owner_be = direct.owning_thread.load(Ordering::Relaxed);
+        direct.recursion_count.store(0, Ordering::Relaxed);
+        direct.owning_thread.store(0, Ordering::Relaxed);
+        if direct
+            .lock_count
+            .compare_exchange(0, FREE, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return Ok(true);
+        }
+        direct.take_ownership(owner_be);
+        return Ok(false);
+    }
     let recursion = memory.read_u32(section + RECURSION_COUNT)?;
     if recursion > 1 {
         memory.write_u32(section + RECURSION_COUNT, recursion - 1)?;
@@ -173,19 +266,11 @@ pub fn rtl_enter_critical_section(call: &mut Call) -> Result<Outcome, Failure> {
                 )
             });
         if call.kernel.critical_section_stub == 0 {
-            let stub = call
-                .data
-                .allocate_code(call.memory, 4 * ENTER_STUB.len() as u32)?;
-            for (index, word) in ENTER_STUB.iter().enumerate() {
-                call.memory.write_u32(stub + 4 * index as u32, *word)?;
-            }
+            let stub = super::sync::guest_stub(call, &ENTER_STUB, "critical section")?;
             call.kernel
                 .internal_calls
                 .insert(stub + 4 * ENTER_STUB_SC, enter_or_wait);
             call.kernel.critical_section_stub = stub;
-            call.kernel
-                .log
-                .push(format!("critical section trampoline at {stub:08X}"));
         }
         return Ok(Outcome::TailCall {
             target: call.kernel.critical_section_stub,
@@ -272,6 +357,42 @@ pub fn rtl_leave_critical_section(call: &mut Call) -> Result<Outcome, Failure> {
     call.memory.write_u32(section + OWNING_THREAD, 0)?;
     objects::set_signal_state(call.memory, section, 1)?;
     Ok(Outcome::Yield(0))
+}
+
+/// The sections threads wait for, with their words (header, lock count, recursion, owner):
+/// tells a deadlock (an owner that waits too) from a lost wake or a section written over
+pub(crate) fn waits_report(memory: &mut GuestMemory, kernel: &Kernel) -> Vec<String> {
+    const WORDS: u32 = (OWNING_THREAD + 4) / 4;
+    let thread_name = |kthread: u32| {
+        let threads = &kernel.scheduler.threads;
+        match threads
+            .iter()
+            .find(|thread| thread.block.kthread == kthread)
+        {
+            Some(thread) => format!("thread {}", thread.block.id),
+            None => format!("no thread ({kthread:08X})"),
+        }
+    };
+    let mut sections: Vec<_> = kernel.section_waiters.iter().collect();
+    sections.sort_by_key(|(&section, _)| section);
+    let mut lines = Vec::new();
+    for (&section, waiters) in sections {
+        let waiters: Vec<String> = waiters.iter().map(|&waiter| thread_name(waiter)).collect();
+        let words: Vec<String> = (0..WORDS)
+            .map(|word| match memory.read_u32(section + 4 * word) {
+                Ok(value) => format!("{value:08X}"),
+                Err(_) => "unmapped".into(),
+            })
+            .collect();
+        let owner = memory.read_u32(section + OWNING_THREAD).unwrap_or(0);
+        lines.push(format!(
+            "critical section {section:08X}: {} waiting, owner {}, words {}",
+            waiters.join(", "),
+            thread_name(owner),
+            words.join(" ")
+        ));
+    }
+    lines
 }
 
 #[cfg(test)]

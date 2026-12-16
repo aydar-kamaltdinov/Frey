@@ -115,6 +115,8 @@ class MainActivity : ComponentActivity() {
         NativeCore.setDlcPaths(game.dlc.mapNotNull { dumpPath(it.uri) }.joinToString("\n"))
         // The language chosen for the game in its menu (0: the default, English)
         NativeCore.setGameLanguage(dev.frey.emu.settings.GameLanguages.chosen(this, game.titleId))
+        // The enhancements switched on in the settings
+        dev.frey.emu.settings.Enhancements.send(this)
         return path
     }
 }

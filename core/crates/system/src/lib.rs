@@ -10,6 +10,7 @@
 
 pub mod address_map;
 pub mod device_heat;
+pub mod enhancements;
 pub mod gpu_thread;
 pub mod hle;
 pub mod host_priority;

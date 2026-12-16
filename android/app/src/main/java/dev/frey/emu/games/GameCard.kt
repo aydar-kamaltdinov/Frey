@@ -90,7 +90,7 @@ fun GameCard(game: Game, onClick: () -> Unit, onLongClick: () -> Unit) {
             )
             Spacer(Modifier.height(4.dp))
             Text(
-                game.titleId,
+                if (game.discs > 1) "${game.titleId} · Disc ${game.disc}/${game.discs}" else game.titleId,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 style = MaterialTheme.typography.labelSmall,
             )

@@ -117,6 +117,19 @@ impl PipelineCache {
                 )
             }
         };
+        // Measuring (env FREY_PIPELINE_CACHE=none): no cache object, to see what sharing one
+        // cache between the pipeline threads costs (simpleperf 12-14: a third of their time in
+        // a lock's atomics)
+        if std::env::var("FREY_PIPELINE_CACHE").as_deref() == Ok("none") {
+            return Self {
+                cache: vk::PipelineCache::null(),
+                path: None,
+                unsaved: 0,
+                last_save: Instant::now(),
+                loaded_bytes: 0,
+                saving: None,
+            };
+        }
         let (cache, loaded_bytes) = match create(&data) {
             Ok(cache) => (cache, data.len()),
             Err(_) => (create(&[]).unwrap_or(vk::PipelineCache::null()), 0),

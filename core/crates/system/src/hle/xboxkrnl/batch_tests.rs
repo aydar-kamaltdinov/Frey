@@ -291,3 +291,137 @@ fn an_unregistered_audio_client_ends_before_its_next_callback() {
     );
     assert!(matches!(woken, Ok(Outcome::ExitThread(0))));
 }
+
+/// Creating a kernel callback must not invalidate unrelated translations. A title can
+/// unregister and replace audio clients while an old client is still asleep.
+#[test]
+fn audio_clients_share_code_without_invalidating_live_stubs() {
+    use super::xaudio::{
+        end_if_unregistered, x_audio_register_render_driver_client as register,
+        x_audio_unregister_render_driver_client as unregister,
+    };
+    let mut memory = GuestMemory::new();
+    memory.map(MEMORY, 0x1000).unwrap();
+    let mut data = crate::system_data::SystemData::default();
+    let exit = data.allocate_code(&mut memory, 8).unwrap();
+    memory.write_u32(exit, crate::loader::SC).unwrap();
+    memory.watch_code(exit).unwrap();
+    let epoch = memory.code_epoch();
+    let mut call = Call {
+        state: &mut ThreadState::default(),
+        memory: &mut memory,
+        data: &mut data,
+        kernel: &mut Default::default(),
+        image: &Default::default(),
+    };
+    call.state.gpr[3] = MEMORY.into();
+    call.state.gpr[4] = (MEMORY + 8).into();
+    call.memory.write_u32(MEMORY, 0x8200_0000).unwrap();
+    call.memory.write_u32(MEMORY + 4, 17).unwrap();
+    assert_eq!(returned(register(&mut call)), 0);
+    assert_eq!(call.memory.code_epoch(), epoch);
+    let old = &call.kernel.scheduler.threads[0].state;
+    let (stub, client) = (old.pc, old.gpr[31]);
+    call.memory.watch_code(stub).unwrap();
+    let driver = call.memory.read_u32(MEMORY + 8).unwrap();
+    call.memory.write_u32(MEMORY + 4, 29).unwrap();
+    assert_eq!(returned(register(&mut call)), 0);
+    let new = &call.kernel.scheduler.threads[1].state;
+    let other = new.gpr[31];
+    assert_eq!(new.pc, stub);
+    assert_eq!(call.memory.code_epoch(), epoch);
+    assert_ne!(client, other);
+    assert_eq!(call.memory.read_u32(client as u32 + 4).unwrap(), 17);
+    assert_eq!(call.memory.read_u32(other as u32 + 4).unwrap(), 29);
+    call.state.gpr[3] = driver.into();
+    assert_eq!(returned(unregister(&mut call)), 0);
+    call.state.gpr[31] = client;
+    assert!(matches!(
+        end_if_unregistered(&mut call),
+        Ok(Outcome::ExitThread(0))
+    ));
+    call.state.gpr[31] = other;
+    assert!(matches!(
+        end_if_unregistered(&mut call),
+        Ok(Outcome::Return(_))
+    ));
+    // A real edit of executable bytes must still invalidate the translations.
+    call.memory.write_u32(exit, crate::loader::BLR).unwrap();
+    assert_ne!(call.memory.code_epoch(), epoch);
+}
+
+#[test]
+fn graphics_interrupt_registration_reuses_watched_code() {
+    use super::video::vd_set_graphics_interrupt_callback as register;
+    let mut call = Call {
+        state: &mut ThreadState::default(),
+        memory: &mut GuestMemory::new(),
+        data: &mut Default::default(),
+        kernel: &mut Default::default(),
+        image: &Default::default(),
+    };
+    call.memory.map(MEMORY, 0x1000).unwrap();
+    call.state.gpr[13] = MEMORY.into();
+    call.state.gpr[3] = 0x8200_0000;
+    assert_eq!(returned(register(&mut call)), 0);
+    let stub = call.kernel.scheduler.threads[0].state.pc;
+    call.memory.watch_code(stub).unwrap();
+    let epoch = call.memory.code_epoch();
+    for callback in [0, 0x8200_0100] {
+        call.state.gpr[3] = callback;
+        assert_eq!(returned(register(&mut call)), 0);
+    }
+    assert_eq!(call.memory.code_epoch(), epoch);
+    assert_eq!(call.kernel.scheduler.threads.last().unwrap().state.pc, stub);
+    assert_eq!(
+        call.kernel.graphics.interrupt_callback,
+        Some((0x8200_0100, 0))
+    );
+}
+
+/// DOOM 3 BFG: the title's main thread (priority 1) spins on the processor that takes the
+/// graphics interrupts until the GPU goes on, which needs the interrupt callback to run
+#[test]
+fn the_graphics_interrupt_thread_outranks_a_spinning_title_thread() {
+    use super::video::vd_set_graphics_interrupt_callback as register;
+    const WORKERS: usize = 6;
+    let mut call = Call {
+        state: &mut ThreadState::default(),
+        memory: &mut GuestMemory::new(),
+        data: &mut Default::default(),
+        kernel: &mut Default::default(),
+        image: &Default::default(),
+    };
+    call.memory.map(MEMORY, 0x1000).unwrap();
+    call.state.gpr[13] = MEMORY.into();
+    call.state.gpr[3] = 0x8200_0000;
+    assert_eq!(returned(register(&mut call)), 0);
+    let interrupt = call.kernel.scheduler.threads.len() - 1;
+    let title = crate::system::create_thread(
+        call.memory,
+        call.data,
+        call.kernel,
+        0x4000,
+        MEMORY,
+        &[],
+        false,
+    )
+    .unwrap();
+    let scheduler = &mut call.kernel.scheduler;
+    scheduler.threads[title].affinity = scheduler.threads[interrupt].affinity;
+    // As high as an audio client's thread: an interrupt still goes first
+    for priority in [1, 31] {
+        scheduler.threads[title].priority = priority;
+        for mut cursor in 0..scheduler.threads.len() {
+            assert_eq!(
+                scheduler.next_runnable_for(0, 0, WORKERS, &mut cursor),
+                Some(interrupt)
+            );
+        }
+        // Running, the title's thread is put out for it
+        scheduler.threads[title].running = true;
+        assert!(scheduler.outranked(title, WORKERS));
+        assert_eq!(scheduler.worker_masks::<WORKERS>(0).1, 1);
+        scheduler.threads[title].running = false;
+    }
+}

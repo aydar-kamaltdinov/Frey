@@ -15,8 +15,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 /// 100 ns intervals between 1601-01-01 and 1970-01-01
 const FILETIME_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
 const FILETIME_TICKS_PER_SECOND: u64 = 10_000_000;
-/// Xenon time base frequency (assumption: 49.875 MHz, to confirm by measuring a title's timing)
-pub const TIME_BASE_FREQUENCY: u64 = 49_875_000;
+/// Xenon time base frequency (49.875 MHz)
+pub const TIME_BASE_FREQUENCY: u64 = frey_cpu::state::GUEST_TIME_BASE_HZ;
 /// How long the console has been on when the title starts: the clocks that count from power-on
 /// (KeTimeStampBundle's InterruptTime and TickCount, the time base) start here, not at zero.
 /// On the console a title never starts right after power-on: the system and the dashboard
@@ -24,6 +24,8 @@ pub const TIME_BASE_FREQUENCY: u64 = 49_875_000;
 /// "the intro is still playing" and asked for a movie player it had not made yet. The value is
 /// an assumption (no document gives one); any value of several seconds or more reads the same.
 const UPTIME_BEFORE_TITLE_NANOS: u64 = 60_000_000_000;
+const INITIAL_TIME_BASE: u64 =
+    (UPTIME_BEFORE_TITLE_NANOS as u128 * TIME_BASE_FREQUENCY as u128 / 1_000_000_000) as u64;
 
 /// Lock-free read-only handle to the emulated system clock (for `FastCall::QuerySystemTime`).
 #[derive(Clone)]
@@ -50,6 +52,8 @@ impl ClockView {
 
 pub struct Clock {
     started: Instant,
+    /// Live guest Time Base anchor (`INITIAL_TIME_BASE` + host counter origin).
+    time_base: frey_cpu::state::TimeBase,
     /// FILETIME when `started` was taken
     start_filetime: u64,
     /// Nanoseconds since `started` at the last refresh (shared lock-free with `ClockView`)
@@ -65,6 +69,7 @@ impl Default for Clock {
             + since_unix.subsec_nanos() as u64 / 100;
         Self {
             started: Instant::now(),
+            time_base: frey_cpu::state::TimeBase::live_now(INITIAL_TIME_BASE),
             start_filetime: FILETIME_UNIX_EPOCH + ticks,
             elapsed: Arc::new(AtomicU64::new(0)),
         }
@@ -105,9 +110,15 @@ impl Clock {
         self.since_power_on() / 100
     }
 
-    /// The time base (mftb), counting since power-on
+    /// Live `TimeBase` anchor for guest `ThreadState`.
+    #[inline]
+    pub fn time_base_anchor(&self) -> frey_cpu::state::TimeBase {
+        self.time_base
+    }
+
+    /// The live 49.875 MHz time base (`mftb`), counting continuously since power-on.
     pub fn time_base(&self) -> u64 {
-        (self.since_power_on() as u128 * TIME_BASE_FREQUENCY as u128 / 1_000_000_000) as u64
+        self.time_base.current()
     }
 }
 
@@ -120,7 +131,7 @@ mod tests {
         let clock = Clock::default();
         assert_eq!(clock.elapsed_nanos(), 0);
         assert_eq!(clock.interrupt_time(), UPTIME_BEFORE_TITLE_NANOS / 100);
-        assert!(clock.time_base() > 0);
+        assert!(clock.time_base() >= INITIAL_TIME_BASE);
     }
 
     #[test]

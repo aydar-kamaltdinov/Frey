@@ -185,10 +185,121 @@ impl Layout {
         inside.then_some((x, y))
     }
 
+    /// Where `inner`, a rectangle `width` elements wide of the same pitch and element size
+    /// starting a whole number of tiles into this surface, lies in it: (x, y). For elements
+    /// of 4 bytes and more the tiles lie one after another, row of tiles by row of tiles, each
+    /// tile's elements in the same places (`frey_gpu::tiling::tiled_offset`; checked by a test
+    /// below), so a resolve to the address of tile (tx, ty) with the surface's pitch writes
+    /// the surface's own elements from (32 tx, 32 ty) on, as long as it stays left of the
+    /// surface's right edge. Far Cry 3 fills a 1024×1024 map so, a 64×64 cell at a time.
+    /// Only for a surface known as one texture (`texture_parts`): elsewhere such an address
+    /// is memory reused (`place`).
+    pub fn place_tiles(&self, inner: &Layout, width: u32) -> Option<(u32, u32)> {
+        if inner.base < self.base
+            || inner.pitch != self.pitch
+            || inner.texel_bytes != self.texel_bytes
+            || self.texel_bytes < ROW_BLOCK_MIN_BYTES
+        {
+            return None;
+        }
+        let tile_bytes = TILE * TILE * self.texel_bytes;
+        let offset = inner.base - self.base;
+        if !offset.is_multiple_of(tile_bytes) {
+            return None;
+        }
+        let tiles_across = self.pitch.next_multiple_of(TILE) / TILE;
+        let tile = offset / tile_bytes;
+        let (x, y) = (tile % tiles_across * TILE, tile / tiles_across * TILE);
+        let inside = x + width <= self.pitch && y + inner.height <= self.height;
+        inside.then_some((x, y))
+    }
+
     /// Bytes of one tile's column of a block of rows: TILE elements by `block_rows`
     fn tile_bytes(&self) -> u32 {
         TILE * self.block_rows() * self.texel_bytes
     }
+}
+
+/// Existing live resolve output eligible to absorb a resolve as a band or tile cell.
+#[derive(Clone, Copy)]
+pub(crate) struct BandCandidate {
+    pub memory: Layout,
+    pub version: u64,
+    pub whole_texture: bool,
+    pub full_extent: bool,
+}
+
+impl BandCandidate {
+    /// Before the first texture fetch, a grid update must cover whole tiles
+    /// and declare exactly the rows left in the full destination.
+    fn place_cell(&self, cell: &Layout, width: u32, rows_left: u32) -> Option<(u32, u32)> {
+        if self.whole_texture {
+            return self.memory.place_tiles(cell, width);
+        }
+        if !self.full_extent
+            || cell.base <= self.memory.base
+            || width >= self.memory.pitch
+            || !width.is_multiple_of(TILE)
+            || !cell.height.is_multiple_of(TILE)
+        {
+            return None;
+        }
+        self.memory
+            .place_tiles(cell, width)
+            .filter(|&(_, y)| y + rows_left == self.memory.height)
+    }
+}
+
+/// Pick the newest candidate whose memory contains `written` (`copy_end_x` wide, declared
+/// destination height `dest_height`, `PA_SC_WINDOW_OFFSET` `window`) as a band (`Layout::place`)
+/// or, when `allow_whole_texture`, as a tile cell (`Layout::place_tiles`).
+///
+/// For a band (`Layout::place`), either the declared destination height fits inside the
+/// candidate's remaining rows (`y + dest_height <= candidate.height`), or the title kept the
+/// parent surface's full height (`dest_height == candidate.height`, as D3D `EndTiling` does in
+/// Beyond Good & Evil HD's three 1280×720 bands) with `PA_SC_WINDOW_OFFSET == (-x, -y)`.
+/// A standalone surface starting part-way through an older surface of the same height with
+/// `window == (0, 0)` (e.g. Far Cry 3's 640×352 targets 160 rows inside an older 640×352 output)
+/// satisfies neither and stays its own output.
+/// Candidates no newer than `exact_version` (an active output of the exact format and size at
+/// `written.base`) are also excluded.
+pub(crate) fn find_band(
+    candidates: impl IntoIterator<Item = BandCandidate> + Clone,
+    written: &Layout,
+    copy_end_x: u32,
+    dest_height: u32,
+    window: (i32, i32),
+    exact_version: Option<u64>,
+    allow_whole_texture: bool,
+) -> Option<(u32, u32, u32)> {
+    let newer = |c: &BandCandidate| exact_version.is_none_or(|v| c.version > v);
+    let place = candidates
+        .clone()
+        .into_iter()
+        .filter(newer)
+        .filter_map(|c| {
+            c.memory
+                .place(written, copy_end_x)
+                .filter(|&(x, y)| {
+                    y + dest_height <= c.memory.height
+                        || (dest_height == c.memory.height && window == (-(x as i32), -(y as i32)))
+                })
+                .map(|(x, y)| (c.version, c.memory.base, x, y))
+        })
+        .max_by_key(|&(version, ..)| version)
+        .map(|(_, base, x, y)| (base, x, y));
+    if place.is_some() || !allow_whole_texture {
+        return place;
+    }
+    candidates
+        .into_iter()
+        .filter(newer)
+        .filter_map(|c| {
+            c.place_cell(written, copy_end_x, dest_height)
+                .map(|(x, y)| (c.version, c.memory.base, x, y))
+        })
+        .max_by_key(|&(version, ..)| version)
+        .map(|(_, base, x, y)| (base, x, y))
 }
 
 /// Ranges `start..end` of a row line, kept sorted and disjoint
@@ -235,7 +346,11 @@ impl Ranges {
     }
 
     pub fn intersects(&self, (start, end): (u32, u32)) -> bool {
-        self.0.iter().any(|&(s, e)| s < end && start < e)
+        if start >= end {
+            return false;
+        }
+        let at = self.0.partition_point(|&(_, e)| e <= start);
+        self.0.get(at).is_some_and(|&(s, _)| s < end)
     }
 
     /// From `at`, outside these ranges: where the next range starts (`u32::MAX`: none); inside
@@ -255,6 +370,19 @@ impl Ranges {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.0.iter().copied()
+    }
+
+    /// Whether every point in `start..end` lies inside these (sorted, merged) ranges.
+    pub fn covers(&self, (start, end): (u32, u32)) -> bool {
+        if start >= end {
+            return true;
+        }
+        let at = self.0.partition_point(|&(_, e)| e < end);
+        self.0.get(at).is_some_and(|&(s, _)| s <= start)
     }
 }
 
@@ -513,6 +641,73 @@ mod tests {
         }
     }
 
+    /// Far Cry 3's map: 1024×1024 at 06893000, 64×64 cells resolved to their tiles' addresses
+    /// with the map's pitch and the rows left below them
+    #[test]
+    fn a_resolve_at_whole_tiles_is_a_place_in_a_texture() {
+        let map = layout(0x0689_3000, 1024, 1024);
+        let cell = |base: u32| layout(base, 1024, 64);
+        assert_eq!(map.place_tiles(&cell(0x0689_F000), 64), Some((384, 0)));
+        assert_eq!(map.place_tiles(&cell(0x06B6_7000), 64), Some((640, 704)));
+        assert_eq!(map.place_tiles(&cell(0x06A5_D000), 64), Some((320, 448)));
+        // Not at a whole tile, another pitch, past the right edge or the last row: none
+        assert_eq!(map.place_tiles(&cell(0x0689_F800), 64), None);
+        assert_eq!(map.place_tiles(&layout(0x0689_F000, 512, 64), 64), None);
+        assert_eq!(map.place_tiles(&cell(0x0689_3000 + 31 * 4096), 64), None);
+        assert_eq!(
+            map.place_tiles(&cell(0x0689_3000 + 31 * 32 * 4096), 64),
+            None
+        );
+        // Elements of 2 bytes pair rows of tiles: no such places
+        let narrow = Layout {
+            texel_bytes: 2,
+            ..map
+        };
+        let inner = Layout {
+            texel_bytes: 2,
+            ..cell(0x0689_F000)
+        };
+        assert_eq!(narrow.place_tiles(&inner, 64), None);
+    }
+
+    /// `place_tiles`: every element of a rectangle at whole tiles lies where the surface
+    /// keeps it
+    #[test]
+    fn a_place_at_whole_tiles_keeps_every_element_in_place() {
+        for bytes in [4, 8] {
+            let pitch = 256;
+            let surface = Layout {
+                base: 0,
+                pitch,
+                height: 256,
+                texel_bytes: bytes,
+            };
+            for (tile_x, tile_y) in [(1, 0), (3, 2), (7, 5)] {
+                let (at_x, at_y) = (tile_x * TILE, tile_y * TILE);
+                let base = frey_gpu::tiling::tiled_offset(at_x, at_y, pitch, bytes) * bytes;
+                let inner = Layout {
+                    base,
+                    pitch,
+                    height: 64,
+                    texel_bytes: bytes,
+                };
+                if at_x + 64 > pitch {
+                    assert_eq!(surface.place_tiles(&inner, 64), None);
+                    continue;
+                }
+                assert_eq!(surface.place_tiles(&inner, 64), Some((at_x, at_y)));
+                for y in 0..64 {
+                    for x in 0..64 {
+                        assert_eq!(
+                            frey_gpu::tiling::tiled_offset(x + at_x, y + at_y, pitch, bytes),
+                            base / bytes + frey_gpu::tiling::tiled_offset(x, y, pitch, bytes),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_surface_inside_a_block_of_rows_is_no_place() {
         // "band at (704,32)" in an earlier log: 06665000 starts 55 tiles into 0662E000, but
@@ -604,8 +799,15 @@ mod tests {
         ranges.add((30, 40));
         ranges.add((20, 30));
         assert_eq!(ranges, Ranges(vec![(10, 40)]));
+        assert!(ranges.covers((10, 40)));
+        assert!(ranges.covers((12, 38)));
+        assert!(ranges.covers((20, 20)));
+        assert!(!ranges.covers((9, 40)));
+        assert!(!ranges.covers((10, 41)));
         ranges.remove((15, 25));
         assert_eq!(ranges, Ranges(vec![(10, 15), (25, 40)]));
+        assert!(ranges.covers((10, 15)));
+        assert!(!ranges.covers((10, 40)));
         assert!(ranges.intersects((14, 16)));
         assert!(!ranges.intersects((15, 25)));
         assert_eq!(ranges.clear_until(15), Some(25));
@@ -615,5 +817,159 @@ mod tests {
         assert!(ranges.is_empty());
         assert_eq!(overlap((0, 10), (5, 20)), Some((5, 10)));
         assert_eq!(overlap((0, 10), (10, 20)), None);
+    }
+
+    #[test]
+    fn a_grid_update_keeps_the_pitch_and_remaining_rows_of_its_parent() {
+        let parent = BandCandidate {
+            memory: layout(0x0400_0000, 768, 768),
+            version: 1,
+            whole_texture: false,
+            full_extent: true,
+        };
+        for y in (0..768).step_by(64) {
+            for x in (0..768).step_by(64) {
+                let base = parent.memory.base + 4 * frey_gpu::tiling::tiled_offset_32(x, y, 768);
+                let cell = layout(base, 768, 64);
+                if base == parent.memory.base {
+                    continue;
+                }
+                assert_eq!(parent.place_cell(&cell, 64, 768 - y), Some((x, y)));
+                assert_eq!(parent.place_cell(&cell, 64, 768 - y + 32), None);
+            }
+        }
+    }
+
+    #[test]
+    fn find_band_keeps_partial_resolve_in_live_exact_output() {
+        // Far Cry 3's 052C1000 (640x352) starts 160 rows inside an older 0525D000 (640x352).
+        // After a full resolve to 052C1000 (version 20), a partial resolve (170 rows) to
+        // 052C1000 must stay in 052C1000 instead of being hijacked as a band of 0525D000.
+        let older = BandCandidate {
+            memory: layout(0x0525_D000, 640, 352),
+            version: 10,
+            whole_texture: false,
+            full_extent: false,
+        };
+        let exact = BandCandidate {
+            memory: layout(0x052C_1000, 640, 352),
+            version: 20,
+            whole_texture: false,
+            full_extent: false,
+        };
+        let partial = layout(0x052C_1000, 640, 170);
+        // Even before 052C1000 exists in `resolved` (exact_version = None), its declared
+        // destination height is 352 rows (160 + 352 > 352) with window (0, 0), so it is NOT a
+        // band of 0525D000.
+        assert_eq!(find_band([older], &partial, 640, 352, (0, 0), None, true), None);
+        assert_eq!(
+            find_band([older, exact], &partial, 640, 352, (0, 0), Some(exact.version), true),
+            None
+        );
+
+        // Conversely, a true stacked predicated-tiling band at row 160 either declares the
+        // remaining 192 rows (160 + 192 == 352) or keeps the parent 720-row height with
+        // PA_SC_WINDOW_OFFSET == (0, -y) (Beyond Good & Evil HD's 020CE000 / 0220E000 bands).
+        let tiling_base = BandCandidate {
+            memory: layout(0x0525_D000, 640, 352),
+            version: 30,
+            whole_texture: false,
+            full_extent: false,
+        };
+        assert_eq!(
+            find_band([tiling_base], &partial, 640, 192, (0, 0), Some(5), true),
+            Some((0x0525_D000, 0, 160))
+        );
+
+        let bge_base = BandCandidate {
+            memory: layout(0x01F8_E000, 1280, 720),
+            version: 10,
+            whole_texture: false,
+            full_extent: false,
+        };
+        let bge_middle = layout(0x020C_E000, 1280, 256);
+        let bge_bottom = layout(0x0220_E000, 1280, 208);
+        assert_eq!(
+            find_band([bge_base], &bge_middle, 1280, 720, (0, -256), None, true),
+            Some((0x01F8_E000, 0, 256))
+        );
+        assert_eq!(
+            find_band([bge_base], &bge_bottom, 1280, 720, (0, -512), None, true),
+            Some((0x01F8_E000, 0, 512))
+        );
+
+        // Predicated-tiling side band (050E0000 -> 050C5000 at x=864, y=0, dest_height=720)
+        // and whole-texture cell (068D3000) still match.
+        let scene = BandCandidate {
+            memory: layout(0x050C_5000, 1280, 720),
+            version: 40,
+            whole_texture: false,
+            full_extent: false,
+        };
+        let right_band = layout(0x050C_5000 + 27 * 4096, 1280, 720);
+        assert_eq!(
+            find_band([scene], &right_band, 416, 720, (-864, 0), None, true),
+            Some((0x050C_5000, 864, 0))
+        );
+
+        let whole = BandCandidate {
+            memory: layout(0x068D_3000, 1024, 1024),
+            version: 50,
+            whole_texture: true,
+            full_extent: true,
+        };
+        let cell = layout(0x068D_3000 + (32 * 2 + 4) * 4096, 1024, 64);
+        assert_eq!(
+            find_band([whole], &cell, 64, 960, (0, 0), None, true),
+            Some((0x068D_3000, 128, 64))
+        );
+        // Full resolve to the whole texture itself stays direct (band = None).
+        assert_eq!(
+            find_band([whole], &whole.memory, 1024, 1024, (0, 0), Some(whole.version), true),
+            None
+        );
+    }
+
+    #[test]
+    fn ranges_intersects_matches_half_open_boundaries() {
+        let mut ranges = Ranges::default();
+        assert!(!ranges.intersects((0, 10)));
+        ranges.add((100, 200));
+        ranges.add((300, 400));
+        ranges.add((200, 250)); // merges with 100..200 -> 100..250
+        assert!(!ranges.intersects((0, 0)));
+        assert!(!ranges.intersects((150, 150)));
+        assert!(!ranges.intersects((200, 100)));
+        assert!(!ranges.intersects((0, 100)));
+        assert!(!ranges.intersects((250, 300)));
+        assert!(!ranges.intersects((400, 500)));
+        assert!(ranges.intersects((99, 101)));
+        assert!(ranges.intersects((249, 251)));
+        assert!(ranges.intersects((250, 301)));
+        assert!(ranges.intersects((0, 500)));
+    }
+
+    #[test]
+    fn adopting_a_sub_block_tile_cell_clears_the_entire_stale_block_range() {
+        // Reproduces Far Cry 3's 1024x1024 terrain/ambient map at 068D3000 when a 64x64 cell
+        // at 06B65000 (tile (576, 640), 18 tiles into row-block 20) resolves before whole_texture
+        // adoption: `mark_written` widens the stale range to the covering row blocks, and cell
+        // adoption must clear that widened block range rather than `cell.rows(0, 64)` alone.
+        let whole = layout(0x068D_3000, 1024, 1024);
+        let cell = layout(0x06B6_5000, 1024, 384);
+        assert_eq!(whole.place_tiles(&Layout { height: 64, ..cell }, 64), Some((576, 640)));
+
+        let mut stale = Ranges::default();
+        let cell_rows = cell.rows(0, 64);
+        let marked = stale_after(&cell, cell_rows, cell.write_end(), &whole).expect("overlaps whole");
+        stale.add(marked);
+        assert!(stale.intersects(whole.line()));
+
+        // Drawing the cell into `whole` clears rows 640..704; clearing `stale_after` removes the
+        // remaining block padding (rows 704..736) that `mark_written` marked stale.
+        stale.remove(whole.rows(640, 704));
+        assert!(stale.intersects(whole.line()));
+        stale.remove(marked);
+        assert!(stale.is_empty());
     }
 }

@@ -10,6 +10,7 @@
 //! on and closed from the app's one emulation thread; only `setSurface` comes from the UI
 //! thread, and it touches the display slot alone, never the running system.
 
+mod frame_recording;
 mod log_lines;
 mod record;
 mod session;
@@ -102,6 +103,7 @@ struct Handle {
     display: Arc<Mutex<Option<window::Display>>>,
     presented: Arc<std::sync::atomic::AtomicU64>,
     capture: Arc<std::sync::atomic::AtomicBool>,
+    record: Arc<std::sync::atomic::AtomicU32>,
     controls: Arc<Mutex<frey_system::kernel::input::Controls>>,
     signin: Arc<Mutex<frey_system::kernel::profiles::SigninExchange>>,
 }
@@ -233,6 +235,51 @@ pub extern "system" fn Java_dev_frey_emu_core_NativeCore_setGameLanguage(
         .ok()
         .filter(|&language| language != 0);
     frey_system::kernel::xconfig::set_language(language);
+}
+
+/// The enhancements sessions opened from now on apply: their ids, comma separated (empty:
+/// none; null: each one's default)
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_setEnhancements(
+    mut env: JNIEnv,
+    _class: JClass,
+    ids: JString,
+) {
+    let ids: Option<Vec<String>> = if ids.is_null() {
+        None
+    } else {
+        let text: String = env.get_string(&ids).map(Into::into).unwrap_or_default();
+        Some(
+            text.split(',')
+                .map(|id| id.trim().to_string())
+                .filter(|id| !id.is_empty())
+                .collect(),
+        )
+    };
+    frey_system::enhancements::set_enabled(ids);
+}
+
+/// Every enhancement for the settings: one line each, `id`, name, description and 1/0 (on by
+/// default) separated by tabs
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_enhancements<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass,
+) -> JString<'local> {
+    let lines: Vec<String> = frey_system::enhancements::ENHANCEMENTS
+        .iter()
+        .map(|enhancement| {
+            format!(
+                "{}\t{}\t{}\t{}",
+                enhancement.id,
+                enhancement.name,
+                enhancement.description,
+                u8::from(enhancement.on_by_default)
+            )
+        })
+        .collect();
+    env.new_string(lines.join("\n"))
+        .unwrap_or_else(|_| JString::from(jni::objects::JObject::null()))
 }
 
 /// The languages the game at `path` (dump folder, disc image or package) has, as XC_LANGUAGE
@@ -482,6 +529,7 @@ pub extern "system" fn Java_dev_frey_emu_core_NativeCore_openSession(
             let display = session.display();
             let presented = session.presented();
             let capture = session.capture_flag();
+            let record = session.record_flag();
             let controls = session.controls();
             let signin = session.signin();
             Box::into_raw(Box::new(Handle {
@@ -489,6 +537,7 @@ pub extern "system" fn Java_dev_frey_emu_core_NativeCore_openSession(
                 display,
                 presented,
                 capture,
+                record,
                 controls,
                 signin,
             })) as jlong
@@ -613,6 +662,42 @@ pub extern "system" fn Java_dev_frey_emu_core_NativeCore_captureFrame(
     // SAFETY: as in framesPresented; only the flag is touched
     let capture = unsafe { &(*(session as *const Handle)).capture };
     capture.store(true, std::sync::atomic::Ordering::Relaxed);
+    JNI_TRUE
+}
+
+/// The folder the next sessions write frame recordings into (null: none, the "Record frames"
+/// button records nothing); see `frame_recording`
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_setRecordingFolder(
+    mut env: JNIEnv,
+    _class: JClass,
+    path: JString,
+) {
+    let folder = if path.is_null() {
+        None
+    } else {
+        env.get_string(&path)
+            .ok()
+            .map(|text| std::path::PathBuf::from(String::from(text)))
+    };
+    frame_recording::set_folder(folder);
+}
+
+/// Records the guest memory and GPU registers at the next frame end and the `frames` frames
+/// after it; the log names the file. Any thread.
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_recordFrames(
+    _env: JNIEnv,
+    _class: JClass,
+    session: jlong,
+    frames: jint,
+) -> jboolean {
+    if frames <= 0 {
+        return JNI_FALSE;
+    }
+    // SAFETY: as in framesPresented; only the request is touched
+    let record = unsafe { &(*(session as *const Handle)).record };
+    record.store(frames as u32, std::sync::atomic::Ordering::Relaxed);
     JNI_TRUE
 }
 

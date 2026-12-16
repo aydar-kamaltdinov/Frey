@@ -27,7 +27,9 @@ pub(super) struct Flight {
     fence: vk::Fence,
     pub(super) slot: Slot,
     garbage: Garbage,
-    writebacks: Vec<Writeback>,
+    pub(super) writebacks: Vec<Writeback>,
+    /// A CPU access needs this submission. Speculative copies never set it.
+    pub(super) readback_requested: bool,
     /// The front buffer copied into `slot.present`.
     presenting: Option<Readback>,
     /// The submission's number (`VulkanRenderer::submissions` when it was made)
@@ -185,6 +187,7 @@ impl VulkanRenderer {
             slot: std::mem::replace(&mut self.slot, next),
             garbage: std::mem::take(&mut self.garbage),
             writebacks: std::mem::take(&mut self.writebacks_recorded),
+            readback_requested: false,
             presenting: self.presenting.take(),
             number,
         });
@@ -202,6 +205,8 @@ impl VulkanRenderer {
     /// Counted by caller line (report): each destruction makes slots forget their sets
     #[track_caller]
     pub(super) fn discard_image(&mut self, image: Image) {
+        let views = self.drop_channel_views(image.image);
+        self.garbage.attachment_views.extend(views);
         *self
             .discard_sites
             .entry(std::panic::Location::caller().line())

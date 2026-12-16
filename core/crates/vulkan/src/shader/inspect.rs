@@ -14,21 +14,18 @@ use frey_gpu::shader::disasm::{slots, Stage};
 use frey_gpu::shader::questions;
 use frey_gpu::shader::ucode::*;
 
-use crate::sampler_cache::{SamplerOverride, TextureBinding};
+use crate::sampler_cache::TextureBinding;
 use crate::shader_analysis::{control_flow, ControlConstants, FETCH_GET_WEIGHTS};
 
 use super::{
-    backward_jump_to, constant_runs, format, loop_can_use_spirv, note_once, packed_layout,
-    predicate_branches, scalar_operation_translated, unrolled_size, vector_operation_translated,
-    SkipKnown, Translated, ANISOTROPY_FROM_CONSTANT, COLOR_TARGETS, EXPORT_ADDRESS,
-    EXPORT_DATA_FIRST, EXPORT_DEPTH, EXPORT_POINT_SIZE, EXPORT_POSITION, FETCH_GET_GRADIENTS,
-    FETCH_SET_TEXTURE_LOD, FILTER_FROM_CONSTANT, INTERPOLANTS, MAX_EMITTED_INSTRUCTIONS,
-    MAX_UNROLLED_ITERATIONS, MEMEXPORT_DATA, PATCH_HARDWARE, PATCH_QUAD, PREDICATE_CLEAR,
-    PREDICATE_PUSH_FIRST, PREDICATE_PUSH_LAST, REGISTERS, RELATIVE_FIRST_CONSTANT,
-    RELATIVE_SECOND_CONSTANT, RETAIN_PREVIOUS, SCALAR_NONE, SCALAR_SET_GREATER, SELECT_KEEP,
-    SELECT_ONE, SELECT_ZERO, SKIP_ALL, SPIRV_LOOP_MIN_BODY, SPIRV_LOOP_MIN_ITERATIONS,
-    STAGE_CONSTANTS, TEXTURE_BINDINGS, VERTEX_FETCH_MINI_BIT, VERTEX_SLOTS, VERTEX_TEXTURES,
-    VERTEX_TEXTURE_FIRST,
+    backward_jump_to, constant_runs, format, loop_can_use_spirv, note_once, predicate_branches,
+    scalar_operation_translated, unrolled_size, vector_operation_translated, SkipKnown,
+    TextureQuery, Translated, COLOR_TARGETS, EXPORT_ADDRESS, EXPORT_DATA_FIRST, EXPORT_DEPTH,
+    EXPORT_POINT_SIZE, EXPORT_POSITION, FETCH_GET_GRADIENTS, FETCH_SET_TEXTURE_LOD, INTERPOLANTS,
+    MAX_EMITTED_INSTRUCTIONS, MAX_UNROLLED_ITERATIONS, MEMEXPORT_DATA, PATCH_HARDWARE, PATCH_QUAD,
+    PREDICATE_CLEAR, PREDICATE_PUSH_FIRST, PREDICATE_PUSH_LAST, REGISTERS, RETAIN_PREVIOUS,
+    SCALAR_NONE, SCALAR_SET_GREATER, SELECT_KEEP, SELECT_ONE, SELECT_ZERO, SKIP_ALL,
+    SPIRV_LOOP_MIN_BODY, SPIRV_LOOP_MIN_ITERATIONS, STAGE_CONSTANTS, VERTEX_SLOTS,
 };
 
 pub(crate) fn inspect_interface(
@@ -444,21 +441,10 @@ impl Inspector {
         }
     }
 
-    fn source_is_relative(&self, alu: Alu, number: u32) -> bool {
-        alu.relative_address() && {
-            let earlier = (1..number).filter(|&n| !alu.source(n).temporary).count();
-            match earlier {
-                0 => alu.0.bit(RELATIVE_FIRST_CONSTANT),
-                1 => alu.0.bit(RELATIVE_SECOND_CONSTANT),
-                _ => false,
-            }
-        }
-    }
-
     fn touch_source(&mut self, alu: Alu, number: u32) {
         let source = alu.source(number);
         if !source.temporary {
-            let relative = self.source_is_relative(alu, number);
+            let relative = alu.constant_relative(number);
             self.record_constant(source.index, relative);
         }
     }
@@ -653,8 +639,10 @@ impl Inspector {
                 self.validate_fetch_dest(fetch)
             }
             FETCH_VERTEX => self.inspect_vertex_fetch(fetch),
-            FETCH_TEXTURE => self.inspect_texture_fetch(fetch, false),
-            FETCH_GET_WEIGHTS => self.inspect_texture_fetch(fetch, true),
+            FETCH_SET_GRADIENTS_HORIZONTAL | FETCH_SET_GRADIENTS_VERTICAL => Ok(()),
+            FETCH_TEXTURE => self.inspect_texture_fetch(fetch, TextureQuery::Texels),
+            FETCH_GET_WEIGHTS => self.inspect_texture_fetch(fetch, TextureQuery::Weights),
+            FETCH_GET_COMPUTED_LOD => self.inspect_texture_fetch(fetch, TextureQuery::ComputedLod),
             other => Err(format!("fetch opcode {other}")),
         }
     }
@@ -672,12 +660,7 @@ impl Inspector {
         if fetch.vertex_exponent_adjust() != 0 {
             return Err("vertex fetch exponent adjust".into());
         }
-        let mini = fetch.0.bit(VERTEX_FETCH_MINI_BIT);
-        let (constant, stride) = match (mini, self.last_fetch) {
-            (true, Some(previous)) => previous,
-            _ => (fetch.vertex_constant(), fetch.vertex_stride()),
-        };
-        self.last_fetch = Some((constant, stride));
+        let (constant, stride) = super::vertex_binding(fetch, &mut self.last_fetch);
         let slot = match self.vertex_slots.iter().position(|&c| c == constant) {
             Some(slot) => slot,
             None if self.vertex_slots.len() < VERTEX_SLOTS => {
@@ -689,18 +672,7 @@ impl Inspector {
             }
             None => return Err("too many vertex buffers".into()),
         };
-        let format_words = match fetch.vertex_format() {
-            format::K_32_FLOAT => 1,
-            format::K_32_32_FLOAT => 2,
-            format::K_32_32_32_FLOAT => 3,
-            format::K_32_32_32_32_FLOAT => 4,
-            other => {
-                let Some((fields, _)) = packed_layout(other) else {
-                    return Err(format!("vertex format {other}"));
-                };
-                fields.iter().map(|f| f.0 + 1).max().unwrap_or(1)
-            }
-        };
+        let format_words = super::fetch::vertex_words(fetch.vertex_format())?;
         let computed = fetch.source_register() != 0
             || fetch.vertex_source_swizzle() != 0
             || self.index_written;
@@ -722,64 +694,25 @@ impl Inspector {
         self.validate_fetch_dest(fetch)
     }
 
-    fn inspect_texture_fetch(&mut self, fetch: Fetch, weights: bool) -> Result<(), String> {
-        let notes = &mut self.notes;
-        questions::texture_fetch(fetch, |question| note_once(notes, question));
+    fn inspect_texture_fetch(&mut self, fetch: Fetch, query: TextureQuery) -> Result<(), String> {
         let vertex = self.stage == Stage::Vertex;
-        let constant = fetch.texture_constant();
-        if fetch.texture_register_gradients() {
-            self.note("texture fetch with USE_REG_GRADIENTS: the set gradients ignored");
-        }
-        let [mag, min, mip] = fetch.texture_filters();
-        let exact_sampler = self.sampler_overrides && self.volumes & (1 << constant) == 0;
-        let sampler = if exact_sampler && !weights {
-            SamplerOverride::from_fetch(fetch)
-        } else {
-            SamplerOverride::default()
-        };
-        if !weights {
-            if mag == 2 || min == 2 {
-                self.note("texture fetch with reserved magnification or minification filter");
-            }
-            if !exact_sampler && mip != FILTER_FROM_CONSTANT {
-                self.note("texture fetch MIP filter override ignored (the fetch constant's used)");
-            }
-            let anisotropy = fetch.texture_anisotropy();
-            if anisotropy == 6 || !exact_sampler && anisotropy != ANISOTROPY_FROM_CONSTANT {
-                self.note("texture fetch anisotropy override ignored (the fetch constant's used)");
-            }
-            if fetch.texture_volume_filters() != [FILTER_FROM_CONSTANT; 2] {
-                self.note(
-                    "texture fetch volume filter override ignored (the fetch constant's used)",
-                );
-            }
-        }
-        let texture = TextureBinding { constant, sampler };
-        if vertex && (self.cubes | self.volumes) & (1 << constant) != 0 {
-            return Err("cube or 3D texture fetch in a vertex shader".into());
-        }
-        let unnormalized = fetch.texture_unnormalized();
-        if unnormalized && self.cubes & (1 << constant) != 0 {
-            return Err("unnormalized cube texture coordinates".into());
-        }
-        if !self.samplers.contains(&texture) {
-            let limit = if vertex {
-                VERTEX_TEXTURES
-            } else if self.sampler_overrides {
-                VERTEX_TEXTURE_FIRST
-            } else {
-                TEXTURE_BINDINGS
-            };
-            if self.samplers.len() as u32 >= limit {
+        let plan = super::fetch::texture_plan(
+            fetch,
+            query,
+            vertex,
+            self.volumes,
+            self.cubes,
+            self.sampler_overrides,
+            &mut self.notes,
+        )?;
+        if !self.samplers.contains(&plan.texture) {
+            if self.samplers.len() as u32 >= plan.limit {
                 self.sampler_bindings_full = true;
                 return Err("too many shader texture bindings".into());
             }
-            self.samplers.push(texture);
+            self.samplers.push(plan.texture);
         }
-        if weights {
-            if self.cubes & (1 << constant) != 0 {
-                return Err("bilinear weights of a cube texture".into());
-            }
+        if query != TextureQuery::Texels {
             return self.validate_fetch_dest(fetch);
         }
         if fetch.texture_lod_bias() != 0 {
@@ -804,18 +737,8 @@ impl Inspector {
         }
         let tessellated = self.tessellated();
         let vertex_computed = vec![None; self.vertex_slots.len()];
-        let mut texture_mask = 0;
         let texture_bindings = self.samplers;
-        let textures = texture_bindings
-            .iter()
-            .map(|texture| texture.constant)
-            .filter(|&constant| {
-                let bit = 1 << constant;
-                let first = texture_mask & bit == 0;
-                texture_mask |= bit;
-                first
-            })
-            .collect();
+        let (textures, texture_mask) = super::fetch::texture_usage(&texture_bindings);
         Some(Translated {
             spirv: Vec::new(),
             vertex_slots: self.vertex_slots,
@@ -891,7 +814,7 @@ mod tests {
         };
         assert_interface_matches(&FABLE_DOWNSAMPLE, Stage::Pixel, 0, 0, 0, &with_param_gen);
 
-        let overflow_samples: Vec<_> = (0..TEXTURE_BINDINGS)
+        let overflow_samples: Vec<_> = (0..crate::shader::TEXTURE_BINDINGS)
             .map(|slot| (slot, [0, 0, 0]))
             .collect();
         let overflow_words = sample_program(&overflow_samples);

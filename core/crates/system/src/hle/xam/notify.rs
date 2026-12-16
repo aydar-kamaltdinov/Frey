@@ -65,6 +65,12 @@ pub fn x_notify_get_next(call: &mut Call) -> Result<Outcome, Failure> {
         call.memory.write_u32(parameter_out, parameter)?;
     }
     if empty {
+        let _held = call
+            .kernel
+            .scheduler
+            .contended
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         objects::set_signal_state(call.memory, event, 0)?;
     }
     Ok(Outcome::Return(1))

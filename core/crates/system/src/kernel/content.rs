@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Aydar Kamaltdinov
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Content packages (saves) titles create with XamContentCreate, kept in memory.
+//! Content packages (saves) titles create with XamContentCreate.
 //!
 //! A title creates or opens a package by its XCONTENT_DATA (content type, file name) and mounts
 //! it under a root name of its choice (`save:`); then it writes and reads files there through
@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::dlc::{Dlc, CONTENT_TYPE_MARKETPLACE};
-use super::user_storage::{Storage, StoredPackage};
+use super::user_storage::{Storage, StoredFile, StoredFiles, StoredPackage};
 
 use frey_formats::storage::ReadAt;
 use frey_formats::volume::{Entry, EntryKind, Volume};
@@ -28,29 +28,64 @@ use frey_formats::{Error, Result};
 /// A file of a package: its bytes, shared by every handle open on it.
 #[derive(Default)]
 pub struct ContentFile {
-    pub data: Mutex<Vec<u8>>,
+    /// Storage may hold a snapshot during a flush. Only a concurrent change
+    /// needs a private copy of the bytes.
+    data: Mutex<StoredFile>,
     /// Written since the package was last stored
     changed: AtomicBool,
 }
 
 impl ContentFile {
     /// Writes `bytes` at `offset`, growing the file (with zeros) as needed.
-    pub fn write_at(&self, offset: u64, bytes: &[u8]) {
+    pub fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<()> {
+        let start = offset as usize;
+        let end = start
+            .checked_add(bytes.len())
+            .filter(|&end| end <= isize::MAX as usize)
+            .ok_or_else(|| Error::malformed("content write too large"))?;
         let mut data = self.data.lock().unwrap();
-        let end = offset as usize + bytes.len();
-        if data.len() < end {
-            data.resize(end, 0);
+        let len = data.len();
+        let keep = if start == 0 && end as u64 >= len {
+            0
+        } else {
+            len
+        };
+        data.edit(keep, |data| {
+            if start == data.len() {
+                data.extend_from_slice(bytes);
+            } else {
+                if end > data.len() {
+                    data.resize(end, 0);
+                }
+                data[start..end].copy_from_slice(bytes);
+            }
+        })?;
+        self.changed.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub fn truncate(&self) {
+        *self.data.lock().unwrap() = StoredFile::default();
+        self.changed.store(true, Ordering::Relaxed);
+    }
+
+    pub fn set_len(&self, length: u64) -> Result<()> {
+        if length == 0 {
+            self.truncate();
+        } else {
+            if length > isize::MAX as u64 {
+                return Err(Error::malformed("content length too large"));
+            }
+            self.data
+                .lock()
+                .unwrap()
+                .edit(length, |data| data.resize(length as usize, 0))?;
+            self.changed.store(true, Ordering::Relaxed);
         }
-        data[offset as usize..end].copy_from_slice(bytes);
-        self.changed.store(true, Ordering::Relaxed);
+        Ok(())
     }
 
-    pub fn set_len(&self, length: u64) {
-        self.data.lock().unwrap().resize(length as usize, 0);
-        self.changed.store(true, Ordering::Relaxed);
-    }
-
-    fn with_data(data: Vec<u8>) -> Self {
+    fn with_data(data: StoredFile) -> Self {
         Self {
             data: Mutex::new(data),
             changed: AtomicBool::new(false),
@@ -60,21 +95,19 @@ impl ContentFile {
 
 impl ReadAt for ContentFile {
     fn len(&self) -> u64 {
-        self.data.lock().unwrap().len() as u64
+        self.data.lock().unwrap().len()
     }
 
     fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<()> {
         let data = self.data.lock().unwrap();
-        let end = offset as usize + buffer.len();
-        if end > data.len() {
-            return Err(Error::malformed(format!(
-                "content read {offset:#x}+{:#x} past {:#x}",
-                buffer.len(),
-                data.len()
-            )));
+        // Release the file lock before blocking on host storage. The kernel
+        // may need the length while a read worker is fetching an archive page.
+        if let StoredFile::Disk(source) = &*data {
+            let source = source.clone();
+            drop(data);
+            return source.read_at(offset, buffer);
         }
-        buffer.copy_from_slice(&data[offset as usize..end]);
-        Ok(())
+        data.read_at(offset, buffer)
     }
 }
 
@@ -97,7 +130,7 @@ impl ContentVolume {
             (path.to_string(), Arc::default())
         });
         if truncate {
-            file.set_len(0);
+            file.truncate();
         }
         file.clone()
     }
@@ -173,7 +206,7 @@ impl ContentVolume {
     }
 
     /// The files (path as made, bytes) and directories, the changes marked stored
-    fn take_changes(&self) -> (Vec<(String, Vec<u8>)>, Vec<String>) {
+    fn take_changes(&self) -> (StoredFiles, Vec<String>) {
         self.changed.store(false, Ordering::Relaxed);
         let files = self
             .files
@@ -297,6 +330,7 @@ pub struct Content {
 /// then looks for
 pub struct KeptPackages {
     title: u32,
+    loaded: BTreeSet<u64>,
     packages: BTreeMap<PackageKey, Package>,
 }
 
@@ -305,6 +339,7 @@ impl Content {
     pub fn keep(&mut self) -> KeptPackages {
         KeptPackages {
             title: self.title,
+            loaded: std::mem::take(&mut self.loaded),
             packages: std::mem::take(&mut self.packages),
         }
     }
@@ -315,6 +350,9 @@ impl Content {
         if kept.title != self.title {
             return;
         }
+        // The owner's entire catalogue moved with the packages. Reopening it
+        // would read installed files again just to discard the duplicate data.
+        self.loaded.extend(kept.loaded);
         for (key, package) in kept.packages {
             self.packages.entry(key).or_insert(package);
         }
@@ -432,6 +470,7 @@ impl Content {
             directories,
         };
         if let Err(error) = storage.save_package(key.0, self.title, &stored) {
+            package.volume.changed.store(true, Ordering::Relaxed);
             self.problems.push(format!(
                 "content: package {:?} of {:016X} not stored: {error}",
                 package.file_name, key.0
@@ -529,7 +568,7 @@ mod tests {
         let volume = ContentVolume::default();
         volume.create_directory("Data");
         let file = volume.create("Data/Profile.bin", false);
-        file.write_at(4, &[1, 2, 3]);
+        file.write_at(4, &[1, 2, 3]).unwrap();
         let mut bytes = [9; 7];
         volume
             .open("data/profile.bin")
@@ -548,6 +587,28 @@ mod tests {
         assert_eq!(volume.file("DATA/PROFILE.BIN").unwrap().len(), 0);
     }
 
+    #[test]
+    fn flush_shares_the_file_until_the_next_write() {
+        let volume = ContentVolume::default();
+        let file = volume.create("data", false);
+        file.write_at(0, &[1, 2]).unwrap();
+        file.write_at(2, &[3]).unwrap();
+        let (files, _) = volume.take_changes();
+        let StoredFile::Memory(snapshot) = &files[0].1 else {
+            panic!()
+        };
+        assert!(
+            matches!(&*file.data.lock().unwrap(), StoredFile::Memory(bytes) if Arc::ptr_eq(snapshot, bytes))
+        );
+        file.write_at(1, &[4]).unwrap();
+        file.write_at(4, &[5]).unwrap();
+        assert_eq!(snapshot.as_slice(), [1, 2, 3]);
+        let mut bytes = [0; 5];
+        file.read_at(0, &mut bytes).unwrap();
+        assert_eq!(bytes, [1, 4, 3, 0, 5]);
+        assert!(volume.is_changed());
+    }
+
     const TITLE: u32 = 0x4D53_0842;
     const PLAYER: u64 = 0xE000_0000_0000_0042;
 
@@ -562,6 +623,55 @@ mod tests {
         content.storage = Some(Storage::at(root.to_path_buf()));
         content.title = TITLE;
         content
+    }
+
+    #[test]
+    fn archive_edits_are_private_and_truncation_needs_no_host_read() {
+        use frey_formats::storage::FileStorage;
+
+        let path = scratch("archive");
+        std::fs::write(&path, [1, 2, 3]).unwrap();
+        let source = StoredFile::Disk(Arc::new(FileStorage::open(&path).unwrap()));
+        let file = ContentFile::with_data(source.clone());
+        file.write_at(1, &[4]).unwrap();
+        file.set_len(5).unwrap();
+        assert_eq!(file.read_vec(0, 5).unwrap(), [1, 4, 3, 0, 0]);
+        assert_eq!(source.read_vec(0, 3).unwrap(), [1, 2, 3]);
+
+        let file = ContentFile::with_data(source);
+        std::fs::write(&path, []).unwrap();
+        assert!(file.write_at(1, &[8]).is_err());
+        assert!(!file.changed.load(Ordering::Relaxed));
+        file.truncate();
+        file.write_at(0, &[9]).unwrap();
+        assert_eq!(file.read_vec(0, 1).unwrap(), [9]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn relaunch_keeps_loaded_owners_only_for_the_same_title() {
+        let mut installer = Content::default();
+        installer.title = TITLE;
+        let package = installer.create(0, 1, "Install", vec![]);
+        package.create("sentinel", false);
+        installer.mount("install", 0, 1, "Install");
+
+        let mut game = Content::default();
+        game.title = TITLE;
+        game.adopt(installer.keep());
+        assert!(game.loaded.contains(&0));
+        assert!(!game.loaded.contains(&PLAYER));
+        assert!(game.mounts.is_empty());
+        assert!(Arc::ptr_eq(
+            &game.package(0, 1, "install").unwrap(),
+            &package
+        ));
+
+        let mut other = Content::default();
+        other.title = TITLE + 1;
+        other.adopt(game.keep());
+        assert!(other.loaded.is_empty());
+        assert!(other.package(0, 1, "Install").is_none());
     }
 
     #[test]
@@ -609,7 +719,8 @@ mod tests {
             package.create_directory("Data");
             package
                 .create("Data/Slot.sav", false)
-                .write_at(0, &[1, 2, 3]);
+                .write_at(0, &[1, 2, 3])
+                .unwrap();
             assert!(content.unmount("save:"));
         }
         let mut content = stored_content(&root);
@@ -635,6 +746,26 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_flush_keeps_the_package_dirty_for_retry() {
+        let root = scratch("retry");
+        std::fs::write(&root, b"not a directory").unwrap();
+        let mut content = stored_content(&root);
+        let volume = content.create(PLAYER, 1, "Save", vec![]);
+        volume.create("slot", false).write_at(0, &[42]).unwrap();
+        assert!(content.mount("save", PLAYER, 1, "Save"));
+        content.flush("save");
+        assert!(!content.take_problems().is_empty());
+        assert!(volume.is_changed());
+
+        std::fs::remove_file(&root).unwrap();
+        content.flush("save");
+        assert!(content.take_problems().is_empty());
+        assert!(!volume.is_changed());
+        assert!(stored_content(&root).package(PLAYER, 1, "Save").is_some());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn only_changed_packages_are_written() {
         let root = scratch("changed");
         let mut content = stored_content(&root);
@@ -651,7 +782,8 @@ mod tests {
         );
         content.mounts["save:"]
             .create("a.bin", false)
-            .write_at(0, &[7]);
+            .write_at(0, &[7])
+            .unwrap();
         content.flush("save");
         assert!(directory.join("files/a.bin").exists());
         drop(content);

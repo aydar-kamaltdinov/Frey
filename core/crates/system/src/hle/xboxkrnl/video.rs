@@ -15,11 +15,12 @@ use frey_cpu::memory::Memory;
 use super::super::{status, Call, Failure, Outcome};
 use crate::kernel::objects::{self, ObjectType, EVENT_SIZE};
 use crate::kernel::scheduler::{Wait, WaitKind};
+use crate::loader::SC;
 use crate::system::create_thread;
 
-const SC: u32 = 0x4400_0002;
-/// Stub words after the two `sc`
-const STUB_BODY: [u32; 6] = [
+const STUB: [u32; 8] = [
+    SC,
+    SC,
     0x2C03_FFFF,
     0x4182_FFF4,
     0x819F_0000,
@@ -30,6 +31,11 @@ const STUB_BODY: [u32; 6] = [
 const NO_SOURCE: u64 = u32::MAX as u64;
 const CALLBACK_REGISTER: usize = 31;
 const STUB_STACK_SIZE: u32 = 0x4000;
+/// The interrupt thread's priority: above every thread, an audio client's (31, NT's highest)
+/// included. An interrupt takes its processor whatever runs there. DOOM 3 BFG's main thread
+/// sets its priority to 1 and spins on that processor until the GPU passes a fence, while the
+/// GPU waits for a word the interrupt callback clears: at priority 0 the callback never ran.
+pub const INTERRUPT_PRIORITY: i32 = 32;
 
 /// VdInitializeEngines: the title's init callback programs GPU registers; it runs in place of
 /// the kernel function and returns straight to the caller
@@ -85,6 +91,12 @@ pub fn take_interrupt(call: &mut Call) -> Result<Outcome, Failure> {
     let graphics = &mut call.kernel.graphics;
     if graphics.pending.is_empty() {
         let event = graphics.interrupt_event;
+        let _held = call
+            .kernel
+            .scheduler
+            .contended
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         objects::set_signal_state(call.memory, event, 0)?;
     }
     call.state.gpr[4] = context as u64;
@@ -110,16 +122,13 @@ pub fn vd_set_graphics_interrupt_callback(call: &mut Call) -> Result<Outcome, Fa
     objects::initialize(call.memory, event, ObjectType::SynchronizationEvent, 0)?;
     let block = call.data.allocate(call.memory, 4)?;
     call.memory.write_u32(block, callback)?;
-    let stub = call
-        .data
-        .allocate_code(call.memory, 4 * (2 + STUB_BODY.len() as u32))?;
-    call.memory.write_u32(stub, SC)?;
-    call.memory.write_u32(stub + 4, SC)?;
-    for (index, word) in STUB_BODY.iter().enumerate() {
-        call.memory.write_u32(stub + 8 + 4 * index as u32, *word)?;
+    if call.kernel.graphics.interrupt_stub == 0 {
+        let stub = super::sync::guest_stub(call, &STUB, "graphics interrupt")?;
+        call.kernel.internal_calls.insert(stub, wait_for_interrupt);
+        call.kernel.internal_calls.insert(stub + 4, take_interrupt);
+        call.kernel.graphics.interrupt_stub = stub;
     }
-    call.kernel.internal_calls.insert(stub, wait_for_interrupt);
-    call.kernel.internal_calls.insert(stub + 4, take_interrupt);
+    let stub = call.kernel.graphics.interrupt_stub;
     call.kernel.graphics.interrupt_event = event;
     call.kernel.graphics.next_vblank = call.kernel.clock.system_time();
     call.kernel.graphics_callback_block = Some(block);
@@ -137,11 +146,12 @@ pub fn vd_set_graphics_interrupt_callback(call: &mut Call) -> Result<Outcome, Fa
         &[],
         false,
     )?;
-    let thread = &call.kernel.scheduler.threads[index];
+    let thread = &mut call.kernel.scheduler.threads[index];
     let interrupt_pcr = thread.block.pcr;
-    call.kernel.scheduler.threads[index].state.gpr[CALLBACK_REGISTER] = block as u64;
+    thread.state.gpr[CALLBACK_REGISTER] = block as u64;
     // Scheduled on that processor too (the worker of `System::run_parallel`)
-    call.kernel.scheduler.threads[index].affinity = 1 << processor;
+    thread.affinity = 1 << processor;
+    thread.priority = INTERRUPT_PRIORITY;
     call.memory.write_u8(
         interrupt_pcr + crate::kernel::layout::pcr::PROCESSOR_NUMBER,
         processor,
@@ -241,9 +251,6 @@ fn write_inactive_system_buffer(
 
 /// VdSwap(command buffer, ...): writes the frame marker NOP into the reserved space; the other
 /// arguments (front buffer fetch constant, sizes) are kept in its payload for the renderer
-/// The journal clock's time of the last VdSwap (f64 bits; 0 before the first)
-static LAST_SWAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 pub fn vd_swap(call: &mut Call) -> Result<Outcome, Failure> {
     let buffer = call.argument_u32(0);
     let payload = SWAP_PACKET_WORDS - 1;
@@ -269,16 +276,6 @@ pub fn vd_swap(call: &mut Call) -> Result<Outcome, Failure> {
             .write_u32(buffer + 4 * (index as u32 + 1), *word)?;
     }
     call.kernel.graphics.swaps_requested += 1;
-    // The freeze journal: the title's own frames far apart (its code, not our presenting)
-    let now = frey_gpu::freeze_journal::seconds();
-    let last = LAST_SWAP.swap(now.to_bits(), std::sync::atomic::Ordering::Relaxed);
-    let last = f64::from_bits(last);
-    if last > 0.0 && (now - last) * 1e3 >= frey_gpu::freeze_journal::FREEZE_MS {
-        let lr = call.state.lr as u32;
-        frey_gpu::freeze_journal::note(last, now, || {
-            format!("title asked for no frame (VdSwap, from {lr:08X})")
-        });
-    }
     // r4: the front buffer's texture fetch constant (NFS 82598B98: device + 0x10)
     call.kernel.graphics.front_buffer_constant = Some(call.argument_u32(1));
     Ok(Outcome::Return(0))
@@ -342,9 +339,11 @@ pub fn vd_is_hsio_training_succeeded(_call: &mut Call) -> Result<Outcome, Failur
 /// VdGetCurrentDisplayGamma(DWORD* type, float* power) (NFS 825A2008 then builds a 256-entry
 /// gamma ramp from the power). Type 1: sRGB. The D3D runtime converts the title's gamma ramp
 /// from sRGB to the display's curve by this type (Gears of War 3 82AFD990): type 1 leaves it
-/// as it is, type 2 (BT.709) and 0 darken it, type 3 applies the power. Assumption: type 1 with
-/// a TV power curve of 2.22.
-const DISPLAY_GAMMA_TYPE: u32 = 1;
+/// as it is, type 2 (BT.709) and 0 darken it, type 3 applies the power. The display reported is
+/// the HDMI HDTV of `kernel::video`, a BT.709 display: type 2. Reporting sRGB (type 1) left Far
+/// Cry 3's ramp brighter than the console shows it (its cage cutscene: median 39 against the
+/// console's 20 of 255; 25 with type 2).
+const DISPLAY_GAMMA_TYPE: u32 = 2;
 const DISPLAY_GAMMA_POWER: f32 = 2.22;
 
 pub fn vd_get_current_display_gamma(call: &mut Call) -> Result<Outcome, Failure> {

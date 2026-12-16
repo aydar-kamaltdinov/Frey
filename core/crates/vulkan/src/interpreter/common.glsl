@@ -64,6 +64,43 @@ layout(set = 1, binding = 15) uniform sampler2D t13;
 layout(set = 1, binding = 16) uniform sampler2D t14;
 layout(set = 1, binding = 17) uniform sampler2D t15;
 
+#ifdef PIXEL_STAGE
+// The same bindings as 3D and cube textures (aliases: a draw binds each as its fetch
+// constant's dimension, and the program samples it only through the matching one)
+layout(set = 1, binding = 2) uniform sampler3D v0;
+layout(set = 1, binding = 3) uniform sampler3D v1;
+layout(set = 1, binding = 4) uniform sampler3D v2;
+layout(set = 1, binding = 5) uniform sampler3D v3;
+layout(set = 1, binding = 6) uniform sampler3D v4;
+layout(set = 1, binding = 7) uniform sampler3D v5;
+layout(set = 1, binding = 8) uniform sampler3D v6;
+layout(set = 1, binding = 9) uniform sampler3D v7;
+layout(set = 1, binding = 10) uniform sampler3D v8;
+layout(set = 1, binding = 11) uniform sampler3D v9;
+layout(set = 1, binding = 12) uniform sampler3D v10;
+layout(set = 1, binding = 13) uniform sampler3D v11;
+layout(set = 1, binding = 14) uniform sampler3D v12;
+layout(set = 1, binding = 15) uniform sampler3D v13;
+layout(set = 1, binding = 16) uniform sampler3D v14;
+layout(set = 1, binding = 17) uniform sampler3D v15;
+layout(set = 1, binding = 2) uniform samplerCube c0;
+layout(set = 1, binding = 3) uniform samplerCube c1;
+layout(set = 1, binding = 4) uniform samplerCube c2;
+layout(set = 1, binding = 5) uniform samplerCube c3;
+layout(set = 1, binding = 6) uniform samplerCube c4;
+layout(set = 1, binding = 7) uniform samplerCube c5;
+layout(set = 1, binding = 8) uniform samplerCube c6;
+layout(set = 1, binding = 9) uniform samplerCube c7;
+layout(set = 1, binding = 10) uniform samplerCube c8;
+layout(set = 1, binding = 11) uniform samplerCube c9;
+layout(set = 1, binding = 12) uniform samplerCube c10;
+layout(set = 1, binding = 13) uniform samplerCube c11;
+layout(set = 1, binding = 14) uniform samplerCube c12;
+layout(set = 1, binding = 15) uniform samplerCube c13;
+layout(set = 1, binding = 16) uniform samplerCube c14;
+layout(set = 1, binding = 17) uniform samplerCube c15;
+#endif
+
 // --- Program entries (`interpreter.rs`) ------------------------------------------------------
 
 const uint ENTRY_WORDS = 8u;
@@ -83,7 +120,18 @@ const int SKIP_ALL = 0x7fffffff;
 
 // --- State ---------------------------------------------------------------------------------
 
-vec4 r[64];
+// The register file: REGISTER_COUNT (16, 32 or 64; a module per size, `interpreter.rs`)
+// registers, as many as the draw's shaders use. Adreno keeps a dynamically indexed array in
+// registers only while it fits the thread's register file (48 vec4): 64 lands in scratch
+// memory, several times slower (FC3 menu, all draws interpreted: 543 ms a frame with 64,
+// 195 with 16)
+#ifndef REGISTER_COUNT
+#define REGISTER_COUNT 64
+#endif
+vec4 r[REGISTER_COUNT];
+// Register numbers wrapped to the file: fields of operands an instruction does not use may
+// name any register; those it uses are below REGISTER_COUNT (`interpreter::lower`)
+uint reg(uint index) { return index & uint(REGISTER_COUNT - 1); }
 float previous = 0.0;
 bool predicate = false;
 int address = 0;
@@ -139,7 +187,7 @@ vec4 aluSource(uint number) {
     bool temporary = bit(selectBit);
     vec4 value;
     if (temporary) {
-        value = r[bits(registerBit, 6u)];
+        value = r[reg(bits(registerBit, 6u))];
         value = swizzled(value, bits(swizzleBit, 8u));
         if (bit(registerBit + 7u)) value = abs(value);
     } else {
@@ -235,11 +283,115 @@ ivec2 sizeOf(uint binding) {
     return ivec2(1);
 }
 
+
+#ifdef PIXEL_STAGE
+vec4 sampleVolume(uint binding, vec3 uvw, bool explicitLod, float lod) {
+    switch (binding) {
+    case 0u: return explicitLod ? textureLod(v0, uvw, lod) : texture(v0, uvw);
+    case 1u: return explicitLod ? textureLod(v1, uvw, lod) : texture(v1, uvw);
+    case 2u: return explicitLod ? textureLod(v2, uvw, lod) : texture(v2, uvw);
+    case 3u: return explicitLod ? textureLod(v3, uvw, lod) : texture(v3, uvw);
+    case 4u: return explicitLod ? textureLod(v4, uvw, lod) : texture(v4, uvw);
+    case 5u: return explicitLod ? textureLod(v5, uvw, lod) : texture(v5, uvw);
+    case 6u: return explicitLod ? textureLod(v6, uvw, lod) : texture(v6, uvw);
+    case 7u: return explicitLod ? textureLod(v7, uvw, lod) : texture(v7, uvw);
+    case 8u: return explicitLod ? textureLod(v8, uvw, lod) : texture(v8, uvw);
+    case 9u: return explicitLod ? textureLod(v9, uvw, lod) : texture(v9, uvw);
+    case 10u: return explicitLod ? textureLod(v10, uvw, lod) : texture(v10, uvw);
+    case 11u: return explicitLod ? textureLod(v11, uvw, lod) : texture(v11, uvw);
+    case 12u: return explicitLod ? textureLod(v12, uvw, lod) : texture(v12, uvw);
+    case 13u: return explicitLod ? textureLod(v13, uvw, lod) : texture(v13, uvw);
+    case 14u: return explicitLod ? textureLod(v14, uvw, lod) : texture(v14, uvw);
+    case 15u: return explicitLod ? textureLod(v15, uvw, lod) : texture(v15, uvw);
+    }
+    return vec4(0.0);
+}
+
+vec4 sampleCube(uint binding, vec3 direction, bool explicitLod, float lod) {
+    switch (binding) {
+    case 0u: return explicitLod ? textureLod(c0, direction, lod) : texture(c0, direction);
+    case 1u: return explicitLod ? textureLod(c1, direction, lod) : texture(c1, direction);
+    case 2u: return explicitLod ? textureLod(c2, direction, lod) : texture(c2, direction);
+    case 3u: return explicitLod ? textureLod(c3, direction, lod) : texture(c3, direction);
+    case 4u: return explicitLod ? textureLod(c4, direction, lod) : texture(c4, direction);
+    case 5u: return explicitLod ? textureLod(c5, direction, lod) : texture(c5, direction);
+    case 6u: return explicitLod ? textureLod(c6, direction, lod) : texture(c6, direction);
+    case 7u: return explicitLod ? textureLod(c7, direction, lod) : texture(c7, direction);
+    case 8u: return explicitLod ? textureLod(c8, direction, lod) : texture(c8, direction);
+    case 9u: return explicitLod ? textureLod(c9, direction, lod) : texture(c9, direction);
+    case 10u: return explicitLod ? textureLod(c10, direction, lod) : texture(c10, direction);
+    case 11u: return explicitLod ? textureLod(c11, direction, lod) : texture(c11, direction);
+    case 12u: return explicitLod ? textureLod(c12, direction, lod) : texture(c12, direction);
+    case 13u: return explicitLod ? textureLod(c13, direction, lod) : texture(c13, direction);
+    case 14u: return explicitLod ? textureLod(c14, direction, lod) : texture(c14, direction);
+    case 15u: return explicitLod ? textureLod(c15, direction, lod) : texture(c15, direction);
+    }
+    return vec4(0.0);
+}
+
+ivec3 volumeSize(uint binding) {
+    switch (binding) {
+    case 0u: return textureSize(v0, 0);
+    case 1u: return textureSize(v1, 0);
+    case 2u: return textureSize(v2, 0);
+    case 3u: return textureSize(v3, 0);
+    case 4u: return textureSize(v4, 0);
+    case 5u: return textureSize(v5, 0);
+    case 6u: return textureSize(v6, 0);
+    case 7u: return textureSize(v7, 0);
+    case 8u: return textureSize(v8, 0);
+    case 9u: return textureSize(v9, 0);
+    case 10u: return textureSize(v10, 0);
+    case 11u: return textureSize(v11, 0);
+    case 12u: return textureSize(v12, 0);
+    case 13u: return textureSize(v13, 0);
+    case 14u: return textureSize(v14, 0);
+    case 15u: return textureSize(v15, 0);
+    }
+    return ivec3(1);
+}
+
+ivec2 cubeSize(uint binding) {
+    switch (binding) {
+    case 0u: return textureSize(c0, 0);
+    case 1u: return textureSize(c1, 0);
+    case 2u: return textureSize(c2, 0);
+    case 3u: return textureSize(c3, 0);
+    case 4u: return textureSize(c4, 0);
+    case 5u: return textureSize(c5, 0);
+    case 6u: return textureSize(c6, 0);
+    case 7u: return textureSize(c7, 0);
+    case 8u: return textureSize(c8, 0);
+    case 9u: return textureSize(c9, 0);
+    case 10u: return textureSize(c10, 0);
+    case 11u: return textureSize(c11, 0);
+    case 12u: return textureSize(c12, 0);
+    case 13u: return textureSize(c13, 0);
+    case 14u: return textureSize(c14, 0);
+    case 15u: return textureSize(c15, 0);
+    }
+    return ivec2(1);
+}
+
+// The direction a cube fetch's (s, t, face) stands for (`cube_direction`): s and t in [1, 2]
+// after CUBEv's scale and bias, faces in CUBEv's order
+vec3 cubeDirection(float s, float t, float face) {
+    float sc = (s - 1.5) * 2.0, tc = (t - 1.5) * 2.0;
+    float id = roundEven(face);
+    if (id == 1.0) return vec3(-1.0, -tc, sc);
+    if (id == 2.0) return vec3(sc, 1.0, tc);
+    if (id == 3.0) return vec3(sc, -1.0, -tc);
+    if (id == 4.0) return vec3(sc, -tc, 1.0);
+    if (id == 5.0) return vec3(-sc, -tc, -1.0);
+    return vec3(1.0, -tc, -sc);
+}
+#endif
+
 // A fetch's result to its destination by its destination swizzle (`write_fetched`)
 void writeFetched(vec4 components, uint componentCount, bool live) {
     uint destination = bits(12u, 6u);
     uint swizzle = bits(32u, 12u);
-    vec4 old = r[destination];
+    vec4 old = r[reg(destination)];
     vec4 value = old;
     const vec4 defaults = vec4(0.0, 0.0, 0.0, 1.0);
     [[unroll]] for (uint channel = 0u; channel < 4u; channel++) {
@@ -248,12 +400,63 @@ void writeFetched(vec4 components, uint componentCount, bool live) {
         else if (s == 4u) value[channel] = 0.0;
         else if (s == 5u) value[channel] = 1.0;
     }
-    r[destination] = live ? value : old;
+    r[reg(destination)] = live ? value : old;
 }
 
-// TEX_FETCH (and TEX_GET_WEIGHTS with `weights`): 2D only (the renderer checks)
-void textureFetch(uint binding, bool vertexStage, bool weights, bool live) {
-    vec4 source = r[bits(5u, 6u)];
+const uint DIM_2D = 0u;
+const uint DIM_3D = 1u;
+const uint DIM_CUBE = 2u;
+
+#ifdef PIXEL_STAGE
+// TEX_FETCH / TEX_GET_WEIGHTS of a 3D or cube texture (`texture_fetch`; pixel shaders only)
+void volumeOrCubeFetch(uint binding, uint dimension, bool weights, bool live) {
+    vec4 source = r[reg(bits(5u, 6u))];
+    uint swizzle = bits(26u, 6u);
+    float s = source[swizzle & 3u], t = source[(swizzle >> 2u) & 3u];
+    float q = source[(swizzle >> 4u) & 3u];
+    vec3 offset = vec3(float(int(bits(80u, 5u) << 27) >> 27),
+                       float(int(bits(85u, 5u) << 27) >> 27),
+                       float(int(bits(90u, 5u) << 27) >> 27)) / 2.0;
+    bool unnormalized = bit(25u);
+    bool moved = offset != vec3(0.0) || unnormalized;
+    uint mag = bits(44u, 2u), min_ = bits(46u, 2u);
+    bool useRegisterLod = bit(61u);
+    vec4 texel;
+    if (dimension == DIM_CUBE) {
+        vec2 size = vec2(cubeSize(binding));
+        if (weights) {
+            vec2 uv = vec2(s - 1.0, t - 1.0);
+            if (moved) uv = unnormalized ? (uv + offset.xy) / size : uv + offset.xy / size;
+            writeFetched(vec4(fract(uv * size - 0.5), 0.0, 0.0), 4u, live);
+            return;
+        }
+        texel = sampleCube(binding, cubeDirection(s, t, q), useRegisterLod, registerLod);
+    } else {
+        vec3 size = vec3(volumeSize(binding));
+        vec3 uvw = vec3(s, t, q);
+        if (moved) uvw = unnormalized ? (uvw + offset) / size : uvw + offset / size;
+        if (weights) {
+            writeFetched(vec4(fract(uvw * size - 0.5), 0.0), 4u, live);
+            return;
+        }
+        if (mag == 0u && min_ == 0u) uvw = (floor(uvw * size) + 0.5) / size;
+        texel = sampleVolume(binding, uvw, useRegisterLod, registerLod);
+    }
+    uint constant = bits(20u, 5u);
+    texel *= constants.c[TEXTURE_GAIN_FIRST + constant];
+    writeFetched(texel, 4u, live);
+}
+#endif
+
+// TEX_FETCH (and TEX_GET_WEIGHTS with `weights`); 3D and cube textures in `volumeOrCubeFetch`
+void textureFetch(uint binding, uint dimension, bool vertexStage, bool weights, bool live) {
+#ifdef PIXEL_STAGE
+    if (dimension != DIM_2D) {
+        volumeOrCubeFetch(binding, dimension, weights, live);
+        return;
+    }
+#endif
+    vec4 source = r[reg(bits(5u, 6u))];
     uint swizzle = bits(26u, 6u);
     vec2 uv = vec2(source[swizzle & 3u], source[(swizzle >> 2u) & 3u]);
     vec2 size = vec2(sizeOf(binding));
@@ -280,13 +483,13 @@ void textureFetch(uint binding, bool vertexStage, bool weights, bool live) {
 
 // Write `value` to the channels of `mask` of register `index` where live
 void writeRegister(uint index, uint mask, vec4 value, bool live) {
-    vec4 old = r[index];
+    vec4 old = r[reg(index)];
     vec4 merged = vec4(
         (mask & 1u) != 0u ? value.x : old.x,
         (mask & 2u) != 0u ? value.y : old.y,
         (mask & 4u) != 0u ? value.z : old.z,
         (mask & 8u) != 0u ? value.w : old.w);
-    r[index] = live ? merged : old;
+    r[reg(index)] = live ? merged : old;
 }
 
 vec4 mergeMask(vec4 old, uint mask, vec4 value) {
@@ -363,6 +566,8 @@ void alu(bool live) {
             vector = vec4(condition);
             break;
         }
+        // DSTv: Direct3D's dst, (1, a.y * b.y, a.z, b.w)
+        case 28u: vector = vec4(1.0, lmulv(a, b).y, a.z, b.w); break;
         default: break;
         }
     }
@@ -377,10 +582,10 @@ void alu(bool live) {
             uint constantIndex = bits(64u, 8u);
             uint constantChannel = ((swizzle >> 6u) + 3u) & 3u;
             bool negate = bit(56u);
-            uint reg = (scalarOpcode & 1u) | (bits(93u, 1u) << 1u) | (((swizzle >> 2u) & 3u) << 2u)
+            uint register_ = (scalarOpcode & 1u) | (bits(93u, 1u) << 1u) | (((swizzle >> 2u) & 3u) << 2u)
                 | (((swizzle >> 4u) & 3u) << 4u);
             float ca = constantAt(constantIndex, false)[constantChannel];
-            float rb = r[reg][swizzle & 3u];
+            float rb = r[reg(register_)][swizzle & 3u];
             if (scalarOpcode >= 46u) scalar = negate ? rb - ca : ca - rb;
             else {
                 // The negate bit negates the result (`constant_scalar`)
@@ -484,7 +689,7 @@ void alu(bool live) {
 
 // TEX_SET_TEX_LOD (`set_texture_lod`)
 void setTextureLod(bool live) {
-    float lod = r[bits(5u, 6u)][bits(26u, 6u) & 3u];
+    float lod = r[reg(bits(5u, 6u))][bits(26u, 6u) & 3u];
     if (live) registerLod = lod;
 }
 
@@ -509,11 +714,11 @@ void run(uint first, bool pixel) {
         switch (kind) {
         case KIND_ALU: alu(live); break;
         case KIND_VERTEX_FETCH: vertexFetchEntry(entry, live); break;
-        case KIND_TEXTURE_FETCH: textureFetch(programs.words[at + 4u], !pixel, false, live); break;
-        case KIND_WEIGHTS: textureFetch(programs.words[at + 4u], !pixel, true, live); break;
+        case KIND_TEXTURE_FETCH: textureFetch(programs.words[at + 4u], programs.words[at + 5u], !pixel, false, live); break;
+        case KIND_WEIGHTS: textureFetch(programs.words[at + 4u], programs.words[at + 5u], !pixel, true, live); break;
         case KIND_SET_LOD: setTextureLod(live); break;
         case KIND_GRADIENTS: {
-            vec4 source = r[bits(5u, 6u)];
+            vec4 source = r[reg(bits(5u, 6u))];
             uint swizzle = bits(26u, 6u);
             float s = source[swizzle & 3u], t = source[(swizzle >> 2u) & 3u];
 #ifdef PIXEL_STAGE

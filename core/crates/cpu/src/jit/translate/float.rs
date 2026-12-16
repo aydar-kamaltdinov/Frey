@@ -9,11 +9,13 @@
 //! NaNs otherwise (signaling first, an FMADD's addend first), so the result is overridden
 //! from the lowest-priority operand up. Record forms stay with the interpreter.
 //!
-//! The host rounds to nearest: an instruction whose result depends on FPSCR[RN] checks it
-//! first and, in any other mode, goes to the interpreter's handler, which rounds as RN says
-//! (Far Cry 3 runs whole threads rounding toward zero).
+//! In pure scalar float blocks (`FloatMode::Scalar`), AArch64 `FPCR.RMode` tracks
+//! `FPSCR[RN]` directly so all scalar float ops execute natively in hardware for all 4 rounding
+//! modes (Far Cry 3 runs whole threads rounding toward zero, including Bink video IDCT). Mixed
+//! scalar+VMX blocks keep `FPCR.RMode = 0` for VMX and fall back to the interpreter when
+//! `FPSCR[RN] != 0`.
 
-use super::{arm64, host, Emitter, Slow};
+use super::{arm64, host, nibble_field_mask, Emitter};
 use crate::interpreter::float::fpscr::RN_MASK;
 use crate::isa::fields::{crfd, ra, rb, rc, rt};
 use crate::state::ThreadState;
@@ -35,7 +37,7 @@ const WORD_NAN_RESULT: u64 = 0x8000_0000;
 /// What fctid and fctidz give for a NaN (the interpreter's `to_doubleword`)
 const DOUBLEWORD_NAN_RESULT: u64 = 0x8000_0000_0000_0000;
 
-fn fpscr() -> u32 {
+pub(super) fn fpscr() -> u32 {
     offset_of!(ThreadState, fpscr) as u32
 }
 
@@ -84,10 +86,37 @@ fn rounds_by_mode(mnemonic: &str) -> bool {
         )
 }
 
+/// Whether a scalar floating-point mnemonic reads or updates `FPCR[24:22]` (`FZ` / `RMode`) or
+/// `FPSCR` modes. Pure 64-bit bit moves (`lfd*`, `stfd*`, `stfiwx`, `fmr`, `fneg`, `fabs`, `mffs`)
+/// never execute host FP conversions, comparisons, or arithmetic and can run under any `FPCR`.
+pub(super) fn uses_scalar_fpcr(mnemonic: &str) -> bool {
+    if matches!(
+        mnemonic,
+        "lfd"
+            | "lfdu"
+            | "lfdx"
+            | "stfd"
+            | "stfdu"
+            | "stfdx"
+            | "stfiwx"
+            | "fmr"
+            | "fneg"
+            | "fabs"
+            | "fnabs"
+            | "mffs"
+    ) {
+        return false;
+    }
+    ["f", "lf", "stf", "mtfs", "mcrfs"]
+        .iter()
+        .any(|prefix| mnemonic.starts_with(prefix))
+}
+
 impl Emitter<'_> {
     /// Translates a scalar floating-point instruction (not record forms); false when it is not
-    /// one translated natively. One that rounds by FPSCR[RN] runs natively while RN rounds to
-    /// nearest and through the interpreter's `handler` otherwise.
+    /// one translated natively. Under `FloatMode::Scalar`, `FPCR.RMode` already reflects
+    /// `FPSCR[RN]` so every rounding instruction runs natively; in mixed blocks (`Default`),
+    /// rounding instructions guard `RN == 0` and fall back to the interpreter otherwise.
     pub(super) fn scalar_float(
         &mut self,
         handler: u64,
@@ -96,7 +125,8 @@ impl Emitter<'_> {
         pc: u32,
         index: usize,
     ) -> bool {
-        if !rounds_by_mode(mnemonic) || self.in_stub {
+        if self.float_mode == super::FloatMode::Scalar || !rounds_by_mode(mnemonic) || self.in_stub
+        {
             return self.scalar_float_natively(mnemonic, word);
         }
         use host::*;
@@ -108,14 +138,7 @@ impl Emitter<'_> {
         let native = self.scalar_float_natively(mnemonic, word);
         debug_assert!(native, "{mnemonic} rounds by mode but is not translated");
         self.bind_join(join);
-        self.slow.push(Slow::Handler {
-            entry,
-            join,
-            handler,
-            word,
-            pc,
-            index,
-        });
+        self.push_handler_slow(entry, join, handler, word, pc, index, Vec::new(), None);
         true
     }
 
@@ -258,14 +281,14 @@ impl Emitter<'_> {
                 self.move_fpr(d, b);
                 self.commit_fpr(d, rt(word));
             }
-            "fneg" | "fabs" => {
+            "fneg" | "fabs" | "fnabs" => {
                 let b = self.src_fpr(rb(word), FIRST);
                 self.emit(arm64::fmov_double_to_general(A, b));
                 self.asm.load_constant(true, B, 1 << 63);
-                let op = if mnemonic == "fneg" {
-                    arm64::Logic::Eor
-                } else {
-                    arm64::Logic::And
+                let op = match mnemonic {
+                    "fneg" => arm64::Logic::Eor,
+                    "fabs" => arm64::Logic::And,
+                    _ => arm64::Logic::Orr,
                 };
                 self.emit(arm64::logic_reg(true, op, mnemonic == "fabs", A, A, B));
                 let d = self.dst_fpr(rt(word), RESULT);
@@ -289,33 +312,61 @@ impl Emitter<'_> {
             }
             "fctiwz" => {
                 // Truncated, saturated; NaN gives 0x80000000 (FCVTZS gives 0); the word
-                // zero-extended into the register's bits
+                // sign-extended into the register's bits (the interpreter's `to_word`)
                 let b = self.src_fpr(rb(word), FIRST);
                 self.emit(arm64::fcvtzs_word(A, b));
                 self.asm.load_constant(false, B, WORD_NAN_RESULT);
                 self.emit(arm64::fcmp(b, b));
                 self.emit(arm64::csel(false, A, B, A, cond::VS));
+                self.emit(arm64::sign_extend(A, A, 32));
                 let d = self.dst_fpr(rt(word), RESULT);
                 self.emit(arm64::fmov_general_to_double(d, A));
                 self.commit_fpr(d, rt(word));
             }
             "fctid" | "fctidz" => {
                 // Saturated; NaN gives the most negative doubleword (the host's conversion
-                // gives 0). fctid rounds by FPSCR[RN]: this path runs with RN round to nearest
-                // (`scalar_float`), ties to even as FCVTNS. Forza Horizon 2 converts 2.3
-                // million values a second this way
+                // gives 0). Under `FloatMode::Scalar`, FPCR.RMode tracks FPSCR[RN], so FRINTI +
+                // FCVTZS rounds natively in all 4 modes; otherwise RN == 0 is guarded above and
+                // FCVTNS rounds ties to even directly.
                 let b = self.src_fpr(rb(word), FIRST);
-                self.emit(if mnemonic == "fctid" {
-                    arm64::fcvtns_doubleword(A, b)
+                if mnemonic == "fctid" && self.float_mode == super::FloatMode::Scalar {
+                    self.emit(arm64::frinti_double(RESULT, b));
+                    self.emit(arm64::fcvtzs_doubleword(A, RESULT));
+                } else if mnemonic == "fctid" {
+                    self.emit(arm64::fcvtns_doubleword(A, b));
                 } else {
-                    arm64::fcvtzs_doubleword(A, b)
-                });
+                    self.emit(arm64::fcvtzs_doubleword(A, b));
+                }
                 self.asm.load_constant(true, B, DOUBLEWORD_NAN_RESULT);
                 self.emit(arm64::fcmp(b, b));
                 self.emit(arm64::csel(true, A, B, A, cond::VS));
                 let d = self.dst_fpr(rt(word), RESULT);
                 self.emit(arm64::fmov_general_to_double(d, A));
                 self.commit_fpr(d, rt(word));
+            }
+            "mffs" => {
+                self.emit(arm64::ldr_w(A, STATE, fpscr()));
+                let d = self.dst_fpr(rt(word), RESULT);
+                self.emit(arm64::fmov_general_to_double(d, A));
+                self.commit_fpr(d, rt(word));
+            }
+            "mtfsf" => {
+                let mask = nibble_field_mask((word >> 17) & 0xFF);
+                let b = self.src_fpr(rb(word), FIRST);
+                self.emit(arm64::fmov_double_to_general(A, b));
+                if mask == u32::MAX {
+                    self.emit(arm64::str_w(A, STATE, fpscr()));
+                } else if mask != 0 {
+                    self.emit(arm64::ldr_w(B, STATE, fpscr()));
+                    self.asm.load_constant(false, C, mask as u64);
+                    self.emit(arm64::logic_reg(false, arm64::Logic::And, false, A, A, C));
+                    self.emit(arm64::logic_reg(false, arm64::Logic::And, true, B, B, C));
+                    self.emit(arm64::logic_reg(false, arm64::Logic::Orr, false, A, B, A));
+                    self.emit(arm64::str_w(A, STATE, fpscr()));
+                }
+                if self.float_mode == super::FloatMode::Scalar && mask & RN_MASK != 0 {
+                    self.emit_fpcr_scalar_rounding();
+                }
             }
             "fcmpu" | "fcmpo" => {
                 // CR field and FPSCR[FPCC]: LT, GT, EQ, UN (8, 4, 2, 1)

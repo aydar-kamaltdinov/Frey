@@ -11,7 +11,6 @@
 
 use frey_gpu::bus::{physical_address, GpuBus};
 use frey_gpu::renderer::Draw;
-use frey_gpu::shader::disasm::slots;
 use frey_gpu::shader::ucode::{cf_pair, Alu, CfOpcode, Fetch, Slot};
 
 use crate::geometry_state::primitive::RECTANGLE_LIST;
@@ -46,44 +45,82 @@ pub(crate) fn rectangle(bus: &mut dyn GpuBus, draw: &Draw<'_>) -> Result<[i32; 4
         return Err("resolve rectangle: expected three auto-indexed RECTLIST vertices".into());
     }
     let fetch = pass_through_fetch(draw.vertex_shader)?;
-    let r = bus.registers();
-    if r.get(reg::PA_CL_VTE_CNTL) & XY_SCREEN_SPACE == 0 {
-        return Err("resolve rectangle: viewport-transformed positions are unsupported".into());
+    PositionBuffer::new(bus, fetch)?.bounds(bus, 0)
+}
+
+/// The same checked addresses, endian and pixel center for one resolve or a list of clears.
+struct PositionBuffer {
+    fetch: Fetch,
+    start: u32,
+    address: u32,
+    words: u32,
+    endian: u32,
+    center: f32,
+}
+
+impl PositionBuffer {
+    fn new(bus: &mut dyn GpuBus, fetch: Fetch) -> Result<Self, String> {
+        let r = bus.registers();
+        if r.get(reg::PA_CL_VTE_CNTL) & XY_SCREEN_SPACE == 0 {
+            return Err("rectangles: viewport-transformed positions are unsupported".into());
+        }
+        let base = reg::FETCH_CONSTANTS + 2 * fetch.vertex_constant();
+        let (first, second) = (r.get(base), r.get(base + 1));
+        if first & 3 != 3 {
+            return Err("rectangles: invalid vertex fetch constant".into());
+        }
+        Ok(Self {
+            fetch,
+            start: r.get(reg::VGT_INDX_OFFSET),
+            address: physical_address(first & !3),
+            words: (second >> 2) & 0xFF_FFFF,
+            endian: second & 3,
+            center: if r.get(reg::PA_SU_VTX_CNTL) & PIX_CENTER_OPENGL == 0 {
+                0.5
+            } else {
+                0.0
+            },
+        })
     }
-    let base = reg::FETCH_CONSTANTS + 2 * fetch.vertex_constant();
-    let (first, second) = (r.get(base), r.get(base + 1));
-    if first & 3 != 3 {
-        return Err("resolve rectangle: invalid vertex fetch constant".into());
-    }
-    let start = r.get(reg::VGT_INDX_OFFSET);
-    let center = if r.get(reg::PA_SU_VTX_CNTL) & PIX_CENTER_OPENGL == 0 {
-        0.5
-    } else {
-        0.0
-    };
-    let address = physical_address(first & !3);
-    let words = (second >> 2) & 0xFF_FFFF;
-    let mut vertices = [[0.0; 2]; 3];
-    for (vertex, xy) in vertices.iter_mut().enumerate() {
-        let word = start
-            .checked_add(vertex as u32)
-            .and_then(|index| index.checked_mul(fetch.vertex_stride()))
-            .and_then(|word| word.checked_add(fetch.vertex_offset()))
-            .filter(|&word| word.checked_add(2).is_some_and(|end| end <= words))
-            .ok_or("resolve rectangle: vertex fetch outside its buffer")?;
+
+    fn read<const N: usize>(
+        &self,
+        bus: &mut dyn GpuBus,
+        vertex: u32,
+        component: u32,
+    ) -> Result<[u8; N], String> {
+        let word = self
+            .start
+            .checked_add(vertex)
+            .and_then(|i| i.checked_mul(self.fetch.vertex_stride()))
+            .and_then(|w| w.checked_add(self.fetch.vertex_offset()))
+            .and_then(|w| w.checked_add(component))
+            .filter(|w| {
+                w.checked_add(N as u32 / 4)
+                    .is_some_and(|end| end <= self.words)
+            })
+            .ok_or("rectangles: vertex fetch outside its buffer")?;
         let at = word
             .checked_mul(4)
-            .and_then(|offset| address.checked_add(offset))
-            .filter(|&at| at <= frey_gpu::bus::PHYSICAL_MASK - 7)
-            .ok_or("resolve rectangle: vertex address overflow")?;
-        let mut bytes = [0; 8];
+            .and_then(|offset| self.address.checked_add(offset))
+            .filter(|&at| at <= frey_gpu::bus::PHYSICAL_MASK - (N as u32 - 1))
+            .ok_or("rectangles: vertex address overflow")?;
+        let mut bytes = [0; N];
         bus.read_bytes(at, &mut bytes);
-        frey_gpu::compressed::swap_endian(&mut bytes, second & 3);
-        for (axis, value) in xy.iter_mut().enumerate() {
-            *value = f32::from_le_bytes(bytes[axis * 4..axis * 4 + 4].try_into().unwrap());
-        }
+        frey_gpu::compressed::swap_endian(&mut bytes, self.endian);
+        Ok(bytes)
     }
-    bounds(vertices, center)
+
+    fn bounds(&self, bus: &mut dyn GpuBus, first: u32) -> Result<[i32; 4], String> {
+        let mut vertices = [[0.0; 2]; 3];
+        for (corner, xy) in vertices.iter_mut().enumerate() {
+            let bytes = self.read::<8>(bus, first + corner as u32, 0)?;
+            for (value, word) in xy.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                *value = f32::from_le_bytes(*word);
+            }
+        }
+        bounds(vertices, self.center)
+    }
 }
 
 /// Screen-space rectangles a RECTLIST draw of any number of rectangles covers, exclusive
@@ -92,76 +129,26 @@ pub(crate) fn rectangle(bus: &mut dyn GpuBus, draw: &Draw<'_>) -> Result<[i32; 4
 /// follow it). Fable II marks the borders of its 280×180 and 560×360 passes with two such
 /// rectangles in one depth-only draw (`VulkanRenderer::depth_as_color`).
 pub(crate) fn rectangles(bus: &mut dyn GpuBus, draw: &Draw<'_>) -> Result<Vec<[i32; 4]>, String> {
-    if draw.primitive() != RECTANGLE_LIST
-        || draw.count() == 0
-        || draw.count() % 3 != 0
-        || draw.source_select() != SOURCE_AUTO
-    {
-        return Err("rectangles: expected auto-indexed RECTLIST vertices".into());
-    }
-    let fetch = position_fetch(draw.vertex_shader, XY)?;
-    let r = bus.registers();
-    if r.get(reg::PA_CL_VTE_CNTL) & XY_SCREEN_SPACE == 0 {
-        return Err("rectangles: viewport-transformed positions are unsupported".into());
-    }
-    let base = reg::FETCH_CONSTANTS + 2 * fetch.vertex_constant();
-    let (first, second) = (r.get(base), r.get(base + 1));
-    if first & 3 != 3 {
-        return Err("rectangles: invalid vertex fetch constant".into());
-    }
-    let start = r.get(reg::VGT_INDX_OFFSET);
-    let center = if r.get(reg::PA_SU_VTX_CNTL) & PIX_CENTER_OPENGL == 0 {
-        0.5
-    } else {
-        0.0
-    };
-    let address = physical_address(first & !3);
-    let words = (second >> 2) & 0xFF_FFFF;
-    let mut out = Vec::new();
-    for rectangle in 0..draw.count() / 3 {
-        let mut vertices = [[0.0; 2]; 3];
-        for (corner, xy) in vertices.iter_mut().enumerate() {
-            let vertex = rectangle * 3 + corner as u32;
-            let word = start
-                .checked_add(vertex)
-                .and_then(|index| index.checked_mul(fetch.vertex_stride()))
-                .and_then(|word| word.checked_add(fetch.vertex_offset()))
-                .filter(|&word| word.checked_add(2).is_some_and(|end| end <= words))
-                .ok_or("rectangles: vertex fetch outside its buffer")?;
-            let at = word
-                .checked_mul(4)
-                .and_then(|offset| address.checked_add(offset))
-                .filter(|&at| at <= frey_gpu::bus::PHYSICAL_MASK - 7)
-                .ok_or("rectangles: vertex address overflow")?;
-            let mut bytes = [0; 8];
-            bus.read_bytes(at, &mut bytes);
-            frey_gpu::compressed::swap_endian(&mut bytes, second & 3);
-            for (axis, value) in xy.iter_mut().enumerate() {
-                *value = f32::from_le_bytes(bytes[axis * 4..axis * 4 + 4].try_into().unwrap());
-            }
-        }
-        out.push(bounds(vertices, center)?);
-    }
-    Ok(out)
+    let fetch = rectangle_fetch(draw, XY)?;
+    let positions = PositionBuffer::new(bus, fetch)?;
+    (0..draw.count())
+        .step_by(3)
+        .map(|i| positions.bounds(bus, i))
+        .collect()
 }
 
 /// The depth every pixel of the rectangles of `rectangles` gets: the one z its vertices carry,
-/// when the shader exports the whole fetched position unchanged, w is one and no viewport
-/// scale or offset applies to z. A title's clear of depth drawn as a rectangle
+/// when the shader exports the whole fetched position unchanged and w is one. The caller
+/// already requires disabled clipping. Apply the same Z offset as folded_transform before
+/// clamping, so a constant-depth clear can be shared across MSAA layouts.
 pub(crate) fn rectangles_depth(bus: &mut dyn GpuBus, draw: &Draw<'_>) -> Result<f32, String> {
-    if draw.primitive() != RECTANGLE_LIST
-        || draw.count() == 0
-        || draw.count() % 3 != 0
-        || draw.source_select() != SOURCE_AUTO
-    {
-        return Err("rectangles: expected auto-indexed RECTLIST vertices".into());
-    }
-    let fetch = position_fetch(draw.vertex_shader, XYZW)?;
+    let fetch = rectangle_fetch(draw, XYZW)?;
     let r = bus.registers();
     let transform = r.get(reg::PA_CL_VTE_CNTL);
-    if transform & XY_SCREEN_SPACE == 0 || transform & (Z_SCALE_ENABLE | Z_OFFSET_ENABLE) != 0 {
+    if transform & XY_SCREEN_SPACE == 0 || transform & Z_SCALE_ENABLE != 0 {
         return Err("rectangles: viewport-transformed positions are unsupported".into());
     }
+    let offset = f32::from_bits(r.get(reg::PA_CL_VPORT_XSCALE + 5));
     let swizzle = fetch.dest_swizzle();
     if (swizzle >> 9) & 7 != SWIZZLE_ONE {
         return Err("rectangles: w is not one".into());
@@ -170,40 +157,21 @@ pub(crate) fn rectangles_depth(bus: &mut dyn GpuBus, draw: &Draw<'_>) -> Result<
         SWIZZLE_ZERO => 0.0,
         SWIZZLE_ONE => 1.0,
         SWIZZLE_Z if fetch.vertex_format() == FLOAT3 && fetch.vertex_stride() >= 3 => {
-            let base = reg::FETCH_CONSTANTS + 2 * fetch.vertex_constant();
-            let (first, second) = (r.get(base), r.get(base + 1));
-            if first & 3 != 3 {
-                return Err("rectangles: invalid vertex fetch constant".into());
-            }
-            let start = r.get(reg::VGT_INDX_OFFSET);
-            let address = physical_address(first & !3);
-            let words = (second >> 2) & 0xFF_FFFF;
-            let mut depth: Option<f32> = None;
-            for vertex in 0..draw.count() {
-                let word = start
-                    .checked_add(vertex)
-                    .and_then(|index| index.checked_mul(fetch.vertex_stride()))
-                    .and_then(|word| word.checked_add(fetch.vertex_offset()))
-                    .filter(|&word| word.checked_add(3).is_some_and(|end| end <= words))
-                    .ok_or("rectangles: vertex fetch outside its buffer")?;
-                let at = word
-                    .checked_add(2)
-                    .and_then(|word| word.checked_mul(4))
-                    .and_then(|offset| address.checked_add(offset))
-                    .filter(|&at| at <= frey_gpu::bus::PHYSICAL_MASK - 3)
-                    .ok_or("rectangles: vertex address overflow")?;
-                let mut bytes = [0; 4];
-                bus.read_bytes(at, &mut bytes);
-                frey_gpu::compressed::swap_endian(&mut bytes, second & 3);
-                let z = f32::from_le_bytes(bytes);
-                if depth.is_some_and(|d| d.to_bits() != z.to_bits()) {
+            let positions = PositionBuffer::new(bus, fetch)?;
+            let first = positions.read::<4>(bus, 0, 2)?;
+            for vertex in 1..draw.count() {
+                if positions.read::<4>(bus, vertex, 2)? != first {
                     return Err("rectangles: z differs between vertices".into());
                 }
-                depth = Some(z);
             }
-            depth.ok_or("rectangles: no vertices")?
+            f32::from_le_bytes(first)
         }
         _ => return Err("rectangles: z is not the vertex's or a constant".into()),
+    };
+    let depth = if transform & Z_OFFSET_ENABLE != 0 {
+        depth + offset
+    } else {
+        depth
     };
     if !depth.is_finite() {
         return Err("rectangles: z is not a number".into());
@@ -213,36 +181,15 @@ pub(crate) fn rectangles_depth(bus: &mut dyn GpuBus, draw: &Draw<'_>) -> Result<
 
 /// The vertex fetch whose register the shader exports unchanged as the position: the
 /// components `mask` (XY or XYZW) of a float2 or float3 vertex in the same ones of the register
-fn position_fetch(words: &[u32], mask: u32) -> Result<Fetch, String> {
-    let slots = slots(words);
-    let mut first_instruction = slots.len();
-    let mut instructions: Vec<(bool, Slot)> = Vec::new();
-    'clauses: for (index, slot) in slots.iter().enumerate() {
-        if index >= first_instruction {
-            break;
-        }
-        for clause in cf_pair(*slot) {
-            match clause.opcode() {
-                CfOpcode::Exec | CfOpcode::ExecEnd => {
-                    let address = clause.exec_address() as usize;
-                    let count = clause.exec_count() as usize;
-                    first_instruction = first_instruction.min(address);
-                    let body = slots
-                        .get(address..address + count)
-                        .ok_or("rectangles: truncated vertex shader")?;
-                    for (i, &instruction) in body.iter().enumerate() {
-                        instructions
-                            .push((clause.exec_sequence() & (1 << (2 * i)) != 0, instruction));
-                    }
-                    if clause.opcode().is_end() {
-                        break 'clauses;
-                    }
-                }
-                CfOpcode::Alloc | CfOpcode::Nop | CfOpcode::MarkVsFetchDone => {}
-                _ => return Err("rectangles: vertex shader control flow is unsupported".into()),
-            }
-        }
+fn rectangle_fetch(draw: &Draw<'_>, mask: u32) -> Result<Fetch, String> {
+    if draw.primitive() != RECTANGLE_LIST
+        || draw.count() == 0
+        || !draw.count().is_multiple_of(3)
+        || draw.source_select() != SOURCE_AUTO
+    {
+        return Err("rectangles: expected auto-indexed RECTLIST vertices".into());
     }
+    let instructions = straight_line_shader(draw.vertex_shader)?;
     // The position export: MAX of one temporary with itself, unchanged
     let register = instructions
         .iter()
@@ -312,16 +259,17 @@ fn position_fetch(words: &[u32], mask: u32) -> Result<Fetch, String> {
     Ok(fetch)
 }
 
-fn pass_through_fetch(words: &[u32]) -> Result<Fetch, String> {
-    let slots = slots(words);
+/// Resolve and clear have different export restrictions but both need a complete,
+/// straight-line shader. An unterminated prefix cannot establish a pass-through.
+fn straight_line_shader(words: &[u32]) -> Result<Vec<(bool, Slot)>, String> {
+    let slots = words.as_chunks::<3>().0;
     let mut first_instruction = slots.len();
     let mut instructions: Vec<(bool, Slot)> = Vec::new();
-    let mut ended = false;
-    'clauses: for (index, slot) in slots.iter().enumerate() {
+    for (index, slot) in slots.iter().enumerate() {
         if index >= first_instruction {
             break;
         }
-        for clause in cf_pair(*slot) {
+        for clause in cf_pair(Slot::from_words(*slot)) {
             match clause.opcode() {
                 CfOpcode::Exec | CfOpcode::ExecEnd => {
                     let address = clause.exec_address() as usize;
@@ -329,26 +277,28 @@ fn pass_through_fetch(words: &[u32]) -> Result<Fetch, String> {
                     first_instruction = first_instruction.min(address);
                     let body = slots
                         .get(address..address + count)
-                        .ok_or("resolve rectangle: truncated vertex shader")?;
+                        .ok_or("rectangles: truncated vertex shader")?;
                     for (i, &instruction) in body.iter().enumerate() {
-                        instructions
-                            .push((clause.exec_sequence() & (1 << (2 * i)) != 0, instruction));
+                        instructions.push((
+                            clause.exec_sequence() & (1 << (2 * i)) != 0,
+                            Slot::from_words(instruction),
+                        ));
                     }
                     if clause.opcode().is_end() {
-                        ended = true;
-                        break 'clauses;
+                        return Ok(instructions);
                     }
                 }
                 CfOpcode::Alloc | CfOpcode::Nop | CfOpcode::MarkVsFetchDone => {}
-                _ => {
-                    return Err(
-                        "resolve rectangle: vertex shader control flow is unsupported".into(),
-                    )
-                }
+                _ => return Err("rectangles: vertex shader control flow is unsupported".into()),
             }
         }
     }
-    if !ended || instructions.len() != 2 || !instructions[0].0 || instructions[1].0 {
+    Err("rectangles: vertex shader has no EXEC_END".into())
+}
+
+fn pass_through_fetch(words: &[u32]) -> Result<Fetch, String> {
+    let instructions = straight_line_shader(words)?;
+    if instructions.len() != 2 || !instructions[0].0 || instructions[1].0 {
         return Err("resolve rectangle: expected a vertex fetch and position export".into());
     }
     let fetch = Fetch(instructions[0].1);
@@ -494,6 +444,14 @@ mod tests {
         // One vertex at another depth: no single value
         bus.memory[64 + 12 + 8..][..4].copy_from_slice(&0.5f32.to_le_bytes());
         assert!(rectangles_depth(&mut bus, &draw_of(&float3)).is_err());
+        bus.registers
+            .set(reg::PA_CL_VTE_CNTL, XY_SCREEN_SPACE | Z_OFFSET_ENABLE);
+        bus.registers
+            .set(reg::PA_CL_VPORT_XSCALE + 5, (-0.25f32).to_bits());
+        assert_eq!(rectangles_depth(&mut bus, &draw_of(&SHADER)), Ok(0.75));
+        bus.registers
+            .set(reg::PA_CL_VPORT_XSCALE + 5, f32::NAN.to_bits());
+        assert!(rectangles_depth(&mut bus, &draw_of(&SHADER)).is_err());
         // A viewport scale on z: not the vertex's depth any more
         bus.registers
             .set(reg::PA_CL_VTE_CNTL, XY_SCREEN_SPACE | Z_SCALE_ENABLE);

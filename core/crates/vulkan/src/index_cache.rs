@@ -13,21 +13,14 @@
 //! again and again (`VOLATILE_REWRITES` times) is no longer cached: watching it costs a page
 //! protection change per rewrite.
 
-/// Looked up for every draw: the fast hasher (`frey_gpu::fast_hash`)
-type HashMap<K, V> = frey_gpu::fast_hash::FastMap<K, V>;
-
 use std::num::NonZeroU32;
 
 use ash::vk;
 
-use crate::vertex_cache::{Entry, PlaceCache};
+use crate::vertex_cache::{Entry, PageVolatility, PlaceCache};
 
 /// Words of the index cache buffer (32 MiB)
 pub const WORDS: u32 = 8 << 20;
-/// Rewrites of one index buffer after which it is prepared per draw again
-const VOLATILE_REWRITES: u8 = 4;
-/// Index buffers remembered as rewritten at most (all forgotten beyond)
-const REWRITE_RECORDS: usize = 16384;
 
 /// What a prepared list depends on besides the guest bytes
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -136,8 +129,8 @@ pub(crate) enum Found {
 
 pub struct IndexCache {
     places: PlaceCache<Key, Prepared>,
-    /// Times each index buffer changed under its entry
-    rewrites: HashMap<Key, u8>,
+    /// Per-physical-page volatility tracker (shared across offsets/keys on the same page).
+    page_volatility: PageVolatility,
     /// Draws that bound a list made earlier, lists made, draws of rewritten buffers (report)
     pub reused: u64,
     pub made: u64,
@@ -148,7 +141,7 @@ impl IndexCache {
     pub fn new() -> Self {
         Self {
             places: PlaceCache::with_words(WORDS),
-            rewrites: HashMap::default(),
+            page_volatility: PageVolatility::new(),
             reused: 0,
             made: 0,
             volatile: 0,
@@ -209,53 +202,75 @@ impl IndexCache {
 
     /// Looks up a list backed by guest memory. A matching checked epoch avoids
     /// the range version query. Otherwise the query and volatility check precede reuse.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn find(
         &mut self,
         key: Key,
+        start: u32,
+        bytes: u32,
+        frame: u64,
         epoch: Option<u64>,
         check_epoch: bool,
         submission: u64,
         version: impl FnOnce() -> Option<u32>,
     ) -> Found {
+        self.page_volatility.expire(frame);
+        if self.page_volatility.is_volatile(start, bytes, frame) {
+            self.volatile += 1;
+            return Found::Unkept;
+        }
         let mut entry = self.places.entry_mut(key);
         if let Some(entry) = entry
             .as_deref_mut()
             .filter(|entry| check_epoch && epoch.is_some() && entry.data.checked == epoch)
         {
+            let later_submission = entry.last_used < submission;
             entry.touch(submission);
             self.reused += 1;
-            return Found::Hit(*entry);
+            let hit = *entry;
+            if later_submission {
+                self.page_volatility.record_clean_hit(start, bytes, frame);
+            }
+            return Found::Hit(hit);
         }
         let Some(version) = version() else {
             return Found::Unkept;
         };
-        if self
-            .rewrites
-            .get(&key)
-            .is_some_and(|&count| count >= VOLATILE_REWRITES)
-        {
-            self.volatile += 1;
-            return Found::Unkept;
-        }
         let Some(entry) = entry.filter(|entry| entry.version == version) else {
             return Found::Miss(version);
         };
+        let later_submission = entry.last_used < submission;
         entry.data.checked = epoch;
         entry.touch(submission);
         self.reused += 1;
-        Found::Hit(*entry)
+        let hit = *entry;
+        if later_submission {
+            self.page_volatility.record_clean_hit(start, bytes, frame);
+        }
+        Found::Hit(hit)
+    }
+
+    /// Observes page versions before placing a watch on `[start, start + bytes)`.
+    /// Returns `true` if any covered page is volatile (caller should keep the list unkept).
+    pub(crate) fn observe_before_watch(
+        &mut self,
+        start: u32,
+        bytes: u32,
+        frame: u64,
+        page_version: impl FnMut(u32) -> Option<u32>,
+    ) -> bool {
+        let volatile = self
+            .page_volatility
+            .observe_before_watch(start, bytes, frame, page_version);
+        if volatile {
+            self.volatile += 1;
+        }
+        volatile
     }
 
     /// A place for a list of `words` indices of `key` (none when the buffer is full of lists
-    /// still read); a list made before for other bytes counts as a rewrite
-    pub fn place(&mut self, key: Key, words: u32, retired: u64) -> Option<u32> {
-        if self.places.get(key).is_some() {
-            if self.rewrites.len() >= REWRITE_RECORDS {
-                self.rewrites.clear();
-            }
-            let count = self.rewrites.entry(key).or_default();
-            *count = count.saturating_add(1);
-        }
+    /// still read)
+    pub fn place(&mut self, _key: Key, words: u32, retired: u64) -> Option<u32> {
         self.places.release(retired);
         self.places.allocate(words, retired)
     }
@@ -344,8 +359,16 @@ mod tests {
         packed.data.packed_count = NonZeroU32::new(5);
         cache.insert(key(), packed);
 
-        let Found::Hit(hit) = cache.find(key(), Some(1), true, 1, || panic!("epoch matched"))
-        else {
+        let Found::Hit(hit) = cache.find(
+            key(),
+            0x1000,
+            12,
+            1,
+            Some(1),
+            true,
+            1,
+            || panic!("epoch matched"),
+        ) else {
             panic!("expected a cached list");
         };
         assert_eq!(hit.last_used, 1);
@@ -355,19 +378,19 @@ mod tests {
         assert_eq!(range.count, 5);
 
         assert!(matches!(
-            cache.find(key(), Some(1), false, 2, || Some(8)),
+            cache.find(key(), 0x1000, 12, 1, Some(1), false, 2, || Some(8)),
             Found::Miss(8)
         ));
         assert!(matches!(
-            cache.find(key(), None, true, 2, || None),
+            cache.find(key(), 0x1000, 12, 1, None, true, 2, || None),
             Found::Unkept
         ));
         assert!(matches!(
-            cache.find(key(), Some(2), false, 2, || Some(7)),
+            cache.find(key(), 0x1000, 12, 1, Some(2), false, 2, || Some(7)),
             Found::Hit(hit) if hit.last_used == 2 && hit.data.checked == Some(2)
         ));
         assert!(matches!(
-            cache.find(key(), Some(2), true, 3, || panic!("new epoch was checked")),
+            cache.find(key(), 0x1000, 12, 1, Some(2), true, 3, || panic!("new epoch was checked")),
             Found::Hit(hit) if hit.last_used == 3
         ));
         assert_eq!(cache.reused, 3);
@@ -406,23 +429,29 @@ mod tests {
     #[test]
     fn a_buffer_rewritten_again_and_again_stops_being_cached() {
         let mut cache = IndexCache::new();
-        for version in 0..=u32::from(VOLATILE_REWRITES) {
+        for version in 0..=4u32 {
+            let k = Key {
+                base: 0x1000 + version * 16,
+                ..key()
+            };
             assert!(matches!(
-                cache.find(key(), None, false, 1, || Some(version)),
+                cache.find(k, k.base, 12, u64::from(version) + 1, None, false, 1, || Some(version)),
                 Found::Miss(checked) if checked == version
             ));
-            let place = cache.place(key(), 6, u64::from(version)).unwrap();
-            cache.insert(key(), entry(place, version));
+            let volatile = cache.observe_before_watch(k.base, 12, u64::from(version) + 1, |_| {
+                Some(version)
+            });
+            assert_eq!(volatile, version == 4);
+            if !volatile {
+                let place = cache.place(k, 6, u64::from(version)).unwrap();
+                cache.insert(k, entry(place, version));
+            }
         }
-        assert!(matches!(
-            cache.find(key(), None, false, 1, || None),
-            Found::Unkept
-        ));
-        assert_eq!(cache.volatile, 0);
-        assert!(matches!(
-            cache.find(key(), None, false, 1, || Some(u32::from(VOLATILE_REWRITES))),
-            Found::Unkept
-        ));
         assert_eq!(cache.volatile, 1);
+        assert!(matches!(
+            cache.find(key(), 0x1000, 12, 6, None, false, 1, || Some(5)),
+            Found::Unkept
+        ));
+        assert_eq!(cache.volatile, 2);
     }
 }

@@ -12,7 +12,7 @@ use super::{Core, ExecResult, Exit, Flow};
 use crate::isa::fields::spr;
 use crate::isa::fields::{crfd, field, ra, rb, rt};
 use crate::memory::Memory;
-use crate::state::{msr, Xer};
+use crate::state::{msr, TimeBaseSpr, Xer};
 
 /// Special register numbers (Book I 3.3.14, Book II 4.1, AltiVec PEM 2.3.1)
 mod spr_number {
@@ -20,8 +20,6 @@ mod spr_number {
     pub const LR: u16 = 8;
     pub const CTR: u16 = 9;
     pub const VRSAVE: u16 = 256;
-    pub const TIME_BASE: u16 = 268;
-    pub const TIME_BASE_UPPER: u16 = 269;
 }
 
 /// mfocrf/mtocrf field mask: IBM bits 12-19
@@ -45,18 +43,20 @@ pub fn sc<M: Memory>(_core: &mut Core<M>, word: u32) -> ExecResult {
 
 pub fn mfspr<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     let number = spr(word);
-    let value = match number {
-        spr_number::XER => core.state.xer.to_bits(),
-        spr_number::LR => core.state.lr,
-        spr_number::CTR => core.state.ctr,
-        spr_number::VRSAVE => core.state.vrsave as u64,
-        spr_number::TIME_BASE => core.state.time_base,
-        spr_number::TIME_BASE_UPPER => core.state.time_base >> 32,
-        _ => {
-            return Err(Exit::UnknownSpecialRegister {
-                number,
-                write: false,
-            })
+    let value = if let Some(tb) = TimeBaseSpr::from_spr(number) {
+        core.state.time_base.read(tb)
+    } else {
+        match number {
+            spr_number::XER => core.state.xer.to_bits(),
+            spr_number::LR => core.state.lr,
+            spr_number::CTR => core.state.ctr,
+            spr_number::VRSAVE => core.state.vrsave as u64,
+            _ => {
+                return Err(Exit::UnknownSpecialRegister {
+                    number,
+                    write: false,
+                })
+            }
         }
     };
     core.set_gpr(rt(word), value);

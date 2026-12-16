@@ -16,7 +16,24 @@ const OVERLAPPED_EVENT: u32 = 12;
 const OVERLAPPED_EXTENDED_ERROR: u32 = 24;
 pub const ERROR_IO_PENDING: u64 = 997;
 
-/// Completes an XOVERLAPPED at once: result, length, the event signaled.
+/// HRESULT_FROM_WIN32: a Win32 error code as the HRESULT of its facility; success and
+/// values already in HRESULT form are kept
+const FACILITY_WIN32_ERROR: u32 = 0x8007_0000;
+const WIN32_CODE_MASK: u32 = 0xFFFF;
+const HRESULT_SEVERITY_ERROR: u32 = 0x8000_0000;
+
+fn hresult_from_win32(result: u32) -> u32 {
+    if result == 0 || result & HRESULT_SEVERITY_ERROR != 0 {
+        result
+    } else {
+        FACILITY_WIN32_ERROR | (result & WIN32_CODE_MASK)
+    }
+}
+
+/// Completes an XOVERLAPPED at once: result, length, the event signaled. The extended error
+/// is the result as an HRESULT (XGetOverlappedExtendedError's form): Red Dead Redemption
+/// (82857120) takes an empty save enumeration as finished only from 0x80070012, and a raw
+/// ERROR_NO_MORE_FILES there showed "an unexpected error occurred while loading the game"
 pub fn complete_overlapped(
     call: &mut Call,
     overlapped: u32,
@@ -27,11 +44,19 @@ pub fn complete_overlapped(
         .write_u32(overlapped + OVERLAPPED_RESULT, result)?;
     call.memory
         .write_u32(overlapped + OVERLAPPED_LENGTH, length)?;
-    call.memory
-        .write_u32(overlapped + OVERLAPPED_EXTENDED_ERROR, result)?;
+    call.memory.write_u32(
+        overlapped + OVERLAPPED_EXTENDED_ERROR,
+        hresult_from_win32(result),
+    )?;
     let event = call.memory.read_u32(overlapped + OVERLAPPED_EVENT)?;
     if event != 0 {
         if let Some(object) = call.kernel.handles.object(event) {
+            let _held = call
+                .kernel
+                .scheduler
+                .contended
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             crate::kernel::objects::set_signal_state(call.memory, object, 1)?;
         }
     }

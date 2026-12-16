@@ -69,8 +69,6 @@ pub const RBBM_STATUS_IDLE: u32 = 0;
 pub struct Registers {
     values: Arc<[AtomicU32]>,
     ring_publication: Option<Arc<Mutex<crate::ring_publication::RingPublication>>>,
-    /// Writes to the vertex and the pixel shader float constants (`constant_writes`)
-    constant_writes: Arc<[AtomicU64; 2]>,
     /// Float constant vectors written since `take_constant_dirty` (bit n = vector n of 512)
     constant_dirty: Arc<[AtomicU64; 8]>,
     /// The display controller block (bytes 0x6000-0x67FF: scanout, gamma LUT): what the display
@@ -95,7 +93,6 @@ impl Default for Registers {
         Self {
             values: (0..REGISTER_COUNT).map(|_| AtomicU32::new(0)).collect(),
             ring_publication: crate::ring_publication::enabled().then(Arc::default),
-            constant_writes: Arc::default(),
             constant_dirty: Arc::default(),
             display: Arc::default(),
         }
@@ -158,13 +155,6 @@ impl Registers {
         self.reset_ring_publication(size);
     }
 
-    /// How many writes the vertex and the pixel shader constants have had: a reader that
-    /// copied them at one count need not compare them again while it stays (a draw compared
-    /// 2 × 4 KiB of constants with the previous draw's: 2-3 % of the GPU thread)
-    pub fn constant_writes(&self) -> [u64; 2] {
-        [0, 1].map(|stage| self.constant_writes[stage].load(Ordering::Relaxed))
-    }
-
     /// The float constant vectors written since the last call (bit n of word n / 64: vector
     /// n, vertex 0-255, pixel 256-511). One reader takes them (the renderer): with them it
     /// compares only what was written instead of every constant a draw reads
@@ -172,18 +162,12 @@ impl Registers {
         std::array::from_fn(|word| self.constant_dirty[word].swap(0, Ordering::Relaxed))
     }
 
-    /// Counts writes to registers `first..end` that touch the float constants and marks
-    /// their vectors (`take_constant_dirty`); after the values are stored
-    fn note_constant_writes(&self, first: u32, end: u32) {
+    /// Mark the vectors touched by a register run after storing its values. The same
+    /// mask tells the renderer whether the stage was written and which vectors to check.
+    fn mark_constant_vectors(&self, first: u32, end: u32) {
         let last = FLOAT_CONSTANT_FIRST + 2 * FLOAT_CONSTANT_STAGE_WORDS;
         if first >= last || end <= FLOAT_CONSTANT_FIRST {
             return;
-        }
-        for stage in 0..2u32 {
-            let low = FLOAT_CONSTANT_FIRST + stage * FLOAT_CONSTANT_STAGE_WORDS;
-            if first < low + FLOAT_CONSTANT_STAGE_WORDS && end > low {
-                self.constant_writes[stage as usize].fetch_add(1, Ordering::Relaxed);
-            }
         }
         let from = (first.max(FLOAT_CONSTANT_FIRST) - FLOAT_CONSTANT_FIRST) / 4;
         let to = (end.min(last) - FLOAT_CONSTANT_FIRST).div_ceil(4);
@@ -259,7 +243,7 @@ impl Registers {
             slot.store(value, Ordering::Relaxed);
         }
         if register.wrapping_sub(FLOAT_CONSTANT_FIRST) < 2 * FLOAT_CONSTANT_STAGE_WORDS {
-            self.note_constant_writes(register, register + 1);
+            self.mark_constant_vectors(register, register + 1);
         }
     }
 
@@ -271,7 +255,7 @@ impl Registers {
             if let (Some(slot), Some(&last)) = (self.values.get(first as usize), values.last()) {
                 slot.store(last, Ordering::Relaxed);
             }
-            self.note_constant_writes(first, first + 1);
+            self.mark_constant_vectors(first, first + 1);
             return;
         }
         let start = first as usize;
@@ -281,32 +265,47 @@ impl Registers {
                 slot.store(value, Ordering::Relaxed);
             }
         }
-        self.note_constant_writes(first, first + values.len() as u32);
+        self.mark_constant_vectors(first, first + values.len() as u32);
     }
 
     /// `set_run` with the values as big-endian words in `bytes`: a packet's payload read in
     /// place from guest memory (`GpuBus::shared_registers`), with no copy of it in between.
     /// Takes `&self` because the bus lends the memory and the registers at once.
     pub fn set_run_be_bytes(&self, first: u32, bytes: &[u8], one_register: bool) {
-        let values = bytes
-            .chunks_exact(4)
-            .map(|word| u32::from_be_bytes(word.try_into().expect("4 bytes")));
         if one_register {
-            if let (Some(slot), Some(last)) = (self.values.get(first as usize), values.last()) {
+            let last = bytes
+                .chunks_exact(4)
+                .next_back()
+                .map(|word| u32::from_be_bytes([word[0], word[1], word[2], word[3]]));
+            if let (Some(slot), Some(last)) = (self.values.get(first as usize), last) {
                 slot.store(last, Ordering::Relaxed);
             }
-            self.note_constant_writes(first, first + 1);
+            self.mark_constant_vectors(first, first + 1);
             return;
         }
         let count = bytes.len() / 4;
         let start = first as usize;
         let end = (start + count).min(self.values.len());
         if start < end {
-            for (slot, value) in self.values[start..end].iter().zip(values) {
-                slot.store(value, Ordering::Relaxed);
+            let dst = &self.values[start..end];
+            let src = &bytes[..(end - start) * 4];
+            let mut dst_chunks = dst.chunks_exact(4);
+            let mut src_chunks = src.chunks_exact(16);
+            for (d, s) in dst_chunks.by_ref().zip(src_chunks.by_ref()) {
+                d[0].store(u32::from_be_bytes([s[0], s[1], s[2], s[3]]), Ordering::Relaxed);
+                d[1].store(u32::from_be_bytes([s[4], s[5], s[6], s[7]]), Ordering::Relaxed);
+                d[2].store(u32::from_be_bytes([s[8], s[9], s[10], s[11]]), Ordering::Relaxed);
+                d[3].store(u32::from_be_bytes([s[12], s[13], s[14], s[15]]), Ordering::Relaxed);
+            }
+            for (d, s) in dst_chunks
+                .remainder()
+                .iter()
+                .zip(src_chunks.remainder().chunks_exact(4))
+            {
+                d.store(u32::from_be_bytes([s[0], s[1], s[2], s[3]]), Ordering::Relaxed);
             }
         }
-        self.note_constant_writes(first, first + count as u32);
+        self.mark_constant_vectors(first, first + count as u32);
     }
 
     /// Whether `set_run` may write `first..first + count` (no display controller register)
@@ -359,6 +358,23 @@ impl Registers {
 #[cfg(test)]
 mod constant_dirty_tests {
     use super::*;
+
+    #[test]
+    fn big_endian_runs_use_complete_words_and_mark_only_their_destinations() {
+        let registers = Registers::default();
+        let first = FLOAT_CONSTANT_FIRST + FLOAT_CONSTANT_STAGE_WORDS - 1;
+        let bytes = [0x12, 0x34, 0x56, 0x78, 0xAB, 0xCD, 0xEF, 0x01, 0xFF];
+
+        registers.set_run_be_bytes(first, &bytes, true);
+        assert_eq!(registers.get(first), 0xABCD_EF01);
+        assert_eq!(registers.get(first + 1), 0);
+        assert_eq!(registers.take_constant_dirty(), [0, 0, 0, 1 << 63, 0, 0, 0, 0]);
+
+        registers.set_run_be_bytes(first, &bytes, false);
+        assert_eq!(registers.get(first), 0x1234_5678);
+        assert_eq!(registers.get(first + 1), 0xABCD_EF01);
+        assert_eq!(registers.take_constant_dirty(), [0, 0, 0, 1 << 63, 1, 0, 0, 0]);
+    }
 
     #[test]
     fn runs_mark_exactly_their_vectors() {

@@ -6,16 +6,18 @@
 #[cfg(test)]
 mod batch_tests;
 pub(crate) mod critical_section;
+pub(crate) mod critical_section_routines;
 mod crypt;
 mod debug;
 mod devices;
 mod dpc;
 mod errors;
-mod executable;
+pub(crate) mod executable;
 pub(crate) mod files;
 mod irql;
 mod lzx;
 mod memory;
+mod nt_status_table;
 mod physical;
 mod pool;
 mod printf;
@@ -146,6 +148,7 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ("ExCreateThread", threads::ex_create_thread),
     ("MmMapIoSpace", physical::mm_map_io_space),
     ("KeInitializeDpc", dpc::ke_initialize_dpc),
+    ("KeInsertQueueDpc", dpc::ke_insert_queue_dpc),
     (
         "ExRegisterTitleTerminateNotification",
         process::ex_register_title_terminate_notification,
@@ -248,6 +251,7 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ("NtCreateEvent", sync::nt_create_event),
     ("NtSetEvent", sync::nt_set_event),
     ("NtClearEvent", sync::nt_clear_event),
+    ("NtPulseEvent", sync::nt_pulse_event),
     ("KeSetEvent", sync::ke_set_event),
     ("KeResetEvent", sync::ke_reset_event),
     ("NtCreateSemaphore", sync::nt_create_semaphore),
@@ -290,6 +294,7 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ("NtQueryInformationFile", files::nt_query_information_file),
     ("NtSetInformationFile", files::nt_set_information_file),
     ("NtWriteFile", files::nt_write_file),
+    ("NtWriteFileGather", files::nt_write_file_gather),
     (
         "NtQueryFullAttributesFile",
         files::nt_query_full_attributes_file,
@@ -324,6 +329,10 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     (
         "XMASetInputBufferReadOffset",
         xma::xma_set_input_buffer_read_offset,
+    ),
+    (
+        "XMAGetInputBufferReadOffset",
+        xma::xma_get_input_buffer_read_offset,
     ),
     ("XMASetLoopData", xma::xma_set_loop_data),
     ("KeRaiseIrqlToDpcLevel", irql::ke_raise_irql_to_dpc_level),
@@ -447,4 +456,33 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ),
     ("KeEnterCriticalRegion", threads::ke_enter_critical_region),
     ("KeLeaveCriticalRegion", threads::ke_leave_critical_region),
+    ("XUsbcamGetState", process::x_usbcam_get_state),
+    ("XUsbcamSetConfig", process::x_usbcam_set_config),
+    ("XAudioEnableDucker", xaudio::x_audio_enable_ducker),
+    ("XAudioGetDuckerLevel", xaudio::x_audio_get_ducker_level),
+    (
+        "XAudioGetDuckerThreshold",
+        xaudio::x_audio_get_ducker_threshold,
+    ),
+    (
+        "XAudioGetDuckerAttackTime",
+        xaudio::x_audio_get_ducker_attack_time,
+    ),
+    (
+        "XAudioGetDuckerReleaseTime",
+        xaudio::x_audio_get_ducker_release_time,
+    ),
+    (
+        "XAudioGetDuckerHoldTime",
+        xaudio::x_audio_get_ducker_hold_time,
+    ),
+    ("IoDismountVolume", devices::io_dismount_volume),
+    ("IoDismountVolumeByFileHandle", devices::io_dismount_volume),
+    ("NtDeviceIoControlFile", files::nt_device_io_control_file),
+    ("XeCryptSha384Init", crypt::xe_crypt_sha384_init),
+    ("XeCryptSha384Update", crypt::xe_crypt_sha384_update),
+    ("XeCryptSha384Final", crypt::xe_crypt_sha384_final),
+    ("XeCryptSha512Init", crypt::xe_crypt_sha512_init),
+    ("XeCryptSha512Update", crypt::xe_crypt_sha512_update),
+    ("XeCryptSha512Final", crypt::xe_crypt_sha512_final),
 ];

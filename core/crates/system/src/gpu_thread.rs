@@ -77,6 +77,63 @@ struct Shared {
     /// Called with the system thread's wake-up (argument: `true` when GPU interrupts were
     /// raised, `false` when only ring progress moved)
     waker: Mutex<Option<Waker>>,
+    /// Guest physical page addresses that trapped on `PAGE_GPU_READ` and need on-demand
+    /// materialization on the GPU thread.
+    readbacks: Arc<ReadbackRequests>,
+}
+
+/// Shared queue of physical page addresses awaiting `PAGE_GPU_READ` materialization.
+#[derive(Default)]
+pub(crate) struct ReadbackRequests {
+    pending: AtomicBool,
+    pages: Mutex<frey_gpu::fast_hash::FastSet<u32>>,
+}
+
+impl ReadbackRequests {
+    pub(crate) fn push(&self, physical: u32) {
+        let mut pages = self.pages.lock().unwrap_or_else(|e| e.into_inner());
+        if pages.insert(physical) {
+            self.pending.store(true, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn drain_into(&self, out: &mut Vec<u32>) {
+        let mut pages = self.pages.lock().unwrap_or_else(|e| e.into_inner());
+        self.pending.store(false, Ordering::Release);
+        out.extend(pages.drain());
+    }
+}
+
+/// Handle given to `GuestMemory` so guest CPU threads can request on-demand GPU readbacks
+/// without ever locking the command processor on a CPU thread.
+#[derive(Clone)]
+pub(crate) struct ReadbackQueue {
+    requests: Arc<ReadbackRequests>,
+    thread: std::thread::Thread,
+}
+
+impl ReadbackQueue {
+    #[cfg(test)]
+    pub(crate) fn for_test() -> (Self, Arc<ReadbackRequests>) {
+        let requests = Arc::new(ReadbackRequests::default());
+        (
+            Self {
+                requests: requests.clone(),
+                thread: std::thread::current(),
+            },
+            requests,
+        )
+    }
+
+    pub(crate) fn request(&self, physical: u32) {
+        self.requests.push(physical);
+        self.thread.unpark();
+    }
 }
 
 /// A wake-up callback for threads waiting on GPU progress (`true`: interrupt raised)
@@ -134,6 +191,7 @@ impl GpuThread {
                 let mut cpu_time = ThreadCpuTime::new();
                 // CPU writes to the page a wait packet watches wake this thread
                 view.wake_this_thread();
+                view.set_readback_requests(published.readbacks.clone());
                 let mut armed: Option<u32> = None;
                 let mut consumed = 0u64;
                 let mut copied_frame = 0;
@@ -248,6 +306,9 @@ impl GpuThread {
                             continue;
                         }
                     }
+                    if published.readbacks.has_pending() {
+                        continue;
+                    }
                     let slept = std::time::Instant::now();
                     match (progress, waiting_on) {
                         _ if results_pending => std::thread::park_timeout(RESULT_POLL),
@@ -287,6 +348,14 @@ impl GpuThread {
     /// The thread's handle, for waking it from the MMIO window (`kick`)
     pub fn thread(&self) -> Option<std::thread::Thread> {
         self.handle.as_ref().map(|handle| handle.thread().clone())
+    }
+
+    /// Queue through which guest CPU threads request on-demand GPU readbacks.
+    pub(crate) fn readback_queue(&self) -> Option<ReadbackQueue> {
+        self.handle.as_ref().map(|handle| ReadbackQueue {
+            requests: self.shared.readbacks.clone(),
+            thread: handle.thread().clone(),
+        })
     }
 
     /// Lock-free check whether GPU interrupts are queued for `service_graphics`.

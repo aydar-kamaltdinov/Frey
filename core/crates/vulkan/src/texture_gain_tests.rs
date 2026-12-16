@@ -8,6 +8,9 @@
 use super::*;
 use crate::geometry_state::reg;
 use crate::guest_data::half_to_f32;
+use frey_gpu::shader::ucode::{
+    FETCH_GET_COMPUTED_LOD, FETCH_SET_GRADIENTS_HORIZONTAL, FETCH_SET_GRADIENTS_VERTICAL,
+};
 
 const WIDTH: u32 = 32;
 const HEIGHT: u32 = 16;
@@ -767,6 +770,165 @@ fn guest_sampler_lod_bias_changes_pixels_at_implicit_and_explicit_lod() {
     }
 }
 
+/// Texture fetch fields: unnormalized coordinates, USE_COMP_LOD, USE_REG_GRADIENTS
+const UNNORMALIZED: u128 = 1 << 25;
+const COMPUTED_LOD: u128 = 1 << (32 + 28);
+const REGISTER_GRADIENTS: u128 = 1 << 64;
+
+/// Pixel program: `fetches` (fetch slots) in order, then an export of R1
+fn pixel_fetches_program(fetches: &[u128]) -> Vec<u32> {
+    let count = fetches.len() as u128;
+    let sequence: u128 = (0..count).map(|index| 1 << (2 * index)).sum();
+    let clause = (2u128 << 44) | ((count + 1) << 12) | (sequence << 16) | 1;
+    let mut program = words(clause).to_vec();
+    for &fetch in fetches {
+        program.extend(words(fetch));
+    }
+    program.extend(words(export(1, 0)));
+    program
+}
+
+/// Draws `program` over the rows `first..end` with fragment positions in R0
+fn draw_band(
+    renderer: &mut VulkanRenderer,
+    bus: &mut TextureBus,
+    (first, end): (u32, u32),
+    program: &[u32],
+) {
+    bus.band(first, end);
+    draw(renderer, bus, &POSITION, program);
+}
+
+fn is_coarse(pixel: &[u8]) -> bool {
+    pixel[..3].iter().all(|&c| (127..=129).contains(&c)) && pixel[3] == 255
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn set_gradients_replace_the_derivatives_of_the_computed_lod() {
+    // Unnormalized coordinates from the fragment position (whole pixels; Z 0): one texel a
+    // pixel, LOD 0 from the derivatives. TEX_SET_GRADIENTS_H takes (x, 0) and _V (0, y) in
+    // texels: LOD log2(max(x, y)), the base level up to 1 texel and the last (the mean) from 2
+    let mut bus = patterned_mip_texture();
+    bus.registers
+        .set(frey_gpu::registers::SQ_PROGRAM_CNTL, PARAM_GEN);
+    bus.registers
+        .set(reg::FETCH_CONSTANTS + TEXTURE_SLOT * 6 + 4, 1 << 6);
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    let fetch = sample(TEXTURE_SLOT) | UNNORMALIZED | 1 << 28 | COMPUTED_LOD;
+    // Source selects x, z, z and z, y, z
+    let horizontal = u128::from(FETCH_SET_GRADIENTS_HORIZONTAL) | (2 << 2 | 2 << 4) << 26;
+    let vertical = u128::from(FETCH_SET_GRADIENTS_VERTICAL) | (2 | 1 << 2 | 2 << 4) << 26;
+    // LOD_BIAS -4 (1/16 level units): LOD log2(max(x, y)) - 4, below 0 up to 15 texels
+    const BIAS_MINUS_FOUR: u128 = ((-64i32 as u32 & 0x7F) as u128) << (64 + 2);
+    let (half, three_quarters) = (HEIGHT / 2, HEIGHT * 3 / 4);
+    let with = |last: u128| pixel_fetches_program(&[horizontal, vertical, last]);
+    draw_band(
+        &mut renderer,
+        &mut bus,
+        (0, half),
+        &with(fetch | REGISTER_GRADIENTS),
+    );
+    draw_band(
+        &mut renderer,
+        &mut bus,
+        (half, three_quarters),
+        &pixel_fetches_program(&[fetch]),
+    );
+    draw_band(
+        &mut renderer,
+        &mut bus,
+        (three_quarters, HEIGHT),
+        &with(fetch | REGISTER_GRADIENTS | BIAS_MINUS_FOUR),
+    );
+    let pixels = target_pixels(&mut renderer);
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let at = ((y * WIDTH + x) * 4) as usize;
+            let pixel = &pixels[at..at + 4];
+            let (base, coarse) = match y {
+                y if y < half => (x.max(y) <= 1, x.max(y) >= 2),
+                y if y < three_quarters => (true, false),
+                _ => (x < 16, false),
+            };
+            if base {
+                assert!(MIP_COLORS.iter().any(|c| pixel == c), "({x},{y}) {pixel:?}");
+            } else if coarse {
+                assert!(is_coarse(pixel), "({x},{y}) {pixel:?}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn get_computed_lod_returns_the_unclamped_lod_in_x() {
+    // A texture of one level: the computed LOD is still the derivatives' (normalized
+    // coordinates from the fragment position: 32 texels a pixel, LOD 5, read as 1.0), and 0
+    // for unnormalized ones (a texel a pixel)
+    let mut bus = patterned_mip_texture();
+    bus.registers
+        .set(frey_gpu::registers::SQ_PROGRAM_CNTL, PARAM_GEN);
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    let lod = (sample(TEXTURE_SLOT) & !0x1F) | u128::from(FETCH_GET_COMPUTED_LOD) | 1 << 28;
+    let half = HEIGHT / 2;
+    draw_band(
+        &mut renderer,
+        &mut bus,
+        (0, half),
+        &pixel_fetches_program(&[lod]),
+    );
+    draw_band(
+        &mut renderer,
+        &mut bus,
+        (half, HEIGHT),
+        &pixel_fetches_program(&[lod | UNNORMALIZED]),
+    );
+    let pixels = target_pixels(&mut renderer);
+    assert_region(&pixels, 0, half, [255, 0, 0, 255]);
+    assert_region(&pixels, half, HEIGHT, [0, 0, 0, 255]);
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn distance_vector_is_one_then_the_product_of_the_y_components() {
+    // DSTv R1 = R0, R0 with the fragment position (whole pixels) in R0: X 1, Y y * y. With
+    // one source negated Y is -y * y, 0 on the target; Y from either source alone would be
+    // y on one of the two (1 from row 1 on)
+    let mut bus = patterned_mip_texture();
+    bus.registers
+        .set(frey_gpu::registers::SQ_PROGRAM_CNTL, PARAM_GEN);
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    const VECTOR_OPCODE_SHIFT: u32 = 88;
+    const NEGATE_SOURCE_1: u128 = 1 << (32 + 26);
+    const NEGATE_SOURCE_2: u128 = 1 << (32 + 25);
+    let distance =
+        (export(0, 1) & !(1 << 15) & !(0x1F << VECTOR_OPCODE_SHIFT)) | 28 << VECTOR_OPCODE_SHIFT;
+    let clause = (2u128 << 44) | (2 << 12) | 1;
+    let program = |alu: u128| [words(clause), words(alu), words(export(1, 0))].concat();
+    let quarter = HEIGHT / 4;
+    let bands = [
+        ((0, quarter), distance, true),
+        ((quarter, 2 * quarter), distance | NEGATE_SOURCE_1, false),
+        ((2 * quarter, HEIGHT), distance | NEGATE_SOURCE_2, false),
+    ];
+    for (rows, alu, _) in bands {
+        draw_band(&mut renderer, &mut bus, rows, &program(alu));
+    }
+    let pixels = target_pixels(&mut renderer);
+    for ((first, end), _, positive) in bands {
+        for y in first..end {
+            for x in 0..WIDTH {
+                let at = ((y * WIDTH + x) * 4) as usize;
+                let (red, green) = (pixels[at], pixels[at + 1]);
+                assert_eq!(red, 255, "({x},{y})");
+                let expected = if positive && y > 0 { 255 } else { 0 };
+                assert_eq!(green, expected, "({x},{y})");
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires an available headless Vulkan device"]
 fn vertex_texture_fetch_reads_the_shared_runtime_gain_uniforms() {
@@ -904,6 +1066,233 @@ fn resolved_texture_fetch_restores_a_negative_copy_exponent() {
     }
 }
 
+/// Regression for D24FS8 depth resolves sampled as FORMAT_8_8_8_8 and restored into EDRAM
+/// depth/stencil through an aliased 8:8:8:8 colour target:
+/// 1. Every byte of `(D24 << 8) | S8` is distinct and non-zero (`0xD8_96_3C_41`), so any
+///    red/blue swap between `depth_color.frag` and `output_channels` fails immediately.
+/// 2. Sampling the unswapped depth resolve with `SWIZZLE = ZYXW` (`D3DFMT_A8R8G8B8`, as in
+///    Forza Horizon 2 motion-blur depth reconstruction and Far Cry 3 stencil passes) yields
+///    `(D[15:8], D[7:0], S[7:0], D[23:16])`; `SWIZZLE = XYZW` (Fallout: New Vegas) yields
+///    `(S[7:0], D[7:0], D[15:8], D[23:16])`; `RESOLVE_SWAP_RED_BLUE` inverts red and blue.
+/// 3. Writing `(S[7:0], D[7:0], D[15:8], D[23:16])` into an EDRAM 8:8:8:8 target at a depth
+///    buffer's base (and overwriting red alone via `RB_COLOR_MASK = 0x1`, as Far Cry 3's
+///    half-resolution stencil pass does) restores exact E4M20 depth and stencil via
+///    `edram_transfer`.
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn resolved_depth_fetched_as_8888_applies_swizzle_and_restores_edram_depth_stencil() {
+    // 160 = 2 × 80-pixel EDRAM tiles and 5 × 32-texel linear fetch pitch units.
+    const TILE_WIDTH: u32 = 160;
+    // The backing target can have extra rows. Only the scissored rectangle was drawn.
+    const DRAWN_BYTES: usize = (TILE_WIDTH * HEIGHT * 4) as usize;
+    const DEPTH_BASE: u32 = 64;
+    const RESTORE_BASE: u32 = 128;
+    const RESTORED_RESOLVE: u32 = 0xC000;
+    const LIGHTING_TEXTURE: u32 = 0x5000;
+    const DEPTH_WORD: u32 = 0xD896_3C41;
+    const ZYXW: [u32; 4] = [2, 1, 0, 3];
+
+    let set_linear_texture =
+        |bus: &mut TextureBus, address: u32, size: [u32; 2], swizzle: [u32; 4]| {
+            let pitch_units = (size[0].max(32) / 32) << 22;
+            let descriptor = [
+                pitch_units | FETCH_TYPE_TEXTURE,
+                address | FORMAT_8_8_8_8,
+                (size[0] - 1) | ((size[1] - 1) << 13),
+                descriptor_word3(0, swizzle),
+                0,
+                1 << 9,
+            ];
+            for (index, value) in descriptor.into_iter().enumerate() {
+                bus.registers.set(
+                    reg::FETCH_CONSTANTS + TEXTURE_SLOT * 6 + index as u32,
+                    value,
+                );
+            }
+        };
+
+    let mut bus = TextureBus::new([0; 4]);
+    bus.memory.resize(0x20000, 0);
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    let pixel = pixel_sample();
+
+    bus.registers.set(reg::RB_SURFACE_INFO, TILE_WIDTH);
+    bus.registers
+        .set(reg::PA_SC_WINDOW_SCISSOR_BR, TILE_WIDTH | (HEIGHT << 16));
+    for (out, value) in bus.memory[VERTEX_ADDRESS as usize..VERTEX_ADDRESS as usize + 24]
+        .chunks_exact_mut(4)
+        .zip([
+            -0.5f32,
+            -0.5,
+            TILE_WIDTH as f32 - 0.5,
+            -0.5,
+            TILE_WIDTH as f32 - 0.5,
+            HEIGHT as f32 - 0.5,
+        ])
+    {
+        out.copy_from_slice(&value.to_be_bytes());
+    }
+
+    let area = vk::Rect2D {
+        offset: vk::Offset2D::default(),
+        extent: vk::Extent2D {
+            width: TILE_WIDTH,
+            height: HEIGHT,
+        },
+    };
+
+    // Clear D24FS8 depth+stencil to 0xD896_3C41 and resolve unswapped to RESOLVE_ADDRESS.
+    for (register, value) in [
+        (reg::RB_COLOR_INFO, 0),
+        (reg::RB_DEPTH_INFO, DEPTH_FLOAT | DEPTH_BASE),
+        (reg::RB_DEPTH_CLEAR, DEPTH_WORD),
+        (reg::RB_COPY_CONTROL, (1 << 20) | 4),
+        (reg::RB_COPY_DEST_BASE, RESOLVE_ADDRESS),
+        (reg::RB_COPY_DEST_PITCH, TILE_WIDTH | (HEIGHT << 16)),
+        (reg::RB_COPY_DEST_INFO, 0x0000_4302),
+    ] {
+        bus.registers.set(register, value);
+    }
+    renderer
+        .depth_rows((DEPTH_BASE, TILE_WIDTH, 1, 0), HEIGHT)
+        .unwrap();
+    let color0 = renderer.color_target(&mut bus).unwrap();
+    renderer
+        .clear_rect(&mut bus, color0, area, false, true)
+        .unwrap();
+    renderer.resolve_depth(&mut bus, area, [0, 0]).unwrap();
+
+    let read_color_base = |renderer: &mut VulkanRenderer, base: u32| -> Vec<u8> {
+        renderer.finish().unwrap();
+        let target = &renderer.targets[&TargetKey {
+            base,
+            pitch: TILE_WIDTH,
+            format: 0,
+            samples: 1,
+            msaa: 0,
+        }];
+        renderer
+            .context
+            .read_image(&target.image, target.layout)
+            .unwrap()
+    };
+
+    // 1. Unswapped depth resolve sampled with ZYXW (Forza Horizon 2 & Far Cry 3):
+    //    (F.x, F.y, F.z, F.w) = (D[15:8], D[7:0], S[7:0], D[23:16]).
+    bus.registers.set(reg::RB_DEPTHCONTROL, 0);
+    set_linear_texture(&mut bus, RESOLVE_ADDRESS, [TILE_WIDTH, HEIGHT], ZYXW);
+    draw(&mut renderer, &mut bus, &POSITION, &pixel);
+    let zyxw_pixels = read_color_base(&mut renderer, 0);
+    for chunk in zyxw_pixels[..DRAWN_BYTES].chunks_exact(4) {
+        assert_eq!(chunk, &[0x96, 0x3C, 0x41, 0xD8]);
+    }
+
+    // 2. Unswapped depth resolve sampled with XYZW (or ZYXW + shader .zyxw export, as Far Cry 3
+    //    writes into RESTORE_BASE to restore EDRAM depth and stencil):
+    //    (F.x, F.y, F.z, F.w) = (S[7:0], D[7:0], D[15:8], D[23:16]).
+    bus.registers.set(reg::RB_COLOR_INFO, RESTORE_BASE);
+    set_linear_texture(&mut bus, RESOLVE_ADDRESS, [TILE_WIDTH, HEIGHT], IDENTITY);
+    draw(&mut renderer, &mut bus, &POSITION, &pixel);
+    let xyzw_pixels = read_color_base(&mut renderer, RESTORE_BASE);
+    for chunk in xyzw_pixels[..DRAWN_BYTES].chunks_exact(4) {
+        assert_eq!(chunk, &[0x41, 0x3C, 0x96, 0xD8]);
+    }
+
+    // 3. Overwrite stencil alone on the bottom half of RESTORE_BASE with 0x7E using
+    //    RB_COLOR_MASK = 0x1 (red channel only, as Far Cry 3's stencil pass does).
+    bus.write_physical(TEXTURE_ADDRESS, u32::from_be_bytes([0x7E, 0xAA, 0xBB, 0xCC]));
+    set_linear_texture(&mut bus, TEXTURE_ADDRESS, [1, 1], IDENTITY);
+    bus.registers.set(reg::RB_COLOR_MASK, 0x1);
+    bus.registers
+        .set(reg::PA_SC_WINDOW_SCISSOR_TL, (HEIGHT / 2) << 16);
+    draw(&mut renderer, &mut bus, &POSITION, &pixel);
+    bus.registers.set(reg::RB_COLOR_MASK, 0xF);
+    bus.registers.set(reg::PA_SC_WINDOW_SCISSOR_TL, 0);
+
+    // Run a stencil-masked lighting draw (stencil == 0x7E) into base 0 using RESTORE_BASE as
+    // depth/stencil, triggering the EDRAM colour -> depth+stencil load, then resolve RESTORE_BASE.
+    bus.registers.set(reg::RB_COLOR_INFO, 0);
+    bus.registers
+        .set(reg::RB_DEPTH_INFO, DEPTH_FLOAT | RESTORE_BASE);
+    bus.registers.set(reg::RB_COLOR_CLEAR, 0);
+    let color0 = renderer.color_target(&mut bus).unwrap();
+    renderer
+        .clear_rect(&mut bus, color0, area, true, false)
+        .unwrap();
+    // TextureBus reports a constant range version. Use a separate texel so the
+    // cached stencil source is still valid when the lighting draw binds its texture.
+    bus.write_physical(LIGHTING_TEXTURE, u32::from_be_bytes([200, 100, 50, 255]));
+    set_linear_texture(&mut bus, LIGHTING_TEXTURE, [1, 1], IDENTITY);
+    bus.registers.set(
+        reg::RB_DEPTHCONTROL,
+        STENCIL_ENABLE | ((vk::CompareOp::EQUAL.as_raw() as u32) << 8),
+    );
+    bus.registers.set(reg::RB_STENCILREFMASK, 0xFF7E);
+    draw(&mut renderer, &mut bus, &POSITION, &pixel);
+    bus.registers.set(reg::RB_DEPTHCONTROL, 0);
+
+    let lit_pixels = read_color_base(&mut renderer, 0);
+    for y in 0..HEIGHT {
+        let expected_lit = if y < HEIGHT / 2 {
+            [0, 0, 0, 0]
+        } else {
+            [200, 100, 50, 255]
+        };
+        for x in 0..TILE_WIDTH {
+            let at = ((y * TILE_WIDTH + x) * 4) as usize;
+            assert_eq!(
+                &lit_pixels[at..at + 4],
+                &expected_lit,
+                "stencil-masked lighting ({x}, {y})"
+            );
+        }
+    }
+
+    bus.registers.set(reg::RB_COPY_DEST_BASE, RESTORED_RESOLVE);
+    renderer.resolve_depth(&mut bus, area, [0, 0]).unwrap();
+    renderer.finish().unwrap();
+
+    let expected_depth = crate::depth_color::clear_depth(DEPTH_WORD, true);
+    let restored_numeric = &renderer.resolved[&RESTORED_RESOLVE];
+    let numeric_bytes = renderer
+        .context
+        .read_image(&restored_numeric.image, restored_numeric.layout)
+        .unwrap();
+    let restored_packed = &renderer.packed_depth[&RESTORED_RESOLVE];
+    let packed_bytes = renderer
+        .context
+        .read_image(&restored_packed.image, restored_packed.layout)
+        .unwrap();
+    for y in 0..HEIGHT {
+        let expected_stencil = if y < HEIGHT / 2 { 0x41 } else { 0x7E };
+        for x in 0..TILE_WIDTH {
+            let at = ((y * TILE_WIDTH + x) * 4) as usize;
+            let got_depth = f32::from_le_bytes(numeric_bytes[at..at + 4].try_into().unwrap());
+            assert_eq!(got_depth, expected_depth, "restored depth ({x}, {y})");
+            assert_eq!(
+                &packed_bytes[at..at + 4],
+                &[expected_stencil, 0x3C, 0x96, 0xD8],
+                "restored packed depth/stencil ({x}, {y})"
+            );
+        }
+    }
+
+    // 4. Depth resolve with RESOLVE_SWAP_RED_BLUE set sampled as ZYXW trades red and blue.
+    bus.registers
+        .set(reg::RB_DEPTH_INFO, DEPTH_FLOAT | DEPTH_BASE);
+    bus.registers.set(reg::RB_COPY_DEST_BASE, RESOLVE_ADDRESS);
+    bus.registers
+        .set(reg::RB_COPY_DEST_INFO, RESOLVE_SWAP_RED_BLUE | 0x0000_4302);
+    renderer.resolve_depth(&mut bus, area, [0, 0]).unwrap();
+    bus.registers.set(reg::RB_COLOR_INFO, 0);
+    set_linear_texture(&mut bus, RESOLVE_ADDRESS, [TILE_WIDTH, HEIGHT], ZYXW);
+    draw(&mut renderer, &mut bus, &POSITION, &pixel);
+    let swapped_pixels = read_color_base(&mut renderer, 0);
+    for chunk in swapped_pixels[..DRAWN_BYTES].chunks_exact(4) {
+        assert_eq!(chunk, &[0x41, 0x3C, 0x96, 0xD8]);
+    }
+}
+
 #[test]
 fn synthetic_texture_fetch_programs_validate_as_spirv() {
     use std::process::Command;
@@ -912,6 +1301,24 @@ fn synthetic_texture_fetch_programs_validate_as_spirv() {
         ("pixel-sample", pixel_sample(), Stage::Pixel, 0),
         ("vertex-sample", vertex_sample(), Stage::Vertex, 0),
         ("pixel-interpolant", pixel_interpolant(), Stage::Pixel, 1),
+        (
+            "pixel-register-gradients",
+            pixel_fetches_program(&[
+                u128::from(FETCH_SET_GRADIENTS_HORIZONTAL),
+                u128::from(FETCH_SET_GRADIENTS_VERTICAL),
+                sample(TEXTURE_SLOT) | UNNORMALIZED | COMPUTED_LOD | REGISTER_GRADIENTS,
+            ]),
+            Stage::Pixel,
+            0,
+        ),
+        (
+            "pixel-computed-lod",
+            pixel_fetches_program(&[
+                (sample(TEXTURE_SLOT) & !0x1F) | u128::from(FETCH_GET_COMPUTED_LOD)
+            ]),
+            Stage::Pixel,
+            0,
+        ),
     ];
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

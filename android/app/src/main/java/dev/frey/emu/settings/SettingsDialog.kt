@@ -15,6 +15,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -71,6 +72,18 @@ fun SettingsDialog(settings: AppSettings, onDismiss: () -> Unit) {
             current = profileName,
             onChanged = { profileName = it },
             onDismiss = { editingProfile = false },
+        )
+    }
+    var recordedFrames by remember { mutableStateOf(settings.recordedFrames) }
+    var choosingRecordedFrames by remember { mutableStateOf(false) }
+    if (choosingRecordedFrames) {
+        RecordedFramesDialog(
+            selected = recordedFrames,
+            onSelect = {
+                recordedFrames = it
+                settings.recordedFrames = it
+            },
+            onDismiss = { choosingRecordedFrames = false },
         )
     }
     var showAbout by remember { mutableStateOf(false) }
@@ -134,11 +147,59 @@ fun SettingsDialog(settings: AppSettings, onDismiss: () -> Unit) {
                     },
                 )
                 ChoiceRow(
+                    title = "Recorded frames",
+                    summary = "Frames the game menu's Record frames writes after its snapshot " +
+                        "(into Android/data/dev.frey.emu/files/recordings, for frey-replay)",
+                    choice = recordedFrames.toString(),
+                    onClick = { choosingRecordedFrames = true },
+                )
+                for (enhancement in Enhancements.all) {
+                    var on by remember { mutableStateOf(Enhancements.isOn(context, enhancement)) }
+                    OptionRow(
+                        title = enhancement.name,
+                        summary = "Enhancement beyond the console: ${enhancement.description}",
+                        checked = on,
+                        onChange = {
+                            on = it
+                            Enhancements.setOn(context, enhancement, it)
+                        },
+                    )
+                }
+                ChoiceRow(
                     title = "About",
                     summary = "Author and version",
                     choice = BuildConfig.GIT_TAG,
                     onClick = { showAbout = true },
                 )
+            }
+        },
+    )
+}
+
+/** The frame count of a recording, one of [AppSettings.RECORDED_FRAMES_CHOICES]. */
+@Composable
+private fun RecordedFramesDialog(selected: Int, onSelect: (Int) -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
+        title = { Text("Recorded frames") },
+        text = {
+            Column {
+                for (frames in AppSettings.RECORDED_FRAMES_CHOICES) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                onSelect(frames)
+                                onDismiss()
+                            }
+                            .padding(vertical = 4.dp),
+                    ) {
+                        RadioButton(selected = frames == selected, onClick = null)
+                        Text(frames.toString(), modifier = Modifier.padding(start = 12.dp))
+                    }
+                }
             }
         },
     )

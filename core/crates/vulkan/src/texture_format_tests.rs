@@ -113,3 +113,16 @@ fn wide_fixed_and_three_float_formats_read_as_floats() {
     assert_eq!(format, vk::Format::R32G32B32A32_SFLOAT);
     assert_eq!(floats(&texels), [1.5, -2.0, 0.25, 1.0, 7.0, 8.0, 9.0, 1.0]);
 }
+
+/// UFC Undisputed 3 keeps its particles' positions so, written by the CPU.
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn four_half_floats_read_as_they_lie_in_memory() {
+    // 1.0, -2.0, 0.5 and 65504.0 as half floats
+    let halves: [u16; 4] = [0x3C00, 0xC000, 0x3800, 0x7BFF];
+    let bytes: Vec<u8> = halves.iter().flat_map(|half| half.to_le_bytes()).collect();
+
+    let (format, texels) = upload(FORMAT_16_16_16_16_FLOAT, 1, &bytes);
+    assert_eq!(format, vk::Format::R16G16B16A16_SFLOAT);
+    assert_eq!(texels[..8], bytes);
+}

@@ -8,28 +8,28 @@
 //!
 //! Shaders whose binding layout depends on loop-unrolled record counts (`memexport`) or SPIR-V
 //! SSA expression solving (computed vertex fetch indices) return `Ok(None)` and use synchronous
-//! `translate_with_sampler_lod_bias` as the single source of truth.
+//! `translate_decoded` as the single source of truth.
 
-use frey_gpu::shader::disasm::{slots, Stage};
+use frey_gpu::shader::disasm::Stage;
 use frey_gpu::shader::questions;
 use frey_gpu::shader::ucode::*;
 
 use crate::sampler_cache::TextureBinding;
-use crate::shader_analysis::{control_flow, ControlConstants, FETCH_GET_WEIGHTS};
+use crate::shader_analysis::{ControlConstants, FETCH_GET_WEIGHTS};
 
 use super::{
-    backward_jump_to, constant_runs, format, loop_can_use_spirv, note_once, predicate_branches,
-    scalar_operation_translated, unrolled_size, vector_operation_translated, SkipKnown,
-    TextureQuery, Translated, COLOR_TARGETS, EXPORT_ADDRESS, EXPORT_DATA_FIRST, EXPORT_DEPTH,
-    EXPORT_POINT_SIZE, EXPORT_POSITION, FETCH_GET_GRADIENTS, FETCH_SET_TEXTURE_LOD, INTERPOLANTS,
-    MAX_EMITTED_INSTRUCTIONS, MAX_UNROLLED_ITERATIONS, MEMEXPORT_DATA, PATCH_HARDWARE, PATCH_QUAD,
-    PREDICATE_CLEAR, PREDICATE_PUSH_FIRST, PREDICATE_PUSH_LAST, REGISTERS, RETAIN_PREVIOUS,
-    SCALAR_NONE, SCALAR_SET_GREATER, SELECT_KEEP, SELECT_ONE, SELECT_ZERO, SKIP_ALL,
-    SPIRV_LOOP_MIN_BODY, SPIRV_LOOP_MIN_ITERATIONS, STAGE_CONSTANTS, VERTEX_SLOTS,
+    constant_runs, format, loop_can_use_spirv, note_once, predicate_branches,
+    scalar_operation_translated, unrolled_size, vector_operation_translated, DecodedShader, Jumps,
+    SkipKnown, TextureQuery, Translated, COLOR_TARGETS, EXPORT_ADDRESS, EXPORT_DATA_FIRST,
+    EXPORT_DEPTH, EXPORT_POINT_SIZE, EXPORT_POSITION, FETCH_GET_GRADIENTS, FETCH_SET_TEXTURE_LOD,
+    INTERPOLANTS, MAX_EMITTED_INSTRUCTIONS, MAX_UNROLLED_ITERATIONS, MEMEXPORT_DATA,
+    PATCH_HARDWARE, PATCH_QUAD, PREDICATE_CLEAR, REGISTERS, SCALAR_SET_GREATER, SELECT_KEEP,
+    SELECT_ONE, SELECT_ZERO, SKIP_ALL, SPIRV_LOOP_MIN_BODY, SPIRV_LOOP_MIN_ITERATIONS,
+    STAGE_CONSTANTS, VERTEX_SLOTS,
 };
 
 pub(crate) fn inspect_interface(
-    words: &[u32],
+    decoded: &DecodedShader,
     stage: Stage,
     control: &ControlConstants,
     volumes: u32,
@@ -38,27 +38,16 @@ pub(crate) fn inspect_interface(
     if predicate_branches() {
         return Ok(None);
     }
-    if stage == Stage::Pixel
-        && control.param_gen != 0
-        && !(1..=REGISTERS).contains(&(control.param_gen & 0xFF))
-    {
-        return Err("PARAM_GEN position register outside the pixel register file".into());
-    }
-    let slots = slots(words);
-    let cfs = control_flow(&slots);
-    if !cfs.iter().any(|clause| clause.opcode().is_end()) {
-        return Err("no EXEC_END".into());
-    }
-    if cfs
-        .iter()
-        .enumerate()
-        .any(|(i, _)| backward_jump_to(&cfs, i, cfs.len()).is_some())
-    {
+    decoded.validate(stage, control)?;
+    let DecodedShader {
+        slots,
+        clauses: cfs,
+        jumps,
+    } = decoded;
+    if *jumps == Jumps::IncludesBackEdge {
         return Ok(None);
     }
-    let jumps = cfs
-        .iter()
-        .any(|clause| clause.opcode() == CfOpcode::CondJmp);
+    let jumps = *jumps != Jumps::None;
     let run = |overrides: bool, exhausted: bool| {
         let mut inspector = Inspector {
             stage,
@@ -96,7 +85,7 @@ pub(crate) fn inspect_interface(
                 "sampler overrides exceed this stage's descriptor slots; using fetch constants",
             );
         }
-        let res = inspector.walk_clauses(&cfs, &slots, 0, cfs.len(), control);
+        let res = inspector.walk_clauses(cfs, slots, 0, cfs.len(), control);
         let full = inspector.sampler_bindings_full;
         (res.map(|()| inspector.finish()), full)
     };
@@ -461,9 +450,6 @@ impl Inspector {
                 return Ok(());
             }
             if (EXPORT_ADDRESS..EXPORT_DATA_FIRST + MEMEXPORT_DATA).contains(&dest) {
-                if self.stage != Stage::Vertex {
-                    return Err(format!("{:?} memory export", self.stage));
-                }
                 self.needs_full_translate = true;
                 return Ok(());
             }
@@ -523,31 +509,16 @@ impl Inspector {
         )?;
 
         let scalar_opcode = alu.scalar_opcode();
-        let vector_active = alu.vector_write_mask() != 0
-            || matches!(vector_opcode, 24..=27)
-            || (PREDICATE_PUSH_FIRST..=PREDICATE_PUSH_LAST).contains(&vector_opcode);
-        let scalar_active = scalar_opcode != SCALAR_NONE
-            && !(scalar_opcode == RETAIN_PREVIOUS && alu.scalar_write_mask() == 0);
-        let both_write = if alu.export() && vector_active && scalar_active {
-            alu.vector_write_mask() & alu.scalar_write_mask()
-        } else {
-            0
-        };
+        let scalar_active = super::alu::scalar_active(alu);
+        let both_write = super::alu::shared_export_mask(alu);
         let vector_mask = alu.vector_write_mask() & !both_write;
-        let vector_needs_compute = vector_mask != 0
-            || matches!(vector_opcode, 24..=27)
-            || (PREDICATE_PUSH_FIRST..=PREDICATE_PUSH_LAST).contains(&vector_opcode);
 
         // Scalar operand constant tracking + opcode validation (`read_scalar_operands` + `scalar_operation`).
-        let mut scalar_writes = false;
         if scalar_active {
             if (CONSTANT_SCALAR_FIRST..=CONSTANT_SCALAR_LAST).contains(&scalar_opcode) {
                 let operands = alu.constant_scalar_operands();
                 self.record_constant(operands.constant, false);
-                scalar_writes = true;
-            } else if scalar_opcode == PREDICATE_CLEAR {
-                scalar_writes = true;
-            } else {
+            } else if scalar_opcode != PREDICATE_CLEAR {
                 let src3 = alu.source(3);
                 // The translator's one fold (`SETGTs -|x|` is 0.0) reads no register
                 let folded_zero =
@@ -562,13 +533,11 @@ impl Inspector {
                         .unwrap_or("?");
                     return Err(format!("scalar {name}"));
                 }
-                scalar_writes = true;
             }
         }
 
         // Vector operand constant tracking + opcode validation (`alu_body` + `vector_operation`).
-        let mut vector_writes = false;
-        if vector_needs_compute {
+        if super::alu::needs_vector(vector_opcode, vector_mask) {
             if !vector_operation_translated(vector_opcode) {
                 let name = VECTOR_OPCODES
                     .get(vector_opcode as usize)
@@ -578,7 +547,6 @@ impl Inspector {
             for src in 1..=source_count {
                 self.touch_source(alu, src);
             }
-            vector_writes = true;
         }
 
         if both_write != 0 {
@@ -589,7 +557,7 @@ impl Inspector {
                 both_write,
             )?;
         }
-        if vector_writes && vector_mask != 0 {
+        if vector_mask != 0 {
             self.validate_and_note_dest(
                 alu.vector_dest(),
                 alu.vector_dest_relative(),
@@ -597,7 +565,7 @@ impl Inspector {
                 vector_mask,
             )?;
         }
-        if scalar_writes {
+        if scalar_active {
             let scalar_mask = alu.scalar_write_mask() & !both_write;
             if scalar_mask != 0 {
                 let (dest, rel) = if alu.export() {
@@ -770,7 +738,7 @@ impl Inspector {
 mod tests {
     use super::*;
     use crate::shader::tests::{sample_program, FABLE_DOWNSAMPLE, VERTEX};
-    use crate::shader::translate_with_sampler_lod_bias;
+    use crate::shader::translate;
 
     fn assert_interface_matches(
         words: &[u32],
@@ -780,16 +748,9 @@ mod tests {
         cubes: u32,
         control: &ControlConstants,
     ) {
-        let full = translate_with_sampler_lod_bias(
-            words,
-            stage,
-            interpolants,
-            volumes,
-            cubes,
-            control,
-            None,
-        );
-        let inspected = inspect_interface(words, stage, control, volumes, cubes);
+        let full = translate(words, stage, interpolants, volumes, cubes, control);
+        let inspected =
+            inspect_interface(&DecodedShader::new(words), stage, control, volumes, cubes);
         match (inspected, full) {
             (Ok(Some(fast)), Ok(full)) => {
                 assert_eq!(fast.interface_difference(&full), None);
@@ -825,19 +786,16 @@ mod tests {
     fn an_interface_differing_from_the_translation_names_the_field() {
         // The pipeline thread refuses such a module: its draws were bound by the inspection
         let control = ControlConstants::default();
-        let full = translate_with_sampler_lod_bias(
-            &FABLE_DOWNSAMPLE,
+        let full = translate(&FABLE_DOWNSAMPLE, Stage::Pixel, 0, 0, 0, &control).unwrap();
+        let fast = inspect_interface(
+            &DecodedShader::new(&FABLE_DOWNSAMPLE),
             Stage::Pixel,
-            0,
-            0,
-            0,
             &control,
-            None,
+            0,
+            0,
         )
+        .unwrap()
         .unwrap();
-        let fast = inspect_interface(&FABLE_DOWNSAMPLE, Stage::Pixel, &control, 0, 0)
-            .unwrap()
-            .unwrap();
         assert_eq!(fast.interface_difference(&full), None);
         let mut textures = fast.clone();
         textures.textures.push(31);

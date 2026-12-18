@@ -16,7 +16,7 @@
 //!
 //! On with env `FREY_PARALLEL=1` and the GPU on its own thread (`gpu_thread`).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -246,28 +246,43 @@ impl WorkerId {
     }
 }
 
-/// The KTHREAD each worker runs (0: none), read without the lock by spin lock retries
-static RUNNING_KTHREAD: [std::sync::atomic::AtomicU32; WORKERS] =
-    [const { std::sync::atomic::AtomicU32::new(0) }; WORKERS];
+/// What one worker shows the others, in a cache line of its own (128 bytes on some hosts):
+/// each writes its fields many thousand times a second, and workers sharing a line took it
+/// from each other
+#[repr(align(128))]
+struct WorkerState {
+    /// The KTHREAD it runs (0: none), read without the lock by spin lock retries
+    kthread: AtomicU32,
+    /// The guest thread id it runs (0: none), for the guest profile (`guest_profile`)
+    thread_id: AtomicU32,
+    /// The guest address of the system call it makes or made last (its import thunk), for the
+    /// guest profile
+    call_site: AtomicU32,
+    /// When its current quantum was picked (`now()`; 0: none), set and cleared under the
+    /// kernel's lock: a run found over goes on while another worker is in a quantum begun
+    /// before that (`another_quantum_before`)
+    quantum_began: AtomicU64,
+    /// A thread of a higher priority is ready for its processor: its quantum ends at the next
+    /// look (`run_quantum`). Set and cleared under the kernel's lock
+    preempt: AtomicBool,
+    /// What it does now (`DOING_NAMES`) and since when (`now()` nanoseconds), for the freeze
+    /// journal's long quanta: where the other workers were
+    doing: AtomicU8,
+    since: AtomicU64,
+}
 
-/// The guest thread id each worker runs (0: none), for the guest profile (`guest_profile`)
-static RUNNING_THREAD_ID: [std::sync::atomic::AtomicU32; WORKERS] =
-    [const { std::sync::atomic::AtomicU32::new(0) }; WORKERS];
+static WORKER_STATES: [WorkerState; WORKERS] = [const {
+    WorkerState {
+        kthread: AtomicU32::new(0),
+        thread_id: AtomicU32::new(0),
+        call_site: AtomicU32::new(0),
+        quantum_began: AtomicU64::new(0),
+        preempt: AtomicBool::new(false),
+        doing: AtomicU8::new(0),
+        since: AtomicU64::new(0),
+    }
+}; WORKERS];
 
-/// The guest address of the system call each worker makes or made last (its import thunk),
-/// for the guest profile (`guest_profile`)
-static CALL_SITE: [std::sync::atomic::AtomicU32; WORKERS] =
-    [const { std::sync::atomic::AtomicU32::new(0) }; WORKERS];
-
-/// When each worker's current quantum was picked (`now()`; 0: none), set and cleared under the
-/// kernel's lock: a run found over goes on while another worker is in a quantum begun before
-/// that (`another_quantum_before`)
-static QUANTUM_BEGAN: [AtomicU64; WORKERS] = [const { AtomicU64::new(0) }; WORKERS];
-
-/// A thread of a higher priority is ready for the worker's processor: its quantum ends at the
-/// next look (`run_quantum`). Set and cleared under the kernel's lock
-static PREEMPT: [std::sync::atomic::AtomicBool; WORKERS] =
-    [const { std::sync::atomic::AtomicBool::new(false) }; WORKERS];
 /// Quanta ended by a preemption (report)
 static PREEMPTIONS: AtomicU64 = AtomicU64::new(0);
 
@@ -289,13 +304,9 @@ struct Readied {
 pub(crate) fn current_kthread() -> u32 {
     WORKER_ID
         .get()
-        .map_or(0, |worker| RUNNING_KTHREAD[worker].load(Ordering::Relaxed))
+        .map_or(0, |worker| WORKER_STATES[worker].kthread.load(Ordering::Relaxed))
 }
 
-/// What each worker does now and since when (`now()` nanoseconds), for the freeze journal's
-/// long quanta: where the other workers were
-static WORKER_DOING: [AtomicU8; WORKERS] = [const { AtomicU8::new(0) }; WORKERS];
-static WORKER_SINCE: [AtomicU64; WORKERS] = [const { AtomicU64::new(0) }; WORKERS];
 const DOING_NAMES: [&str; 6] = [
     "starting",
     "waiting for the kernel lock",
@@ -309,8 +320,9 @@ const DOING_NAMES: [&str; 6] = [
 const RUNNING_GUEST_CODE: u8 = 4;
 
 fn doing_at(worker: usize, what: u8, at: u64) {
-    WORKER_DOING[worker].store(what, Ordering::Relaxed);
-    WORKER_SINCE[worker].store(at, Ordering::Relaxed);
+    let shown = &WORKER_STATES[worker];
+    shown.doing.store(what, Ordering::Relaxed);
+    shown.since.store(at, Ordering::Relaxed);
 }
 
 fn doing(worker: usize, what: u8) {
@@ -324,9 +336,10 @@ fn others(worker: usize) -> String {
         .filter(|&other| other != worker)
         .map(|other| {
             let what = DOING_NAMES
-                .get(WORKER_DOING[other].load(Ordering::Relaxed) as usize)
+                .get(WORKER_STATES[other].doing.load(Ordering::Relaxed) as usize)
                 .unwrap_or(&"?");
-            let since = at.saturating_sub(WORKER_SINCE[other].load(Ordering::Relaxed)) as f64 / 1e6;
+            let since = WORKER_STATES[other].since.load(Ordering::Relaxed);
+            let since = at.saturating_sub(since) as f64 / 1e6;
             format!("w{other} {what} {since:.0} ms")
         })
         .collect::<Vec<_>>()
@@ -484,7 +497,7 @@ impl Wake {
     fn notify_workers(&self, readied: Readied, except: usize) {
         for (worker, wake) in self.workers.iter().enumerate() {
             if readied.preempt & (1 << worker) != 0 {
-                PREEMPT[worker].store(true, Ordering::Relaxed);
+                WORKER_STATES[worker].preempt.store(true, Ordering::Relaxed);
             }
             if worker != except && readied.wake & (1 << worker) != 0 {
                 wake.notify();
@@ -954,7 +967,7 @@ fn note_hold(system: &mut System, site: u32, nanos: u64, ended: u64) {
 /// quantum after the long one.
 fn another_quantum_before(over: u64, worker: usize) -> bool {
     (0..WORKERS).filter(|&other| other != worker).any(|other| {
-        let began = QUANTUM_BEGAN[other].load(Ordering::Relaxed);
+        let began = WORKER_STATES[other].quantum_began.load(Ordering::Relaxed);
         began != 0 && began <= over
     })
 }
@@ -996,7 +1009,7 @@ fn pick_locked(
     };
     let time_base_anchor = system.kernel.clock.time_base_anchor();
     // The thread picked is the highest ready one of the processor: nothing preempts it yet
-    PREEMPT[worker].store(false, Ordering::Relaxed);
+    WORKER_STATES[worker].preempt.store(false, Ordering::Relaxed);
     let sliced = system.kernel.scheduler.outranked(index, WORKERS);
     let thread = &mut system.kernel.scheduler.threads[index];
     thread.running = true;
@@ -1005,9 +1018,10 @@ fn pick_locked(
     }
     thread.held_for = None;
     let kthread = thread.block.kthread;
-    RUNNING_KTHREAD[worker].store(kthread, Ordering::Relaxed);
-    RUNNING_THREAD_ID[worker].store(thread.block.id, Ordering::Relaxed);
-    QUANTUM_BEGAN[worker].store(began, Ordering::Relaxed);
+    let shown = &WORKER_STATES[worker];
+    shown.kthread.store(kthread, Ordering::Relaxed);
+    shown.thread_id.store(thread.block.id, Ordering::Relaxed);
+    shown.quantum_began.store(began, Ordering::Relaxed);
     // A spinning thread waits out its backoff here (events cut it short): on the console it
     // would spin on a hardware thread of its own; here it would take the worker's host core,
     // and wakeups probe with a base `QUANTUM` rather than burning a full `WORKER_QUANTUM`.
@@ -1066,7 +1080,7 @@ fn run_quantum(
     // A thread of a higher priority is ready for the processor and this one may be switched
     // out (not at DPC level: NT switches threads below it only)
     let preempted = |state: &ThreadState, view: &mut GuestMemory| {
-        PREEMPT[worker].load(Ordering::Relaxed) && !raised_irql(state, view)
+        WORKER_STATES[worker].preempt.load(Ordering::Relaxed) && !raised_irql(state, view)
     };
     // A failed spin lock of an earlier quantum says nothing about this one
     crate::system::fast_calls::take_failed_spin_owner();
@@ -1235,7 +1249,7 @@ fn handle_exit(
     }
     if let Exit::SystemCall { .. } = exit {
         let site = state.pc.wrapping_sub(4);
-        CALL_SITE[worker].store(site, Ordering::Relaxed);
+        WORKER_STATES[worker].call_site.store(site, Ordering::Relaxed);
         let arguments = [
             state.gpr[3] as u32,
             state.gpr[4] as u32,
@@ -1547,9 +1561,10 @@ fn finish<'s, 'a>(
     }
     thread.take_satisfied_wait();
     if let Some(worker) = WORKER_ID.get() {
-        RUNNING_KTHREAD[worker].store(0, Ordering::Relaxed);
-        RUNNING_THREAD_ID[worker].store(0, Ordering::Relaxed);
-        QUANTUM_BEGAN[worker].store(0, Ordering::Relaxed);
+        let shown = &WORKER_STATES[worker];
+        shown.kthread.store(0, Ordering::Relaxed);
+        shown.thread_id.store(0, Ordering::Relaxed);
+        shown.quantum_began.store(0, Ordering::Relaxed);
     }
     // A wait that began in this quantum may already be satisfied (signals while the registers
     // were out wait for this, `Scheduler::wake`): checked at the next pick

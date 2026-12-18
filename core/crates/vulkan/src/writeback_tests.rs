@@ -26,7 +26,7 @@ fn written_back_1_5_5_5_texels_read_back_as_written() {
         [0, 132, 255, 0],
     ] {
         let mut out = [0u8; 2];
-        pack_written_back_texel(&texel, &mut out);
+        pack_written_back_texel(crate::xenos_formats::FORMAT_1_5_5_5, false, &texel, &mut out);
         let back = read_1_5_5_5(out);
         for c in 0..4 {
             assert!(
@@ -38,12 +38,26 @@ fn written_back_1_5_5_5_texels_read_back_as_written() {
 }
 
 #[test]
+fn written_back_5_6_5_and_4_4_4_4_texels_put_x_in_the_low_bits() {
+    use crate::xenos_formats::{FORMAT_4_4_4_4, FORMAT_5_6_5};
+    let pack = |format, swap| {
+        let mut out = [0u8; 2];
+        pack_written_back_texel(format, swap, &[255, 0, 136, 17], &mut out);
+        u16::from_le_bytes(out)
+    };
+    assert_eq!(pack(FORMAT_5_6_5, false), 31 | 17 << 11);
+    assert_eq!(pack(FORMAT_5_6_5, true), 17 | 31 << 11);
+    assert_eq!(pack(FORMAT_4_4_4_4, false), 15 | 8 << 8 | 1 << 12);
+    assert_eq!(pack(FORMAT_4_4_4_4, true), 8 | 15 << 8 | 1 << 12);
+}
+
+#[test]
 fn written_back_texels_take_the_guest_size_only() {
     let mut eight = [0u8; 1];
-    pack_written_back_texel(&[200, 1, 2, 3], &mut eight);
+    pack_written_back_texel(crate::xenos_formats::FORMAT_1_5_5_5, false, &[200, 1, 2, 3], &mut eight);
     assert_eq!(eight, [200]);
     let mut wide = [0u8; 8];
-    pack_written_back_texel(&[1, 2, 3, 4, 5, 6, 7, 8], &mut wide);
+    pack_written_back_texel(crate::xenos_formats::FORMAT_1_5_5_5, false, &[1, 2, 3, 4, 5, 6, 7, 8], &mut wide);
     assert_eq!(wide, [1, 2, 3, 4, 5, 6, 7, 8]);
 }
 
@@ -163,6 +177,48 @@ fn insert_resolved_rgba(renderer: &mut VulkanRenderer, address: u32, width: u32,
         guest_bytes: 4,
     });
     renderer.resolved.insert(address, resolved);
+}
+
+/// The draw's vertices and constants are uploaded before its textures are looked up. A texture
+/// over a resolve's output submits that upload buffer, so the draw must upload them again.
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn a_draw_that_brings_its_texture_into_memory_is_prepared_again() {
+    const OUTPUT: u32 = 0x06CB_B000;
+    const OUTPUT_SIZE: u32 = 128;
+    const TEXTURE: u32 = OUTPUT + 0x1000;
+    const TEXTURE_SIZE: u32 = 32;
+    // Constant 0 holds the rectangle's vertices
+    const TEXTURE_CONSTANT: u32 = 1;
+
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    let mut bus = ReadTrapBus {
+        registers: super::coverage_tests::rectangle_bus(32, 16).registers,
+        ..Default::default()
+    };
+    insert_resolved_rgba(&mut renderer, OUTPUT, OUTPUT_SIZE, OUTPUT_SIZE);
+    bus.protect_gpu_read(OUTPUT, OUTPUT_SIZE * OUTPUT_SIZE * 4);
+
+    let words = [
+        FETCH_TYPE_TEXTURE,
+        TEXTURE | FORMAT_8_8_8_8,
+        (TEXTURE_SIZE - 1) | (TEXTURE_SIZE - 1) << 13,
+        0,
+        0,
+        TEXTURE_DIMENSION_2D << 9,
+    ];
+    for (index, word) in words.into_iter().enumerate() {
+        let register = reg::FETCH_CONSTANTS + 6 * TEXTURE_CONSTANT + index as u32;
+        bus.registers.set(register, word);
+    }
+
+    let program = shader::tests::sample_program(&[(TEXTURE_CONSTANT, [3, 3, 3])]);
+    let draw = super::coverage_tests::rectangle_draw(&program);
+    renderer.draw(&mut bus, &draw).unwrap();
+
+    assert!(!bus.has_gpu_read(TEXTURE, TEXTURE_SIZE * TEXTURE_SIZE * 4));
+    assert_eq!(renderer.draws_restarted, 1);
+    renderer.finish().unwrap();
 }
 
 #[test]
@@ -349,6 +405,7 @@ fn rgba_writeback_matches_per_texel_swizzle_before_endian_conversion() {
                         endian,
                         texel_bytes: 4,
                         guest_bytes: 4,
+                        format: 6,
                     };
                     let end = copy.pack_into(&src, &mut memory);
                     let mut expected = vec![0; tiling::tiled_extent(width, height, 4) as usize];

@@ -5,72 +5,66 @@
 //! block is translated: the results of its float operations (`vector.rs`), so the float
 //! operations reading them skip the flush of their operands.
 
-/// Guest vector registers there are (VMX128: vr0-vr127)
-const VECTOR_REGISTERS: usize = 128;
-
-/// A set of guest vector registers, one flag each
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct FlushedVectors {
-    flushed: [bool; VECTOR_REGISTERS],
-}
-
-impl Default for FlushedVectors {
-    fn default() -> Self {
-        Self {
-            flushed: [false; VECTOR_REGISTERS],
-        }
-    }
-}
+/// One bit per VMX128 guest register, including vr127.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FlushedVectors(u128);
 
 impl FlushedVectors {
-    /// `register` now holds a flushed value
+    fn bit(register: usize) -> u128 {
+        assert!(register < u128::BITS as usize);
+        1 << register
+    }
+
     pub fn mark(&mut self, register: usize) {
-        self.flushed[register] = true;
+        self.0 |= Self::bit(register);
     }
 
-    /// `register` was written otherwise: nothing is known of its value
     pub fn forget(&mut self, register: usize) {
-        self.flushed[register] = false;
+        self.0 &= !Self::bit(register);
     }
 
-    /// Nothing is known of any register (a loop head, a call that may write them or the VSCR)
     pub fn forget_all(&mut self) {
-        self.flushed = [false; VECTOR_REGISTERS];
+        self.0 = 0;
     }
 
-    /// Whether `register` holds a flushed value
     pub fn holds(&self, register: usize) -> bool {
-        self.flushed[register]
+        self.0 & Self::bit(register) != 0
     }
 
-    /// Adds every register `other` holds
     pub fn add_all(&mut self, other: &Self) {
-        for (mine, &theirs) in self.flushed.iter_mut().zip(&other.flushed) {
-            *mine |= theirs;
-        }
+        self.0 |= other.0;
     }
 
-    /// The registers this set holds that `other` does not
     pub fn missing_from(&self, other: &Self) -> Self {
-        let mut missing = Self::default();
-        for (index, (&mine, &theirs)) in self.flushed.iter().zip(&other.flushed).enumerate() {
-            missing.flushed[index] = mine && !theirs;
-        }
-        missing
+        Self(self.0 & !other.0)
     }
 
-    /// Whether every register this set holds flushed is flushed in `other` too
     pub fn within(&self, other: &Self) -> bool {
-        self.flushed
-            .iter()
-            .zip(&other.flushed)
-            .all(|(&mine, &theirs)| !mine || theirs)
+        self.missing_from(other).0 == 0
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn union_and_difference_preserve_both_halves() {
+        let mut all = FlushedVectors::default();
+        let mut odd = FlushedVectors::default();
+        for r in 0..128 {
+            all.mark(r);
+            if r % 2 == 1 {
+                odd.mark(r);
+            }
+        }
+        let mut even = all.missing_from(&odd);
+        for r in 0..128 {
+            assert_eq!(even.holds(r), r % 2 == 0);
+        }
+        even.add_all(&odd);
+        assert_eq!(even, all);
+    }
 
     #[test]
     fn a_register_is_known_flushed_until_written_otherwise() {

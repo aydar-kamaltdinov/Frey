@@ -114,7 +114,7 @@ impl VulkanRenderer {
     /// A texture set (set 1) from the shared persistent pool: `views` with their samplers.
     pub(super) fn make_set(
         &mut self,
-        views: &[(vk::ImageView, vk::Sampler); TEXTURE_SLOTS as usize],
+        views: &TextureViews,
     ) -> Result<vk::DescriptorSet, String> {
         if self.texture_sets.len() >= TEXTURE_SET_POOL_SIZE
             || self.texture_sets_generation != self.view_generation
@@ -143,24 +143,10 @@ impl VulkanRenderer {
             )
         }
         .map_err(|e| e.to_string())?[0];
-        let image_infos: [vk::DescriptorImageInfo; TEXTURE_SLOTS as usize] =
-            std::array::from_fn(|slot| {
-                let (view, sampler) = views[slot];
-                vk::DescriptorImageInfo::default()
-                    .sampler(sampler)
-                    .image_view(view)
-                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            });
-        let writes: [vk::WriteDescriptorSet; TEXTURE_SLOTS as usize] =
-            std::array::from_fn(|slot| {
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(shader::BINDING_FIRST_TEXTURE + slot as u32)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(std::slice::from_ref(&image_infos[slot]))
-            });
-        // SAFETY: valid writes into a fresh set
-        unsafe { device.update_descriptor_sets(&writes, &[]) };
+        crate::texture_descriptors::with_writes(views, set, |writes| {
+            // SAFETY: all referenced images and samplers outlive this fresh set.
+            unsafe { device.update_descriptor_sets(writes, &[]) };
+        });
         Ok(set)
     }
     /// A host-visible transfer buffer of at least `size` bytes, reused when one is spare; it

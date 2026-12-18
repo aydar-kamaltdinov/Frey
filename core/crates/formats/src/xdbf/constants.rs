@@ -28,6 +28,22 @@ pub const XSTC_ID: u64 = 0x5853_5443;
 pub const XSTC_MAGIC: &[u8; 4] = b"XSTC";
 pub const XSTC_DEFAULT_LANGUAGE: usize = 0x0C;
 
+/// Metadata entry holding the achievements ('XACH'): magic, version, size, u16 count, then
+/// records. Layout read from UFC Undisputed 3's database (39 records, gamerscore 1000)
+pub const XACH_ID: u64 = 0x5841_4348;
+pub const XACH_MAGIC: &[u8; 4] = b"XACH";
+pub const XACH_COUNT: usize = 0x0C;
+pub const XACH_ENTRIES: usize = 0x0E;
+/// Record: u16 id, u16 label / description / unachieved text (string ids), u32 image id,
+/// u16 gamerscore, u16 unused, u32 flags, 16 bytes unused
+pub const XACH_ENTRY_SIZE: usize = 36;
+pub const XACH_LABEL: usize = 0x2;
+pub const XACH_DESCRIPTION: usize = 0x4;
+pub const XACH_UNACHIEVED: usize = 0x6;
+pub const XACH_IMAGE: usize = 0x8;
+pub const XACH_GAMERSCORE: usize = 0xC;
+pub const XACH_FLAGS: usize = 0x10;
+
 /// String table ('XSTR'): magic, version, size, u16 count, then (u16 id, u16 length, UTF-8)
 pub const XSTR_MAGIC: &[u8; 4] = b"XSTR";
 pub const XSTR_COUNT: usize = 0x0C;

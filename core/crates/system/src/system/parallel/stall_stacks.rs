@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
-use super::{now, DOING_NAMES, WORKERS, WORKER_DOING};
+use super::{now, DOING_NAMES, WORKERS, WORKER_STATES};
 
 /// A quantum this old gets its first sample
 const SAMPLE_AFTER: u64 = 15_000_000;
@@ -355,7 +355,7 @@ extern "C" fn handler(
     }
     slot.depth[sample].store(depth, Ordering::Relaxed);
     slot.doing[sample].store(
-        WORKER_DOING[worker].load(Ordering::Relaxed) as u64,
+        WORKER_STATES[worker].doing.load(Ordering::Relaxed) as u64,
         Ordering::Relaxed,
     );
     slot.at[sample].store(now(), Ordering::Release);

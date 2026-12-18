@@ -90,7 +90,7 @@ fn interpreter_pipeline_cache_is_destroyed_with_renderer() {
     {
         let hash = frey_gpu::renderer::shader_hash(words);
         let key = renderer
-            .shader(words, hash, stage, 0, (0, 0), false, renderer.control)
+            .shader(words, hash, stage, 0, (0, 0), false)
             .unwrap();
         let mut translated = renderer.shaders.remove(&key).unwrap().unwrap();
         if translated.program.is_err() {

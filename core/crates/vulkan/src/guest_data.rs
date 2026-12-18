@@ -24,7 +24,12 @@ pub(crate) fn read_swapped_words_into(
     words: &mut Vec<u32>,
 ) {
     words.resize(count, 0);
-    match bus.read_physical_bytes(address, count * 4) {
+    read_vertex_words(bus, address, words, endian);
+}
+
+/// Decode directly into the caller's storage even on buses backed by separate pages.
+pub(crate) fn read_vertex_words(bus: &mut dyn GpuBus, address: u32, words: &mut [u32], endian: u32) {
+    match bus.read_physical_bytes(address, std::mem::size_of_val(words)) {
         Some(bytes) => copy_swapped_words(bytes, words, endian),
         None => read_and_swap(bus, address, words, endian),
     }

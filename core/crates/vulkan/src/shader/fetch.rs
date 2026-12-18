@@ -47,6 +47,15 @@ pub(super) fn texture_usage(bindings: &[TextureBinding]) -> (Vec<u32>, u32) {
     (textures, mask)
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct SampledTexture {
+    sampled_type: Id,
+    image: Id,
+    /// Size components. Cube maps use a 3D direction but have a 2D extent.
+    count: u32,
+    is_cube: bool,
+}
+
 pub(super) struct TexturePlan {
     pub(super) texture: TextureBinding,
     pub(super) limit: u32,
@@ -226,29 +235,28 @@ impl Builder {
             return pair;
         }
         let (uint, boolean) = (self.uint, self.boolean);
-        let body = std::mem::replace(&mut self.body, std::mem::take(&mut self.entry));
-        let pointer = self.m.pointer(value::STORAGE_PUSH_CONSTANT, uint);
-        let (member, row, column) = (
-            self.m.int_constant(2),
-            self.m.int_constant(slot as i32 / 4),
-            self.m.int_constant(slot as i32 % 4),
-        );
-        let push = self.push;
-        let base_pointer = self.compute(op::ACCESS_CHAIN, pointer, &[push, member, row, column]);
-        let base = self.compute(op::LOAD, uint, &[base_pointer]);
-        let (member, component) = (
-            self.m.int_constant(VERTEX_FLAGS_MEMBER),
-            self.m.int_constant(VERTEX_FLAGS_COMPONENT),
-        );
-        let flags_pointer = self.compute(op::ACCESS_CHAIN, pointer, &[push, member, component]);
-        let flags = self.compute(op::LOAD, uint, &[flags_pointer]);
-        let cache_bit = self
-            .m
-            .uint_constant(1 << (SLOTS_IN_CACHE_SHIFT + slot as u32));
-        let flag = self.compute(op::BITWISE_AND, uint, &[flags, cache_bit]);
-        let zero_word = self.m.uint_constant(0);
-        let in_cache = self.compute(op::I_NOT_EQUAL, boolean, &[flag, zero_word]);
-        self.entry = std::mem::replace(&mut self.body, body);
+        let (in_cache, base) = self.in_entry(|b| {
+            let pointer = b.m.pointer(value::STORAGE_PUSH_CONSTANT, uint);
+            let (member, row, column) = (
+                b.m.int_constant(2),
+                b.m.int_constant(slot as i32 / 4),
+                b.m.int_constant(slot as i32 % 4),
+            );
+            let push = b.push;
+            let base_pointer = b.compute(op::ACCESS_CHAIN, pointer, &[push, member, row, column]);
+            let base = b.compute(op::LOAD, uint, &[base_pointer]);
+            let (member, component) = (
+                b.m.int_constant(VERTEX_FLAGS_MEMBER),
+                b.m.int_constant(VERTEX_FLAGS_COMPONENT),
+            );
+            let flags_pointer = b.compute(op::ACCESS_CHAIN, pointer, &[push, member, component]);
+            let flags = b.compute(op::LOAD, uint, &[flags_pointer]);
+            let cache_bit = b.m.uint_constant(1 << (SLOTS_IN_CACHE_SHIFT + slot as u32));
+            let flag = b.compute(op::BITWISE_AND, uint, &[flags, cache_bit]);
+            let zero_word = b.m.uint_constant(0);
+            let in_cache = b.compute(op::I_NOT_EQUAL, boolean, &[flag, zero_word]);
+            (in_cache, base)
+        });
         self.slot_bases[slot] = Some((in_cache, base));
         (in_cache, base)
     }
@@ -554,9 +562,8 @@ impl Builder {
     ) -> Id {
         let gradients = self.load_gradients(direction);
         let fvec = self.m.vector(self.float, count);
-        let mut operands = vec![gradients, gradients];
-        operands.extend(0..count);
-        let mut gradient = self.compute(op::VECTOR_SHUFFLE, fvec, &operands);
+        let operands = [gradients, gradients, 0, 1, 2, 3];
+        let mut gradient = self.compute(op::VECTOR_SHUFFLE, fvec, &operands[..2 + count as usize]);
         if let Some(inv_size) = inv_size {
             gradient = self.compute(op::F_MUL, fvec, &[gradient, inv_size]);
         }
@@ -564,6 +571,155 @@ impl Builder {
             gradient = self.compute(op::VECTOR_TIMES_SCALAR, fvec, &[gradient, scale]);
         }
         gradient
+    }
+
+    fn sampled_image(
+        &mut self,
+        texture: TextureBinding,
+        limit: u32,
+    ) -> Result<SampledTexture, String> {
+        if let Some(&(_, source)) = self.samplers.iter().find(|s| s.0 == texture) {
+            return Ok(source);
+        }
+        // Vertex shaders' textures after the pixel shader's (one set for both)
+        let first = if self.stage == Stage::Vertex {
+            VERTEX_TEXTURE_FIRST
+        } else {
+            0
+        };
+        if self.samplers.len() as u32 >= limit {
+            self.sampler_bindings_full = true;
+            return Err("too many shader texture bindings".into());
+        }
+        let binding = BINDING_FIRST_TEXTURE + first + self.samplers.len() as u32;
+        let volume = self.volumes & (1 << texture.constant) != 0;
+        let is_cube = self.cubes & (1 << texture.constant) != 0;
+        let dimension = if volume {
+            value::DIM_3D
+        } else if is_cube {
+            value::DIM_CUBE
+        } else {
+            value::DIM_2D
+        };
+        let sampled = self.m.sampled_image(dimension, false);
+        let pointer = self.m.pointer(value::STORAGE_UNIFORM_CONSTANT, sampled);
+        let variable = self.m.global(pointer, value::STORAGE_UNIFORM_CONSTANT);
+        self.m
+            .decorate(variable, value::DECORATION_DESCRIPTOR_SET, &[TEXTURE_SET]);
+        self.m
+            .decorate(variable, value::DECORATION_BINDING, &[binding]);
+        // Load the read-only UniformConstant sampler once in `entry`.
+        let image = self.in_entry(|b| b.compute(op::LOAD, sampled, &[variable]));
+        let source = SampledTexture {
+            sampled_type: sampled,
+            image,
+            count: if volume { 3 } else { 2 },
+            is_cube,
+        };
+        self.samplers.push((texture, source));
+        Ok(source)
+    }
+
+    fn texture_coordinates(
+        &mut self,
+        fetch: Fetch,
+        query: TextureQuery,
+        exact_sampler: bool,
+        source: SampledTexture,
+    ) -> Id {
+        let SampledTexture { count, is_cube, .. } = source;
+        let weights = query != TextureQuery::Texels;
+        let [mag, min, _] = fetch.texture_filters();
+        let unnormalized = fetch.texture_unnormalized();
+        let reg = fetch.source_register();
+        let swizzle = fetch.texture_source_swizzle();
+        let (s, t) = (
+            self.load_register_channel(reg, swizzle & 3),
+            self.load_register_channel(reg, (swizzle >> 2) & 3),
+        );
+
+        let cube_weights = is_cube && query == TextureQuery::Weights;
+        let coordinates = if cube_weights {
+            let one = self.fconst(1.0);
+            let u = self.compute(op::F_SUB, self.float, &[s, one]);
+            let v = self.compute(op::F_SUB, self.float, &[t, one]);
+            let vec2 = self.m.vector(self.float, 2);
+            self.compute(op::COMPOSITE_CONSTRUCT, vec2, &[u, v])
+        } else if is_cube {
+            let face = self.load_register_channel(reg, (swizzle >> 4) & 3);
+            self.cube_direction(s, t, face)
+        } else if count == 3 {
+            let r = self.load_register_channel(reg, (swizzle >> 4) & 3);
+            let vec3 = self.m.vector(self.float, 3);
+            self.compute(op::COMPOSITE_CONSTRUCT, vec3, &[s, t, r])
+        } else {
+            let vec2 = self.m.vector(self.float, 2);
+            self.compute(op::COMPOSITE_CONSTRUCT, vec2, &[s, t])
+        };
+        // Texel offsets (half texels) move the coordinates by offset / size: downsampling
+        // and blur filters take their neighbours so (Gears of War's 16-sample downsample).
+        // Unnormalized coordinates (in texels; Fable II's 32-bit float luminance reads) are
+        // divided by the size, after the offset in texels
+        let offsets = fetch.texture_offsets();
+        let coordinates = if (offsets != [0; 3] || unnormalized) && (!is_cube || cube_weights) {
+            let fvec = self.m.vector(self.float, count);
+            let (_, inv_size) = self.texture_size(source);
+            let mut parts = [0; 3];
+            let parts = &mut parts[..count as usize];
+            for (part, offset) in parts.iter_mut().zip(offsets) {
+                *part = self.fconst(offset as f32 / 2.0);
+            }
+            let offset = self.m.constant_composite(fvec, parts);
+            if unnormalized {
+                let moved = self.compute(op::F_ADD, fvec, &[coordinates, offset]);
+                self.compute(op::F_MUL, fvec, &[moved, inv_size])
+            } else {
+                let delta = self.compute(op::F_MUL, fvec, &[offset, inv_size]);
+                self.compute(op::F_ADD, fvec, &[coordinates, delta])
+            }
+        } else {
+            coordinates
+        };
+        // Legacy point approximation when the descriptor slots cannot hold all samplers
+        // or the fetch requires independent 3D slice filters.
+        if !exact_sampler && mag == FILTER_POINT && min == FILTER_POINT && !is_cube && !weights {
+            let fvec = self.m.vector(self.float, count);
+            let (size, inv_size) = self.texture_size(source);
+            let texels = self.compute(op::F_MUL, fvec, &[coordinates, size]);
+            let floor = self.glsl(fvec, glsl::FLOOR, &[texels]);
+            let half = self.float_vector_constant(fvec, count, 0.5);
+            let centre = self.compute(op::F_ADD, fvec, &[floor, half]);
+            self.compute(op::F_MUL, fvec, &[centre, inv_size])
+        } else {
+            coordinates
+        }
+    }
+
+    fn write_texture_weights(
+        &mut self,
+        fetch: Fetch,
+        source: SampledTexture,
+        coordinates: Id,
+    ) -> Result<(), String> {
+        let count = source.count;
+        let fvec = self.m.vector(self.float, count);
+        let (size, _) = self.texture_size(source);
+        let texels = self.compute(op::F_MUL, fvec, &[coordinates, size]);
+        let half = self.float_vector_constant(fvec, count, 0.5);
+        let centred = self.compute(op::F_SUB, fvec, &[texels, half]);
+        let fraction = self.glsl(fvec, glsl::FRACT, &[centred]);
+        let zero = self.fconst(0.0);
+        let mut components = [zero; 4];
+        for i in 0..count {
+            components[i as usize] = self.component(fraction, i);
+        }
+        self.write_fetched(fetch, &components)
+    }
+
+    fn float_vector_constant(&mut self, ty: Id, count: u32, value: f32) -> Id {
+        let scalar = self.fconst(value);
+        self.m
+            .constant_composite(ty, &[scalar; 4][..count as usize])
     }
 
     fn texture_fetch(&mut self, fetch: Fetch, query: TextureQuery) -> Result<(), String> {
@@ -583,115 +739,12 @@ impl Builder {
             &mut self.notes,
         )?;
         let constant = texture.constant;
-        let weights = query != TextureQuery::Texels;
-        let [mag, min, _] = fetch.texture_filters();
-        let unnormalized = fetch.texture_unnormalized();
-        let (sampled_type, image) = match self.samplers.iter().find(|s| s.0 == texture) {
-            Some(&(_, _, sampled, image)) => (sampled, image),
-            None => {
-                // Vertex shaders' textures after the pixel shader's (one set for both)
-                let first = if vertex { VERTEX_TEXTURE_FIRST } else { 0 };
-                if self.samplers.len() as u32 >= limit {
-                    self.sampler_bindings_full = true;
-                    return Err("too many shader texture bindings".into());
-                }
-                let binding = BINDING_FIRST_TEXTURE + first + self.samplers.len() as u32;
-                let dimension = if self.volumes & (1 << constant) != 0 {
-                    value::DIM_3D
-                } else if self.cubes & (1 << constant) != 0 {
-                    value::DIM_CUBE
-                } else {
-                    value::DIM_2D
-                };
-                let sampled = self.m.sampled_image(dimension, false);
-                let pointer = self.m.pointer(value::STORAGE_UNIFORM_CONSTANT, sampled);
-                let variable = self.m.global(pointer, value::STORAGE_UNIFORM_CONSTANT);
-                self.m
-                    .decorate(variable, value::DECORATION_DESCRIPTOR_SET, &[TEXTURE_SET]);
-                self.m
-                    .decorate(variable, value::DECORATION_BINDING, &[binding]);
-                // Load the read-only UniformConstant sampler once in `entry`.
-                let body = std::mem::replace(&mut self.body, std::mem::take(&mut self.entry));
-                let image = self.compute(op::LOAD, sampled, &[variable]);
-                self.entry = std::mem::replace(&mut self.body, body);
-                self.samplers.push((texture, variable, sampled, image));
-                (sampled, image)
-            }
-        };
-        let reg = fetch.source_register();
-        let swizzle = fetch.texture_source_swizzle();
-        let (s, t) = (
-            self.load_register_channel(reg, swizzle & 3),
-            self.load_register_channel(reg, (swizzle >> 2) & 3),
-        );
-        let is_cube = self.cubes & (1 << constant) != 0;
-        let cube_weights = is_cube && query == TextureQuery::Weights;
-        let coordinates = if cube_weights {
-            let one = self.fconst(1.0);
-            let u = self.compute(op::F_SUB, self.float, &[s, one]);
-            let v = self.compute(op::F_SUB, self.float, &[t, one]);
-            let vec2 = self.m.vector(self.float, 2);
-            self.compute(op::COMPOSITE_CONSTRUCT, vec2, &[u, v])
-        } else if is_cube {
-            let face = self.load_register_channel(reg, (swizzle >> 4) & 3);
-            self.cube_direction(s, t, face)
-        } else if self.volumes & (1 << constant) != 0 {
-            let r = self.load_register_channel(reg, (swizzle >> 4) & 3);
-            let vec3 = self.m.vector(self.float, 3);
-            self.compute(op::COMPOSITE_CONSTRUCT, vec3, &[s, t, r])
-        } else {
-            let vec2 = self.m.vector(self.float, 2);
-            self.compute(op::COMPOSITE_CONSTRUCT, vec2, &[s, t])
-        };
-        // Texel offsets (half texels) move the coordinates by offset / size: downsampling
-        // and blur filters take their neighbours so (Gears of War's 16-sample downsample).
-        // Unnormalized coordinates (in texels; Fable II's 32-bit float luminance reads) are
-        // divided by the size, after the offset in texels
-        let offsets = fetch.texture_offsets();
-        let coordinates = if (offsets != [0; 3] || unnormalized) && (!is_cube || cube_weights) {
-            let count = if self.volumes & (1 << constant) != 0 {
-                3
-            } else {
-                2
-            };
-            let fvec = self.m.vector(self.float, count);
-            let (_size, inv_size) = self.texture_size(sampled_type, image, count);
-            let parts: Vec<Id> = offsets[..count as usize]
-                .iter()
-                .map(|&o| self.fconst(o as f32 / 2.0))
-                .collect();
-            let offset = self.m.constant_composite(fvec, &parts);
-            if unnormalized {
-                let moved = self.compute(op::F_ADD, fvec, &[coordinates, offset]);
-                self.compute(op::F_MUL, fvec, &[moved, inv_size])
-            } else {
-                let delta = self.compute(op::F_MUL, fvec, &[offset, inv_size]);
-                self.compute(op::F_ADD, fvec, &[coordinates, delta])
-            }
-        } else {
-            coordinates
-        };
-        // Legacy point approximation when the descriptor slots cannot hold all samplers
-        // or the fetch requires independent 3D slice filters.
-        let coordinates =
-            if !exact_sampler && mag == FILTER_POINT && min == FILTER_POINT && !is_cube && !weights
-            {
-                let count = if self.volumes & (1 << constant) != 0 {
-                    3
-                } else {
-                    2
-                };
-                let fvec = self.m.vector(self.float, count);
-                let (size, inv_size) = self.texture_size(sampled_type, image, count);
-                let texels = self.compute(op::F_MUL, fvec, &[coordinates, size]);
-                let floor = self.glsl(fvec, glsl::FLOOR, &[texels]);
-                let halves: Vec<Id> = (0..count).map(|_| self.fconst(0.5)).collect();
-                let half = self.m.constant_composite(fvec, &halves);
-                let centre = self.compute(op::F_ADD, fvec, &[floor, half]);
-                self.compute(op::F_MUL, fvec, &[centre, inv_size])
-            } else {
-                coordinates
-            };
+        let source = self.sampled_image(texture, limit)?;
+        let SampledTexture { image, count, .. } = source;
+        let coordinates = self.texture_coordinates(fetch, query, exact_sampler, source);
+        if query == TextureQuery::Weights {
+            return self.write_texture_weights(fetch, source, coordinates);
+        }
         let vec4 = self.vec4;
         if query == TextureQuery::ComputedLod {
             // OpImageQueryLod: (the level accessed, the LOD computed relative to the base);
@@ -701,31 +754,6 @@ impl Builder {
             let lod = self.compute(op::IMAGE_QUERY_LOD, vec2, &[image, coordinates]);
             let computed = self.component(lod, 1);
             return self.write_fetched(fetch, &[computed]);
-        }
-        if weights {
-            let count = if self.volumes & (1 << constant) != 0 {
-                3
-            } else {
-                2
-            };
-            let fvec = self.m.vector(self.float, count);
-            let (size, _) = self.texture_size(sampled_type, image, count);
-            let texels = self.compute(op::F_MUL, fvec, &[coordinates, size]);
-            let halves: Vec<Id> = (0..count).map(|_| self.fconst(0.5)).collect();
-            let half = self.m.constant_composite(fvec, &halves);
-            let centred = self.compute(op::F_SUB, fvec, &[texels, half]);
-            let fraction = self.glsl(fvec, glsl::FRACT, &[centred]);
-            let zero = self.fconst(0.0);
-            let components: Vec<Id> = (0..4)
-                .map(|i| {
-                    if i < count {
-                        self.component(fraction, i)
-                    } else {
-                        zero
-                    }
-                })
-                .collect();
-            return self.write_fetched(fetch, &components);
         }
         // The LOD is the sum of its enabled parts (`instr_fetch_tex_t`): the one computed from
         // the coordinates' derivatives (USE_COMP_LOD; pixel shaders only, vertex shaders have
@@ -761,12 +789,9 @@ impl Builder {
         let texel = if register_gradients {
             // Explicit derivatives have no bias operand: an added LOD scales them by 2^lod,
             // which moves the computed LOD by exactly that much
-            let count = if self.volumes & (1 << constant) != 0 {
-                3
-            } else {
-                2
-            };
-            let inv_size = unnormalized.then(|| self.texture_size(sampled_type, image, count).1);
+            let inv_size = fetch
+                .texture_unnormalized()
+                .then(|| self.texture_size(source).1);
             let scale = added.map(|lod| self.glsl(float, glsl::EXP2, &[lod]));
             let horizontal = self.register_gradient(0, count, inv_size, scale);
             let vertical = self.register_gradient(1, count, inv_size, scale);
@@ -818,27 +843,32 @@ impl Builder {
         self.write_swizzled(fetch, |builder, select| builder.component(texel, select))
     }
 
-    /// The top level's size of the sampled image `image` (entry-loaded, of type `sampled_type`)
-    /// in its first `count` components as floats: queried once in `entry`, which dominates
+    /// The sampled image's top-level extent and reciprocal as floats, queried once in `entry`, which dominates
     /// every fetch (a shadow filter's 24 offset fetches of one map queried it 24 times)
-    fn texture_size(&mut self, sampled_type: Id, image: Id, count: u32) -> (Id, Id) {
+    fn texture_size(&mut self, source: SampledTexture) -> (Id, Id) {
+        let SampledTexture {
+            sampled_type,
+            image,
+            count,
+            ..
+        } = source;
         if let Some(&pair) = self.texture_sizes.get(&(image, count)) {
             return pair;
         }
         self.m.enable_image_query();
-        let body = std::mem::replace(&mut self.body, std::mem::take(&mut self.entry));
-        let image_type = self.m.image_of(sampled_type);
-        let plain = self.compute(op::IMAGE, image_type, &[image]);
-        let (int, float) = (self.int, self.float);
-        let ivec = self.m.vector(int, count);
-        let fvec = self.m.vector(float, count);
-        let lod = self.m.int_constant(0);
-        let size = self.compute(op::IMAGE_QUERY_SIZE_LOD, ivec, &[plain, lod]);
-        let size = self.compute(op::CONVERT_S_TO_F, fvec, &[size]);
-        let ones: Vec<Id> = (0..count).map(|_| self.fconst(1.0)).collect();
-        let one = self.m.constant_composite(fvec, &ones);
-        let inv_size = self.compute(op::F_DIV, fvec, &[one, size]);
-        self.entry = std::mem::replace(&mut self.body, body);
+        let (size, inv_size) = self.in_entry(|b| {
+            let image_type = b.m.image_of(sampled_type);
+            let plain = b.compute(op::IMAGE, image_type, &[image]);
+            let (int, float) = (b.int, b.float);
+            let ivec = b.m.vector(int, count);
+            let fvec = b.m.vector(float, count);
+            let lod = b.m.int_constant(0);
+            let size = b.compute(op::IMAGE_QUERY_SIZE_LOD, ivec, &[plain, lod]);
+            let size = b.compute(op::CONVERT_S_TO_F, fvec, &[size]);
+            let one = b.float_vector_constant(fvec, count, 1.0);
+            let inv_size = b.compute(op::F_DIV, fvec, &[one, size]);
+            (size, inv_size)
+        });
         self.texture_sizes.insert((image, count), (size, inv_size));
         (size, inv_size)
     }

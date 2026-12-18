@@ -23,19 +23,20 @@ fn branch_operands(word: u32) -> (u32, u32) {
 }
 
 /// For each instruction, whether it is an integer load whose value decides a conditional
-/// branch of the block. Loads through r1 are the thread's own stack
+/// branch of the block. An empty mask means no such loads. Loads through r1 are local.
 pub(super) fn deciding_loads(instructions: &[(u32, Decoded)]) -> Vec<bool> {
-    let mut deciding = vec![false; instructions.len()];
+    let mut deciding = None;
     for (index, (word, decoded)) in instructions.iter().enumerate() {
         if !matches!(decoded.mnemonic, "bc" | "bclr" | "bcctr") {
             continue;
         }
         let (bo, bi) = branch_operands(*word);
         if bo & BO_IGNORE_CONDITION == 0 {
-            mark_compared(&instructions[..index], bi / 4, &mut deciding);
+            let mask = deciding.get_or_insert_with(|| vec![false; instructions.len()]);
+            mark_compared(&instructions[..index], bi / 4, mask);
         }
     }
-    deciding
+    deciding.unwrap_or_default()
 }
 
 /// Marks the loads behind the last compare that set CR field `field`
@@ -52,7 +53,7 @@ fn mark_compared(before: &[(u32, Decoded)], field: u32, deciding: &mut [bool]) {
                 return mark_source(earlier, rb(*word), MAX_STEPS, deciding);
             }
             _ if field == 0 && records(*word, decoded.mnemonic) => {
-                return mark_source(before, ra(*word), MAX_STEPS, deciding);
+                return mark_source(earlier, rt(*word), MAX_STEPS, deciding);
             }
             _ => {}
         }

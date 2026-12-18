@@ -4,6 +4,7 @@
 //! Guest shader translation, the cache of compiled variants, and which shaders one draw runs.
 
 use super::*;
+use crate::shader_module::{LazyShaderModule, ModuleRecipe};
 
 impl VulkanRenderer {
     /// `stage_state`: `clip_disabled` for `Stage::Vertex`, `alpha_to_coverage` for `Stage::Pixel`.
@@ -15,301 +16,149 @@ impl VulkanRenderer {
         interpolants: u32,
         (volumes, cubes): (u32, u32),
         stage_state: bool,
-        control: shader::ControlConstants,
     ) -> Result<u64, String> {
-        let (key, control) = self.shader_variant_key(
-            words,
-            words_hash,
+        let mut control = self.control;
+        let (key, collisions) = self.shader_variants.resolve(
+            (words, words_hash),
             stage,
             interpolants,
             (volumes, cubes),
-            control,
+            &mut control,
+            self.frames,
         );
-        if !self.shaders.contains_key(&key) {
-            let show = env_once!("FREY_PS_SHOW_HASH")
-                .is_some_and(|prefix| format!("{words_hash:016x}").starts_with(prefix));
-            // FREY_VS_CAPTURE=<hash prefix>[,<prefix>...]
-            let capture = env_once!("FREY_VS_CAPTURE").is_some_and(|prefixes| {
+        for _ in 0..collisions {
+            self.ignored_note("shader cache key collision (resolved by probing)");
+        }
+        let status = |result: &Result<Shader, String>| match result {
+            Ok(_) => Ok(key),
+            Err(reason) => Err(format!("{stage:?} shader: {reason}")),
+        };
+        if let Some(cached) = self.shaders.get(&key) {
+            return status(cached);
+        }
+        let keep_vertex_spirv = stage == Stage::Vertex && self.libraries.is_some();
+        let began = std::time::Instant::now();
+
+        let recipe = ModuleRecipe {
+            key,
+            decoded: shader::DecodedShader::new(words),
+            stage,
+            interpolants,
+            volumes,
+            cubes,
+            control,
+            device: self.context.device.shader_options(),
+            dump_spirv: debug()
+                .dump_spirv
+                .as_ref()
+                .map(|dir| (dir.clone(), words.to_vec())),
+            keep_vertex_spirv,
+        };
+        let result = self.compile_shader(words, words_hash, recipe);
+        // What the translation left out, per shader translated
+        if let Ok(shader) = &result {
+            for what in &shader.translated.notes {
+                self.ignored_note(&format!("shader: {what}"));
+            }
+        }
+        let nanos = began.elapsed().as_nanos() as u64;
+        self.shader_nanos = (self.shader_nanos.0 + nanos, self.shader_nanos.1.max(nanos));
+        if self.shader_words_seen.insert(words_hash) {
+            self.shader_translations.0 += 1;
+        } else {
+            self.shader_translations.1 += 1;
+        }
+        // With pipeline libraries the shader's part is built now, on a pipeline thread, long
+        // before a draw pairs it (`pipeline_library`)
+        if let (Some(libraries), Ok(shader)) = (&self.libraries, &result) {
+            let (module, tessellated) = (shader.module.clone(), shader.translated.tessellated);
+            if stage == Stage::Pixel {
+                let samples = self.current_samples.max(1);
+                let _ = libraries.prebuild_fragment_shader(
+                    &self.pipeline_pool,
+                    key,
+                    module,
+                    stage_state,
+                    samples,
+                );
+            } else {
+                let _ = libraries.prebuild_vertex_shader(
+                    &self.pipeline_pool,
+                    key,
+                    module,
+                    stage_state,
+                    tessellated,
+                );
+            }
+        }
+        let outcome = status(&result);
+        self.shaders.insert(key, result);
+        outcome
+    }
+
+    fn compile_shader(
+        &mut self,
+        words: &[u32],
+        words_hash: u64,
+        recipe: ModuleRecipe,
+    ) -> Result<Shader, String> {
+        let stage = recipe.stage;
+        let control = recipe.control;
+        let kinds = (recipe.volumes, recipe.cubes);
+        let device = self.context.vk().clone();
+        let show = env_once!("FREY_PS_SHOW_HASH")
+            .is_some_and(|prefix| format!("{words_hash:016x}").starts_with(prefix));
+        // FREY_VS_CAPTURE=<hash prefix>[,<prefix>...]
+        let capture = stage == Stage::Vertex
+            && env_once!("FREY_VS_CAPTURE").is_some_and(|prefixes| {
                 prefixes
                     .split(',')
                     .any(|prefix| format!("{words_hash:016x}").starts_with(prefix))
             });
-            let can_defer = interpreter_mode() == InterpreterMode::Off
-                && !show
-                && !(capture && stage == Stage::Vertex)
-                && env_once!("FREY_SPIRV_REPLACE").is_none();
-            let keep_vertex_spirv = stage == Stage::Vertex && self.libraries.is_some();
-            let began = std::time::Instant::now();
-            let deferred = if can_defer {
-                Some(shader::inspect_interface(
-                    words, stage, &control, volumes, cubes,
-                ))
-            } else {
-                None
-            };
-            match &deferred {
-                Some(Ok(Some(_))) => self.shader_paths.deferred += 1,
-                Some(Ok(None)) => self.shader_paths.not_inspectable += 1,
-                Some(Err(reason)) => {
-                    self.shader_paths.inspection_failed += 1;
-                    self.ignored_note(&format!(
-                        "shader interface inspection failed, translated on the GPU thread: {reason}"
-                    ));
-                }
-                None => self.shader_paths.debugging += 1,
-            }
-            let result = match deferred {
-                Some(Ok(Some(translated))) => {
-                    let module = crate::shader_module::LazyShaderModule::deferred(
-                        self.context.vk().clone(),
-                        crate::shader_module::ModuleRecipe {
-                            key,
-                            words: std::sync::Arc::from(words),
-                            stage,
-                            interpolants,
-                            volumes,
-                            cubes,
-                            control,
-                            device: self.context.device.shader_options(),
-                            dump_spirv: debug().dump_spirv.clone(),
-                            keep_vertex_spirv,
-                            interface: translated.clone(),
-                        },
+        let can_defer = interpreter_mode() == InterpreterMode::Off
+            && !show
+            && !capture
+            && env_once!("FREY_SPIRV_REPLACE").is_none();
+        if can_defer {
+            match shader::inspect_interface(&recipe.decoded, stage, &control, kinds.0, kinds.1) {
+                Ok(Some(translated)) => {
+                    self.shader_paths.deferred += 1;
+                    let module = LazyShaderModule::deferred(
+                        device,
+                        recipe,
+                        translated.clone(),
                         self.shader_compile_stats.clone(),
                     );
-                    Ok(Shader {
+                    return Ok(Shader {
+                        vertex_plan: vertex_upload::VertexPlan::new(&translated),
                         translated,
                         module,
-                        program: Err("not prepared".to_string()),
-                    })
+                        program: Err("not prepared".into()),
+                    });
                 }
-                Some(Err(_)) | Some(Ok(None)) | None => {
-                    shader::SHOW_THIS.with(|this| this.set(show));
-                    shader::CAPTURE_THIS.with(|this| this.set(capture && stage == Stage::Vertex));
-                    shader::translate_for_device(
-                        words,
-                        stage,
-                        interpolants,
-                        volumes,
-                        cubes,
-                        &control,
-                        self.context.device.shader_options(),
-                    )
-                    .and_then(|mut translated| {
-                        // Measurement (env FREY_SPIRV_REPLACE=<dir>): a module from <key>-<stage>.spv
-                        // there (made by spirv-opt from a FREY_DUMP_SPIRV dump) instead of ours
-                        if let Some(spirv) = crate::shader_dump::replacement(key, stage) {
-                            translated.spirv = spirv;
-                        }
-                        // Debugging (env FREY_DUMP_SPIRV=<dir>): every module as <key>-<stage>.spv
-                        if let Some(directory) = &debug().dump_spirv {
-                            let input = crate::shader_dump::ShaderInput {
-                                words: words.to_vec(),
-                                stage,
-                                interpolants,
-                                volumes,
-                                cubes,
-                                control,
-                                device: self.context.device.shader_options(),
-                            };
-                            crate::shader_dump::write(directory, key, &translated.spirv, &input);
-                        }
-                        // SAFETY: valid SPIR-V (the translator's output)
-                        let raw_module = unsafe {
-                            self.context.vk().create_shader_module(
-                                &vk::ShaderModuleCreateInfo::default().code(&translated.spirv),
-                                None,
-                            )
-                        }
-                        .map_err(|e| e.to_string())?;
-                        let module = crate::shader_module::LazyShaderModule::ready(
-                            self.context.vk().clone(),
-                            raw_module,
-                            Some(&translated.spirv),
-                            keep_vertex_spirv,
-                        );
-                        translated.spirv = Vec::new();
-                        let mut shader = Shader {
-                            translated,
-                            module,
-                            program: Err("not prepared".to_string()),
-                        };
-                        let wanted = interpreter_mode() != InterpreterMode::Off;
-                        if self.interpreter.is_some() && wanted {
-                            shader.program = self.prepare_program(
-                                words,
-                                stage,
-                                &shader.translated,
-                                (volumes, cubes),
-                                &control,
-                            );
-                        }
-                        Ok(shader)
-                    })
-                }
-            };
-            // What the translation left out, per shader translated
-            let notes = result
-                .as_ref()
-                .map(|shader| shader.translated.notes.clone())
-                .unwrap_or_default();
-            for what in notes {
-                self.ignored_note(&format!("shader: {what}"));
-            }
-            let nanos = began.elapsed().as_nanos() as u64;
-            self.shader_nanos = (self.shader_nanos.0 + nanos, self.shader_nanos.1.max(nanos));
-            if self.shader_words_seen.insert(words_hash) {
-                self.shader_translations.0 += 1;
-            } else {
-                self.shader_translations.1 += 1;
-            }
-            // With pipeline libraries the shader's part is built now, on a pipeline thread, long
-            // before a draw pairs it (`pipeline_library`)
-            if let (Some(libraries), Ok(shader)) = (&self.libraries, &result) {
-                let (module, tessellated) = (shader.module.clone(), shader.translated.tessellated);
-                if stage == Stage::Pixel {
-                    let samples = self.current_samples.max(1);
-                    let _ = libraries.prebuild_fragment_shader(
-                        &self.pipeline_pool,
-                        key,
-                        module,
-                        stage_state,
-                        samples,
-                    );
-                } else {
-                    let _ = libraries.prebuild_vertex_shader(
-                        &self.pipeline_pool,
-                        key,
-                        module,
-                        stage_state,
-                        tessellated,
-                    );
+                Ok(None) => self.shader_paths.not_inspectable += 1,
+                Err(reason) => {
+                    self.shader_paths.inspection_failed += 1;
+                    self.ignored_note(&format!("shader interface inspection failed, translated on the GPU thread: {reason}"));
                 }
             }
-            self.shaders.insert(key, result);
-        }
-        match &self.shaders[&key] {
-            Ok(_) => Ok(key),
-            Err(reason) => Err(format!("{stage:?} shader: {reason}")),
-        }
-    }
-    pub(super) fn shader_variant_key(
-        &mut self,
-        words: &[u32],
-        words_hash: u64,
-        stage: Stage,
-        interpolants: u32,
-        (volumes, cubes): (u32, u32),
-        mut control: shader::ControlConstants,
-    ) -> (u64, shader::ControlConstants) {
-        let variant = (stage == Stage::Pixel) as u64 | (interpolants as u64) << 1;
-        // The bool and loop constants the control flow reads are baked in: they key it too
-        let (bools, loops) = self
-            .control_used
-            .entry(words_hash)
-            .or_insert_with(|| shader::control_constants_used(words));
-        let mut control_key = 0u64;
-        for index in bools.iter() {
-            control_key = control_key.rotate_left(5)
-                ^ (*index as u64) << 1
-                ^ (control.bools[(*index / 32) as usize % 8] >> (index % 32) & 1) as u64;
-        }
-        for id in loops.iter() {
-            control_key = control_key.rotate_left(7)
-                ^ (*id as u64) << 32
-                ^ control.loops[*id as usize % 32] as u64;
-        }
-        // float10_targets / unorm_targets are applied dynamically from PIXEL_ALPHA_TEST_VECTOR.zw
-        // so pixel shaders share one SPIR-V / GPL part across all render target formats.
-        control.float10_targets = 0;
-        control.unorm_targets = 0;
-        if stage == Stage::Pixel {
-            control_key ^= (control.param_gen as u64) << 20;
-            control_key ^= (control.depth_export as u64) << 61;
-            control_key ^= (control.skip_fixed_alpha_test as u64) << 63;
-            control.patch = 0;
-            control.capture_position = false;
-            control.clip_unbiased_depth = false;
         } else {
-            control_key ^= (control.patch as u64) << 40;
-            // The captured variant is its own shader (and pipeline): a position written to
-            // transform feedback costs every draw of it Turnip's position-only binning shader
-            // (the whole shader runs in the binning pass), so only captured draws have it
-            control_key ^= (control.capture_position as u64) << 62;
-            control_key ^= (control.clip_unbiased_depth as u64) << 60;
-            control.param_gen = 0;
-            control.depth_export = false;
-            control.skip_fixed_alpha_test = false;
+            self.shader_paths.debugging += 1;
         }
-        let mut key = words_hash
-            ^ variant.wrapping_mul(0xD6E8_FEB8_6659_FD93)
-            ^ (volumes as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ (cubes as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
-            ^ control_key.wrapping_mul(0x1656_67B1_9E37_79F9);
-        // The folded key only finds the entry; the state decides it is this one
-        let mut values = std::mem::take(&mut self.shader_control_values);
-        values.clear();
-        values.extend(
-            bools
-                .iter()
-                .map(|index| control.bools[(*index / 32) as usize % 8] >> (index % 32) & 1),
-        );
-        values.extend(loops.iter().map(|id| control.loops[*id as usize % 32]));
-        let flags = [
-            control.patch,
-            control.capture_position as u32,
-            control.depth_export as u32,
-            control.param_gen,
-            control.skip_fixed_alpha_test as u32,
-            control.clip_unbiased_depth as u32,
-        ];
-        loop {
-            match self.shader_identity.get(&key) {
-                Some(identity)
-                    if identity.words_hash == words_hash
-                        && identity.variant == variant
-                        && identity.kinds == (volumes, cubes)
-                        && identity.flags == flags
-                        && identity.control == values =>
-                {
-                    break
-                }
-                Some(_) => {
-                    self.ignored_note("shader cache key collision (resolved by probing)");
-                    key = key.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                }
-                None => {
-                    if frey_gpu::renderer::pipeline_trace_enabled() {
-                        let at_s = frey_gpu::freeze_journal::seconds();
-                        let label = if stage == Stage::Pixel { "ps" } else { "vs" };
-                        eprintln!(
-                            "pipeline trace shader variant at_s={at_s:.6} renderer_frame={} stage={label} raw={words_hash:016x} key={key:016x}",
-                            self.frames,
-                        );
-                    }
-                    // Debugging (env FREY_LOG_SHADER_KEYS=1): what each new shader variant differs by
-                    if env_once!("FREY_LOG_SHADER_KEYS").is_some() {
-                        eprintln!(
-                            "shader key {words_hash:016x} {} interpolants {interpolants} volumes {volumes:x} cubes {cubes:x} flags {flags:?} control {values:?}",
-                            if stage == Stage::Pixel { "ps" } else { "vs" }
-                        );
-                    }
-                    self.shader_identity.insert(
-                        key,
-                        ShaderIdentity {
-                            words_hash,
-                            variant,
-                            kinds: (volumes, cubes),
-                            flags,
-                            control: values.clone(),
-                        },
-                    );
-                    break;
-                }
-            }
-        }
-        self.shader_control_values = values;
-        (key, control)
+        shader::SHOW_THIS.with(|this| this.set(show));
+        shader::CAPTURE_THIS.with(|this| this.set(capture));
+        let (translated, module) = LazyShaderModule::compile(device, recipe)?;
+        let program = if self.interpreter.is_some() && interpreter_mode() != InterpreterMode::Off {
+            self.prepare_program(words, stage, &translated, kinds, &control)
+        } else {
+            Err("not prepared".into())
+        };
+        Ok(Shader {
+            vertex_plan: vertex_upload::VertexPlan::new(&translated),
+            translated,
+            module,
+            program,
+        })
     }
 
     /// Chooses the vertex and pixel shaders for one draw.
@@ -461,7 +310,6 @@ impl VulkanRenderer {
             0,
             (0, 0),
             clip_disabled,
-            self.control,
         ) {
             Ok(vertex) => vertex,
             Err(reason) => {
@@ -508,15 +356,11 @@ impl VulkanRenderer {
                 0,
                 (0, 0),
                 clip_disabled,
-                self.control,
             )?
         } else {
             vertex
         };
         let tessellated = translated(self, vertex).is_some_and(|(_, tessellated)| tessellated);
-        let exporting = self.shaders[&vertex]
-            .as_ref()
-            .is_ok_and(|shader| shader.translated.memexport);
         stages.mark(DrawStage::Exporting);
         let interpolants = self.shaders[&vertex]
             .as_ref()
@@ -538,7 +382,6 @@ impl VulkanRenderer {
                 0,
                 (0, 0),
                 alpha_to_coverage,
-                self.control,
             )?
         } else {
             // Cube and volume fetches are known before translation, so the pixel shader is
@@ -551,10 +394,10 @@ impl VulkanRenderer {
                 interpolants,
                 kinds,
                 alpha_to_coverage,
-                self.control,
             )?
         };
         self.log_draw_textures(bus, draw, pixel);
+        let exporting = self.exported_records(vertex) + self.exported_records(pixel) != 0;
         stages.mark(DrawStage::PixelShader);
         Ok(DrawShaders {
             vertex,

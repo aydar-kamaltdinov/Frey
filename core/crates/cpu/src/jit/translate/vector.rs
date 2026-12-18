@@ -538,7 +538,7 @@ impl Emitter<'_> {
                 self.emit(arm64::simd3(wrapped, lanes.size, WRAPPED, va, vb));
                 self.saturation();
                 let vd = self.dst_vr(d, RESULT);
-                self.move_vr(vd, RESULT);
+                self.move_simd(vd, RESULT);
                 self.commit_vr(vd, d);
             } else {
                 let vd = self.dst_vr(d, RESULT);
@@ -553,7 +553,7 @@ impl Emitter<'_> {
             let vd = self.dst_vr(d, RESULT);
             let copy = op == simd::ORR && !invert && va == vb;
             if copy {
-                self.move_vr(vd, va);
+                self.move_simd(vd, va);
             } else {
                 self.emit(arm64::simd3(op, 0, vd, va, vb));
                 if invert {
@@ -680,7 +680,10 @@ impl Emitter<'_> {
                     let rhs = if !self.in_stub && (x == y || self.quiet_vrs.holds(y)) {
                         fy
                     } else {
-                        self.quiet_nan_lanes(SECOND, fy);
+                        // FMAX(y,y) quiets an SNaN, preserving sign and payload with DN=0.
+                        // FZ may flush subnormals here: this temporary feeds only the
+                        // immediately following FP operation under the same FPCR.
+                        self.emit(arm64::simd3(simd::FMAX, 0, SECOND, fy, fy));
                         SECOND
                     };
                     let vd = self.dst_vr(destination, RESULT);
@@ -690,34 +693,9 @@ impl Emitter<'_> {
                     }
                     wrote_vd = Some(vd);
                 }
-                FloatOp::MultiplyAdd(x, y, z) => {
-                    let vx = self.src_float_vr(x, TABLE);
-                    let vy = self.src_float_vr(y, SECOND);
-                    let vz = self.src_float_vr(z, THIRD);
-                    let fx = self.flushed_operand(TABLE, vx, x);
-                    let fy = self.flushed_operand(SECOND, vy, y);
-                    let fz = self.flushed_operand(THIRD, vz, z);
-                    self.emit(arm64::simd3(simd::ORR, 0, RESULT, fz, fz));
-                    self.emit(arm64::simd3(simd::FMLA, 0, RESULT, fx, fy));
-                    self.flush(RESULT);
-                    // NaNs in VMX operand order: the first factor, the addend, the second factor
-                    self.vector_nan_priority(&[fy, fz, fx]);
-                }
-                FloatOp::NegativeMultiplySubtract(x, y, z) => {
-                    // -(x * y + (-z)): negating the fused result (not z - x * y) keeps the
-                    // interpreter's zero sign, -0 for an exact zero
-                    let vx = self.src_float_vr(x, TABLE);
-                    let vy = self.src_float_vr(y, SECOND);
-                    let vz = self.src_float_vr(z, THIRD);
-                    let fx = self.flushed_operand(TABLE, vx, x);
-                    let fy = self.flushed_operand(SECOND, vy, y);
-                    let fz = self.flushed_operand(THIRD, vz, z);
-                    self.emit(arm64::simd2(simd::FNEG, 0, RESULT, fz));
-                    self.emit(arm64::simd3(simd::FMLA, 0, RESULT, fx, fy));
-                    self.emit(arm64::simd2(simd::FNEG, 0, RESULT, RESULT));
-                    self.flush(RESULT);
-                    // NaNs in VMX operand order: the first factor, the subtrahend, the second
-                    self.vector_nan_priority(&[fy, fz, fx]);
+                FloatOp::MultiplyAdd(x, y, z) | FloatOp::NegativeMultiplySubtract(x, y, z) => {
+                    let negative = matches!(op, FloatOp::NegativeMultiplySubtract(..));
+                    self.fused_vector(x, y, z, negative);
                 }
                 FloatOp::Unary(operation, x) => {
                     let vx = self.src_float_vr(x, TABLE);
@@ -753,15 +731,14 @@ impl Emitter<'_> {
                     self.emit(arm64::fmov_to_general(host::A, TEMP));
                     self.emit(arm64::simd3(simd::ORR, 0, THIRD, RESULT, RESULT));
                     let entry = self.asm.label();
-                    let join = self.asm.label();
-                    let known = self.asm.snapshot();
                     self.asm.compare_zero_to(host::A, false, false, entry);
-                    self.asm.bind(join);
+                    let join = self.asm.repair_join(&[
+                        (true, RESULT),
+                        (true, THIRD),
+                        (true, TEMP),
+                        (true, WRAPPED),
+                    ]);
                     self.slow.push(super::Slow::DotNanOverflow { entry, join });
-                    self.asm.restore(
-                        known,
-                        &[(true, RESULT), (true, THIRD), (true, TEMP), (true, WRAPPED)],
-                    );
                     // FADD of quiet NaNs keeps the first (the sum so far)
                     self.emit(arm64::dup_scalar_word(RESULT, THIRD, 3));
                     for element in 1..count {
@@ -777,7 +754,7 @@ impl Emitter<'_> {
                 Some(vd) => vd,
                 None => {
                     let vd = self.dst_vr(destination, RESULT);
-                    self.move_vr(vd, RESULT);
+                    self.move_simd(vd, RESULT);
                     vd
                 }
             };
@@ -799,7 +776,7 @@ impl Emitter<'_> {
                 self.pack_saturation(op, size, va, vb);
             }
             let vd = self.dst_vr(d, RESULT);
-            self.move_vr(vd, RESULT);
+            self.move_simd(vd, RESULT);
             self.commit_vr(vd, d);
             return true;
         }
@@ -818,10 +795,10 @@ impl Emitter<'_> {
                 } else if vd == vb && vd != va {
                     self.emit(arm64::simd3(simd::BIF, 0, vd, va, vmask));
                 } else if vd != va && vd != vb {
-                    self.move_vr(vd, vmask);
+                    self.move_simd(vd, vmask);
                     self.emit(arm64::simd3(simd::BSL, 0, vd, vb, va));
                 } else {
-                    self.move_vr(vd, va);
+                    self.move_simd(vd, va);
                 }
                 self.commit_vr(vd, d);
             }
@@ -834,8 +811,8 @@ impl Emitter<'_> {
                 let vb = self.src_vr(b, TABLE);
                 let va = self.src_vr(a, TABLE + 1);
                 let vc = self.src_vr(control, THIRD);
-                self.move_vr(TABLE, vb);
-                self.move_vr(TABLE + 1, va);
+                self.move_simd(TABLE, vb);
+                self.move_simd(TABLE + 1, va);
                 self.emit(arm64::movi(0, TEMP, 31));
                 self.emit(arm64::simd3(simd::BIC, 0, THIRD, TEMP, vc));
                 let vd = self.dst_vr(d, RESULT);
@@ -847,7 +824,7 @@ impl Emitter<'_> {
                 let va = self.src_vr(a, TABLE);
                 if shift == 0 {
                     let vd = self.dst_vr(d, RESULT);
-                    self.move_vr(vd, va);
+                    self.move_simd(vd, va);
                     self.commit_vr(vd, d);
                 } else {
                     let vb = self.src_vr(b, SECOND);
@@ -961,7 +938,7 @@ impl Emitter<'_> {
                 // TEMP = select ? rotated : d
                 self.emit(arm64::simd3(simd::BSL, 0, TEMP, SECOND, vd_old));
                 let vd = self.dst_vr(d, RESULT);
-                self.move_vr(vd, TEMP);
+                self.move_simd(vd, TEMP);
                 self.commit_vr(vd, d);
             }
             "stvlx" | "stvlxl" | "stvrx" | "stvrxl" | "stvlx128" | "stvlxl128" | "stvrx128"
@@ -1180,7 +1157,7 @@ impl Emitter<'_> {
     /// (`flushed_vrs`): it is only moved (in a slow path nothing is assumed)
     fn flushed_input(&mut self, dst: Reg, src: Reg, register: usize) {
         if self.reads_flushed(register) {
-            self.move_vr(dst, src);
+            self.move_simd(dst, src);
         } else {
             self.flush_to(dst, src);
         }
@@ -1240,28 +1217,41 @@ impl Emitter<'_> {
             || !self.in_stub && self.flushed_vrs.holds(register)
     }
 
-    /// The propagating binary/FMLA operations can have no NaN operands when every result
-    /// lane is numeric. Only a result containing a NaN needs the operand-priority repair.
-    /// FMAXV makes one NaN lane give a NaN, which compares unordered; flushing above
-    /// preserves NaN classification.
-    fn vector_nan_priority(&mut self, operands: &[Reg]) {
+    /// VMX fused multiply-add or negative multiply-subtract. Keep all three
+    /// sources live until the out-of-line NaN repair has selected its payload.
+    fn fused_vector(&mut self, x: usize, y: usize, z: usize, negative: bool) {
+        let vx = self.src_float_vr(x, TABLE);
+        let vy = self.src_float_vr(y, SECOND);
+        let vz = self.src_float_vr(z, THIRD);
+        let fx = self.flushed_operand(TABLE, vx, x);
+        let fy = self.flushed_operand(SECOND, vy, y);
+        let fz = self.flushed_operand(THIRD, vz, z);
+        // -(x * y + (-z)) preserves the interpreter's -0 for exact cancellation.
+        if negative {
+            self.emit(arm64::simd2(simd::FNEG, 0, RESULT, fz));
+        } else {
+            self.move_simd(RESULT, fz);
+        }
+        self.emit(arm64::simd3(simd::FMLA, 0, RESULT, fx, fy));
+        if negative {
+            self.emit(arm64::simd2(simd::FNEG, 0, RESULT, RESULT));
+        }
+        self.flush(RESULT);
+
+        // A NaN in any lane makes FMAXV unordered. Apply the lowest priority
+        // operand first, so the first factor wins over the addend and second factor.
         self.emit(arm64::fmaxv_single(TEMP, RESULT));
         self.emit(arm64::fcmp_single(TEMP, TEMP));
-        let known = self.asm.snapshot();
         let entry = self.asm.label();
-        let join = self.asm.label();
         self.asm.b_cond_to(arm64::cond::VS, entry);
-        self.asm.bind(join);
+        let join = self
+            .asm
+            .repair_join(&[(true, RESULT), (true, TEMP), (true, WRAPPED)]);
         self.slow.push(super::Slow::NanRepair {
             entry,
             join,
-            operands: operands.to_vec(),
+            operands: [fy, fz, fx],
         });
-        // The repair writes RESULT and its scratch registers; it only reads the operands
-        // (cache registers among them, `flushed_operand`). A state load known in those it
-        // writes is invalid on one way into this join
-        let changed = [(true, RESULT), (true, TEMP), (true, WRAPPED)];
-        self.asm.restore(known, &changed);
     }
 
     /// Copies `src` to `dst` with any signaling NaN lanes quieted (`| 0x0040_0000`), leaving
@@ -1378,13 +1368,12 @@ impl Emitter<'_> {
         self.emit(arm64::lsr(false, ADDRESS, ADDRESS, 4));
         self.emit(arm64::lsl(false, ADDRESS, ADDRESS, 4));
         let entry = self.slow_entry();
-        let join = self.asm.label();
         let base = if self.fastmem {
             self.emit(arm64::mov(B, ADDRESS));
-            self.fault_sites.push((self.asm.code.len(), entry));
+            self.fault_sites.push((self.asm.code.len(), entry.label));
             SPARE
         } else {
-            self.translate_page_table([A, B, C, D], false, 1, entry);
+            self.translate_page_table([A, B, C, D], false, 1, entry.label);
             PHYSICAL
         };
         self.emit(arm64::ldr_q_reg(TABLE, base, B));
@@ -1403,9 +1392,9 @@ impl Emitter<'_> {
             self.emit(arm64::simd3(simd::ADD, 0, THIRD, THIRD, SECOND));
         }
         self.emit(arm64::tbl1(RESULT, TABLE, THIRD));
-        self.bind_join(join);
+        let join = self.bind_join();
         let vd = self.dst_vr(register, RESULT);
-        self.move_vr(vd, RESULT);
+        self.move_simd(vd, RESULT);
         self.commit_vr(vd, register);
         self.push_handler_slow(
             entry,
@@ -1446,12 +1435,11 @@ impl Emitter<'_> {
         self.emit(arm64::lsr(false, ADDRESS, ADDRESS, 4));
         self.emit(arm64::lsl(false, ADDRESS, ADDRESS, 4));
         let entry = self.slow_entry();
-        let join = self.asm.label();
         let base = if self.fastmem {
             self.emit(arm64::mov(B, ADDRESS));
             SPARE
         } else {
-            self.translate_page_table([A, B, C, D], true, 1, entry);
+            self.translate_page_table([A, B, C, D], true, 1, entry.label);
             PHYSICAL
         };
         self.load_constant_vector(THIRD, &ASCENDING);
@@ -1487,13 +1475,13 @@ impl Emitter<'_> {
             if bytes == 16 {
                 self.emit(arm64::ldr_q_reg(TEMP, C, ZERO));
                 if self.fastmem {
-                    self.fault_sites.push((self.asm.code.len(), entry));
+                    self.fault_sites.push((self.asm.code.len(), entry.label));
                 }
                 self.emit(arm64::str_q_reg(TEMP, D, ZERO));
             } else {
                 self.emit(arm64::load_store_register(bytes, true, E, C, ZERO, false));
                 if self.fastmem {
-                    self.fault_sites.push((self.asm.code.len(), entry));
+                    self.fault_sites.push((self.asm.code.len(), entry.label));
                 }
                 self.emit(arm64::load_store_register(bytes, false, E, D, ZERO, false));
             }
@@ -1503,7 +1491,7 @@ impl Emitter<'_> {
             }
             self.end_conditional(skip);
         }
-        self.bind_join(join);
+        let join = self.bind_join();
         self.push_handler_slow(entry, join, handler, word, pc, index, Vec::new(), None);
     }
 
@@ -1541,7 +1529,6 @@ impl Emitter<'_> {
         let store_vr_src = store.then(|| self.src_vr(register, RESULT));
         let load_vr_dst = (!store).then(|| self.dst_vr(register, RESULT));
         let entry = self.slow_entry();
-        let join = self.asm.label();
         // Registers either way changes; what else is known survives (the slow path reloads it)
         let target_vr = load_vr_dst.unwrap_or(RESULT);
         let changed: Vec<(bool, Reg)> = [T0, T1, T2, T3, E, VALUE]
@@ -1558,14 +1545,14 @@ impl Emitter<'_> {
         let (base, offset_reg) = if self.fastmem {
             (SPARE, ADDRESS)
         } else {
-            self.translate_page_table([T0, T1, T2, T3], store, 1, entry);
+            self.translate_page_table([T0, T1, T2, T3], store, 1, entry.label);
             (PHYSICAL, T1)
         };
         if let Some(vsrc) = store_vr_src {
             self.reverse_vector_into(RESULT, vsrc);
             if bytes == VECTOR_BYTES {
                 if self.fastmem {
-                    self.fault_sites.push((self.asm.code.len(), entry));
+                    self.fault_sites.push((self.asm.code.len(), entry.label));
                 }
                 self.emit(arm64::str_q_reg(RESULT, base, offset_reg));
             } else {
@@ -1576,7 +1563,7 @@ impl Emitter<'_> {
                 self.emit(arm64::add_imm(true, T3, CONTEXT, super::CONTEXT_SCRATCH));
                 self.emit(arm64::load_store_register(bytes, true, VALUE, T3, E, false));
                 if self.fastmem {
-                    self.fault_sites.push((self.asm.code.len(), entry));
+                    self.fault_sites.push((self.asm.code.len(), entry.label));
                 }
                 self.emit(arm64::load_store_register(
                     bytes, false, VALUE, base, offset_reg, false,
@@ -1584,12 +1571,12 @@ impl Emitter<'_> {
             }
         } else {
             if self.fastmem {
-                self.fault_sites.push((self.asm.code.len(), entry));
+                self.fault_sites.push((self.asm.code.len(), entry.label));
             }
             self.emit(arm64::ldr_q_reg(target_vr, base, offset_reg));
             self.reverse_vector(target_vr);
         }
-        self.bind_join(join);
+        let join = self.bind_join();
         self.asm.restore(known.clone(), &[]);
         if let Some(vd) = load_vr_dst {
             self.commit_vr(vd, register);

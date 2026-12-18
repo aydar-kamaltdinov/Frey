@@ -95,7 +95,6 @@ fn take_unique_targets(found: &[TargetKey]) -> ([Option<TargetKey>; MAX_TARGETS]
 /// The draw facts the late position cull reads.
 struct LateCullQuery<'a> {
     draw: &'a Draw<'a>,
-    pixel: u64,
     target_key: TargetKey,
     keys: &'a [Option<TargetKey>; MAX_TARGETS],
     scissor: vk::Rect2D,
@@ -537,19 +536,21 @@ impl VulkanRenderer {
             let (topology, maximum) = Self::indices(bus, draw, words, source)?;
             return Ok(PreparedList::unkept(topology, maximum, source));
         }
+        let registers = bus.registers();
+        let restart = registers.get(reg::PA_SU_SC_MODE_CNTL) & MULTI_PRIM_IB_ENABLE != 0
+            && matches!(draw.primitive(), TRIANGLE_STRIP | TRIANGLE_FAN | LINE_STRIP);
+        let index_key = |base, wide, swap| index_cache::Key {
+            base,
+            count: draw.count(),
+            state: index_cache::Key::state(wide, swap, draw.primitive()),
+            offset: registers.get(reg::VGT_INDX_OFFSET),
+            reset: restart.then(|| registers.get(reg::VGT_MULTI_PRIM_IB_RESET_INDEX)),
+            tessellation,
+            grid: 0,
+        };
         if auto {
-            let restart = bus.registers().get(reg::PA_SU_SC_MODE_CNTL) & MULTI_PRIM_IB_ENABLE != 0
-                && matches!(draw.primitive(), TRIANGLE_STRIP | TRIANGLE_FAN | LINE_STRIP);
-            let key = index_cache::Key {
-                // No guest address is u32::MAX: apart from every buffer's key
-                base: u32::MAX,
-                count: draw.count(),
-                state: index_cache::Key::state(false, 0, draw.primitive()),
-                offset: bus.registers().get(reg::VGT_INDX_OFFSET),
-                reset: restart.then(|| bus.registers().get(reg::VGT_MULTI_PRIM_IB_RESET_INDEX)),
-                tessellation,
-                grid: 0,
-            };
+            // No guest address is u32::MAX. An auto list cannot alias a buffer.
+            let key = index_key(u32::MAX, false, 0);
             if let Some(entry) = self.index_cache.lookup(key, 0, self.submissions) {
                 source.clear();
                 self.auto_lists_reused += 1;
@@ -567,17 +568,7 @@ impl VulkanRenderer {
             base & !3,
             ((base & 3) + draw.count() * size).next_multiple_of(4),
         );
-        let restart = bus.registers().get(reg::PA_SU_SC_MODE_CNTL) & MULTI_PRIM_IB_ENABLE != 0
-            && matches!(draw.primitive(), TRIANGLE_STRIP | TRIANGLE_FAN | LINE_STRIP);
-        let key = index_cache::Key {
-            base,
-            count: draw.count(),
-            state: index_cache::Key::state(draw.index_32(), swap, draw.primitive()),
-            offset: bus.registers().get(reg::VGT_INDX_OFFSET),
-            reset: restart.then(|| bus.registers().get(reg::VGT_MULTI_PRIM_IB_RESET_INDEX)),
-            tessellation,
-            grid: 0,
-        };
+        let key = index_key(base, draw.index_32(), swap);
         // A checked epoch can reuse the list without querying the byte range.
         let epoch = bus.gpu_epoch();
         let check_epoch = epoch.is_some_and(|_| INDEX_EPOCH_CHECK.with(|on| *on));
@@ -1102,7 +1093,6 @@ impl VulkanRenderer {
     ) -> LatePositionCull {
         let LateCullQuery {
             draw,
-            pixel,
             target_key,
             keys,
             scissor,
@@ -1136,9 +1126,6 @@ impl VulkanRenderer {
             && env_once!("FREY_SPIRV_REPLACE").is_none()
             && env_once!("FREY_VS_TRACE").is_none()
             && env_once!("FREY_PS_TRACE").is_none()
-            && !self.shaders[&pixel]
-                .as_ref()
-                .is_ok_and(|shader| shader.translated.memexport)
         {
             let (transform, viewport, snap, _) = Self::transform(
                 bus,
@@ -1472,7 +1459,6 @@ impl VulkanRenderer {
             bus,
             LateCullQuery {
                 draw,
-                pixel,
                 target_key,
                 keys: &keys,
                 scissor,

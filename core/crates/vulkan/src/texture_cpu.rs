@@ -100,7 +100,7 @@ impl Level {
                         self.element,
                     )
                 } else {
-                    by * self.pitch_blocks + bx
+                    (by + self.tail.1) * self.pitch_blocks + bx + self.tail.0
                 } as usize;
                 let data = &source[index * bytes..(index + 1) * bytes];
                 if self.block == 1 {
@@ -167,8 +167,9 @@ impl Level {
         let row_bytes = (self.blocks_x * 4) as usize;
         let dst_stride = (self.width * 4) as usize;
         let src_stride = (self.pitch_blocks * 4) as usize;
+        let tail_at = (self.tail.1 * self.pitch_blocks + self.tail.0) as usize * 4;
         for by in first..last {
-            let src_at = by as usize * src_stride;
+            let src_at = by as usize * src_stride + tail_at;
             let dst_at = (by - first) as usize * dst_stride;
             texels[dst_at..dst_at + row_bytes].copy_from_slice(&source[src_at..src_at + row_bytes]);
         }
@@ -243,6 +244,53 @@ mod tests {
                 let idx = tiling::tiled_offset(x + tail_x, y + tail_y, pitch, 4) as usize * 4;
                 let at = ((y * width + x) * 4) as usize;
                 assert_eq!(&actual[at..at + 4], &source[idx..idx + 4], "({x}, {y})");
+            }
+        }
+    }
+
+    /// Gears of War 2's 16×16 8:8:8:8 lighting cube maps: linear, pitch 64, each face's base at
+    /// (16, 0) of its 32-row block, faces 8 KB apart
+    #[test]
+    fn linear_cube_faces_read_their_base_in_the_packed_tail() {
+        let (size, pitch, face_rows, tail) = (16u32, 64u32, 32u32, (16u32, 0u32));
+        let stride = (pitch * face_rows * 4) as usize;
+        let mut source = vec![0u8; stride * 6];
+        for face in 0..6u32 {
+            for y in 0..size {
+                for x in 0..size {
+                    let at = face as usize * stride + (((y + tail.1) * pitch + x + tail.0) * 4) as usize;
+                    source[at..at + 4].copy_from_slice(&[face as u8 + 1, x as u8, y as u8, 7]);
+                }
+            }
+        }
+        // 8:8:8:8: the fast path; 24:8: the general path (its first byte as grey)
+        for format in [6, FORMAT_24_8] {
+            let level = Level {
+                tiled: false,
+                format,
+                tail,
+                pitch_blocks: pitch,
+                element: 4,
+                block: 1,
+                width: size,
+                height: size,
+                blocks_x: size,
+                blocks_y: size,
+            };
+            let mut texels = vec![0u8; (size * size * 4 * 6) as usize];
+            level.decode_faces(&source, stride, &mut texels);
+            for (face, texels) in texels.chunks_exact((size * size * 4) as usize).enumerate() {
+                for y in 0..size {
+                    for x in 0..size {
+                        let at = ((y * size + x) * 4) as usize;
+                        let expected = if format == 6 {
+                            [face as u8 + 1, x as u8, y as u8]
+                        } else {
+                            [face as u8 + 1; 3]
+                        };
+                        assert_eq!(texels[at..at + 3], expected, "format {format} face {face} ({x}, {y})");
+                    }
+                }
             }
         }
     }

@@ -30,18 +30,19 @@ pub(crate) struct Asked<'a> {
     pub written: &'a [u64],
     /// The stage's constants as the registers hold them, from vector 0: all of the stage's
     /// (`STAGE_CONSTANTS` vectors), not only those the shader reads, so that a held vector
-    /// another shader reads is compared when written (`drop_changed`)
+    /// another shader reads is compared when written (`check_vectors`)
     pub constants: &'a [u32],
     /// The vectors and the texture gains the draw's shader reads
     pub vectors: &'a [u64; MASK_WORDS],
     pub textures: u32,
 }
 
-/// Whether the previous block serves a draw (`StageBlock::serves`)
-pub(crate) struct Answer {
-    pub serves: bool,
-    /// Vectors were written since the draw before, all with the values the block holds
-    pub by_equal_values: bool,
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BlockUse {
+    Upload,
+    Reuse,
+    /// All held vectors affected by register writes retained their values.
+    EqualValues,
 }
 
 /// One stage's latest constant block
@@ -71,27 +72,13 @@ impl StageBlock {
         }
     }
 
-    /// Whether the block holds all the draw reads; `gain` is the current gain of a texture.
-    /// `texture_gains` has the draw's gains afterwards, for the block written when it does
-    /// not serve (`wrote`)
-    pub(crate) fn serves(
+    /// Check the requested vectors and prepare texture gains for a possible upload.
+    pub(crate) fn check(
         &mut self,
         asked: &Asked,
         gain: impl Fn(usize) -> [u32; VECTOR_WORDS],
-    ) -> Answer {
-        let mut by_equal_values = false;
-        if self.submission != asked.submission {
-            self.held = [0; MASK_WORDS];
-            self.textures_held = 0;
-        } else if asked.written.iter().any(|&bits| bits != 0) {
-            by_equal_values = !drop_changed(
-                &mut self.held,
-                &self.data[..],
-                asked.written,
-                asked.constants,
-            );
-        }
-        let mut serves = self.submission == asked.submission && contains(&self.held, asked.vectors);
+    ) -> BlockUse {
+        let mut answer = self.check_vectors(asked);
         let mut textures = asked.textures;
         while textures != 0 {
             let texture = textures.trailing_zeros() as usize;
@@ -99,13 +86,45 @@ impl StageBlock {
             let current = gain(texture);
             if (self.textures_held >> texture) & 1 == 0 || self.texture_gains[texture] != current {
                 self.texture_gains[texture] = current;
-                serves = false;
+                answer = BlockUse::Upload;
             }
         }
-        Answer {
-            serves,
-            by_equal_values,
+        if answer == BlockUse::Upload {
+            // A miss may leave unchecked writes or changed gains. Only wrote()
+            // can make this block valid again, even if the upload is retried.
+            self.invalidate();
         }
+        answer
+    }
+
+    /// Stop at the first required vector that forces an upload. Changes to
+    /// unused vectors only evict those vectors for subsequent draws.
+    fn check_vectors(&mut self, asked: &Asked) -> BlockUse {
+        if self.submission != asked.submission || !contains(&self.held, asked.vectors) {
+            return BlockUse::Upload;
+        }
+        if asked.written.iter().all(|&bits| bits == 0) {
+            return BlockUse::Reuse;
+        }
+        let mut result = BlockUse::EqualValues;
+        for (word, held) in self.held.iter_mut().enumerate() {
+            let mut bits = asked.written[word] & *held;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let at = (word * 64 + bit) * VECTOR_WORDS;
+                let range = at..at + VECTOR_WORDS;
+                if asked.constants.get(range.clone()) == Some(&self.data[range]) {
+                    continue;
+                }
+                if asked.vectors[word] & (1 << bit) != 0 {
+                    return BlockUse::Upload;
+                }
+                *held &= !(1 << bit);
+                result = BlockUse::Reuse;
+            }
+        }
+        result
     }
 
     /// A new block was written for the draw at `offset`: its vectors (mirrored into `data`
@@ -131,32 +150,6 @@ fn contains(held: &[u64; MASK_WORDS], needed: &[u64; MASK_WORDS]) -> bool {
     (0..MASK_WORDS).all(|word| needed[word] & !held[word] == 0)
 }
 
-/// Takes out of `held` every vector of `written` whose value in `current` is no longer the
-/// block's (`data`), or cannot be compared (outside `current`); whether any was taken out
-fn drop_changed(
-    held: &mut [u64; MASK_WORDS],
-    data: &[u32],
-    written: &[u64],
-    current: &[u32],
-) -> bool {
-    let mut changed = false;
-    for word in 0..MASK_WORDS {
-        let mut bits = written[word] & held[word];
-        while bits != 0 {
-            let bit = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            let at = (word * 64 + bit) * VECTOR_WORDS;
-            let end = at + VECTOR_WORDS;
-            let comparable = end <= current.len() && end <= data.len();
-            if !comparable || data[at..end] != current[at..end] {
-                held[word] &= !(1u64 << bit);
-                changed = true;
-            }
-        }
-    }
-    changed
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,27 +170,36 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_vector_alone_leaves_the_block() {
-        let mut held = [0xFu64, 0, 0, 0];
-        let data = vec![0u32; 16];
-        let mut current = vec![0u32; 16];
-        let written = [1u64 << 2, 0, 0, 0];
-        assert!(!drop_changed(&mut held, &data, &written, &current));
-        assert!(contains(&held, &[0xF, 0, 0, 0]));
-        current[8] = 42;
-        assert!(drop_changed(&mut held, &data, &written, &current));
-        assert!(contains(&held, &[0x3, 0, 0, 0]));
-        assert!(!contains(&held, &[0xF, 0, 0, 0]));
+    fn a_missed_upload_cannot_leave_unchecked_vectors_available() {
+        let mut block = StageBlock::new();
+        let mut data = [0; 8];
+        let both = [3, 0, 0, 0];
+        let none = [0; MASK_WORDS];
+        let gain = |_| [0; VECTOR_WORDS];
+        block.wrote(&asked(1, &none, &data, &both), 0);
+        data.fill(1);
+        assert_eq!(
+            block.check(&asked(1, &both, &data, &both), gain),
+            BlockUse::Upload
+        );
+        // No wrote() between draws. The second vector also changed.
+        let second = [2, 0, 0, 0];
+        assert_eq!(
+            block.check(&asked(1, &none, &data, &second), gain),
+            BlockUse::Upload
+        );
     }
 
     #[test]
     fn a_written_vector_that_cannot_be_compared_leaves_the_block() {
-        let mut held = [0b11u64, 0, 0, 0];
-        let data = vec![0u32; 8];
-        let current = vec![0u32; 4];
-        let written = [0b10u64, 0, 0, 0];
-        assert!(drop_changed(&mut held, &data, &written, &current));
-        assert_eq!(held, [0b01, 0, 0, 0]);
+        let mut block = StageBlock::new();
+        let both = [3, 0, 0, 0];
+        let second = [2, 0, 0, 0];
+        let first = [1, 0, 0, 0];
+        block.wrote(&asked(1, &first, &[0; 8], &both), 0);
+        let short = asked(1, &second, &[0; 4], &first);
+        assert_eq!(block.check(&short, |_| [0; VECTOR_WORDS]), BlockUse::Reuse);
+        assert_eq!(block.held, first);
     }
 
     #[test]
@@ -208,26 +210,23 @@ mod tests {
         let (wide, narrow) = ([0b111u64, 0, 0, 0], [0b011u64, 0, 0, 0]);
         let no_gain = |_: usize| [0u32; VECTOR_WORDS];
         let first = asked(1, &none, &constants, &wide);
-        assert!(!block.serves(&first, no_gain).serves);
+        assert_eq!(block.check(&first, no_gain), BlockUse::Upload);
         block.wrote(&first, 256);
-        assert!(
-            block
-                .serves(&asked(1, &none, &constants, &narrow), no_gain)
-                .serves
+        assert_eq!(
+            block.check(&asked(1, &none, &constants, &narrow), no_gain),
+            BlockUse::Reuse
         );
         constants[8] = 7;
         let written = [0b100u64, 0, 0, 0];
-        let answer = block.serves(&asked(1, &written, &constants, &narrow), no_gain);
-        assert!(answer.serves && !answer.by_equal_values);
-        assert!(
-            !block
-                .serves(&asked(1, &none, &constants, &wide), no_gain)
-                .serves
+        let answer = block.check(&asked(1, &written, &constants, &narrow), no_gain);
+        assert_eq!(answer, BlockUse::Reuse);
+        assert_eq!(
+            block.check(&asked(1, &none, &constants, &wide), no_gain),
+            BlockUse::Upload
         );
-        assert!(
-            !block
-                .serves(&asked(2, &none, &constants, &narrow), no_gain)
-                .serves
+        assert_eq!(
+            block.check(&asked(2, &none, &constants, &narrow), no_gain),
+            BlockUse::Upload
         );
     }
 
@@ -239,12 +238,12 @@ mod tests {
         let no_gain = |_: usize| [0; VECTOR_WORDS];
         let draw = asked(1, &vector, &constants, &vector);
         block.wrote(&draw, 128);
-        let same = block.serves(&draw, no_gain);
-        assert!(same.serves && same.by_equal_values);
+        let same = block.check(&draw, no_gain);
+        assert_eq!(same, BlockUse::EqualValues);
 
         constants[0] = 42;
         let next = asked(1, &vector, &constants, &vector);
-        assert!(!block.serves(&next, no_gain).serves);
+        assert_eq!(block.check(&next, no_gain), BlockUse::Upload);
     }
 
     #[test]
@@ -257,14 +256,14 @@ mod tests {
             ..asked(1, &none, &constants, &none)
         };
         let gain = |texture: usize| [texture as u32 + 1; VECTOR_WORDS];
-        assert!(!block.serves(&with_texture(0b01), gain).serves);
+        assert_eq!(block.check(&with_texture(0b01), gain), BlockUse::Upload);
         block.wrote(&with_texture(0b01), 0);
-        assert!(block.serves(&with_texture(0b01), gain).serves);
-        assert!(!block.serves(&with_texture(0b11), gain).serves);
-        assert!(
-            !block
-                .serves(&with_texture(0b01), |_| [9; VECTOR_WORDS])
-                .serves
+        assert_eq!(block.check(&with_texture(0b01), gain), BlockUse::Reuse);
+        assert_eq!(block.check(&with_texture(0b11), gain), BlockUse::Upload);
+        block.wrote(&with_texture(0b11), 256);
+        assert_eq!(
+            block.check(&with_texture(0b01), |_| [9; VECTOR_WORDS]),
+            BlockUse::Upload
         );
     }
 
@@ -277,9 +276,9 @@ mod tests {
         let no_gain = |_: usize| [0u32; VECTOR_WORDS];
         let empty = asked(1, &none, &constants, &none);
 
-        assert!(!block.serves(&empty, no_gain).serves);
+        assert_eq!(block.check(&empty, no_gain), BlockUse::Upload);
         block.wrote(&empty, 128);
-        assert!(block.serves(&empty, no_gain).serves);
+        assert_eq!(block.check(&empty, no_gain), BlockUse::Reuse);
 
         block.invalidate();
         assert_eq!(
@@ -288,7 +287,7 @@ mod tests {
             "invalidate must keep the existing mirror"
         );
         assert!(
-            !block.serves(&empty, no_gain).serves,
+            block.check(&empty, no_gain) == BlockUse::Upload,
             "header invalidation must force a new block even when no float vectors are read"
         );
     }

@@ -19,7 +19,7 @@ const ERROR_NO_MORE_FILES: u64 = 0x12;
 const CONTENT_DATA_SIZE: u32 = 0x134;
 /// Bytes of the object an enumeration handle names (its items are kept by the kernel, by the
 /// object's address: `Content::enumerations`)
-const ENUMERATOR_OBJECT_SIZE: u32 = 16;
+pub const ENUMERATOR_OBJECT_SIZE: u32 = 16;
 /// XCONTENT_DATA: device id 0, content type 4, display name WCHAR[128] 8, file name 0x108
 const CONTENT_DATA_DISPLAY_NAME: u32 = 0x8;
 const DISPLAY_NAME_LENGTH: u32 = 128;
@@ -74,29 +74,6 @@ pub fn xam_content_create_enumerator(call: &mut Call) -> Result<Outcome, Failure
     Ok(Outcome::Return(ERROR_SUCCESS))
 }
 
-/// XACHIEVEMENT_DETAILS (XDK, assumed): id, label, description, unachieved text, image id,
-/// gamerscore, unlock time (8 bytes), flags
-const ACHIEVEMENT_DETAILS_SIZE: u32 = 0x24;
-
-/// XamUserCreateAchievementEnumerator(title id, user index, XUID, detail flags, first index,
-/// items, DWORD* buffer size, HANDLE*): an empty enumeration, as content's (no achievement
-/// data here). Fable II creates one after the character choice (82CBC430)
-pub fn xam_user_create_achievement_enumerator(call: &mut Call) -> Result<Outcome, Failure> {
-    let items = call.argument_u32(5);
-    let size_out = call.argument_u32(6);
-    let handle_out = call.argument_u32(7);
-    if size_out != 0 {
-        call.memory
-            .write_u32(size_out, items * ACHIEVEMENT_DETAILS_SIZE)?;
-    }
-    let object = call.data.allocate(call.memory, ENUMERATOR_OBJECT_SIZE)?;
-    let handle = call.kernel.handles.insert(object);
-    call.memory.write_u32(handle_out, handle)?;
-    call.kernel
-        .note_once("achievements: none stored (enumerations are empty)");
-    Ok(Outcome::Return(ERROR_SUCCESS))
-}
-
 /// Upper-bound row budget reported for an empty XamUserCreateStatsEnumerator buffer
 const STATS_ROW_BUDGET: u32 = 0x100;
 
@@ -129,10 +106,14 @@ pub fn xam_enumerate(call: &mut Call) -> Result<Outcome, Failure> {
     let size = call.argument_u32(3);
     let returned = call.argument_u32(4);
     let overlapped = call.argument_u32(5);
-    let batch = call
-        .kernel
-        .handles
-        .object(handle)
+    let object = call.kernel.handles.object(handle);
+    if let Some(object) =
+        object.filter(|object| call.kernel.achievements.enumerations.contains_key(object))
+    {
+        let (result, count) = super::achievements::enumerate(call, object, buffer, size)?;
+        return enumerated(call, result, count, returned, overlapped);
+    }
+    let batch = object
         .and_then(|object| call.kernel.files.content.enumerations.get_mut(&object))
         .map(|(items, per_call)| {
             let fit = (size / CONTENT_DATA_SIZE).min(*per_call) as usize;
@@ -164,19 +145,30 @@ pub fn xam_enumerate(call: &mut Call) -> Result<Outcome, Failure> {
             .write_bytes(at + CONTENT_DATA_FILE_NAME, &name)?;
     }
     let count = batch.len() as u32;
-    if returned != 0 {
-        call.memory.write_u32(returned, count)?;
-    }
     let result = if count == 0 {
         ERROR_NO_MORE_FILES
     } else {
         ERROR_SUCCESS
     };
+    enumerated(call, result as u32, count, returned, overlapped)
+}
+
+/// Ends XamEnumerate: the item count in `returned`, the result in the XOVERLAPPED if given
+fn enumerated(
+    call: &mut Call,
+    result: u32,
+    count: u32,
+    returned: u32,
+    overlapped: u32,
+) -> Result<Outcome, Failure> {
+    if returned != 0 {
+        call.memory.write_u32(returned, count)?;
+    }
     if overlapped != 0 {
-        complete_overlapped(call, overlapped, result as u32, count)?;
+        complete_overlapped(call, overlapped, result, count)?;
         return Ok(Outcome::Return(ERROR_IO_PENDING));
     }
-    Ok(Outcome::Return(result))
+    Ok(Outcome::Return(result.into()))
 }
 
 /// The storage device every content request goes to (one hard drive)

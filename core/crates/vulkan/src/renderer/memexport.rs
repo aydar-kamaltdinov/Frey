@@ -77,6 +77,14 @@ impl Writes {
 }
 
 impl VulkanRenderer {
+    /// Memory-export records one vertex or pixel of shader `key` writes: 0 when it exports none.
+    pub(super) fn exported_records(&self, key: u64) -> u32 {
+        match &self.shaders[&key] {
+            Ok(shader) if shader.translated.memexport => shader.translated.memexport_records,
+            _ => 0,
+        }
+    }
+
     /// Makes earlier exports visible before reading guest inputs for this draw.
     pub(super) fn synchronize_draw_exports(
         &mut self,

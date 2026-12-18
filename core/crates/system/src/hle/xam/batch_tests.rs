@@ -346,3 +346,72 @@ fn a_title_finds_the_internal_content_functions_in_xam_and_saves_with_them() {
     assert_eq!(run(delete, &mut memory, &mut kernel, &asked), 0);
     assert!(kernel.files.content.list(0xE000_0001, 1).is_empty());
 }
+
+/// An achievement is listed as not earned, earned by the title's message, then listed with
+/// the earned flag and its time; the list ends after its items
+#[test]
+fn an_achievement_is_listed_earned_and_listed_again() {
+    use crate::kernel::achievements::Achievement;
+    const TITLE: u32 = 0x5451_087D;
+    const ALL_DETAILS: u64 = 0xFFFF_FFFF;
+    const FULL_SIZE: u32 = 500;
+    const EARNED: u32 = 0x2_0000;
+    let mut session = Session::new();
+    session.image.title_id = TITLE;
+    session.kernel.profiles.signed_in[0] = Some(crate::kernel::profiles::Profile::local("Frey"));
+    let achievement = |id, label: &str| Achievement {
+        id,
+        label: label.into(),
+        description: "Done".into(),
+        gamerscore: 5,
+        ..Default::default()
+    };
+    session.kernel.achievements.defined = Some(std::sync::Arc::new(vec![
+        achievement(59, "Puppeteer"),
+        achievement(60, "Breaking your Toys"),
+    ]));
+    let size = session.place(4);
+    let handle = session.place(4);
+    let returned = session.place(4);
+    let buffer = session.place(2 * FULL_SIZE);
+    let list = |session: &mut Session, result: u64, count: u32| {
+        let arguments = [0, 0, 0, ALL_DETAILS, 0, 2, size as u64, handle as u64];
+        let made = session.call(
+            super::achievements::xam_user_create_achievement_enumerator,
+            &arguments,
+        );
+        assert_eq!(made, 0);
+        assert_eq!(session.memory.read_u32(size).unwrap(), 2 * FULL_SIZE);
+        let open = session.memory.read_u32(handle).unwrap() as u64;
+        for (result, count) in [(result, count), (0x12, 0)] {
+            let arguments = [open, 0, buffer as u64, 2 * FULL_SIZE as u64, returned as u64, 0];
+            assert_eq!(
+                session.call(super::content::xam_enumerate, &arguments),
+                result
+            );
+            assert_eq!(session.memory.read_u32(returned).unwrap(), count);
+        }
+    };
+    list(&mut session, 0, 2);
+    let second = buffer + 0x24;
+    assert_eq!(session.memory.read_u32(second).unwrap(), 60);
+    assert_eq!(session.memory.read_u32(second + 0x14).unwrap(), 5);
+    assert_eq!(session.memory.read_u32(second + 0x20).unwrap(), 0);
+    let label = session.memory.read_u32(second + 4).unwrap();
+    assert_eq!(session.memory.read_u16(label).unwrap(), 'B' as u16);
+
+    let overlapped = session.place(0x20);
+    let block = session.place(8);
+    let record = session.place(8);
+    session.memory.write_u32(block, 1).unwrap();
+    session.memory.write_u32(block + 4, record).unwrap();
+    session.memory.write_u32(record + 4, 60).unwrap();
+    let arguments = [0xFB, 0xB_0008, overlapped as u64, block as u64, 8];
+    let sent = session.call(super::messages::x_msg_start_io_request, &arguments);
+    assert_eq!(sent, super::overlapped::ERROR_IO_PENDING);
+    assert_eq!(session.memory.read_u32(overlapped).unwrap(), 0);
+
+    list(&mut session, 0, 2);
+    assert_eq!(session.memory.read_u32(buffer + 0x20).unwrap(), 0);
+    assert_eq!(session.memory.read_u32(second + 0x20).unwrap(), EARNED);
+}

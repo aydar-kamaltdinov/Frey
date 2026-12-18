@@ -115,9 +115,18 @@ pub(crate) const FORMAT_24_8_FLOAT: u32 = 23;
 /// SQ_TEX_3 (freedreno adreno-a2xx.xml): component selects precede the signed 6-bit
 /// exponent adjustment. Mesa fd2_texture.c emits it; fd2_util.c uses -16 for 16.16 fixed.
 const TEXTURE_EXPONENT_SHIFT: u32 = 13;
-const TEXTURE_EXPONENT_BITS: u32 = 6;
 const TEXTURE_SWIZZLE_SHIFT: u32 = 1;
 const TEXTURE_SWIZZLE_BITS: u32 = 3;
+
+/// Texture fetch, colour write and resolve use the same signed six-bit bias.
+fn signed_bias(field: u32) -> i32 {
+    (field << 26) as i32 >> 26
+}
+
+/// Every power of two in -32..=31 is an exact normal f32.
+fn bias_scale(bias: i32) -> f32 {
+    f32::from_bits(((127 + bias) as u32) << 23)
+}
 
 /// Runtime texture gains as uniform words. All signed-six-bit powers of two (-32..31)
 /// are exact normal f32 values. Descriptor-injected zero/one retain their value; real
@@ -161,9 +170,7 @@ fn integer_range(format: u32) -> Option<[f32; 4]> {
 /// small, the restored depth was all but zero). Signed components keep the fraction (their
 /// integer reading is not known here).
 pub(crate) fn fetch_gain_bits(word0: u32, word1: u32, word3: u32) -> [u32; 4] {
-    let raw = (word3 >> TEXTURE_EXPONENT_SHIFT) & ((1 << TEXTURE_EXPONENT_BITS) - 1);
-    let exponent = ((raw << (32 - TEXTURE_EXPONENT_BITS)) as i32) >> (32 - TEXTURE_EXPONENT_BITS);
-    let gain = f32::from_bits(((127 + exponent) as u32) << 23);
+    let gain = bias_scale(signed_bias(word3 >> TEXTURE_EXPONENT_SHIFT));
     let range = (word3 & TEXTURE_NUM_FORMAT_INTEGER != 0)
         .then(|| integer_range(word1 & 0x3F))
         .flatten();
@@ -308,7 +315,7 @@ pub(crate) const RESOLVE_NUMBER_UNSIGNED_INTEGER: u32 = 2;
 
 /// RB_COPY_DEST_INFO bits 16-21: the resolve's signed exponent bias
 pub(crate) fn resolve_bias(info: u32) -> i32 {
-    (((info >> 16) & 0x3F) as i32) << 26 >> 26
+    signed_bias(info >> 16)
 }
 
 /// A resolve's colour scale: the colour times 2^`resolve_bias`. Gears of War resolves its HDR
@@ -316,7 +323,7 @@ pub(crate) fn resolve_bias(info: u32) -> i32 {
 /// as bright as on the reference emulator); it leaves alpha as it is, so the bias is taken to
 /// scale RGB only
 pub(crate) fn resolve_scale(info: u32) -> f32 {
-    2f32.powi(resolve_bias(info))
+    bias_scale(resolve_bias(info))
 }
 
 /// A render target's colour write scale: `RB_COLOR_INFO` bits 20-25 (`COLOR_EXP_BIAS`,
@@ -325,8 +332,7 @@ pub(crate) fn resolve_scale(info: u32) -> f32 {
 /// DOF/bloom passes with `+5` (`× 32`) and resolves them with `-5` (`÷ 32`); without the
 /// write bias every pass darkened RGB by 32× and blacked out the out-of-focus background.
 pub(crate) fn color_exp_scale(info: u32) -> f32 {
-    let bias = (((info >> 20) & 0x3F) as i32) << 26 >> 26;
-    2f32.powi(bias)
+    bias_scale(signed_bias(info >> 20))
 }
 
 /// Linear volume slices start on a 32-row boundary, independently of their logical height.
@@ -403,6 +409,7 @@ pub(crate) fn resolve_format(format: u32) -> Option<vk::Format> {
         FORMAT_16_16 => Some(vk::Format::R16G16_SFLOAT),
         // Two half floats, as they are
         FORMAT_16_16_FLOAT => Some(vk::Format::R16G16_SFLOAT),
+        FORMAT_16 => Some(vk::Format::R16_UNORM),
         // One half float
         FORMAT_16_FLOAT => Some(vk::Format::R16_SFLOAT),
         // 32-bit float (Fable II's luminance chain), sampled as that texture format
@@ -412,32 +419,49 @@ pub(crate) fn resolve_format(format: u32) -> Option<vk::Format> {
         FORMAT_8 => Some(vk::Format::R8_UNORM),
         // 1:5:5:5 (Fable II's 256×256 mip chain), kept as 8:8:8:8: sampled from the image
         FORMAT_1_5_5_5 => Some(vk::Format::R8G8B8A8_UNORM),
+        // 5:6:5 and 4:4:4:4 (UFC Undisputed 3's fight), kept as 8:8:8:8 too
+        FORMAT_5_6_5 | FORMAT_4_4_4_4 => Some(vk::Format::R8G8B8A8_UNORM),
         _ => None,
     }
 }
 
 /// Bytes of a texel of resolve destination format `format` in memory (the output image may
-/// hold it wider: 1:5:5:5 is kept as 8:8:8:8)
+/// hold it wider: 1:5:5:5, 5:6:5 and 4:4:4:4 are kept as 8:8:8:8)
 pub(crate) fn resolve_texel_bytes(format: u32) -> u32 {
     match format {
         FORMAT_16_16_16_16_FLOAT | FORMAT_16_16_16_16 => 8,
         FORMAT_8 => 1,
-        FORMAT_1_5_5_5 | FORMAT_16_FLOAT => 2,
+        FORMAT_1_5_5_5 | FORMAT_5_6_5 | FORMAT_4_4_4_4 | FORMAT_16 | FORMAT_16_FLOAT => 2,
         _ => 4,
     }
 }
 
 /// One texel of a write-back from its image (`texel`) into guest memory (`out`, before the
-/// endian swap): the same size copied; an 8:8:8:8 image packed into 1:5:5:5 (X in the low five
-/// bits, W the top bit, as textures of the format are read) or into 8 (X)
-pub(crate) fn pack_written_back_texel(texel: &[u8], out: &mut [u8]) {
+/// endian swap): the same size copied; an 8:8:8:8 image packed into the 16-bit guest `format`
+/// (X in the low bits, as textures of the format are read) or into 8 (X). `swap` exchanges red
+/// and blue of 5:6:5 and 4:4:4:4 (`RESOLVE_SWAP_RED_BLUE`)
+pub(crate) fn pack_written_back_texel(format: u32, swap: bool, texel: &[u8], out: &mut [u8]) {
     match out.len() {
         2 if texel.len() == 4 => {
-            let five = |c: u8| (u16::from(c) * 31 + 127) / 255;
-            let value = five(texel[0])
-                | five(texel[1]) << 5
-                | five(texel[2]) << 10
-                | u16::from(texel[3] >= 128) << 15;
+            let unorm = |c: u8, max: u16| (u16::from(c) * max + 127) / 255;
+            let (red, blue) = if swap { (2, 0) } else { (0, 2) };
+            let value = match format {
+                FORMAT_5_6_5 => {
+                    unorm(texel[red], 31) | unorm(texel[1], 63) << 5 | unorm(texel[blue], 31) << 11
+                }
+                FORMAT_4_4_4_4 => {
+                    unorm(texel[red], 15)
+                        | unorm(texel[1], 15) << 4
+                        | unorm(texel[blue], 15) << 8
+                        | unorm(texel[3], 15) << 12
+                }
+                _ => {
+                    unorm(texel[0], 31)
+                        | unorm(texel[1], 31) << 5
+                        | unorm(texel[2], 31) << 10
+                        | u16::from(texel[3] >= 128) << 15
+                }
+            };
             out.copy_from_slice(&value.to_le_bytes());
         }
         1 => out[0] = texel[0],
@@ -679,9 +703,13 @@ mod resolve_format_tests {
         );
         // Negative bias (-5 = 0x3B in bits 20..25)
         assert_eq!(color_exp_scale(0x03B0_0000), 1.0 / 32.0);
-        // Extremes: -32 (0x20) and +31 (0x1F)
-        assert_eq!(color_exp_scale(0x0200_0000), 2f32.powi(-32));
-        assert_eq!(color_exp_scale(0x01F0_0000), 2f32.powi(31));
+        for bias in -32..=31 {
+            let field = (bias as u32 & 63) | 0x40;
+            let expected = 2f32.powi(bias);
+            assert_eq!(color_exp_scale(field << 20), expected);
+            assert_eq!(resolve_scale(field << 16), expected);
+            assert_eq!(texture_gain_bits(field << 13), [expected.to_bits(); 4]);
+        }
     }
 }
 

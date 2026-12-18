@@ -50,9 +50,10 @@ use crate::geometry_state::{
     TESS_MODE_MASK,
 };
 use crate::guest_data::{
-    copy_swapped_words, float_to_half, read_swapped_words, swapped_words_equal,
+    float_to_half, read_swapped_words, read_vertex_words, swapped_words_equal,
 };
 use crate::index_cache;
+use crate::texture_descriptors::{DrawTextures, TextureViews};
 use crate::resolve_memory::{find_band, overlap, stale_after, BandCandidate, Layout, Ranges};
 use crate::sampler_cache::{self, SamplerOverride, TextureBinding};
 use crate::shader::{self, Translated};
@@ -60,6 +61,7 @@ use crate::slot_descriptors::ImageBindings;
 use crate::submission_slot::{Slot, SAMPLE_QUERIES};
 use crate::upload::UPLOAD_BYTES;
 use crate::vertex_cache;
+use crate::context::texel_bytes;
 pub(crate) use crate::xenos_formats::*;
 use frey_gpu::tiling;
 
@@ -84,17 +86,21 @@ mod readback_debug;
 mod resolve_pass;
 mod resolved_cube;
 mod resources;
+mod shader_variants;
 mod shaders;
 mod stacked_texture;
 mod submission;
 mod targets;
 mod texture_bind;
+mod texture_memo;
 mod texture_upload;
 mod vertex_upload;
+mod visibility;
 mod writeback;
 
 use attachment_clear::{has_pending_attachment_clear, PendingClear, PendingDepthClear};
 use draw_textures::LastTextures;
+use texture_memo::{TextureFootprint, TextureMemoEntry, TextureMemoKind, MAX_MEMO_RESOLVE_PARTS};
 use pipeline_build::{build_pipeline, build_pipeline_from, build_pipeline_spec};
 use resolved_cube::ResolvedCube;
 use submission::{Flight, Garbage};
@@ -132,9 +138,6 @@ fn occlusion_results() -> OcclusionResults {
 /// `OcclusionResults::Previous`: the step of the count written for an address without one;
 /// the title takes end minus begin, so a growing count makes a first query visible
 const UNKNOWN_SAMPLES_STEP: u32 = 1 << 16;
-
-/// `VulkanRenderer::texture_memo` entries at most (cleared when full)
-const TEXTURE_MEMO_ENTRIES: usize = 4096;
 
 /// GPU regression tests read back single-level typed and stitched textures via
 /// Context::read_image. Production only samples these images.
@@ -438,6 +441,23 @@ const TEXTURE_DIMENSION_3D: u32 = 2;
 const FETCH_TYPE_MASK: u32 = 3;
 /// The type of a fetch constant that describes nothing (R6xx: SQ_TEX_VTX_INVALID_TEXTURE)
 const FETCH_TYPE_INVALID_TEXTURE: u32 = 0;
+
+/// Whether a texture constant was never filled in: type 0 and no address. The type alone does
+/// not say so: D3D's SetTexture(NULL) clears only the type bits (UFC Undisputed 3, 8236EAE4),
+/// and that game then draws its finished frame with the two constants it unset this way. The
+/// console shows that frame, so the GPU samples such a constant as the texture it still holds.
+fn never_set(words: &[u32; 6]) -> bool {
+    words[0] & FETCH_TYPE_MASK == FETCH_TYPE_INVALID_TEXTURE
+        && FetchConstant::decode(words).base == 0
+}
+
+#[test]
+fn a_texture_constant_unset_by_its_type_only_is_still_sampled() {
+    // UFC Undisputed 3's scene in the pass that shows it
+    let unset = [0x8A00_4800, 0x131F_D086, 0x0059_E4FF, 0x0000_0C14, 0, 0x200];
+    assert!(!never_set(&unset));
+    assert!(never_set(&[0; 6]));
+}
 /// The type of a texture's fetch constant (tests make textures with it)
 #[cfg(test)]
 const FETCH_TYPE_TEXTURE: u32 = 2;
@@ -577,6 +597,7 @@ struct DrawRasterPlan {
 }
 
 struct Shader {
+    vertex_plan: vertex_upload::VertexPlan,
     translated: Translated,
     module: std::sync::Arc<crate::shader_module::LazyShaderModule>,
     /// Its program for the interpreter: first entry in `programs`, exports depth; or why it
@@ -995,7 +1016,7 @@ struct ClassifiedView {
 }
 
 /// What a texture lookup's answer depends on: the memory epoch of texture writes (watched
-/// texture and resolve output memory), texture images made or replaced, image views destroyed,
+/// texture and resolve output memory), texture images retired, image views destroyed,
 /// resolve outputs made or dropped, written, and moved out of the shader-read layout, and
 /// whether a draw restoring 7e3 EDRAM reads the resolve as numeric values.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1032,62 +1053,6 @@ impl DrawTextureStamp {
             && self.stamp.resolve_coverage_generation == other.stamp.resolve_coverage_generation
             && self.stamp.float10_restoring == other.stamp.float10_restoring
     }
-}
-
-/// Maximum number of live resolve bands tracked inline in `TextureMemoStamp::CroppedResolve`
-/// (predicated tiling splits EDRAM into at most 2–4 bands; larger composites use `Full`).
-const MAX_MEMO_RESOLVE_PARTS: usize = 4;
-
-/// Per-entry validity stamp for `VulkanRenderer::texture_memo`.
-///
-/// Memory textures disjoint from resolve outputs do not depend on writes, format swaps, or
-/// layout transitions of existing resolve outputs; whole, packed-depth, and fully covered
-/// cropped live resolve outputs depend only on their own source outputs rather than every
-/// unrelated resolve in the frame.
-#[derive(Clone, Copy)]
-enum TextureMemoStamp {
-    Memory {
-        texture_epoch: u64,
-        texture_generation: u64,
-        view_generation: u64,
-        resolve_coverage_generation: u64,
-        polled_submission: Option<u64>,
-    },
-    WholeResolve {
-        address: u32,
-        version: u64,
-        stale_version: u64,
-        texture_epoch: u64,
-        view_generation: u64,
-    },
-    PackedDepth {
-        address: u32,
-        version: u64,
-        swapped: bool,
-        texture_epoch: u64,
-        view_generation: u64,
-    },
-    CroppedResolve {
-        sources: [(u32, u64, u64); MAX_MEMO_RESOLVE_PARTS],
-        count: u8,
-        resolved_generation: u64,
-        texture_epoch: u64,
-        view_generation: u64,
-    },
-    Full(TextureStamp, Option<u64>),
-}
-
-/// Classification returned by `texture_uncached` so `texture_words` stamps the memo narrowly.
-#[derive(Clone, Copy)]
-enum TextureMemoKind {
-    Memory { polled: bool },
-    WholeResolve(u32),
-    PackedDepth(u32),
-    CroppedResolve {
-        sources: [u32; MAX_MEMO_RESOLVE_PARTS],
-        count: u8,
-    },
-    Full { polled: bool },
 }
 
 /// Where a vertex slot's buffer is bound from (`VulkanRenderer::upload_vertex_words`): a word
@@ -1166,7 +1131,7 @@ struct DrawnCopy {
     source: vk::ImageView,
     address: u32,
     /// One face of a cube. The whole image when absent.
-    layer: Option<vk::ImageView>,
+    layer: Option<(vk::ImageView, vk::Format)>,
     /// Destination rectangle.
     area: vk::Rect2D,
     /// Where `area`'s origin is read in the source.
@@ -1198,6 +1163,8 @@ struct VertexUploadInputs<'a> {
     lowest_index: u32,
     tessellated: bool,
     rectangles: bool,
+    /// The pixels the draw can reach: a pixel shader's memory export has records for each
+    scissor: vk::Rect2D,
 }
 
 /// Vertex words, the index buffer, and memory-export room for one draw.
@@ -1228,7 +1195,7 @@ struct RecordedVertices<'a> {
 struct DrawBinding {
     viewport: vk::Viewport,
     stencil: [u32; 2],
-    set: crate::recorder::DrawTextures,
+    set: DrawTextures,
     buffer_set: vk::DescriptorSet,
     vertex_constants_offset: u64,
     pixel_constants_offset: u64,
@@ -1403,7 +1370,17 @@ struct TextureVolatility {
     streak: u8,
     retry_shift: u8,
     volatile_until: u64,
+    /// The hash of the memory the image was copied from, and the submission it last matched in
+    hash: u64,
     checked_submission: u64,
+    /// The memory's new hash, until the image is copied from it (`copied`)
+    changed: Option<PolledHash>,
+}
+
+/// A hash of a polled texture's memory and the submission it was taken in
+#[derive(Clone, Copy)]
+struct PolledHash {
+    submission: u64,
     hash: u64,
 }
 
@@ -1441,12 +1418,18 @@ impl TextureVolatility {
         }
     }
 
-    fn record_hash(&mut self, submission: u64, hash: u64) {
-        self.checked_submission = submission;
-        self.hash = hash;
+    /// The image is being copied from the memory `changed` was taken of
+    fn copied(&mut self) {
+        if let Some(PolledHash { submission, hash }) = self.changed.take() {
+            self.checked_submission = submission;
+            self.hash = hash;
+        }
     }
 
+    /// Whether the memory differs from what the image was copied from. Asking changes nothing
+    /// of that: the copy may still be refused (`RESTART_DRAW`) and must be asked for again
     fn is_dirty(&mut self, bus: &dyn GpuBus, address: u32, bytes: u32, submission: u64) -> bool {
+        self.changed = None;
         if bus.has_gpu_read(address, bytes) {
             return true;
         }
@@ -1461,7 +1444,7 @@ impl TextureVolatility {
             self.checked_submission = submission;
             return false;
         }
-        self.record_hash(submission, hash);
+        self.changed = Some(PolledHash { submission, hash });
         true
     }
 }
@@ -1489,6 +1472,12 @@ struct Texture {
 }
 
 impl Texture {
+    /// The image is being copied from memory whose write count was `version` before the read
+    fn copied(&mut self, version: Option<u32>) {
+        self.version = version;
+        self.volatility.copied();
+    }
+
     fn is_polled(&self, frame: u64) -> bool {
         self.volatility.is_polled(frame)
             || self.sparse_base.as_ref().is_some_and(|r| r.is_polled())
@@ -1678,7 +1667,7 @@ fn swizzle_mapping(swizzle: u32, replicate: bool) -> vk::ComponentMapping {
     }
 }
 
-/// Single-face typed uploads, including depth and RGB expansion: (source bytes a
+/// Typed uploads, including depth and RGB expansion: (source bytes a
 /// texel, image format, whether its one component is every component's). The expand formats
 /// are taken as half floats (assumption, `FORMAT_16_16_16_16_EXPAND`)
 fn typed_texels(format: u32) -> Option<(u32, vk::Format, bool)> {
@@ -1686,7 +1675,9 @@ fn typed_texels(format: u32) -> Option<(u32, vk::Format, bool)> {
         FORMAT_16 => Some((2, vk::Format::R16_UNORM, true)),
         FORMAT_32_FLOAT | FORMAT_24_8_FLOAT => Some((4, vk::Format::R32_SFLOAT, true)),
         FORMAT_32_32_32_FLOAT => Some((THREE_FLOAT_BYTES, vk::Format::R32G32B32A32_SFLOAT, false)),
-        FORMAT_16_16_16_16_EXPAND => Some((8, vk::Format::R16G16B16A16_SFLOAT, false)),
+        FORMAT_16_16_16_16_FLOAT | FORMAT_16_16_16_16_EXPAND => {
+            Some((8, vk::Format::R16G16B16A16_SFLOAT, false))
+        }
         FORMAT_16_16_FLOAT | FORMAT_16_16_EXPAND => Some((4, vk::Format::R16G16_SFLOAT, false)),
         FORMAT_16_FLOAT | FORMAT_16_EXPAND => Some((2, vk::Format::R16_SFLOAT, true)),
         FORMAT_32_32_FLOAT_EXPORT => Some((8, vk::Format::R32G32_SFLOAT, false)),
@@ -1698,7 +1689,7 @@ fn typed_texels(format: u32) -> Option<(u32, vk::Format, bool)> {
 /// SQ_TEX_5 PACKED_MIPS: levels of 16 texels and less share one tile (the mip tail)
 const PACKED_MIPS: u32 = 1 << 11;
 
-/// Where a tiled texture's base level lies in its tile when it is part of the packed mip tail
+/// Where a texture's base level lies in its tile when it is part of the packed mip tail
 /// (texels): 16 along the long side, (16, 0) for a square or tall base and (0, 16) for a wide
 /// one; the smaller levels follow nearer the corner. Seen on real data: Gears of War's 8×8 DXT1
 /// mask that shows its Lancer's parts (read at the tile's corner, half the rifle was killed:
@@ -1735,12 +1726,14 @@ fn packed_base_offset(words: &[u32; 6], width: u32, height: u32) -> Option<(u32,
     fits.then_some((x, y))
 }
 
-/// Whether a tiled texture's base level is part of its packed mip tail: PACKED_MIPS set and
-/// its smaller side 16 texels or less, as for the levels after it (`native_mip_levels`),
-/// whether or not levels are stored (New Vegas's 8×32 tick stores none)
+/// Whether a texture's base level is part of its packed mip tail: PACKED_MIPS set and its
+/// smaller side 16 texels or less, as for the levels after it (`native_mip_levels`), whether
+/// or not levels are stored (New Vegas's 8×32 tick stores none). Linear textures pack their
+/// tail the same way: Gears of War 2's 16×16 8:8:8:8 lighting cube maps (linear, pitch 64)
+/// hold each face's base at (16, 0) of its 32×32 block, the smaller levels nearer the corner
+/// (read at the corner, characters' sky light came out in dark blue patches)
 fn in_packed_tail(words: &[u32; 6], width: u32, height: u32) -> bool {
-    let tiled = words[0] >> 31 != 0;
-    tiled && words[5] & PACKED_MIPS != 0 && width.min(height) <= 16
+    words[5] & PACKED_MIPS != 0 && width.min(height) <= 16
 }
 
 /// A base level in the packed mip tail whose place `packed_base_offset` does not know
@@ -1784,21 +1777,12 @@ struct ShaderPaths {
     debugging: u64,
 }
 
-/// What a translated shader was made for (`VulkanRenderer::shader`)
-struct ShaderIdentity {
-    words_hash: u64,
-    /// Stage and interpolants
-    variant: u64,
-    /// Volume and cube texture masks
-    kinds: (u32, u32),
-    /// Stage-specific translation settings in the order used by `shader_variant_key`
-    flags: [u32; 6],
-    /// The values of the bool and loop constants the control flow reads, in their order
-    control: Vec<u32>,
-}
-
 /// `reserve`'s error while a draw is prepared and the upload buffer was submitted
 const RESTART_DRAW: &str = "upload buffer submitted while the draw was prepared: prepared again";
+
+/// Tries a draw gets: one restart for a full upload buffer, one for a texture it had to bring
+/// into memory, and the one that stays.
+const DRAW_ATTEMPTS: u32 = 3;
 
 /// A RenderDoc capture in progress (`request_capture`): asked for, then the frame after the
 /// next frame end is captured whole.
@@ -1856,11 +1840,12 @@ enum PassEnd {
     /// keeps ordinary draws in GMEM only when patches come in a run. Fable II's merchant
     /// scene (app-0.0.115-5920491) interleaved them: 29677 breaks, 24035 resumed on the same
     /// targets, about 7 a frame, and own GPU work stayed ~20 ms. Off unless `FREY_TESS_PASS=1`.
+    Visibility,
     Tessellation,
 }
 
 /// `PassEnd` names in its order, for the report
-const PASS_END_NAMES: [&str; 19] = [
+const PASS_END_NAMES: [&str; 20] = [
     "submission",
     "new image cleared",
     "depth target layout",
@@ -1879,6 +1864,7 @@ const PASS_END_NAMES: [&str; 19] = [
     "colour clear",
     "depth clear",
     "present",
+    "visibility results",
     "tessellation",
 ];
 
@@ -1921,9 +1907,7 @@ pub struct VulkanRenderer {
     /// Hardware MSAA sample count of the current draw (used for GPL fragment part pre-building)
     current_samples: u32,
     shaders: HashMap<u64, Result<Shader, String>>,
-    /// The full state each `shaders` key was translated for: a key whose state differs is a
-    /// collision of the folded hash and probes on (loop constants once folded to one key)
-    shader_identity: HashMap<u64, ShaderIdentity>,
+    shader_variants: shader_variants::ShaderVariants,
     /// Frames into the window through a swapchain (`present`), the window change count seen,
     /// and the swapchain image the next submission blits into
     window_changes: u64,
@@ -1968,10 +1952,6 @@ pub struct VulkanRenderer {
     restart_draw: bool,
     /// Draws prepared again after the upload buffer filled (report)
     draws_restarted: u64,
-    /// Scratch: the control constant values of the shader being looked up
-    shader_control_values: Vec<u32>,
-    /// Per shader (its words' hash): the bool constants and loop ids its control flow reads
-    control_used: HashMap<u64, (Vec<u32>, Vec<u32>)>,
     /// Per pixel shader (its words' hash): texture fetch constants referenced by its microcode
     textures_used: HashMap<u64, Vec<(u32, Option<(u32, bool)>)>>,
     /// This draw's bool and loop constants (`control_constants`)
@@ -2007,6 +1987,8 @@ pub struct VulkanRenderer {
     /// Packed depth/stencil bits alongside numeric R32 depth resolves. Titles may sample the
     /// same memory as D24/FS8 (numeric depth) or RGBA8 (bytes decoded by their own shader).
     packed_depth: HashMap<u32, Resolved>,
+    /// One spare allocation for depth resolves that alternate between two extents.
+    spare_packed_depth: Option<(Image, vk::ImageLayout)>,
     /// Packed depth passes recorded and texture requests that use their results, by address.
     packed_depth_uses: HashMap<u32, [u64; 2]>,
     /// Resolve outputs sampled as smaller textures: (address, width, height) → the copy
@@ -2079,8 +2061,7 @@ pub struct VulkanRenderer {
     view_generation: u64,
     /// Shared descriptor pool and cache for Set 1 texture sets across all submissions
     texture_set_pool: vk::DescriptorPool,
-    texture_sets:
-        HashMap<[(vk::ImageView, vk::Sampler); TEXTURE_SLOTS as usize], vk::DescriptorSet>,
+    texture_sets: HashMap<TextureViews, vk::DescriptorSet>,
     texture_sets_generation: u64,
     pending_clears: Vec<PendingClear>,
     /// Depth clears of resolves likewise (20 passes a frame of their own in Forza Horizon 2's
@@ -2116,8 +2097,8 @@ pub struct VulkanRenderer {
     /// Uploaded textures by (address, fetch swizzle | dim, [fetch words 0-2, mip key]): the
     /// swizzle and mip chain are baked into the VkImage, so differing ones keep separate entries
     textures: HashMap<crate::texture_cache_log::Key, Texture>,
-    /// The write count of the texture memory being copied (`watch_texture`), for a texture
-    /// made from it now
+    /// The write count of the texture memory being copied (`watch_texture`). The texture keeps
+    /// it once the copy is recorded (`commit_texture_upload`)
     watched_version: Option<u32>,
     /// Texture uploads by reason (new, constant changed, memory written) for the report
     upload_reasons: [u64; 3],
@@ -2178,7 +2159,7 @@ pub struct VulkanRenderer {
     /// Scratch buffer reused for frequent diagnostic notes (`record_note_scratch`).
     note_scratch: String,
     /// `texture`: fetch constant words -> its narrowed validity stamp and the view answered then
-    texture_memo: HashMap<[u32; 6], (TextureMemoStamp, SampledView)>,
+    texture_memo: HashMap<[u32; 6], TextureMemoEntry>,
     /// Merged physical byte spans of all live and parked resolve outputs for O(log n) overlap
     /// tests, plus `resolve_coverage_generation` which advances only when newly covered physical
     /// bytes are added (never on `park`/`unpark` swaps between already-covered formats).
@@ -2189,7 +2170,7 @@ pub struct VulkanRenderer {
     /// Merged physical byte spans of cached memory textures (base and guest mip ranges), so
     /// non-overlapping resolve write-backs need not advance `texture_epoch`.
     cached_texture_ranges: Ranges,
-    /// Changes whenever a texture image is made or replaced (`texture_memo`)
+    /// Advances when a cached texture image is retired, even if its replacement fails.
     texture_generation: u64,
     /// Textures answered from `texture_memo` (report)
     texture_memo_hits: u64,
@@ -2204,6 +2185,7 @@ pub struct VulkanRenderer {
     pixel_history_for_test: Option<(u32, u32, Option<u64>)>,
     /// ZPASS_DONE events seen: queries run from then on (`sample_count`)
     counting_samples: bool,
+    visibility: visibility::Visibility,
     /// Frames ended
     frames: u64,
     /// The front buffers the last two swaps showed with their outputs' versions then, newest
@@ -2546,12 +2528,10 @@ impl VulkanRenderer {
                 msaa_depth_resolved: HashMap::default(),
                 current_samples: 1,
                 shaders: HashMap::default(),
-                shader_identity: HashMap::default(),
+                shader_variants: shader_variants::ShaderVariants::new(),
                 preparing_draw: false,
                 restart_draw: false,
                 draws_restarted: 0,
-                shader_control_values: Vec::new(),
-                control_used: HashMap::default(),
                 textures_used: HashMap::default(),
                 control: Default::default(),
                 pipelines: HashMap::default(),
@@ -2572,6 +2552,7 @@ impl VulkanRenderer {
                 targets: HashMap::default(),
                 resolved: HashMap::default(),
                 packed_depth: HashMap::default(),
+                spare_packed_depth: None,
                 packed_depth_uses: HashMap::default(),
                 cropped: HashMap::default(),
                 channel_views: HashMap::default(),
@@ -2658,6 +2639,7 @@ impl VulkanRenderer {
                 #[cfg(test)]
                 pixel_history_for_test: None,
                 counting_samples: false,
+                visibility: visibility::Visibility::default(),
                 frames: 0,
                 shown_front_buffers: [(0, 0); 2],
                 front_buffer_unchanged: false,
@@ -3012,24 +2994,40 @@ fn texture_source_element(format: u32) -> Option<(u32, u32)> {
 }
 
 /// The CPU uploads padded faces in full, even when the shader accesses fewer texels.
-fn texture_source_face_bytes(fetch: &FetchConstant, block: u32, element: u32) -> u64 {
+/// Bytes of one face: `tail_rows` (elements) are the rows above a linear base in its packed
+/// mip tail (`packed_base_offset`), read too
+fn texture_source_face_bytes(
+    fetch: &FetchConstant,
+    block: u32,
+    element: u32,
+    tail_rows: u32,
+) -> u64 {
     let columns = fetch.pitch.max(fetch.width).div_ceil(block);
     let rows = fetch.height.div_ceil(block);
     if fetch.tiled {
         // A base in a packed mip tail can occupy the full padded tile.
         u64::from(tiling::tiled_extent(columns, rows, element))
     } else {
-        u64::from(columns) * u64::from(rows) * u64::from(element)
+        u64::from(columns) * u64::from(rows + tail_rows) * u64::from(element)
     }
 }
 
-/// Bytes of a texel of an output or front buffer image format.
-fn texel_bytes(format: vk::Format) -> u32 {
-    match format {
-        vk::Format::R16G16B16A16_SFLOAT => 8,
-        vk::Format::R8_UNORM => 1,
-        _ => 4,
-    }
+/// Bytes from one cube face to the next: a tiled face's padded tiles; a linear face's rows on
+/// a 32-row boundary as a linear volume's slices (`texture_slice_rows`): Gears of War 2's
+/// 16×16 linear cube maps keep their faces 8 KB apart at pitch 64 (read 16 rows apart, every
+/// second face was empty space); each face from a 4 KB boundary
+fn texture_source_face_stride(fetch: &FetchConstant, block: u32, element: u32) -> u64 {
+    let face = if fetch.tiled {
+        texture_source_face_bytes(fetch, block, element, 0)
+    } else {
+        let columns = fetch.pitch.max(fetch.width).div_ceil(block);
+        let rows = crate::xenos_formats::texture_slice_rows(
+            fetch.height.div_ceil(block),
+            crate::context::CUBE_FACES,
+        );
+        u64::from(columns) * u64::from(rows) * u64::from(element)
+    };
+    face.next_multiple_of(u64::from(CUBE_FACE_ALIGNMENT))
 }
 
 /// An image's texels as RGBA8: float texels times `scale`, clamped to [0, 1], depth (R32F) as
@@ -3055,6 +3053,13 @@ fn rgba8(format: vk::Format, pixels: Vec<u8>, scale: f32) -> Vec<u8> {
             .chunks_exact(4)
             .flat_map(|c| {
                 let v = byte(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                [v, v, v, 0xFF]
+            })
+            .collect(),
+        vk::Format::R16_UNORM => pixels
+            .chunks_exact(2)
+            .flat_map(|c| {
+                let v = byte(f32::from(u16::from_le_bytes([c[0], c[1]])) / 65535.0);
                 [v, v, v, 0xFF]
             })
             .collect(),
@@ -3151,6 +3156,12 @@ impl Drop for VulkanRenderer {
                 .destroy_descriptor_pool(self.texture_set_pool, None);
         }
         self.print_trace();
+        if let Some(compute) = &self.visibility.compute {
+            compute.destroy(self.context.vk());
+        }
+        if let Some(buffer) = &self.visibility.buffer {
+            self.context.destroy_buffer(buffer);
+        }
         self.context.destroy_buffer(&self.vertex_cache_buffer);
         self.context.destroy_buffer(&self.index_cache_buffer);
         self.context.destroy_buffer(&self.trace_buffer);
@@ -3221,6 +3232,9 @@ impl Drop for VulkanRenderer {
             .chain(self.packed_depth.values())
         {
             self.context.destroy_image(&resolved.image);
+        }
+        if let Some((image, _)) = self.spare_packed_depth.take() {
+            self.context.destroy_image(&image);
         }
         for cropped in self.cropped.values() {
             self.context.destroy_image(&cropped.image);
@@ -3329,6 +3343,9 @@ mod coverage_tests;
 
 #[cfg(test)]
 mod attachment_regressions;
+
+#[cfg(test)]
+mod pixel_export_tests;
 
 #[cfg(test)]
 #[path = "texture_gain_tests.rs"]
@@ -3545,7 +3562,7 @@ pub(crate) fn make_pipeline_layout(
                         .stage_flags(stages),
                 );
             }
-            // Pushed at the draws with push descriptors (`recorder::DrawTextures::Push`)
+            // Pushed at the draws with push descriptors (`texture_descriptors::DrawTextures::Push`)
             let set_flags = if caps.push_descriptor.is_some() {
                 vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR
             } else {

@@ -154,7 +154,7 @@ fn is_pointed(data_type: u8) -> bool {
 }
 
 /// The title the call is for: `title`, or the running one for 0
-fn title_or_running(call: &Call, title: u32) -> u32 {
+pub fn title_or_running(call: &Call, title: u32) -> u32 {
     if title == 0 {
         call.image.title_id
     } else {

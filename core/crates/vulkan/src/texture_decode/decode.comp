@@ -105,7 +105,7 @@ void main() {
     bool dxt1 = p.format == FORMAT_DXT1;
     uint index = p.tiled != 0u
         ? tiled_offset(bx + p.tail_x, by + p.tail_y, p.pitch, dxt1 ? 3u : 4u)
-        : by * p.pitch + bx;
+        : (by + p.tail_y) * p.pitch + bx + p.tail_x;
     uint at = index * (dxt1 ? 2u : 4u);
     uint color = dxt1 ? at : at + 2u;
     if (p.mode == 1u) {

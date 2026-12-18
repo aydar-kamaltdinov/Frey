@@ -308,7 +308,7 @@ impl VulkanRenderer {
         // Recorded on the recording thread, with resources that live until the submission ends
         self.open_draw_pass(bus, &pass, viewport, tessellated);
         self.note_drawn_rows(bus, pass.bottom, &pass.bound);
-        if self.counting_samples {
+        if self.counting_samples || self.visibility.measuring() {
             self.begin_sample_query(sample_scale);
         }
         if let Some(blocked) = position_cull_late {
@@ -324,7 +324,15 @@ impl VulkanRenderer {
             stencil[0]
         };
         let capture = self.capture_draw_extents(bus, tessellated, index_count, viewport, scale);
+        let predicate = match (self.visibility.predicate, &self.visibility.buffer) {
+            (Some(offset), Some(buffer)) if capture.is_none() && memexport_region.is_none() => {
+                self.visibility.draws += 1;
+                Some((buffer.buffer, offset))
+            }
+            _ => None,
+        };
         self.rec.draw(crate::recorder::DrawOp {
+            predicate,
             pipeline,
             layout: self.pipeline_layout,
             buffers: (

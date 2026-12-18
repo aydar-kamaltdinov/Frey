@@ -20,7 +20,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::stall_stacks::{describe, interrupted_pc};
-use super::{CALL_SITE, DOING_NAMES, RUNNING_THREAD_ID, WORKERS, WORKER_DOING};
+use super::{DOING_NAMES, WORKERS, WORKER_STATES};
 
 /// `DOING_NAMES` of a worker in guest code
 const RUNNING: &str = "running guest code";
@@ -38,7 +38,7 @@ struct Slot {
     pc: AtomicU64,
     thread: AtomicU32,
     doing: AtomicU32,
-    /// The worker's latest system call (`CALL_SITE`)
+    /// The worker's latest system call (`WorkerState::call_site`)
     site: AtomicU32,
 }
 
@@ -209,14 +209,14 @@ extern "C" fn handler(
     let pc = unsafe { interrupted_pc(context) };
     slot.pc.store(pc, Ordering::Relaxed);
     slot.thread.store(
-        RUNNING_THREAD_ID[worker].load(Ordering::Relaxed),
+        WORKER_STATES[worker].thread_id.load(Ordering::Relaxed),
         Ordering::Relaxed,
     );
     slot.doing.store(
-        WORKER_DOING[worker].load(Ordering::Relaxed) as u32,
+        WORKER_STATES[worker].doing.load(Ordering::Relaxed) as u32,
         Ordering::Relaxed,
     );
     slot.site
-        .store(CALL_SITE[worker].load(Ordering::Relaxed), Ordering::Relaxed);
+        .store(WORKER_STATES[worker].call_site.load(Ordering::Relaxed), Ordering::Relaxed);
     slot.written.fetch_add(1, Ordering::Release);
 }

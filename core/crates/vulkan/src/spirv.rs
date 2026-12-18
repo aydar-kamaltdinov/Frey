@@ -247,6 +247,14 @@ fn string_words(text: &str) -> Vec<u32> {
         .collect()
 }
 
+/// Keep common vector and pointer lookups allocation-free.
+#[derive(PartialEq, Eq, Hash)]
+enum TypeKey {
+    Unary(u16, Id),
+    Binary(u16, Id, Id),
+    Other(u16, Box<[u32]>),
+}
+
 #[derive(Default)]
 pub struct Module {
     next_id: Id,
@@ -259,8 +267,8 @@ pub struct Module {
     /// Types, constants and global variables.
     globals: Vec<u32>,
     functions: Vec<u32>,
-    types: HashMap<Vec<u32>, Id>,
-    /// Cached primitive type IDs (avoid HashMap lookup + Vec key allocation per constant/op).
+    types: HashMap<TypeKey, Id>,
+    /// Primitive types have dedicated slots and bypass the type map.
     void_ty: Option<Id>,
     bool_ty: Option<Id>,
     float_ty: Option<Id>,
@@ -284,6 +292,54 @@ fn instruction(section: &mut Vec<u32>, opcode: u16, operands: &[u32]) {
     let count = 1 + operands.len() as u32;
     section.push((count << 16) | u32::from(opcode));
     section.extend_from_slice(operands);
+}
+
+#[inline]
+fn result_instruction(
+    section: &mut Vec<u32>,
+    opcode: u16,
+    result_type: Id,
+    id: Id,
+    operands: &[u32],
+) {
+    let count = 3 + operands.len() as u32;
+    let header = (count << 16) | u32::from(opcode);
+    section.extend_from_slice(&[header, result_type, id]);
+    section.extend_from_slice(operands);
+}
+
+/// A sequence of internally generated SPIR-V instructions, before dead code removal.
+/// Store operands together, then borrow them once all emission is complete.
+#[derive(Default)]
+pub(crate) struct Instructions {
+    words: Vec<u32>,
+    count: usize,
+}
+
+impl Instructions {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+
+    pub(crate) fn push(&mut self, opcode: u16, operands: &[u32]) {
+        instruction(&mut self.words, opcode, operands);
+        self.count += 1;
+    }
+
+    pub(crate) fn result(&mut self, opcode: u16, result_type: Id, id: Id, operands: &[u32]) {
+        result_instruction(&mut self.words, opcode, result_type, id, operands);
+        self.count += 1;
+    }
+
+    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = (u16, &[u32])> {
+        let mut words = self.words.as_slice();
+        (0..self.count).map(move |_| {
+            let header = words[0];
+            let (current, rest) = words.split_at((header >> 16) as usize);
+            words = rest;
+            (header as u16, &current[1..])
+        })
+    }
 }
 
 impl Module {
@@ -322,18 +378,25 @@ impl Module {
 
     /// A type made of `opcode` and `operands`, made once.
     fn type_of(&mut self, opcode: u16, operands: &[u32]) -> Id {
-        let mut key = Vec::with_capacity(1 + operands.len());
-        key.push(u32::from(opcode));
-        key.extend_from_slice(operands);
+        let key = match operands {
+            &[a] => TypeKey::Unary(opcode, a),
+            &[a, b] => TypeKey::Binary(opcode, a, b),
+            _ => TypeKey::Other(opcode, operands.into()),
+        };
         if let Some(&id) = self.types.get(&key) {
             return id;
         }
+        let id = self.declare_type(opcode, operands);
+        self.types.insert(key, id);
+        id
+    }
+
+    fn declare_type(&mut self, opcode: u16, operands: &[u32]) -> Id {
         let id = self.id();
         let count = 2 + operands.len() as u32;
         self.globals.push((count << 16) | u32::from(opcode));
         self.globals.push(id);
         self.globals.extend_from_slice(operands);
-        self.types.insert(key, id);
         id
     }
 
@@ -342,7 +405,7 @@ impl Module {
         if let Some(id) = self.void_ty {
             return id;
         }
-        let id = self.type_of(op::TYPE_VOID, &[]);
+        let id = self.declare_type(op::TYPE_VOID, &[]);
         self.void_ty = Some(id);
         id
     }
@@ -352,7 +415,7 @@ impl Module {
         if let Some(id) = self.float_ty {
             return id;
         }
-        let id = self.type_of(op::TYPE_FLOAT, &[32]);
+        let id = self.declare_type(op::TYPE_FLOAT, &[32]);
         self.float_ty = Some(id);
         id
     }
@@ -362,7 +425,7 @@ impl Module {
         if let Some(id) = self.bool_ty {
             return id;
         }
-        let id = self.type_of(op::TYPE_BOOL, &[]);
+        let id = self.declare_type(op::TYPE_BOOL, &[]);
         self.bool_ty = Some(id);
         id
     }
@@ -390,7 +453,7 @@ impl Module {
         if let Some(id) = self.int_ty {
             return id;
         }
-        let id = self.type_of(op::TYPE_INT, &[32, 1]);
+        let id = self.declare_type(op::TYPE_INT, &[32, 1]);
         self.int_ty = Some(id);
         id
     }
@@ -400,7 +463,7 @@ impl Module {
         if let Some(id) = self.uint_ty {
             return id;
         }
-        let id = self.type_of(op::TYPE_INT, &[32, 0]);
+        let id = self.declare_type(op::TYPE_INT, &[32, 0]);
         self.uint_ty = Some(id);
         id
     }
@@ -442,13 +505,7 @@ impl Module {
 
     /// A struct (not shared: blocks carry their own decorations).
     pub fn structure(&mut self, members: &[Id]) -> Id {
-        let id = self.id();
-        let count = 2 + members.len() as u32;
-        self.globals
-            .push((count << 16) | u32::from(op::TYPE_STRUCT));
-        self.globals.push(id);
-        self.globals.extend_from_slice(members);
-        id
+        self.declare_type(op::TYPE_STRUCT, members)
     }
 
     /// A 2D float image with a sampler.
@@ -547,12 +604,13 @@ impl Module {
             return id;
         }
         let id = self.id();
-        let count = 3 + constituents.len() as u32;
-        self.globals
-            .push((count << 16) | u32::from(op::CONSTANT_COMPOSITE));
-        self.globals.push(type_id);
-        self.globals.push(id);
-        self.globals.extend_from_slice(constituents);
+        result_instruction(
+            &mut self.globals,
+            op::CONSTANT_COMPOSITE,
+            type_id,
+            id,
+            constituents,
+        );
         self.composite_constants.insert(key, id);
         id
     }
@@ -715,11 +773,7 @@ impl Module {
     #[inline]
     pub fn compute(&mut self, opcode: u16, result_type: Id, operands: &[u32]) -> Id {
         let id = self.id();
-        let count = 3 + operands.len() as u32;
-        self.functions.push((count << 16) | u32::from(opcode));
-        self.functions.push(result_type);
-        self.functions.push(id);
-        self.functions.extend_from_slice(operands);
+        result_instruction(&mut self.functions, opcode, result_type, id, operands);
         id
     }
 
@@ -784,6 +838,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn buffered_instructions_preserve_result_ids_and_empty_operands() {
+        let mut code = Instructions::default();
+        assert_eq!(code.iter().len(), 0);
+        code.push(op::LABEL, &[3]);
+        code.result(op::F_ADD, 4, 5, &[6, 7]);
+        code.push(op::RETURN, &[]);
+        let mut iter = code.iter();
+        assert_eq!(iter.len(), 3);
+        assert_eq!(iter.next(), Some((op::LABEL, &[3][..])));
+        assert_eq!(iter.next(), Some((op::F_ADD, &[4, 5, 6, 7][..])));
+        assert_eq!(iter.next(), Some((op::RETURN, &[][..])));
+        assert_eq!(iter.next(), None);
+    }
+
+    #[test]
     fn strings_are_null_terminated_words() {
         assert_eq!(string_words("main"), [0x6e69_616d, 0]);
     }
@@ -797,6 +866,25 @@ mod tests {
         assert_eq!(words[0], MAGIC);
         // The bound is one past the highest id
         assert_eq!(words[3], 3);
+    }
+
+    #[test]
+    fn type_keys_distinguish_opcodes_and_complete_signatures() {
+        let mut module = Module::new();
+        let float = module.float();
+        let int = module.int();
+        let vec2 = module.vector(float, 2);
+        assert_eq!(module.vector(float, 2), vec2);
+        assert_ne!(module.vector(int, 2), vec2);
+        assert_ne!(module.vector(float, 3), vec2);
+        assert_ne!(module.function_type_with(float, &[int]), vec2);
+        assert_eq!(
+            module.function_type_with(float, &[]),
+            module.function_type(float)
+        );
+        let f = module.function_type_with(float, &[int, float]);
+        assert_eq!(module.function_type_with(float, &[int, float]), f);
+        assert_ne!(module.function_type_with(float, &[int, int]), f);
     }
 
     #[test]

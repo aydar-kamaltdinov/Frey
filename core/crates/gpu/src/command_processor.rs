@@ -360,7 +360,7 @@ impl CommandProcessor {
             .filter(|(_, c)| **c > 0)
         {
             let name = if opcode as u8 == VIZ_QUERY {
-                "pm4: VIZ_QUERY ignored (visibility query not emulated)".to_string()
+                "pm4: VIZ_QUERY ignored (expected one word)".to_string()
             } else {
                 format!("pm4: packet {opcode:#x} has no effect")
             };
@@ -975,6 +975,11 @@ impl CommandProcessor {
             // Nothing to do here: initialisation, state the registers already hold, waits the
             // processor satisfies by running in order
             ME_INIT | NOP | WAIT_FOR_IDLE | WAIT_UNTIL_READ => {}
+            VIZ_QUERY if payload.len() == 1 => {
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.viz_query(payload[0]);
+                }
+            }
             // Not emulated: named in the report (once a kind) so a missing effect shows up
             // (counted by number: a string per packet cost a format and a map search on every
             // one of millions of packets; `warning_list` names them)
@@ -1273,7 +1278,11 @@ impl CommandProcessor {
             vertex_hash: self.vertex_shader_hash,
             pixel_hash: self.pixel_shader_hash,
         };
-        if let Err(reason) = renderer.draw(bus, &draw) {
+        let result = match (opcode, payload) {
+            (DRAW_INDX, &[word, ..]) if word != 0 => renderer.draw_viz(bus, &draw, word),
+            _ => renderer.draw(bus, &draw),
+        };
+        if let Err(reason) = result {
             self.warn(format!("draw dropped: {reason}"));
         }
         self.renderer = Some(renderer);
@@ -1643,6 +1652,54 @@ mod tests {
         bus.memory[0x300 / 4] = 1;
         assert_eq!(cp.process(&mut bus), Progress::Idle);
         assert_eq!(bus.memory[0x304 / 4], 5);
+    }
+
+    #[test]
+    fn only_single_word_queries_and_nonzero_draw_indx_use_visibility_hooks() {
+        use crate::renderer::{Draw, Renderer};
+        #[derive(Default, Clone)]
+        struct Log(std::sync::Arc<std::sync::Mutex<Vec<(u32, Option<u32>)>>>);
+        impl Renderer for Log {
+            fn viz_query(&mut self, word: u32) {
+                self.0.lock().unwrap().push((word, None));
+            }
+            fn draw(&mut self, _: &mut dyn GpuBus, draw: &Draw) -> Result<(), String> {
+                self.0.lock().unwrap().push((0, Some(draw.initiator)));
+                Ok(())
+            }
+            fn draw_viz(
+                &mut self,
+                _: &mut dyn GpuBus,
+                draw: &Draw,
+                word: u32,
+            ) -> Result<(), String> {
+                assert_eq!(draw.payload, [7, 8]);
+                self.0.lock().unwrap().push((word, Some(draw.initiator)));
+                Ok(())
+            }
+        }
+        let mut ring = type3(VIZ_QUERY, &[0]);
+        ring.extend(type3(VIZ_QUERY, &[3, 4]));
+        ring.extend(type3(DRAW_INDX, &[9, 1, 7, 8]));
+        ring.extend(type3(DRAW_INDX, &[0, 2]));
+        ring.extend(type3(DRAW_INDX_2, &[3]));
+        ring.extend(type3(DRAW_INDX_BIN, &[9, 4]));
+        ring.extend(type3(VIZ_QUERY, &[5]));
+        let (mut bus, mut cp) = bus_with(&ring);
+        let log = Log::default();
+        cp.renderer = Some(Box::new(log.clone()));
+        cp.process(&mut bus);
+        assert_eq!(
+            *log.0.lock().unwrap(),
+            [
+                (0, None),
+                (9, Some(1)),
+                (0, Some(2)),
+                (0, Some(3)),
+                (0, Some(4)),
+                (5, None)
+            ]
+        );
     }
 
     /// What the extents hooks were called with, in order

@@ -504,7 +504,8 @@ impl VulkanRenderer {
     }
 
     /// Retires any existing cached image at `key`, creates and inserts the replacement image,
-    /// records its watched range, and logs the cache update.
+    /// records its watched range, and logs the cache update. The image is empty until
+    /// `commit_texture_upload`.
     fn replace_cached_texture<E: std::fmt::Display>(
         &mut self,
         key: crate::texture_cache_log::Key,
@@ -512,8 +513,10 @@ impl VulkanRenderer {
         content: Option<u64>,
         create: impl FnOnce(&Context) -> Result<Image, E>,
     ) -> Result<(), String> {
-        self.texture_generation += 1;
         let replaced = self.textures.remove(&key).map(|old| {
+            // Only retiring an image invalidates cached views. A first upload
+            // for a different key leaves every existing view usable.
+            self.texture_generation += 1;
             let bytes = old.bytes;
             self.discard_image(old.image);
             bytes
@@ -522,7 +525,6 @@ impl VulkanRenderer {
         let image = create(&self.context);
         self.frame_costs.uploads.image += now_nanos() - began;
         let image = image.map_err(|e| e.to_string())?;
-        self.texture_generation += 1;
         self.record_cached_texture_range(key.0, bytes);
         self.textures.insert(
             key,
@@ -530,7 +532,7 @@ impl VulkanRenderer {
                 image,
                 words: key.2,
                 bytes,
-                version: self.watched_version,
+                version: None,
                 mips: None,
                 sparse_base: None,
                 sparse_mips: None,
@@ -547,7 +549,9 @@ impl VulkanRenderer {
     }
 
     /// Transitions the cached image at `key`, copies `regions` from the upload buffer, and
-    /// either generates its mip chain or returns it to shader reads.
+    /// either generates its mip chain or returns it to shader reads. Only now does the texture
+    /// count as made from its memory: until here the upload buffer may have been full and the
+    /// draw prepared again.
     fn commit_texture_upload(
         &mut self,
         key: &crate::texture_cache_log::Key,
@@ -557,7 +561,8 @@ impl VulkanRenderer {
         generate_mips: bool,
     ) -> SampledView {
         let began = now_nanos();
-        let texture = &self.textures[key];
+        let texture = self.textures.get_mut(key).expect("cached texture");
+        texture.copied(self.watched_version);
         let (buffer, image, aspect, view) = (
             self.slot.upload.handle(),
             texture.image.image,
@@ -704,7 +709,7 @@ impl VulkanRenderer {
             .is_some_and(|texture| texture.words == key_words && texture.bytes == bytes);
         if cached && !self.texture_dirty(bus, &key, address, bytes) {
             let view = SampledView::of(&self.textures[&key].image);
-            return Ok(self.texture_memory_result(view, &key, address, bytes));
+            return Ok(self.texture_memory_result(view, &key, words, bytes));
         }
         // Materialize any GPU-resident resolve outputs overlapping this texture before watching
         // and reading guest RAM.
@@ -755,7 +760,7 @@ impl VulkanRenderer {
                 depth,
             });
         let view = self.commit_texture_upload(&key, fresh, early, vec![region], false);
-        Ok(self.texture_memory_result(view, &key, address, bytes))
+        Ok(self.texture_memory_result(view, &key, words, bytes))
     }
 
     /// Uploads row-major `texels` directly in their Vulkan `format` (without decoding to RGBA8),
@@ -814,6 +819,10 @@ impl VulkanRenderer {
                 usage |= vk::ImageUsageFlags::TRANSFER_SRC;
             }
             self.replace_cached_texture(key, bytes, content, |ctx| {
+                let components = swizzle_mapping(swizzle, replicate);
+                if guest.layout.cube {
+                    return ctx.image_cube_mapped(width, format, usage, components);
+                }
                 ctx.image_levels_mapped(
                     width,
                     height,
@@ -821,13 +830,13 @@ impl VulkanRenderer {
                     usage,
                     vk::ImageAspectFlags::COLOR,
                     levels,
-                    swizzle_mapping(swizzle, replicate),
+                    components,
                 )
             })?;
         }
         let region = vk::BufferImageCopy::default()
             .buffer_offset(offset)
-            .image_subresource(layers(vk::ImageAspectFlags::COLOR))
+            .image_subresource(layers(vk::ImageAspectFlags::COLOR).layer_count(guest.layout.faces))
             .image_extent(vk::Extent3D {
                 width,
                 height,
@@ -971,8 +980,7 @@ impl VulkanRenderer {
             |device, pool| self.copier.set(device, pool, source, self.sampler),
         )?;
         let (target, format) = match layer {
-            // Cube faces: 8:8:8:8
-            Some(view) => (view, vk::Format::R8G8B8A8_UNORM),
+            Some(face) => face,
             None => {
                 self.resolved_writes += 1;
                 self.mark_written(address, area);
@@ -1047,12 +1055,19 @@ impl VulkanRenderer {
                 }
             }
             let first = self.source(parts[0].source);
-            // An 8:8:8:8 output read as 8:8:8:8: memory's components by the fetch's swizzle
-            // (`output_channels`); any other reading keeps the image's channels
-            let channels = (fetch.format == FORMAT_8_8_8_8
-                && first.image.format == vk::Format::R8G8B8A8_UNORM)
+            // An output kept as 8:8:8:8 read as 8:8:8:8, 5:6:5 or 4:4:4:4: memory's components by
+            // the fetch's swizzle (`output_channels`); any other reading keeps the image's channels
+            let channels = (matches!(
+                fetch.format,
+                FORMAT_8_8_8_8 | FORMAT_5_6_5 | FORMAT_4_4_4_4
+            ) && first.image.format == vk::Format::R8G8B8A8_UNORM)
                 .then(|| {
                     crate::xenos_formats::output_channels((words[3] >> 1) & 0xFFF, first.swapped)
+                        // 5:6:5 has no W: it reads as one
+                        .map(|channel| match channel {
+                            3 if fetch.format == FORMAT_5_6_5 => 5,
+                            other => other,
+                        })
                 });
             let first = self.source(parts[0].source);
             // The whole output at the address: itself. A texture smaller than the output (its
@@ -1443,7 +1458,7 @@ impl VulkanRenderer {
                 depth: 1,
             });
         let view = self.commit_texture_upload(&key, fresh, early, vec![region], true);
-        Ok(self.texture_memory_result(view, &key, guest.address, bytes))
+        Ok(self.texture_memory_result(view, &key, guest.words, bytes))
     }
 
     /// Pitch, faces, and which decode this fetch uses.
@@ -1485,14 +1500,14 @@ impl VulkanRenderer {
         let pitch_blocks = pitch.div_ceil(block);
         // In u64 with the cube's faces before the limit: a wide pitch times six faces
         // wrapped in u32
-        let face_bytes = texture_source_face_bytes(&fetch, block, element);
-        // Cube maps: six square faces one after another, each from a 4 KB boundary
-        // (assumed; NFS MW's environment map)
+        let tail_rows = packed_base_offset(&words, width, height).map_or(0, |(_, y)| y / block);
+        let face_bytes = texture_source_face_bytes(&fetch, block, element, tail_rows);
+        // Cube maps: six square faces one after another (`texture_source_face_stride`)
         let cube = dimension == TEXTURE_DIMENSION_CUBE && width == height;
         let (faces, face_stride) = if cube {
             (
                 crate::context::CUBE_FACES,
-                face_bytes.next_multiple_of(u64::from(CUBE_FACE_ALIGNMENT)),
+                texture_source_face_stride(&fetch, block, element),
             )
         } else {
             (1, face_bytes)
@@ -1594,7 +1609,7 @@ impl VulkanRenderer {
             2
         } else {
             let view = SampledView::of(&self.textures[&key].image);
-            return GuestTexture::Cached(self.texture_memory_result(view, &key, address, bytes));
+            return GuestTexture::Cached(self.texture_memory_result(view, &key, words, bytes));
         };
         self.upload_reasons[reason] += 1;
         if reason == 2 {
@@ -1631,7 +1646,7 @@ impl VulkanRenderer {
         // named in the report (black "photo" effects). Looked for when the texture is read,
         // not at each draw of it (every output compared for every texture of every draw)
         if let Some((&base, resolved)) = self.resolved.iter().find(|(&base, r)| {
-            address > base && address < base + r.image.width * r.image.height * 4
+            address > base && address < r.memory.bytes().1
         }) {
             let note = format!(
                 "texture {address:08X} ({}x{} format {}) inside resolve output {base:08X} ({}x{})",
@@ -1724,7 +1739,7 @@ impl VulkanRenderer {
         // (`texture_native` watches base and mip ranges with their exact sparse extents)
         if native {
             let view = self.texture_native(bus, &guest)?;
-            return Ok(self.texture_memory_result(view, &key, address, bytes));
+            return Ok(self.texture_memory_result(view, &key, words, bytes));
         }
         // Watched before the copy: a write during or after it shows up at the next check
         let watch = now_nanos();
@@ -1781,7 +1796,9 @@ impl VulkanRenderer {
                 "texture format {} with {faces} faces (converted as one face only)",
                 fetch.format
             ))
-        } else if let (Some((unit, format, replicate)), 1) = (typed_texels(fetch.format), faces) {
+        } else if let Some((unit, format, replicate)) = typed_texels(fetch.format)
+            .filter(|&(unit, _, _)| faces == 1 || unit == 2)
+        {
             frey_gpu::compressed::swap_endian(&mut source, fetch.endian);
             let size = (width, height, pitch);
             let tiled = fetch.tiled;
@@ -1790,6 +1807,12 @@ impl VulkanRenderer {
                 FORMAT_24_8_FLOAT | FORMAT_32_FLOAT => {
                     float_word_texels(&source, size, tiled, fetch.format == FORMAT_24_8_FLOAT)
                 }
+                // A cube face starts at its padded guest stride. Vulkan takes the six
+                // faces tightly packed. Keep the 16-bit texels out of the RGBA8 decoder.
+                _ if layout.cube => source
+                    .chunks(layout.face_stride as usize)
+                    .flat_map(|face| gather_linear_texels(face, width, height, pitch, tiled, unit))
+                    .collect(),
                 _ => gather_linear_texels(&source, width, height, pitch, tiled, unit),
             };
             self.frame_costs.uploads.prepare += now_nanos() - prepare;
@@ -1798,7 +1821,7 @@ impl VulkanRenderer {
             return self.upload_rgba_texture(bus, source, &guest);
         };
         self.source_scratch = source;
-        Ok(self.texture_memory_result(view?, &key, address, bytes))
+        Ok(self.texture_memory_result(view?, &key, words, bytes))
     }
 
     /// A texture read from guest memory. An image already cached for these pages is reused;
@@ -1842,22 +1865,23 @@ impl VulkanRenderer {
                 .texture_stacked(address, &words, &fetch)
                 .map(|view| Some((view, TextureMemoKind::Full { polled: false })));
         }
-        // A fetch constant of the invalid type (R6xx names type 0 SQ_TEX_VTX_INVALID_TEXTURE):
-        // what the GPU returns for it is not documented; zero is our choice and is reported.
-        // Fight Night Round 3 samples an unset one weighted by a zero constant in the pass
-        // that puts its menu on screen, so failing the draw left the screen black.
-        if words[0] & FETCH_TYPE_MASK == FETCH_TYPE_INVALID_TEXTURE
-            && dimension != TEXTURE_DIMENSION_3D
-        {
+        // What the GPU returns for a constant never set is not documented; zero is our choice
+        // and is reported. Fight Night Round 3 samples one weighted by a zero constant in the
+        // pass that puts its menu on screen, so failing the draw left the screen black.
+        if never_set(&words) && dimension != TEXTURE_DIMENSION_3D {
             self.ignored_note(
-                "texture fetch constant of the invalid type (0) sampled as zero (undocumented)",
+                "texture fetch constant never set sampled as zero (undocumented)",
             );
             let view = if dimension == TEXTURE_DIMENSION_CUBE && is_square_cube(&words) {
                 SampledView::of(&self.blank_cube)
             } else {
                 SampledView::of(&self.blank)
             };
-            return Ok(Some((view, TextureMemoKind::Memory { polled: false })));
+            let blank = TextureMemoKind::Memory {
+                polled: false,
+                footprint: TextureFootprint::default(),
+            };
+            return Ok(Some((view, blank)));
         }
         if dimension == TEXTURE_DIMENSION_CUBE && is_square_cube(&words) {
             if let Some(view) = self.resolved_cube(address, fetch.width)? {
@@ -2209,9 +2233,6 @@ impl VulkanRenderer {
         let base_version = Self::version_then_watch(bus, address, base_read_bytes);
         self.frame_costs.uploads.watch += now_nanos() - watch;
         self.watched_version = base_version;
-        if let Some(texture) = self.textures.get_mut(&key) {
-            texture.version = base_version;
-        }
         let NativeMipChain {
             mips,
             full_mip_bytes,

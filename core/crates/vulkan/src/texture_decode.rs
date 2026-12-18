@@ -19,18 +19,7 @@ const SPIRV: &[u8] = include_bytes!("texture_decode/decode.spv");
 /// Invocations of a work group: one block each (`decode.comp`)
 const GROUP: u32 = 64;
 
-/// Upload buffers with a descriptor set at most (the slots in flight)
-const MAX_SETS: u32 = 16;
-
-#[derive(Default)]
-pub(crate) struct TextureDecoder {
-    set_layout: vk::DescriptorSetLayout,
-    pool: vk::DescriptorPool,
-    layout: vk::PipelineLayout,
-    pipeline: vk::Pipeline,
-    /// The set naming each upload buffer
-    sets: frey_gpu::fast_hash::FastMap<vk::Buffer, vk::DescriptorSet>,
-}
+pub(crate) struct TextureDecoder(crate::buffer_compute::BufferCompute);
 
 /// What the compute pass writes. For biased channels the image view applies
 /// the fetch swizzle after conversion, as it does on the CPU path.
@@ -74,115 +63,7 @@ impl TextureDecoder {
         if std::env::var_os("FREY_CPU_TEXTURE_DECODE").is_some_and(|v| v == "1") {
             return None;
         }
-        let mut decoder = Self::default();
-        if decoder.initialize(device, cache).is_err() {
-            // None of these handles have been used by any submission yet.
-            decoder.destroy(device);
-            return None;
-        }
-        Some(decoder)
-    }
-
-    /// Each successful step stores its handle immediately so the caller can free it if a
-    /// later step fails. Uncreated handles are null.
-    fn initialize(
-        &mut self,
-        device: &ash::Device,
-        cache: vk::PipelineCache,
-    ) -> Result<(), vk::Result> {
-        // SAFETY: each object is created with valid infos referencing live handles.
-        unsafe {
-            let binding = [vk::DescriptorSetLayoutBinding::default()
-                .binding(0)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE)];
-            self.set_layout = device.create_descriptor_set_layout(
-                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding),
-                None,
-            )?;
-            let sizes = [vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(MAX_SETS)];
-            self.pool = device.create_descriptor_pool(
-                &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(MAX_SETS)
-                    .pool_sizes(&sizes),
-                None,
-            )?;
-            let push = [vk::PushConstantRange::default()
-                .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                .size(PUSH_BYTES)];
-            let layouts = [self.set_layout];
-            self.layout = device.create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default()
-                    .set_layouts(&layouts)
-                    .push_constant_ranges(&push),
-                None,
-            )?;
-            let code: Vec<u32> = SPIRV
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect();
-            let module = device
-                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
-            let stage = vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .module(module)
-                .name(c"main");
-            let info = vk::ComputePipelineCreateInfo::default()
-                .stage(stage)
-                .layout(self.layout);
-            let result = device.create_compute_pipelines(cache, &[info], None);
-            // Vulkan permits destroying the module as soon as pipeline creation returns.
-            device.destroy_shader_module(module, None);
-            match result {
-                Ok(pipelines) => {
-                    self.pipeline = pipelines[0];
-                    Ok(())
-                }
-                Err((pipelines, error)) => {
-                    // Vulkan requires releasing any successful elements of a failed call.
-                    for pipeline in pipelines {
-                        if pipeline != vk::Pipeline::null() {
-                            device.destroy_pipeline(pipeline, None);
-                        }
-                    }
-                    Err(error)
-                }
-            }
-        }
-    }
-
-    /// The set naming `buffer` (an upload buffer), made the first time
-    fn set(&mut self, device: &ash::Device, buffer: vk::Buffer) -> Option<vk::DescriptorSet> {
-        if let Some(&set) = self.sets.get(&buffer) {
-            return Some(set);
-        }
-        let layouts = [self.set_layout];
-        // SAFETY: allocation from our pool; the write names a live buffer
-        let set = unsafe {
-            let set = device
-                .allocate_descriptor_sets(
-                    &vk::DescriptorSetAllocateInfo::default()
-                        .descriptor_pool(self.pool)
-                        .set_layouts(&layouts),
-                )
-                .ok()?[0];
-            let info = [vk::DescriptorBufferInfo::default()
-                .buffer(buffer)
-                .offset(0)
-                .range(vk::WHOLE_SIZE)];
-            let write = vk::WriteDescriptorSet::default()
-                .dst_set(set)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&info);
-            device.update_descriptor_sets(&[write], &[]);
-            set
-        };
-        self.sets.insert(buffer, set);
-        Some(set)
+        crate::buffer_compute::BufferCompute::new(device, cache, SPIRV, PUSH_BYTES).map(Self)
     }
 
     /// Encodes a Pass into its 15-word (60-byte) push-constant payload on the stack.
@@ -254,8 +135,7 @@ impl TextureDecoder {
         buffer: vk::Buffer,
         passes: I,
     ) -> Option<impl FnOnce(&ash::Device, vk::CommandBuffer) + Send + 'static> {
-        let set = self.set(device, buffer)?;
-        let (pipeline, layout) = (self.pipeline, self.layout);
+        let binding = self.0.binding(device, buffer)?;
         Some(move |device: &ash::Device, command: vk::CommandBuffer| {
             let barrier = vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
@@ -263,15 +143,7 @@ impl TextureDecoder {
             // SAFETY: outside any rendering pass; the buffer lives until the submission ends;
             // each pass writes to a disjoint target region in `buffer`
             unsafe {
-                device.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, pipeline);
-                device.cmd_bind_descriptor_sets(
-                    command,
-                    vk::PipelineBindPoint::COMPUTE,
-                    layout,
-                    0,
-                    &[set],
-                    &[],
-                );
+                let layout = binding.bind(device, command);
                 for pass in passes {
                     let bytes = Self::push_bytes(pass);
                     let groups = (pass.blocks_x * pass.blocks_y).div_ceil(GROUP);
@@ -298,14 +170,7 @@ impl TextureDecoder {
     }
 
     pub(crate) fn destroy(&self, device: &ash::Device) {
-        // SAFETY: handles are null or owned here. They were either never submitted or the
-        // renderer has already waited for every submission that uses them.
-        unsafe {
-            device.destroy_pipeline(self.pipeline, None);
-            device.destroy_pipeline_layout(self.layout, None);
-            device.destroy_descriptor_pool(self.pool, None);
-            device.destroy_descriptor_set_layout(self.set_layout, None);
-        }
+        self.0.destroy(device);
     }
 }
 

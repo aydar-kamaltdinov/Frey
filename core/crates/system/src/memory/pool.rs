@@ -3,8 +3,12 @@
 
 //! Physical frames shared by all GuestMemory views. Allocation order is observable:
 //! MmAllocatePhysicalMemoryEx can free a range and request exact subranges later.
-//! Virtual memory prefers the highest frames never held by a physical allocation,
-//! even if scattered. Only occupancy is cleared on release.
+//! Physical ranges come from the top of RAM down, virtual memory from the bottom up, as the
+//! console's system and images lie at the bottom. UFC Undisputed 3 depends on both: it takes
+//! 0x12F00000..0x1FC00000 as one block at start, and a block placed at that range's very
+//! first page fails its own check (in the 4 KiB window its address is one page lower).
+//! Virtual memory prefers the lowest frames never held by a physical allocation, even if
+//! scattered. Only occupancy is cleared on release.
 
 use super::map::PHYSICAL_PAGE_COUNT;
 use std::ops::Range;
@@ -20,8 +24,8 @@ struct Word {
 
 pub(super) struct PhysicalPool {
     words: Vec<Word>,
-    /// All frames at or above this bound are occupied.
-    top: usize,
+    /// All frames below this bound are occupied.
+    bottom: usize,
 }
 
 /// The bits covered in each word. An empty interval selects no bits.
@@ -38,7 +42,7 @@ impl PhysicalPool {
     pub(super) fn new() -> Self {
         Self {
             words: vec![Word::default(); PHYSICAL_PAGE_COUNT.div_ceil(BITS)],
-            top: PHYSICAL_PAGE_COUNT,
+            bottom: 0,
         }
     }
 
@@ -53,11 +57,11 @@ impl PhysicalPool {
         for (i, mask) in masks(range.clone()) {
             self.words[i].used &= !mask;
         }
-        self.top = self.top.max(range.end);
+        self.bottom = self.bottom.min(range.start);
     }
 
-    /// Lowest aligned fit in [first, last). Jump across occupied words before
-    /// testing a candidate. A busy bit inside it rules out every start up to it.
+    /// Highest aligned fit in [first, last). Jump across occupied words before
+    /// testing a candidate. A busy bit inside it rules out every start down to it.
     pub(super) fn take_range(
         &mut self,
         first: usize,
@@ -69,19 +73,16 @@ impl PhysicalPool {
         if count == 0 {
             return (first <= last).then_some((first, false));
         }
-        let mut start = first;
-        while start + count <= last {
-            let free = masks(start..last).find_map(|(i, mask)| {
-                let bits = mask & !self.words[i].used;
-                (bits != 0).then(|| i * BITS + bits.trailing_zeros() as usize)
-            })?;
-            start = free.next_multiple_of(step);
-            if start + count > last {
+        let mut end = last;
+        while first + count <= end {
+            let free_end = self.highest(first..end, |w| !w.used)? + 1;
+            let start = free_end.checked_sub(count)? / step * step;
+            if start < first {
                 return None;
             }
             let range = start..start + count;
-            if let Some(busy) = self.highest(range.clone(), |w| w.used) {
-                start = (busy + 1).next_multiple_of(step);
+            if let Some(busy) = self.lowest(range.clone(), |w| w.used) {
+                end = busy;
                 continue;
             }
             let mut recycled = false;
@@ -104,30 +105,39 @@ impl PhysicalPool {
         })
     }
 
-    /// Highest contiguous run first (fewer host mappings), then the highest
+    fn lowest(&self, range: Range<usize>, select: impl Fn(Word) -> u64) -> Option<usize> {
+        masks(range).find_map(|(i, mask)| {
+            let bits = mask & select(self.words[i]);
+            (bits != 0).then(|| i * BITS + bits.trailing_zeros() as usize)
+        })
+    }
+
+    /// Lowest contiguous run first (fewer host mappings), then the lowest
     /// scattered frames in ascending order.
     fn frames(&self, count: usize, busy: impl Fn(Word) -> u64) -> Option<Vec<usize>> {
-        let mut end = self.top;
-        while end >= count && count != 0 {
-            let Some(last) = self.highest(count - 1..end, |w| !busy(w)) else {
+        let mut start = self.bottom;
+        while count != 0 {
+            let Some(first) = self.lowest(start..PHYSICAL_PAGE_COUNT, |w| !busy(w)) else {
                 break;
             };
-            end = last + 1;
-            let start = end - count;
-            match self.highest(start..end, &busy) {
-                Some(page) => end = page,
-                None => return Some((start..end).collect()),
+            let range = first..first + count;
+            if range.end > PHYSICAL_PAGE_COUNT {
+                break;
+            }
+            match self.highest(range.clone(), &busy) {
+                Some(page) => start = page + 1,
+                None => return Some(range.collect()),
             }
         }
-        // A hole at the top can be shorter than count. Start over so even
-        // the frames skipped during the contiguous search remain eligible.
+        // No run is long enough: start over so even the frames skipped during the
+        // contiguous search remain eligible.
         let mut frames = Vec::new();
-        end = self.top;
+        start = self.bottom;
         while frames.len() < count {
-            end = self.highest(0..end, |w| !busy(w))?;
-            frames.push(end);
+            let frame = self.lowest(start..PHYSICAL_PAGE_COUNT, |w| !busy(w))?;
+            frames.push(frame);
+            start = frame + 1;
         }
-        frames.reverse();
         Some(frames)
     }
 
@@ -143,7 +153,9 @@ impl PhysicalPool {
             word.dirty |= mask;
             word.used |= mask;
         }
-        self.top = self.highest(0..self.top, |w| !w.used).map_or(0, |p| p + 1);
+        self.bottom = self
+            .lowest(self.bottom..PHYSICAL_PAGE_COUNT, |w| !w.used)
+            .unwrap_or(PHYSICAL_PAGE_COUNT);
         Some((frames, recycled))
     }
 }
@@ -165,16 +177,27 @@ mod tests {
     }
 
     #[test]
+    fn physical_ranges_come_from_the_top_of_their_bounds() {
+        let mut pool = PhysicalPool::new();
+        assert_eq!(pool.take_range(16, 200, 4, 1), Some((196, false)));
+        assert_eq!(pool.take_range(16, 200, 4, 16), Some((192, false)));
+        // Below both, as no hole above is long enough
+        assert_eq!(pool.take_range(16, 200, 16, 1), Some((176, false)));
+        assert_eq!(pool.take_range(172, 200, 8, 1), None);
+        assert_eq!(pool.take_range(172, 200, 4, 1), Some((172, false)));
+    }
+
+    #[test]
     fn scattered_virtual_frames_win_over_reusing_an_exact_physical_range() {
         let mut pool = PhysicalPool::new();
         let n = PHYSICAL_PAGE_COUNT;
-        pool.take_range(0, n, n - 5, 1).unwrap();
-        pool.take_range(n - 4, n, 3, 1).unwrap();
-        pool.release(0..64);
-        assert_eq!(pool.take_virtual(2), Some((vec![n - 5, n - 1], false)));
-        assert_eq!(pool.take_virtual(2), Some((vec![62, 63], true)));
+        pool.take_range(5, n, n - 5, 1).unwrap();
+        pool.take_range(1, 4, 3, 1).unwrap();
+        pool.release(n - 64..n);
+        assert_eq!(pool.take_virtual(2), Some((vec![0, 4], false)));
+        assert_eq!(pool.take_virtual(2), Some((vec![n - 64, n - 63], true)));
         assert_eq!(pool.take_virtual(63), None);
-        assert_eq!(pool.take_range(0, n, 62, 1), Some((0, true)));
+        assert_eq!(pool.take_range(0, n, 62, 1), Some((n - 62, true)));
         assert_eq!(pool.used(), n);
         assert_eq!(pool.take_virtual(1), None);
     }

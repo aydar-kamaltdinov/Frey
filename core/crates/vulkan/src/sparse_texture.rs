@@ -51,25 +51,45 @@ pub(crate) fn level_is_dense(
     }
 }
 
-/// Exclusive byte offset immediately past the last used block in `level`.
-pub(crate) fn level_used_end(level: &SparseLevel) -> u32 {
+/// Visit contiguous byte runs relative to the level, in guest block order.
+fn visit_runs(level: &SparseLevel, mut visit: impl FnMut(u32, u32)) {
     let element = u32::from(level.element);
     let pitch = u32::from(level.pitch_blocks);
-    let (bx0, by0) = (u32::from(level.tail_x), u32::from(level.tail_y));
-    let (bx1, by1) = (bx0 + u32::from(level.blocks_x), by0 + u32::from(level.blocks_y));
+    let (x, y) = (u32::from(level.tail_x), u32::from(level.tail_y));
+    let (width, height) = (u32::from(level.blocks_x), u32::from(level.blocks_y));
     if !level.tiled {
-        return ((by1 - 1) * pitch + bx1) * element;
+        for row in y..y + height {
+            visit((row * pitch + x) * element, width * element);
+        }
+        return;
     }
-    let mut last = 0u32;
-    for by in by0..by1 {
-        for bx in bx0..bx1 {
-            let index = tiling::tiled_offset(bx, by, pitch, element);
-            if index > last {
-                last = index;
-            }
+    // tiled_offset interleaves two rows in 16-byte chunks. A 64-byte run is
+    // 4x2 BC1 blocks or 2x2 16-byte blocks. Keep partial groups exact.
+    let columns = match element {
+        8 => 4,
+        16 => 2,
+        _ => 1,
+    };
+    let aligned = columns > 1 && (x | width) % columns == 0 && (y | height) % 2 == 0;
+    let (dx, dy) = if aligned { (columns, 2) } else { (1, 1) };
+    for row in (y..y + height).step_by(dy as usize) {
+        for col in (x..x + width).step_by(dx as usize) {
+            let start = tiling::tiled_offset(col, row, pitch, element) * element;
+            visit(start, dx * dy * element);
         }
     }
-    (last + 1) * element
+}
+
+/// Exclusive byte offset immediately past the last used block in `level`.
+pub(crate) fn level_used_end(level: &SparseLevel) -> u32 {
+    if !level.tiled && level.blocks_y > 0 {
+        let last_row = u32::from(level.tail_y) + u32::from(level.blocks_y) - 1;
+        let row_end = u32::from(level.tail_x) + u32::from(level.blocks_x);
+        return (last_row * u32::from(level.pitch_blocks) + row_end) * u32::from(level.element);
+    }
+    let mut end = 0;
+    visit_runs(level, |start, bytes| end = end.max(start + bytes));
+    end
 }
 
 #[inline(always)]
@@ -77,30 +97,15 @@ fn mix_u64(hash: u64, word: u64) -> u64 {
     (hash ^ word).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(27)
 }
 
-/// Computes sorted, merged contiguous `(start, len)` byte spans covering all used blocks
+/// Computes sorted, merged contiguous `(start, end)` byte spans covering all used blocks
 /// of `levels`. Built once per sparse texture so polled dirty checks never recompute tiling.
 fn level_spans(levels: &[SparseLevel]) -> Vec<(u32, u32)> {
     let mut intervals: Vec<(u32, u32)> = Vec::new();
     for level in levels {
-        let base = level.offset;
-        let element = u32::from(level.element);
-        let pitch = u32::from(level.pitch_blocks);
-        let (bx0, by0) = (u32::from(level.tail_x), u32::from(level.tail_y));
-        let (bx1, by1) = (bx0 + u32::from(level.blocks_x), by0 + u32::from(level.blocks_y));
-        if !level.tiled {
-            let row_bytes = (bx1 - bx0) * element;
-            for by in by0..by1 {
-                let start = base + (by * pitch + bx0) * element;
-                intervals.push((start, start + row_bytes));
-            }
-            continue;
-        }
-        for by in by0..by1 {
-            for bx in bx0..bx1 {
-                let start = base + tiling::tiled_offset(bx, by, pitch, element) * element;
-                intervals.push((start, start + element));
-            }
-        }
+        visit_runs(level, |start, bytes| {
+            let start = level.offset + start;
+            intervals.push((start, start + bytes));
+        });
     }
     intervals.sort_unstable_by_key(|&(start, _)| start);
     let mut merged: Vec<(u32, u32)> = Vec::new();
@@ -356,5 +361,58 @@ mod tests {
         let block_off = tiling::tiled_offset(5, 7, 32, 16) as usize * 16;
         bus.ram[block_off] ^= 0x01;
         assert!(range.is_dirty(&mut bus, 3, &mut scratch));
+    }
+
+    #[test]
+    fn sparse_spans_match_individual_blocks() {
+        for tiled in [false, true] {
+            for element in [8, 16] {
+                let level = |offset, blocks_x, blocks_y, tail_x, tail_y| SparseLevel {
+                    offset,
+                    blocks_x,
+                    blocks_y,
+                    pitch_blocks: 96,
+                    tail_x,
+                    tail_y,
+                    element,
+                    tiled,
+                };
+                // Deliberately unordered offsets, including two overlapping tails.
+                let levels = [
+                    level(0x40000, 1, 1, 63, 31),
+                    level(0, 64, 32, 0, 0),
+                    level(0x50000, 12, 14, 4, 2),
+                    level(0x60000, 2, 2, 6, 8),
+                    level(0x20000, 35, 33, 31, 31),
+                    level(0x20000, 3, 5, 63, 63),
+                ];
+                let bytes = u32::from(element);
+                let mut expected = Vec::new();
+                for l in &levels {
+                    let mut end = 0;
+                    let pitch = u32::from(l.pitch_blocks);
+                    for y in l.tail_y..l.tail_y + l.blocks_y {
+                        for x in l.tail_x..l.tail_x + l.blocks_x {
+                            let (x, y) = (u32::from(x), u32::from(y));
+                            let index = if tiled {
+                                tiling::tiled_offset(x, y, pitch, bytes)
+                            } else {
+                                y * pitch + x
+                            };
+                            end = end.max((index + 1) * bytes);
+                            let start = l.offset + index * bytes;
+                            expected.extend(start..start + bytes);
+                        }
+                    }
+                    assert_eq!(level_used_end(l), end, "{l:?}");
+                }
+                expected.sort_unstable();
+                expected.dedup();
+                let spans = level_spans(&levels);
+                assert!(spans.iter().all(|&(start, end)| start < end));
+                assert!(spans.windows(2).all(|pair| pair[0].1 < pair[1].0));
+                assert!(spans.iter().flat_map(|&(start, end)| start..end).eq(expected));
+            }
+        }
     }
 }

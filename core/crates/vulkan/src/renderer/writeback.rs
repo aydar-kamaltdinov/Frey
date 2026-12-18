@@ -9,7 +9,7 @@ use ash::vk;
 use frey_gpu::bus::GpuBus;
 
 use super::{PassEnd, Resolved, VulkanRenderer};
-use crate::context::{layers, Buffer};
+use crate::context::{layers, texel_bytes, Buffer};
 use crate::resolve_memory::Ranges;
 use crate::xenos_formats::{pack_written_back_texel, RESOLVE_SWAP_RED_BLUE};
 
@@ -42,6 +42,8 @@ pub(super) struct Writeback {
     pub(super) texel_bytes: u32,
     pub(super) guest_bytes: u32,
     pub(super) swap: bool,
+    /// The resolve's destination format, for images packed into 16 bits
+    pub(super) format: u32,
 }
 
 impl Writeback {
@@ -76,7 +78,12 @@ impl Writeback {
                     let at = (y * width + x) as usize * image_size;
                     let dst_end = (element + 1) * size;
                     let out = &mut memory[element * size..dst_end];
-                    pack_written_back_texel(&texels[at..at + image_size], out);
+                    pack_written_back_texel(
+                        self.format,
+                        self.swap,
+                        &texels[at..at + image_size],
+                        out,
+                    );
                     end = end.max(dst_end);
                 }
             }
@@ -249,18 +256,12 @@ impl VulkanRenderer {
         wb: ResolveWriteback,
     ) -> Result<(), String> {
         let (width, height, info, guest_bytes) = (wb.width, wb.height, wb.info, wb.guest_bytes);
-        let (format, watched_bytes) = {
+        let (texel_bytes, watched_bytes) = {
             let resolved = match source {
                 ReadbackSource::Live(addr) => &self.resolved[&addr],
                 ReadbackSource::Parked(key) => &self.parked[&key],
             };
-            (resolved.image.format, resolved.watched_bytes)
-        };
-        let texel_bytes = match format {
-            vk::Format::R16G16B16A16_SFLOAT => 8,
-            vk::Format::R16_SFLOAT => 2,
-            vk::Format::R8_UNORM => 1,
-            _ => 4,
+            (texel_bytes(resolved.image.format), resolved.watched_bytes)
         };
         // May be invoked mid-frame from a CPU read-trap while a render pass is open.
         self.end_pass(PassEnd::Resolve);
@@ -324,6 +325,7 @@ impl VulkanRenderer {
             texel_bytes,
             guest_bytes,
             swap: info & RESOLVE_SWAP_RED_BLUE != 0,
+            format: (info >> 7) & 0x3F,
         });
         Ok(())
     }

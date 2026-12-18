@@ -10,6 +10,7 @@
 //! - `renderdoc`: RenderDoc captures of a guest frame
 
 mod constant_blocks;
+mod buffer_compute;
 pub mod context;
 pub mod copy;
 pub mod depth_color;
@@ -58,6 +59,7 @@ mod tessellation;
 mod texture_cache_log;
 mod texture_cpu;
 mod texture_decode;
+mod texture_descriptors;
 mod texture_sign;
 mod upload;
 pub mod vertex_cache;

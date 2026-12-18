@@ -54,10 +54,10 @@ impl VulkanRenderer {
             std::mem::take(&mut self.index_list),
             std::mem::take(&mut self.index_words),
         );
-        // Prepared again from the start when the upload buffer filled midway (`reserve`):
-        // the second try begins in an empty buffer
+        // Prepared again from the start when its uploads went to the GPU midway: the next try
+        // begins in an empty buffer
         let mut result = Ok(());
-        for _ in 0..2 {
+        for _ in 0..DRAW_ATTEMPTS {
             self.preparing_draw = true;
             result = self.draw_color_with(bus, draw, &mut indices, &mut words);
             self.preparing_draw = false;
@@ -69,6 +69,17 @@ impl VulkanRenderer {
         (self.index_list, self.index_words) = (indices, words);
         result
     }
+    /// Asks for the draw to be prepared again when `submission` went to the GPU meanwhile:
+    /// its constants, vertices and export records lie in that submission's upload buffer.
+    /// A texture over a resolve's output submits to bring that output into memory.
+    fn restart_if_submitted_since(&mut self, submission: u64) -> Result<(), String> {
+        if self.submissions == submission {
+            return Ok(());
+        }
+        self.restart_draw = true;
+        Err(RESTART_DRAW.into())
+    }
+
     pub(super) fn draw_color_with(
         &mut self,
         bus: &mut dyn GpuBus,
@@ -101,7 +112,7 @@ impl VulkanRenderer {
         // A draw's uploads must land in one submission (their offsets are recorded); so must
         // the query its pass may open
         if self.slot.upload.used() > UPLOAD_BYTES / 2
-            || (self.counting_samples
+            || ((self.counting_samples || self.visibility.measuring())
                 && (self.slot.queries_ended + 1 >= SAMPLE_QUERIES
                     || self.slot.fails_ended >= SAMPLE_QUERIES))
         {
@@ -128,6 +139,7 @@ impl VulkanRenderer {
             null_pixel,
         } = self.prepare_draw_shaders(bus, draw, &mut stages, clip_disabled, alpha_to_coverage)?;
         self.synchronize_draw_exports(bus, draw, (vertex, pixel), exporting, &mut stages)?;
+        let uploads_begin = self.submissions;
         self.note_draw_shaders(bus, draw, pixel);
         stages.mark(DrawStage::BeforeIndices);
         let PreparedList {
@@ -214,6 +226,7 @@ impl VulkanRenderer {
                 lowest_index,
                 tessellated,
                 rectangles,
+                scissor,
             },
         )?;
         stages.mark(DrawStage::VertexBuffers);
@@ -221,6 +234,7 @@ impl VulkanRenderer {
         else {
             return Ok(());
         };
+        self.restart_if_submitted_since(uploads_begin)?;
         stages.mark(DrawStage::Textures);
         let (transform, viewport, vport_snap, round_mode) = Self::transform(
             bus,

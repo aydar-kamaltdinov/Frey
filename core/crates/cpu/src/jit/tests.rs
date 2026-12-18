@@ -807,6 +807,24 @@ fn the_loop_budget_includes_the_preheader() {
 }
 
 #[test]
+fn forward_branch_to_a_loop_head_cannot_reuse_a_previous_pass_label() {
+    let Some(mut pair) = Pair::new() else { return };
+    // beq head; addi r4,r4,1; head: addi r3,r3,1; bdnz head; sc
+    let program = [0x4182_0008, 0x3884_0001, 0x3863_0001, 0x4200_fffc, SC];
+    for taken in [false, true] {
+        let mut state = ThreadState {
+            pc: CODE,
+            ctr: 3,
+            ..Default::default()
+        };
+        state.set_cr_bit(2, taken);
+        for budget in [1, 3, 5, 16] {
+            compare_budget_open(&mut pair, &program, state.clone(), 42, true, budget);
+        }
+    }
+}
+
+#[test]
 fn loops_inside_one_block_match_the_interpreter() {
     // A loop whose branch back targets an instruction of its own block runs inside it
     // (`translate::loop_heads`): results, steps and the stop at the budget as the interpreter
@@ -832,7 +850,7 @@ fn loops_inside_one_block_match_the_interpreter() {
     }
 }
 
-/// A loop head keeps what is known flushed on the way in (`translate::LoopHead::flushed`): a
+/// A loop head keeps what is known flushed on the way in (`translate::LoopEntry::flushed`): a
 /// float result made before the loop and only read in it is not flushed again; a loop writing
 /// it otherwise (vor128 of denormals) breaks the assumption at its branch back and the block
 /// is translated without it. Denormal lanes scaled by 2^100 tell a flushed operand from one
@@ -1196,6 +1214,36 @@ fn cached_gprs_reload_after_interpreter_handlers_change_them() {
         state.gpr[31] = 0xFFFF_FFFF_0123_4567;
         state.gpr[3] = u64::from(DATA);
         compare(&mut pair, &program, state, 0xFA11_BACC, fast);
+    }
+}
+
+#[test]
+fn cached_gprs_match_on_direct_and_byte_reversed_stores_and_loads() {
+    let Some(mut pair) = Pair::new() else { return };
+    let program = [
+        // Fill the cache through x1 and x2, which also pass helper arguments.
+        d_form(14, 8, 4, 1),
+        d_form(14, 9, 4, 2),
+        d_form(14, 10, 4, 3),
+        d_form(14, 11, 4, 4),
+        d_form(14, 6, 4, 1),         // addi r6,r4,1
+        d_form(36, 6, 3, 0),         // stw r6,0(r3)
+        d_form(32, 7, 3, 0),         // lwz r7,0(r3)
+        d_form(14, 7, 7, 1),         // addi r7,r7,1
+        x_form(7, 0, 3, 662, false), // stwbrx r7,0,r3
+        d_form(42, 6, 3, 0),         // lha r6,0(r3) (negative after byte reversal)
+        d_form(14, 5, 6, 7),         // addi r5,r6,7
+    ];
+    for fast in [false, true] {
+        for address in [DATA, DATA + PAGE - 1] {
+            let mut state = ThreadState {
+                pc: CODE,
+                ..Default::default()
+            };
+            state.gpr[3] = u64::from(address);
+            state.gpr[4] = 0x1234_5678_89AB_CDEF;
+            compare(&mut pair, &program, state, 0xCA5E, fast);
+        }
     }
 }
 
@@ -2159,6 +2207,27 @@ fn dcbz128_matches_the_interpreter() {
         aim_registers(&mut state, &mut random);
         let seed = random.next();
         compare(&mut pair, &[word], state, seed, iteration % 4 != 0);
+    }
+}
+
+#[test]
+fn cr_field_masks_match_the_interpreter() {
+    let Some(mut pair) = Pair::new() else { return };
+    let mut random = Random(0x00C0_FFEE);
+    let mut state = random_state(&mut random);
+    state.cr = 0x1234_5678;
+    state.gpr[3] = !u64::from(state.cr);
+    // Include the interpreter's behavior for non-one-hot mfocrf masks.
+    for mask in 0..=0xFF {
+        let mtcrf = 31 << 26 | 3 << 21 | mask << 12 | 144 << 1;
+        let mfocrf = 31 << 26 | 4 << 21 | 1 << 20 | mask << 12 | 19 << 1;
+        compare(
+            &mut pair,
+            &[mtcrf, mfocrf],
+            state.clone(),
+            random.next(),
+            true,
+        );
     }
 }
 
@@ -3695,12 +3764,14 @@ fn carry_divide_and_high_multiply_agree_with_the_interpreter() {
             | ((sh >> 5) << 1)
             | rc as u32
     };
-    let rows: [(&str, u32); 10] = [
+    let rows: [(&str, u32); 12] = [
         ("addc", 10),
         ("adde", 138),
         ("subfze", 200),
         ("subfme", 232),
         ("divd", 489),
+        ("divw", 491),
+        ("divwu", 459),
         ("mulhwu", 11),
         ("mulhd", 73),
         ("mulhdu", 9),
@@ -3768,6 +3839,8 @@ fn bounds_compares_and_fnabs_agree_with_the_interpreter() {
         0x19B8_F1C2,          // vcmpbfp128.
         0xFE4F_6110,          // fnabs
         0xFC20_1110,          // fnabs f1,f2
+        0xFC60_1050,          // fneg f3,f2
+        0xFC80_1210,          // fabs f4,f2
     ];
     let decoder = crate::isa::decode::Decoder::new();
     for (word, name) in program.iter().zip([
@@ -3777,6 +3850,8 @@ fn bounds_compares_and_fnabs_agree_with_the_interpreter() {
         "vcmpbfp128.",
         "fnabs",
         "fnabs",
+        "fneg",
+        "fabs",
     ]) {
         assert_eq!(
             decoder.decode(*word).unwrap().opcode.mnemonic,
@@ -3809,6 +3884,13 @@ fn bounds_compares_and_fnabs_agree_with_the_interpreter() {
                 _ => random.next() as u32,
             }));
         }
+        // Only the sign changes, in a signaling NaN too
+        state.fpr[2] = f64::from_bits(match round % 4 {
+            0 => 0x7FF0_0000_0000_0123,
+            1 => 0xFFF0_0000_0000_0456,
+            2 => 0x8000_0000_0000_0001,
+            _ => random.next(),
+        });
         if round % 4 == 0 {
             // One vector in every register: each word within its own bounds (record: all in)
             let same = state.vr[0];
@@ -3946,13 +4028,33 @@ fn far_cry_integer_instructions_agree_with_the_interpreter() {
 }
 
 #[test]
+fn binary_vmx_rhs_preserves_nan_priority_signed_zeros_and_subnormals() {
+    let Some(mut pair) = Pair::new() else { return };
+    let decoder = crate::isa::decode::Decoder::new();
+    let mut random = Random(0xB1_128);
+    for op in ["vaddfp", "vsubfp", "vmulfp128", "vminfp", "vmaxfp"] {
+        let seed = vector_instances(&decoder, op, &mut random, 1)[0];
+        let word = vector_float_registers(seed, op, 3, 1, 2);
+        for nj in [0, 1 << 16] {
+            let mut state = random_state(&mut random);
+            state.vscr = nj;
+            state.vr[1] = vector_words([0x7fc0_1234, 0x3f80_0000, 0, 0x8000_0000]);
+            state.vr[2] = vector_words([0xff80_0001, 0x7f80_1234, 1, 0x8000_0001]);
+            compare(&mut pair, &[word], state.clone(), random.next(), true);
+            // Mixing scalar and vector FP forces software flushing.
+            compare(&mut pair, &[0xfc00_002a, word], state, random.next(), true);
+        }
+    }
+}
+
+#[test]
 fn in_block_vector_loop_preserves_proven_quiet_invariants_and_snan_priority() {
     let Some(mut pair) = Pair::new() else { return };
     let mut random = Random(0xFC3_9A11);
     let va = |xo: u32, d: u32, a: u32, b: u32| (4 << 26) | (d << 21) | (a << 16) | (b << 11) | xo;
     const VADDFP: u32 = 10;
     const VSUBFP: u32 = 74;
-    // Pre-loop float ops prove v2 and v3 flushed & SNaN-free (`LoopHead::quiet`); v5 is an
+    // Pre-loop float ops prove v2 and v3 flushed & SNaN-free (`LoopEntry::quiet`); v5 is an
     // untouched input whose SNaN priority must still be checked when v1 holds QNaN.
     let program = [
         va(VADDFP, 2, 2, 6),
@@ -4047,6 +4149,32 @@ fn direct_flag_branches_and_prequieted_loop_vrs_match_the_interpreter() {
         state.vr[5] = vector_words([0x7F80_0999, 2.0f32.to_bits(), 0x7F80_0888, 1.0f32.to_bits()]);
         compare_budget_open(&mut pair, &program, state, random.next(), true, 1_000);
     }
+}
+
+#[test]
+fn a_vr_quieted_for_one_loop_is_quieted_again_for_the_next() {
+    let Some(mut pair) = Pair::new() else { return };
+    let mut random = Random(0xFC3_2100);
+    let vaddfp = |d: u32, a: u32, b: u32| (4 << 26) | (d << 21) | (a << 16) | (b << 11) | 10;
+    // v2 is only read as float by both loops: its signaling NaN is made quiet in the host
+    // register before the first one, while the state keeps the guest's bits
+    let program = [
+        vaddfp(4, 1, 2),
+        0x3484_FFFF, // addic. r4, r4, -1
+        0x4082_FFF8, // bne -8
+        vaddfp(6, 3, 2),
+        0x34A5_FFFF, // addic. r5, r5, -1
+        0x4082_FFF8, // bne -8
+    ];
+    let mut state = random_state(&mut random);
+    state.vscr = 1 << 16;
+    state.gpr[4] = 3;
+    state.gpr[5] = 3;
+    state.vr[1] = vector_words([1.0f32.to_bits(); 4]);
+    state.vr[2] = vector_words([0x7F80_0777; 4]);
+    // The first operand's NaN is the result: the host gives the second's when it is signaling
+    state.vr[3] = vector_words([0x7FC0_0111; 4]);
+    compare_budget_open(&mut pair, &program, state, random.next(), true, 1_000);
 }
 
 #[test]
@@ -4156,15 +4284,19 @@ fn loads_deciding_a_branch_are_ordered_before_later_loads() {
     const INDEX: [u32; 3] = [0x8143_0128, 0x7F0B_5040, 0x409A_0044]; // lwz, cmpl cr6, bne cr6
     const FLAG: [u32; 3] = [0x8943_0038, 0x2B0A_0000, 0x419A_0018]; // lbz, cmpli cr6, beq cr6
     const BIT: [u32; 3] = [0x8143_0000, 0x554A_07FF, 0x4182_0010]; // lwz, rlwinm. r10, beq
+    // lwz r10, rlwinm. r11 of r10, lhz r11 (read after the test), beq
+    const REUSED: [u32; 4] = [0x8143_0000, 0x554B_07FF, 0xA163_0008, 0x4182_0010];
     const STACK: [u32; 3] = [0x8141_0008, 0x2B0A_0000, 0x419A_0018]; // lwz r10,8(r1)
     const OTHER_FIELD: [u32; 3] = [0x8143_0000, 0x2B0A_0000, 0x4182_0010]; // cr6 set, cr0 read
     let count =
         |program: &[u32], bytes| loads_with_acquire(&shifted_store_code(program, true), bytes);
     super::set_ordered_stores(true);
     let ordered = [count(&INDEX, 4), count(&FLAG, 1), count(&BIT, 4)];
+    let reused = [count(&REUSED, 4), count(&REUSED, 2)];
     let plain = [count(&STACK, 4), count(&OTHER_FIELD, 4)];
     super::set_ordered_stores(false);
     assert_eq!(ordered, [1, 1, 1]);
+    assert_eq!(reused, [1, 0], "the tested word, not what its register got later");
     assert_eq!(plain, [0, 0]);
     assert_eq!(count(&INDEX, 4), 0, "one host thread needs no order");
 }
@@ -4238,10 +4370,14 @@ fn shift_counts_and_overlapping_registers_match_the_interpreter() {
         129,
         u64::MAX,
     ] {
-        for xo in [24, 536, 27, 539, 792] {
-            // slw, srw, sld, srd, sraw
+        for xo in [24, 536, 27, 539, 792, 794] {
+            // slw, srw, sld, srd, sraw, srad
             for dest in [3, 4, 5] {
                 let mut state = random_state(&mut random);
+                // Exactly bit 63 set distinguishes a 63-bit shift from losing all bits.
+                if xo == 794 && dest == 4 {
+                    state.gpr[3] = 1 << 63;
+                }
                 state.gpr[4] = count;
                 let op = (31 << 26) | (3 << 21) | (dest << 16) | (4 << 11) | (xo << 1) | 1;
                 compare(&mut pair, &[op], state, random.next(), true);
@@ -4403,7 +4539,7 @@ fn translator_census() {
     use std::fmt::Write as _;
     // A fallback handler address no instruction makes on its own: its MOVK (bits 32-47)
     // marks a call of an interpreter handler
-    const FALLBACK: u64 = 0x7A51_0000_0000;
+    const FALLBACK: u64 = 0x7A51_0001_0000;
     const FALLBACK_MOVK: u32 = 0xF2C0_0000 | (0x7A51 << 5);
     const INSTANCES: usize = 24;
     let Some(path) = std::env::var_os("FREY_JIT_CENSUS") else {

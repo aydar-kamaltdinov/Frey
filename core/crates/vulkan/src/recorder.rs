@@ -39,6 +39,7 @@ use ash::vk;
 use crate::context::{image_barrier, layers};
 use crate::device::Device;
 use crate::present::{Pending, Presenter};
+use crate::texture_descriptors::DrawTextures;
 
 /// Room a new batch vector starts with (it grows as needed; vectors are reused)
 const BATCH_CAPACITY: usize = 256;
@@ -55,6 +56,7 @@ pub(crate) type Commands = Box<dyn FnOnce(&ash::Device, vk::CommandBuffer) + Sen
 /// what changed since the last draw
 #[derive(Clone)]
 pub(crate) struct DrawOp {
+    pub predicate: Option<(vk::Buffer, u64)>,
     /// Made, or being made on the pipeline threads: waited for here (`pipeline_pool`). A draw
     /// is never left out while its pipeline compiles: frames stay complete (a left-out draw
     /// was not issued again and left black tiles in outputs used later)
@@ -113,14 +115,6 @@ impl IndexedDraw {
             device.cmd_draw_indexed(command, self.count, 1, self.first, self.vertex_offset, 0)
         };
     }
-}
-
-/// A draw's texture set: one made and kept (`VulkanRenderer::make_set`), or its texture views
-/// and samplers pushed into the command buffer (`VK_KHR_push_descriptor`)
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DrawTextures {
-    Set(vk::DescriptorSet),
-    Push([(vk::ImageView, vk::Sampler); crate::renderer::TEXTURE_SLOTS as usize]),
 }
 
 /// Bytes of a draw's push constants
@@ -778,7 +772,7 @@ impl Side {
                     Leave::Kept | Leave::KeptByClears => {}
                 }
             }
-            Op::Draw(draw) => self.draw(&draw),
+            Op::Draw(draw) => self.draw(draw),
             Op::Submit { fence, number } => self.submit(fence, number),
             Op::Present(present) => self.blit(&present),
             Op::Window { changes, window } => self.set_window(changes, window),
@@ -807,7 +801,7 @@ impl Side {
         }
     }
 
-    fn draw(&mut self, op: &DrawOp) {
+    fn draw(&mut self, op: DrawOp) {
         use crate::pipeline_pool::PipelineRef;
         let pipeline = match &op.pipeline {
             PipelineRef::Ready(pipeline) => Ok(*pipeline),
@@ -866,47 +860,8 @@ impl Side {
             } else {
                 skipped += 1;
             }
-            if self.bound.textures != Some(op.textures) {
-                match &op.textures {
-                    DrawTextures::Set(set) => device.cmd_bind_descriptor_sets(
-                        command,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        op.layout,
-                        op.textures_index,
-                        &[*set],
-                        &[],
-                    ),
-                    DrawTextures::Push(views) => {
-                        let image_infos: [vk::DescriptorImageInfo;
-                            crate::renderer::TEXTURE_SLOTS as usize] =
-                            std::array::from_fn(|slot| {
-                                vk::DescriptorImageInfo::default()
-                                    .sampler(views[slot].1)
-                                    .image_view(views[slot].0)
-                                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                            });
-                        let writes: [vk::WriteDescriptorSet;
-                            crate::renderer::TEXTURE_SLOTS as usize] =
-                            std::array::from_fn(|slot| {
-                                vk::WriteDescriptorSet::default()
-                                    .dst_binding(crate::shader::BINDING_FIRST_TEXTURE + slot as u32)
-                                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                                    .image_info(std::slice::from_ref(&image_infos[slot]))
-                            });
-                        let push = self
-                            .device
-                            .push_descriptor
-                            .as_ref()
-                            .expect("push textures with push descriptors on");
-                        push.cmd_push_descriptor_set(
-                            command,
-                            vk::PipelineBindPoint::GRAPHICS,
-                            op.layout,
-                            op.textures_index,
-                            &writes,
-                        );
-                    }
-                }
+            if self.bound.textures.as_ref() != Some(&op.textures) {
+                op.textures.bind(&self.device, command, op.layout, op.textures_index);
                 self.bound.textures = Some(op.textures);
             } else {
                 skipped += 1;
@@ -1019,7 +974,20 @@ impl Side {
                         &capture.counter_offset,
                     );
                 }
-                _ => op.indices.emit(device, command),
+                _ => {
+                    if let (Some((buffer, offset)), Some(ext)) =
+                        (op.predicate, &self.device.conditional_rendering)
+                    {
+                        let info = vk::ConditionalRenderingBeginInfoEXT::default()
+                            .buffer(buffer)
+                            .offset(offset);
+                        (ext.fp().cmd_begin_conditional_rendering_ext)(command, &info);
+                        op.indices.emit(device, command);
+                        (ext.fp().cmd_end_conditional_rendering_ext)(command);
+                    } else {
+                        op.indices.emit(device, command);
+                    }
+                }
             }
         }
         self.bound.after_draw(op.has_colour);

@@ -79,6 +79,11 @@ pub fn fneg_d(d: Reg, n: Reg) -> u32 {
     0x1E61_4000 | (n << 5) | d
 }
 
+/// FABS Dd, Dn (the sign bit alone: a NaN keeps its payload)
+pub fn fabs_d(d: Reg, n: Reg) -> u32 {
+    0x1E60_C000 | (n << 5) | d
+}
+
 /// CLZ Xd, Xn
 pub fn clz_x(d: Reg, n: Reg) -> u32 {
     0xDAC0_1000 | (n << 5) | d
@@ -87,6 +92,16 @@ pub fn clz_x(d: Reg, n: Reg) -> u32 {
 /// FCMP Dn, Dm
 pub fn fcmp(n: Reg, m: Reg) -> u32 {
     0x1E60_2000 | (m << 16) | (n << 5)
+}
+
+/// FCMP Dn, #0.0
+pub fn fcmp_zero(n: Reg) -> u32 {
+    0x1E60_2008 | (n << 5)
+}
+
+/// FCSEL Dd, Dn, Dm, cond: the bits of Dn if `condition` holds, else of Dm
+pub fn fcsel_d(d: Reg, n: Reg, m: Reg, condition: u32) -> u32 {
+    0x1E60_0C00 | (m << 16) | (condition << 12) | (n << 5) | d
 }
 
 /// SCVTF Dd, Xn
@@ -251,6 +266,12 @@ pub fn cmn_imm(wide: bool, n: Reg, imm: u32) -> u32 {
     sf(wide) | 0x3100_001F | (imm << 10) | (n << 5)
 }
 
+/// CCMN Rn, #imm5, #0, cond. Clear NZCV when the condition is false.
+pub fn ccmn_imm(wide: bool, n: Reg, imm: u32, condition: u32) -> u32 {
+    debug_assert!(imm < 32 && condition < 16);
+    sf(wide) | 0x3A40_0800 | (imm << 16) | (condition << 12) | (n << 5)
+}
+
 /// ADD / SUB Rd, Rn, Rm, LSL #shift.
 pub fn add_reg(wide: bool, d: Reg, n: Reg, m: Reg, shift: u32) -> u32 {
     sf(wide) | 0x0B00_0000 | (m << 16) | (shift << 10) | (n << 5) | d
@@ -403,6 +424,9 @@ pub fn movz(wide: bool, d: Reg, imm: u32, hw: u32) -> u32 {
 }
 pub fn movk(wide: bool, d: Reg, imm: u32, hw: u32) -> u32 {
     sf(wide) | 0x7280_0000 | (hw << 21) | ((imm & 0xffff) << 5) | d
+}
+pub fn movn(wide: bool, d: Reg, imm: u32, hw: u32) -> u32 {
+    sf(wide) | 0x1280_0000 | (hw << 21) | ((imm & 0xffff) << 5) | d
 }
 
 /// Bitfield moves (UBFM / SBFM / BFM).
@@ -927,14 +951,6 @@ fn compare_zero(t: Reg, wide: bool, nonzero: bool, offset: i32) -> u32 {
     sf(wide) | 0x3400_0000 | ((nonzero as u32) << 24) | (((offset as u32) & 0x7ffff) << 5) | t
 }
 
-/// A branch site waiting for its label's position.
-#[derive(Clone, Copy)]
-enum Site {
-    B(usize),
-    Cond(usize, u32),
-    CompareZero(usize, Reg, bool, bool),
-}
-
 /// A label branch's kind (`Assembler::finish_with_branches`)
 #[derive(Clone, Copy, Debug)]
 pub enum Branch {
@@ -972,7 +988,8 @@ pub struct Assembler {
     pub code: Vec<u32>,
     /// Where each label was bound (instruction index)
     labels: Vec<Option<usize>>,
-    sites: Vec<(Label, Site)>,
+    /// (instruction, label index, kind). Finishing replaces label indices with positions.
+    sites: Vec<(usize, usize, Branch)>,
     /// Store-to-load forwarding (`forward_state`): the base registers of the guest state,
     /// guest memory, and optional JIT context, and which host registers hold which state bytes
     state: Option<(Reg, Reg, Option<Reg>)>,
@@ -1071,7 +1088,8 @@ fn written_register_file(word: u32) -> Written {
         || word & 0x7E00_0000 == 0x3400_0000
         || word & 0xFFFF_FC1F == 0xD61F_0000
         || matches!(word, RET | NOP | DMB_ISH | DMB_ISHST | DMB_ISHLD)
-        || word & 0xFFE0_FC1F == fcmp(0, 0);
+        || word & 0xFFE0_FC1F == fcmp(0, 0)
+        || word & 0xFFFF_FC1F == fcmp_zero(0);
     if no_register {
         return Written::Nothing;
     }
@@ -1104,6 +1122,16 @@ fn written_register_file(word: u32) -> Written {
 }
 
 impl Assembler {
+    /// Discard a loop analysis or repair pass, retaining only allocation capacity.
+    pub(super) fn restart(&mut self) {
+        self.code.clear();
+        self.labels.clear();
+        self.sites.clear();
+        self.known.clear();
+        self.state = None;
+        self.forwarded = 0;
+    }
+
     /// The guest state access `word` is, if it is a plain one of 1, 4, 8 or 16 bytes from `state`
     fn state_access(word: u32, state: Reg) -> Option<StateAccess> {
         let (size, vector, opc, base, register, offset) = unsigned_offset_access(word)?;
@@ -1348,75 +1376,164 @@ impl Assembler {
         self.labels[label.0] = Some(self.code.len());
     }
 
-    pub fn b_to(&mut self, label: Label) {
-        self.sites.push((label, Site::B(self.code.len())));
+    /// Return point immediately after a branch to out-of-line repair code.
+    /// The branch preserves the current facts. Only the registers written by
+    /// the repair can differ on return, so no snapshot or copy is needed.
+    pub(super) fn repair_join(&mut self, changed: &[(bool, Reg)]) -> Label {
+        self.known
+            .retain(|k| !changed.contains(&(k.vector, k.register)));
+        let label = Label(self.labels.len());
+        self.labels.push(Some(self.code.len()));
+        label
+    }
+
+    fn branch_to(&mut self, label: Label, branch: Branch) {
+        self.sites.push((self.code.len(), label.0, branch));
         self.code.push(0);
     }
 
+    pub fn b_to(&mut self, label: Label) {
+        self.branch_to(label, Branch::Always);
+    }
+
     pub fn b_cond_to(&mut self, condition: u32, label: Label) {
-        self.sites
-            .push((label, Site::Cond(self.code.len(), condition)));
-        self.code.push(0);
+        self.branch_to(label, Branch::Condition(condition));
     }
 
     /// CBZ / CBNZ (`nonzero`) of Wt (`wide` false) or Xt.
     pub fn compare_zero_to(&mut self, t: Reg, wide: bool, nonzero: bool, label: Label) {
-        self.sites
-            .push((label, Site::CompareZero(self.code.len(), t, wide, nonzero)));
-        self.code.push(0);
+        self.branch_to(label, Branch::CompareZero(t, wide, nonzero));
     }
 
-    /// Loads a constant into Wd / Xd with MOVZ and the MOVKs it needs.
+    /// Loads a constant into Wd / Xd in as few instructions as it takes: one ORR for a bitmask
+    /// immediate, else MOVZ or MOVN and a MOVK for every 16-bit part they leave wrong.
     pub fn load_constant(&mut self, wide: bool, d: Reg, value: u64) {
-        let parts = if wide { 4 } else { 2 };
-        self.emit(movz(wide, d, value as u32, 0));
-        for hw in 1..parts {
-            let part = (value >> (16 * hw)) as u32 & 0xffff;
-            if part != 0 {
-                self.emit(movk(wide, d, part, hw));
+        debug_assert_ne!(d, ZR, "31 is SP in ORR with an immediate");
+        // A W write clears the upper half of X. This also makes MOVN W and repeated
+        // 32-bit bitmasks available for zero-extended guest constants.
+        let wide = wide && value > u32::MAX as u64;
+        if value <= u16::MAX as u64 {
+            return self.emit(movz(false, d, value as u32, 0));
+        }
+        if value >= u64::MAX - u16::MAX as u64 {
+            return self.emit(movn(wide, d, !value as u32, 0));
+        }
+        let parts: [u32; 4] = std::array::from_fn(|hw| (value >> (16 * hw)) as u32 & 0xffff);
+        let parts = &parts[..if wide { 4 } else { 2 }];
+        let count = |wanted: u32| parts.iter().filter(|&&part| part == wanted).count();
+
+        // MOVZ fills the parts it does not set with zeros, MOVN with ones
+        let zeros = count(0);
+        let ones = count(0xffff);
+        let inverted = ones > zeros;
+        let filler = if inverted { 0xffff } else { 0 };
+        let needed = parts.len() - zeros.max(ones);
+        if needed > 1 {
+            if let Some(single) = logic_imm(wide, Logic::Orr, d, ZR, value) {
+                self.emit(single);
+                return;
             }
+        }
+
+        let mut set = (0..parts.len()).filter(|&hw| parts[hw] != filler);
+        let first = set.next().unwrap_or(0);
+        self.emit(if inverted {
+            movn(wide, d, !parts[first], first as u32)
+        } else {
+            movz(wide, d, parts[first], first as u32)
+        });
+        for hw in set {
+            self.emit(movk(wide, d, parts[hw], hw as u32));
         }
     }
 
     /// The code with every branch resolved, and those branches: (instruction, target, kind),
     /// for moving parts of the code apart (`Jit` installs a block's slow paths elsewhere)
-    pub fn finish_with_branches(self) -> (Vec<u32>, Vec<(usize, usize, Branch)>) {
-        let branches = self
-            .sites
-            .iter()
-            .map(|&(label, site)| {
-                let target = self.labels[label.0].expect("branch to an unbound label");
-                match site {
-                    Site::B(at) => (at, target, Branch::Always),
-                    Site::Cond(at, condition) => (at, target, Branch::Condition(condition)),
-                    Site::CompareZero(at, t, wide, nonzero) => {
-                        (at, target, Branch::CompareZero(t, wide, nonzero))
-                    }
-                }
-            })
-            .collect();
-        (self.finish(), branches)
+    pub fn finish_with_branches(mut self) -> (Vec<u32>, Vec<(usize, usize, Branch)>) {
+        for (at, target, branch) in &mut self.sites {
+            *target = self.labels[*target].expect("branch to an unbound label");
+            let offset = *target as i32 - *at as i32;
+            self.code[*at] = match *branch {
+                Branch::Always => b(offset),
+                Branch::Condition(condition) => b_cond(condition, offset),
+                Branch::CompareZero(t, wide, nonzero) => compare_zero(t, wide, nonzero, offset),
+            };
+        }
+        (self.code, self.sites)
     }
 
     /// The code with every branch resolved.
-    pub fn finish(mut self) -> Vec<u32> {
-        for (label, site) in std::mem::take(&mut self.sites) {
-            let target = self.labels[label.0].expect("branch to an unbound label") as i32;
-            match site {
-                Site::B(at) => self.code[at] = b(target - at as i32),
-                Site::Cond(at, condition) => self.code[at] = b_cond(condition, target - at as i32),
-                Site::CompareZero(at, t, wide, nonzero) => {
-                    self.code[at] = compare_zero(t, wide, nonzero, target - at as i32)
-                }
-            }
-        }
-        self.code
+    pub fn finish(self) -> Vec<u32> {
+        self.finish_with_branches().0
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restarting_a_pass_discards_branches_and_forwarding_facts() {
+        let mut asm = Assembler::default();
+        let load = ldr_x(2, 19, 0);
+        asm.forward_state(19, 26, None);
+        asm.emit(load);
+        asm.emit(load);
+        assert_eq!(asm.forwarded, 1);
+        let abandoned = asm.label();
+        asm.b_to(abandoned);
+        let capacity = asm.code.capacity();
+
+        asm.restart();
+        assert_eq!(asm.code.capacity(), capacity);
+        assert_eq!(asm.forwarded, 0);
+        assert!(asm.labels.is_empty() && asm.known.is_empty());
+        asm.emit(load);
+        asm.emit(load);
+        assert_eq!(asm.finish(), [load, load]);
+    }
+
+    #[test]
+    fn relocation_targets_are_positions_even_for_shared_and_backward_labels() {
+        let mut asm = Assembler::default();
+        let end = asm.label();
+        let start = asm.label();
+        asm.bind(start);
+        asm.b_cond_to(cond::EQ, end);
+        asm.compare_zero_to(3, true, true, end);
+        asm.b_to(start);
+        asm.bind(end);
+        let (words, branches) = asm.finish_with_branches();
+        assert_eq!(
+            words,
+            [b_cond(cond::EQ, 3), compare_zero(3, true, true, 2), b(-2)]
+        );
+        assert_eq!(branches.len(), 3);
+        for ((at, target, branch), expected) in branches.into_iter().zip([3, 3, 0]) {
+            assert_eq!(target, expected);
+            assert_eq!(branch.encode(target as i64 - at as i64), Some(words[at]));
+        }
+    }
+
+    #[test]
+    fn repair_join_forgets_only_the_clobbered_register_file() {
+        let mut asm = Assembler::default();
+        asm.forward_state(19, 26, None);
+        let repair = asm.label();
+        let scalar = ldr_x(2, 19, 0);
+        let vector = ldr_q(2, 19, 16);
+        asm.emit(scalar);
+        asm.emit(vector);
+        asm.b_cond_to(cond::VS, repair);
+        let join = asm.repair_join(&[(true, 2)]);
+        asm.emit(scalar);
+        asm.emit(vector);
+        assert_eq!(asm.forwarded, 1);
+        assert_eq!(asm.code, [scalar, vector, 0, vector]);
+        asm.bind(repair);
+        asm.b_to(join);
+        assert_eq!(asm.finish()[4], b(-1));
+    }
 
     #[test]
     fn state_copy_stores_preserve_the_source_for_later_loads() {
@@ -1535,6 +1652,11 @@ mod system_assembler {
         let cases: Vec<(u32, &str)> = vec![
             (ldr_w(9, 19, 0x24), "ldr w9, [x19, #0x24]"),
             (ldr_x_literal(16, 8), "ldr x16, #8"),
+            (movn(true, 9, 0x1234, 1), "movn x9, #0x1234, lsl #16"),
+            (movn(false, 9, 0, 0), "movn w9, #0"),
+            (fabs_d(3, 17), "fabs d3, d17"),
+            (fcmp_zero(17), "fcmp d17, #0.0"),
+            (fcsel_d(3, 17, 30, cond::GE), "fcsel d3, d17, d30, ge"),
             (clear_low_bits(24, 24, 4), "and w24, w24, #0xfffffff0"),
             (clear_low_bits(3, 9, 12), "and w3, w9, #0xfffff000"),
             (load_store_offset(2, true, 3, 4, 6), "ldrh w3, [x4, #6]"),
@@ -1610,6 +1732,8 @@ mod system_assembler {
             (rev(4, 13, 12), "rev w13, w12"),
             (rev(8, 13, 12), "rev x13, x12"),
             (eor_one(10, 10), "eor w10, w10, #1"),
+            (ccmn_imm(false, 3, 1, cond::EQ), "ccmn w3, #1, #0, eq"),
+            (ccmn_imm(true, 12, 31, cond::NE), "ccmn x12, #31, #0, ne"),
             (cset(11, cond::LT), "cset w11, lt"),
             (cset(11, cond::HI), "cset w11, hi"),
             (csel(false, 12, 12, 13, cond::NE), "csel w12, w12, w13, ne"),
@@ -1814,6 +1938,71 @@ mod bitmask_tests {
         } else {
             value & 0xFFFF_FFFF
         }
+    }
+
+    /// The register after MOVZ, MOVN, MOVK or ORR (immediate) `word`, which found `value` in it
+    fn after_move(value: u64, word: u32) -> u64 {
+        let wide = word >> 31 != 0;
+        const ORR_IMMEDIATE: u32 = 0b01_100100;
+        const MOVN: u32 = 0b00_100101;
+        const MOVZ: u32 = 0b10_100101;
+        const MOVK: u32 = 0b11_100101;
+        let shift = 16 * ((word >> 21) & 3);
+        let part = u64::from((word >> 5) & 0xffff) << shift;
+        let result = match (word >> 23) & 0xff {
+            ORR_IMMEDIATE => decode((word >> 22) & 1, (word >> 16) & 63, (word >> 10) & 63, wide),
+            MOVN => !part,
+            MOVZ => part,
+            MOVK => value & !(0xffff << shift) | part,
+            _ => panic!("{word:08x} is no move of a constant"),
+        };
+        if wide {
+            result
+        } else {
+            result & 0xFFFF_FFFF
+        }
+    }
+
+    fn constant_code(value: u64, wide: bool) -> Vec<u32> {
+        let mut asm = Assembler::default();
+        asm.load_constant(wide, 9, value);
+        asm.code
+    }
+
+    fn assert_loads(value: u64, wide: bool) {
+        let width_mask = if wide { u64::MAX } else { 0xFFFF_FFFF };
+        let loaded = constant_code(value, wide).into_iter().fold(0, after_move);
+        assert_eq!(loaded & width_mask, value & width_mask, "{value:#x}");
+    }
+
+    #[test]
+    fn every_mix_of_constant_parts_loads_whole() {
+        const PARTS: [u64; 7] = [0, 1, 0x7fff, 0x8000, 0xfffe, 0xffff, 0x00ff];
+        for high in PARTS.iter().flat_map(|a| PARTS.map(|b| a << 48 | b << 32)) {
+            for low in PARTS.iter().flat_map(|a| PARTS.map(|b| a << 16 | b)) {
+                assert_loads(high | low, true);
+                assert_loads(high | low, false);
+            }
+        }
+    }
+
+    #[test]
+    fn common_constants_take_few_instructions() {
+        let minus_one = u64::MAX;
+        let high_half = -0x8000_0000i64 as u64;
+        let sign_bit = 1 << 63;
+        let word_mask = 0xFFFF_FFFF;
+        for value in [0, minus_one, high_half, sign_bit, word_mask] {
+            assert_eq!(constant_code(value, true).len(), 1, "{value:#x}");
+        }
+        for value in [0xFFFF_1234, 0x1234_FFFF, 0x00FF_00FF, 0x5555_5555] {
+            assert_loads(value, true);
+            assert_eq!(constant_code(value, true).len(), 1, "{value:#x}");
+        }
+        let guest_address = 0x8234_5678;
+        assert_eq!(constant_code(guest_address, false).len(), 2);
+        let host_address = 0x7A51_1234_5678;
+        assert_eq!(constant_code(host_address, true).len(), 3);
     }
 
     #[test]

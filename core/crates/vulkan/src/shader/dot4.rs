@@ -126,7 +126,11 @@ fn independent_pair_rows(pairs: &[(Option<bool>, Alu)], ignore_predicate: bool) 
 impl Builder {
     fn precise_binary(&mut self, opcode: u16, ty: Id, left: Id, right: Id) -> Id {
         let result = self.compute(opcode, ty, &[left, right]);
-        self.no_contraction.insert(result);
+        let index = result as usize;
+        if index >= self.no_contraction.len() {
+            self.no_contraction.resize(index + 1, false);
+        }
+        self.no_contraction[index] = true;
         result
     }
 
@@ -432,6 +436,7 @@ mod tests {
             }
             insts = &insts[size..];
         }
+        assert!(!decorated.is_empty(), "expected precise DOT4 arithmetic");
         assert!(
             clamps >= 1,
             "expected NClamp on clamped DOT4 lane, got {clamps}"

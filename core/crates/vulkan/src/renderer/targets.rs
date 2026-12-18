@@ -11,6 +11,10 @@ impl VulkanRenderer {
     /// before the first write shows as noise (Fable II's title, a band right of centre, only on
     /// the phone)
     pub(super) fn clear_new_image(&mut self, image: vk::Image) {
+        self.clear_color_image(image, vk::ImageLayout::UNDEFINED);
+    }
+
+    pub(super) fn clear_color_image(&mut self, image: vk::Image, layout: vk::ImageLayout) {
         self.end_pass(PassEnd::NewImageCleared);
         // Debugging (env FREY_NEW_IMAGE_VALUE=<float>): new images cleared to that value instead
         // of zero, to show regions a frame reads without writing them (stale in a long run)
@@ -30,7 +34,7 @@ impl VulkanRenderer {
                 command,
                 image,
                 vk::ImageAspectFlags::COLOR,
-                vk::ImageLayout::UNDEFINED,
+                layout,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             );
             // SAFETY: the image is in TRANSFER_DST layout

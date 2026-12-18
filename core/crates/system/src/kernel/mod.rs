@@ -6,6 +6,7 @@
 
 use frey_gpu::fast_hash::FastMap as HashMap;
 
+pub mod achievements;
 pub mod audio;
 pub mod content;
 pub mod disc_language;
@@ -84,6 +85,7 @@ pub struct Kernel {
     /// storage when first asked for)
     pub profile_settings:
         HashMap<(u64, u32), std::collections::BTreeMap<u32, user_storage::SettingValue>>,
+    pub achievements: achievements::Achievements,
     pub notifications: notifications::Notifications,
     pub files: files::FileSystem,
     pub modules: modules::Modules,

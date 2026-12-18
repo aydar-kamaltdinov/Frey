@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! XDBF: the title resource database inside an executable (title name, icon, achievements).
-//! The library only needs the title name (string 0x8000) and the title image (image 0x8000).
+//! The library needs the title name (string 0x8000) and the title image (image 0x8000), a
+//! running title its achievements.
 
 pub mod constants;
 
@@ -16,6 +17,19 @@ struct EntryRef {
     id: u64,
     offset: u32,
     size: u32,
+}
+
+/// An achievement a title defines, its texts in one language
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Achievement {
+    pub id: u32,
+    pub label: String,
+    pub description: String,
+    /// Shown in place of the description until it is earned
+    pub unachieved: String,
+    pub image_id: u32,
+    pub gamerscore: u32,
+    pub flags: u32,
 }
 
 pub struct Xdbf<'a> {
@@ -110,6 +124,43 @@ impl<'a> Xdbf<'a> {
         Ok(None)
     }
 
+    /// String `id` in `language`, else in the default language, else in English
+    fn text(&self, language: u64, id: u16) -> Result<String> {
+        let default = self.default_language()?.unwrap_or(LANGUAGE_ENGLISH);
+        for language in [language, default, LANGUAGE_ENGLISH] {
+            if let Some(text) = self.string(language, id)? {
+                return Ok(text);
+            }
+        }
+        Ok(String::new())
+    }
+
+    /// The achievements the title defines (none without the entry), texts in `language`
+    pub fn achievements(&self, language: u32) -> Result<Vec<Achievement>> {
+        let Some(entry) = self.entry(NAMESPACE_METADATA, XACH_ID)? else {
+            return Ok(Vec::new());
+        };
+        let entry = Bytes::new(entry);
+        if entry.slice(0, 4)? != XACH_MAGIC {
+            return Err(Error::malformed("XACH entry without its magic"));
+        }
+        let language = u64::from(language);
+        (0..entry.u16_be(XACH_COUNT)? as usize)
+            .map(|index| {
+                let record = entry.sub(XACH_ENTRIES + index * XACH_ENTRY_SIZE, XACH_ENTRY_SIZE)?;
+                Ok(Achievement {
+                    id: record.u16_be(0)?.into(),
+                    label: self.text(language, record.u16_be(XACH_LABEL)?)?,
+                    description: self.text(language, record.u16_be(XACH_DESCRIPTION)?)?,
+                    unachieved: self.text(language, record.u16_be(XACH_UNACHIEVED)?)?,
+                    image_id: record.u32_be(XACH_IMAGE)?,
+                    gamerscore: record.u16_be(XACH_GAMERSCORE)?.into(),
+                    flags: record.u32_be(XACH_FLAGS)?,
+                })
+            })
+            .collect()
+    }
+
     /// The languages the title has string tables for (their ids, XC_LANGUAGE numbering), in
     /// id order: the languages its dashboard texts (name, achievements) come in
     pub fn languages(&self) -> Vec<u32> {
@@ -197,5 +248,77 @@ mod tests {
         let mut raw = database();
         raw[ENTRY_COUNT..ENTRY_COUNT + 4].copy_from_slice(&5u32.to_be_bytes());
         assert!(Xdbf::parse(&raw).is_err());
+    }
+
+    /// A database of entries, as `database` lays them out
+    fn pack(entries: &[(u16, u64, Vec<u8>)]) -> Vec<u8> {
+        let count = entries.len() as u32;
+        let mut out = MAGIC.to_vec();
+        for word in [0, count, count, 0, 0] {
+            out.extend_from_slice(&u32::to_be_bytes(word));
+        }
+        let mut offset = 0;
+        for (namespace, id, data) in entries {
+            out.extend_from_slice(&namespace.to_be_bytes());
+            out.extend_from_slice(&id.to_be_bytes());
+            out.extend_from_slice(&u32::to_be_bytes(offset));
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            offset += data.len() as u32;
+        }
+        for (_, _, data) in entries {
+            out.extend_from_slice(data);
+        }
+        out
+    }
+
+    fn strings(texts: &[(u16, &str)]) -> Vec<u8> {
+        let mut out = XSTR_MAGIC.to_vec();
+        out.extend_from_slice(&[0; 8]);
+        out.extend_from_slice(&(texts.len() as u16).to_be_bytes());
+        for (id, text) in texts {
+            out.extend_from_slice(&id.to_be_bytes());
+            out.extend_from_slice(&(text.len() as u16).to_be_bytes());
+            out.extend_from_slice(text.as_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn achievements_come_in_the_language_asked_for_or_in_english() {
+        const GERMAN: u64 = 3;
+        let mut list = XACH_MAGIC.to_vec();
+        list.extend_from_slice(&[0; 8]);
+        list.extend_from_slice(&1u16.to_be_bytes());
+        for half in [59u16, 1, 2, 3] {
+            list.extend_from_slice(&half.to_be_bytes());
+        }
+        list.extend_from_slice(&7u32.to_be_bytes());
+        list.extend_from_slice(&5u16.to_be_bytes());
+        list.extend_from_slice(&0u16.to_be_bytes());
+        list.extend_from_slice(&0x0Cu32.to_be_bytes());
+        list.extend_from_slice(&[0; 16]);
+        let raw = pack(&[
+            (NAMESPACE_METADATA, XACH_ID, list),
+            (
+                NAMESPACE_STRING_TABLE,
+                LANGUAGE_ENGLISH,
+                strings(&[(1, "First"), (2, "Done"), (3, "Do it")]),
+            ),
+            (NAMESPACE_STRING_TABLE, GERMAN, strings(&[(1, "Erster")])),
+        ]);
+        let found = Xdbf::parse(&raw).unwrap().achievements(3).unwrap();
+        assert_eq!(
+            found,
+            [Achievement {
+                id: 59,
+                label: "Erster".into(),
+                description: "Done".into(),
+                unachieved: "Do it".into(),
+                image_id: 7,
+                gamerscore: 5,
+                flags: 0x0C,
+            }]
+        );
+        assert!(Xdbf::parse(&database()).unwrap().achievements(1).unwrap().is_empty());
     }
 }

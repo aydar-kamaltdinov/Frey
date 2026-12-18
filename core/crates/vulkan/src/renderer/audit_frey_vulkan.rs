@@ -18,11 +18,38 @@ impl GpuBus for Bus {
 
 #[test]
 #[ignore = "requires an available headless Vulkan device"]
+fn fixed_cube_from_guest_memory_keeps_its_texel_format() {
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    let mut bus = Bus {
+        registers: Default::default(),
+    };
+    let words = [
+        FETCH_TYPE_TEXTURE | (4 << 22) | (1 << 31),
+        0x200000 | FORMAT_16,
+        127 | (127 << 13),
+        0,
+        0,
+        TEXTURE_DIMENSION_CUBE << 9,
+    ];
+    for (index, word) in words.into_iter().enumerate() {
+        bus.registers.set(reg::FETCH_CONSTANTS + index as u32, word);
+    }
+    let view = renderer.texture(&mut bus, 0).unwrap();
+    let texture = renderer.textures.values().next().unwrap();
+    assert_eq!(texture.image.format, vk::Format::R16_UNORM);
+    assert_eq!(texture.bytes, 6 * 128 * 128 * 2);
+    assert_eq!(renderer.texture(&mut bus, 0).unwrap(), view);
+    renderer.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
 fn resolved_cube_replaces_an_image_when_its_face_size_changes() {
     const BASE: u32 = 0x200_000;
     let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
-    let add_faces = |renderer: &mut VulkanRenderer, size| {
-        let stride = tiling::tiled_size_32(size, size).next_multiple_of(CUBE_FACE_ALIGNMENT);
+    let add_faces = |renderer: &mut VulkanRenderer, size: u32, format| {
+        let bytes = texel_bytes(format);
+        let stride = (size * size * bytes).next_multiple_of(CUBE_FACE_ALIGNMENT);
         for face in 0..crate::context::CUBE_FACES {
             let base = BASE + face * stride;
             let image = renderer
@@ -30,7 +57,7 @@ fn resolved_cube_replaces_an_image_when_its_face_size_changes() {
                 .image(
                     size,
                     size,
-                    vk::Format::R8G8B8A8_UNORM,
+                    format,
                     vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
                     vk::ImageAspectFlags::COLOR,
                 )
@@ -45,7 +72,7 @@ fn resolved_cube_replaces_an_image_when_its_face_size_changes() {
                     base,
                     pitch: size,
                     height: size,
-                    texel_bytes: 4,
+                    texel_bytes: bytes,
                 },
             );
             if let Some(old) = renderer.resolved.insert(base, source) {
@@ -54,7 +81,7 @@ fn resolved_cube_replaces_an_image_when_its_face_size_changes() {
         }
     };
 
-    add_faces(&mut renderer, 16);
+    add_faces(&mut renderer, 16, vk::Format::R8G8B8A8_UNORM);
     let old_view = renderer.resolved_cube(BASE, 16).unwrap().unwrap();
     let old_image = renderer.resolved_cubes[&BASE].image.image;
     let old_faces = renderer.resolved_cubes[&BASE].faces;
@@ -62,7 +89,7 @@ fn resolved_cube_replaces_an_image_when_its_face_size_changes() {
 
     // Shrink first so a regression cannot submit a render area bigger than the
     // cached attachment. The old cube's first copy may still be in flight.
-    add_faces(&mut renderer, 8);
+    add_faces(&mut renderer, 8, vk::Format::R8G8B8A8_UNORM);
     let resized_view = renderer.resolved_cube(BASE, 8).unwrap().unwrap();
     assert_eq!(renderer.resolved_cubes[&BASE].image.width, 8);
     assert_ne!(resized_view, old_view);
@@ -91,12 +118,22 @@ fn resolved_cube_replaces_an_image_when_its_face_size_changes() {
     assert_eq!(renderer.resolved_cube(BASE, 8).unwrap(), Some(resized_view));
     assert_eq!(renderer.passes_begun[1], copies + 1);
 
-    add_faces(&mut renderer, 32);
+    add_faces(&mut renderer, 32, vk::Format::R8G8B8A8_UNORM);
     assert_ne!(
         renderer.resolved_cube(BASE, 32).unwrap(),
         Some(resized_view)
     );
     assert_eq!(renderer.resolved_cubes[&BASE].image.width, 32);
+    // Same size, new format. At 128x128 the six R16 faces are 32 KiB apart.
+    add_faces(&mut renderer, 128, vk::Format::R8G8B8A8_UNORM);
+    let rgba = renderer.resolved_cube(BASE, 128).unwrap().unwrap();
+    add_faces(&mut renderer, 128, vk::Format::R16_UNORM);
+    let fixed = renderer.resolved_cube(BASE, 128).unwrap().unwrap();
+    assert_ne!(rgba, fixed);
+    assert_eq!(renderer.resolved_cubes[&BASE].image.format, vk::Format::R16_UNORM);
+    let copies = renderer.passes_begun[1];
+    assert_eq!(renderer.resolved_cube(BASE, 128).unwrap(), Some(fixed));
+    assert_eq!(renderer.passes_begun[1], copies);
     renderer.finish().unwrap();
 }
 
@@ -1278,6 +1315,76 @@ fn restore_float10_changes_the_draw_texture_stamp_and_view() {
 
 #[test]
 #[ignore = "requires an available headless Vulkan device"]
+fn memory_texture_memo_survives_unrelated_upload_but_not_guest_write() {
+    const BASE: u32 = 0x200_000;
+    const REWRITTEN: usize = 2;
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    let mut bus = frey_gpu::replay::ReplayBus::default();
+    let words = |address| [
+        FETCH_TYPE_TEXTURE | (1 << 22),
+        address | FORMAT_8_8_8_8,
+        31 | (31 << 13),
+        (1 << 3 | 2 << 6 | 3 << 9) << 1,
+        0,
+        TEXTURE_DIMENSION_2D << 9,
+    ];
+    let first = renderer.texture_words(&mut bus, words(BASE)).unwrap();
+    renderer.texture_words(&mut bus, words(BASE + 0x10000)).unwrap();
+    let again = renderer.texture_words(&mut bus, words(BASE)).unwrap();
+    assert_eq!(again.handle, first.handle);
+    assert_eq!(renderer.texture_memo_hits, 1);
+
+    // Retirement of unrelated images invalidates descriptor sets, but this
+    // texture's own image remains live until it is removed from the cache.
+    renderer.view_generation += 1;
+    renderer.texture_words(&mut bus, words(BASE)).unwrap();
+    assert_eq!(renderer.texture_memo_hits, 2);
+    renderer.texture_generation += 1;
+    renderer.texture_words(&mut bus, words(BASE)).unwrap();
+    assert_eq!(renderer.texture_memo_hits, 2);
+
+    bus.write_physical(BASE, 0x1122_3344);
+    renderer.texture_words(&mut bus, words(BASE)).unwrap();
+    assert_eq!(renderer.texture_memo_hits, 2);
+    assert_eq!(renderer.upload_reasons[REWRITTEN], 1);
+    renderer.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn memory_texture_memo_survives_only_nonoverlapping_resolves() {
+    const BASE: u32 = 0x200_000;
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    let mut bus = frey_gpu::replay::ReplayBus::default();
+    let words = [
+        FETCH_TYPE_TEXTURE | (1 << 22),
+        BASE | FORMAT_8_8_8_8,
+        31 | (31 << 13),
+        (1 << 3 | 2 << 6 | 3 << 9) << 1,
+        0,
+        TEXTURE_DIMENSION_2D << 9,
+    ];
+    let resolve = |renderer: &mut VulkanRenderer, address| {
+        renderer
+            .ensure_resolve_output(address, 32, 32, vk::Format::R8G8B8A8_UNORM, 4, false, false)
+            .unwrap();
+    };
+    let memory = renderer.texture_words(&mut bus, words).unwrap();
+    resolve(&mut renderer, BASE + 0x10000);
+    let again = renderer.texture_words(&mut bus, words).unwrap();
+    assert_eq!(again.handle, memory.handle);
+    assert_eq!(renderer.texture_memo_hits, 1);
+
+    resolve(&mut renderer, BASE);
+    let output = renderer.texture_words(&mut bus, words).unwrap();
+    assert_ne!(output.handle, memory.handle);
+    assert_eq!(output.handle, renderer.resolved[&BASE].image.view);
+    assert_eq!(renderer.texture_memo_hits, 1);
+    renderer.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
 fn stacked_resolve_texture_does_not_reuse_a_flat_memoized_view() {
     const BASE: u32 = 0x200_000;
     let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
@@ -1377,4 +1484,95 @@ fn audit_frey_large_volume_returns_error_without_integer_overflow() {
         matches!(result, Ok(Err(_))),
         "oversized guest texture must be rejected, not panic"
     );
+}
+
+/// Guest memory with one write count for all of it
+struct CountedMemory {
+    registers: frey_gpu::registers::Registers,
+    bytes: Vec<u8>,
+    version: u32,
+}
+
+impl CountedMemory {
+    fn rewrite(&mut self, value: u8) {
+        self.bytes.fill(value);
+        self.version += 1;
+    }
+}
+
+impl GpuBus for CountedMemory {
+    fn read_physical(&mut self, _: u32) -> u32 {
+        unreachable!("the memory is lent in place")
+    }
+    fn write_physical(&mut self, _: u32, _: u32) {}
+    fn registers(&mut self) -> &mut frey_gpu::registers::Registers {
+        &mut self.registers
+    }
+    fn physical_bytes(&self, address: u32, length: usize) -> Option<&[u8]> {
+        self.bytes.get(address as usize..address as usize + length)
+    }
+    fn read_bytes(&mut self, address: u32, out: &mut [u8]) {
+        out.copy_from_slice(&self.bytes[address as usize..address as usize + out.len()]);
+    }
+    fn range_version(&self, _: u32, _: u32) -> Option<u32> {
+        Some(self.version)
+    }
+}
+
+/// Copies a texture, rewrites its memory, has the upload buffer fill during the second copy
+/// (`RESTART_DRAW`) and counts the copies made of the rewritten memory, refused one included.
+fn copies_after_a_refused_one(polled: bool) -> u64 {
+    const ADDRESS: u32 = 0x1000;
+    const REWRITTEN: usize = 2;
+    /// Too little for the texture: 32x32x8 texels of 4 bytes
+    const ROOM_LEFT: u64 = 4096;
+    let words = [
+        FETCH_TYPE_TEXTURE,
+        ADDRESS | FORMAT_8_8_8_8,
+        31 | (31 << 11) | (7 << 22),
+        0,
+        0,
+        TEXTURE_DIMENSION_3D << 9,
+    ];
+    let fetch = FetchConstant::decode(&words);
+    let mut bus = CountedMemory {
+        registers: Default::default(),
+        bytes: vec![0x11; 0x10_0000],
+        version: 1,
+    };
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+
+    renderer.texture_volume(&mut bus, ADDRESS, &words, &fetch).unwrap();
+    if polled {
+        for texture in renderer.textures.values_mut() {
+            texture.volatility.volatile_until = u64::MAX;
+        }
+        // Its first copy as a polled texture takes the hash
+        renderer.texture_volume(&mut bus, ADDRESS, &words, &fetch).unwrap();
+    }
+    // A polled texture is looked at once a submission
+    renderer.flush().unwrap();
+    let before = renderer.upload_reasons[REWRITTEN];
+
+    bus.rewrite(0x22);
+    renderer.reserve(UPLOAD_BYTES - ROOM_LEFT).unwrap();
+    renderer.preparing_draw = true;
+    let refused = renderer.texture_volume(&mut bus, ADDRESS, &words, &fetch);
+    assert!(refused.is_err() && renderer.restart_draw);
+
+    // The second try copies it; after that it is current
+    renderer.texture_volume(&mut bus, ADDRESS, &words, &fetch).unwrap();
+    renderer.texture_volume(&mut bus, ADDRESS, &words, &fetch).unwrap();
+    let copies = renderer.upload_reasons[REWRITTEN] - before;
+    renderer.finish().unwrap();
+    copies
+}
+
+/// The version, or a polled texture's hash, was once kept before the copy was made: with the
+/// copy refused, the second try took the old image for current, and it stayed for good.
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn a_texture_whose_copy_was_refused_is_copied_by_the_second_try() {
+    assert_eq!(copies_after_a_refused_one(false), 2, "watched");
+    assert_eq!(copies_after_a_refused_one(true), 2, "polled");
 }

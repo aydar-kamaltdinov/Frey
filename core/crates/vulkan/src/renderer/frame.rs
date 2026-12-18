@@ -682,6 +682,17 @@ impl Renderer for VulkanRenderer {
         true
     }
 
+    fn viz_query(&mut self, word: u32) {
+        self.visibility_packet(word);
+    }
+
+    fn draw_viz(&mut self, bus: &mut dyn GpuBus, draw: &Draw, word: u32) -> Result<(), String> {
+        self.prepare_visibility(word);
+        let result = self.draw(bus, draw);
+        self.visibility.predicate = None;
+        result
+    }
+
     fn draw(&mut self, bus: &mut dyn GpuBus, draw: &Draw) -> Result<(), String> {
         let began = crate::frame_costs::now_nanos();
         let result = self.draw_any(bus, draw);
@@ -708,6 +719,7 @@ impl Renderer for VulkanRenderer {
         if let Some(extents) = self.extents.as_mut() {
             extents.reset();
         }
+        self.visibility.reset();
         self.end_frame(bus, front_buffer);
         self.busy_nanos += crate::frame_costs::now_nanos() - began;
         // Pipelines the threads made since: the disk cache has them to save
@@ -874,6 +886,14 @@ impl Renderer for VulkanRenderer {
     }
 
     fn report(&self) -> String {
-        self.diagnostic_report()
+        let mut report = self.diagnostic_report();
+        if self.visibility.references > 0 {
+            report.push_str(&format!(
+                "\n  visibility: {} references, {} conditional draws, {} batches, enabled {}\n",
+                self.visibility.references, self.visibility.draws, self.visibility.batches,
+                self.context.device.conditional_rendering.is_some()
+            ));
+        }
+        report
     }
 }

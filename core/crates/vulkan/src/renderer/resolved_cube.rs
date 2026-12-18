@@ -20,10 +20,10 @@ pub(super) struct ResolvedCube {
 }
 
 impl ResolvedCube {
-    fn new(context: &Context, size: u32) -> Result<ResolvedCube, String> {
+    fn new(context: &Context, size: u32, format: vk::Format) -> Result<ResolvedCube, String> {
         let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT;
         let image = context
-            .image_cube(size, vk::Format::R8G8B8A8_UNORM, usage)
+            .image_cube(size, format, usage)
             .map_err(|error| error.to_string())?;
         let mut cube = ResolvedCube {
             image,
@@ -37,7 +37,7 @@ impl ResolvedCube {
                     &vk::ImageViewCreateInfo::default()
                         .image(cube.image.image)
                         .view_type(vk::ImageViewType::TYPE_2D)
-                        .format(vk::Format::R8G8B8A8_UNORM)
+                        .format(format)
                         .subresource_range(
                             vk::ImageSubresourceRange::default()
                                 .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -77,7 +77,15 @@ impl VulkanRenderer {
         address: u32,
         size: u32,
     ) -> Result<Option<SampledView>, String> {
-        let stride = tiling::tiled_size_32(size, size).next_multiple_of(CUBE_FACE_ALIGNMENT);
+        let Some(first) = self.resolved.get(&address) else {
+            return Ok(None);
+        };
+        let (format, bytes) = if first.image.format == vk::Format::R16_UNORM {
+            (vk::Format::R16_UNORM, 2)
+        } else {
+            (vk::Format::R8G8B8A8_UNORM, 4)
+        };
+        let stride = tiling::tiled_extent(size, size, bytes).next_multiple_of(CUBE_FACE_ALIGNMENT);
         let faces: [u32; CUBE_FACES as usize] =
             std::array::from_fn(|face| address + face as u32 * stride);
         // Validate dimensions and collect the exact version in one lookup per face.
@@ -86,7 +94,10 @@ impl VulkanRenderer {
             let Some(source) = self.resolved.get(&face) else {
                 return Ok(None);
             };
-            if source.image.width != size || source.image.height != size {
+            if source.image.width != size
+                || source.image.height != size
+                || (source.image.format == vk::Format::R16_UNORM) != (format == vk::Format::R16_UNORM)
+            {
                 return Ok(None);
             }
             *version = source.version;
@@ -94,13 +105,13 @@ impl VulkanRenderer {
         let cached = self
             .resolved_cubes
             .get(&address)
-            .filter(|cube| cube.image.width == size);
+            .filter(|cube| cube.image.width == size && cube.image.format == format);
         if let Some(cube) = cached.filter(|cube| cube.copied == Some(versions)) {
             return Ok(Some(SampledView::of(&cube.image)));
         }
         let replacement = match cached {
             Some(_) => None,
-            None => Some(ResolvedCube::new(&self.context, size)?),
+            None => Some(ResolvedCube::new(&self.context, size, format)?),
         };
         let cube = cached.or(replacement.as_ref()).expect("cached or created");
         let (image, aspect) = (cube.image.image, cube.image.aspect);
@@ -129,7 +140,7 @@ impl VulkanRenderer {
             old_layout,
             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
         );
-        let copy = self.copy_resolved_cube_faces(address, size, changed);
+        let copy = self.copy_resolved_cube_faces(address, size, format, changed);
         self.rec.barrier(
             image,
             aspect,
@@ -168,6 +179,7 @@ impl VulkanRenderer {
         &mut self,
         address: u32,
         size: u32,
+        format: vk::Format,
         changed: impl Iterator<Item = (u32, vk::ImageView)>,
     ) -> Result<(), String> {
         let area = vk::Rect2D {
@@ -192,7 +204,7 @@ impl VulkanRenderer {
             self.copy_by_drawing(DrawnCopy {
                 source,
                 address,
-                layer: Some(target),
+                layer: Some((target, format)),
                 area,
                 delta: [0, 0],
                 scale: 1.0,

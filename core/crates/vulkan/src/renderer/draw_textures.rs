@@ -6,9 +6,6 @@
 //! sampled-view tracking. Cache stamps always describe the state before those lookups.
 
 use super::*;
-use crate::recorder::DrawTextures;
-
-type TextureViews = [(vk::ImageView, vk::Sampler); TEXTURE_SLOTS as usize];
 
 pub(super) struct LastTextures {
     shaders: (u64, u64),
@@ -84,7 +81,7 @@ impl VulkanRenderer {
         let cached = self.previous_draw_textures.as_ref().filter(|last| {
             DRAW_TEXTURE_MEMO.with(|on| *on) && last.matches(shaders, stamp, &fetch_words[..count])
         });
-        let previous = cached.map(|last| last.set);
+        let previous = cached.map(|last| last.set.clone());
         let mut views = [(vk::ImageView::null(), vk::Sampler::null()); TEXTURE_SLOTS as usize];
         let mut memory_only = true;
         if previous.is_some() {
@@ -119,12 +116,12 @@ impl VulkanRenderer {
         let plain = fetch_words[..count]
             .iter()
             .all(|words| self.texture_memoizable(words));
-        self.previous_draw_textures = plain.then_some(LastTextures {
+        self.previous_draw_textures = plain.then(|| LastTextures {
             shaders,
             stamp,
             memory_only,
             fetch_words,
-            set,
+            set: set.clone(),
         });
         Ok(Some(set))
     }
@@ -136,7 +133,7 @@ impl VulkanRenderer {
             }
         }
         if self.context.device.push_descriptor.is_some() {
-            return Ok(DrawTextures::Push(views));
+            return Ok(DrawTextures::Push(views.into()));
         }
         let set = match self.texture_sets.get(&views) {
             Some(&set) => set,

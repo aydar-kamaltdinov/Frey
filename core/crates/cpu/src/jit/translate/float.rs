@@ -131,13 +131,12 @@ impl Emitter<'_> {
         }
         use host::*;
         let entry = self.slow_entry();
-        let join = self.asm.label();
         self.emit(arm64::ldr_w(A, STATE, fpscr()));
         self.emit(arm64::ubfx(false, A, A, 0, RN_MASK.count_ones()));
-        self.asm.compare_zero_to(A, false, true, entry);
+        self.asm.compare_zero_to(A, false, true, entry.label);
         let native = self.scalar_float_natively(mnemonic, word);
         debug_assert!(native, "{mnemonic} rounds by mode but is not translated");
-        self.bind_join(join);
+        let join = self.bind_join();
         self.push_handler_slow(entry, join, handler, word, pc, index, Vec::new(), None);
         true
     }
@@ -214,7 +213,7 @@ impl Emitter<'_> {
                 self.round_single();
             }
             let d = self.dst_fpr(rt(word), RESULT);
-            self.move_fpr(d, RESULT);
+            self.move_simd(d, RESULT);
             self.commit_fpr(d, rt(word));
             return true;
         }
@@ -226,13 +225,9 @@ impl Emitter<'_> {
                 let sel = self.src_fpr(ra(word), FIRST);
                 let c_reg = self.src_fpr(rc(word), THIRD);
                 let b_reg = self.src_fpr(rb(word), SECOND);
-                self.emit(arm64::fmov_general_to_double(RESULT, arm64::ZR));
-                self.emit(arm64::fcmp(sel, RESULT));
-                self.emit(arm64::fmov_double_to_general(A, c_reg));
-                self.emit(arm64::fmov_double_to_general(B, b_reg));
-                self.emit(arm64::csel(true, A, A, B, cond::GE));
+                self.emit(arm64::fcmp_zero(sel));
                 let d = self.dst_fpr(rt(word), RESULT);
-                self.emit(arm64::fmov_general_to_double(d, A));
+                self.emit(arm64::fcsel_d(d, c_reg, b_reg, cond::GE));
                 self.commit_fpr(d, rt(word));
             }
             "fnmadd" | "fnmadds" | "fnmsub" | "fnmsubs" => {
@@ -258,7 +253,7 @@ impl Emitter<'_> {
                     self.round_single();
                 }
                 let d = self.dst_fpr(rt(word), RESULT);
-                self.move_fpr(d, RESULT);
+                self.move_simd(d, RESULT);
                 self.commit_fpr(d, rt(word));
             }
             "fsqrt" | "fsqrts" => {
@@ -267,7 +262,7 @@ impl Emitter<'_> {
                     self.emit(arm64::fsqrt_d(RESULT, b));
                     self.round_single();
                     let d = self.dst_fpr(rt(word), RESULT);
-                    self.move_fpr(d, RESULT);
+                    self.move_simd(d, RESULT);
                     self.commit_fpr(d, rt(word));
                 } else {
                     let d = self.dst_fpr(rt(word), RESULT);
@@ -278,21 +273,20 @@ impl Emitter<'_> {
             "fmr" => {
                 let b = self.src_fpr(rb(word), FIRST);
                 let d = self.dst_fpr(rt(word), RESULT);
-                self.move_fpr(d, b);
+                self.move_simd(d, b);
                 self.commit_fpr(d, rt(word));
             }
             "fneg" | "fabs" | "fnabs" => {
                 let b = self.src_fpr(rb(word), FIRST);
-                self.emit(arm64::fmov_double_to_general(A, b));
-                self.asm.load_constant(true, B, 1 << 63);
-                let op = match mnemonic {
-                    "fneg" => arm64::Logic::Eor,
-                    "fabs" => arm64::Logic::And,
-                    _ => arm64::Logic::Orr,
-                };
-                self.emit(arm64::logic_reg(true, op, mnemonic == "fabs", A, A, B));
                 let d = self.dst_fpr(rt(word), RESULT);
-                self.emit(arm64::fmov_general_to_double(d, A));
+                match mnemonic {
+                    "fneg" => self.emit(arm64::fneg_d(d, b)),
+                    "fabs" => self.emit(arm64::fabs_d(d, b)),
+                    _ => {
+                        self.emit(arm64::fabs_d(d, b));
+                        self.emit(arm64::fneg_d(d, d));
+                    }
+                }
                 self.commit_fpr(d, rt(word));
             }
             "frsp" => {

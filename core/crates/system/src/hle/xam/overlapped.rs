@@ -22,7 +22,7 @@ const FACILITY_WIN32_ERROR: u32 = 0x8007_0000;
 const WIN32_CODE_MASK: u32 = 0xFFFF;
 const HRESULT_SEVERITY_ERROR: u32 = 0x8000_0000;
 
-fn hresult_from_win32(result: u32) -> u32 {
+pub fn hresult_from_win32(result: u32) -> u32 {
     if result == 0 || result & HRESULT_SEVERITY_ERROR != 0 {
         result
     } else {

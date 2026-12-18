@@ -129,7 +129,9 @@ fn main() -> ExitCode {
         let frame = frames + 1;
         let logging = log == Some(frame);
         match call {
+            Call::VizQuery(word) => renderer.viz_query(word),
             Call::Draw {
+                viz,
                 opcode,
                 initiator,
                 payload,
@@ -186,7 +188,11 @@ fn main() -> ExitCode {
                         .or_default() += 1;
                 }
                 let began = Instant::now();
-                if let Err(reason) = renderer.draw(&mut replay.bus, &draw) {
+                let result = match viz {
+                    Some(word) => renderer.draw_viz(&mut replay.bus, &draw, word),
+                    None => renderer.draw(&mut replay.bus, &draw),
+                };
+                if let Err(reason) = result {
                     *dropped.entry(reason).or_default() += 1;
                 }
                 rendering += began.elapsed();

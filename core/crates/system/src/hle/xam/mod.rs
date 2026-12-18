@@ -3,6 +3,7 @@
 
 //! xam.xex: system services of the dashboard library, one module per area.
 
+mod achievements;
 #[cfg(test)]
 mod batch_tests;
 mod content;
@@ -102,7 +103,7 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ("NetDll_getpeername", net::socket_call),
     ("NetDll_bind", net::socket_setup),
     ("NetDll_connect", net::socket_call),
-    ("NetDll_listen", net::socket_call),
+    ("NetDll_listen", net::socket_setup),
     ("NetDll_accept", net::socket_call),
     ("NetDll_select", net::select),
     ("NetDll_recv", net::socket_call),
@@ -195,7 +196,7 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ("XamEnumerate", content::xam_enumerate),
     (
         "XamUserCreateAchievementEnumerator",
-        content::xam_user_create_achievement_enumerator,
+        achievements::xam_user_create_achievement_enumerator,
     ),
     (
         "XamCreateEnumeratorHandle",

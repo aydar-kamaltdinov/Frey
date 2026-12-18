@@ -5,7 +5,7 @@
 
 use super::*;
 
-use crate::constant_blocks::Asked;
+use crate::constant_blocks::{Asked, BlockUse};
 
 impl VulkanRenderer {
     /// Both stages bind a full uniform block. Advance only past the last vector
@@ -167,21 +167,22 @@ impl VulkanRenderer {
                 last.color_bias = color_bias;
             }
         }
-        let vertex_answer = last.vertex.serves(&vertex_asked, fetch_texture_uniform);
-        let pixel_answer = last.pixel.serves(&pixel_asked, fetch_texture_uniform);
-        if vertex_answer.serves && pixel_answer.serves {
+        let vs = last.vertex.check(&vertex_asked, fetch_texture_uniform);
+        let ps = last.pixel.check(&pixel_asked, fetch_texture_uniform);
+        let upload_vertex = vs == BlockUse::Upload;
+        let upload_pixel = ps == BlockUse::Upload;
+        if upload_vertex || upload_pixel {
+            self.constant_stage_changes[upload_vertex as usize + 2 * upload_pixel as usize] += 1;
+        } else {
             self.constants_reused += 1;
-            if vertex_answer.by_equal_values || pixel_answer.by_equal_values {
+            if vs == BlockUse::EqualValues || ps == BlockUse::EqualValues {
                 self.constants_reused_by_values += 1;
             }
-        } else {
-            self.constant_stage_changes
-                [(!vertex_answer.serves) as usize + 2 * (!pixel_answer.serves) as usize] += 1;
         }
-        if !vertex_answer.serves {
+        if upload_vertex {
             self.upload_constants(Stage::Vertex, vertex, vertex_read, &vertex_asked, &mut last)?;
         }
-        if !pixel_answer.serves {
+        if upload_pixel {
             self.upload_constants(Stage::Pixel, pixel, pixel_read, &pixel_asked, &mut last)?;
         }
         let offsets = (last.vertex.offset, last.pixel.offset);

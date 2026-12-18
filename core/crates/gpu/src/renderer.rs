@@ -98,6 +98,14 @@ pub trait Renderer: Send {
     /// Executes `draw`; an error names why it was dropped (reported once per reason).
     fn draw(&mut self, bus: &mut dyn GpuBus, draw: &Draw) -> Result<(), String>;
 
+    /// Raw single-word PM4 VIZ_QUERY packet.
+    fn viz_query(&mut self, _word: u32) {}
+
+    /// DRAW_INDX with a nonzero visibility word preceding the initiator.
+    fn draw_viz(&mut self, bus: &mut dyn GpuBus, draw: &Draw, _word: u32) -> Result<(), String> {
+        self.draw(bus, draw)
+    }
+
     /// The end of a frame (VdSwap marker): finish pending GPU work. `front_buffer` is the
     /// address of the front buffer image (from VdSwap's fetch constant), which the renderer
     /// keeps for `latest_frame`.

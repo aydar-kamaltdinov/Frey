@@ -17,13 +17,14 @@
 //! [`Replay`] reads a recording back: [`Replay::next`] applies registers and memory to its own
 //! [`ReplayBus`] and returns the call to make on a fresh renderer.
 //!
-//! File: "FREYREC2" (also reads legacy "FREYREC1"), then an lz4 frame of events (little-endian): tag u8 —
+//! File: "FREYREC3" (also reads "FREYREC1" and "FREYREC2"), then an lz4 frame of events (little-endian): tag u8 —
 //! 1 memory (address u32, length u32, bytes), 2 registers (count u32, then index u32 + value u32
 //! each), 3 draw (opcode u8, initiator u32, then payload, vertex shader, pixel shader as count
 //! u32 + words), 4 frame end (front buffer u32), 5 sample-count event (address u32),
 //! 6 gamma snapshot (GAMMA_SNAPSHOT_WORDS u32 words, including its version),
 //! 7 synchronous materialization (address u32), 8 asynchronous CPU read request
-//! (address u32), 9 renderer idle. Version 1 omitted the last three and did not
+//! (address u32), 9 renderer idle. Version 3 adds 10 VIZ_QUERY (word u32) and 11 draw with
+//! visibility (word u32 followed by tag 3 body). Version 1 omitted tags 7–9 and did not
 //! track GPU ownership. Replaying it keeps that behavior.
 
 use crate::fast_hash::FastMap as HashMap;
@@ -38,7 +39,8 @@ use crate::registers::{Registers, REGISTER_COUNT};
 use crate::renderer::{Draw, FrameInfo, Renderer, RendererWork};
 
 const LEGACY: &[u8; 8] = b"FREYREC1";
-const MAGIC: &[u8; 8] = b"FREYREC2";
+const VERSION_2: &[u8; 8] = b"FREYREC2";
+const MAGIC: &[u8; 8] = b"FREYREC3";
 /// Debugging: env FREY_REPLAY_LOG_MEMORY set
 fn log_memory() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -60,6 +62,8 @@ const TAG_GAMMA: u8 = 6;
 const TAG_MATERIALIZE: u8 = 7;
 const TAG_REQUEST: u8 = 8;
 const TAG_IDLE: u8 = 9;
+const TAG_VIZ_QUERY: u8 = 10;
+const TAG_DRAW_VIZ: u8 = 11;
 
 type Encoder = lz4_flex::frame::FrameEncoder<std::io::BufWriter<std::fs::File>>;
 
@@ -511,15 +515,27 @@ impl RecordingRenderer {
         }
         result
     }
-}
 
-impl Renderer for RecordingRenderer {
-    fn draw(&mut self, bus: &mut dyn GpuBus, draw: &Draw) -> Result<(), String> {
+    fn record_draw(
+        &mut self,
+        bus: &mut dyn GpuBus,
+        draw: &Draw,
+        viz: Option<u32>,
+    ) -> Result<(), String> {
         self.recorded(
             bus,
-            |renderer, bus| renderer.draw(bus, draw),
+            |renderer, bus| match viz {
+                Some(word) => renderer.draw_viz(bus, draw, word),
+                None => renderer.draw(bus, draw),
+            },
             |out| {
-                out.write_all(&[TAG_DRAW, draw.opcode])?;
+                if let Some(word) = viz {
+                    out.write_all(&[TAG_DRAW_VIZ])?;
+                    out.write_all(&word.to_le_bytes())?;
+                } else {
+                    out.write_all(&[TAG_DRAW])?;
+                }
+                out.write_all(&[draw.opcode])?;
                 out.write_all(&draw.initiator.to_le_bytes())?;
                 write_words(out, draw.payload)?;
                 write_words(out, draw.vertex_shader)?;
@@ -528,16 +544,35 @@ impl Renderer for RecordingRenderer {
         )
     }
 
-    fn idle(&mut self, bus: &mut dyn GpuBus) {
-        // Idle polls can be frequent. They retire work but do not consume
-        // draw state, so avoid scanning the register file here.
+    fn record_event(&mut self, bytes: &[u8]) {
         if let Some(recording) = &mut self.recording {
-            if let Err(error) = recording.out.write_all(&[TAG_IDLE]) {
+            if let Err(error) = recording.out.write_all(bytes) {
                 println!("recording failed: {error}");
                 self.recording = None;
                 self.finished = true;
             }
         }
+    }
+}
+
+impl Renderer for RecordingRenderer {
+    fn draw(&mut self, bus: &mut dyn GpuBus, draw: &Draw) -> Result<(), String> {
+        self.record_draw(bus, draw, None)
+    }
+
+    fn draw_viz(&mut self, bus: &mut dyn GpuBus, draw: &Draw, word: u32) -> Result<(), String> {
+        self.record_draw(bus, draw, Some(word))
+    }
+
+    fn viz_query(&mut self, word: u32) {
+        let [a, b, c, d] = word.to_le_bytes();
+        self.record_event(&[TAG_VIZ_QUERY, a, b, c, d]);
+        self.inner.viz_query(word)
+    }
+
+    fn idle(&mut self, bus: &mut dyn GpuBus) {
+        // Idle polls do not consume draw state. Avoid scanning the register file.
+        self.record_event(&[TAG_IDLE]);
         self.inner.idle(bus)
     }
 
@@ -846,12 +881,14 @@ impl GpuBus for ReplayBus {
 
 /// A renderer call read back from a recording
 pub enum Call {
+    VizQuery(u32),
     Idle,
     GpuRead {
         physical: u32,
         wait: bool,
     },
     Draw {
+        viz: Option<u32>,
         opcode: u8,
         initiator: u32,
         payload: Vec<u32>,
@@ -870,6 +907,7 @@ pub enum Call {
 pub struct Replay {
     input: lz4_flex::frame::FrameDecoder<std::io::BufReader<std::fs::File>>,
     pub bus: ReplayBus,
+    supports_viz: bool,
     gamma_snapshot_seen: bool,
     gamma_warning_shown: bool,
 }
@@ -880,7 +918,7 @@ impl Replay {
         let mut magic = [0u8; 8];
         reader.read_exact(&mut magic)?;
         let gpu_owned = match &magic {
-            MAGIC => vec![false; PHYSICAL_SIZE / PAGE],
+            MAGIC | VERSION_2 => vec![false; PHYSICAL_SIZE / PAGE],
             LEGACY => Vec::new(),
             _ => return Err(std::io::Error::other("not a Frey recording")),
         };
@@ -890,6 +928,7 @@ impl Replay {
                 gpu_owned,
                 ..Default::default()
             },
+            supports_viz: &magic == MAGIC,
             gamma_snapshot_seen: false,
             gamma_warning_shown: false,
         })
@@ -951,12 +990,15 @@ impl Replay {
                     self.bus.registers.restore_gamma(gamma);
                     self.gamma_snapshot_seen = true;
                 }
-                TAG_DRAW => {
+                TAG_VIZ_QUERY if self.supports_viz => return Ok(Some(Call::VizQuery(self.u32()?))),
+                tag @ (TAG_DRAW | TAG_DRAW_VIZ) if tag == TAG_DRAW || self.supports_viz => {
+                    let viz = (tag == TAG_DRAW_VIZ).then(|| self.u32()).transpose()?;
                     self.warn_legacy_gamma();
                     let mut opcode = [0u8; 1];
                     self.input.read_exact(&mut opcode)?;
                     let initiator = self.u32()?;
                     return Ok(Some(Call::Draw {
+                        viz,
                         opcode: opcode[0],
                         initiator,
                         payload: self.words()?,
@@ -1473,6 +1515,52 @@ mod tests {
             0,
             "an ignored write stays ignored"
         );
+    }
+
+    #[test]
+    fn visibility_round_trips_in_order_and_old_draws_have_no_visibility_word() {
+        let draw = Draw {
+            opcode: crate::pm4::opcodes::DRAW_INDX,
+            initiator: 7,
+            payload: &[8, 9],
+            vertex_shader: &[10],
+            pixel_shader: &[11],
+            vertex_hash: 0,
+            pixel_hash: 0,
+        };
+        for magic in [LEGACY, VERSION_2, MAGIC] {
+            let file = TestFile::new();
+            let mut recorder = RecordingRenderer::new(Box::new(NoRenderer), "", Duration::ZERO, 1);
+            recorder.recording = Some(file.version(magic));
+            let mut bus = ReplayBus::default();
+            if magic == MAGIC {
+                recorder.viz_query(0x81234567);
+                recorder.draw_viz(&mut bus, &draw, 0xabcdef01).unwrap();
+                recorder.viz_query(0);
+            }
+            recorder.draw(&mut bus, &draw).unwrap();
+            finish(recorder.recording.take().unwrap());
+            let mut replay = file.replay();
+            if magic == MAGIC {
+                assert!(matches!(
+                    replay.next().unwrap(),
+                    Some(Call::VizQuery(0x81234567))
+                ));
+                assert!(matches!(replay.next().unwrap(), Some(Call::Draw {
+                    viz: Some(0xabcdef01), initiator: 7, payload, vertex_shader, pixel_shader, ..
+                }) if payload == [8, 9] && vertex_shader == [10] && pixel_shader == [11]));
+                assert!(matches!(replay.next().unwrap(), Some(Call::VizQuery(0))));
+            }
+            assert!(matches!(
+                replay.next().unwrap(),
+                Some(Call::Draw {
+                    viz: None,
+                    initiator: 7,
+                    ..
+                })
+            ));
+            assert!(replay.next().unwrap().is_none());
+        }
     }
 
     #[test]

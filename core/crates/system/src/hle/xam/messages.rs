@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! XAM application messages (XMsgStartIORequest, XMsgInProcessCall, XMsgSendMessage): requests
-//! to system "applications" by id. Of those applications only one music player query is
-//! answered; every other request answers E_NOTIMPL — titles handle that as "service
+//! to system "applications" by id. The few answered are named below; every other request answers E_NOTIMPL — titles handle that as "service
 //! unavailable". Each app and message is logged once.
 //!
 //! Signatures: (app id, message, OVERLAPPED*, buffer, buffer size) from NFS 826D6688;
@@ -12,7 +11,7 @@
 use frey_cpu::memory::Memory;
 
 use super::super::{Call, Failure, Outcome};
-use super::overlapped::{complete_overlapped, ERROR_IO_PENDING};
+use super::overlapped::{complete_overlapped, hresult_from_win32, ERROR_IO_PENDING};
 use crate::kernel::NOTE_APP_MESSAGE;
 
 /// HRESULT for a request no application implements
@@ -51,6 +50,28 @@ const NUI_MESSAGES: std::ops::RangeInclusive<u32> = 0x2_B002..=0x2_B004;
 /// Answered success with the word 0: the title installs its data and then finds it.
 const DISC_INSTALL_QUERY: u32 = 0x2_2005;
 
+/// The games application and XUserWriteAchievements' message to it (UFC Undisputed 3 823C31E0)
+const APP_GAMES: u32 = 0xFB;
+const WRITE_ACHIEVEMENTS: u32 = 0xB_0008;
+
+/// Ends a request with the Win32 `result`. One without an OVERLAPPED leaves its status in the
+/// calling thread's last status word: Far Cry 4's wrapper (83F414A0) reads it there (83F47DC0,
+/// KTHREAD +0x160), not in the return value, and took a status an earlier failed file probe
+/// left (C0000034) as this request's failure
+fn finish(call: &mut Call, overlapped: u32, result: u32) -> Result<Outcome, Failure> {
+    if overlapped != 0 {
+        complete_overlapped(call, overlapped, result, 0)?;
+        return Ok(Outcome::Return(ERROR_IO_PENDING));
+    }
+    let status = hresult_from_win32(result);
+    let thread = call.current_thread();
+    call.memory.write_u32(
+        thread + crate::kernel::layout::thread::LAST_ERROR,
+        status,
+    )?;
+    Ok(Outcome::Return(status.into()))
+}
+
 fn unavailable(call: &mut Call, function: &str) -> Result<Outcome, Failure> {
     let app = call.argument_u32(0);
     let message = call.argument_u32(1);
@@ -80,20 +101,12 @@ pub fn x_msg_start_io_request(call: &mut Call) -> Result<Outcome, Failure> {
         if word != 0 {
             call.memory.write_u32(word, 0)?;
         }
-        if overlapped != 0 {
-            complete_overlapped(call, overlapped, S_OK as u32, 0)?;
-            return Ok(Outcome::Return(ERROR_IO_PENDING));
-        }
-        // A request without an OVERLAPPED leaves its status in the calling thread's last
-        // status word: Far Cry 4's wrapper (83F414A0) reads it there (83F47DC0, KTHREAD
-        // +0x160), not in the return value, and took a status an earlier failed file probe
-        // left (C0000034) as this request's failure
-        let thread = call.current_thread();
-        call.memory.write_u32(
-            thread + crate::kernel::layout::thread::LAST_ERROR,
-            S_OK as u32,
-        )?;
-        return Ok(Outcome::Return(S_OK));
+        return finish(call, overlapped, S_OK as u32);
+    }
+    if app == APP_GAMES && message == WRITE_ACHIEVEMENTS {
+        let buffer = call.argument_u32(3);
+        let result = super::achievements::write(call, buffer)?;
+        return finish(call, overlapped, result);
     }
     unavailable(call, "XMsgStartIORequest")
 }

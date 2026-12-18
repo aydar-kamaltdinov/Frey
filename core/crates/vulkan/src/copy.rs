@@ -59,7 +59,7 @@ impl Gather {
 }
 /// Destination formats (resolve outputs), one pipeline each: every format `resolve_format`
 /// gives (16 float: Alone in the Dark's shadow map)
-pub const FORMATS: [vk::Format; 7] = [
+pub const FORMATS: [vk::Format; 8] = [
     vk::Format::R8G8B8A8_UNORM,
     vk::Format::R16G16B16A16_SFLOAT,
     vk::Format::A2B10G10R10_UNORM_PACK32,
@@ -67,6 +67,7 @@ pub const FORMATS: [vk::Format; 7] = [
     vk::Format::R32_SFLOAT,
     vk::Format::R8_UNORM,
     vk::Format::R16_SFLOAT,
+    vk::Format::R16_UNORM,
 ];
 /// Bits 9-11 of the gather word: the result clamped (`Clamp`)
 const CLAMP_SHIFT: u32 = 9;
@@ -716,6 +717,17 @@ mod copy_tests {
                 "component {index}: {integer} read as an integer, {expected} stored"
             );
         }
+    }
+
+    #[test]
+    #[ignore = "requires an available headless Vulkan device"]
+    fn single_channel_fixed_copy_preserves_all_sixteen_bits() {
+        let bytes: Vec<_> = [0u16, 1, 12345, 32768, 65534, 65535]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let pixels = copy_once(vk::Format::R16_UNORM, &bytes, 6, 1.0, Clamp::Unit);
+        assert_eq!(pixels, bytes);
     }
 
     /// One copy of a `width`×1 source of `format` (its texels `source_bytes`) into a target of

@@ -3,47 +3,6 @@
 
 use super::*;
 
-// Generated from VulkanRenderer::shader's exact key calculation on 211d370.
-#[allow(unused_assignments)]
-fn extracted_key(words_hash: u64, words: &[u32], control: shader::ControlConstants) -> u64 {
-    let stage = Stage::Vertex;
-    let variant = 0u64;
-    let (volumes, cubes) = (0u32, 0u32);
-    let (bools, loops) = shader::control_constants_used(words);
-    let mut control = control;
-    let mut control_key = 0u64;
-    for index in &bools {
-        control_key = control_key.rotate_left(5)
-            ^ (*index as u64) << 1
-            ^ (control.bools[(*index / 32) as usize % 8] >> (index % 32) & 1) as u64;
-    }
-    for id in &loops {
-        control_key = control_key.rotate_left(7)
-            ^ (*id as u64) << 32
-            ^ control.loops[*id as usize % 32] as u64;
-    }
-    if stage == Stage::Pixel {
-        control_key ^= (control.float10_targets as u64) << 56;
-        control_key ^= (control.unorm_targets as u64) << 48;
-        control_key ^= (control.param_gen as u64) << 20;
-        control_key ^= (control.depth_export as u64) << 61;
-        control.patch = 0;
-    } else {
-        control_key ^= (control.patch as u64) << 40;
-        control.float10_targets = 0;
-        control.unorm_targets = 0;
-        control.param_gen = 0;
-        control.depth_export = false;
-    }
-    let key = words_hash
-        ^ variant.wrapping_mul(0xD6E8_FEB8_6659_FD93)
-        ^ (volumes as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ (cubes as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
-        ^ control_key.wrapping_mul(0x1656_67B1_9E37_79F9);
-
-    key
-}
-
 fn pack_cf(clauses: &[u64]) -> Vec<u32> {
     clauses
         .chunks(2)
@@ -91,6 +50,63 @@ fn synthetic_loops(depth: usize, sequential: bool) -> Vec<u32> {
 }
 
 #[test]
+fn padded_shaders_share_only_unreferenced_slots_and_matching_state() {
+    let mut variants = shader_variants::ShaderVariants::default();
+    let mut key = |words: &[u32], stage, kinds| {
+        variants
+            .resolve(
+                (words, frey_gpu::renderer::shader_hash(words)),
+                stage,
+                0,
+                kinds,
+                &mut shader::ControlConstants::default(),
+                0,
+            )
+            .0
+    };
+    let end = (2u64 << 44) | (1 << 12) | 1;
+    let mut words = pack_cf(&[end, 0]);
+    words.extend([1, 2, 3, 0, 4, 5]);
+    let first = key(&words, Stage::Pixel, (0, 0));
+    words[8] ^= 1;
+    assert_eq!(key(&words, Stage::Pixel, (0, 0)), first);
+    assert_ne!(key(&words, Stage::Vertex, (0, 0)), first);
+    assert_ne!(key(&words, Stage::Pixel, (1, 0)), first);
+    words[5] ^= 1;
+    assert_ne!(key(&words, Stage::Pixel, (0, 0)), first);
+
+    // A branch can reach a conditional EXEC after the first end clause.
+    words[..3].copy_from_slice(&pack_cf(&[end, (3u64 << 44) | (1 << 12) | 2]));
+    let used = key(&words, Stage::Pixel, (0, 0));
+    words[8] ^= 1;
+    assert_ne!(key(&words, Stage::Pixel, (0, 0)), used);
+}
+
+#[test]
+fn colliding_shader_variants_keep_distinct_stable_keys() {
+    let words = synthetic_loops(2, true);
+    let mut variants = shader_variants::ShaderVariants::default();
+    let mut key = |first, second| {
+        let mut control = shader::ControlConstants::default();
+        control.loops[..2].copy_from_slice(&[first, second]);
+        variants.resolve(
+            (&words, 0x12345678),
+            Stage::Vertex,
+            0,
+            (0, 0),
+            &mut control,
+            0,
+        )
+    };
+    let a = key(0x10001, 0x10001);
+    let b = key(0x10003, 0x10101);
+    assert_eq!((a.1, b.1), (0, 1));
+    assert_ne!(a.0, b.0);
+    assert_eq!(key(0x10001, 0x10001), a);
+    assert_eq!(key(0x10003, 0x10101), b);
+}
+
+#[test]
 #[ignore = "requires an available headless Vulkan device"]
 fn audit_deep_shader_control_key_collision() {
     let words = synthetic_loops(2, true);
@@ -101,24 +117,11 @@ fn audit_deep_shader_control_key_collision() {
     let mut b = a;
     b.loops[0] = 0x10003;
     b.loops[1] = 0x10101;
-    // The old folded key of both states is the same
-    assert_eq!(
-        extracted_key(0x12345678, &words, a),
-        extracted_key(0x12345678, &words, b)
-    );
     let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
     let key = |renderer: &mut VulkanRenderer, control| {
         renderer.control = control;
         renderer
-            .shader(
-                &words,
-                0x12345678,
-                Stage::Vertex,
-                0,
-                (0, 0),
-                false,
-                renderer.control,
-            )
+            .shader(&words, 0x12345678, Stage::Vertex, 0, (0, 0), false)
             .unwrap()
     };
     let (ka, kb) = (key(&mut renderer, a), key(&mut renderer, b));
@@ -144,18 +147,17 @@ fn audit_deep_shader_control_key_collision() {
 }
 
 #[test]
-#[ignore = "requires an available headless Vulkan device"]
 fn unbiased_clip_only_specializes_vertex_shader_keys() {
-    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    let mut variants = shader_variants::ShaderVariants::default();
     let words = synthetic_loops(1, true);
     for stage in [Stage::Vertex, Stage::Pixel] {
         let mut key = |enabled| {
-            let control = shader::ControlConstants {
+            let mut control = shader::ControlConstants {
                 clip_unbiased_depth: enabled,
                 ..Default::default()
             };
-            renderer
-                .shader_variant_key(&words, 0x12345678, stage, 0, (0, 0), control)
+            variants
+                .resolve((&words, 0x12345678), stage, 0, (0, 0), &mut control, 0)
                 .0
         };
         let plain = key(false);

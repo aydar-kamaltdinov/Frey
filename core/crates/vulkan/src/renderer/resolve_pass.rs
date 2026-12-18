@@ -50,6 +50,9 @@ fn note_resolve_once(
     }
 }
 
+/// Resolve destinations start on 4 KiB boundaries
+const RESOLVE_BASE_ALIGNMENT: u32 = 0x1000;
+
 /// The destination's own size, and the part of the copy that lands inside it.
 ///
 /// Height stops at the render-target limit. A tile of a larger image may come from a narrower
@@ -60,6 +63,34 @@ pub(super) struct ColorResolveSpan {
     pub(super) height: u32,
     pub(super) copy_width: u32,
     pub(super) copy_height: u32,
+}
+
+/// Where a copy that starts past its destination lands: the address moved on by the whole tiles
+/// skipped, and the crop left inside the destination. Memory has no edge there, the tiled
+/// address just runs on. UFC Undisputed 3 draws the six 64x64 faces of a cube side by side and
+/// resolves face N from x = 64 N to base + 0x2000 N; the column adds the other 0x2000 N of the
+/// 0x4000 between faces.
+pub(super) fn destination_past_edge(
+    address: u32,
+    size: [u32; 2],
+    crop: [u32; 2],
+    texel_bytes: u32,
+) -> (u32, [u32; 2]) {
+    let [width, height] = size.map(|side| side.next_multiple_of(tiling::TILE));
+    if width == 0 || height == 0 || (crop[0] < size[0] && crop[1] < size[1]) {
+        return (address, crop);
+    }
+    let skipped = [crop[0] / width * width, crop[1] / height * height];
+    let texels = skipped[0] * tiling::TILE + skipped[1] * width;
+    let bytes = texels * texel_bytes;
+    // Tiles of 1- and 2-byte texels move whole only in 4 KiB groups
+    if bytes % RESOLVE_BASE_ALIGNMENT != 0 {
+        return (address, crop);
+    }
+    (
+        address + bytes,
+        [crop[0] - skipped[0], crop[1] - skipped[1]],
+    )
 }
 
 pub(super) fn color_resolve_span(
@@ -117,6 +148,13 @@ fn color_resolve_format(
     info: u32,
     has_float10: bool,
 ) -> Option<(vk::Format, bool)> {
+    // R16_UNORM cannot represent negative values. Keep unsupported modes explicit.
+    if dest_format == FORMAT_16 {
+        let number = (info >> RESOLVE_NUMBER_SHIFT) & RESOLVE_NUMBER_MASK;
+        if !matches!(number, RESOLVE_NUMBER_UNSIGNED | RESOLVE_NUMBER_UNSIGNED_INTEGER) {
+            return None;
+        }
+    }
     let float10_alias =
         dest_format == FORMAT_2_10_10_10 && resolve_bias(info) == 0 && has_float10;
     let format = if float10_alias {
@@ -131,7 +169,7 @@ fn resolve_clamp(dest_format: u32, number: u32, float10_alias: bool) -> Option<c
     if float10_alias {
         return Some(crate::copy::Clamp::Float7e3Range);
     }
-    if !matches!(dest_format, FORMAT_16_16 | FORMAT_16_16_16_16) {
+    if !matches!(dest_format, FORMAT_16 | FORMAT_16_16 | FORMAT_16_16_16_16) {
         return Some(crate::copy::Clamp::None);
     }
     match number {
@@ -541,9 +579,15 @@ impl VulkanRenderer {
             let Some((output_format, float10_alias)) =
                 color_resolve_format(dest_format, info, has_float10)
             else {
-                return Err(format!("resolve format {dest_format}"));
+                let number = (info >> RESOLVE_NUMBER_SHIFT) & RESOLVE_NUMBER_MASK;
+                return Err(format!("resolve format {dest_format} (number {number})"));
             };
-            let address = frey_gpu::bus::physical_address(dest_base);
+            let (address, crop) = destination_past_edge(
+                frey_gpu::bus::physical_address(dest_base),
+                [dest_width, dest_height],
+                crop,
+                resolve_texel_bytes(dest_format),
+            );
             let source_x = copy_rect.offset.x as u32;
             let source_y = copy_rect.offset.y as u32;
             let Some(ColorResolveSpan {
@@ -811,16 +855,31 @@ impl VulkanRenderer {
 #[cfg(test)]
 mod tests {
     use super::{
-        color_resolve_format, color_resolve_span, note_resolve_once, resolve_clamp,
-        resolve_output_rect,
+        color_resolve_format, color_resolve_span, destination_past_edge, note_resolve_once,
+        resolve_clamp, resolve_output_rect,
     };
-    use crate::xenos_formats::TARGET_HEIGHT;
-    use ash::vk;
     use crate::copy::Clamp;
     use crate::xenos_formats::{
-        FORMAT_16_16, FORMAT_16_16_16_16, FORMAT_2_10_10_10, RESOLVE_NUMBER_SIGNED,
-        RESOLVE_NUMBER_UNSIGNED, RESOLVE_NUMBER_UNSIGNED_INTEGER,
+        resolve_texel_bytes, FORMAT_16, FORMAT_16_16, FORMAT_16_16_16_16, FORMAT_2_10_10_10,
+        RESOLVE_NUMBER_SHIFT, RESOLVE_NUMBER_SIGNED, RESOLVE_NUMBER_UNSIGNED,
+        RESOLVE_NUMBER_UNSIGNED_INTEGER, TARGET_HEIGHT,
     };
+    use ash::vk;
+
+    #[test]
+    fn single_channel_fixed_resolves_use_two_bytes_and_unsigned_values() {
+        assert_eq!(resolve_texel_bytes(FORMAT_16), 2);
+        let output = Some((vk::Format::R16_UNORM, false));
+        assert_eq!(color_resolve_format(FORMAT_16, 0, false), output);
+        let integer = RESOLVE_NUMBER_UNSIGNED_INTEGER << RESOLVE_NUMBER_SHIFT;
+        assert_eq!(color_resolve_format(FORMAT_16, integer, false), output);
+        assert_eq!(
+            resolve_clamp(FORMAT_16, RESOLVE_NUMBER_UNSIGNED_INTEGER, false),
+            Some(Clamp::Unsigned16Integer)
+        );
+        let signed = RESOLVE_NUMBER_SIGNED << RESOLVE_NUMBER_SHIFT;
+        assert_eq!(color_resolve_format(FORMAT_16, signed, false), None);
+    }
 
     #[test]
     fn a_resolve_note_is_kept_once_per_pair_and_stops_at_64() {
@@ -879,6 +938,37 @@ mod tests {
     #[test]
     fn a_copy_that_starts_past_the_image_is_not_written() {
         assert!(resolve_output_rect(100, 0, 16, 16, 100, 50).is_none());
+    }
+
+    #[test]
+    fn cube_faces_drawn_side_by_side_land_a_whole_face_apart() {
+        for face in 0..6 {
+            let (address, crop) = destination_past_edge(
+                0x12FC_5000 + 0x2000 * face,
+                [64, 64],
+                [64 * face, 0],
+                4,
+            );
+            assert_eq!(address, 0x12FC_5000 + 0x4000 * face);
+            assert_eq!(crop, [0, 0]);
+        }
+    }
+
+    #[test]
+    fn a_destination_moves_as_the_tiled_address_does() {
+        use frey_gpu::tiling::tiled_offset;
+        for (bytes, crop) in [(4, [64, 0]), (4, [130, 70]), (8, [96, 64]), (2, [128, 0])] {
+            let (address, left) = destination_past_edge(0, [64, 64], crop, bytes);
+            assert_eq!(
+                address + tiled_offset(left[0], left[1], 64, bytes) * bytes,
+                tiled_offset(crop[0], crop[1], 64, bytes) * bytes
+            );
+        }
+        // Inside the destination nothing moves
+        assert_eq!(
+            destination_past_edge(0x1000, [64, 64], [32, 32], 4),
+            (0x1000, [32, 32])
+        );
     }
 
     #[test]

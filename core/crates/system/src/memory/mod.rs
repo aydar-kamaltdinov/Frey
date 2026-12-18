@@ -1621,7 +1621,7 @@ mod tests {
             .allocate_physical_range(0x1000, 0x1_0000, 0, u32::MAX)
             .unwrap();
         assert_eq!(a % 0x1_0000, 0);
-        assert_eq!(b, a + 0x1_0000);
+        assert_eq!(b, a - 0x1_0000);
         assert!(memory
             .allocate_physical_range(PHYSICAL_SIZE as u32, 0, 0, u32::MAX)
             .is_none());
@@ -1645,19 +1645,24 @@ mod tests {
         assert_eq!(window_to_physical(0xE000_1000), 0x2000);
     }
 
+    /// UFC Undisputed 3's start: one block up to 4 MiB below the top of RAM with its image and
+    /// heaps mapped, then the first small block of that range through the 4 KiB window
     #[test]
-    fn virtual_pages_leave_the_bottom_to_physical_ranges() {
-        const BOUND: u32 = 0x1900_0000;
+    fn virtual_pages_leave_the_top_to_physical_ranges() {
+        const LOW: u32 = 0x12F0_0000;
+        const HIGH: u32 = 0x1FC0_0000;
         let mut memory = GuestMemory::new();
-        // Virtual memory takes its frames from the top of RAM
-        memory.map(0x4000_0000, 0x10_0000).unwrap();
-        let frame = memory.translate(0x4000_0000, false).unwrap();
-        assert!(frame >= PHYSICAL_SIZE - 0x10_0000);
-        // A bounded, aligned physical range still comes from the bottom
-        let range = memory
-            .allocate_physical_range(0x4_0000, 0x1_0000, 0, BOUND)
+        memory.map(0x8200_0000, 0x180_0000).unwrap();
+        let block = memory
+            .allocate_physical_range(HIGH - LOW, 0x1_0000, LOW, HIGH)
             .unwrap();
-        assert!(range + 0x4_0000 <= BOUND);
+        assert_eq!(block, LOW);
+        memory.free_physical_range(block, HIGH - LOW);
+        let small = memory
+            .allocate_physical_range(0x12C0, PAGE_SIZE, LOW, HIGH)
+            .unwrap();
+        let address = physical_to_window(small, PHYSICAL_4K_BASE);
+        assert!(address & 0x1FFF_FFFF >= LOW);
     }
 
     #[test]

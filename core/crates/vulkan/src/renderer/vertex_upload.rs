@@ -5,40 +5,74 @@
 
 use super::*;
 
-/// What each vertex slot reads: its fetch, and the index range the draw submits.
-struct SlotReach<'a> {
-    computed: &'a [Option<shader::ComputedFetch>],
-    slots: &'a [u32],
-    words: &'a [u32],
-    strides: &'a [u32],
-    range_strides: &'a [u32],
-    index_range: Option<(u32, u32)>,
-    patch_draw: bool,
-    slot_count: usize,
+/// Memory-export records of one draw: a pixel shader compressing a 2048×3072 texture to DXT5
+/// (UFC Undisputed 3) takes 24 MiB.
+const MEMEXPORT_BYTES_MAX: u64 = UPLOAD_BYTES / 2;
+
+/// Vertices an index list reaches, counted from vertex 0.
+fn vertex_count(indices: &[u32]) -> u64 {
+    let highest = indices.iter().copied().max();
+    highest.map_or(0, |highest| u64::from(highest) + 1)
 }
 
-/// The first and last word each vertex slot reads. A fetch of the vertex's own index starts
-/// at the lowest index. A computed index is bounded by the field it reads, such as a bone
-/// index. Any other fetch is read from word 0.
-fn vertex_slot_reach(
+/// The immutable part of preparing vertex fetches. Both screen bands of a
+/// tiled draw use the same shader layout, even when the buffers have changed.
+#[derive(Default)]
+pub(super) struct VertexPlan {
+    count: usize,
+    slots: [u32; shader::VERTEX_SLOTS],
+    strides: [u32; shader::VERTEX_SLOTS],
+    // (stride for the lower bound, words per vertex for the upper bound).
+    bounds: [(u32, u32); shader::VERTEX_SLOTS],
+    computed: bool,
+}
+
+type Reach = [(u32, u32); shader::VERTEX_SLOTS];
+
+impl VertexPlan {
+    pub(super) fn new(t: &Translated) -> Self {
+        let count = t.vertex_slots.len().min(shader::VERTEX_SLOTS);
+        let mut plan = Self {
+            count,
+            ..Self::default()
+        };
+        for i in 0..count {
+            let stride = t.vertex_strides[i];
+            plan.slots[i] = t.vertex_slots[i];
+            plan.strides[i] = stride;
+            plan.bounds[i] = (t.vertex_range_strides[i], t.vertex_words[i].max(stride));
+            plan.computed |= t.vertex_computed[i].is_some();
+        }
+        plan
+    }
+
+    /// The common case needs only the already prepared index list's limits.
+    fn direct_reach(&self, indices: Option<(u32, u32)>, patch: bool) -> Reach {
+        let mut reach = Reach::default();
+        if let Some((low, high)) = indices {
+            let first = if patch { 0 } else { low };
+            let vertices = high.saturating_add(1);
+            for (dst, &(stride, words)) in reach.iter_mut().zip(&self.bounds[..self.count]) {
+                *dst = (first.saturating_mul(stride), vertices.saturating_mul(words));
+            }
+        }
+        reach
+    }
+}
+
+/// Computed indices may depend on guest memory or constants changed between bands.
+fn computed_reach(
     field_ranges: &mut crate::vertex_index_reach::FieldRanges,
     field_bounds: &mut Vec<(crate::vertex_index_reach::FetchedField, (f32, f32))>,
     bus: &mut dyn GpuBus,
-    reach: SlotReach<'_>,
-) -> [(u32, u32); shader::VERTEX_SLOTS] {
-    let SlotReach {
-        computed,
-        slots,
-        words,
-        strides,
-        range_strides,
-        index_range,
-        patch_draw,
-        slot_count,
-    } = reach;
+    plan: &VertexPlan,
+    computed: &[Option<shader::ComputedFetch>],
+    index_range: Option<(u32, u32)>,
+) -> Reach {
+    let slots = &plan.slots[..plan.count];
     field_bounds.clear();
-    if let (Some((lowest, highest)), false) = (index_range, patch_draw) {
-        for fetch in computed.iter().take(slot_count).flatten() {
+    if let Some((lowest, highest)) = index_range {
+        for fetch in computed.iter().take(plan.count).flatten() {
             for &field in &fetch.fields {
                 let Some(&constant) = slots.get(field.slot) else {
                     continue;
@@ -71,13 +105,13 @@ fn vertex_slot_reach(
     let constant = |vector: u32, component: u32| {
         f32::from_bits(registers.get(reg::FLOAT_CONSTANTS + vector * 4 + component))
     };
-    for (slot, reach) in slot_reach.iter_mut().enumerate().take(slot_count) {
+    for (slot, reach) in slot_reach.iter_mut().enumerate().take(plan.count) {
         *reach = crate::vertex_index_reach::slot_words_with(
             computed[slot].as_ref(),
-            range_strides[slot],
-            words[slot].max(strides[slot]),
+            plan.bounds[slot].0,
+            plan.bounds[slot].1,
             index_range,
-            patch_draw,
+            false,
             &constant,
             &fetched,
         );
@@ -287,10 +321,7 @@ impl VulkanRenderer {
                 words as usize,
             )
         };
-        match bus.read_physical_bytes(address, words as usize * 4) {
-            Some(source) => copy_swapped_words(source, out, endian),
-            None => out.copy_from_slice(&read_swapped_words(bus, address, words as usize, endian)),
-        }
+        read_vertex_words(bus, address, out, endian);
         self.vertex_words_copied += u64::from(words);
         self.vertex_rewrites.entry(key).or_default().copied();
         self.vertex_words_window[lookup as usize][VertexRequest::Cached as usize] +=
@@ -402,15 +433,7 @@ impl VulkanRenderer {
                 copied as usize,
             )
         };
-        match bus.read_physical_bytes(source_address, bytes as usize) {
-            Some(source) => copy_swapped_words(source, out, endian),
-            None => out.copy_from_slice(&read_swapped_words(
-                bus,
-                source_address,
-                copied as usize,
-                endian,
-            )),
-        }
+        read_vertex_words(bus, source_address, out, endian);
         // The shader adds the element's word offset in the whole buffer
         let base = ((offset / 4) as u32).wrapping_sub(first_word);
         if reuse_upload {
@@ -858,39 +881,68 @@ impl VulkanRenderer {
         ))
     }
 
-    /// Zeroed room for every vertex's memory-export records, bound in the export slot.
-    /// `None` when the vertex shader does not export.
+    /// Zeroed room for the draw's memory-export records, named to the shader in the export
+    /// slots. `None` when neither shader exports.
     fn reserve_draw_memexport(
         &mut self,
-        vertex: u64,
+        (vertex, pixel): (u64, u64),
         indices: &[u32],
+        scissor: vk::Rect2D,
         slots: &mut [u32; shader::VERTEX_SLOTS],
         slots_in_cache: &mut u32,
     ) -> Result<Option<(u64, usize)>, String> {
-        let records = self.shaders[&vertex].as_ref().ok().and_then(|shader| {
-            shader
-                .translated
-                .memexport
-                .then_some(shader.translated.memexport_records)
-        });
-        let Some(records) = records else {
+        let vertex_records = self.exported_records(vertex);
+        let pixel_records = self.exported_records(pixel);
+        if vertex_records == 0 && pixel_records == 0 {
             return Ok(None);
-        };
-        let vertices = indices
-            .iter()
-            .copied()
-            .max()
-            .map_or(0, |highest| u64::from(highest) + 1);
-        let bytes = vertices * u64::from(records * shader::MEMEXPORT_RECORD_WORDS * 4);
-        if bytes > UPLOAD_BYTES / 4 {
-            return Err(format!("memory export of {vertices} vertices too large"));
         }
-        let bytes = bytes as usize;
-        let offset = self.upload_zeroed(bytes)?;
-        slots[shader::MEMEXPORT_SLOT] = (offset / 4) as u32;
-        // The records lie in the upload buffer
-        *slots_in_cache &= !(1 << shader::MEMEXPORT_SLOT);
+        if vertex_records != 0 && pixel_records != 0 {
+            return Err("memory export from both shaders of a draw".into());
+        }
+
+        if vertex_records != 0 {
+            let (offset, bytes) =
+                self.reserve_export_records(vertex_count(indices), vertex_records)?;
+            slots[shader::MEMEXPORT_SLOT] = (offset / 4) as u32;
+            // The records lie in the upload buffer
+            *slots_in_cache &= !(1 << shader::MEMEXPORT_SLOT);
+            return Ok(Some((offset, bytes)));
+        }
+
+        let used_slots = self.shaders[&vertex]
+            .as_ref()
+            .map_or(0, |shader| shader.translated.vertex_slots.len());
+        if used_slots > shader::MEMEXPORT_ROW_SLOT {
+            return Err("pixel memory export with no free vertex slots".into());
+        }
+        let row = scissor.extent.width;
+        let pixels = u64::from(row) * u64::from(scissor.extent.height);
+        let (offset, bytes) = self.reserve_export_records(pixels, pixel_records)?;
+
+        // The shader counts pixels from the target's corner, the records start at the scissor's
+        let first_pixel = (scissor.offset.y as u32)
+            .wrapping_mul(row)
+            .wrapping_add(scissor.offset.x as u32);
+        let skipped = first_pixel.wrapping_mul(pixel_records * shader::MEMEXPORT_RECORD_WORDS);
+        slots[shader::MEMEXPORT_SLOT] = ((offset / 4) as u32).wrapping_sub(skipped);
+        slots[shader::MEMEXPORT_ROW_SLOT] = row;
         Ok(Some((offset, bytes)))
+    }
+
+    /// Zeroed records (eA 0: not written) for `invocations` runs of a shader: offset and bytes.
+    fn reserve_export_records(
+        &mut self,
+        invocations: u64,
+        records: u32,
+    ) -> Result<(u64, usize), String> {
+        let bytes = invocations * u64::from(records * shader::MEMEXPORT_RECORD_WORDS * 4);
+        if bytes > MEMEXPORT_BYTES_MAX {
+            return Err(format!(
+                "memory export of {invocations} vertices or pixels too large"
+            ));
+        }
+        let offset = self.upload_zeroed(bytes as usize)?;
+        Ok((offset, bytes as usize))
     }
 
     /// Uploads the vertex words and index list one draw reads, and reserves memory-export
@@ -910,49 +962,32 @@ impl VulkanRenderer {
             lowest_index,
             tessellated,
             rectangles,
+            scissor,
         } = inputs;
-        // The vertex layout in arrays (the shader map is borrowed again below)
-        let translated = &self.shaders[&vertex].as_ref().expect("ok").translated;
-        let slot_count = translated.vertex_slots.len().min(shader::VERTEX_SLOTS);
-        let copy = |from: &[u32]| {
-            let mut array = [0u32; shader::VERTEX_SLOTS];
-            array[..slot_count].copy_from_slice(&from[..slot_count]);
-            array
-        };
-        let (vertex_slots_array, vertex_words, strides_array, range_strides, position) = (
-            copy(&translated.vertex_slots),
-            copy(&translated.vertex_words),
-            copy(&translated.vertex_strides),
-            copy(&translated.vertex_range_strides),
-            translated.position_fetch,
-        );
-        let (vertex_slots, strides) = (
-            &vertex_slots_array[..slot_count],
-            &strides_array[..slot_count],
-        );
+        let shader = self.shaders[&vertex].as_ref().expect("ok");
+        let translated = &shader.translated;
+        let plan = &shader.vertex_plan;
+        let position = translated.position_fetch;
         let position_format = translated.position_format;
         let position_signed = translated.position_signed;
         let position_index_computed = translated.position_index_computed;
         let vertices = vertex_upload_count(maximum_index);
         let patch_draw = tessellated || draw.primitive() == primitive::QUAD_PATCH;
         let index_range = maximum_index.map(|highest| (lowest_index.min(highest), highest));
-        let mut field_bounds = std::mem::take(&mut self.field_bounds);
-        let slot_reach = vertex_slot_reach(
-            &mut self.field_ranges,
-            &mut field_bounds,
-            bus,
-            SlotReach {
-                computed: &translated.vertex_computed,
-                slots: vertex_slots,
-                words: &vertex_words,
-                strides,
-                range_strides: &range_strides,
+        let slot_reach = if plan.computed && !patch_draw {
+            computed_reach(
+                &mut self.field_ranges,
+                &mut self.field_bounds,
+                bus,
+                plan,
+                &translated.vertex_computed,
                 index_range,
-                patch_draw,
-                slot_count,
-            },
-        );
-        self.field_bounds = field_bounds;
+            )
+        } else {
+            plan.direct_reach(index_range, patch_draw)
+        };
+        let (slots, steps, count) = (plan.slots, plan.strides, plan.count);
+        let (vertex_slots, strides) = (&slots[..count], &steps[..count]);
         let needed = |slot: usize| slot_reach[slot].1;
         // Vertex words go straight from guest memory into the upload buffer, swapped on the
         // way (one copy); rectangle lists change them and draw dumps print them first
@@ -1018,9 +1053,13 @@ impl VulkanRenderer {
             self.upload_draw_slots(bus, vertex_slots, &slot_reach, &data, direct)?;
         let (index_buffer, index_type, draw_indices, index_count) =
             self.place_draw_indices(&indices, cached_indices)?;
-        // Memory export: room for every vertex's records, zeroed (eA 0: not written)
-        let memexport_region =
-            self.reserve_draw_memexport(vertex, &indices, &mut slots, &mut slots_in_cache)?;
+        let memexport_region = self.reserve_draw_memexport(
+            (vertex, pixel),
+            &indices,
+            scissor,
+            &mut slots,
+            &mut slots_in_cache,
+        )?;
         Ok(PreparedVertices {
             indices,
             slots,
@@ -1055,5 +1094,30 @@ mod tests {
     fn a_short_clean_copy_doubles_when_the_draw_reads_past_it() {
         assert_eq!(vertex_copy_words(3, 10_000, Some(100)), 200);
         assert_eq!(vertex_copy_words(1025, 10_000, Some(8_000)), 10_000);
+    }
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+
+    #[test]
+    fn prepared_vertex_ranges_match_the_general_fetch_path() {
+        let mut plan = VertexPlan {
+            count: 4,
+            ..VertexPlan::default()
+        };
+        plan.bounds[..4].copy_from_slice(&[(0, 0), (3, 5), (0, u32::MAX), (32, 32)]);
+        for patch in [false, true] {
+            for indices in [None, Some((5, 11)), Some((u32::MAX - 1, u32::MAX))] {
+                let reach = plan.direct_reach(indices, patch);
+                for (i, &(stride, words)) in plan.bounds.iter().enumerate() {
+                    let expected = crate::vertex_index_reach::slot_words(
+                        None, stride, words, indices, patch, &|_, _| unreachable!(),
+                    );
+                    assert_eq!(reach[i], expected);
+                }
+            }
+        }
     }
 }

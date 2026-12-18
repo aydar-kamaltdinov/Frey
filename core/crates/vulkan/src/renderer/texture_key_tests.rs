@@ -117,7 +117,7 @@ fn packed_tail_bases_lie_sixteen_texels_along_the_long_side() {
         0x0000_0A00,
     ];
     assert_eq!(packed_base_offset(&trim, 256, 16), Some((0, 16)));
-    // Smaller side over 16: not in the tail; without PACKED_MIPS or untiled: neither
+    // Smaller side over 16: not in the tail; without PACKED_MIPS: neither
     assert_eq!(packed_base_offset(&tick, 32, 32), None);
     let unpacked = [
         tick[0],
@@ -136,7 +136,8 @@ fn packed_tail_bases_lie_sixteen_texels_along_the_long_side() {
         tick[4],
         tick[5],
     ];
-    assert_eq!(packed_base_offset(&linear, 8, 32), None);
+    // Linear textures pack their tail alike (Gears of War 2's 16×16 linear cube maps)
+    assert_eq!(packed_base_offset(&linear, 8, 32), Some((16, 0)));
     // Longer than its tile: the long side runs on through the pitch (DOOM 3 BFG), so only
     // the short side must fit; an 8:8:8:8 tile is 32 texels
     assert!(!packed_tail_unknown(&tick, 256, 16));
@@ -351,4 +352,23 @@ fn native_compressed_format_supports_dxn_bc5_and_dxt5a_bc4() {
     assert_eq!(normal.g, vk::ComponentSwizzle::G);
     assert_eq!(normal.b, vk::ComponentSwizzle::ZERO);
     assert_eq!(normal.a, vk::ComponentSwizzle::ONE);
+}
+
+#[test]
+fn linear_cube_faces_lie_thirty_two_rows_apart() {
+    use super::texture_source_face_stride;
+    // Gears of War 2's 16×16 8:8:8:8 linear cube (pitch 64): 64 × 32 × 4 bytes a face
+    let linear = frey_gpu::texture::FetchConstant::decode(&[
+        0x0080_4802,
+        0x0071_C086,
+        0x1401_E00F,
+        0x0028_0C14,
+        0x0000_00C3,
+        0x0000_0E00,
+    ]);
+    assert!(!linear.tiled);
+    assert_eq!(texture_source_face_stride(&linear, 1, 4), 8192);
+    // A face 32 rows high or more keeps its own rows (4 KB aligned)
+    let tall = frey_gpu::texture::FetchConstant { height: 64, width: 64, ..linear };
+    assert_eq!(texture_source_face_stride(&tall, 1, 4), 64 * 64 * 4);
 }

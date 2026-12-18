@@ -7,19 +7,48 @@ use std::collections::hash_map::Entry;
 
 use frey_gpu::fast_hash::FastMap;
 
-use crate::spirv::{op, Id, Module};
+use crate::spirv::{op, Id, Instructions, Module};
 
-pub(super) type Instruction = (u16, Vec<u32>);
+type Instruction<'a> = (u16, &'a [u32]);
+
+/// Keep common arithmetic keys inline. Arity matters even for zero operands.
+#[derive(PartialEq, Eq, Hash)]
+enum Operands {
+    Unary(Id),
+    Binary(Id, Id),
+    Ternary(Id, Id, Id),
+    // GLSL extended instructions include the import ID and operation number.
+    Four([Id; 4]),
+    Five([Id; 5]),
+    // A vec4 shuffle has two source IDs and four selectors in 0..8.
+    Shuffle(Id, Id, [u8; 4]),
+    Other(Box<[u32]>),
+}
+
+impl From<&[u32]> for Operands {
+    fn from(words: &[u32]) -> Self {
+        match *words {
+            [a] => Self::Unary(a),
+            [a, b] => Self::Binary(a, b),
+            [a, b, c] => Self::Ternary(a, b, c),
+            [a, b, c, d] => Self::Four([a, b, c, d]),
+            [a, b, c, d, e] => Self::Five([a, b, c, d, e]),
+            [a, b, x, y, z, w] if (x | y | z | w) < 8 => {
+                Self::Shuffle(a, b, [x as u8, y as u8, z as u8, w as u8])
+            }
+            _ => Self::Other(words.into()),
+        }
+    }
+}
 
 /// Values available only within the current block. At a new label their definitions may
 /// no longer dominate, and the prologue is emitted before any body definitions.
 #[derive(Default)]
 pub(super) struct BlockValues {
-    /// Swizzles and channel reads, by source value and channels.
-    pub(super) shuffles: FastMap<(Id, [u32; 4]), Id>,
+    /// Channel reads, including lanes known when the vector was built.
     pub(super) components: FastMap<(Id, u32), Id>,
     /// Pure instructions keyed by opcode, result type and operands.
-    computed: FastMap<(u16, Id, Vec<u32>), Id>,
+    computed: FastMap<(u16, Id, Operands), Id>,
     /// Relative uniform loads `c[index + a0]` keyed by `(a0_id, index)`.
     pub(super) relative_constants: FastMap<(Id, u32), Id>,
     /// Cached vector splat of the active lane mask.
@@ -28,7 +57,6 @@ pub(super) struct BlockValues {
 
 impl BlockValues {
     pub(super) fn clear(&mut self) {
-        self.shuffles.clear();
         self.components.clear();
         self.computed.clear();
         self.relative_constants.clear();
@@ -38,27 +66,21 @@ impl BlockValues {
     pub(super) fn emit_result(
         &mut self,
         module: &mut Module,
-        body: &mut Vec<Instruction>,
+        body: &mut Instructions,
         allow_reuse: bool,
         opcode: u16,
         result_type: Id,
         operands: &[u32],
     ) -> Id {
         let id = if allow_reuse && reusable(opcode, operands) {
-            match self
-                .computed
-                .entry((opcode, result_type, operands.to_vec()))
-            {
+            match self.computed.entry((opcode, result_type, operands.into())) {
                 Entry::Occupied(value) => return *value.get(),
                 Entry::Vacant(value) => *value.insert(module.id()),
             }
         } else {
             module.id()
         };
-        let mut words = Vec::with_capacity(2 + operands.len());
-        words.extend_from_slice(&[result_type, id]);
-        words.extend_from_slice(operands);
-        body.push((opcode, words));
+        body.result(opcode, result_type, id, operands);
         id
     }
 }
@@ -151,30 +173,38 @@ fn removable(opcode: u16, operands: &[u32]) -> bool {
 /// Trace operands from side effects through dense module IDs. Each definition enters the
 /// worklist at most once, including loop-carried Phi inputs. As before, literal operands
 /// aliasing an ID conservatively keep that value. Never size the table from an operand.
-pub(super) fn remove_unused(mut function: Vec<Instruction>, bound: Id) -> Vec<Instruction> {
+pub(super) fn remove_unused<'a>(
+    sections: &'a [Instructions],
+    bound: Id,
+) -> impl Iterator<Item = Instruction<'a>> {
+    let mut function = Vec::with_capacity(sections.iter().map(|s| s.iter().len()).sum());
     let mut definitions = vec![usize::MAX; bound as usize];
-    let mut live = vec![false; function.len()];
     let mut pending = Vec::new();
-    for (i, (opcode, words)) in function.iter().enumerate() {
-        if words.len() >= 2 && removable(*opcode, &words[2..]) {
-            definitions[words[1] as usize] = i;
+    for (opcode, words) in sections.iter().flat_map(Instructions::iter) {
+        let keep = words.len() < 2 || !removable(opcode, &words[2..]);
+        if keep {
+            pending.push(words);
         } else {
-            pending.push((i, 0));
+            definitions[words[1] as usize] = function.len();
         }
+        function.push((opcode, words, keep));
     }
-    while let Some((i, prefix)) = pending.pop() {
-        live[i] = true;
-        for &operand in &function[i].1[prefix..] {
-            if let Some(def) = definitions.get_mut(operand as usize) {
-                if *def != usize::MAX {
-                    pending.push((std::mem::replace(def, usize::MAX), 2));
-                }
+    while let Some(operands) = pending.pop() {
+        for &operand in operands {
+            let Some(def) = definitions.get_mut(operand as usize) else {
+                continue;
+            };
+            if *def != usize::MAX {
+                let (_, words, keep) = &mut function[std::mem::replace(def, usize::MAX)];
+                *keep = true;
+                // Result type and result ID are not inputs to the instruction.
+                pending.push(&words[2..]);
             }
         }
     }
-    let mut keep = live.into_iter();
-    function.retain(|_| keep.next().unwrap());
     function
+        .into_iter()
+        .filter_map(|(opcode, words, keep)| keep.then_some((opcode, words)))
 }
 
 #[cfg(test)]
@@ -182,11 +212,34 @@ mod tests {
     use super::*;
     use crate::spirv::glsl;
 
-    fn remove_unused(code: Vec<Instruction>) -> Vec<Instruction> {
-        super::remove_unused(code, 64)
+    fn remove_unused(code: Vec<(u16, Vec<u32>)>) -> Vec<(u16, Vec<u32>)> {
+        let mut section = Instructions::default();
+        for (opcode, words) in code {
+            section.push(opcode, &words);
+        }
+        super::remove_unused(&[section], 64)
+            .map(|(op, words)| (op, words.to_vec()))
+            .collect()
     }
 
     const MODF: u32 = 35;
+
+    #[test]
+    fn extended_instruction_keys_include_arity_and_the_last_operand() {
+        let key = |words: &[u32]| Operands::from(words);
+        assert!(key(&[1, 2, 3, 0]) != key(&[1, 2, 3, 0, 0]));
+        assert!(key(&[1, 2, 3, 4, 5]) != key(&[1, 2, 3, 4, 6]));
+        assert!(key(&[1, 2, 3, 4, 5]) == key(&[1, 2, 3, 4, 5]));
+    }
+
+    #[test]
+    fn shuffle_keys_preserve_both_sources_and_all_channel_bits() {
+        let key = |a, b, w| Operands::from(&[a, b, 0, 1, 2, w][..]);
+        assert!(matches!(key(10, 11, 7), Operands::Shuffle(..)));
+        assert!(key(10, 11, 7) != key(10, 11, 3));
+        assert!(key(10, 11, 7) != key(10, 12, 7));
+        assert!(key(10, 11, 7) != key(10, 11, 263));
+    }
 
     #[test]
     fn nested_back_edges_keep_only_the_live_cycle() {

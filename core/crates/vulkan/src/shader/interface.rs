@@ -30,6 +30,8 @@ pub(super) struct StageInterface {
     pub(super) patch_cell: Id,
     pub(super) clip_distance: Option<Id>,
     pub(super) frag_depth: Option<Id>,
+    /// gl_FragCoord, declared when first needed (one variable a built-in).
+    frag_coord: Option<Id>,
     /// Rasterizer inputs declared before the entry point if PARAM_GEN uses them.
     pub(super) param_gen_inputs: Option<ParamGenInputs>,
     /// Pixel inputs by location.
@@ -49,10 +51,26 @@ impl StageInterface {
 impl Builder {
     /// The vertex stage's trace, vertex word buffers and push constants (also as compute)
     fn declare_vertex_buffers_and_push(&mut self) {
-        let vec4 = self.vec4;
-
-        let input = self.m.pointer(value::STORAGE_INPUT, vec4);
+        let input = self.m.pointer(value::STORAGE_INPUT, self.vec4);
         self.declare_trace(input);
+
+        let block = self.declare_vertex_words();
+        self.declare_vertex_cache(block);
+        self.declare_push();
+    }
+
+    /// The buffer and push constants a memory export writes through. A vertex shader always
+    /// has them; a pixel shader gets them with its first export.
+    pub(super) fn declare_export_buffers(&mut self) {
+        if self.push != 0 {
+            return;
+        }
+        self.declare_vertex_words();
+        self.declare_push();
+    }
+
+    /// The upload buffer's words; returns the block type.
+    fn declare_vertex_words(&mut self) -> Id {
         // Vertex words: buffer block { uint words[] } (SPIR-V 1.0 storage buffer)
         let runtime = self.m.runtime_array(self.uint);
         self.m
@@ -70,6 +88,11 @@ impl Builder {
             value::DECORATION_BINDING,
             &[BINDING_VERTICES],
         );
+        block
+    }
+
+    fn declare_vertex_cache(&mut self, block: Id) {
+        let pointer = self.m.pointer(value::STORAGE_UNIFORM, block);
         let cache_pointer = if self.indexed_vertex_buffers {
             self.m.enable_storage_buffer_array_indexing();
             let buffers = self.m.array(block, 2);
@@ -85,6 +108,10 @@ impl Builder {
             value::DECORATION_BINDING,
             &[BINDING_VERTEX_CACHE],
         );
+    }
+
+    fn declare_push(&mut self) {
+        let vec4 = self.vec4;
         // Push constants (128 bytes): xy, zt, slots[2], point, program/round_mode, vport, su_vtx
         let uvec4 = self.m.vector(self.uint, 4);
         let slots = self.m.array(uvec4, 2);
@@ -315,24 +342,28 @@ impl Builder {
         }
     }
 
+    /// The pixel's gl_FragCoord: the trace's when it has one, else declared here once.
+    pub(super) fn fragment_coordinates(&mut self) -> Id {
+        let traced = self.trace.and_then(|trace| trace.coord);
+        if let Some(coord) = traced.or(self.stage_interface.frag_coord) {
+            return coord;
+        }
+        let input_vec4 = self.m.pointer(value::STORAGE_INPUT, self.vec4);
+        let coord = self.m.global(input_vec4, value::STORAGE_INPUT);
+        self.m.decorate(
+            coord,
+            value::DECORATION_BUILT_IN,
+            &[value::BUILT_IN_FRAG_COORD],
+        );
+        self.stage_interface.variables.push(coord);
+        self.stage_interface.frag_coord = Some(coord);
+        coord
+    }
+
     /// Declares the pixel built-ins that PARAM_GEN reads.
     fn declare_param_gen_inputs(&mut self) {
-        let (boolean, vec4) = (self.boolean, self.vec4);
-        // The pixel trace's gl_FragCoord when it has one (one variable a built-in)
-        let coord = match self.trace.and_then(|trace| trace.coord) {
-            Some(coord) => coord,
-            None => {
-                let input_vec4 = self.m.pointer(value::STORAGE_INPUT, vec4);
-                let coord = self.m.global(input_vec4, value::STORAGE_INPUT);
-                self.m.decorate(
-                    coord,
-                    value::DECORATION_BUILT_IN,
-                    &[value::BUILT_IN_FRAG_COORD],
-                );
-                self.stage_interface.variables.push(coord);
-                coord
-            }
-        };
+        let boolean = self.boolean;
+        let coord = self.fragment_coordinates();
         let input_bool = self.m.pointer(value::STORAGE_INPUT, boolean);
         let facing = self.m.global(input_bool, value::STORAGE_INPUT);
         self.m.decorate(

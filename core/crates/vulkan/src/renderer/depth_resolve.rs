@@ -6,15 +6,16 @@
 use ash::vk;
 use frey_gpu::bus::GpuBus;
 
-use super::resolve_pass::{color_resolve_span, resolve_output_rect, ColorResolveSpan};
-use super::{debug, PassEnd, Resolved, VulkanRenderer, DEPTH_FLOAT};
+use super::resolve_pass::{
+    color_resolve_span, destination_past_edge, resolve_output_rect, ColorResolveSpan,
+};
+use super::{debug, Image, PassEnd, Resolved, VulkanRenderer, DEPTH_FLOAT};
 use crate::geometry_state::reg;
 use crate::resolve_memory::{Layout, Ranges};
 use crate::slot_descriptors::ImageBindings;
 use crate::xenos_formats::{scissor_point, window_offset, DEPTH_STENCIL, RESOLVE_SWAP_RED_BLUE};
 
 impl VulkanRenderer {
-
     /// A depth resolve (RB_COPY_CONTROL source 4): the depth target's scissored region goes to
     /// an R32 float image at the destination, sampled as the 24_8 texture there (NFS MW's
     /// 1600×1600 shadow map). The depth is copied through a buffer (depth and color images
@@ -40,6 +41,12 @@ impl VulkanRenderer {
             self.ignored_note("depth resolve of a depth target never drawn skipped");
             return Ok(());
         }
+        let (address, crop) = destination_past_edge(
+            frey_gpu::bus::physical_address(dest_base),
+            [dest_width, dest_height],
+            crop,
+            4,
+        );
         let Some(ColorResolveSpan {
             width: image_width,
             height: image_height,
@@ -57,7 +64,6 @@ impl VulkanRenderer {
         let (wx, wy) = window_offset(bus.registers().get(reg::PA_SC_WINDOW_OFFSET));
         let source_x = rect.offset.x as u32;
         let source_y = rect.offset.y as u32;
-        let address = frey_gpu::bus::physical_address(dest_base);
         self.end_pass(PassEnd::ResolveDepth);
         self.depth_color.prepare_resolve(&self.context)?;
         // Sampled by the drawing that writes both outputs
@@ -225,47 +231,112 @@ impl VulkanRenderer {
         Ok(())
     }
 
-    /// The RGBA8 companion of the depth output at `address`, sized as the numeric output
-    /// (a differently sized one discarded); written by the caller
+    /// Match the RGBA8 companion to the numeric depth output. An unchanged
+    /// size must preserve prior bands. A resized output starts entirely clear.
     fn ensure_packed_depth(&mut self, address: u32, version: u64) -> Result<(), String> {
         let numeric = &self.resolved[&address].image;
         let (width, height) = (numeric.width, numeric.height);
-        let fits = self
+        let fits = |image: &Image| image.width == width && image.height == height;
+        if self
             .packed_depth
             .get(&address)
-            .is_some_and(|output| output.image.width == width && output.image.height == height);
-        if !fits {
-            if let Some(old) = self.packed_depth.remove(&address) {
-                self.discard_image(old.image);
+            .is_some_and(|p| fits(&p.image))
+        {
+            return Ok(());
+        }
+
+        // Reuse storage only. The previous layout orders the clear after any
+        // earlier reads on the queue, even when the previous draw is in flight.
+        let (image, layout) = match self.spare_packed_depth.take_if(|(image, _)| fits(image)) {
+            Some(spare) => spare,
+            None => {
+                let image = self
+                    .context
+                    .image(
+                        width,
+                        height,
+                        vk::Format::R8G8B8A8_UNORM,
+                        vk::ImageUsageFlags::SAMPLED
+                            | vk::ImageUsageFlags::COLOR_ATTACHMENT
+                            | vk::ImageUsageFlags::TRANSFER_DST
+                            | vk::ImageUsageFlags::TRANSFER_SRC,
+                        vk::ImageAspectFlags::COLOR,
+                    )
+                    .map_err(|error| error.to_string())?;
+                (image, vk::ImageLayout::UNDEFINED)
             }
-            let image = self
-                .context
-                .image(
-                    width,
-                    height,
-                    vk::Format::R8G8B8A8_UNORM,
-                    vk::ImageUsageFlags::SAMPLED
-                        | vk::ImageUsageFlags::COLOR_ATTACHMENT
-                        | vk::ImageUsageFlags::TRANSFER_DST
-                        | vk::ImageUsageFlags::TRANSFER_SRC,
-                    vk::ImageAspectFlags::COLOR,
-                )
-                .map_err(|error| error.to_string())?;
-            self.clear_new_image(image.image);
-            let mut output = Resolved::new(
-                image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                version,
-                Layout {
-                    base: address,
-                    pitch: width,
-                    height,
-                    texel_bytes: 4,
-                },
-            );
-            output.stale = Ranges::default();
-            self.packed_depth.insert(address, output);
+        };
+        self.clear_color_image(image.image, layout);
+        let memory = Layout {
+            base: address,
+            pitch: width,
+            height,
+            texel_bytes: 4,
+        };
+        let mut output = Resolved::new(
+            image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            version,
+            memory,
+        );
+        output.stale = Ranges::default();
+        if let Some(old) = self.packed_depth.insert(address, output) {
+            if let Some((unused, _)) = self.spare_packed_depth.replace((old.image, old.layout)) {
+                self.discard_image(unused);
+            }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::coverage_tests::rectangle_bus;
+    use super::*;
+
+    #[test]
+    #[ignore = "requires an available headless Vulkan device"]
+    fn packed_depth_preserves_bands_but_clears_a_reused_size() {
+        const BASE: u32 = 0x4000;
+        const SIDE: u32 = 32;
+        let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+        let mut bus = rectangle_bus(SIDE, SIDE);
+        for (reg, value) in [
+            (reg::RB_DEPTH_INFO, DEPTH_FLOAT | 1),
+            (reg::RB_DEPTH_CLEAR, 0xE000_00A5), // E4M20 .5, stencil A5.
+            (reg::RB_COPY_DEST_BASE, BASE),
+            (reg::RB_COPY_DEST_PITCH, SIDE | (SIDE << 16)),
+        ] {
+            bus.registers.set(reg, value);
+        }
+        let target = renderer.color_target(&mut bus).unwrap();
+        let area = vk::Rect2D::default().extent(vk::Extent2D {
+            width: SIDE,
+            height: SIDE,
+        });
+        renderer
+            .clear_rect(&mut bus, target, area, false, true)
+            .unwrap();
+        renderer.resolve_depth(&mut bus, area, [0, 0]).unwrap();
+        let original = renderer.packed_depth[&BASE].image.image;
+
+        let ensure = |r: &mut VulkanRenderer, width| {
+            r.ensure_resolve_output(BASE, width, SIDE, vk::Format::R32_SFLOAT, 4, false, true)
+                .unwrap();
+            r.ensure_packed_depth(BASE, r.resolved[&BASE].version).unwrap();
+            r.packed_depth[&BASE].image.image
+        };
+        let read = |r: &mut VulkanRenderer| {
+            r.finish().unwrap();
+            let packed = &r.packed_depth[&BASE];
+            r.context.read_image(&packed.image, packed.layout).unwrap()
+        };
+        assert_eq!(ensure(&mut renderer, SIDE), original);
+        let pixels = (SIDE * SIDE) as usize;
+        assert_eq!(read(&mut renderer), [0xA5u8, 0, 0, 0xE0].repeat(pixels));
+
+        assert_ne!(ensure(&mut renderer, 2 * SIDE), original);
+        assert_eq!(ensure(&mut renderer, SIDE), original);
+        assert_eq!(read(&mut renderer), vec![0; pixels * 4]);
     }
 }

@@ -5,6 +5,15 @@
 
 use super::*;
 
+pub(super) fn texture_layout(fetch: &FetchConstant, address: u32) -> Layout {
+    Layout {
+        base: address,
+        pitch: fetch.width.next_multiple_of(tiling::TILE),
+        height: fetch.height,
+        texel_bytes: resolve_texel_bytes(fetch.format),
+    }
+}
+
 impl VulkanRenderer {
     /// Whether the cached texture `key` was written since its copy: by its memory's write
     /// count when the bus keeps one (no lock), else `take_dirty`.
@@ -77,7 +86,8 @@ impl VulkanRenderer {
         version
     }
     /// Before a texture's memory is copied: writes from now on count (`GpuBus::watch`), and its
-    /// write count before is the copy's (`version_then_watch`).
+    /// write count before is the copy's (`version_then_watch`). A polled texture has its hash
+    /// taken instead.
     pub(super) fn watch_texture(
         &mut self,
         bus: &mut dyn GpuBus,
@@ -85,29 +95,42 @@ impl VulkanRenderer {
         address: u32,
         bytes: u32,
     ) {
-        if let Some(texture) = self.textures.get_mut(key) {
-            if texture.volatility.is_polled(self.frames) {
-                if texture.volatility.checked_submission == self.submissions {
-                    texture.version = None;
-                    self.watched_version = None;
-                    return;
-                }
-                if let Some(slice) = bus.physical_bytes(address, bytes as usize) {
-                    texture
-                        .volatility
-                        .record_hash(self.submissions, bytes_hash(slice));
-                    texture.version = None;
-                    self.watched_version = None;
-                    return;
-                }
-            }
-        }
-        let version = Self::version_then_watch(bus, address, bytes);
-        self.watched_version = version;
-        if let Some(texture) = self.textures.get_mut(key) {
-            texture.version = version;
-        }
+        self.watched_version = if self.hash_polled_texture(bus, key, address, bytes) {
+            None
+        } else {
+            Self::version_then_watch(bus, address, bytes)
+        };
     }
+
+    /// Takes the hash of a polled texture's memory, unless `texture_dirty` just did; false for
+    /// a texture that is not polled or whose memory the bus does not lend.
+    fn hash_polled_texture(
+        &mut self,
+        bus: &mut dyn GpuBus,
+        key: &crate::texture_cache_log::Key,
+        address: u32,
+        bytes: u32,
+    ) -> bool {
+        let (frame, submission) = (self.frames, self.submissions);
+        let polled = self
+            .textures
+            .get_mut(key)
+            .map(|texture| &mut texture.volatility)
+            .filter(|volatility| volatility.is_polled(frame));
+        let Some(volatility) = polled else {
+            return false;
+        };
+        if volatility.changed.is_some_and(|taken| taken.submission == submission) {
+            return true;
+        }
+        let Some(memory) = bus.physical_bytes(address, bytes as usize) else {
+            return false;
+        };
+        let hash = bytes_hash(memory);
+        volatility.changed = Some(PolledHash { submission, hash });
+        true
+    }
+
     /// The top-left `width` × `height` of the resolve output at `address` (in shader-read
     /// layout) as an image of its own, copied again after any resolve since the last copy
     /// The texture at `address` (`width` × `height`) made of `parts` of resolve outputs (or
@@ -486,12 +509,7 @@ impl VulkanRenderer {
                 height: fetch.height,
                 ..r.memory
             },
-            None => Layout {
-                base: address,
-                pitch: fetch.width.next_multiple_of(tiling::TILE),
-                height: fetch.height,
-                texel_bytes: resolve_texel_bytes(fetch.format),
-            },
+            None => texture_layout(fetch, address),
         };
         if let Some(r) = exact {
             let whole = fetch.height <= r.image.height;
@@ -912,321 +930,4 @@ impl VulkanRenderer {
             memory_only: classified.memory_only,
         })
     }
-    /// `texture_uncached`, answered from `texture_memo` when the same fetch constant was asked
-    /// since nothing it depends on changed: no watched memory written (the bus's write epoch),
-    /// no texture image made or replaced, no image destroyed. Memory textures only (resolve
-    /// outputs, cubes and volumes always go the long way). The long way checked the texture's
-    /// memory and looked up several maps for every texture of every draw (12 % of the GPU
-    /// thread in Fable II, the same few textures drawn with thousands of times a frame)
-    /// `TextureStamp` now
-    pub(super) fn texture_stamp(&self, bus: &dyn GpuBus) -> TextureStamp {
-        self.texture_stamp_with_epoch(bus.texture_epoch())
-    }
-    pub(super) fn texture_stamp_with_epoch(&self, epoch: Option<u64>) -> TextureStamp {
-        TextureStamp {
-            epoch,
-            texture_generation: self.texture_generation,
-            view_generation: self.view_generation,
-            resolved_generation: self.resolved_generation,
-            resolve_coverage_generation: self.resolve_coverage_generation,
-            resolved_writes: self.resolved_writes,
-            resolved_states: self.resolved_states,
-            float10_restoring: self.float10_restoring,
-        }
-    }
-    /// Whether the texture of these fetch words is answered from the memos: all but a cube
-    /// over resolve outputs (its faces copied again when one changes, which no stamp follows)
-    pub(super) fn texture_memoizable(&self, words: &[u32; 6]) -> bool {
-        let cube = (words[5] >> 9) & 3 == TEXTURE_DIMENSION_CUBE;
-        if self.resolved_cubes.is_empty() && !cube {
-            return true;
-        }
-        let address = frey_gpu::bus::physical_address(words[1] & 0xFFFF_F000);
-        !self.resolved_cubes.contains_key(&address)
-            && !(cube && self.resolved.contains_key(&address))
-    }
-    pub(super) fn timed_texture_uncached(
-        &mut self,
-        bus: &mut dyn GpuBus,
-        words: [u32; 6],
-    ) -> Result<(SampledView, TextureMemoKind), String> {
-        let began = crate::frame_costs::now_nanos();
-        let uploads = self.upload_reasons.iter().sum::<u64>();
-        let submission = self.rec.submission_wait_nanos();
-        let fence = self.fence_wait_nanos;
-        let result = self.texture_uncached(bus, words);
-        if self.upload_reasons.iter().sum::<u64>() != uploads {
-            let elapsed = crate::frame_costs::now_nanos() - began;
-            self.texture_upload_nanos += elapsed;
-            let costs = &mut self.frame_costs.uploads;
-            costs.submit_wait += self.rec.submission_wait_nanos() - submission;
-            costs.fence_wait += self.fence_wait_nanos - fence;
-            if elapsed > costs.longest.0 {
-                let fetch = FetchConstant::decode(&words);
-                let (width, height) = if (words[5] >> 9) & 3 == TEXTURE_DIMENSION_3D {
-                    ((words[2] & 0x7FF) + 1, ((words[2] >> 11) & 0x7FF) + 1)
-                } else {
-                    (fetch.width, fetch.height)
-                };
-                costs.longest = (elapsed, fetch.format, width, height);
-            }
-        }
-        result
-    }
-    #[cfg(test)]
-    pub(super) fn texture(&mut self, bus: &mut dyn GpuBus, constant: u32) -> Result<vk::ImageView, String> {
-        let base = reg::FETCH_CONSTANTS + 6 * constant;
-        let words = std::array::from_fn(|i| bus.registers().get(base + i as u32));
-        self.texture_words(bus, words).map(|view| view.handle)
-    }
-    #[cfg(test)]
-    pub(super) fn texture_words(
-        &mut self,
-        bus: &mut dyn GpuBus,
-        words: [u32; 6],
-    ) -> Result<SampledView, String> {
-        self.texture_words_classified(bus, words)
-            .map(|classified| classified.view)
-    }
-    /// Whether a remembered texture view still matches the outputs and the memory epoch.
-    fn texture_memo_current(&self, stamp: TextureMemoStamp, epoch: u64) -> bool {
-        match stamp {
-            TextureMemoStamp::Memory {
-                texture_epoch,
-                texture_generation,
-                view_generation,
-                resolve_coverage_generation,
-                polled_submission,
-            } => {
-                texture_epoch == epoch
-                    && texture_generation == self.texture_generation
-                    && view_generation == self.view_generation
-                    && resolve_coverage_generation == self.resolve_coverage_generation
-                    && polled_submission.is_none_or(|sub| sub == self.submissions)
-            }
-            TextureMemoStamp::WholeResolve {
-                address,
-                version,
-                stale_version,
-                texture_epoch,
-                view_generation,
-            } => {
-                texture_epoch == epoch
-                    && view_generation == self.view_generation
-                    && self.resolved.get(&address).is_some_and(|r| {
-                        r.version == version
-                            && r.stale_version == stale_version
-                            && r.layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-                    })
-            }
-            TextureMemoStamp::PackedDepth {
-                address,
-                version,
-                swapped,
-                texture_epoch,
-                view_generation,
-            } => {
-                texture_epoch == epoch
-                    && view_generation == self.view_generation
-                    && self.resolved.get(&address).is_some_and(|r| {
-                        r.image.format == vk::Format::R32_SFLOAT && r.version == version
-                    })
-                    && self.packed_depth.get(&address).is_some_and(|p| {
-                        p.version == version
-                            && p.swapped == swapped
-                            && p.layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-                    })
-            }
-            TextureMemoStamp::CroppedResolve {
-                sources,
-                count,
-                resolved_generation,
-                texture_epoch,
-                view_generation,
-            } => {
-                texture_epoch == epoch
-                    && view_generation == self.view_generation
-                    && resolved_generation == self.resolved_generation
-                    && sources[..usize::from(count)].iter().all(
-                        |&(addr, version, stale_version)| {
-                            self.resolved.get(&addr).is_some_and(|r| {
-                                r.version == version && r.stale_version == stale_version
-                            })
-                        },
-                    )
-            }
-            TextureMemoStamp::Full(at, polled_sub) => {
-                at == self.texture_stamp_with_epoch(Some(epoch))
-                    && polled_sub.is_none_or(|sub| sub == self.submissions)
-            }
-        }
-    }
-
-    /// The memo stamp for a texture looked up just now. A source that moved during the
-    /// lookup is stamped as the whole frame.
-    fn remembered_texture_stamp(
-        &self,
-        kind: TextureMemoKind,
-        epoch: u64,
-        stamp: TextureStamp,
-    ) -> TextureMemoStamp {
-        match kind {
-            TextureMemoKind::Memory { polled } => TextureMemoStamp::Memory {
-                texture_epoch: epoch,
-                texture_generation: stamp.texture_generation,
-                view_generation: stamp.view_generation,
-                resolve_coverage_generation: stamp.resolve_coverage_generation,
-                polled_submission: polled.then_some(self.submissions),
-            },
-            TextureMemoKind::WholeResolve(address) => match self.resolved.get(&address) {
-                Some(r) if r.layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => {
-                    TextureMemoStamp::WholeResolve {
-                        address,
-                        version: r.version,
-                        stale_version: r.stale_version,
-                        texture_epoch: epoch,
-                        view_generation: stamp.view_generation,
-                    }
-                }
-                _ => TextureMemoStamp::Full(stamp, None),
-            },
-            TextureMemoKind::PackedDepth(address) => {
-                match (self.resolved.get(&address), self.packed_depth.get(&address)) {
-                    (Some(r), Some(p))
-                        if r.image.format == vk::Format::R32_SFLOAT
-                            && p.version == r.version
-                            && p.layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL =>
-                    {
-                        TextureMemoStamp::PackedDepth {
-                            address,
-                            version: p.version,
-                            swapped: p.swapped,
-                            texture_epoch: epoch,
-                            view_generation: stamp.view_generation,
-                        }
-                    }
-                    _ => TextureMemoStamp::Full(stamp, None),
-                }
-            }
-            TextureMemoKind::CroppedResolve { sources, count } => {
-                let mut stamped = [(0u32, 0u64, 0u64); MAX_MEMO_RESOLVE_PARTS];
-                let mut all_live = true;
-                for (slot, &addr) in stamped
-                    .iter_mut()
-                    .zip(&sources[..usize::from(count)])
-                {
-                    match self.resolved.get(&addr) {
-                        Some(r) => *slot = (addr, r.version, r.stale_version),
-                        None => {
-                            all_live = false;
-                            break;
-                        }
-                    }
-                }
-                if all_live {
-                    TextureMemoStamp::CroppedResolve {
-                        sources: stamped,
-                        count,
-                        resolved_generation: stamp.resolved_generation,
-                        texture_epoch: epoch,
-                        view_generation: stamp.view_generation,
-                    }
-                } else {
-                    TextureMemoStamp::Full(stamp, None)
-                }
-            }
-            TextureMemoKind::Full { polled } => {
-                TextureMemoStamp::Full(stamp, polled.then_some(self.submissions))
-            }
-        }
-    }
-
-    pub(super) fn texture_words_classified(
-        &mut self,
-        bus: &mut dyn GpuBus,
-        words: [u32; 6],
-    ) -> Result<ClassifiedView, String> {
-        let Some(epoch) = bus.texture_epoch() else {
-            return self
-                .timed_texture_uncached(bus, words)
-                .map(|(view, _)| ClassifiedView {
-                    view,
-                    memory_only: false,
-                });
-        };
-        // Cubes made of resolve outputs go the long way (copied again when a face's version
-        // changed, which no stamp here follows). A draw restoring a 7e3 surface reads its
-        // outputs' numeric values rather than 7e3 bits and bypasses the memo.
-        if !self.texture_memoizable(&words) || self.float10_restoring {
-            self.texture_memo_misses[0] += 1;
-            return self
-                .timed_texture_uncached(bus, words)
-                .map(|(view, _)| ClassifiedView {
-                    view,
-                    memory_only: false,
-                });
-        }
-        let memo_key = texture_memo_key(words);
-        if let Some(&(entry_stamp, view)) = self.texture_memo.get(&memo_key) {
-            let memory_only = matches!(entry_stamp, TextureMemoStamp::Memory { .. });
-            let valid = self.texture_memo_current(entry_stamp, epoch);
-            if valid {
-                self.texture_memo_hits += 1;
-                return Ok(ClassifiedView { view, memory_only });
-            }
-            let epoch_changed = match entry_stamp {
-                TextureMemoStamp::Memory { texture_epoch, .. }
-                | TextureMemoStamp::WholeResolve { texture_epoch, .. }
-                | TextureMemoStamp::PackedDepth { texture_epoch, .. }
-                | TextureMemoStamp::CroppedResolve { texture_epoch, .. } => texture_epoch != epoch,
-                TextureMemoStamp::Full(at, _) => at.epoch != Some(epoch),
-            };
-            self.texture_memo_misses[if epoch_changed { 2 } else { 3 }] += 1;
-        } else {
-            self.texture_memo_misses[4] += 1;
-        }
-        let stamp = self.texture_stamp_with_epoch(Some(epoch));
-        let (view, kind) = self.timed_texture_uncached(bus, words)?;
-        let memoizable = self.texture_memoizable(&words);
-        let memory_only = memoizable && matches!(kind, TextureMemoKind::Memory { .. });
-        // Stored with the stamp from before the call: a write during it leaves it stale
-        if memoizable {
-            if self.texture_memo.len() >= TEXTURE_MEMO_ENTRIES {
-                self.texture_memo.clear();
-            }
-            let entry_stamp = self.remembered_texture_stamp(kind, epoch, stamp);
-            self.texture_memo.insert(memo_key, (entry_stamp, view));
-        }
-        Ok(ClassifiedView { view, memory_only })
-    }
-    pub(super) fn texture_memory_result(
-        &mut self,
-        view: SampledView,
-        key: &crate::texture_cache_log::Key,
-        address: u32,
-        bytes: u32,
-    ) -> (SampledView, TextureMemoKind) {
-        let frame = self.frames;
-        let (polled, mip_span) = self.textures.get(key).map_or((false, None), |texture| {
-            let mip = texture
-                .mips
-                .map(|(a, b, _)| (a, a.saturating_add(b)))
-                .or_else(|| {
-                    texture
-                        .sparse_mips
-                        .as_ref()
-                        .map(|s| (s.address, s.address.saturating_add(s.bytes)))
-                });
-            (texture.is_polled(frame), mip)
-        });
-        let overlaps = self.resolve_overlaps((address, address.saturating_add(bytes)))
-            || mip_span.is_some_and(|range| self.resolve_overlaps(range));
-        let kind = if overlaps {
-            TextureMemoKind::Full { polled }
-        } else {
-            TextureMemoKind::Memory { polled }
-        };
-        (view, kind)
-    }
-
 }

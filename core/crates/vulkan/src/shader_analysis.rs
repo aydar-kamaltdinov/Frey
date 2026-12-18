@@ -81,9 +81,26 @@ impl ControlConstants {
 /// The bool constants and loop ids a shader's control flow reads: only those enter the key of
 /// its translation
 pub fn control_constants_used(words: &[u32]) -> (Vec<u32>, Vec<u32>) {
-    let slots = slots(words);
+    let inputs = program_inputs(words);
+    (inputs.bools, inputs.loops)
+}
+
+pub(crate) struct ProgramInputs {
+    pub bools: Vec<u32>,
+    pub loops: Vec<u32>,
+    pub used_slots: usize,
+}
+
+/// Include the complete control region and every EXEC range, even conditional
+/// clauses and jump targets after the first EXEC_END.
+pub(crate) fn program_inputs(words: &[u32]) -> ProgramInputs {
+    let clauses = control_flow(&slots(words));
+    let mut used_slots = clauses.len().div_ceil(2);
     let (mut bools, mut loops) = (Vec::new(), Vec::new());
-    for clause in control_flow(&slots) {
+    for clause in clauses {
+        if clause.opcode().is_exec() && clause.exec_count() != 0 {
+            used_slots = used_slots.max((clause.exec_address() + clause.exec_count()) as usize);
+        }
         match clause.opcode() {
             CfOpcode::CondExec
             | CfOpcode::CondExecEnd
@@ -96,7 +113,11 @@ pub fn control_constants_used(words: &[u32]) -> (Vec<u32>, Vec<u32>) {
             _ => {}
         }
     }
-    (bools, loops)
+    ProgramInputs {
+        bools,
+        loops,
+        used_slots,
+    }
 }
 
 /// Texture fetch constants (`0..32`) referenced by `FETCH_TEXTURE`, `FETCH_GET_WEIGHTS` or

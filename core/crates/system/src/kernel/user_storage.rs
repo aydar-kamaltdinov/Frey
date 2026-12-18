@@ -11,6 +11,7 @@
 //! signed-in                         XUID (16 hex digits) of user 0's profile at the last sign-in
 //! <xuid>/gamertag                   the profile's name (UTF-8)
 //! <xuid>/settings/<title>.bin       profile settings titles wrote (`SettingValue` records)
+//! <xuid>/achievements/<title>       achievements earned: a line each, id and FILETIME (decimal)
 //! <xuid>/content/<title>/<type>/<file name>/display-name   the package's name (UTF-16 LE)
 //! <xuid>/content/<title>/<type>/<file name>/files/...      its files and directories
 //! ```
@@ -251,6 +252,37 @@ impl Storage {
             bytes.extend_from_slice(&value.bytes);
         }
         write_whole(&self.settings_path(xuid, title), &bytes)
+    }
+
+    fn achievements_path(&self, xuid: u64, title: u32) -> PathBuf {
+        self.profile_directory(xuid)
+            .join("achievements")
+            .join(format!("{title:08X}"))
+    }
+
+    /// The achievements of `title` profile `xuid` earned: id → FILETIME
+    pub fn achievements(&self, xuid: u64, title: u32) -> BTreeMap<u32, u64> {
+        std::fs::read_to_string(self.achievements_path(xuid, title))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| {
+                let (id, time) = line.split_once(' ')?;
+                Some((id.parse().ok()?, time.parse().ok()?))
+            })
+            .collect()
+    }
+
+    pub fn save_achievements(
+        &self,
+        xuid: u64,
+        title: u32,
+        earned: &BTreeMap<u32, u64>,
+    ) -> io::Result<()> {
+        let text: String = earned
+            .iter()
+            .map(|(id, time)| format!("{id} {time}\n"))
+            .collect();
+        write_whole(&self.achievements_path(xuid, title), text.as_bytes())
     }
 
     /// Every package of `title` stored for `owner` (unreadable ones are left out)
@@ -505,6 +537,17 @@ mod tests {
             settings
         );
         assert!(storage.settings(0xE000_0000_0000_0001, 1).is_empty());
+    }
+
+    #[test]
+    fn earned_achievements_round_trip() {
+        let scratch = Scratch::new("achievements");
+        let storage = Storage::at(scratch.0.clone());
+        let earned = BTreeMap::from([(59, 134_000_000_000_000_000), (7, 1)]);
+        storage.save_achievements(5, 1, &earned).unwrap();
+        assert_eq!(storage.achievements(5, 1), earned);
+        assert!(storage.achievements(5, 2).is_empty());
+        assert!(storage.achievements(6, 1).is_empty());
     }
 
     #[test]

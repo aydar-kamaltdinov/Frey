@@ -58,12 +58,9 @@ pub(super) fn emit(
     let mut dot4_count = 0usize;
     while start_index + count < range_end {
         let idx = start_index + count;
-        if count > 0
-            && (builder.is_jump_target(idx) || backward_jump_to(cfs, idx, range_end).is_some())
-        {
-            break;
-        }
-        if count == 0 && backward_jump_to(cfs, idx, range_end).is_some() {
+        // emit_clauses already handled a back edge to the first clause.
+        // Every later jump target (forward or backward) ends this run.
+        if count > 0 && builder.is_jump_target(idx) {
             break;
         }
         let cf = cfs[idx];

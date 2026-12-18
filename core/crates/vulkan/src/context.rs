@@ -141,6 +141,19 @@ pub struct Image {
     pub levels: u32,
 }
 
+/// Bytes per texel in a staging buffer, before packing into a guest format.
+pub(crate) fn texel_bytes(format: vk::Format) -> u32 {
+    match format {
+        vk::Format::R16G16B16A16_SFLOAT
+        | vk::Format::R16G16B16A16_SNORM
+        | vk::Format::R32G32_SFLOAT => 8,
+        vk::Format::R32G32B32A32_SFLOAT => 16,
+        vk::Format::R8_UNORM => 1,
+        vk::Format::R16_SFLOAT | vk::Format::R16_UNORM | vk::Format::R8G8_UNORM => 2,
+        _ => 4,
+    }
+}
+
 impl Context {
     pub fn new() -> Result<Self, DeviceError> {
         let device = Device::new()?;
@@ -621,6 +634,16 @@ impl Context {
         format: vk::Format,
         usage: vk::ImageUsageFlags,
     ) -> Result<Image, vk::Result> {
+        self.image_cube_mapped(size, format, usage, vk::ComponentMapping::default())
+    }
+
+    pub(crate) fn image_cube_mapped(
+        &self,
+        size: u32,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        components: vk::ComponentMapping,
+    ) -> Result<Image, vk::Result> {
         // SAFETY: object creation with valid infos; the memory is bound once
         unsafe {
             let image = self.vk().create_image(
@@ -646,6 +669,7 @@ impl Context {
                 &vk::ImageViewCreateInfo::default()
                     .image(image)
                     .view_type(vk::ImageViewType::CUBE)
+                    .components(components)
                     .format(format)
                     .subresource_range(range(vk::ImageAspectFlags::COLOR)),
                 None,
@@ -797,18 +821,7 @@ impl Context {
         image: &Image,
         layout: vk::ImageLayout,
     ) -> Result<Vec<u8>, vk::Result> {
-        // Bytes a texel: reading every format as 4 left half of a 16:16:16:16 float image out
-        // (Fable II's scene dumps read as black where the ground was)
-        let texel = match image.format {
-            vk::Format::R16G16B16A16_SFLOAT
-            | vk::Format::R16G16B16A16_SNORM
-            | vk::Format::R32G32_SFLOAT => 8,
-            vk::Format::R32G32B32A32_SFLOAT => 16,
-            vk::Format::R8_UNORM => 1,
-            vk::Format::R16_SFLOAT | vk::Format::R16_UNORM | vk::Format::R8G8_UNORM => 2,
-            _ => 4,
-        };
-        let size = image.width as u64 * image.height as u64 * texel;
+        let size = image.width as u64 * image.height as u64 * u64::from(texel_bytes(image.format));
         let staging = self.buffer(size, vk::BufferUsageFlags::TRANSFER_DST, true)?;
         self.submit_and_wait(|device, command| {
             barrier(

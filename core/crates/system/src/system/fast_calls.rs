@@ -692,7 +692,9 @@ fn run_with_kthread(
             return Ok(Some(FastExit::EndQuantum));
         }
         // Uncontended event sets and resets serialize through `Contended`: when a waiter is
-        // parked on the event, setting it falls back to the kernel so `wake_held` runs.
+        // parked on the event, setting it falls back to the kernel so `wake_held` runs, and so
+        // does resetting it: between the kernel's set and its wake, a reset here would take the
+        // signal and leave the waiter asleep.
         FastCall::SetEvent => {
             let handle = argument(0) as u32;
             if answers.mutant_object(handle).is_err() {
@@ -719,11 +721,11 @@ fn run_with_kthread(
             if answers.mutant_object(handle).is_err() {
                 return Ok(None);
             }
-            let _held = answers.contended.lock().unwrap_or_else(|p| p.into_inner());
+            let held = answers.contended.lock().unwrap_or_else(|p| p.into_inner());
             let Ok(object) = answers.mutant_object(handle) else {
                 return Ok(None);
             };
-            if !is_event(memory, object)? {
+            if !is_event(memory, object)? || held.contains(&object) {
                 return Ok(None);
             }
             objects::set_signal_state(memory, object, 0)?;
@@ -747,8 +749,8 @@ fn run_with_kthread(
             if object == 0 {
                 return Ok(None);
             }
-            let _held = answers.contended.lock().unwrap_or_else(|p| p.into_inner());
-            if !is_event(memory, object)? {
+            let held = answers.contended.lock().unwrap_or_else(|p| p.into_inner());
+            if !is_event(memory, object)? || held.contains(&object) {
                 return Ok(None);
             }
             let previous = objects::signal_state(memory, object)?;
@@ -839,23 +841,28 @@ fn try_wait_object(
 ) -> Result<Result<u64, MutantOutcome>, MemoryFault> {
     let kind = objects::object_type(memory, object)?;
     let signal = objects::signal_state(memory, object)?;
+    // Taking the signal of an object other threads wait for decides who gets it: the kernel's
+    // work. A poll must not say TIMEOUT either: the object is signaled
+    let taken_by_wait = matches!(
+        kind,
+        objects::ObjectType::SynchronizationEvent | objects::ObjectType::Semaphore
+    );
+    if taken_by_wait && signal > 0 && held.contains(&object) {
+        return Ok(Err(MutantOutcome::OtherObject));
+    }
     let satisfied = match kind {
         objects::ObjectType::NotificationEvent => signal > 0,
         objects::ObjectType::SynchronizationEvent => {
-            if signal > 0 && !held.contains(&object) {
+            if signal > 0 {
                 objects::set_signal_state(memory, object, 0)?;
-                true
-            } else {
-                false
             }
+            signal > 0
         }
         objects::ObjectType::Semaphore => {
-            if signal > 0 && !held.contains(&object) {
+            if signal > 0 {
                 objects::set_signal_state(memory, object, signal - 1)?;
-                true
-            } else {
-                false
             }
+            signal > 0
         }
         objects::ObjectType::Mutant => {
             let owner = memory.read_u32(object + MUTANT_OWNER)?;
@@ -1592,6 +1599,66 @@ mod tests {
             expected[..],
             "nothing past the room is written"
         );
+    }
+
+    #[test]
+    fn a_signaled_object_with_a_waiter_is_left_to_the_kernel() {
+        const OBJECT: u32 = 0x2000;
+        const ZERO_TIMEOUT: u32 = 0x2100;
+        const PCR: u32 = 0x3000;
+        const HANDLE: u32 = crate::kernel::handles::FIRST_HANDLE + 4;
+        let answers = no_answers();
+        answers.handles.store(HANDLE, OBJECT);
+        answers.contended.lock().unwrap().insert(OBJECT);
+        let mut memory = GuestMemory::new();
+        memory.map(0x1000, 0x4000).unwrap();
+        let call = |memory: &mut GuestMemory, which: FastCall, arguments: [u32; 5]| {
+            let mut state = ThreadState::default();
+            state.gpr[13] = PCR as u64;
+            for (index, argument) in arguments.into_iter().enumerate() {
+                state.gpr[3 + index] = argument as u64;
+            }
+            let exit = run(which, 0, &mut state, memory, &answers).unwrap();
+            exit.map(|_| state.gpr[3] as u32)
+        };
+        let poll_handle = [HANDLE, 0, 0, ZERO_TIMEOUT, 0];
+        let poll_object = [OBJECT, 0, 0, 0, ZERO_TIMEOUT];
+        for kind in [
+            objects::ObjectType::SynchronizationEvent,
+            objects::ObjectType::Semaphore,
+        ] {
+            objects::initialize(&mut memory, OBJECT, kind, 1).unwrap();
+            // Another thread waits for this object and one more, so it stays signaled: a poll
+            // takes it, which only the kernel may do here. It is not a timeout
+            for (which, arguments) in [
+                (FastCall::WaitForSingleObject, poll_handle),
+                (FastCall::KeWaitForSingleObject, poll_object),
+            ] {
+                assert_eq!(call(&mut memory, which, arguments), None, "{kind:?}");
+            }
+            assert_eq!(objects::signal_state(&mut memory, OBJECT).unwrap(), 1);
+            // Not signaled: a poll times out whoever waits
+            objects::set_signal_state(&mut memory, OBJECT, 0).unwrap();
+            assert_eq!(
+                call(&mut memory, FastCall::WaitForSingleObject, poll_handle),
+                Some(crate::hle::status::TIMEOUT)
+            );
+        }
+        // Set through the kernel, the waiter not woken yet: a reset here would take its signal
+        objects::initialize(
+            &mut memory,
+            OBJECT,
+            objects::ObjectType::SynchronizationEvent,
+            1,
+        )
+        .unwrap();
+        for (which, argument) in [
+            (FastCall::ClearEvent, HANDLE),
+            (FastCall::KeResetEvent, OBJECT),
+        ] {
+            assert_eq!(call(&mut memory, which, [argument, 0, 0, 0, 0]), None);
+            assert_eq!(objects::signal_state(&mut memory, OBJECT).unwrap(), 1);
+        }
     }
 
     #[test]

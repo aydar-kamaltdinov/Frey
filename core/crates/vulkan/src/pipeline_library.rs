@@ -997,7 +997,7 @@ impl Libraries {
 mod tests {
     use super::*;
     use crate::shader::{ControlConstants, NULL_PIXEL_SHADER};
-    use crate::shader_module::{ModuleRecipe, ShaderCompileStats};
+    use crate::shader_module::{CompiledModule, ModuleRecipe, ShaderCompileStats};
     use frey_gpu::shader::disasm::Stage;
 
     #[test]
@@ -1091,7 +1091,10 @@ mod tests {
             clip_disabled: false,
             samples: 1,
         };
-        let module = LazyShaderModule::ready(device, vk::ShaderModule::null(), None, false);
+        let module = LazyShaderModule::ready(
+            device,
+            CompiledModule::new(vk::ShaderModule::null(), Vec::new(), false),
+        );
         let vertex =
             libraries.prebuild_vertex_shader(&pool, key.vertex, module.clone(), false, false);
         let pixel = libraries.prebuild_fragment_shader(&pool, key.pixel, module.clone(), false, 1);
@@ -1235,50 +1238,33 @@ mod tests {
         vs_b[9] |= 3 << 20;
         vs_b[13] |= 1 << 30; // mini fetch inherits stream 3
 
-        // The interface the GPU thread would bind each shader with
-        let inspected = |words: &[u32], stage| {
-            crate::shader::inspect_interface(words, stage, &ControlConstants::default(), 0, 0)
+        let deferred = |key, words: &[u32], stage| {
+            let decoded = crate::shader::DecodedShader::new(words);
+            let control = ControlConstants::default();
+            let interface = crate::shader::inspect_interface(&decoded, stage, &control, 0, 0)
                 .expect("inspected")
-                .expect("inspectable")
-        };
-        let make_vs = |key: u64, words: &[u32]| {
+                .expect("inspectable");
             LazyShaderModule::deferred(
                 device.clone(),
                 ModuleRecipe {
                     key,
-                    words: Arc::from(words),
-                    stage: Stage::Vertex,
+                    decoded,
+                    stage,
                     interpolants: 0,
                     volumes: 0,
                     cubes: 0,
-                    control: ControlConstants::default(),
+                    control,
                     device: Default::default(),
                     dump_spirv: None,
-                    keep_vertex_spirv: true,
-                    interface: inspected(words, Stage::Vertex),
+                    keep_vertex_spirv: stage == Stage::Vertex,
                 },
+                interface,
                 stats.clone(),
             )
         };
-        let mod_a = make_vs(101, &vs_a);
-        let mod_b = make_vs(102, &vs_b);
-        let mod_ps = LazyShaderModule::deferred(
-            device.clone(),
-            ModuleRecipe {
-                key: 201,
-                words: Arc::from(NULL_PIXEL_SHADER.as_slice()),
-                stage: Stage::Pixel,
-                interpolants: 0,
-                volumes: 0,
-                cubes: 0,
-                control: ControlConstants::default(),
-                device: Default::default(),
-                dump_spirv: None,
-                keep_vertex_spirv: false,
-                interface: inspected(&NULL_PIXEL_SHADER, Stage::Pixel),
-            },
-            stats.clone(),
-        );
+        let mod_a = deferred(101, &vs_a, Stage::Vertex);
+        let mod_b = deferred(102, &vs_b, Stage::Vertex);
+        let mod_ps = deferred(201, &NULL_PIXEL_SHADER, Stage::Pixel);
         // None translated on the caller thread yet.
         assert!(mod_a.spirv_words().is_none());
         assert!(mod_ps.spirv_words().is_none());

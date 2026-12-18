@@ -264,8 +264,9 @@ pub fn socket(call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(handle as u64))
 }
 
-/// Socket setup that needs no network (bind, setsockopt, getsockopt, ioctlsocket,
-/// getsockname, shutdown) → 0 on a socket
+/// Socket setup that needs no network (bind, listen, setsockopt, getsockopt, ioctlsocket,
+/// getsockname, shutdown) → 0 on a socket. Fight Night Round 4 listens on a TCP socket at
+/// start; refused, it removed an object from a list it was never in and faulted (824EA638)
 pub fn socket_setup(call: &mut Call) -> Result<Outcome, Failure> {
     let socket = call.argument_u32(1);
     if !call.kernel.sockets.contains(&socket) {
@@ -290,7 +291,7 @@ pub fn select(_call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(0))
 }
 
-/// Socket traffic (connect, listen, accept, send, recv, and the WSA forms with overlapped
+/// Socket traffic (connect, accept, send, recv, and the WSA forms with overlapped
 /// I/O: WSARecvFrom from Fable II, 82CFAB84) → SOCKET_ERROR, WSAENETDOWN: no network, and
 /// nothing pending, so no overlapped completion is owed
 pub fn socket_call(call: &mut Call) -> Result<Outcome, Failure> {

@@ -4,7 +4,7 @@
 //! Lazy Vulkan shader modules compiled on `frey-pipelines` worker threads.
 //!
 //! When a shader's binding interface is known from fast microcode inspection (`shader::inspect`),
-//! SPIR-V generation (`shader::translate_for_device`) and `vkCreateShaderModule` are
+//! SPIR-V generation (`shader::translate_decoded`) and `vkCreateShaderModule` are
 //! deferred until a pipeline worker builds the shader's library part or whole pipeline. The hot
 //! GPU thread never stalls on heavy SPIR-V SSA construction, dead-code elimination, or driver
 //! module creation, while multiple unseen shaders translate in parallel across worker cores.
@@ -54,25 +54,105 @@ pub(crate) struct CompiledModule {
 
 pub(crate) struct ModuleRecipe {
     pub(crate) key: u64,
-    pub(crate) words: Arc<[u32]>,
+    pub(crate) decoded: shader::DecodedShader,
     pub(crate) stage: Stage,
     pub(crate) interpolants: u32,
     pub(crate) volumes: u32,
     pub(crate) cubes: u32,
     pub(crate) control: ControlConstants,
     pub(crate) device: shader::DeviceOptions,
-    pub(crate) dump_spirv: Option<String>,
+    pub(crate) dump_spirv: Option<(String, Vec<u32>)>,
     pub(crate) keep_vertex_spirv: bool,
-    /// The interface the GPU thread binds the shader with (`shader::inspect_interface`):
-    /// the translation must agree with it
-    pub(crate) interface: shader::Translated,
+}
+
+impl ModuleRecipe {
+    /// Both paths produce the same module. Only a worker has an interface
+    /// that was already used to bind draws and must agree with the result.
+    fn build(
+        self,
+        device: &ash::Device,
+        inspected: Option<&shader::Translated>,
+    ) -> Result<(shader::Translated, CompiledModule), String> {
+        let mut translated = shader::translate_decoded(
+            &self.decoded,
+            self.stage,
+            self.interpolants,
+            self.volumes,
+            self.cubes,
+            &self.control,
+            self.device,
+        )?;
+        // Draws were already bound by the inspected interface: a translation that
+        // reads other slots, textures or constants would draw wrongly, so it fails
+        if let Some(field) = inspected.and_then(|i| translated.interface_difference(i)) {
+            return Err(format!(
+                "{:?} shader {:016x}: its inspected interface differs from its translation in {field}",
+                self.stage, self.key
+            ));
+        }
+        // Measurement (env FREY_SPIRV_REPLACE=<dir>): a module from <key>-<stage>.spv
+        // there (made by spirv-opt from a FREY_DUMP_SPIRV dump) instead of ours
+        if let Some(spirv) = crate::shader_dump::replacement(self.key, self.stage) {
+            translated.spirv = spirv;
+        }
+        if let Some((directory, words)) = self.dump_spirv {
+            let input = crate::shader_dump::ShaderInput {
+                words,
+                stage: self.stage,
+                interpolants: self.interpolants,
+                volumes: self.volumes,
+                cubes: self.cubes,
+                control: self.control,
+                device: self.device,
+            };
+            crate::shader_dump::write(&directory, self.key, &translated.spirv, &input);
+        }
+        // SAFETY: valid SPIR-V emitted by `shader::translate_decoded`;
+        // `device` outlives all `LazyShaderModule` instances (`VulkanRenderer::drop`
+        // finishes `pipeline_pool` before destroying shader modules and the device).
+        let module = unsafe {
+            device.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(&translated.spirv),
+                None,
+            )
+        }
+        .map_err(|e| e.to_string())?;
+
+        let words = std::mem::take(&mut translated.spirv);
+        Ok((
+            translated,
+            CompiledModule::new(module, words, self.keep_vertex_spirv),
+        ))
+    }
+}
+
+impl CompiledModule {
+    pub(crate) fn new(module: vk::ShaderModule, words: Vec<u32>, keep_vertex: bool) -> Self {
+        let spirv_words = words.len();
+        let spirv_hash = hash_spirv(&words);
+        let helper = crate::helper_compile::enabled();
+        let kept: Option<Arc<[u32]>> = (keep_vertex || helper).then(|| Arc::from(words));
+        Self {
+            module,
+            spirv_words,
+            spirv_hash,
+            vertex_spirv: kept.clone().filter(|_| keep_vertex),
+            spirv: kept.filter(|_| helper),
+        }
+    }
+}
+
+struct PendingModule {
+    recipe: ModuleRecipe,
+    interface: shader::Translated,
+    stats: Arc<ShaderCompileStats>,
 }
 
 pub(crate) struct LazyShaderModule {
     device: ash::Device,
     built: OnceLock<Result<CompiledModule, String>>,
-    recipe: Mutex<Option<ModuleRecipe>>,
-    stats: Arc<ShaderCompileStats>,
+    // Release the recipe and interface storage after the first build.
+    pending: Mutex<Option<Box<PendingModule>>>,
 }
 
 pub(crate) fn hash_spirv(words: &[u32]) -> u64 {
@@ -82,124 +162,55 @@ pub(crate) fn hash_spirv(words: &[u32]) -> u64 {
 }
 
 impl LazyShaderModule {
-    /// Wraps an already-created `vk::ShaderModule` (used by synchronous fallback paths and tests).
-    pub(crate) fn ready(
-        device: ash::Device,
-        module: vk::ShaderModule,
-        spirv: Option<&[u32]>,
-        keep_vertex_spirv: bool,
-    ) -> Arc<Self> {
-        let (spirv_words, spirv_hash, vertex_spirv) = match spirv {
-            Some(words) => (
-                words.len(),
-                hash_spirv(words),
-                keep_vertex_spirv.then(|| Arc::from(words)),
-            ),
-            None => (0, 0, None),
-        };
-        let built = OnceLock::new();
-        let _ = built.set(Ok(CompiledModule {
-            module,
-            spirv_words,
-            spirv_hash,
-            vertex_spirv,
-            spirv: spirv
-                .filter(|_| crate::helper_compile::enabled())
-                .map(Arc::from),
-        }));
+    pub(crate) fn ready(device: ash::Device, module: CompiledModule) -> Arc<Self> {
         Arc::new(Self {
             device,
-            built,
-            recipe: Mutex::new(None),
-            stats: Arc::default(),
+            built: OnceLock::from(Ok(module)),
+            pending: Mutex::new(None),
         })
     }
 
-    /// Defers SPIR-V generation and `vkCreateShaderModule` to the first worker thread needing it.
+    pub(crate) fn compile(
+        device: ash::Device,
+        recipe: ModuleRecipe,
+    ) -> Result<(shader::Translated, Arc<Self>), String> {
+        let (translated, module) = recipe.build(&device, None)?;
+        Ok((translated, Self::ready(device, module)))
+    }
+
+    /// Defer SPIR-V generation and module creation until a pipeline needs it.
     pub(crate) fn deferred(
         device: ash::Device,
         recipe: ModuleRecipe,
+        interface: shader::Translated,
         stats: Arc<ShaderCompileStats>,
     ) -> Arc<Self> {
         Arc::new(Self {
             device,
             built: OnceLock::new(),
-            recipe: Mutex::new(Some(recipe)),
-            stats,
+            pending: Mutex::new(Some(Box::new(PendingModule {
+                recipe,
+                interface,
+                stats,
+            }))),
         })
     }
 
-    /// Translates the microcode into SPIR-V and creates the `VkShaderModule` once, returning the
-    /// cached handle to all concurrent or subsequent pipeline workers.
     pub(crate) fn get_or_build(&self) -> Result<&CompiledModule, String> {
         self.built
             .get_or_init(|| {
-                let recipe = self
-                    .recipe
+                let pending = self
+                    .pending
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .take()
                     .ok_or_else(|| "shader module recipe missing".to_string())?;
                 let began = Instant::now();
-                let mut translated = shader::translate_for_device(
-                    &recipe.words,
-                    recipe.stage,
-                    recipe.interpolants,
-                    recipe.volumes,
-                    recipe.cubes,
-                    &recipe.control,
-                    recipe.device,
-                )?;
-                // Draws were already bound by the inspected interface: a translation that
-                // reads other slots, textures or constants would draw wrongly, so it fails
-                if let Some(field) = translated.interface_difference(&recipe.interface) {
-                    return Err(format!(
-                        "{:?} shader {:016x}: its inspected interface differs from its translation in {field}",
-                        recipe.stage, recipe.key
-                    ));
-                }
-                // Measurement (env FREY_SPIRV_REPLACE=<dir>): a module from <key>-<stage>.spv
-                // there (made by spirv-opt from a FREY_DUMP_SPIRV dump) instead of ours
-                if let Some(spirv) = crate::shader_dump::replacement(recipe.key, recipe.stage) {
-                    translated.spirv = spirv;
-                }
-                if let Some(directory) = &recipe.dump_spirv {
-                    let input = crate::shader_dump::ShaderInput {
-                        words: recipe.words.to_vec(),
-                        stage: recipe.stage,
-                        interpolants: recipe.interpolants,
-                        volumes: recipe.volumes,
-                        cubes: recipe.cubes,
-                        control: recipe.control,
-                        device: recipe.device,
-                    };
-                    crate::shader_dump::write(directory, recipe.key, &translated.spirv, &input);
-                }
-                // SAFETY: valid SPIR-V emitted by `shader::translate_for_device`;
-                // `self.device` outlives all `LazyShaderModule` instances (`VulkanRenderer::drop`
-                // finishes `pipeline_pool` before destroying shader modules and the device).
-                let module = unsafe {
-                    self.device.create_shader_module(
-                        &vk::ShaderModuleCreateInfo::default().code(&translated.spirv),
-                        None,
-                    )
-                }
-                .map_err(|e| format!("{:?} shader: {e}", recipe.stage))?;
-                self.stats.record(began.elapsed().as_nanos() as u64);
-                let spirv_words = translated.spirv.len();
-                let spirv_hash = hash_spirv(&translated.spirv);
-                let kept: Option<Arc<[u32]>> = (recipe.keep_vertex_spirv
-                    || crate::helper_compile::enabled())
-                .then(|| Arc::from(translated.spirv.into_boxed_slice()));
-                let vertex_spirv = kept.clone().filter(|_| recipe.keep_vertex_spirv);
-                let spirv = kept.filter(|_| crate::helper_compile::enabled());
-                Ok(CompiledModule {
-                    module,
-                    spirv_words,
-                    spirv_hash,
-                    vertex_spirv,
-                    spirv,
-                })
+                let (_, module) = pending
+                    .recipe
+                    .build(&self.device, Some(&pending.interface))?;
+                pending.stats.record(began.elapsed().as_nanos() as u64);
+                Ok(module)
             })
             .as_ref()
             .map_err(Clone::clone)

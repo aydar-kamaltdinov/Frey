@@ -127,7 +127,7 @@ impl VulkanRenderer {
         self.flush_clears(None)?;
         self.flush_depth_clears(None)?;
         self.end_pass(PassEnd::Submission);
-        self.close_query();
+        self.publish_visibility();
         *self
             .flush_sites
             .entry(std::panic::Location::caller().line())

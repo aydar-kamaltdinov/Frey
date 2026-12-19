@@ -16,6 +16,7 @@
 
 use frey_cpu::memory::{Memory, MemoryFault};
 
+use super::timers::TICKS_PER_MILLISECOND;
 use crate::loader::LoadedImage;
 use crate::memory::GuestMemory;
 
@@ -23,13 +24,17 @@ const GPU_CLOCK_MHZ: u32 = 500;
 const BUNDLE_INTERRUPT_TIME: u32 = 0x00;
 const BUNDLE_SYSTEM_TIME: u32 = 0x08;
 const BUNDLE_TICK_COUNT: u32 = 0x10;
-/// FILETIME ticks per millisecond
-const TICKS_PER_MILLISECOND: u64 = 10_000;
 
 /// Addresses of the variables the system keeps up to date
 #[derive(Default)]
 pub struct Variables {
     pub time_stamp_bundle: Option<u32>,
+}
+
+impl Variables {
+    pub(crate) fn tick_count_address(&self) -> Option<u32> {
+        self.time_stamp_bundle?.checked_add(BUNDLE_TICK_COUNT)
+    }
 }
 
 /// Fills the variables `image` imports (`executable`: the title's loader entry); returns the

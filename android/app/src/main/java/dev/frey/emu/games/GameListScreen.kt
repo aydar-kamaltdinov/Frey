@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -47,10 +49,15 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.frey.emu.R
+import dev.frey.emu.settings.AppLanguage
+import dev.frey.emu.settings.AppLanguagePicker
 import dev.frey.emu.library.Game
 import dev.frey.emu.settings.AppSettings
 import dev.frey.emu.settings.SettingsDialog
@@ -61,11 +68,16 @@ private const val MAX_WARNINGS_SHOWN = 10
 /** The main screen: the game library as a grid of covers. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun GameListScreen(model: LibraryViewModel, onChooseFolder: () -> Unit, onLaunch: (Game) -> Unit) {
+fun GameListScreen(
+    model: LibraryViewModel,
+    onLanguage: (AppLanguage) -> Unit,
+    onChooseFolder: () -> Unit,
+    onLaunch: (Game) -> Unit,
+) {
     var searching by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     var selected by remember { mutableStateOf<Game?>(null) }
-    var showSettings by remember { mutableStateOf(false) }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
     val settings = remember { AppSettings(context.applicationContext) }
     var showWarnings by remember { mutableStateOf(false) }
@@ -90,11 +102,11 @@ fun GameListScreen(model: LibraryViewModel, onChooseFolder: () -> Unit, onLaunch
                             value = query,
                             onValueChange = { query = it },
                             singleLine = true,
-                            placeholder = { Text("Search games") },
+                            placeholder = { Text(stringResource(R.string.search_games)) },
                             modifier = Modifier.fillMaxWidth(),
                         )
                     } else {
-                        Text("Frey", fontWeight = FontWeight.Bold)
+                        Text(stringResource(R.string.app_name), fontWeight = FontWeight.Bold)
                     }
                 },
                 actions = {
@@ -102,10 +114,10 @@ fun GameListScreen(model: LibraryViewModel, onChooseFolder: () -> Unit, onLaunch
                         searching = !searching
                         if (!searching) query = ""
                     }) {
-                        Icon(if (searching) Icons.Outlined.Close else Icons.Outlined.Search, "Search")
+                        Icon(if (searching) Icons.Outlined.Close else Icons.Outlined.Search, stringResource(R.string.search))
                     }
                     IconButton(enabled = !model.busy, onClick = onChooseFolder) {
-                        Icon(Icons.Outlined.CreateNewFolder, "Choose the games folder")
+                        Icon(Icons.Outlined.CreateNewFolder, stringResource(R.string.games_folder))
                     }
                     IconButton(
                         enabled = model.repository.root.isNotBlank(),
@@ -113,11 +125,11 @@ fun GameListScreen(model: LibraryViewModel, onChooseFolder: () -> Unit, onLaunch
                     ) {
                         Icon(
                             if (model.busy) Icons.Outlined.Close else Icons.Outlined.Refresh,
-                            if (model.busy) "Cancel scan" else "Refresh library",
+                            if (model.busy) stringResource(R.string.cancel_scan) else stringResource(R.string.refresh_library),
                         )
                     }
                     IconButton(onClick = { showSettings = true }) {
-                        Icon(Icons.Outlined.Settings, "Settings")
+                        Icon(Icons.Outlined.Settings, stringResource(R.string.settings))
                     }
                 },
             )
@@ -129,12 +141,13 @@ fun GameListScreen(model: LibraryViewModel, onChooseFolder: () -> Unit, onLaunch
                 .padding(padding),
         ) {
             if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-            StatusLine(model.status, model.warnings.size) { showWarnings = true }
-            val shown = model.games.filter {
+            StatusLine(model.status?.text(context).orEmpty(), model.warnings.size) { showWarnings = true }
+            val games = model.games ?: return@Column
+            val shown = games.filter {
                 query.isBlank() || it.title.contains(query, true) || it.titleId.contains(query, true)
             }
             if (shown.isEmpty()) {
-                EmptyLibrary(searching = query.isNotBlank(), busy = model.busy, onChooseFolder = onChooseFolder)
+                EmptyLibrary(query.isNotBlank(), model.busy, onLanguage, onChooseFolder)
             } else {
                 LazyVerticalGrid(
                     columns = GridCells.Adaptive(140.dp),
@@ -148,16 +161,21 @@ fun GameListScreen(model: LibraryViewModel, onChooseFolder: () -> Unit, onLaunch
         }
     }
 
-    if (showSettings) SettingsDialog(settings) { showSettings = false }
+    if (showSettings) SettingsDialog(settings, onLanguage) { showSettings = false }
     selected?.let { game ->
         GameDetailsDialog(game, onLaunch = { selected = null; onLaunch(game) }) { selected = null }
     }
     if (showWarnings) {
         AlertDialog(
             onDismissRequest = { showWarnings = false },
-            title = { Text("Library notes") },
-            text = { Text(model.warnings.take(MAX_WARNINGS_SHOWN).joinToString("\n\n")) },
-            confirmButton = { TextButton(onClick = { showWarnings = false }) { Text("Close") } },
+            title = { Text(stringResource(R.string.library_notes)) },
+            text = {
+                Text(
+                    model.warnings.take(MAX_WARNINGS_SHOWN).joinToString("\n\n") { it.text(context) },
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                )
+            },
+            confirmButton = { TextButton(onClick = { showWarnings = false }) { Text(stringResource(R.string.close)) } },
         )
     }
 }
@@ -181,44 +199,55 @@ private fun StatusLine(status: String, warnings: Int, onShowWarnings: () -> Unit
                 .weight(1f)
                 .padding(vertical = 8.dp),
         )
-        if (warnings > 0) TextButton(onClick = onShowWarnings) { Text("Notes: $warnings") }
+        if (warnings > 0) TextButton(onClick = onShowWarnings) { Text(stringResource(R.string.notes_count, warnings)) }
     }
 }
 
 @Composable
-private fun EmptyLibrary(searching: Boolean, busy: Boolean, onChooseFolder: () -> Unit) {
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+private fun EmptyLibrary(
+    searching: Boolean,
+    busy: Boolean,
+    onLanguage: (AppLanguage) -> Unit,
+    onChooseFolder: () -> Unit,
+) {
+    Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), contentAlignment = Alignment.Center) {
         Column(
             Modifier
                 .widthIn(max = 440.dp)
                 .padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Icon(
-                Icons.Outlined.SportsEsports,
-                contentDescription = null,
-                modifier = Modifier.size(64.dp),
-                tint = MaterialTheme.colorScheme.primary,
-            )
-            Spacer(Modifier.height(20.dp))
+            if (!searching && !busy) {
+                AppLanguagePicker(onLanguage)
+                Spacer(Modifier.height(20.dp))
+            }
+            if (LocalConfiguration.current.screenHeightDp >= 480) {
+                Icon(
+                    Icons.Outlined.SportsEsports,
+                    contentDescription = null,
+                    modifier = Modifier.size(64.dp),
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+                Spacer(Modifier.height(20.dp))
+            }
             val title = when {
-                searching -> "Nothing found"
-                busy -> "Looking for games"
-                else -> "Your library"
+                searching -> stringResource(R.string.no_results)
+                busy -> stringResource(R.string.looking)
+                else -> stringResource(R.string.library)
             }
             Text(title, style = MaterialTheme.typography.headlineSmall)
             Spacer(Modifier.height(10.dp))
             Text(
                 if (searching) {
-                    "Try another title or Title ID."
+                    stringResource(R.string.try_search)
                 } else {
-                    "Add a folder with ISO, GOD, XBLA or extracted Xbox 360 games."
+                    stringResource(R.string.add_folder)
                 },
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             if (!searching) {
                 Spacer(Modifier.height(20.dp))
-                Button(onClick = onChooseFolder, enabled = !busy) { Text("Choose folder") }
+                Button(onClick = onChooseFolder, enabled = !busy) { Text(stringResource(R.string.choose_folder)) }
             }
         }
     }

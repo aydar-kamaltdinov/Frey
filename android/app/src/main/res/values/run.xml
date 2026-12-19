@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="run_new_profile">New profile</string>
+    <string name="run_sign_in">The game asks to sign in. Enter a player name.</string>
+    <string name="run_create">Create</string>
+    <string name="run_create_profile">Create a profile</string>
+    <string name="run_profile_hint">Games sign in with this name and keep their saves with it. It can be renamed later in the settings.</string>
+    <string name="run_settings">Game settings</string>
+    <string name="run_fps">Show FPS</string>
+    <string name="run_controls">On-screen controls</string>
+    <string name="run_report">Report over the game</string>
+    <string name="run_record">Record frames</string>
+    <string name="run_resume">Resume</string>
+    <string name="run_close">Close game</string>
+    <string name="run_load_error">Failed to load: %1$s</string>
+    <string name="run_recording">Recording %1$d frames into %2$s</string>
+</resources>

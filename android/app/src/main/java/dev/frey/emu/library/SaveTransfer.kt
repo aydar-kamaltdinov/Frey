@@ -125,17 +125,20 @@ object SaveTransfer {
         return files
     }
 
+    class UnexpectedFile(val entry: String) : IllegalArgumentException("Unexpected file: $entry")
+    class EmptyArchive : IllegalArgumentException("No saves in the archive")
+
     /** The entries of a save zip for [title], all checked: only the game's save places, no way out */
     private fun checkedEntries(input: InputStream, title: String): List<String> {
         val names = mutableListOf<String>()
         ZipInputStream(input).use { zip ->
             for (entry in generateSequence { zip.nextEntry }) {
                 if (entry.isDirectory || entry.name == MANIFEST) continue
-                require(isSavePath(entry.name, title)) { "unexpected file in the archive: ${entry.name}" }
+                if (!isSavePath(entry.name, title)) throw UnexpectedFile(entry.name)
                 names += entry.name
             }
         }
-        require(names.isNotEmpty()) { "the archive has no saves" }
+        if (names.isEmpty()) throw EmptyArchive()
         return names
     }
 

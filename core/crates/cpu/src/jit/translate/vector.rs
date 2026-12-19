@@ -1360,13 +1360,12 @@ impl Emitter<'_> {
     ) {
         use host::*;
         if !self.fast {
-            self.fallback_handler(handler, word, pc, index);
+            self.emit_fallback(Some(handler), word, pc, index);
             return;
         }
         self.effective_address(super::Form::Indexed, word);
         self.emit(arm64::ubfx(false, VALUE, ADDRESS, 0, 4));
-        self.emit(arm64::lsr(false, ADDRESS, ADDRESS, 4));
-        self.emit(arm64::lsl(false, ADDRESS, ADDRESS, 4));
+        self.emit(arm64::clear_low_bits(ADDRESS, ADDRESS, 4));
         let entry = self.slow_entry();
         let base = if self.fastmem {
             self.emit(arm64::mov(B, ADDRESS));
@@ -1403,7 +1402,7 @@ impl Emitter<'_> {
             word,
             pc,
             index,
-            Vec::new(),
+            0..0,
             Some(vr(register)),
         );
     }
@@ -1426,14 +1425,13 @@ impl Emitter<'_> {
         // 16-byte vector stores are bulk data writes, never lock releases; a later
         // 32/64-bit store still orders them.
         if !self.fast {
-            self.fallback_handler(handler, word, pc, index);
+            self.emit_fallback(Some(handler), word, pc, index);
             return;
         }
         self.effective_address(super::Form::Indexed, word);
         let vsrc = self.src_vr(register, TABLE);
         self.emit(arm64::ubfx(false, VALUE, ADDRESS, 0, 4));
-        self.emit(arm64::lsr(false, ADDRESS, ADDRESS, 4));
-        self.emit(arm64::lsl(false, ADDRESS, ADDRESS, 4));
+        self.emit(arm64::clear_low_bits(ADDRESS, ADDRESS, 4));
         let entry = self.slow_entry();
         let base = if self.fastmem {
             self.emit(arm64::mov(B, ADDRESS));
@@ -1492,7 +1490,7 @@ impl Emitter<'_> {
             self.end_conditional(skip);
         }
         let join = self.bind_join();
-        self.push_handler_slow(entry, join, handler, word, pc, index, Vec::new(), None);
+        self.push_handler_slow(entry, join, handler, word, pc, index, 0..0, None);
     }
 
     /// lvx/stvx (aligned 16 bytes) and stvebx/stvehx/stvewx (the element at the address).
@@ -1510,7 +1508,7 @@ impl Emitter<'_> {
         use host::*;
         // Vector element/unaligned stores are bulk data writes, never lock releases.
         if !self.fast {
-            self.fallback_handler(handler, word, pc, index);
+            self.emit_fallback(Some(handler), word, pc, index);
             return;
         }
         // Effective address (32 bits) aligned to the access: it never crosses a page. A byte
@@ -1531,17 +1529,21 @@ impl Emitter<'_> {
         let entry = self.slow_entry();
         // Registers either way changes; what else is known survives (the slow path reloads it)
         let target_vr = load_vr_dst.unwrap_or(RESULT);
-        let changed: Vec<(bool, Reg)> = [T0, T1, T2, T3, E, VALUE]
-            .map(|register| (false, register))
-            .into_iter()
-            .chain([(true, RESULT), (true, target_vr)])
-            .collect();
-        let known: Vec<arm64::Known> = self
+        let changed = [
+            (false, T0),
+            (false, T1),
+            (false, T2),
+            (false, T3),
+            (false, E),
+            (false, VALUE),
+            (true, RESULT),
+            (true, target_vr),
+        ];
+        let known = self
             .asm
-            .snapshot()
-            .into_iter()
-            .filter(|known| !changed.contains(&(known.vector, known.register)))
-            .collect();
+            .save_except(&mut self.snapshots.known, &changed, |k| {
+                store || !k.covers(vr(register), VECTOR_BYTES)
+            });
         let (base, offset_reg) = if self.fastmem {
             (SPARE, ADDRESS)
         } else {
@@ -1577,7 +1579,7 @@ impl Emitter<'_> {
             self.reverse_vector(target_vr);
         }
         let join = self.bind_join();
-        self.asm.restore(known.clone(), &[]);
+        self.asm.restore_saved(&self.snapshots.known[known.clone()]);
         if let Some(vd) = load_vr_dst {
             self.commit_vr(vd, register);
         }
@@ -1588,11 +1590,7 @@ impl Emitter<'_> {
             word,
             pc,
             index,
-            // The handler wrote the destination: what was known of it is old
-            known
-                .into_iter()
-                .filter(|known| store || !known.covers(vr(register), VECTOR_BYTES))
-                .collect(),
+            known,
             (load_vr_dst == Some(RESULT)).then(|| vr(register)),
         );
     }

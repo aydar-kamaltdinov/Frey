@@ -1,0 +1,21 @@
+<resources>
+    <string name="app_language">Язык приложения</string>
+    <string name="folder_access_error">Не удалось сохранить доступ к папке</string>
+    <string name="all_files_needed">Для запуска игр по пути к файлу разрешите доступ ко всем файлам.</string>
+    <string name="game_path_error">Не удалось найти путь к игре</string>
+    <string name="search_games">Поиск игр</string>
+    <string name="search">Поиск</string>
+    <string name="games_folder">Выбрать папку с играми</string>
+    <string name="cancel_scan">Отменить поиск игр</string>
+    <string name="refresh_library">Обновить библиотеку</string>
+    <string name="settings">Настройки</string>
+    <string name="library_notes">Замечания при сканировании</string>
+    <string name="close">Закрыть</string>
+    <string name="notes_count">Замечания: %1$d</string>
+    <string name="no_results">Ничего не найдено</string>
+    <string name="looking">Поиск игр</string>
+    <string name="library">Библиотека игр</string>
+    <string name="try_search">Попробуйте другое название или Title ID.</string>
+    <string name="add_folder">Добавьте папку с играми Xbox 360 в формате ISO, GOD, XBLA или в распакованном виде.</string>
+    <string name="choose_folder">Выбрать папку</string>
+</resources>

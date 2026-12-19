@@ -34,6 +34,11 @@ pub enum Watched {
 pub trait GpuBus {
     fn read_physical(&mut self, physical: u32) -> u32;
     fn write_physical(&mut self, physical: u32, value: u32);
+    /// Publish an EVENT_WRITE_SHD fence. Threaded buses can wake CPU pollers before
+    /// the command processor moves on to the next packet.
+    fn write_fence(&mut self, physical: u32, value: u32) {
+        self.write_physical(physical, value);
+    }
     fn registers(&mut self) -> &mut Registers;
 
     /// The registers through a shared borrow, next to `physical_bytes`, when the bus does not

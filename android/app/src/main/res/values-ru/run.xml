@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="run_new_profile">Новый профиль</string>
+    <string name="run_sign_in">Для входа в игру введите имя игрока.</string>
+    <string name="run_create">Создать</string>
+    <string name="run_create_profile">Создание профиля</string>
+    <string name="run_profile_hint">Игры будут использовать этот профиль для входа и сохранений. Имя можно изменить в настройках.</string>
+    <string name="run_settings">Настройки игры</string>
+    <string name="run_fps">Показывать FPS</string>
+    <string name="run_controls">Экранные кнопки</string>
+    <string name="run_report">Отчёт поверх игры</string>
+    <string name="run_record">Записать кадры</string>
+    <string name="run_resume">Продолжить</string>
+    <string name="run_close">Закрыть игру</string>
+    <string name="run_load_error">Не удалось загрузить игру. %1$s</string>
+    <string name="run_recording">Запись кадров (%1$d) в %2$s</string>
+</resources>

@@ -3,7 +3,6 @@
 
 package dev.frey.emu.run
 
-import android.app.Activity
 import android.net.Uri
 import android.os.Environment
 import android.provider.DocumentsContract
@@ -18,7 +17,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -41,6 +40,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -55,12 +55,12 @@ import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
+import dev.frey.emu.R
 import dev.frey.emu.core.ControllerState
 import dev.frey.emu.core.NativeCore
 import dev.frey.emu.settings.Profiles
@@ -72,6 +72,7 @@ import java.util.concurrent.Executors
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 
@@ -84,11 +85,9 @@ private const val REPORT_OVERLAY_RUNS = 4
 /** Runs between background checkpoints of report.txt to disk when the overlay is hidden (~30 s). */
 private const val REPORT_SAVE_RUNS = 120
 
-/** The console's screen: 1280x720. */
-private const val SCREEN_ASPECT_RATIO = 16f / 9f
-
 /** How long the FPS counter averages over. */
-private const val FPS_WINDOW_NANOS = 1_000_000_000L
+private const val FPS_WINDOW_NANOS = 500_000_000L
+private const val TEMPERATURE_INTERVAL_MS = 2_000L
 
 /** Translucency of what lies over the game frame. */
 private const val OVERLAY_ALPHA = 0.6f
@@ -153,7 +152,7 @@ fun dumpPath(uri: String): String? {
  * Leaving the screen stops the emulation (the loop checks for cancellation between runs).
  */
 @Composable
-fun RunScreen(path: String, onBack: () -> Unit) {
+fun RunScreen(path: String, gameLanguage: Int, onBack: () -> Unit) {
     val context = LocalContext.current
     var surface by remember { mutableStateOf<Surface?>(null) }
     var session by remember { mutableStateOf(0L) }
@@ -202,10 +201,11 @@ fun RunScreen(path: String, onBack: () -> Unit) {
                 // Next to the report: why a game stopped is in it (the report only names the stop)
                 keepPreviousLogs(context.getExternalFilesDir(null))
                 NativeCore.setLogFile(File(context.getExternalFilesDir(null), LOG_FILE).absolutePath)
+                NativeCore.setGameLanguage(gameLanguage)
                 NativeCore.openSession(path)
             } catch (error: Exception) {
                 withContext(Dispatchers.Main) {
-                    report = "Failed to load: ${error.message}"
+                    report = context.getString(R.string.run_load_error, error.message.orEmpty()).trimEnd()
                     failed = true
                 }
                 null
@@ -284,7 +284,6 @@ fun RunScreen(path: String, onBack: () -> Unit) {
     }
 
     // Full screen while running: the system bars come back with a swipe from the edge
-    FullScreen()
     // Back and the corner button open the game settings: the FPS counter, on-screen controls,
     // the report over the frame, closing the game
     var showMenu by remember { mutableStateOf(false) }
@@ -311,8 +310,11 @@ fun RunScreen(path: String, onBack: () -> Unit) {
                     focus.requestFocus()
                     Toast.makeText(
                         context,
-                        "Recording ${settings.recordedFrames} frames into " +
+                        context.getString(
+                            R.string.run_recording,
+                            settings.recordedFrames,
                             "Android/data/${context.packageName}/files/$RECORDINGS_FOLDER",
+                        ),
                         Toast.LENGTH_LONG,
                     ).show()
                 }
@@ -363,9 +365,9 @@ fun RunScreen(path: String, onBack: () -> Unit) {
                     )
                 },
         ) {
-            // The game's 16:9 screen, as large as fits
+            // The compositor fills the entire window without cropping the guest frame.
             AndroidView(
-                modifier = Modifier.aspectRatio(SCREEN_ASPECT_RATIO),
+                modifier = Modifier.fillMaxSize(),
                 factory = { viewContext ->
                     SurfaceView(viewContext).apply {
                         // The console's 1280x720 output size: the display hardware scales the
@@ -395,7 +397,7 @@ fun RunScreen(path: String, onBack: () -> Unit) {
             }
             // Over the frame, like a handheld's buttons: the frame keeps its full size
             if (showTouchControls) {
-                TouchControls(controller, Modifier.align(Alignment.BottomCenter))
+                TouchControls(controller, Modifier.align(Alignment.BottomCenter).displayCutoutPadding())
             }
         }
         // The log lies over the frame when asked for, and once the run stopped
@@ -415,29 +417,19 @@ fun RunScreen(path: String, onBack: () -> Unit) {
             )
         }
         fps?.takeIf { showFps }?.let { value ->
-            Text(
-                text = "FPS %.1f".format(value),
-                color = Color.White,
-                fontFamily = FontFamily.Monospace,
-                style = MaterialTheme.typography.labelMedium,
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(8.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(Color.Black.copy(alpha = OVERLAY_ALPHA))
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-            )
+            PerformanceOverlay(value, Modifier.align(Alignment.TopStart).displayCutoutPadding())
         }
         // Small and translucent in the corner, so the frame stays unobstructed
         IconButton(
             onClick = { showMenu = true },
             modifier = Modifier
                 .align(Alignment.TopEnd)
+                .displayCutoutPadding()
                 .padding(8.dp)
                 .clip(RoundedCornerShape(50))
                 .background(Color.Black.copy(alpha = OVERLAY_ALPHA)),
         ) {
-            Icon(Icons.Filled.MoreVert, contentDescription = "Game settings", tint = Color.White)
+            Icon(Icons.Filled.MoreVert, contentDescription = stringResource(R.string.run_settings), tint = Color.White)
         }
     }
 }
@@ -457,20 +449,20 @@ private fun RunMenu(
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Game settings") },
+        title = { Text(stringResource(R.string.run_settings)) },
         text = {
             Column {
-                MenuSwitch("Show FPS", fps, onFps)
-                MenuSwitch("On-screen controls", touchControls, onTouchControls)
-                MenuSwitch("Report over the game", log, onLog)
+                MenuSwitch(stringResource(R.string.run_fps), fps, onFps)
+                MenuSwitch(stringResource(R.string.run_controls), touchControls, onTouchControls)
+                MenuSwitch(stringResource(R.string.run_report), log, onLog)
                 // The scene as it is now, replayed on the Mac (frey-replay): for picture bugs
                 if (onRecordFrames != null) {
-                    TextButton(onClick = onRecordFrames) { Text("Record frames") }
+                    TextButton(onClick = onRecordFrames) { Text(stringResource(R.string.run_record)) }
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Resume") } },
-        dismissButton = { TextButton(onClick = onClose) { Text("Close game") } },
+        confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.run_resume)) } },
+        dismissButton = { TextButton(onClick = onClose) { Text(stringResource(R.string.run_close)) } },
     )
 }
 
@@ -488,15 +480,26 @@ private fun MenuSwitch(title: String, checked: Boolean, onChange: (Boolean) -> U
     }
 }
 
-/** Hides the status and navigation bars while on screen; a swipe shows them for a moment. */
 @Composable
-private fun FullScreen() {
-    val view = LocalView.current
-    DisposableEffect(view) {
-        val window = (view.context as? Activity)?.window
-        val controller = window?.let { WindowCompat.getInsetsController(it, view) }
-        controller?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        controller?.hide(WindowInsetsCompat.Type.systemBars())
-        onDispose { controller?.show(WindowInsetsCompat.Type.systemBars()) }
+private fun PerformanceOverlay(fps: Float, modifier: Modifier) {
+    val temperatures by produceState(Temperatures(null, null)) {
+        val sensors = withContext(Dispatchers.IO) { ThermalSensors() }
+        while (isActive) {
+            value = withContext(Dispatchers.IO) { sensors.read() }
+            delay(TEMPERATURE_INTERVAL_MS)
+        }
     }
+    Text(
+        text = "FPS %.1f  ".format(fps) + temperatures.label(),
+        color = Color.White,
+        fontFamily = FontFamily.Monospace,
+        fontSize = 10.sp,
+        lineHeight = 12.sp,
+        maxLines = 1,
+        modifier = modifier
+            .padding(4.dp)
+            .clip(RoundedCornerShape(4.dp))
+            .background(Color.Black.copy(alpha = OVERLAY_ALPHA))
+            .padding(horizontal = 5.dp, vertical = 2.dp),
+    )
 }

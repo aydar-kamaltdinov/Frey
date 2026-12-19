@@ -7,6 +7,7 @@ import android.content.ContentResolver
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
+import dev.frey.emu.R
 import dev.frey.emu.core.NativeCore
 import java.util.concurrent.CancellationException
 
@@ -46,11 +47,11 @@ class GameScanner(private val resolver: ContentResolver) {
 
         fun walk(directoryId: String, name: String, depth: Int) {
             if (cancelled()) throw CancellationException()
-            check(depth <= MAX_DEPTH) { "Directory nesting exceeds $MAX_DEPTH levels" }
+            if (depth > MAX_DEPTH) throw ScanFailure(ScanMessage(R.string.detail_depth, MAX_DEPTH))
             progress(name)
             val children = children(tree, directoryId)
             seen += children.size
-            check(seen <= MAX_ENTRIES) { "Too many files. Select a directory with Xbox 360 games only." }
+            if (seen > MAX_ENTRIES) throw ScanFailure(ScanMessage(R.string.detail_many))
 
             val executable = children.firstOrNull { !it.directory && it.name.equals(EXECUTABLE, true) }
             if (executable != null) {
@@ -82,7 +83,7 @@ class GameScanner(private val resolver: ContentResolver) {
         val uri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, directoryId)
         val projection = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE)
         val cursor = resolver.query(uri, projection, null, null, null)
-            ?: error("Cannot read directory $directoryId")
+            ?: throw ScanFailure(ScanMessage(R.string.detail_unreadable, directoryId))
         return cursor.use {
             buildList {
                 while (it.moveToNext()) {

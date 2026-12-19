@@ -17,7 +17,7 @@
 //! On with env `FREY_PARALLEL=1` and the GPU on its own thread (`gpu_thread`).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use frey_cpu::interpreter::Exit;
@@ -26,6 +26,7 @@ use frey_cpu::state::ThreadState;
 
 use super::fast_calls::{FastCalls, FastExit, YIELDS_PER_TURN};
 use super::journal::{Event, Ring};
+use super::poll::{Inputs, Observer, TickWait};
 use super::{
     AfterCall, Stop, System, DEBUG_PRINT_TRAP, IDLE_TURN_INSTRUCTIONS, QUANTUM, SPIN_BACKOFF_TICKS,
     TICKS_PER_MICROSECOND, WAKE_CHECK_TURNS, YIELD_HINT_COST,
@@ -35,7 +36,10 @@ use crate::memory::GuestMemory;
 
 mod guest_profile;
 mod stall_stacks;
+mod wake;
 mod workers;
+
+use wake::{Seen, SleepKind, Wake};
 
 pub(super) use workers::Workers;
 
@@ -387,175 +391,34 @@ impl Drop for Held<'_, '_> {
     }
 }
 
-/// The wake-ups of idle workers, one each: a count of events under a lock of its own, read
-/// before the worker looks at the kernel and slept on until it changes (an event between the
-/// look and the sleep is not lost).
-///
-/// A worker is woken when a thread of its processor can run (`System::ready_workers`), not
-/// for every event: with one wake-up for all, each signalled event woke every idle worker to
-/// take the kernel's lock and find nothing (14 million of 34 million picks in a Forza Horizon
-/// 2 run, and the workers waited for the lock longer than they held it).
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum SleepKind {
-    #[default]
-    Awake,
-    /// Sleeping with no runnable thread on this worker (`Pick::Idle`)
-    Idle,
-    /// Waiting out a spinning/polling thread's backoff (`Pick::Thread { delay }`)
-    Backoff,
-}
-
-#[derive(Default)]
-pub(super) struct Wake {
-    workers: [WorkerWake; WORKERS],
-    /// Incremented by events that may unblock spinning threads (`notify_backoff`): wakes only
-    /// workers currently sleeping in `SleepKind::Backoff` without locking any mutex when none are.
-    backoff_seq: AtomicU64,
-    /// Bit `worker` is set while that worker is sleeping in `SleepKind::Backoff` (Dekker SeqCst).
-    backoff_sleepers: AtomicU8,
-}
-
-#[derive(Default)]
-struct WorkerWake {
-    /// Incremented by events that may ready a parked thread (`notify*`)
-    wake_seq: AtomicU64,
-    /// Current sleep state; updates to `wake_seq` serialize under this mutex so an event
-    /// arriving between `seen` and `wait_after` is never missed
-    sleeping: Mutex<SleepKind>,
-    changed: Condvar,
-}
-
-impl WorkerWake {
-    fn sleeping(&self) -> MutexGuard<'_, SleepKind> {
-        self.sleeping
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-    }
-
-    /// Wakes any sleep (`Idle` or `Backoff`); returns true if this worker was sleeping in `Idle`.
-    /// The count goes up under the lock: a worker between its look (`wait_after`) and its
-    /// sleep holds it, so it either sees the new count or is asleep when this reads its state
-    fn notify_checking_idle(&self) -> bool {
-        let sleeping = self.sleeping();
-        self.wake_seq.fetch_add(1, Ordering::Release);
-        let kind = *sleeping;
-        if kind != SleepKind::Awake {
-            self.changed.notify_all();
-        }
-        kind == SleepKind::Idle
-    }
-
-    fn notify(&self) {
-        let _ = self.notify_checking_idle();
-    }
-}
-
-impl Wake {
-    /// Wakes every worker: stops, and global state transitions
-    pub(super) fn notify_all(&self) {
-        self.workers.iter().for_each(WorkerWake::notify);
-    }
-
-    /// GPU ring progress or finished work without an interrupt: wakes only workers in spin
-    /// backoff. Fast-paths with zero mutex acquisitions when no worker is in `SleepKind::Backoff`.
-    pub(super) fn notify_backoff(&self) {
-        self.backoff_seq.fetch_add(1, Ordering::SeqCst);
-        let sleepers = self.backoff_sleepers.load(Ordering::SeqCst);
-        if sleepers == 0 {
-            return;
-        }
-        for (worker, wake) in self.workers.iter().enumerate() {
-            if sleepers & (1 << worker) != 0 {
-                let sleeping = wake.sleeping();
-                if *sleeping == SleepKind::Backoff {
-                    wake.changed.notify_all();
-                }
-            }
-        }
-    }
-
-    /// GPU interrupt raised: wakes any workers in spin backoff plus `preferred` (the graphics
-    /// interrupt processor's worker); if `preferred` is not currently sleeping in `Idle`, wakes
-    /// at most one other `Idle` worker so `housekeeping` delivers the interrupt immediately.
-    pub(super) fn notify_gpu_interrupt(&self, preferred: usize) {
-        self.notify_backoff();
-        let target = preferred % WORKERS;
-        if self.workers[target].notify_checking_idle() {
-            return;
-        }
-        for (worker, wake) in self.workers.iter().enumerate() {
-            if worker != target && *wake.sleeping() == SleepKind::Idle {
-                if wake.notify_checking_idle() {
-                    break;
-                }
-            }
-        }
-    }
-
-    /// Wakes the workers with a thread to run but `except` (the caller looks itself), and
-    /// asks those running a thread of a lower priority to end its quantum
-    fn notify_workers(&self, readied: Readied, except: usize) {
-        for (worker, wake) in self.workers.iter().enumerate() {
-            if readied.preempt & (1 << worker) != 0 {
-                WORKER_STATES[worker].preempt.store(true, Ordering::Relaxed);
-            }
-            if worker != except && readied.wake & (1 << worker) != 0 {
-                wake.notify();
-            }
-        }
-    }
-
-    #[inline]
-    fn seen(&self, worker: usize) -> (u64, u64) {
-        let wake = &self.workers[worker];
-        (
-            wake.wake_seq.load(Ordering::Acquire),
-            self.backoff_seq.load(Ordering::Acquire),
-        )
-    }
-
-    fn wait_after(&self, worker: usize, seen: (u64, u64), timeout: Duration, kind: SleepKind) {
-        let wake = &self.workers[worker];
-        let mut sleeping = wake.sleeping();
-        let unchanged = || {
-            wake.wake_seq.load(Ordering::Acquire) == seen.0
-                && (kind != SleepKind::Backoff || self.backoff_seq.load(Ordering::SeqCst) == seen.1)
-        };
-        if !unchanged() {
-            return;
-        }
-        *sleeping = kind;
-        let bit = 1u8 << worker;
-        if kind == SleepKind::Backoff {
-            self.backoff_sleepers.fetch_or(bit, Ordering::SeqCst);
-        }
-        let (mut sleeping, _) = wake
-            .changed
-            .wait_timeout_while(sleeping, timeout, |_| unchanged())
-            .unwrap_or_else(|poison| poison.into_inner());
-        if kind == SleepKind::Backoff {
-            self.backoff_sleepers.fetch_and(!bit, Ordering::Relaxed);
-        }
-        *sleeping = SleepKind::Awake;
-    }
-}
-
 /// A worker's choice
 enum Pick {
     Stop,
     /// Nothing to run: sleep at most this long
     Idle(Duration),
+    Observed(Duration, Arc<Inputs>),
     /// Run thread `index` (its boxed registers swapped into the worker's slot); first wait this
     /// long when it spins, and probe with a base `QUANTUM` while in backoff
     Thread {
         index: usize,
         kthread: u32,
         delay: Duration,
+        fence_delay: Option<Duration>,
+        stack: [u32; 2],
+        tick: Option<u32>,
         /// It runs in slices that look for a preemption (`PREEMPTION_SLICE`)
         sliced: bool,
         /// Currently in spin-backoff: wakeups probe with `QUANTUM` until work resumes
         probing: bool,
     },
+}
+
+/// Short probes already have a reduced budget. For a full turn, discount the hints'
+/// scheduling cost when checking how much guest work ran. At the raised-IRQL limit
+/// the thread may hold a spin lock and must not be delayed here.
+fn idle_hint_turn(budget: u64, steps: u64, instructions: u64) -> bool {
+    const IDLE_WORK: u64 = IDLE_TURN_INSTRUCTIONS * (WORKER_QUANTUM / QUANTUM);
+    steps < RAISED_IRQL_LIMIT && (budget == QUANTUM || instructions <= IDLE_WORK)
 }
 
 /// How a quantum ended
@@ -572,8 +435,11 @@ struct Quantum {
     steps: u64,
     /// Ended by a yield or a call that ends the quantum
     yielded: bool,
+    /// Counted spin hints exhausted the budget with little guest work.
+    hint_spin: bool,
     /// Ended polling a module: runs again at the display's next refresh
     poll_wait: bool,
+    tick_wait: Option<Box<TickWait>>,
     stop: Option<Stop>,
     /// Set by the GPU when the instruction at the current PC may be retried.
     pending_load: Option<Arc<AtomicBool>>,
@@ -680,17 +546,9 @@ impl System {
             );
         }
         self.housekeeping_seen = now;
-        let due = [
-            self.kernel.timers.earliest(),
-            self.kernel.scheduler.earliest_deadline(),
-            self.kernel
-                .graphics
-                .interrupt_callback
-                .map(|_| self.kernel.graphics.next_vblank),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|deadline| deadline <= now);
+        let due = self
+            .next_event_time()
+            .is_some_and(|deadline| deadline <= now);
         let gpu_irq = self
             .kernel
             .graphics
@@ -724,21 +582,16 @@ impl System {
     /// its own held/polling thread expiry, rounded up to at least 1 µs so sub-microsecond
     /// remainders never spin-hammer the kernel lock with `Duration::ZERO`.
     fn idle_wait_for(&self, worker: usize, now: u64) -> Duration {
-        let events = [
-            self.kernel.scheduler.earliest_deadline(),
-            self.kernel
-                .scheduler
-                .earliest_hold_end_for(worker, WORKERS, now),
-            self.kernel
-                .scheduler
-                .earliest_poll_end_for(worker, WORKERS, now),
-            self.kernel.timers.earliest(),
-            self.kernel
-                .graphics
-                .interrupt_callback
-                .map(|_| self.kernel.graphics.next_vblank),
-        ];
-        let nearest = events.into_iter().flatten().min().unwrap_or(u64::MAX);
+        let scheduler = &self.kernel.scheduler;
+        let nearest = [
+            self.next_event_time(),
+            scheduler.earliest_hold_end_for(worker, WORKERS, now),
+            scheduler.earliest_poll_end_for(worker, WORKERS, now),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(u64::MAX);
         let micros = nearest
             .saturating_sub(now)
             .div_ceil(TICKS_PER_MICROSECOND)
@@ -773,6 +626,7 @@ fn run_worker(
     let _profiled = guest_profile::enabled()
         .then(|| guest_profile::register(worker))
         .flatten();
+    let mut observer = Observer::default();
     let mut cursor = 0;
     // Worker-local boxed ThreadState swapped in O(1) with `thread.state` at pick/finish.
     let mut state = Box::new(ThreadState::default());
@@ -783,15 +637,35 @@ fn run_worker(
         let seen = run.wake.seen(worker);
         match pick(run, held.take(), worker, &mut cursor, &mut state) {
             Pick::Stop => return,
-            Pick::Idle(wait) => idle(run, worker, seen, wait, SleepKind::Idle),
+            Pick::Idle(wait) => idle(run, worker, seen, wait, SleepKind::Idle, &view),
+            Pick::Observed(wait, inputs) => {
+                doing(worker, 3);
+                let since = now();
+                run.wake
+                    .wait_observed(worker, seen, wait, || inputs.unchanged(&view));
+                WorkerTime::add(&run.time.idle, since);
+            }
             Pick::Thread {
+                stack,
+                tick,
                 index,
                 kthread,
                 delay,
+                fence_delay,
                 sliced,
                 probing,
             } => {
-                idle(run, worker, seen, delay, SleepKind::Backoff);
+                observer.reset(stack, tick);
+                // A later quantum must supply its own load, even if it also
+                // consumes the entire budget in yield hints.
+                let load = std::mem::take(&mut state.poll_load);
+                if !delay.is_zero() {
+                    let (kind, wait) = match view.fence_watch(load) {
+                        Some(watch) => (SleepKind::Fence(watch), fence_delay.unwrap_or(delay)),
+                        None => (SleepKind::Backoff, delay),
+                    };
+                    idle(run, worker, seen, wait, kind, &view);
+                }
                 // Debugging (env FREY_PARALLEL_SERIAL=1): one quantum at a time (the workers'
                 // scheduling without guest code running at once)
                 let _serial =
@@ -819,7 +693,17 @@ fn run_worker(
                     sampler.quantum_began();
                 }
                 let quantum = run_quantum(
-                    run, worker, cpu, &mut view, ring, counts, index, kthread, &mut state, sliced,
+                    run,
+                    worker,
+                    cpu,
+                    &mut view,
+                    ring,
+                    counts,
+                    index,
+                    kthread,
+                    &mut state,
+                    &mut observer,
+                    sliced,
                     probing,
                 );
                 let stacks = sampler.as_ref().and_then(|sampler| sampler.quantum_ended());
@@ -891,13 +775,13 @@ fn serial() -> bool {
 }
 
 /// Sleeps until an event after `seen` or `wait` (none for zero), timed
-fn idle(run: &Run, worker: usize, seen: (u64, u64), wait: Duration, kind: SleepKind) {
+fn idle(run: &Run, worker: usize, seen: Seen, wait: Duration, kind: SleepKind, view: &GuestMemory) {
     if wait.is_zero() {
         return;
     }
     doing(worker, 3);
     let since = now();
-    run.wake.wait_after(worker, seen, wait, kind);
+    run.wake.wait_after(worker, seen, wait, kind, view);
     let slept = now().saturating_sub(since);
     journal(slept, WORKER_JOURNAL_NANOS, || {
         format!(
@@ -1007,9 +891,50 @@ fn pick_locked(
     else {
         return Pick::Idle(system.idle_wait_for(worker, now));
     };
+    if let Some(wait) = system.kernel.scheduler.threads[index].tick_wait.as_ref() {
+        let scheduler = &system.kernel.scheduler;
+        let remaining = scheduler.threads[index].backoff_until.saturating_sub(now);
+        if remaining > 0
+            && wait.valid(&system.memory, run.fast)
+            && !scheduler.threads.iter().enumerate().any(|(i, t)| {
+                i != index
+                    && t.runnable()
+                    && !t.running
+                    && t.runs_on(worker, WORKERS)
+                    && t.poll_until <= now
+                    && !scheduler.held(i, now)
+            })
+        {
+            let duration =
+                Duration::from_nanos(remaining * 100).min(system.idle_wait_for(worker, now));
+            return Pick::Observed(duration, wait.inputs.clone());
+        }
+        system.kernel.scheduler.threads[index].cancel_tick_wait();
+        // Housekeeping may be throttled across a millisecond boundary.
+        if remaining == 0 {
+            if let Err(fault) = system.refresh_time_stamp(now) {
+                guard.stop = Some(fault_stop(fault));
+                run.wake.notify_all();
+                return Pick::Stop;
+            }
+        }
+    }
+    // Only the sole runnable thread may wait out the idle interval. Timers,
+    // vblank and thread deadlines still bound every wait.
+    let scheduler = &system.kernel.scheduler;
+    let picked = &scheduler.threads[index];
+    let fence_delay =
+        (picked.backoff_until > now
+            && picked.state.poll_load[0] != 0
+            && !scheduler.threads.iter().enumerate().any(|(i, other)| {
+                i != index && other.runnable() && other.runs_on(worker, WORKERS)
+            }))
+        .then(|| system.idle_wait_for(worker, now));
     let time_base_anchor = system.kernel.clock.time_base_anchor();
     // The thread picked is the highest ready one of the processor: nothing preempts it yet
-    WORKER_STATES[worker].preempt.store(false, Ordering::Relaxed);
+    WORKER_STATES[worker]
+        .preempt
+        .store(false, Ordering::Relaxed);
     let sliced = system.kernel.scheduler.outranked(index, WORKERS);
     let thread = &mut system.kernel.scheduler.threads[index];
     thread.running = true;
@@ -1032,9 +957,12 @@ fn pick_locked(
     std::mem::swap(&mut thread.state, state);
     state.time_base = time_base_anchor;
     Pick::Thread {
+        stack: [thread.block.stack_limit, thread.block.stack_base],
+        tick: system.kernel.variables.tick_count_address(),
         index,
         kthread,
         delay,
+        fence_delay,
         sliced,
         probing,
     }
@@ -1052,6 +980,7 @@ fn run_quantum(
     index: usize,
     kthread: u32,
     state: &mut ThreadState,
+    observer: &mut Observer,
     sliced: bool,
     probing: bool,
 ) -> Quantum {
@@ -1071,6 +1000,7 @@ fn run_quantum(
     let before = state.retired_instructions;
     let mut steps = 0;
     let mut yielded = false;
+    let mut hint_spin = false;
     let mut poll_wait = false;
     let mut pending_load = None;
     let mut stop = None;
@@ -1096,9 +1026,15 @@ fn run_quantum(
         }
         // Kernel calls with a fast form are made at their `sc` (`call_at_sc`): no exit from
         // guest code and no way back into it through the run loop for each
-        let (ran, exit) = if CALLS_AT_SC.with(|on| *on) {
+        let (ran, exit) = if observer.observing() {
+            observer.run_step(state, view, |observer, state, view, site| {
+                call_at_sc(run, ring, counts, index, kthread, state, view, site, observer)
+            })
+        } else if CALLS_AT_SC.with(|on| *on) {
             let mut hook = |state: &mut ThreadState, view: &mut GuestMemory, site: u32| {
-                call_at_sc(run, ring, counts, index, kthread, state, view, site)
+                call_at_sc(
+                    run, ring, counts, index, kthread, state, view, site, observer,
+                )
             };
             cpu.run_with_calls(state, view, (budget - steps).min(slice), Some(&mut hook))
         } else {
@@ -1126,7 +1062,11 @@ fn run_quantum(
                 continue;
             }
             if hints > 0 && steps >= initial_budget {
-                yielded = true;
+                // Exhausting the probe budget is not a voluntary yield. The guest may
+                // have observed a new value and still be returning from its delay loop.
+                // Let the scheduler check the loop state before backing off again.
+                hint_spin =
+                    idle_hint_turn(initial_budget, steps, state.retired_instructions - before);
             }
             break;
         };
@@ -1139,7 +1079,7 @@ fn run_quantum(
                 let workers = run.wake.clone();
                 move || {
                     ready.store(true, Ordering::Release);
-                    workers.workers[worker].notify();
+                    workers.notify_worker(worker);
                 }
             });
             view.await_load(page, wake);
@@ -1191,7 +1131,9 @@ fn run_quantum(
         budget: initial_budget,
         steps,
         yielded,
+        hint_spin,
         poll_wait,
+        tick_wait: observer.pending.take(),
         stop,
         pending_load,
     }
@@ -1249,7 +1191,9 @@ fn handle_exit(
     }
     if let Exit::SystemCall { .. } = exit {
         let site = state.pc.wrapping_sub(4);
-        WORKER_STATES[worker].call_site.store(site, Ordering::Relaxed);
+        WORKER_STATES[worker]
+            .call_site
+            .store(site, Ordering::Relaxed);
         let arguments = [
             state.gpr[3] as u32,
             state.gpr[4] as u32,
@@ -1491,6 +1435,7 @@ fn call_at_sc(
     state: &mut ThreadState,
     view: &mut GuestMemory,
     site: u32,
+    observer: &mut Observer,
 ) -> frey_cpu::jit::CallAnswer {
     use frey_cpu::jit::CallAnswer;
     let arguments = [
@@ -1499,10 +1444,11 @@ fn call_at_sc(
         state.gpr[5] as u32,
     ];
     let answer = match run.fast.run(site, Some(kthread), state, view, counts) {
-        Some(Ok(FastExit::Continue)) => CallAnswer::Continue,
-        Some(Ok(FastExit::EndQuantum)) => CallAnswer::EndQuantum,
-        Some(Ok(FastExit::PollWait)) => CallAnswer::PollWait,
-        None | Some(Err(_)) => return CallAnswer::NotHandled,
+        Some(Ok(exit)) => observer.call(exit, arguments[0], state, view, run.fast),
+        None | Some(Err(_)) => {
+            observer.cancel();
+            return CallAnswer::NotHandled;
+        }
     };
     ring.record(Event::Call {
         thread: index,
@@ -1527,7 +1473,9 @@ fn fast_call(
             .fast
             .run(call_site, Some(kthread), state, view, counts)?
         {
-            Ok(FastExit::Continue) => AfterExit::Continue,
+            Ok(FastExit::Continue | FastExit::Released | FastExit::Acquired { .. }) => {
+                AfterExit::Continue
+            }
             Ok(FastExit::EndQuantum) => AfterExit::End,
             Ok(FastExit::PollWait) => AfterExit::PollWait,
             Err(fault) => AfterExit::Stop(Stop::Cpu {
@@ -1559,6 +1507,20 @@ fn finish<'s, 'a>(
     if let (Some(ready), ThreadStatus::Ready) = (quantum.pending_load, &thread.status) {
         thread.status = ThreadStatus::PendingLoad(ready);
     }
+    // Fast yields only end a turn after YIELDS_PER_TURN calls.
+    let idle_yield =
+        quantum.yielded && quantum.steps <= IDLE_TURN_INSTRUCTIONS * YIELDS_PER_TURN as u64;
+    let spinning = super::spinning_after_turn(
+        thread,
+        &system.memory,
+        quantum.steps,
+        quantum.budget,
+        idle_yield,
+        quantum.hint_spin,
+    );
+    if !spinning || !quantum.hint_spin {
+        thread.state.poll_load = [0; 2];
+    }
     thread.take_satisfied_wait();
     if let Some(worker) = WORKER_ID.get() {
         let shown = &WORKER_STATES[worker];
@@ -1572,9 +1534,6 @@ fn finish<'s, 'a>(
         thread.status,
         ThreadStatus::Waiting(_) | ThreadStatus::PendingLoad(_)
     );
-    if waiting {
-        thread.quantum_end_count = 0;
-    }
     thread.quanta += 1;
     thread.note_end(crate::kernel::scheduler::QuantumEnd {
         at: now,
@@ -1613,27 +1572,33 @@ fn finish<'s, 'a>(
             super::spin_trace::note(lock, kthread, || line);
         }
     }
-    // A yield after (almost) no work, or full quanta ending in the same loop: spinning
-    // (and that loop stores no results: a computing loop ends its quanta in one place too)
-    let polling = if quantum.steps >= quantum.budget {
-        let stores = crate::kernel::spin_loops::loop_stores(&system.memory, pc);
-        system.kernel.scheduler.threads[index].note_quantum_end(pc, stores)
+    // A short turn ending in a wait is not evidence of progress for unrelated pollers.
+    // Keep the targeted wake checks below. Backoff only bounds speculative retries.
+    let short_wait = waiting && idle_yield;
+    if !short_wait && wakes_spinners(spinning, thread.backoff_until) {
+        run.wake.notify_backoff(Some(&system.memory));
     } else {
-        false
-    };
-    let thread = &mut system.kernel.scheduler.threads[index];
-    // (a fast yield only reaches here after `YIELDS_PER_TURN` of them: the turn's steps are that
-    // many spins, not work)
-    let idle_steps = IDLE_TURN_INSTRUCTIONS * YIELDS_PER_TURN as u64;
-    let spinning = quantum.yielded && quantum.steps <= idle_steps || polling;
-    if wakes_spinners(spinning, thread.backoff_until) {
-        run.wake.notify_backoff();
+        run.wake.notify_observed();
     }
     thread.backoff_until = if spinning {
         now + SPIN_BACKOFF_TICKS
     } else {
         0
     };
+    if let Some(wait) = quantum
+        .tick_wait
+        .filter(|_| quantum.yielded && thread.runnable())
+    {
+        let clock = &mut system.kernel.clock;
+        clock.refresh();
+        if let Some(left) = wait.remaining(clock.interrupt_time()) {
+            thread.backoff_until = clock.system_time() + left;
+            thread.tick_wait = Some(wait);
+        } else {
+            thread.backoff_until = 0;
+            system.wake_pending = true;
+        }
+    }
     thread.poll_until = if quantum.poll_wait {
         now + display_period_ticks()
     } else {
@@ -1670,6 +1635,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn idle_wait_tracks_the_earliest_enabled_event() {
+        let mut system = crate::system::audit_deep::empty_system();
+        let now = 100;
+        system.kernel.graphics.next_vblank = now + 1;
+        assert_eq!(system.next_event_time(), None);
+        assert_eq!(system.idle_wait_for(0, now), IDLE_WAIT);
+
+        let deadline = now + 2 * TICKS_PER_MICROSECOND + 1;
+        system.kernel.timers.arm(1, deadline, 0);
+        assert_eq!(system.idle_wait_for(0, now), Duration::from_micros(3));
+        system.kernel.graphics.interrupt_callback = Some((1, 0));
+        assert_eq!(system.next_event_time(), Some(now + 1));
+        system.kernel.graphics.next_vblank = deadline + 1;
+        assert_eq!(system.next_event_time(), Some(deadline));
+        assert_eq!(system.idle_wait_for(0, deadline), Duration::from_micros(1));
+    }
+
+    #[test]
+    fn hint_backoff_counts_guest_work_without_the_scheduling_penalty() {
+        let budget = WORKER_QUANTUM;
+        let limit = IDLE_TURN_INSTRUCTIONS * (budget / QUANTUM);
+        assert!(idle_hint_turn(budget, budget + YIELD_HINT_COST, limit));
+        assert!(!idle_hint_turn(budget, budget, limit + 1));
+        assert!(!idle_hint_turn(budget, RAISED_IRQL_LIMIT, limit));
+        assert!(idle_hint_turn(QUANTUM, QUANTUM, IDLE_TURN_INSTRUCTIONS));
+        assert!(!idle_hint_turn(QUANTUM, RAISED_IRQL_LIMIT, 1));
+    }
+
+    #[test]
     fn work_and_the_first_spin_after_it_wake_spinners_but_spinning_on_does_not() {
         // A quantum that did work
         assert!(wakes_spinners(false, 0));
@@ -1678,26 +1672,6 @@ mod tests {
         assert!(wakes_spinners(true, 0));
         // Spinning on: nothing new
         assert!(!wakes_spinners(true, SPIN_BACKOFF_TICKS));
-    }
-
-    #[test]
-    fn a_worker_in_backoff_wakes_on_notify_backoff_before_its_timeout() {
-        let wake = std::sync::Arc::new(Wake::default());
-        let sleeper = {
-            let wake = wake.clone();
-            std::thread::spawn(move || {
-                let seen = wake.seen(0);
-                let began = std::time::Instant::now();
-                wake.wait_after(0, seen, Duration::from_secs(10), SleepKind::Backoff);
-                began.elapsed()
-            })
-        };
-        // Until it sleeps
-        while *wake.workers[0].sleeping() != SleepKind::Backoff {
-            std::thread::yield_now();
-        }
-        wake.notify_backoff();
-        assert!(sleeper.join().unwrap() < Duration::from_secs(5));
     }
 
     #[test]

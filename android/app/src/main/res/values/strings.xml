@@ -1,3 +1,22 @@
 <resources>
-    <string name="app_name">Frey</string>
+    <string name="app_name" translatable="false">Frey</string>
+    <string name="app_language">App language</string>
+    <string name="folder_access_error">Could not keep access to the folder</string>
+    <string name="all_files_needed">Allow access to all files to open games by path.</string>
+    <string name="game_path_error">Could not find the path to the game</string>
+    <string name="search_games">Search games</string>
+    <string name="search">Search</string>
+    <string name="games_folder">Choose the games folder</string>
+    <string name="cancel_scan">Cancel scan</string>
+    <string name="refresh_library">Refresh library</string>
+    <string name="settings">Settings</string>
+    <string name="library_notes">Library notes</string>
+    <string name="close">Close</string>
+    <string name="notes_count">Notes: %1$d</string>
+    <string name="no_results">Nothing found</string>
+    <string name="looking">Looking for games</string>
+    <string name="library">Your library</string>
+    <string name="try_search">Try another title or Title ID.</string>
+    <string name="add_folder">Add a folder with ISO, GOD, XBLA or extracted Xbox 360 games.</string>
+    <string name="choose_folder">Choose folder</string>
 </resources>

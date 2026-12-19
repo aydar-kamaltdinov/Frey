@@ -671,3 +671,34 @@ fn vupkd3d128_normshort4_biases_four_signed_halves_into_three() {
     });
     assert_eq!(state.vr[57], 0x4040_0001_403F_FFFF_4040_7FFF_403F_8001_u128);
 }
+
+#[test]
+fn observed_steps_report_the_fetched_word_before_execution() {
+    let _engines = crate::test_engines::shared();
+    let mut interpreter = Interpreter::new();
+    let mut memory = FlatMemory::new(BASE, SIZE);
+    let mut state = ThreadState::default();
+    let mut seen = Vec::new();
+    for word in [0x3863_0001, 0x3863_0002] {
+        // addi r3,r3,1 then 2 at the same PC
+        memory.write_u32(BASE, word).unwrap();
+        state.pc = BASE;
+        let exit = interpreter.step_observed(&mut state, &mut memory, |before, decoder, raw| {
+            assert_eq!(decoder.decode(raw).unwrap().opcode.mnemonic, "addi");
+            seen.push((before.pc, before.gpr[3], raw));
+        });
+        assert!(exit.is_none());
+    }
+    assert_eq!(seen, [(BASE, 0, 0x3863_0001), (BASE, 1, 0x3863_0002)]);
+    assert_eq!(state.gpr[3], 3);
+    memory.write_u32(BASE, 0).unwrap();
+    state.pc = BASE;
+    let invalid =
+        interpreter.step_observed(&mut state, &mut memory, |_, _, _| panic!("invalid opcode"));
+    assert!(matches!(invalid, Some(Exit::Undefined { .. })));
+    state.pc = 0;
+    let fault =
+        interpreter.step_observed(&mut state, &mut memory, |_, _, _| panic!("fetch failed"));
+    assert!(matches!(fault, Some(Exit::MemoryFault(_))));
+    assert_eq!(state.retired_instructions, 2);
+}

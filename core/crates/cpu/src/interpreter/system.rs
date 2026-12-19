@@ -35,10 +35,16 @@ const MTMSRD_L_SHIFT: u32 = 16;
 const DCBZ_BYTES: u32 = 32;
 const DCBZ128_BYTES: u32 = 128;
 
+impl Exit {
+    pub(crate) fn system_call(word: u32) -> Self {
+        Self::SystemCall {
+            level: field(word, SC_LEVEL_SHIFT, SC_LEVEL_WIDTH),
+        }
+    }
+}
+
 pub fn sc<M: Memory>(_core: &mut Core<M>, word: u32) -> ExecResult {
-    Err(Exit::SystemCall {
-        level: field(word, SC_LEVEL_SHIFT, SC_LEVEL_WIDTH),
-    })
+    Err(Exit::system_call(word))
 }
 
 pub fn mfspr<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {

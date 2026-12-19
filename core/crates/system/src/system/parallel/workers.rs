@@ -101,13 +101,16 @@ impl System {
     pub(super) fn run_workers(&mut self, max_steps: u64, limit: Duration) -> (Stop, u64) {
         let views: [GuestMemory; WORKERS] = std::array::from_fn(|_| self.memory.worker_view());
         let wake = self.workers.wake.clone();
+        let observed = wake.clone();
+        self.memory
+            .set_poll_waker(Some(Arc::new(move || observed.notify_observed())));
         let notified = wake.clone();
         let interrupt_worker = self.kernel.graphics.interrupt_processor as usize % WORKERS;
         self.set_gpu_waker(Some(Arc::new(move |interrupt_raised| {
             if interrupt_raised {
                 notified.notify_gpu_interrupt(interrupt_worker);
             } else {
-                notified.notify_backoff();
+                notified.notify_backoff(None);
             }
         })));
         let time = std::mem::take(&mut self.worker_time);
@@ -171,6 +174,10 @@ impl System {
         self.workers = workers;
         self.worker_time = time;
         self.set_gpu_waker(None);
+        self.memory.set_poll_waker(None);
+        for thread in &mut self.kernel.scheduler.threads {
+            thread.cancel_tick_wait();
+        }
         (stop.unwrap_or(Stop::StepLimit), steps.into_inner())
     }
 
@@ -188,6 +195,140 @@ mod tests {
     use super::*;
     use crate::loader::SC;
     use crate::system::audit_deep::{add_test_import, import_test_system};
+
+    fn parked() -> System {
+        let (mut system, _) = import_test_system();
+        system.memory.map(0x10000, 4096).unwrap();
+        let t = &mut system.kernel.scheduler.threads[0];
+        t.tick_wait = Some(crate::system::poll::TickWait::fixture(
+            &system.memory,
+            0x10000,
+        ));
+        t.backoff_until = u64::MAX;
+        system
+    }
+
+    fn assert_released(system: &System) {
+        assert!(system.memory.observe_word(0x10000).is_some());
+        let t = &system.kernel.scheduler.threads[0];
+        assert!(t.tick_wait.is_none());
+        assert_eq!(t.backoff_until, 0);
+    }
+
+    #[test]
+    fn worker_session_releases_a_suspended_poll() {
+        let mut system = parked();
+        system.kernel.scheduler.threads[0].suspend_count = 1;
+        let _ = system.run_workers(0, Duration::ZERO);
+        assert_released(&system);
+    }
+
+    #[test]
+    fn terminating_a_thread_disarms_the_page() {
+        let mut system = parked();
+        let _ = system.exit_thread(0, 0);
+        assert_released(&system);
+    }
+
+    #[test]
+    fn suspend_disarms_a_parked_thread() {
+        let mut system = parked();
+        let mut state = frey_cpu::state::ThreadState::default();
+        state.gpr[3] = system.kernel.scheduler.threads[0].block.kthread.into();
+        let mut call = crate::hle::Call {
+            state: &mut state,
+            memory: &mut system.memory,
+            data: &mut system.data,
+            kernel: &mut system.kernel,
+            image: &system.image,
+        };
+        let f = crate::hle::find("xboxkrnl.exe", "KeSuspendThread").unwrap();
+        f(&mut call).unwrap();
+        assert_eq!(call.kernel.scheduler.threads[0].suspend_count, 1);
+        assert!(call.kernel.scheduler.threads[0].tick_wait.is_none());
+        call.state.gpr[3] = call.kernel.scheduler.threads[0].block.kthread.into();
+        crate::hle::find("xboxkrnl.exe", "KeResumeThread").unwrap()(&mut call).unwrap();
+        assert_eq!(system.kernel.scheduler.threads[0].suspend_count, 0);
+        assert_released(&system);
+    }
+
+    #[test]
+    fn a_probe_inside_a_counted_delay_does_not_sleep_again() {
+        let (mut system, _) = import_test_system();
+        system.memory.map(0x1000, 4096).unwrap();
+        system.memory.write_u32(0x1000, 0x7fff_fb78).unwrap(); // or r31,r31,r31
+        system.memory.write_u32(0x1004, 0x4200_fffc).unwrap(); // bdnz 0x1000
+        system.memory.write_u32(0x1008, 0x4800_0000).unwrap(); // b .
+
+        // A cold worker can interpret every hint separately and miss the counted JIT path.
+        let cache = SharedCodeCache::new(system.memory.view(), true);
+        if cache.enabled() {
+            cache.precompile(&[0x1000]);
+            let start = std::time::Instant::now();
+            while cache.statistics().blocks == 0 {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+        }
+        system.workers.cache = Some(cache);
+        let thread = &mut system.kernel.scheduler.threads[0];
+        thread.state.ctr = 128;
+        // The earlier observation must expire even if this turn is all hints.
+        thread.state.poll_load = [0xc000_3000, 7];
+        thread.backoff_until = 1; // Expired, so the first turn is a short probe.
+        let (stop, _) = system.run_workers(1, Duration::from_secs(2));
+        assert!(matches!(stop, Stop::StepLimit), "{stop:?}");
+        let thread = &system.kernel.scheduler.threads[0];
+        assert!((1..128).contains(&thread.state.ctr));
+        assert_eq!(thread.state.poll_load, [0; 2]);
+        assert_eq!(thread.backoff_until, 0);
+    }
+
+    #[test]
+    fn signaled_wait_resumes_without_a_spin_delay() {
+        use crate::kernel::objects::{self, ObjectType};
+        let mut delays = Vec::new();
+        for parallel in [false, true] {
+            let (mut system, _) = import_test_system();
+            let site = add_test_import(&mut system, "KeWaitForSingleObject");
+            system.memory.map(site, 4096).unwrap();
+            system.memory.write_u32(site, SC).unwrap();
+            let event = 0x3000;
+            system.memory.map(event, 4096).unwrap();
+            objects::initialize(
+                &mut system.memory,
+                event,
+                ObjectType::SynchronizationEvent,
+                0,
+            )
+            .unwrap();
+            let state = &mut system.kernel.scheduler.threads[0].state;
+            state.gpr[3..8].copy_from_slice(&[event.into(), 0, 0, 0, 0]);
+            let stop = if parallel {
+                let before = system.workers.wake.seen(0).progress;
+                let stop = system.run_workers(1, Duration::from_secs(2)).0;
+                // Parking on an event must not broadcast progress to unrelated pollers.
+                assert_eq!(system.workers.wake.seen(0).progress, before);
+                stop
+            } else {
+                system.run(1)
+            };
+            assert!(matches!(stop, Stop::StepLimit), "{stop:?}");
+            let scheduler = &mut system.kernel.scheduler;
+            assert!(!scheduler.threads[0].runnable());
+            objects::set_signal_state(&mut system.memory, event, 1).unwrap();
+            scheduler
+                .wake(&mut system.memory, system.kernel.clock.system_time())
+                .unwrap();
+            let thread = &scheduler.threads[0];
+            assert!(thread.runnable());
+            assert_eq!(thread.state.pc, site + 4);
+            assert_eq!(thread.state.gpr[3], 0);
+            assert_eq!(objects::signal_state(&mut system.memory, event).unwrap(), 0);
+            delays.push(thread.backoff_until);
+        }
+        assert_eq!(delays, [0, 0]);
+    }
 
     #[test]
     fn pending_load_leaves_the_processor_available_and_retries_without_retiring() {

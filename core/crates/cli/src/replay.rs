@@ -18,7 +18,7 @@ mod shader_early;
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use frey_gpu::renderer::{Draw, Renderer};
 use frey_gpu::replay::{Call, Replay};
@@ -82,7 +82,13 @@ fn main() -> ExitCode {
     let started = Instant::now();
     let (mut draws, mut frames) = (0u64, 0u32);
     // Host time inside the renderer's calls (the rest is reading the recording)
-    let mut rendering = std::time::Duration::ZERO;
+    // These calls run serially. Worker and device timings overlap them.
+    let mut draw_time = Duration::ZERO;
+    let mut idle = Duration::ZERO;
+    let mut read_wait = Duration::ZERO;
+    let mut read = Duration::ZERO;
+    let mut sample_count = Duration::ZERO;
+    let mut frame_end = Duration::ZERO;
     let mut frame_draws = 0;
     let trace = frey_gpu::renderer::pipeline_trace_enabled();
     let mut dropped: BTreeMap<String, u64> = BTreeMap::new();
@@ -195,12 +201,12 @@ fn main() -> ExitCode {
                 if let Err(reason) = result {
                     *dropped.entry(reason).or_default() += 1;
                 }
-                rendering += began.elapsed();
+                draw_time += began.elapsed();
             }
             Call::Idle => {
                 let began = Instant::now();
                 renderer.idle(&mut replay.bus);
-                rendering += began.elapsed();
+                idle += began.elapsed();
             }
             Call::GpuRead { physical, wait } => {
                 let began = Instant::now();
@@ -210,7 +216,11 @@ fn main() -> ExitCode {
                     renderer.request_gpu_read(&mut replay.bus, physical);
                 }
                 let elapsed = began.elapsed();
-                rendering += elapsed;
+                if wait {
+                    read_wait += elapsed;
+                } else {
+                    read += elapsed;
+                }
                 if logging || trace {
                     eprintln!("replay readback frame={frame} after_draw={frame_draws} physical={physical:08x} wait={wait} call_ms={:.3}", elapsed.as_secs_f64()*1000.0);
                 }
@@ -227,12 +237,12 @@ fn main() -> ExitCode {
                 if std::env::var_os("FREY_REPLAY_IDLE").is_some() {
                     renderer.idle(&mut replay.bus);
                 }
-                rendering += began.elapsed();
+                sample_count += began.elapsed();
             }
             Call::FrameEnd { front_buffer } => {
                 let began = Instant::now();
                 renderer.frame_end(&mut replay.bus, front_buffer);
-                rendering += began.elapsed();
+                frame_end += began.elapsed();
                 frames += 1;
                 if trace || logging {
                     eprintln!("replay end frame={frame} draws={frame_draws} front={front_buffer:08x} at_s={:.6}",frey_gpu::freeze_journal::seconds());
@@ -277,12 +287,18 @@ fn main() -> ExitCode {
     // A final fence may still own timestamps for the last frame.
     let began = Instant::now();
     renderer.finish();
-    rendering += began.elapsed();
+    let finish = began.elapsed();
+    let rendering = draw_time + idle + read_wait + read + sample_count + frame_end + finish;
     println!(
         "replayed {frames} frames, {draws} draws in {:.2} s ({:.2} s in renderer calls including waits, {:.2} µs a draw)",
         started.elapsed().as_secs_f64(),
         rendering.as_secs_f64(),
         rendering.as_secs_f64() * 1e6 / draws.max(1) as f64
+    );
+    let ms = |time: Duration| time.as_secs_f64() * 1000.0;
+    println!(
+        "renderer calls (ms, including waits): draw {:.3}, idle {:.3}, read(wait) {:.3}, read(no wait) {:.3}, sample count {:.3}, frame end {:.3}, final finish {:.3}",
+        ms(draw_time), ms(idle), ms(read_wait), ms(read), ms(sample_count), ms(frame_end), ms(finish)
     );
     for ((vertex, pixel), count) in &shader_pairs {
         println!("  shaders vs {vertex:08x} ps {pixel:08x}: {count} draws");

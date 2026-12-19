@@ -4,6 +4,8 @@
 package dev.frey.emu.run
 
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.res.stringResource
+import dev.frey.emu.R
 import androidx.compose.runtime.key
 import dev.frey.emu.settings.ProfileNameDialog
 
@@ -16,9 +18,9 @@ import dev.frey.emu.settings.ProfileNameDialog
 fun SigninDialog(id: Long, onAnswer: (name: String?) -> Unit) {
     key(id) {
         ProfileNameDialog(
-            title = "New profile",
-            message = "The game asks to sign in. Enter a player name.",
-            confirmLabel = "Create",
+            title = stringResource(R.string.run_new_profile),
+            message = stringResource(R.string.run_sign_in),
+            confirmLabel = stringResource(R.string.run_create),
             onAnswer = onAnswer,
         )
     }
@@ -31,10 +33,9 @@ fun SigninDialog(id: Long, onAnswer: (name: String?) -> Unit) {
 @Composable
 fun FirstProfileDialog(onAnswer: (name: String?) -> Unit) {
     ProfileNameDialog(
-        title = "Create a profile",
-        message = "Games sign in with this name and keep their saves with it. " +
-            "It can be renamed later in the settings.",
-        confirmLabel = "Create",
+        title = stringResource(R.string.run_create_profile),
+        message = stringResource(R.string.run_profile_hint),
+        confirmLabel = stringResource(R.string.run_create),
         onAnswer = onAnswer,
     )
 }

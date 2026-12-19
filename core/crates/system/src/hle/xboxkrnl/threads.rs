@@ -108,6 +108,9 @@ fn adjust_suspend(call: &mut Call, kthread: u32, delta: i32) -> Option<u32> {
     let thread = call.kernel.scheduler.by_kthread(kthread)?;
     let previous = thread.suspend_count;
     thread.suspend_count = previous.saturating_add_signed(delta);
+    if thread.suspend_count != 0 {
+        thread.cancel_tick_wait();
+    }
     Some(previous)
 }
 

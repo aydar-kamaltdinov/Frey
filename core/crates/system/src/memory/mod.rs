@@ -8,6 +8,8 @@
 //! pages are mapped explicitly by allocations; the three physical windows translate directly.
 //! Accesses to unmapped pages fault, so wild pointers surface immediately instead of reading 0.
 
+mod fence;
+pub(crate) use fence::FenceWatch;
 pub mod map;
 mod pages;
 pub use pages::watch_costs_report;
@@ -18,6 +20,7 @@ mod xma_frames;
 
 pub use pages::GpuView;
 use pages::PageState;
+pub(crate) use pages::PollGuard;
 use pool::PhysicalPool;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -449,18 +452,50 @@ impl GuestMemory {
     /// belongs to a flagged page.
     #[inline(always)]
     pub fn direct_ram_words(&self, address: u32, count: usize) -> Option<&[AtomicU32]> {
+        if self.watch.is_some() || watched::range().is_some() {
+            return None;
+        }
+        self.unflagged_ram_words(address, count)
+    }
+
+    /// A clean poll guard permits scheduler reads, but never direct guest stores.
+    pub(crate) fn checked_word(&self, address: u32) -> Option<u32> {
+        let words = self.ram_words_allowing(address, 1, pages::PAGE_POLL)?;
+        Some(u32::from_be(words[0].load(Ordering::Acquire)))
+    }
+
+    pub(crate) fn set_poll_waker(&self, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.pages_state.set_poll_waker(wake);
+    }
+
+    pub(crate) fn observe_word(&self, address: u32) -> Option<PollGuard> {
+        let epoch = self.pages_state.direct_ram_epoch()?;
+        self.unflagged_ram_words(address, 1)?;
+        let page = self.translate(address, true).ok()? >> PAGE_SHIFT;
+        let guard = self.pages_state.observe(page, address)?;
+        // An unmap before the guard took effect could have missed its invalidation.
+        (self.pages_state.direct_ram_epoch() == Some(epoch)).then_some(guard)
+    }
+
+    /// The scheduler may observe RAM even when a debug watch requires guest stores
+    /// to take the slow path. Keep the same page and alignment checks for both.
+    #[inline]
+    fn unflagged_ram_words(&self, address: u32, count: usize) -> Option<&[AtomicU32]> {
+        self.ram_words_allowing(address, count, 0)
+    }
+
+    #[inline]
+    fn ram_words_allowing(&self, address: u32, count: usize, allow: u8) -> Option<&[AtomicU32]> {
         let bytes = count.checked_mul(4)?;
         if address & 3 != 0
             || bytes == 0
             || (address & (PAGE_SIZE - 1)) as usize + bytes > PAGE_SIZE as usize
             || is_gpu_register(address)
-            || self.watch.is_some()
-            || watched::range().is_some()
         {
             return None;
         }
         let start = self.translate(address, true).ok()?;
-        if self.pages_state.flags(start >> PAGE_SHIFT) != 0 {
+        if self.pages_state.flags(start >> PAGE_SHIFT) & !allow != 0 {
             return None;
         }
         // SAFETY: `start..start + bytes` is 4-byte aligned, stays inside one mapped physical
@@ -583,14 +618,17 @@ impl GuestMemory {
         if unmapped.is_empty() {
             return Ok(());
         }
-        let (frames, needs_zero) = self
+        let (frames, zero_prefix) = self
             .pool
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .take_virtual(unmapped.len())
             .ok_or(fault)?;
-        for frames_run in contiguous_runs(&frames) {
-            self.prepare_frames(frames_run, needs_zero);
+        let (prefix, fresh) = frames.split_at(zero_prefix);
+        for (part, needs_zero) in [(prefix, true), (fresh, false)] {
+            for run in contiguous_runs(part) {
+                self.prepare_frames(run, needs_zero);
+            }
         }
         let pages_state = self.pages_state.clone();
         let _ram_change = pages_state.change_ram_view();
@@ -818,6 +856,7 @@ pub mod watched {
     mod tests {
         #[test]
         fn the_last_store_into_a_granule_names_its_instruction() {
+            let previous = super::DYNAMIC.load(std::sync::atomic::Ordering::Acquire);
             super::set_range(0x4010_0000, 0x4010_1000);
             super::note(0x4010_0008, &[1, 2, 3, 4], (0x8200_0010, 0));
             super::note(0x4010_000C, &[5, 6, 7, 8], (0x8200_0020, 0));
@@ -825,6 +864,7 @@ pub mod watched {
             assert_eq!((pc, kthread), (0x8200_0020, 0));
             assert!(super::last_write(0x4010_0010).is_none());
             assert!(super::last_write(0x4010_2000).is_none());
+            super::DYNAMIC.store(previous, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -1717,6 +1757,21 @@ mod tests {
     }
 
     #[test]
+    fn growing_into_fresh_ram_clears_all_bytes_of_recycled_pages() {
+        let mut memory = GuestMemory::new();
+        let base = 0x1000_0000;
+        let old = 65 * PAGE_SIZE;
+        memory.map(base, old).unwrap();
+        memory.write(base, &vec![0xa5; old as usize]).unwrap();
+        memory.unmap(base, old);
+        let larger = old + 4 * PAGE_SIZE;
+        memory.map(base, larger).unwrap();
+        let mut contents = vec![0xff; larger as usize];
+        memory.read(base, &mut contents).unwrap();
+        assert!(contents.iter().all(|&b| b == 0));
+    }
+
+    #[test]
     fn freeing_physical_range_returns_and_zeroes_pages_on_reuse() {
         let mut memory = GuestMemory::new();
         let a = memory
@@ -1920,5 +1975,56 @@ mod audit_frey_memory {
             "the cached snapshot predates the CPU write"
         );
         assert!(!GpuBus::take_dirty(&mut memory, 0x1000, 4), "reported once");
+    }
+
+    #[test]
+    fn word_restored_by_another_view_still_invalidates_a_sleep() {
+        let memory = GuestMemory::new();
+        let mut cpu = memory.view();
+        let addr = 0xe000_2000;
+        cpu.write_u32(addr, 7).unwrap();
+        let wakes = Arc::new(AtomicU32::new(0));
+        let count = wakes.clone();
+        memory.set_poll_waker(Some(Arc::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        })));
+        let guard = memory.observe_word(addr).unwrap();
+        assert_eq!(memory.checked_word(addr), Some(7));
+        assert!(memory.direct_ram_words(addr, 1).is_none());
+        assert!(cpu.observe_word(0xc000_3000).is_none());
+        cpu.write_u32(0xc000_3000, 8).unwrap();
+        cpu.write_u32(0xc000_3000, 7).unwrap();
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert_eq!(memory.peek_u32(addr), Some(7));
+        assert!(!guard.unchanged());
+        assert_eq!(memory.checked_word(addr), None);
+        drop(guard);
+        assert!(cpu.observe_word(addr).unwrap().unchanged());
+    }
+
+    #[test]
+    fn gpu_writes_cancel_only_the_guard_on_their_page() {
+        let mut memory = GuestMemory::new();
+        let mut gpu = memory.gpu_view();
+        let guard = memory.observe_word(0xc000_3000).unwrap();
+        let other = memory.observe_word(0xc000_5000).unwrap();
+        gpu.write_fence(0x3000, 0);
+        assert!(!guard.unchanged());
+        assert!(other.unchanged());
+        drop(guard);
+        assert!(other.unchanged());
+    }
+
+    #[test]
+    fn remapping_a_word_invalidates_its_poll_guard() {
+        let mut memory = GuestMemory::new();
+        let address = 0x4000_0000;
+        memory.map(address, PAGE_SIZE).unwrap();
+        let guard = memory.observe_word(address).unwrap();
+        memory.unmap(address, PAGE_SIZE);
+        memory.map(address, PAGE_SIZE).unwrap();
+        assert!(!guard.unchanged());
+        drop(guard);
+        assert!(memory.observe_word(address).unwrap().unchanged());
     }
 }

@@ -74,6 +74,9 @@ android {
         buildConfigField("String", "GIT_COMMIT", "\"${git("rev-parse", "--short", "HEAD")}\"")
     }
 
+    // The in-app picker can switch languages without a Play Store connection.
+    bundle.language.enableSplit = false
+
     signingConfigs {
         if (signingProperties != null) {
             create("release") {

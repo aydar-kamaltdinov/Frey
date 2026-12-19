@@ -18,6 +18,9 @@
 //! close watermark invalidate answers that cannot wait until the next run. Queued
 //! notifications fall back to the kernel, which owns and consumes their queues.
 
+mod sync;
+pub(crate) use sync::mutant_report;
+
 use frey_gpu::fast_hash::FastMap as HashMap;
 use std::sync::atomic::Ordering;
 
@@ -29,7 +32,6 @@ use crate::address_map::AddressMap;
 use crate::hle::xboxkrnl::strings::{self, Conversion};
 use crate::hle::{leave_section_uncontended, try_enter_section};
 use crate::kernel::layout::pcr;
-use crate::kernel::objects::{self, header, MUTANT_OWNER};
 use crate::kernel::tls::{Tls, TlsSlots};
 use crate::memory::GuestMemory;
 
@@ -47,107 +49,8 @@ const NO_YIELD_PERFORMED: u64 = 0x4000_0024;
 /// Horizon 2: 77000 rounds a second). Plain spin waits on locks look nothing up
 const POLLS_BEFORE_WAIT: u32 = 8;
 
-/// What became of a fast-call candidate mutant wait or release (report: `mutant_report`)
-#[derive(Clone, Copy)]
-enum MutantOutcome {
-    /// Answered without the kernel's lock
-    Answered,
-    /// An alertable wait (APCs may run): the kernel's
-    Alertable,
-    /// The handle is not in the run's copy of the table (opened during the run)
-    NewHandle,
-    /// A handle was closed during the run: the copy is no longer trusted
-    HandleClosed,
-    /// The object is no mutant (an event, a semaphore, a thread...): the kernel's
-    OtherObject,
-    /// Held by another thread: the caller waits in the kernel
-    HeldByOther,
-    /// Released while threads wait on it, or by a thread that does not own it
-    ReleaseNeedsKernel,
-}
-
-const MUTANT_OUTCOMES: [(MutantOutcome, &str); 7] = [
-    (MutantOutcome::Answered, "answered without the lock"),
-    (MutantOutcome::Alertable, "alertable"),
-    (MutantOutcome::NewHandle, "handle opened during the run"),
-    (
-        MutantOutcome::HandleClosed,
-        "a handle closed during the run",
-    ),
-    (MutantOutcome::OtherObject, "not a mutant"),
-    (MutantOutcome::HeldByOther, "held by another thread"),
-    (
-        MutantOutcome::ReleaseNeedsKernel,
-        "release with waiters or not the owner",
-    ),
-];
-
-/// Counts by `MutantOutcome`, [waits, releases], in shards of their own cache line: the
-/// fast mutant calls run ~77k/s on all workers, and one shared counter line bounced between
-/// their cores on every call. A thread counts in its own shard (`MUTANT_SHARD`); the report
-/// adds them up
-#[repr(align(64))]
-struct MutantShard([[std::sync::atomic::AtomicU64; MUTANT_OUTCOMES.len()]; 2]);
-
-/// Shards: at least the parallel workers, so each counts on a line of its own
-const MUTANT_SHARDS: usize = 8;
-
-static MUTANT_COUNTS: [MutantShard; MUTANT_SHARDS] = [const {
-    MutantShard(
-        [const { [const { std::sync::atomic::AtomicU64::new(0) }; MUTANT_OUTCOMES.len()] }; 2],
-    )
-}; MUTANT_SHARDS];
-
-/// Hands out shards to threads in turn
-static NEXT_MUTANT_SHARD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
 thread_local! {
-    /// This thread's shard of `MUTANT_COUNTS`
-    static MUTANT_SHARD: usize =
-        NEXT_MUTANT_SHARD.fetch_add(1, Ordering::Relaxed) % MUTANT_SHARDS;
-}
-
-fn count_mutant(release: bool, outcome: MutantOutcome) {
-    let shard = MUTANT_SHARD.with(|shard| *shard);
-    MUTANT_COUNTS[shard].0[release as usize][outcome as usize].fetch_add(1, Ordering::Relaxed);
-}
-
-/// `outcome`'s count of waits (`release` false) or releases over all shards
-fn mutant_count(release: usize, outcome: usize) -> u64 {
-    MUTANT_COUNTS
-        .iter()
-        .map(|shard| shard.0[release][outcome].load(Ordering::Relaxed))
-        .sum()
-}
-
-/// Report lines: mutant waits and releases workers made, by what became of them (a call
-/// through the kernel takes its lock: `kernel calls under the lock`)
-pub(crate) fn mutant_report() -> Vec<String> {
-    [
-        "mutant waits (NtWaitForSingleObjectEx on parallel workers)",
-        "mutant releases (NtReleaseMutant on parallel workers)",
-    ]
-    .iter()
-    .enumerate()
-    .filter_map(|(release, what)| {
-        let total: u64 = (0..MUTANT_OUTCOMES.len())
-            .map(|outcome| mutant_count(release, outcome))
-            .sum();
-        (total > 0).then(|| {
-            let parts: Vec<String> = MUTANT_OUTCOMES
-                .iter()
-                .map(|&(outcome, name)| {
-                    format!("{name} {}", mutant_count(release, outcome as usize))
-                })
-                .collect();
-            format!("{what}: {total}: {}", parts.join(", "))
-        })
-    })
-    .collect()
-}
-
-thread_local! {
-    /// Mutant waits and releases without the kernel's lock (`FastCall::WaitForMutant`); off with
+    /// Mutant waits and releases without the kernel's lock (`FastCall::WaitForSingleObject`); off with
     /// FREY_NO_FAST_MUTANTS=1
     static FAST_MUTANTS: bool = std::env::var("FREY_NO_FAST_MUTANTS").is_err();
     /// The PCR of the thread that looked up an export since its last yield on this worker
@@ -255,6 +158,12 @@ impl FastCall {
 /// How a fast call leaves the quantum
 pub(super) enum FastExit {
     Continue,
+    /// Successful handle wait with an explicitly zero timeout.
+    Acquired {
+        timeout: u32,
+    },
+    /// Last release of an uncontended mutant, without an output pointer.
+    Released,
     EndQuantum,
     /// The thread polls a module (`POLLS_BEFORE_WAIT`): its next look waits for the display
     PollWait,
@@ -524,10 +433,6 @@ fn run_with_kthread(
             LOOKED_UP.with(|pcr| pcr.set(state.gpr[13]));
             crate::hle::status::SUCCESS as u64
         }
-        // Non-alertable single-object waits (mutants, events, semaphores) that complete
-        // immediately (signaled object or zero-timeout poll): answered under `Contended` without
-        // taking the big kernel lock. Alertable waits, blocking waits, and other object types
-        // fall back to the kernel.
         FastCall::WaitForSingleObject
         | FastCall::KeWaitForSingleObject
         | FastCall::ReleaseMutant
@@ -535,119 +440,35 @@ fn run_with_kthread(
         {
             return Ok(None);
         }
-        FastCall::WaitForSingleObject => {
-            if argument(2) != 0 {
-                count_mutant(false, MutantOutcome::Alertable);
-                return Ok(None);
-            }
-            let handle = argument(0) as u32;
-            if let Err(outcome) = answers.mutant_object(handle) {
-                count_mutant(false, outcome);
-                return Ok(None);
-            }
-            let timeout = argument(3) as u32;
-            let poll_zero = timeout != 0 && memory.read_u64(timeout)? == 0;
-            let thread = current_thread(kthread, state, memory)?;
-            let held = answers.contended.lock().unwrap_or_else(|p| p.into_inner());
-            let object = match answers.mutant_object(handle) {
-                Ok(object) => object,
-                Err(outcome) => {
-                    count_mutant(false, outcome);
-                    return Ok(None);
-                }
-            };
-            match try_wait_object(memory, &held, object, thread, poll_zero)? {
-                Ok(status) => {
-                    count_mutant(false, MutantOutcome::Answered);
-                    status
-                }
-                Err(outcome) => {
-                    count_mutant(false, outcome);
-                    return Ok(None);
-                }
-            }
-        }
-        FastCall::KeWaitForSingleObject => {
-            let object = argument(0) as u32;
-            if object == 0 || argument(3) != 0 {
-                return Ok(None);
-            }
-            let timeout = argument(4) as u32;
-            let poll_zero = timeout != 0 && memory.read_u64(timeout)? == 0;
-            let thread = current_thread(kthread, state, memory)?;
-            let held = answers.contended.lock().unwrap_or_else(|p| p.into_inner());
-            let Ok(status) = try_wait_object(memory, &held, object, thread, poll_zero)? else {
+        FastCall::WaitForSingleObject | FastCall::KeWaitForSingleObject => {
+            let Some((status, poll)) = answers.wait(call, kthread, state, memory)? else {
                 return Ok(None);
             };
+            if poll && status == 0 {
+                state.gpr[3] = status;
+                return Ok(Some(FastExit::Acquired {
+                    timeout: state.gpr[6] as u32,
+                }));
+            }
             status
         }
-        // The owner gives a mutant back that no thread waits on (`Contended`), as
-        // `sync::release_mutant`; with waiters through the kernel (it wakes them)
         FastCall::ReleaseMutant => {
             let handle = argument(0) as u32;
-            if let Err(outcome) = answers.mutant_object(handle) {
-                count_mutant(true, outcome);
+            let Some(previous) = answers.release_mutant(handle, kthread, state, memory)? else {
                 return Ok(None);
-            }
-            let thread = current_thread(kthread, state, memory)?;
-            let previous = {
-                let held = answers.contended.lock().unwrap_or_else(|p| p.into_inner());
-                let object = match answers.mutant_object(handle) {
-                    Ok(object) => object,
-                    Err(outcome) => {
-                        count_mutant(true, outcome);
-                        return Ok(None);
-                    }
-                };
-                if !is_mutant(memory, object)? {
-                    count_mutant(true, MutantOutcome::OtherObject);
-                    return Ok(None);
-                }
-                if held.contains(&object) || memory.read_u32(object + MUTANT_OWNER)? != thread {
-                    count_mutant(true, MutantOutcome::ReleaseNeedsKernel);
-                    return Ok(None);
-                }
-                count_mutant(true, MutantOutcome::Answered);
-                let prev = memory.read_u32(object + header::SIGNAL_STATE)? as i32;
-                memory.write_u32(object + header::SIGNAL_STATE, (prev + 1) as u32)?;
-                if prev + 1 > 0 {
-                    memory.write_u32(object + MUTANT_OWNER, 0)?;
-                }
-                prev
             };
-            let out = argument(1) as u32;
-            if out != 0 {
-                memory.write_u32(out, previous as u32)?;
+            if previous == 0 && argument(1) as u32 == 0 {
+                state.gpr[3] = crate::hle::status::SUCCESS as u64;
+                return Ok(Some(FastExit::Released));
             }
-            crate::hle::status::SUCCESS as u64
+            sync::report_previous(memory, argument(1) as u32, previous)?
         }
         FastCall::ReleaseSemaphore => {
-            let (handle, count, out) = (argument(0) as u32, argument(1) as i32, argument(2) as u32);
-            if count <= 0 || answers.mutant_object(handle).is_err() {
+            let (handle, count) = (argument(0) as u32, argument(1) as i32);
+            let Some(previous) = answers.release_semaphore(handle, count, memory)? else {
                 return Ok(None);
-            }
-            let previous = {
-                let held = answers.contended.lock().unwrap_or_else(|p| p.into_inner());
-                let Ok(object) = answers.mutant_object(handle) else {
-                    return Ok(None);
-                };
-                if objects::object_type(memory, object)? != objects::ObjectType::Semaphore
-                    || held.contains(&object)
-                {
-                    return Ok(None);
-                }
-                let prev = objects::signal_state(memory, object)?;
-                let limit = memory.read_u32(object + objects::SEMAPHORE_LIMIT)? as i32;
-                let Some(next) = prev.checked_add(count).filter(|&n| n <= limit) else {
-                    return Ok(None);
-                };
-                objects::set_signal_state(memory, object, next)?;
-                prev
             };
-            if out != 0 {
-                memory.write_u32(out, previous as u32)?;
-            }
-            crate::hle::status::SUCCESS as u64
+            sync::report_previous(memory, argument(2) as u32, previous)?
         }
         FastCall::SetCurrentStackPointers => {
             use crate::kernel::layout::thread;
@@ -691,71 +512,16 @@ fn run_with_kthread(
             state.gpr[3] = crate::hle::status::SUCCESS as u64;
             return Ok(Some(FastExit::EndQuantum));
         }
-        // Uncontended event sets and resets serialize through `Contended`: when a waiter is
-        // parked on the event, setting it falls back to the kernel so `wake_held` runs, and so
-        // does resetting it: between the kernel's set and its wake, a reset here would take the
-        // signal and leave the waiter asleep.
-        FastCall::SetEvent => {
-            let handle = argument(0) as u32;
-            if answers.mutant_object(handle).is_err() {
-                return Ok(None);
-            }
-            let held = answers.contended.lock().unwrap_or_else(|p| p.into_inner());
-            let Ok(object) = answers.mutant_object(handle) else {
+        FastCall::SetEvent
+        | FastCall::ClearEvent
+        | FastCall::KeSetEvent
+        | FastCall::KeResetEvent => {
+            let Some(status) =
+                answers.event(call, argument(0) as u32, argument(1) as u32, memory)?
+            else {
                 return Ok(None);
             };
-            if !is_event(memory, object)? || held.contains(&object) {
-                return Ok(None);
-            }
-            let previous = objects::signal_state(memory, object)?;
-            objects::set_signal_state(memory, object, 1)?;
-            drop(held);
-            let out = argument(1) as u32;
-            if out != 0 {
-                memory.write_u32(out, previous as u32)?;
-            }
-            crate::hle::status::SUCCESS as u64
-        }
-        FastCall::ClearEvent => {
-            let handle = argument(0) as u32;
-            if answers.mutant_object(handle).is_err() {
-                return Ok(None);
-            }
-            let held = answers.contended.lock().unwrap_or_else(|p| p.into_inner());
-            let Ok(object) = answers.mutant_object(handle) else {
-                return Ok(None);
-            };
-            if !is_event(memory, object)? || held.contains(&object) {
-                return Ok(None);
-            }
-            objects::set_signal_state(memory, object, 0)?;
-            crate::hle::status::SUCCESS as u64
-        }
-        FastCall::KeSetEvent => {
-            let object = argument(0) as u32;
-            if object == 0 {
-                return Ok(None);
-            }
-            let held = answers.contended.lock().unwrap_or_else(|p| p.into_inner());
-            if !is_event(memory, object)? || held.contains(&object) {
-                return Ok(None);
-            }
-            let previous = objects::signal_state(memory, object)?;
-            objects::set_signal_state(memory, object, 1)?;
-            previous as u64
-        }
-        FastCall::KeResetEvent => {
-            let object = argument(0) as u32;
-            if object == 0 {
-                return Ok(None);
-            }
-            let held = answers.contended.lock().unwrap_or_else(|p| p.into_inner());
-            if !is_event(memory, object)? || held.contains(&object) {
-                return Ok(None);
-            }
-            let previous = objects::signal_state(memory, object)?;
-            objects::set_signal_state(memory, object, 0)?;
-            previous as u64
+            status
         }
         FastCall::AudioSubmitFrame => {
             if crate::hle::xboxkrnl::xaudio::audio_dump_path().is_some() {
@@ -811,89 +577,6 @@ fn run_with_kthread(
     };
     state.gpr[3] = result;
     Ok(Some(FastExit::Continue))
-}
-
-impl FastCalls {
-    /// The live object of `handle` from the lock-free handle view, or why it needs the kernel.
-    #[inline]
-    fn mutant_object(&self, handle: u32) -> Result<u32, MutantOutcome> {
-        match self.handles.load(handle) {
-            crate::kernel::handles::LIVE_UNOPENED => Err(MutantOutcome::NewHandle),
-            crate::kernel::handles::LIVE_CLOSED => Err(MutantOutcome::HandleClosed),
-            object => Ok(object),
-        }
-    }
-}
-
-fn is_mutant(memory: &mut GuestMemory, object: u32) -> Result<bool, MemoryFault> {
-    Ok(matches!(
-        objects::object_type(memory, object)?,
-        objects::ObjectType::Mutant
-    ))
-}
-
-fn try_wait_object(
-    memory: &mut GuestMemory,
-    held: &frey_gpu::fast_hash::FastSet<u32>,
-    object: u32,
-    thread: u32,
-    poll_zero: bool,
-) -> Result<Result<u64, MutantOutcome>, MemoryFault> {
-    let kind = objects::object_type(memory, object)?;
-    let signal = objects::signal_state(memory, object)?;
-    // Taking the signal of an object other threads wait for decides who gets it: the kernel's
-    // work. A poll must not say TIMEOUT either: the object is signaled
-    let taken_by_wait = matches!(
-        kind,
-        objects::ObjectType::SynchronizationEvent | objects::ObjectType::Semaphore
-    );
-    if taken_by_wait && signal > 0 && held.contains(&object) {
-        return Ok(Err(MutantOutcome::OtherObject));
-    }
-    let satisfied = match kind {
-        objects::ObjectType::NotificationEvent => signal > 0,
-        objects::ObjectType::SynchronizationEvent => {
-            if signal > 0 {
-                objects::set_signal_state(memory, object, 0)?;
-            }
-            signal > 0
-        }
-        objects::ObjectType::Semaphore => {
-            if signal > 0 {
-                objects::set_signal_state(memory, object, signal - 1)?;
-            }
-            signal > 0
-        }
-        objects::ObjectType::Mutant => {
-            let owner = memory.read_u32(object + MUTANT_OWNER)?;
-            if signal > 0 || owner == thread {
-                memory.write_u32(object + header::SIGNAL_STATE, (signal - 1) as u32)?;
-                memory.write_u32(object + MUTANT_OWNER, thread)?;
-                true
-            } else {
-                false
-            }
-        }
-        _ => return Ok(Err(MutantOutcome::OtherObject)),
-    };
-    if satisfied {
-        return Ok(Ok(crate::hle::status::WAIT_0 as u64));
-    }
-    if poll_zero {
-        return Ok(Ok(crate::hle::status::TIMEOUT as u64));
-    }
-    Ok(Err(if kind == objects::ObjectType::Mutant {
-        MutantOutcome::HeldByOther
-    } else {
-        MutantOutcome::OtherObject
-    }))
-}
-
-fn is_event(memory: &mut GuestMemory, object: u32) -> Result<bool, MemoryFault> {
-    Ok(matches!(
-        objects::object_type(memory, object)?,
-        objects::ObjectType::NotificationEvent | objects::ObjectType::SynchronizationEvent
-    ))
 }
 
 /// The calling thread's KTHREAD (uses the scheduler's cached `kthread` on worker threads).
@@ -982,8 +665,10 @@ pub fn release_spin_lock(memory: &mut GuestMemory, lock: u32) -> Result<(), Memo
 
 #[cfg(test)]
 mod tests {
+    use super::sync::MutantOutcome;
     use super::*;
     use crate::hle::{Call, Outcome};
+    use crate::kernel::objects::{self, header, MUTANT_OWNER};
 
     /// Fast calls of a run with no call sites and empty kernel tables
     fn no_answers() -> FastCalls {
@@ -1124,14 +809,14 @@ mod tests {
             read_xuid(&answers, &mut system.memory),
             Some(Profile::local("First").xuid),
         );
-        assert_eq!(answers.mutant_object(handle).ok(), Some(FIRST_OBJECT));
+        assert_eq!(answers.live_object(handle).ok(), Some(FIRST_OBJECT));
 
         system.kernel.profiles.signed_in[0] = Some(Profile::local("Next"));
         assert!(system.kernel.handles.repoint(FIRST_OBJECT, NEXT_OBJECT));
         let added = system.kernel.handles.insert(NEXT_OBJECT);
         // Newly opened and repointed handles are immediately visible via LiveHandles.
-        assert_eq!(answers.mutant_object(handle).ok(), Some(NEXT_OBJECT));
-        assert_eq!(answers.mutant_object(added).ok(), Some(NEXT_OBJECT));
+        assert_eq!(answers.live_object(handle).ok(), Some(NEXT_OBJECT));
+        assert_eq!(answers.live_object(added).ok(), Some(NEXT_OBJECT));
         answers.refresh(&system);
         assert_eq!(
             read_xuid(&answers, &mut system.memory),
@@ -1142,13 +827,13 @@ mod tests {
         assert!(system.kernel.handles.close(added));
         // Closing `added` marks `added` as HandleClosed while preserving unrelated open `handle`.
         assert!(matches!(
-            answers.mutant_object(added),
+            answers.live_object(added),
             Err(MutantOutcome::HandleClosed)
         ));
-        assert_eq!(answers.mutant_object(handle).ok(), Some(NEXT_OBJECT));
+        assert_eq!(answers.live_object(handle).ok(), Some(NEXT_OBJECT));
         answers.refresh(&system);
-        assert_eq!(answers.mutant_object(added).ok(), None);
-        assert_eq!(answers.mutant_object(handle).ok(), Some(NEXT_OBJECT));
+        assert_eq!(answers.live_object(added).ok(), None);
+        assert_eq!(answers.live_object(handle).ok(), Some(NEXT_OBJECT));
         assert_eq!(read_xuid(&answers, &mut system.memory), None);
     }
 
@@ -1385,15 +1070,89 @@ mod tests {
         answers.handles = own.live();
 
         assert!(other.close(other_handle));
-        assert_eq!(answers.mutant_object(handle).ok(), Some(address));
+        assert_eq!(answers.live_object(handle).ok(), Some(address));
         // Closing an unrelated handle in the same table keeps `handle` on the fast path!
         assert!(own.close(sibling));
-        assert_eq!(answers.mutant_object(handle).ok(), Some(address));
+        assert_eq!(answers.live_object(handle).ok(), Some(address));
         assert!(own.close(handle));
         assert!(matches!(
-            answers.mutant_object(handle),
+            answers.live_object(handle),
             Err(MutantOutcome::HandleClosed)
         ));
+    }
+
+    #[test]
+    fn only_a_stable_clock_poll_can_park() {
+        use crate::system::poll::Observer;
+        use frey_cpu::jit::CallAnswer;
+
+        const HANDLE: u32 = crate::kernel::handles::FIRST_HANDLE;
+        const OBJECT: u32 = 0x7000;
+        const TICK: u32 = 0x4000;
+        let fast = no_answers();
+        fast.handles.store(HANDLE, OBJECT);
+        let mut memory = GuestMemory::new();
+        memory.map(0, 0x10000).unwrap();
+        objects::initialize(&mut memory, OBJECT, objects::ObjectType::Mutant, 1).unwrap();
+        memory.write_u32(0x3000, 0x80640000).unwrap(); // lwz r3,0(r4)
+        let mut state = ThreadState::default();
+        state.pc = 0x3000;
+        state.gpr[4] = TICK.into();
+        state.gpr[13] = 0x1000;
+        let mut observer = Observer::default();
+        observer.reset([0x8000, 0x9000], Some(TICK));
+        let pair = |o: &mut Observer, s: &ThreadState, m: &GuestMemory| {
+            let acquired = FastExit::Acquired { timeout: 0x8000 };
+            assert!(matches!(
+                o.call(acquired, HANDLE, s, m, &fast),
+                CallAnswer::Continue
+            ));
+            o.call(FastExit::Released, HANDLE, s, m, &fast)
+        };
+        assert!(matches!(
+            pair(&mut observer, &state, &memory),
+            CallAnswer::Continue
+        ));
+        for change in [true, false] {
+            assert!(matches!(
+                pair(&mut observer, &state, &memory),
+                CallAnswer::EndSlice
+            ));
+            let (ran, exit) =
+                observer.run_step(&mut state, &mut memory, |_, _, _, _| unreachable!());
+            assert!(exit.is_none() && ran == 1);
+            state.pc = 0x3000;
+            if change {
+                state.gpr[5] += 1;
+                assert!(matches!(
+                    pair(&mut observer, &state, &memory),
+                    CallAnswer::Continue
+                ));
+                assert!(observer.pending.is_none());
+            }
+        }
+        assert!(matches!(
+            pair(&mut observer, &state, &memory),
+            CallAnswer::EndQuantum
+        ));
+        let wait = observer.pending.unwrap();
+        assert!(wait.valid(&memory, &fast));
+        assert_eq!(wait.remaining(9999), Some(1));
+        assert_eq!(wait.remaining(10000), None);
+        assert_eq!(wait.remaining((1u64 << 32) * 10000), Some(10000));
+        for addr in [
+            TICK,
+            0x8004,
+            OBJECT + objects::MUTANT_OWNER,
+            0x1000 + (pcr::CURRENT_IRQL & !3),
+        ] {
+            memory.write_u32(addr, 1).unwrap();
+            assert!(!wait.valid(&memory, &fast));
+            memory.write_u32(addr, 0).unwrap();
+        }
+        assert!(wait.valid(&memory, &fast));
+        fast.handles.store(HANDLE, OBJECT + 0x100);
+        assert!(!wait.valid(&memory, &fast));
     }
 
     #[test]
@@ -1621,28 +1380,38 @@ mod tests {
             let exit = run(which, 0, &mut state, memory, &answers).unwrap();
             exit.map(|_| state.gpr[3] as u32)
         };
-        let poll_handle = [HANDLE, 0, 0, ZERO_TIMEOUT, 0];
-        let poll_object = [OBJECT, 0, 0, 0, ZERO_TIMEOUT];
         for kind in [
             objects::ObjectType::SynchronizationEvent,
             objects::ObjectType::Semaphore,
         ] {
-            objects::initialize(&mut memory, OBJECT, kind, 1).unwrap();
-            // Another thread waits for this object and one more, so it stays signaled: a poll
-            // takes it, which only the kernel may do here. It is not a timeout
-            for (which, arguments) in [
-                (FastCall::WaitForSingleObject, poll_handle),
-                (FastCall::KeWaitForSingleObject, poll_object),
+            // NtWait uses r5/r6 for alertable/timeout, KeWait uses r6/r7.
+            for (which, mut args, alertable) in [
+                (
+                    FastCall::WaitForSingleObject,
+                    [HANDLE, 0, 0, ZERO_TIMEOUT, 0],
+                    2,
+                ),
+                (
+                    FastCall::KeWaitForSingleObject,
+                    [OBJECT, 0, 0, 0, ZERO_TIMEOUT],
+                    3,
+                ),
             ] {
-                assert_eq!(call(&mut memory, which, arguments), None, "{kind:?}");
+                // A poll taking a signal from a pending multi-object wait needs the kernel.
+                objects::initialize(&mut memory, OBJECT, kind, 1).unwrap();
+                assert_eq!(call(&mut memory, which, args), None, "{kind:?}");
+                assert_eq!(objects::signal_state(&mut memory, OBJECT).unwrap(), 1);
+                objects::set_signal_state(&mut memory, OBJECT, 0).unwrap();
+                assert_eq!(
+                    call(&mut memory, which, args),
+                    Some(crate::hle::status::TIMEOUT)
+                );
+                // Alertable waits must defer even a poll. Do not touch the timeout first.
+                args[alertable] = 1;
+                assert_eq!(call(&mut memory, which, args), None);
+                args[alertable + 1] = 0x9000; // unmapped
+                assert_eq!(call(&mut memory, which, args), None);
             }
-            assert_eq!(objects::signal_state(&mut memory, OBJECT).unwrap(), 1);
-            // Not signaled: a poll times out whoever waits
-            objects::set_signal_state(&mut memory, OBJECT, 0).unwrap();
-            assert_eq!(
-                call(&mut memory, FastCall::WaitForSingleObject, poll_handle),
-                Some(crate::hle::status::TIMEOUT)
-            );
         }
         // Set through the kernel, the waiter not woken yet: a reset here would take its signal
         objects::initialize(

@@ -5,10 +5,11 @@ package dev.frey.emu.settings
 
 import android.content.Context
 import android.net.Uri
-import org.json.JSONObject
+import dev.frey.emu.R
 import java.io.File
 import java.io.InputStream
 import java.util.zip.ZipInputStream
+import org.json.JSONObject
 
 /** A Vulkan driver installed from a zip (a Turnip build): its folder, name and library. Kept
  * in the app's files (`files/drivers/<id>/`: `meta.json` and the library). */
@@ -16,7 +17,9 @@ data class Driver(val id: String, val name: String, val version: String, val lib
 
 sealed interface DriverResult {
     data class Ok(val driver: Driver) : DriverResult
-    data class Error(val message: String) : DriverResult
+    class Error(@androidx.annotation.StringRes private val id: Int, private vararg val args: Any) : DriverResult {
+        fun message(context: Context): String = context.getString(id, *args)
+    }
 }
 
 /**
@@ -43,7 +46,7 @@ object Drivers {
 
     fun installZip(context: Context, uri: Uri): DriverResult {
         val input = context.contentResolver.openInputStream(uri)
-            ?: return DriverResult.Error("Could not read the file")
+            ?: return DriverResult.Error(R.string.pref_read)
         return installToRoot(root(context), File(context.filesDir, "drivers.tmp"), input)
     }
 
@@ -52,7 +55,7 @@ object Drivers {
         if (file.isFile) {
             installToRoot(root(context), File(context.filesDir, "drivers.tmp"), file.inputStream())
         } else {
-            DriverResult.Error("No file ${file.path}")
+            DriverResult.Error(R.string.pref_missing, file.path)
         }
 
     fun remove(context: Context, id: String) {
@@ -73,42 +76,42 @@ object Drivers {
     ): DriverResult {
         stagingRoot.deleteRecursively()
         val result = runCatching { install(driversRoot, stagingRoot, input) }
-            .getOrElse { DriverResult.Error("Not a zip archive (${it.message})") }
+            .getOrElse { DriverResult.Error(R.string.pref_zip, it.message.orEmpty()) }
         stagingRoot.deleteRecursively()
         return result
     }
 
     /** Thrown for an archive that cannot be installed: its message is shown */
-    private class Refused(message: String) : Exception(message)
+    private class Refused(val error: DriverResult.Error) : Exception()
 
     private fun install(driversRoot: File, stagingRoot: File, input: InputStream): DriverResult {
         val unpacked = File(stagingRoot, "unpacked").apply { mkdirs() }
         val extracted = try {
             unpack(input, unpacked)
         } catch (refused: Refused) {
-            return DriverResult.Error(refused.message.orEmpty())
+            return refused.error
         }
 
         val metas = extracted.filter { it.substringAfterLast('/') == META }
         val metaPath = when (metas.size) {
-            0 -> return DriverResult.Error("The archive has no $META")
+            0 -> return DriverResult.Error(R.string.pref_no_meta, META)
             1 -> metas.single()
-            else -> return DriverResult.Error("The archive has ${metas.size} $META files: ${metas.joinToString()}")
+            else -> return DriverResult.Error(R.string.pref_many_meta, META, metas.joinToString())
         }
         val meta = runCatching { JSONObject(File(unpacked, metaPath).readText()) }.getOrNull()
-            ?: return DriverResult.Error("$metaPath is not valid JSON")
+            ?: return DriverResult.Error(R.string.pref_json, metaPath)
         val libraryName = meta.optString("libraryName").trim()
         if (libraryName.isEmpty()) {
-            return DriverResult.Error("$metaPath names no libraryName")
+            return DriverResult.Error(R.string.pref_key, metaPath)
         }
         val libraryPath = normalizeRelativePath(libraryName)
             ?.takeIf { it.endsWith(".so") }
-            ?: return DriverResult.Error("Invalid driver library path in $META: $libraryName")
+            ?: return DriverResult.Error(R.string.pref_library_path, META, libraryName)
         // The library named in meta.json, relative to meta.json's folder
         val metaFolder = metaPath.substringBeforeLast('/', missingDelimiterValue = "")
         val library = File(unpacked, if (metaFolder.isEmpty()) libraryPath else "$metaFolder/$libraryPath")
         if (!library.isFile || library.length() <= 0L) {
-            return DriverResult.Error("The driver library $libraryName named in $META is missing or empty")
+            return DriverResult.Error(R.string.pref_empty, libraryName)
         }
 
         val libraryLeaf = libraryPath.substringAfterLast('/')
@@ -120,10 +123,10 @@ object Drivers {
         driversRoot.mkdirs()
         val target = File(driversRoot, id)
         if (!replace(target, prepared, File(stagingRoot, "previous"))) {
-            return DriverResult.Error("Could not save the driver")
+            return DriverResult.Error(R.string.pref_save_driver)
         }
         return read(target)?.let(DriverResult::Ok)
-            ?: DriverResult.Error("Could not read the installed driver")
+            ?: DriverResult.Error(R.string.pref_read_driver)
     }
 
     /**
@@ -142,15 +145,15 @@ object Drivers {
             while (true) {
                 val entry = zip.nextEntry ?: break
                 entries += 1
-                if (entries > MAX_ENTRIES) throw Refused("The archive has more than $MAX_ENTRIES files")
+                if (entries > MAX_ENTRIES) throw Refused(DriverResult.Error(R.string.pref_count, MAX_ENTRIES))
                 val path = normalizeRelativePath(entry.name)
-                    ?: throw Refused("Archive contains an unsafe or unusable file path: ${entry.name}")
+                    ?: throw Refused(DriverResult.Error(R.string.pref_unsafe, entry.name))
                 if (entry.isDirectory || isIgnoredMetadataEntry(path)) continue
                 val leaf = path.substringAfterLast('/')
                 if (leaf != META && !leaf.endsWith(".so")) continue
                 val destination = File(unpacked, path)
                 if (!destination.canonicalPath.startsWith(unpackedCanonical)) {
-                    throw Refused("Archive contains an unsafe file path: ${entry.name}")
+                    throw Refused(DriverResult.Error(R.string.pref_unsafe, entry.name))
                 }
                 destination.parentFile?.mkdirs()
                 destination.outputStream().use { output ->
@@ -159,7 +162,7 @@ object Drivers {
                         if (read < 0) break
                         bytes += read
                         if (bytes > MAX_UNPACKED_BYTES) {
-                            throw Refused("The archive unpacks to more than ${MAX_UNPACKED_BYTES shr 20} MiB")
+                            throw Refused(DriverResult.Error(R.string.pref_size, MAX_UNPACKED_BYTES shr 20))
                         }
                         output.write(buffer, 0, read)
                     }

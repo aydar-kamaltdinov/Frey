@@ -66,8 +66,10 @@ pub struct Context<M: Memory> {
 pub enum CallAnswer {
     /// Not made: the `sc` leaves guest code as `Exit::SystemCall`
     NotHandled,
-    /// Made: guest code goes on after the `sc` without leaving
+    /// Made: continue at the PC left by the hook, in the resulting guest mode
     Continue,
+    /// Return control after this call without ending the guest quantum.
+    EndSlice,
     /// Made, and the thread's quantum ends (`Exit::CallHandled`)
     EndQuantum,
     PollWait,
@@ -76,11 +78,6 @@ pub enum CallAnswer {
 /// Makes a kernel call at its `sc` (thread state, memory, the `sc`'s address) when it can
 /// without leaving guest code; `state.pc` is past the `sc` when it is called
 pub type CallHook<'a, M> = dyn FnMut(&mut ThreadState, &mut M, u32) -> CallAnswer + 'a;
-
-/// `sc` (any level): primary opcode 17, bit 30 set
-fn is_system_call(word: u32) -> bool {
-    word & 0xFC00_0002 == 0x4400_0002
-}
 
 const _: () = {
     assert!(
@@ -516,13 +513,14 @@ pub fn fallback_profile() -> Vec<(u32, u64)> {
         .unwrap_or_default()
 }
 
-extern "C" fn fallback<M: Memory>(
-    context: *mut Context<M>,
-    handler: usize,
-    word: u64,
-    pc: u64,
-    index: u64,
-) -> u64 {
+/// Keep trace and profile observations before the handler or call hook mutates state.
+fn observe_helper<M: Memory>(
+    state: &ThreadState,
+    memory: &mut M,
+    profile: bool,
+    pc: u32,
+    word: u32,
+) {
     // Helpers run with FPCR[24:22] (FZ and RMode) clear (`translate::Emitter::call`)
     #[cfg(all(test, target_arch = "aarch64"))]
     assert_eq!(
@@ -530,48 +528,51 @@ extern "C" fn fallback<M: Memory>(
         0,
         "helper called with non-zero FPCR mode bits"
     );
-    // SAFETY: generated code passes the context `run` made and a handler address the
-    // translator took from this interpreter's table for this memory type
-    let context = unsafe { &mut *context };
-    let handler: Handler<M> = unsafe { std::mem::transmute(handler) };
-    let (state, memory) = unsafe { (&mut *context.state, &mut *context.memory) };
-    let pc = pc as u32;
-    if context.profile {
+    if profile {
         let mut profile = FALLBACK_PROFILE
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         *profile
             .get_or_insert_with(Default::default)
-            .entry(word as u32)
+            .entry(word)
             .or_default() += 1;
     }
     if trace::traced(pc) && trace::note(pc, state) {
         trace::print_all(pc, state, |address| memory.read_u32(address).ok());
     }
-    let fault = if !is_system_call(word as u32) {
-        note_slow_work(|work| work.fallbacks += 1);
-        // Consume any fastmem fault that routed this instruction (e.g. a vector load/store)
-        // to the interpreter so it cannot leak to a later scalar `write_memory`.
-        crate::fastmem::take_last_fault()
-    } else {
-        None
-    };
-    // A kernel call the run's hook makes here: no exit from guest code, no return through the
-    // run loop and back into the block (~2.8 million calls a second in Fable II)
-    if let Some(hook) = context.calls.filter(|_| is_system_call(word as u32)) {
-        state.pc = pc.wrapping_add(4);
-        // SAFETY: `run_with_calls` set it from a live borrow for the duration of the run
+}
+
+/// The translator has already decoded `sc`. No interpreter handler address is needed.
+extern "C" fn system_call<M: Memory>(
+    context: *mut Context<M>,
+    word: u32,
+    pc: u32,
+    index: u64,
+) -> u64 {
+    // SAFETY: this block runs inside the call that owns the context and both borrows.
+    let context = unsafe { &mut *context };
+    let (state, memory) = unsafe { (&mut *context.state, &mut *context.memory) };
+    observe_helper(state, memory, context.profile, pc, word);
+    let next = pc.wrapping_add(4);
+    if let Some(hook) = context.calls {
+        state.pc = next;
+        // SAFETY: run_with_calls supplied the hook for this run alone.
         let answer = unsafe { (*hook)(state, memory, pc) };
         match answer {
-            CallAnswer::NotHandled => {}
-            CallAnswer::Continue if memory.code_epoch() == context.entry_epoch => {
-                return HELPER_NEXT;
-            }
             CallAnswer::Continue => {
-                // The continuation may already be linked to code the hook made stale.
-                // The hook left the next PC in state. Retire the call and dispatch again.
+                // A direct link assumes the fall-through PC, 32-bit mode and unchanged code.
+                if state.pc == next
+                    && !interpreted_mode(state)
+                    && memory.code_epoch() == context.entry_epoch
+                {
+                    return HELPER_NEXT;
+                }
                 state.retired_instructions += index + 1;
                 return HELPER_BRANCHED;
+            }
+            CallAnswer::EndSlice => {
+                state.retired_instructions += index + 1;
+                return HELPER_EXIT;
             }
             CallAnswer::EndQuantum | CallAnswer::PollWait => {
                 state.retired_instructions += index + 1;
@@ -580,8 +581,33 @@ extern "C" fn fallback<M: Memory>(
                 });
                 return HELPER_EXIT;
             }
+            CallAnswer::NotHandled => {}
         }
     }
+    memory.note_instruction(pc, state.lr as u32);
+    state.pc = next;
+    state.retired_instructions += index + 1;
+    context.exit = Some(Exit::system_call(word));
+    HELPER_EXIT
+}
+
+extern "C" fn fallback<M: Memory>(
+    context: *mut Context<M>,
+    handler: usize,
+    word: u64,
+    pc: u64,
+    index: u64,
+) -> u64 {
+    // SAFETY: generated code passes the context `run` made and a handler address the
+    // translator took from this interpreter's table for this memory type
+    let context = unsafe { &mut *context };
+    let handler: Handler<M> = unsafe { std::mem::transmute(handler) };
+    let (state, memory) = unsafe { (&mut *context.state, &mut *context.memory) };
+    let pc = pc as u32;
+    observe_helper(state, memory, context.profile, pc, word as u32);
+    note_slow_work(|work| work.fallbacks += 1);
+    // Consume a fault routed here so it cannot leak to a later scalar write.
+    let fault = crate::fastmem::take_last_fault();
     memory.note_instruction(pc, state.lr as u32);
     let epoch = memory.code_epoch();
     let mode = interpreted_mode(state);
@@ -1144,12 +1170,7 @@ impl<M: Memory> Jit<M> {
                 return None;
             }
         }
-        let helpers = translate::Helpers {
-            fallback: fallback::<M> as *const () as usize as u64,
-            read: read_memory::<M> as *const () as usize as u64,
-            write: write_memory::<M> as *const () as usize as u64,
-            usage_mark: 0,
-        };
+        let helpers = translate::Helpers::for_memory::<M>();
         // A translation links straight to blocks compiled before; when the arena is full it is
         // cleared, those links point into code about to be overwritten, so the block is
         // translated again with no blocks to link to (the old links ran whatever was appended
@@ -1267,7 +1288,7 @@ impl<M: Memory> Jit<M> {
         budget: u64,
         calls: Option<&mut CallHook<'_, M>>,
     ) -> (u64, Option<Exit>) {
-        // SAFETY: only the lifetime is erased; the pointer is used by `fallback` during this
+        // SAFETY: only the lifetime is erased; the pointer is used by `system_call` during this
         // call alone (contexts made below do not outlive it)
         let calls: Option<*mut CallHook<'static, M>> = calls.map(|hook| unsafe {
             std::mem::transmute::<*mut CallHook<'_, M>, *mut CallHook<'static, M>>(hook)
@@ -1307,17 +1328,14 @@ impl<M: Memory> Jit<M> {
         let hints_before = state.yield_hints;
         loop {
             let steps = state.retired_instructions - start;
-            // Hints counted by generated code use up the budget too (`count_yield_hints`)
-            let hinted =
-                (state.yield_hints - hints_before).saturating_mul(crate::state::YIELD_HINT_COST);
-            if steps.saturating_add(hinted) >= budget {
+            let remaining = remaining_budget(budget, steps, state.yield_hints - hints_before);
+            if remaining == 0 {
                 return (steps, None);
             }
             // Blocks are 32-bit code: an instruction that left that mode
             // ended its block (`fallback`), the rest of the budget is the interpreter's
             if interpreted_mode(state) {
-                let (_, exit) =
-                    interpret_for_mode(&mut self.interpreter, state, memory, budget - steps);
+                let (_, exit) = interpret_for_mode(&mut self.interpreter, state, memory, remaining);
                 return (state.retired_instructions - start, exit);
             }
             let epoch = memory.code_epoch();
@@ -1357,7 +1375,7 @@ impl<M: Memory> Jit<M> {
             };
             let state_pointer: *mut ThreadState = state;
             let frame = jit_frame().expect("enabled JIT has a frame");
-            let limit = start.saturating_add(budget).saturating_sub(hinted);
+            let limit = state.retired_instructions.saturating_add(remaining);
             let mut context = Context {
                 frame_registers: translate::frame_registers(
                     &tables,
@@ -1396,6 +1414,13 @@ impl<M: Memory> Jit<M> {
             }
         }
     }
+}
+
+/// Counted hints consume scheduling budget without adding extra retired instructions.
+/// Keep the same remainder when switching between native code and either interpreter path.
+fn remaining_budget(budget: u64, retired: u64, hints: u64) -> u64 {
+    let charge = hints.saturating_mul(crate::state::YIELD_HINT_COST);
+    budget.saturating_sub(retired.saturating_add(charge))
 }
 
 /// Instructions run by the interpreter because the thread was in 64-bit mode, which blocks

@@ -3,10 +3,9 @@
 
 //! Guest threads and a cooperative scheduler.
 //!
-//! Stage 5 design (Obsidian "Frey/09 Ядро HLE и запуск NFS"): all guest threads run on one host
-//! thread, round-robin, a quantum of instructions each; a thread that waits is parked with its
-//! [`Wait`] and resumed when the objects it waits for are signaled or its deadline passes.
-//! Priorities and affinities are recorded but not used yet. Host threads per core come later.
+//! Both serial execution and parallel workers park guest threads on a [`Wait`]. A signal or
+//! timeout completes the wait. If a worker still owns the registers, the scheduler saves
+//! the result until the worker returns them. Other waiters can consume subsequent signals.
 //!
 //! Wait semantics follow the NT kernel (DDK): wait-any is satisfied by the first signaled object
 //! (its index is the result), wait-all only when all are; a satisfied wait acquires the objects
@@ -69,6 +68,7 @@ pub struct GuestThread {
     /// A spinning thread (yields without work) is passed over until then (FILETIME) while
     /// other threads can run: on the console they run on other hardware threads at once
     pub backoff_until: u64,
+    pub(crate) tick_wait: Option<Box<crate::system::poll::TickWait>>,
     /// Not run before this time: it polls a module for a video frame (`parallel`)
     pub poll_until: u64,
     /// Where its last full quanta ended and whether those loops stored outside the stack (a
@@ -239,12 +239,19 @@ const SPIN_DISTINCT_ENDS: usize = SPIN_WINDOW / 2;
 pub struct SpinEnd {
     pub pc: u32,
     pub stores: bool,
+    poll_load: [u32; 2],
     gpr: [u64; 32],
     lr: u64,
     ctr: u64,
 }
 
 impl GuestThread {
+    pub(crate) fn cancel_tick_wait(&mut self) {
+        if self.tick_wait.take().is_some() {
+            self.backoff_until = 0;
+        }
+    }
+
     /// Its registers are back from a worker: a wait satisfied while they were out
     /// (`satisfied_wait`) ends with its result in r3
     pub fn take_satisfied_wait(&mut self) {
@@ -264,16 +271,29 @@ impl GuestThread {
     /// within the window. A changed scalar state at the same read-only PC means
     /// the thread may still be advancing a search or visiting a new call site.
     pub fn note_quantum_end(&mut self, pc: u32, stores: bool) -> bool {
+        self.note_worker_end(pc, stores, false)
+    }
+
+    pub(crate) fn note_worker_end(&mut self, pc: u32, stores: bool, hint_spin: bool) -> bool {
         let state = &self.state;
         let end = SpinEnd {
             pc,
             stores,
+            poll_load: state.poll_load,
             gpr: state.gpr,
             lr: state.lr,
             ctr: state.ctr,
         };
+        // A hint can occur in a finite delay loop too. Require the same scalar state
+        // before backing off, including CTR so a counted loop can finish at full speed.
+        let repeats = hint_spin
+            && self.quantum_end_count >= SPIN_WINDOW
+            && self.quantum_ends.contains(&end);
         self.quantum_ends[self.quantum_end_count % SPIN_WINDOW] = end;
         self.quantum_end_count += 1;
+        if hint_spin {
+            return repeats;
+        }
         if self.quantum_end_count < SPIN_WINDOW {
             return false;
         }
@@ -586,7 +606,8 @@ impl Scheduler {
         // Rebuild the contended set only when a wait was satisfied (or populated synthetically).
         if woke || (set.is_empty() && waiting_objects) {
             set.clear();
-            for thread in &self.threads {
+            // A worker can still own the registers after the wait consumed its signal.
+            for thread in self.threads.iter().filter(|t| t.satisfied_wait.is_none()) {
                 if let ThreadStatus::Waiting(wait) = &thread.status {
                     set.extend(wait.objects.iter().copied());
                 }
@@ -634,10 +655,9 @@ impl Scheduler {
         if count == 0 {
             return None;
         }
-        let mut best_active: Option<(usize, i32)> = None;
-        let mut best_backoff: Option<(usize, i32)> = None;
-        let mut index = *cursor % count;
-        for _ in 0..count {
+        let start = *cursor % count;
+        let mut best = None;
+        for index in (start..count).chain(0..start) {
             let thread = &self.threads[index];
             if thread.runnable()
                 && !thread.running
@@ -645,23 +665,14 @@ impl Scheduler {
                 && thread.runs_on(worker, workers)
                 && !self.held(index, now)
             {
-                let priority = thread.priority;
-                if thread.backoff_until <= now {
-                    if best_active.is_none_or(|(_, best)| priority > best) {
-                        best_active = Some((index, priority));
-                    }
-                } else if best_active.is_none()
-                    && best_backoff.is_none_or(|(_, best)| priority > best)
-                {
-                    best_backoff = Some((index, priority));
+                // Active threads win, then higher priority. Keep the first tie.
+                let rank = (thread.backoff_until <= now, thread.priority);
+                if best.is_none_or(|(_, previous)| rank > previous) {
+                    best = Some((index, rank));
                 }
             }
-            index += 1;
-            if index == count {
-                index = 0;
-            }
         }
-        let (found, _) = best_active.or(best_backoff)?;
+        let (found, _) = best?;
         *cursor = if found + 1 == count { 0 } else { found + 1 };
         Some(found)
     }
@@ -896,6 +907,7 @@ mod tests {
             disable_boost: false,
             waiting_since: None,
             backoff_until: 0,
+            tick_wait: None,
             poll_until: 0,
             quantum_ends: [SpinEnd::default(); SPIN_WINDOW],
             quantum_end_count: 0,
@@ -906,6 +918,38 @@ mod tests {
             running: false,
             satisfied_wait: None,
         }
+    }
+
+    #[test]
+    fn early_signal_keeps_another_waiter_on_the_same_event() {
+        let mut memory = GuestMemory::new();
+        initialize(&mut memory, A, ObjectType::SynchronizationEvent, 1).unwrap();
+        initialize(&mut memory, B, ObjectType::SynchronizationEvent, 0).unwrap();
+        let mut scheduler = Scheduler::default();
+        let mut first = blank_thread();
+        first.running = true;
+        first.status = ThreadStatus::Waiting(wait(WaitKind::Any, None));
+        let mut second = blank_thread();
+        second.status = ThreadStatus::Waiting(Wait {
+            objects: vec![A],
+            kind: WaitKind::Any,
+            deadline: None,
+        });
+        scheduler.threads.extend([first, second]);
+
+        scheduler.wake(&mut memory, 0).unwrap();
+        assert_eq!(scheduler.threads[0].satisfied_wait, Some(status::WAIT_0));
+        assert!(!scheduler.threads[1].runnable());
+        {
+            let set = scheduler.contended.lock().unwrap();
+            assert!(set.contains(&A));
+            assert!(!set.contains(&B));
+        }
+
+        objects::set_signal_state(&mut memory, A, 1).unwrap();
+        scheduler.wake(&mut memory, 1).unwrap();
+        assert!(scheduler.threads[1].runnable());
+        assert!(scheduler.contended.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -930,6 +974,36 @@ mod tests {
         assert_eq!(s.worker_masks::<3>(2), (1, 1));
         assert_eq!(s.worker_masks::<3>(3), (5, 1));
         assert_eq!(s.worker_masks::<6>(3), (12, 0));
+    }
+
+    #[test]
+    fn hints_only_back_off_when_the_scalar_state_repeats() {
+        let mut thread = blank_thread();
+        let pc = 0x8200_0000;
+        for i in 0..2 * SPIN_WINDOW {
+            thread.state.ctr = (2 * SPIN_WINDOW - i) as u64;
+            assert!(!thread.note_worker_end(pc, true, true));
+        }
+        assert!(thread.note_worker_end(pc, true, true));
+        thread.state.gpr[3] += 1;
+        assert!(!thread.note_worker_end(pc, true, true));
+        assert!(thread.note_worker_end(pc, true, true));
+    }
+
+    #[test]
+    fn hints_do_not_inherit_a_read_only_loop_or_a_different_counter() {
+        let mut thread = blank_thread();
+        let pc = 0x8200_0000;
+        for _ in 1..SPIN_WINDOW {
+            assert!(!thread.note_quantum_end(pc, false));
+        }
+        thread.state.ctr = 7;
+        assert!(!thread.note_worker_end(pc + 4, false, true));
+        for load in [[0xc000_1000, 3], [0xc000_2000, 3], [0xc000_2000, 4]] {
+            thread.state.poll_load = load;
+            assert!(!thread.note_worker_end(pc + 4, false, true));
+        }
+        assert!(thread.note_worker_end(pc + 4, false, true));
     }
 
     #[test]

@@ -64,9 +64,8 @@ pub enum Exit {
         number: u16,
         write: bool,
     },
-    /// `or r31,r31,r31`: the thread-priority hint spin loops issue while they wait; the
-    /// system ends the thread's quantum (on the console the other hardware thread of the core
-    /// gets the cycles). Architecturally a no-op: `pc` already points past it.
+    /// A spin-wait hint (`or r31,r31,r31`). The caller charges the scheduling
+    /// budget. No guest register changes and `pc` already points past the hint.
     Yield,
     /// `sc` the run's call hook made (`jit::CallAnswer`) and that ends the thread's quantum:
     /// `poll` when it waits for the display (a poll), else a plain end. `pc` is where the hook
@@ -267,7 +266,7 @@ impl<M: Memory> Interpreter<M> {
             }
             // Not decoded yet: one instruction through the decoding path
             let before = state.pc;
-            match self.execute(state, memory) {
+            match self.execute(state, memory, |_, _, _| {}) {
                 Ok(flow) => {
                     steps += 1;
                     if SINGLE_BLOCK
@@ -291,8 +290,20 @@ impl<M: Memory> Interpreter<M> {
 
     /// Executes one instruction.
     pub fn step(&mut self, state: &mut ThreadState, memory: &mut M) -> Option<Exit> {
+        self.step_observed(state, memory, |_, _, _| {})
+    }
+
+    /// Like [`Self::step`], but exposes the word selected for execution and the
+    /// registers before it runs. The observer never needs a second memory fetch.
+    /// Fetch or decode failures return without calling it. Execution may still fault.
+    pub fn step_observed(
+        &mut self,
+        state: &mut ThreadState,
+        memory: &mut M,
+        observe: impl FnOnce(&ThreadState, &Decoder, u32),
+    ) -> Option<Exit> {
         crate::state::note_running_thread(state);
-        let exit = self.execute(state, memory).err();
+        let exit = self.execute(state, memory, observe).err();
         if exit.is_none() || exit.is_some_and(|exit| exit.after_instruction()) {
             state.retired_instructions += 1;
         }
@@ -306,7 +317,12 @@ impl<M: Memory> Interpreter<M> {
 
     /// Executes one instruction without counting it.
     #[inline(always)]
-    fn execute(&mut self, state: &mut ThreadState, memory: &mut M) -> ExecResult {
+    fn execute(
+        &mut self,
+        state: &mut ThreadState,
+        memory: &mut M,
+        observe: impl FnOnce(&ThreadState, &Decoder, u32),
+    ) -> ExecResult {
         let pc = state.pc;
         self.cache.sync(memory.code_epoch());
         let (handler, word) = match self.cache.get(pc) {
@@ -318,6 +334,7 @@ impl<M: Memory> Interpreter<M> {
         if !break_points().is_empty() {
             report_break(pc, state, memory);
         }
+        observe(state, self.decoder(), word);
         let result = invoke(handler, state, memory, pc, word);
         match &result {
             Ok(Flow::Next) => state.pc = next,

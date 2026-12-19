@@ -249,10 +249,15 @@ pub fn sub_imm(wide: bool, d: Reg, n: Reg, imm: u32) -> u32 {
     debug_assert!(imm < 4096);
     sf(wide) | 0x5100_0000 | (imm << 10) | (n << 5) | d
 }
-/// SUBS Rd, Rn, #imm12 (sets the flags: LO when the result wrapped below zero)
+/// SUBS Rd, Rn, #imm12 with optional LSL #12 (sets the flags: LO when the result wrapped below zero)
 pub fn subs_imm(wide: bool, d: Reg, n: Reg, imm: u32) -> u32 {
-    debug_assert!(imm < 4096);
-    sf(wide) | 0x7100_0000 | (imm << 10) | (n << 5) | d
+    let field = if imm < 4096 {
+        imm
+    } else {
+        debug_assert!(imm < 1 << 24 && imm & 0xFFF == 0);
+        (1 << 12) | (imm >> 12)
+    };
+    sf(wide) | 0x7100_0000 | (field << 10) | (n << 5) | d
 }
 /// CMP Rn, #imm12 (SUBS ZR).
 pub fn cmp_imm(wide: bool, n: Reg, imm: u32) -> u32 {
@@ -1177,13 +1182,14 @@ impl Assembler {
         &self,
         out: &mut Vec<Known>,
         changed: &[(bool, Reg)],
+        keep: impl Fn(&Known) -> bool,
     ) -> std::ops::Range<usize> {
         let start = out.len();
         out.extend(
             self.known
                 .iter()
                 .copied()
-                .filter(|k| !changed.contains(&(k.vector, k.register))),
+                .filter(|k| !changed.contains(&(k.vector, k.register)) && keep(k)),
         );
         start..out.len()
     }
@@ -1684,6 +1690,7 @@ mod system_assembler {
             (stp(19, 20, 16), "stp x19, x20, [sp, #16]"),
             (ldp(23, 24, 48), "ldp x23, x24, [sp, #48]"),
             (add_imm(false, 24, 9, 0x7ff), "add w24, w9, #0x7ff"),
+            (subs_imm(true, 9, 9, 4096), "subs x9, x9, #1, lsl #12"),
             (sub_imm(true, 9, 9, 1), "sub x9, x9, #1"),
             (cmp_imm(false, 11, 0xffc), "cmp w11, #0xffc"),
             (add_reg(true, 10, 11, 10, 12), "add x10, x11, x10, lsl #12"),

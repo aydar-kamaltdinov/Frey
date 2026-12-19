@@ -31,6 +31,29 @@ impl Emitter<'_> {
         }
     }
 
+    /// The low-word operation already set C for XER and N/Z for CR0.
+    /// Signed overflow can set V, so test the result's sign with MI, not LT.
+    pub(super) fn commit_carry(&mut self, d: Reg, target: usize, record: bool) {
+        self.commit(d, target);
+        self.emit(arm64::cset(D, cond::HS));
+        self.emit(arm64::strb(D, STATE, XER_CA));
+        if record {
+            self.compare_field(0, cond::MI);
+        }
+    }
+
+    pub(super) fn compare_field(&mut self, field: u32, less: u32) {
+        // EQ maps to 0, GT to 1 and LT to 2. Shift the EQ field bit into place.
+        self.emit(arm64::cset(C, less));
+        self.emit(arm64::cinc(C, C, cond::NE));
+        self.emit(arm64::movz(false, E, 2, 0));
+        self.emit(arm64::lslv(true, C, E, C));
+        self.emit(arm64::ldrb(E, STATE, XER_SO));
+        self.emit(arm64::add_reg(false, C, C, E, 0));
+        self.set_cr_field(field, C);
+        self.last_cr_flags = Some(LiveCrFlags { field, less });
+    }
+
     pub(super) fn set_cr_field(&mut self, field: u32, value: Reg) {
         let cr = self.cr_destination(D, true);
         self.emit(arm64::bfi(false, cr, value, (7 - field) * 4, 4));

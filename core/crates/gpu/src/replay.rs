@@ -412,6 +412,10 @@ impl GpuBus for RecordingBus<'_> {
         self.inner.write_physical(physical, value);
     }
 
+    fn write_fence(&mut self, physical: u32, value: u32) {
+        self.inner.write_fence(physical, value);
+    }
+
     fn registers(&mut self) -> &mut Registers {
         self.inner.registers()
     }

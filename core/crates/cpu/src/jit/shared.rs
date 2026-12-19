@@ -34,9 +34,9 @@ use super::arm64;
 use super::exec_memory::{self, ExecMemory, PATH_ALIGNMENT, RING_PARTS};
 use super::translate;
 use super::{
-    fallback, interpret_for_mode, interpreted_mode, jit_range, lookup_slot, place_split,
-    read_memory, split_bytes, write_memory, BlockEntry, BlockMap, CallAnswer, CallHook, Context,
-    JitStatistics, Lookup, MemoryMode, EMPTY_PC, LOOKUP_ENTRIES, PAGE_COUNT, PAGE_SHIFT, SLOTS,
+    interpret_for_mode, interpreted_mode, jit_range, lookup_slot, place_split, remaining_budget,
+    split_bytes, BlockEntry, BlockMap, CallAnswer, CallHook, Context, JitStatistics, Lookup,
+    MemoryMode, EMPTY_PC, LOOKUP_ENTRIES, PAGE_COUNT, PAGE_SHIFT, SLOTS,
 };
 use crate::fastmem::FaultSites;
 use crate::interpreter::{Exit, InstructionDispatch, Interpreter};
@@ -476,12 +476,7 @@ fn compiler_loop<M: Memory + Send + 'static>(
     let mut map = std::env::var("FREY_JIT_MAP")
         .ok()
         .and_then(|path| BlockMap::create(&path));
-    let helpers = translate::Helpers {
-        fallback: fallback::<M> as *const () as usize as u64,
-        read: read_memory::<M> as *const () as usize as u64,
-        write: write_memory::<M> as *const () as usize as u64,
-        usage_mark: 0,
-    };
+    let helpers = translate::Helpers::for_memory::<M>();
 
     loop {
         let (pc, background, check_epoch, check_hot) = {
@@ -1018,14 +1013,12 @@ impl<M: Memory + Send + 'static> SharedJitWorker<M> {
 
         loop {
             let steps = state.retired_instructions - start;
-            let hinted =
-                (state.yield_hints - hints_before).saturating_mul(crate::state::YIELD_HINT_COST);
-            if steps.saturating_add(hinted) >= budget {
+            let remaining = remaining_budget(budget, steps, state.yield_hints - hints_before);
+            if remaining == 0 {
                 return (steps, None);
             }
             if interpreted_mode(state) {
-                let (_, exit) =
-                    interpret_for_mode(&mut self.interpreter, state, memory, budget - steps);
+                let (_, exit) = interpret_for_mode(&mut self.interpreter, state, memory, remaining);
                 return (state.retired_instructions - start, exit);
             }
 
@@ -1042,8 +1035,7 @@ impl<M: Memory + Send + 'static> SharedJitWorker<M> {
 
             let Some(entry) = entry else {
                 // Tier-0: execute one basic block immediately without blocking on compilation.
-                let remaining = budget.saturating_sub(steps.saturating_add(hinted));
-                let block_budget = remaining.min(TIER0_BLOCK_LIMIT).max(1);
+                let block_budget = remaining.min(TIER0_BLOCK_LIMIT);
                 let (ran, exit) = self.interpreter.run_block(state, memory, block_budget);
                 // Only after a complete taken back edge. A published native entry always
                 // wins on the next dispatch, even when another worker prepared the data.
@@ -1068,16 +1060,14 @@ impl<M: Memory + Send + 'static> SharedJitWorker<M> {
                         let site = state.pc.wrapping_sub(4);
                         match hook(state, memory, site) {
                             CallAnswer::Continue => continue,
-                            CallAnswer::EndQuantum => {
-                                return (
-                                    state.retired_instructions - start,
-                                    Some(Exit::CallHandled { poll: false }),
-                                );
+                            CallAnswer::EndSlice => {
+                                return (state.retired_instructions - start, None)
                             }
-                            CallAnswer::PollWait => {
+                            answer @ (CallAnswer::EndQuantum | CallAnswer::PollWait) => {
+                                let poll = answer == CallAnswer::PollWait;
                                 return (
                                     state.retired_instructions - start,
-                                    Some(Exit::CallHandled { poll: true }),
+                                    Some(Exit::CallHandled { poll }),
                                 );
                             }
                             CallAnswer::NotHandled => {}
@@ -1093,7 +1083,7 @@ impl<M: Memory + Send + 'static> SharedJitWorker<M> {
                 }
             }
 
-            // SAFETY: only the lifetime is erased; `calls_ptr` is used by `fallback` during
+            // SAFETY: only the lifetime is erased; `calls_ptr` is used by `system_call` during
             // this block execution alone.
             let calls_ptr: Option<*mut CallHook<'static, M>> =
                 calls.as_deref_mut().map(|hook| unsafe {
@@ -1102,7 +1092,7 @@ impl<M: Memory + Send + 'static> SharedJitWorker<M> {
 
             let state_pointer: *mut ThreadState = state;
             let frame = super::jit_frame().expect("enabled JIT has a frame");
-            let limit = start.saturating_add(budget).saturating_sub(hinted);
+            let limit = state.retired_instructions.saturating_add(remaining);
             let mut context = Context {
                 frame_registers: translate::frame_registers(
                     &tables,
@@ -1836,12 +1826,7 @@ mod tests {
             left: Condvar::new(),
         });
         let dispatch = InstructionDispatch::<SharedTestMem>::new();
-        let helpers = translate::Helpers {
-            fallback: fallback::<SharedTestMem> as *const () as usize as u64,
-            read: read_memory::<SharedTestMem> as *const () as usize as u64,
-            write: write_memory::<SharedTestMem> as *const () as usize as u64,
-            usage_mark: 0,
-        };
+        let helpers = translate::Helpers::for_memory::<SharedTestMem>();
         let mut ring = ring::Ring::new();
         let code = || unsafe { &mut *arena.code.get() };
         let word = |at: usize| unsafe { std::ptr::read_volatile(at as *const u32) };

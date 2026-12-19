@@ -152,10 +152,16 @@ pub struct ThreadState {
     /// (`Jit::count_yield_hints`); whoever runs the thread takes the count and charges each
     /// `YIELD_HINT_COST` of its quantum
     pub yield_hints: u64,
+    /// Non-architectural hint for the scheduler. Effective address and value of a
+    /// possible completion counter. A zero address means no observation.
+    pub poll_load: [u32; 2],
 }
 
-/// Instructions of the quantum a spin-wait hint (`or r31,r31,r31`) uses up: spin delays issue
-/// dozens in a row, so a hint costs part of the quantum rather than ending it
+/// `or r31,r31,r31` with Rc clear, used in guest spin loops.
+pub(crate) const YIELD_HINT: u32 = 0x7FFF_FB78;
+
+/// Extra scheduling budget charged per hint by both engines, in instruction units.
+/// This is a scheduler tuning parameter, not a Xenon cycle count.
 pub const YIELD_HINT_COST: u64 = 512;
 
 /// Xenon architectural time base frequency (49.875 MHz).
@@ -350,6 +356,7 @@ impl Default for ThreadState {
             time_base: TimeBase::default(),
             retired_instructions: 0,
             yield_hints: 0,
+            poll_load: [0; 2],
         }
     }
 }

@@ -3,9 +3,12 @@
 
 package dev.frey.emu
 
+import android.content.Context
 import android.content.Intent
-import dev.frey.emu.core.NativeCore
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.Settings
@@ -15,16 +18,25 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import dev.frey.emu.core.NativeCore
 import dev.frey.emu.games.GameListScreen
 import dev.frey.emu.library.Game
 import dev.frey.emu.library.LibraryViewModel
 import dev.frey.emu.run.RunScreen
 import dev.frey.emu.run.dumpPath
+import dev.frey.emu.settings.AppLanguage
+import dev.frey.emu.settings.AppSettings
+import dev.frey.emu.settings.GameLanguages
 import dev.frey.emu.ui.theme.FreyTheme
+import java.util.Locale
 
 /** Intent extra: the installed driver (`Drivers` id, "" for the system's) for this launch's runs. */
 const val EXTRA_DRIVER = "driver"
@@ -50,6 +62,23 @@ object LaunchOptions {
 class MainActivity : ComponentActivity() {
     private val library: LibraryViewModel by viewModels()
 
+    override fun attachBaseContext(base: Context) {
+        super.attachBaseContext(base)
+        val language = AppSettings(base).language
+        // Override only the locale. Screen size and rotation still follow the device.
+        applyOverrideConfiguration(Configuration().apply { setLocale(Locale.forLanguageTag(language.tag)) })
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            WindowCompat.getInsetsController(window, window.decorView).apply {
+                systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                hide(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+    }
+
     /** Games directory through SAF; the read grant is kept across restarts. */
     private val chooseFolder = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri == null) return@registerForActivityResult
@@ -58,7 +87,7 @@ class MainActivity : ComponentActivity() {
         }.onSuccess {
             library.select(uri.toString())
         }.onFailure {
-            Toast.makeText(this, "Could not keep access to the folder", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, R.string.folder_access_error, Toast.LENGTH_LONG).show()
         }
     }
 
@@ -70,7 +99,7 @@ class MainActivity : ComponentActivity() {
         intent?.getStringExtra(EXTRA_DRIVER_ZIP)?.let { path ->
             when (val result = dev.frey.emu.settings.Drivers.installZip(this, java.io.File(path))) {
                 is dev.frey.emu.settings.DriverResult.Ok -> LaunchOptions.driver = result.driver.id
-                is dev.frey.emu.settings.DriverResult.Error -> android.util.Log.w("frey", "driver zip $path: ${result.message}")
+                is dev.frey.emu.settings.DriverResult.Error -> android.util.Log.w("frey", "driver zip $path: ${result.message(this)}")
             }
         }
         val displays = getSystemService(android.hardware.display.DisplayManager::class.java)
@@ -81,18 +110,37 @@ class MainActivity : ComponentActivity() {
         setContent {
             FreyTheme {
                 var running by rememberSaveable { mutableStateOf<String?>(null) }
+                var gameLanguage by rememberSaveable { mutableStateOf(0) }
                 val path = running
+                LaunchedEffect(path) {
+                    requestedOrientation = if (path == null) {
+                        ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+                    } else {
+                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    }
+                }
                 if (path != null) {
-                    RunScreen(path, onBack = { running = null })
+                    RunScreen(path, gameLanguage, onBack = { running = null })
                 } else {
                     GameListScreen(
                         library,
+                        onLanguage = ::selectLanguage,
                         onChooseFolder = { chooseFolder.launch(null) },
-                        onLaunch = { game -> launchPath(game)?.let { running = it } },
+                        onLaunch = { game ->
+                            launchPath(game)?.let {
+                                gameLanguage = AppSettings(this).language.forGame(GameLanguages.chosen(this, game.titleId))
+                                running = it
+                            }
+                        },
                     )
                 }
             }
         }
+    }
+
+    private fun selectLanguage(language: AppLanguage) {
+        AppSettings(this).language = language
+        if (resources.configuration.locales[0].language != language.tag) recreate()
     }
 
     /**
@@ -100,21 +148,19 @@ class MainActivity : ComponentActivity() {
      * reads dumps by path, which needs the all-files access grant.
      */
     private fun launchPath(game: Game): String? {
-        if (!Environment.isExternalStorageManager()) {
-            Toast.makeText(this, "Access to all files is needed: games are read by path", Toast.LENGTH_LONG).show()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
+            Toast.makeText(this, R.string.all_files_needed, Toast.LENGTH_LONG).show()
             startActivity(
                 Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")),
             )
             return null
         }
         val path = dumpPath(game.uri) ?: run {
-            Toast.makeText(this, "Could not find the game's path", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, R.string.game_path_error, Toast.LENGTH_LONG).show()
             return null
         }
         // The game's DLC from the library scan; the core logs each package it takes or leaves out
         NativeCore.setDlcPaths(game.dlc.mapNotNull { dumpPath(it.uri) }.joinToString("\n"))
-        // The language chosen for the game in its menu (0: the default, English)
-        NativeCore.setGameLanguage(dev.frey.emu.settings.GameLanguages.chosen(this, game.titleId))
         // The enhancements switched on in the settings
         dev.frey.emu.settings.Enhancements.send(this)
         return path

@@ -141,22 +141,28 @@ impl PhysicalPool {
         Some(frames)
     }
 
-    pub(super) fn take_virtual(&mut self, count: usize) -> Option<(Vec<usize>, bool)> {
+    /// Return frames and the length of the prefix through the last recycled
+    /// frame. A small hole below the high-water mark should not force a large
+    /// untouched tail into host RAM. One split also bounds the extra work
+    /// when recycled and fresh frames alternate.
+    pub(super) fn take_virtual(&mut self, count: usize) -> Option<(Vec<usize>, usize)> {
         let frames = self
             .frames(count, |w| w.used | w.held_by_range)
             .or_else(|| self.frames(count, |w| w.used))?;
-        let mut recycled = false;
-        for &page in &frames {
+        let mut zero_prefix = 0;
+        for (i, &page) in frames.iter().enumerate() {
             let word = &mut self.words[page / BITS];
             let mask = 1 << (page % BITS);
-            recycled |= word.dirty & mask != 0;
+            if word.dirty & mask != 0 {
+                zero_prefix = i + 1;
+            }
             word.dirty |= mask;
             word.used |= mask;
         }
         self.bottom = self
             .lowest(self.bottom..PHYSICAL_PAGE_COUNT, |w| !w.used)
             .unwrap_or(PHYSICAL_PAGE_COUNT);
-        Some((frames, recycled))
+        Some((frames, zero_prefix))
     }
 }
 
@@ -188,14 +194,34 @@ mod tests {
     }
 
     #[test]
+    fn zero_prefix_includes_every_reused_frame_but_not_the_fresh_tail() {
+        let mut pool = PhysicalPool::new();
+        assert_eq!(pool.take_virtual(96).unwrap().1, 0);
+        pool.release(0..96);
+        assert_eq!(pool.take_virtual(6416).unwrap().1, 96);
+        pool.release(0..6416);
+        assert_eq!(pool.take_virtual(6416).unwrap().1, 6416);
+    }
+
+    #[test]
+    fn zero_prefix_is_a_count_even_for_scattered_frames() {
+        let mut pool = PhysicalPool::new();
+        let n = PHYSICAL_PAGE_COUNT;
+        pool.take_range(1, n, n - 1, 1).unwrap();
+        pool.release(3..4);
+        pool.release(6..7);
+        assert_eq!(pool.take_virtual(3), Some((vec![0, 3, 6], 3)));
+    }
+
+    #[test]
     fn scattered_virtual_frames_win_over_reusing_an_exact_physical_range() {
         let mut pool = PhysicalPool::new();
         let n = PHYSICAL_PAGE_COUNT;
         pool.take_range(5, n, n - 5, 1).unwrap();
         pool.take_range(1, 4, 3, 1).unwrap();
         pool.release(n - 64..n);
-        assert_eq!(pool.take_virtual(2), Some((vec![0, 4], false)));
-        assert_eq!(pool.take_virtual(2), Some((vec![n - 64, n - 63], true)));
+        assert_eq!(pool.take_virtual(2), Some((vec![0, 4], 0)));
+        assert_eq!(pool.take_virtual(2), Some((vec![n - 64, n - 63], 2)));
         assert_eq!(pool.take_virtual(63), None);
         assert_eq!(pool.take_range(0, n, 62, 1), Some((n - 62, true)));
         assert_eq!(pool.used(), n);

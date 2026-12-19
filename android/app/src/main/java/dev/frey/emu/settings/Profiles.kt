@@ -5,8 +5,10 @@ package dev.frey.emu.settings
 
 import android.content.Context
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -21,9 +23,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
+import dev.frey.emu.R
 import dev.frey.emu.core.NativeCore
 import java.io.File
 
@@ -76,14 +80,14 @@ fun ProfileNameDialog(
         onDismissRequest = { onAnswer(null) },
         title = { Text(title) },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text(message)
                 OutlinedTextField(
                     value = name,
                     onValueChange = { value ->
                         name = if (value.text.length <= GAMERTAG_LENGTH) value else name
                     },
-                    placeholder = { Text("Name (up to $GAMERTAG_LENGTH characters)") },
+                    placeholder = { Text(stringResource(R.string.pref_name, GAMERTAG_LENGTH)) },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                     keyboardActions = KeyboardActions(onDone = { accept() }),
@@ -94,7 +98,7 @@ fun ProfileNameDialog(
         confirmButton = {
             TextButton(onClick = accept, enabled = name.text.isNotBlank()) { Text(confirmLabel) }
         },
-        dismissButton = { TextButton(onClick = { onAnswer(null) }) { Text("Cancel") } },
+        dismissButton = { TextButton(onClick = { onAnswer(null) }) { Text(stringResource(R.string.pref_cancel)) } },
     )
     // The field takes the focus, which opens the system keyboard
     LaunchedEffect(Unit) { focus.requestFocus() }
@@ -111,17 +115,17 @@ fun ProfileDialog(context: Context, current: String?, onChanged: (String?) -> Un
     var confirmingDelete by remember { mutableStateOf(false) }
     when {
         current == null -> ProfileNameDialog(
-            title = "New profile",
-            message = "Games sign in with this name and keep their saves with it.",
-            confirmLabel = "Create",
+            title = stringResource(R.string.pref_new_profile),
+            message = stringResource(R.string.pref_new_hint),
+            confirmLabel = stringResource(R.string.pref_create),
         ) { name ->
             if (name != null && Profiles.create(context, name)) onChanged(Profiles.name(context))
             onDismiss()
         }
         renaming -> ProfileNameDialog(
-            title = "Rename profile",
-            message = "The saves stay with the profile.",
-            confirmLabel = "Rename",
+            title = stringResource(R.string.pref_rename_profile),
+            message = stringResource(R.string.pref_rename_hint),
+            confirmLabel = stringResource(R.string.pref_rename),
             initial = current,
         ) { name ->
             if (name != null && Profiles.rename(context, name)) onChanged(Profiles.name(context))
@@ -129,24 +133,24 @@ fun ProfileDialog(context: Context, current: String?, onChanged: (String?) -> Un
         }
         confirmingDelete -> AlertDialog(
             onDismissRequest = onDismiss,
-            title = { Text("Delete profile?") },
-            text = { Text("\"$current\" and all its game saves will be deleted. This cannot be undone.") },
+            title = { Text(stringResource(R.string.pref_delete_profile)) },
+            text = { Text(stringResource(R.string.pref_delete_warning, current)) },
             confirmButton = {
                 TextButton(onClick = {
                     if (Profiles.delete(context)) onChanged(null)
                     onDismiss()
-                }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+                }) { Text(stringResource(R.string.pref_delete), color = MaterialTheme.colorScheme.error) }
             },
-            dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+            dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.pref_cancel)) } },
         )
         else -> AlertDialog(
             onDismissRequest = onDismiss,
-            title = { Text("Profile") },
-            text = { Text("Games sign in as \"$current\".") },
-            confirmButton = { TextButton(onClick = { renaming = true }) { Text("Rename") } },
+            title = { Text(stringResource(R.string.pref_profile)) },
+            text = { Text(stringResource(R.string.pref_sign_in, current)) },
+            confirmButton = { TextButton(onClick = { renaming = true }) { Text(stringResource(R.string.pref_rename)) } },
             dismissButton = {
                 TextButton(onClick = { confirmingDelete = true }) {
-                    Text("Delete", color = MaterialTheme.colorScheme.error)
+                    Text(stringResource(R.string.pref_delete), color = MaterialTheme.colorScheme.error)
                 }
             },
         )

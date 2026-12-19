@@ -10,6 +10,10 @@ import androidx.core.content.edit
 class AppSettings(context: Context) {
     private val prefs = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
 
+    var language: AppLanguage
+        get() = AppLanguage.fromTag(prefs.getString(LANGUAGE, null) ?: java.util.Locale.getDefault().language)
+        set(value) = prefs.edit { putString(LANGUAGE, value.tag) }
+
     /** The frame rate over the game. */
     var showFps: Boolean
         get() = prefs.getBoolean(SHOW_FPS, true)
@@ -40,6 +44,7 @@ class AppSettings(context: Context) {
         val RECORDED_FRAMES_CHOICES = listOf(8, 30, 60, 120, 300)
         const val DEFAULT_RECORDED_FRAMES = 30
         private const val RECORDED_FRAMES = "recorded_frames"
+        private const val LANGUAGE = "app_language"
         private const val PREFERENCES = "settings"
         private const val TU_DEBUG = "tu_debug"
         private const val VULKAN_DRIVER = "vulkan_driver"

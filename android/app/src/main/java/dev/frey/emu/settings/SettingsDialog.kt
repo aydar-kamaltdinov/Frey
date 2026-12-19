@@ -3,19 +3,17 @@
 
 package dev.frey.emu.settings
 
-import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Switch
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -27,18 +25,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import dev.frey.emu.BuildConfig
+import dev.frey.emu.R
 
 /** Share of the screen's width the settings dialog takes */
 private const val DIALOG_SCREEN_SHARE = 0.8f
-/** The widest a chosen value is shown; a longer one scrolls in place */
-private val CHOICE_WIDTH = 150.dp
-/** How long a scrolling value stands still before each pass */
-private const val CHOICE_SCROLL_PAUSE_MS = 2000
-
 private const val AUTHOR = "Aydar Kamaltdinov"
 /** Where the author can be supported: the address opened and the text shown for it */
 private const val SUPPORT_URL = "https://boosty.to/aydar.kamaltdinov"
@@ -46,7 +41,7 @@ private const val SUPPORT_NAME = "boosty.to"
 
 /** Settings that take effect when a game starts. */
 @Composable
-fun SettingsDialog(settings: AppSettings, onDismiss: () -> Unit) {
+fun SettingsDialog(settings: AppSettings, onLanguage: (AppLanguage) -> Unit, onDismiss: () -> Unit) {
     var showFps by remember { mutableStateOf(settings.showFps) }
     var showReport by remember { mutableStateOf(settings.showReport) }
     val context = LocalContext.current
@@ -86,10 +81,6 @@ fun SettingsDialog(settings: AppSettings, onDismiss: () -> Unit) {
             onDismiss = { choosingRecordedFrames = false },
         )
     }
-    var showAbout by remember { mutableStateOf(false) }
-    if (showAbout) {
-        AboutDialog(onDismiss = { showAbout = false })
-    }
     if (choosingDriver) {
         DriverDialog(
             selected = gpuDriver,
@@ -104,32 +95,32 @@ fun SettingsDialog(settings: AppSettings, onDismiss: () -> Unit) {
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
         modifier = Modifier.fillMaxWidth(DIALOG_SCREEN_SHARE),
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } },
-        title = { Text("Settings") },
+        confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.pref_done)) } },
+        title = { Text(stringResource(R.string.settings)) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
+                AppLanguagePicker(onLanguage)
                 ChoiceRow(
-                    title = "Profile",
-                    summary = "The name games sign in with; its saves are kept with it. " +
-                        "Tap to create, rename or delete",
-                    choice = profileName ?: "Not created",
+                    title = stringResource(R.string.pref_profile),
+                    summary = stringResource(R.string.pref_profile_hint),
+                    choice = profileName ?: stringResource(R.string.pref_no_profile),
                     onClick = { editingProfile = true },
                 )
                 ChoiceRow(
-                    title = "GPU driver",
-                    summary = "Tap to choose the system driver or an installed one (a Turnip zip)",
-                    choice = Drivers.installed(context).firstOrNull { it.id == gpuDriver }?.name ?: "System",
+                    title = stringResource(R.string.pref_driver),
+                    summary = stringResource(R.string.pref_driver_hint),
+                    choice = Drivers.installed(context).firstOrNull { it.id == gpuDriver }?.name ?: stringResource(R.string.pref_system),
                     onClick = { choosingDriver = true },
                 )
                 ChoiceRow(
                     title = "TU_DEBUG",
-                    summary = "Tap to enter Turnip flags, comma separated (gmem,nolrz); for an installed driver",
-                    choice = tuDebug.ifEmpty { "None" },
+                    summary = stringResource(R.string.pref_flags_hint),
+                    choice = tuDebug.ifEmpty { stringResource(R.string.pref_none) },
                     onClick = { editingTuDebug = true },
                 )
                 OptionRow(
-                    title = "Show FPS",
-                    summary = "The game's frame rate over the picture",
+                    title = stringResource(R.string.pref_fps),
+                    summary = stringResource(R.string.pref_fps_hint),
                     checked = showFps,
                     onChange = {
                         showFps = it
@@ -137,9 +128,8 @@ fun SettingsDialog(settings: AppSettings, onDismiss: () -> Unit) {
                     },
                 )
                 OptionRow(
-                    title = "Debug report",
-                    summary = "Frames, CPU speed and unimplemented features over the game " +
-                        "(always written to Android/data/dev.frey.emu/files/report.txt)",
+                    title = stringResource(R.string.pref_debug),
+                    summary = stringResource(R.string.pref_debug_hint),
                     checked = showReport,
                     onChange = {
                         showReport = it
@@ -147,17 +137,17 @@ fun SettingsDialog(settings: AppSettings, onDismiss: () -> Unit) {
                     },
                 )
                 ChoiceRow(
-                    title = "Recorded frames",
-                    summary = "Frames the game menu's Record frames writes after its snapshot " +
-                        "(into Android/data/dev.frey.emu/files/recordings, for frey-replay)",
+                    title = stringResource(R.string.pref_frames),
+                    summary = stringResource(R.string.pref_frames_hint),
                     choice = recordedFrames.toString(),
                     onClick = { choosingRecordedFrames = true },
                 )
                 for (enhancement in Enhancements.all) {
+                    val warmup = enhancement.id == "shader-warmup-retry"
                     var on by remember { mutableStateOf(Enhancements.isOn(context, enhancement)) }
                     OptionRow(
-                        title = enhancement.name,
-                        summary = "Enhancement beyond the console: ${enhancement.description}",
+                        title = if (warmup) stringResource(R.string.pref_warmup) else enhancement.name,
+                        summary = if (warmup) stringResource(R.string.pref_warmup_hint) else enhancement.description,
                         checked = on,
                         onChange = {
                             on = it
@@ -165,12 +155,7 @@ fun SettingsDialog(settings: AppSettings, onDismiss: () -> Unit) {
                         },
                     )
                 }
-                ChoiceRow(
-                    title = "About",
-                    summary = "Author and version",
-                    choice = BuildConfig.GIT_TAG,
-                    onClick = { showAbout = true },
-                )
+                AboutSection()
             }
         },
     )
@@ -181,10 +166,10 @@ fun SettingsDialog(settings: AppSettings, onDismiss: () -> Unit) {
 private fun RecordedFramesDialog(selected: Int, onSelect: (Int) -> Unit, onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
-        title = { Text("Recorded frames") },
+        confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.pref_close)) } },
+        title = { Text(stringResource(R.string.pref_frames)) },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 for (frames in AppSettings.RECORDED_FRAMES_CHOICES) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -207,57 +192,28 @@ private fun RecordedFramesDialog(selected: Int, onSelect: (Int) -> Unit, onDismi
 
 /** Who made the emulator and which source this build is: the Git tag and commit. */
 @Composable
-private fun AboutDialog(onDismiss: () -> Unit) {
+private fun AboutSection() {
     val links = LocalUriHandler.current
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
-        title = { Text("About Frey") },
-        text = {
-            Column {
-                Text("Author: $AUTHOR")
-                Text("Version: ${BuildConfig.GIT_TAG} (${BuildConfig.GIT_COMMIT})")
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Support: ")
-                    Text(
-                        SUPPORT_NAME,
-                        color = MaterialTheme.colorScheme.primary,
-                        textDecoration = TextDecoration.Underline,
-                        modifier = Modifier.clickable { links.openUri(SUPPORT_URL) },
-                    )
-                }
-            }
-        },
-    )
+    Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+        Text(stringResource(R.string.pref_about), style = MaterialTheme.typography.titleMedium)
+        Text(stringResource(R.string.pref_author, AUTHOR))
+        Text(stringResource(R.string.pref_version, BuildConfig.GIT_TAG, BuildConfig.GIT_COMMIT))
+        Text(
+            stringResource(R.string.pref_support, SUPPORT_NAME),
+            color = MaterialTheme.colorScheme.primary,
+            textDecoration = TextDecoration.Underline,
+            modifier = Modifier.clickable { links.openUri(SUPPORT_URL) }.padding(vertical = 14.dp),
+        )
+    }
 }
 
 /** A setting chosen in its own dialog: a tap opens it. */
 @Composable
 private fun ChoiceRow(title: String, summary: String, choice: String, onClick: () -> Unit) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(vertical = 8.dp),
-    ) {
-        Column(Modifier.weight(1f).padding(end = 12.dp)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge)
-            Text(summary, style = MaterialTheme.typography.bodySmall)
-        }
-        Text(
-            choice,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.primary,
-            maxLines = 1,
-            modifier = Modifier
-                .widthIn(max = CHOICE_WIDTH)
-                .basicMarquee(
-                    iterations = Int.MAX_VALUE,
-                    initialDelayMillis = CHOICE_SCROLL_PAUSE_MS,
-                    repeatDelayMillis = CHOICE_SCROLL_PAUSE_MS,
-                ),
-        )
+    Column(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 8.dp)) {
+        Text(title, style = MaterialTheme.typography.bodyLarge)
+        Text(choice, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
+        Text(summary, style = MaterialTheme.typography.bodySmall)
     }
 }
 

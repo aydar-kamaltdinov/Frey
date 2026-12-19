@@ -39,6 +39,9 @@ pub const PAGE_WAKE: u8 = 1 << 2;
 /// Debugging (`GuestMemory::mark_watched_range`): stores take the slow path, which records
 /// those in the watched range
 pub const PAGE_DEBUG: u8 = 1 << 3;
+/// The scheduler is polling this page. The first write marks it dirty and wakes it.
+pub(super) const PAGE_POLL: u8 = 1 << 5;
+const POLL_DIRTY: u8 = 1 << 6;
 /// Stores to decoded code named in the log (each drops all compiled code; more are only counted)
 const CODE_CHANGES_LOGGED: u64 = 100;
 
@@ -254,7 +257,37 @@ impl Drop for RamChange<'_> {
     }
 }
 
+/// One owner per physical page. A write keeps the page reserved until drop,
+/// so restoring the word or polling through an alias cannot hide the write.
+pub(crate) struct PollGuard {
+    pages: Arc<PageState>,
+    page: usize,
+    address: u32,
+}
+
+impl Drop for PollGuard {
+    fn drop(&mut self) {
+        let _views = self.pages.lock_views();
+        let old = self.pages.clear_flags(self.page, PAGE_POLL | POLL_DIRTY);
+        if old & !(PAGE_POLL | POLL_DIRTY) == 0 {
+            if let Some(fastmem) = &self.pages.fastmem {
+                self.pages.opened_runs(self.page, self.address, |a, n| {
+                    change_protection(fastmem, a, n, true)
+                });
+            }
+        }
+    }
+}
+
+impl PollGuard {
+    pub(crate) fn unchanged(&self) -> bool {
+        self.pages.flags[self.page].load(Ordering::Acquire) == PAGE_POLL
+    }
+}
+
 pub struct PageState {
+    poll_waker: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    pub(super) fences: super::fence::Fences,
     ram_epoch: AtomicU64,
     /// Per physical page: PAGE_CODE, PAGE_GPU
     flags: Box<[AtomicU8]>,
@@ -375,6 +408,7 @@ impl PageState {
             0
         };
         let state = Self {
+            fences: Default::default(),
             fastmem,
             virtual_page: (0..virtual_count).map(|_| AtomicU32::new(0)).collect(),
             open_views: (0..PHYSICAL_PAGE_COUNT)
@@ -405,6 +439,7 @@ impl PageState {
             code_pages: Default::default(),
             gpu_thread: std::sync::OnceLock::new(),
             gpu_read_pages: AtomicU32::new(0),
+            poll_waker: Default::default(),
             ram_epoch: AtomicU64::new(0),
             gpu_read_cleared: Default::default(),
         };
@@ -450,6 +485,40 @@ impl PageState {
             .view_lock_wait_nanos
             .fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         views
+    }
+
+    pub(super) fn set_poll_waker(&self, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.poll_waker.lock().unwrap_or_else(|e| e.into_inner()) = wake;
+    }
+
+    // A concurrent drop can release both bits. Never set the dirty bit on its own.
+    fn invalidate_poll(&self, page: usize) {
+        let prior = self.flags[page].try_update(Ordering::AcqRel, Ordering::Acquire, |bits| {
+            (bits & (PAGE_POLL | POLL_DIRTY) == PAGE_POLL).then_some(bits | POLL_DIRTY)
+        });
+        if prior.is_ok() {
+            let wake = self
+                .poll_waker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(notify) = wake {
+                notify();
+            }
+        }
+    }
+
+    pub(super) fn observe(self: &Arc<Self>, page: usize, address: u32) -> Option<PollGuard> {
+        let _views = self.lock_views();
+        let bits = &self.flags[page];
+        bits.compare_exchange(0, PAGE_POLL, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        self.close_views(&[page]);
+        Some(PollGuard {
+            pages: self.clone(),
+            page,
+            address,
+        })
     }
 
     /// Sets flag bits of a page; a page flagged now becomes read-only (fastmem).
@@ -1175,6 +1244,9 @@ impl PageState {
         for page in pages.clone() {
             let flags = self.flags(page);
             code |= flags & PAGE_CODE != 0;
+            if flags & (PAGE_POLL | POLL_DIRTY) == PAGE_POLL {
+                self.invalidate_poll(page);
+            }
             if flags & PAGE_WAKE != 0 {
                 if let Some(thread) = self.gpu_thread.get() {
                     thread.unpark();
@@ -1406,6 +1478,7 @@ impl PageState {
 /// shared page state and register file. The CPU runs meanwhile; as on the console, the title
 /// keeps the GPU's memory still until a fence says the GPU is done with it.
 pub struct GpuView {
+    fence_waker: Option<Box<dyn FnMut() + Send>>,
     data_written: bool,
     physical: *mut u8,
     pages: Arc<PageState>,
@@ -1433,9 +1506,14 @@ impl GpuView {
             pages,
             registers,
             range_versions: Default::default(),
+            fence_waker: None,
             data_written: false,
             readbacks: None,
         }
+    }
+
+    pub(crate) fn set_fence_waker(&mut self, wake: impl FnMut() + Send + 'static) {
+        self.fence_waker = Some(Box::new(wake));
     }
 
     pub(crate) fn set_readback_requests(
@@ -1503,6 +1581,16 @@ impl GpuBus for GpuView {
 
     fn write_physical(&mut self, physical: u32, value: u32) {
         self.write_bytes(physical, &value.to_be_bytes());
+    }
+
+    fn write_fence(&mut self, physical: u32, value: u32) {
+        self.write_physical(physical, value);
+        self.pages
+            .fences
+            .publish(super::gpu_address(physical) as u32, value);
+        if let Some(wake) = &mut self.fence_waker {
+            wake();
+        }
     }
 
     fn registers(&mut self) -> &mut Registers {

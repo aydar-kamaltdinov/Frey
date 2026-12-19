@@ -26,6 +26,7 @@ pub(crate) mod fast_calls;
 mod import_trace;
 mod journal;
 pub mod parallel;
+pub(crate) mod poll;
 pub(crate) mod spin_trace;
 mod wake;
 mod worker_pool;
@@ -71,6 +72,29 @@ const IDLE_WAIT_LIMIT: Duration = Duration::from_millis(1);
 const SPIN_BACKOFF_TICKS: u64 = 200 * TICKS_PER_MICROSECOND;
 /// FILETIME ticks per microsecond
 const TICKS_PER_MICROSECOND: u64 = 10;
+
+/// Only a runnable turn can be a spin. A parked thread already has a wake condition.
+/// Check this before restoring a wait satisfied while the worker still had the registers.
+fn spinning_after_turn(
+    thread: &mut GuestThread,
+    memory: &GuestMemory,
+    steps: u64,
+    budget: u64,
+    idle_yield: bool,
+    hint_spin: bool,
+) -> bool {
+    if !matches!(thread.status, ThreadStatus::Ready) {
+        thread.quantum_end_count = 0;
+        return false;
+    }
+    // Record full turns even on a yield so the history still tracks progress.
+    let polling = steps >= budget && {
+        let pc = thread.state.pc;
+        let stores = crate::kernel::spin_loops::loop_stores(memory, pc);
+        thread.note_worker_end(pc, stores, hint_spin)
+    };
+    idle_yield || polling
+}
 
 /// Why `run` returned.
 #[derive(Debug)]
@@ -359,6 +383,7 @@ pub fn create_thread(
         disable_boost: false,
         waiting_since: None,
         backoff_until: 0,
+        tick_wait: None,
         poll_until: 0,
         quantum_ends: [crate::kernel::scheduler::SpinEnd::default();
             crate::kernel::scheduler::SPIN_WINDOW],
@@ -728,15 +753,7 @@ impl System {
             let Some(index) = self.kernel.scheduler.next_runnable(now) else {
                 // Nothing to run: sleep until the next event (a deadline, a timer, the vertical
                 // blank) or until the GPU thread wakes this one (interrupts, finished packets)
-                let deadlines = [
-                    self.kernel.scheduler.earliest_deadline(),
-                    self.kernel.timers.earliest(),
-                    self.kernel
-                        .graphics
-                        .interrupt_callback
-                        .map(|_| self.kernel.graphics.next_vblank),
-                ];
-                match deadlines.into_iter().flatten().min() {
+                match self.next_event_time() {
                     Some(deadline) => {
                         let wait = deadline.saturating_sub(now) / TICKS_PER_MICROSECOND;
                         std::thread::park_timeout(Duration::from_micros(wait));
@@ -761,15 +778,7 @@ impl System {
                     && self.kernel.scheduler.runnable_count() == 1
                     && self.kernel.graphics.gpu_thread.is_some()
                 {
-                    let events = [
-                        self.kernel.scheduler.earliest_deadline(),
-                        self.kernel.timers.earliest(),
-                        self.kernel
-                            .graphics
-                            .interrupt_callback
-                            .map(|_| self.kernel.graphics.next_vblank),
-                    ];
-                    let nearest = events.into_iter().flatten().min().unwrap_or(u64::MAX);
+                    let nearest = self.next_event_time().unwrap_or(u64::MAX);
                     // At most IDLE_WAIT_LIMIT: Sleep(0) alone does not prove the thread only
                     // waits (it may count or work between yields); with no event at all the
                     // wait had no end but the GPU thread's next wake-up
@@ -788,19 +797,11 @@ impl System {
             let thread_id = self.kernel.scheduler.threads[index].block.id;
             let (ran, stop) = self.run_thread(index, budget);
             self.log_traced_pcs(thread_id);
-            // A yield after (almost) no work: a spin loop (Sleep(0), spin hints); or full
-            // quanta that keep ending in the same loop: polling memory another thread or the
-            // GPU will change (on the console the others run meanwhile on other hardware
-            // threads; here the poller would take its share of the one host thread)
-            let end = self.kernel.scheduler.threads[index].state.pc;
-            let polling = if ran >= budget {
-                let stores = crate::kernel::spin_loops::loop_stores(&self.memory, end);
-                self.kernel.scheduler.threads[index].note_quantum_end(end, stores)
-            } else {
-                false
-            };
             let thread = &mut self.kernel.scheduler.threads[index];
-            thread.backoff_until = if self.yielded && ran <= IDLE_TURN_INSTRUCTIONS || polling {
+            let idle_yield = self.yielded && ran <= IDLE_TURN_INSTRUCTIONS;
+            let spinning =
+                spinning_after_turn(thread, &self.memory, ran, budget, idle_yield, false);
+            thread.backoff_until = if spinning {
                 now + SPIN_BACKOFF_TICKS
             } else {
                 0
@@ -813,8 +814,21 @@ impl System {
         }
     }
 
-    /// Runs the GPU command processor and queues interrupts (CP packets, vertical blanks).
-    fn service_graphics(&mut self, now: u64) -> Result<(), frey_cpu::memory::MemoryFault> {
+    /// Earliest event shared by all workers. A vertical blank can wake guest
+    /// code only when the title has registered an interrupt callback.
+    fn next_event_time(&self) -> Option<u64> {
+        let graphics = &self.kernel.graphics;
+        [
+            self.kernel.scheduler.earliest_deadline(),
+            self.kernel.timers.earliest(),
+            graphics.interrupt_callback.map(|_| graphics.next_vblank),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    fn refresh_time_stamp(&mut self, now: u64) -> Result<(), frey_cpu::memory::MemoryFault> {
         if let Some(bundle) = self.kernel.variables.time_stamp_bundle {
             let since_boot = self.kernel.clock.interrupt_time();
             crate::kernel::variables::refresh_time_stamp(
@@ -824,6 +838,12 @@ impl System {
                 now,
             )?;
         }
+        Ok(())
+    }
+
+    /// Runs the GPU command processor and queues interrupts (CP packets, vertical blanks).
+    fn service_graphics(&mut self, now: u64) -> Result<(), frey_cpu::memory::MemoryFault> {
+        self.refresh_time_stamp(now)?;
         let graphics = &mut self.kernel.graphics;
         let frames_before = graphics.last_frames;
         let (raised, frames) = match &graphics.gpu_thread {
@@ -983,7 +1003,10 @@ impl System {
             match self.call_import(index, &mut state, call_site) {
                 AfterCall::Continue => {}
                 AfterCall::EndQuantum => {
-                    self.yielded = true;
+                    self.yielded = matches!(
+                        self.kernel.scheduler.threads[index].status,
+                        ThreadStatus::Ready
+                    );
                     break;
                 }
                 AfterCall::Stop(reason) => {
@@ -1028,6 +1051,7 @@ impl System {
         self.wake_pending = true;
         let block = self.kernel.scheduler.threads[index].block;
         let kthread = block.kthread;
+        self.kernel.scheduler.threads[index].cancel_tick_wait();
         self.kernel.scheduler.threads[index].status = ThreadStatus::Exited(code);
         // Its stack goes back to the title's virtual memory: nothing runs on it any more (the
         // thread object stays for its handles)
@@ -1747,9 +1771,20 @@ mod audit_deep {
         objects::set_signal_state(&mut system.memory, QUIT, 1).unwrap();
         system.kernel.scheduler.wake(&mut system.memory, 0).unwrap();
         objects::set_signal_state(&mut system.memory, QUIT, 0).unwrap();
-        // The worker gives the registers back
+        // The result is final even before the worker gives the registers back.
+        assert!(system.kernel.scheduler.contended.lock().unwrap().is_empty());
         let thread = &mut system.kernel.scheduler.threads[index];
         thread.running = false;
+        thread.quantum_end_count = 1;
+        assert!(!spinning_after_turn(
+            thread,
+            &system.memory,
+            1,
+            QUANTUM,
+            true,
+            false
+        ));
+        assert_eq!(thread.quantum_end_count, 0);
         thread.take_satisfied_wait();
         assert!(matches!(thread.status, ThreadStatus::Ready));
         assert_eq!(thread.state.gpr[3], u64::from(crate::hle::status::WAIT_0));

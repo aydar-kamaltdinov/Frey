@@ -26,7 +26,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import dev.frey.emu.R
 
 /**
  * The Vulkan driver for games: the system's or one installed from a zip (`meta.json` and the
@@ -43,18 +45,18 @@ fun DriverDialog(selected: String, onSelect: (String) -> Unit, onDismiss: () -> 
             is DriverResult.Ok -> {
                 drivers = Drivers.installed(context)
                 onSelect(result.driver.id)
-                message = "Installed ${result.driver.name}"
+                message = context.getString(R.string.pref_installed, result.driver.name)
             }
-            is DriverResult.Error -> message = result.message
+            is DriverResult.Error -> message = result.message(context)
         }
     }
     AlertDialog(
         onDismissRequest = onDismiss,
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } },
-        title = { Text("GPU driver") },
+        confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.pref_done)) } },
+        title = { Text(stringResource(R.string.pref_driver)) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
-                DriverRow(name = "System", detail = "The device's own Vulkan driver", chosen = selected.isEmpty(), onClick = { onSelect("") })
+                DriverRow(name = stringResource(R.string.pref_system), detail = stringResource(R.string.pref_driver_detail), chosen = selected.isEmpty(), onClick = { onSelect("") })
                 for (driver in drivers) {
                     DriverRow(
                         name = driver.name,
@@ -70,7 +72,7 @@ fun DriverDialog(selected: String, onSelect: (String) -> Unit, onDismiss: () -> 
                 }
                 message?.let { Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 8.dp)) }
                 TextButton(onClick = { picker.launch(arrayOf("application/zip", "application/octet-stream")) }, modifier = Modifier.padding(top = 8.dp)) {
-                    Text("Install from zip")
+                    Text(stringResource(R.string.pref_install))
                 }
             }
         },
@@ -86,7 +88,7 @@ private fun DriverRow(name: String, detail: String, chosen: Boolean, onClick: ()
             .clickable(onClick = onClick)
             .padding(vertical = 8.dp),
     ) {
-        RadioButton(selected = chosen, onClick = onClick)
+        RadioButton(selected = chosen, onClick = null, modifier = Modifier.padding(end = 8.dp))
         Column(Modifier.weight(1f)) {
             Text(name, style = MaterialTheme.typography.bodyLarge)
             if (detail.isNotEmpty()) {
@@ -94,7 +96,7 @@ private fun DriverRow(name: String, detail: String, chosen: Boolean, onClick: ()
             }
         }
         if (onRemove != null) {
-            TextButton(onClick = onRemove) { Text("Remove") }
+            TextButton(onClick = onRemove) { Text(stringResource(R.string.pref_remove)) }
         }
     }
 }
@@ -109,9 +111,9 @@ fun TuDebugDialog(current: String, onSave: (String) -> Unit, onDismiss: () -> Un
             TextButton(onClick = {
                 onSave(text.split(',').map { it.trim() }.filter { it.isNotEmpty() }.joinToString(","))
                 onDismiss()
-            }) { Text("Save") }
+            }) { Text(stringResource(R.string.pref_save)) }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.pref_cancel)) } },
         title = { Text("TU_DEBUG") },
         text = {
             OutlinedTextField(

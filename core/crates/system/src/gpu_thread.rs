@@ -141,6 +141,10 @@ pub type Waker = Arc<dyn Fn(bool) + Send + Sync>;
 
 fn wake_cpu(shared: &Shared, cpu: &std::thread::Thread, interrupt_raised: bool) {
     cpu.unpark();
+    wake_workers(shared, interrupt_raised);
+}
+
+fn wake_workers(shared: &Shared, interrupt_raised: bool) {
     if let Some(waker) = shared
         .waker
         .lock()
@@ -180,6 +184,10 @@ impl GpuThread {
     pub fn start(processor: Arc<Mutex<CommandProcessor>>, mut view: GpuView) -> Self {
         let shared = Arc::new(Shared::default());
         let cpu = std::thread::current();
+        // Notify pollers after the fence store even if later packets keep this round
+        // busy. Interrupts and the end-of-round notification still follow publication.
+        let fences = shared.clone();
+        view.set_fence_waker(move || wake_workers(&fences, false));
         let published = shared.clone();
         let handle = std::thread::Builder::new()
             .name("frey-gpu".into())
@@ -496,6 +504,39 @@ mod result_wake_tests {
     use super::*;
     use frey_gpu::renderer::{Draw, Renderer};
     use std::sync::mpsc;
+
+    #[test]
+    fn fence_wakes_pollers_after_the_store_and_before_the_next_packet() {
+        use frey_gpu::pm4::opcodes::{EVENT_WRITE_SHD, MEM_WRITE};
+        use frey_gpu::registers::CP_RB_WPTR;
+
+        let mut memory = crate::memory::GuestMemory::new();
+        let mut bus = memory.gpu_view();
+        let mut observer = memory.gpu_view();
+        let (send, wakes) = mpsc::channel();
+        bus.set_fence_waker(move || {
+            send.send(observer.read_physical(0x2000)).unwrap();
+        });
+        let packets = [
+            0xc002_0000 | (u32::from(EVENT_WRITE_SHD) << 8),
+            3,
+            0x2002,
+            7,
+            0xc001_0000 | (u32::from(MEM_WRITE) << 8),
+            0x2002,
+            9,
+        ];
+        for (i, &word) in packets.iter().enumerate() {
+            bus.write_physical(0x1000 + 4 * i as u32, word);
+        }
+        let mut cp = CommandProcessor::default();
+        cp.set_ring(0x1000, 64);
+        bus.registers().set(CP_RB_WPTR, packets.len() as u32);
+        assert_eq!(cp.process(&mut bus), Progress::Idle);
+        assert_eq!(wakes.try_iter().collect::<Vec<_>>(), [7]);
+        assert_eq!(bus.read_physical(0x2000), 9);
+        assert!(bus.take_data_written());
+    }
 
     struct DeferredResult {
         ready: Arc<AtomicBool>,

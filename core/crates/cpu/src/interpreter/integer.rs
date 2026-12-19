@@ -12,7 +12,7 @@ use super::arithmetic::add;
 use super::{Core, ExecResult, Exit, Flow};
 use crate::isa::fields::{bit21, bit31, crfd, ra, rb, rt, simm16, uimm16};
 use crate::memory::Memory;
-use crate::state::cr;
+use crate::state::{cr, YIELD_HINT};
 
 /// Compare L field (IBM bit 10): doubleword compare
 const COMPARE_DOUBLEWORD: u32 = 1 << 21;
@@ -408,9 +408,6 @@ pub fn and<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
 pub fn andc<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     logical_register(core, word, |s, b| s & !b)
 }
-
-/// `or r31,r31,r31` (Rc = 0): the spin-wait priority hint, see [`Exit::Yield`]
-const YIELD_HINT: u32 = 0x7FFF_FB78;
 
 pub fn or<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
     if word == YIELD_HINT {

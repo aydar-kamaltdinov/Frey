@@ -6,6 +6,7 @@ package dev.frey.emu.library
 import android.content.Context
 import android.net.Uri
 import android.util.AtomicFile
+import dev.frey.emu.R
 import dev.frey.emu.core.NativeCore
 import org.json.JSONArray
 import org.json.JSONObject
@@ -13,6 +14,13 @@ import java.io.File
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.CancellationException
+
+/** Keep scan results translatable across activity recreation without retaining the activity. */
+class ScanMessage(@androidx.annotation.StringRes private val resource: Int, private vararg val args: Any) {
+    fun text(context: Context): String = context.getString(resource, *args)
+}
+
+class ScanFailure(val reason: ScanMessage) : Exception()
 
 /**
  * The game library: the chosen directory, the cached index, and the scan that rebuilds it.
@@ -22,7 +30,7 @@ import java.util.concurrent.CancellationException
  */
 class LibraryRepository(private val context: Context) {
 
-    data class ScanResult(val games: List<Game>, val warnings: List<String>)
+    data class ScanResult(val games: List<Game>, val warnings: List<ScanMessage>)
 
     companion object {
         private const val PREFERENCES = "library"
@@ -51,19 +59,19 @@ class LibraryRepository(private val context: Context) {
         (0 until rows.length()).map { gameFromJson(rows.getJSONObject(it)) }
     }.getOrDefault(emptyList())
 
-    fun scan(cancelled: () -> Boolean, progress: (String) -> Unit): ScanResult {
+    fun scan(cancelled: () -> Boolean, progress: (ScanMessage) -> Unit): ScanResult {
         val selected = root
         check(selected.isNotBlank()) { "No games directory selected" }
         val tree = Uri.parse(selected)
-        val warnings = mutableListOf<String>()
-        val candidates = GameScanner(context.contentResolver).scan(tree, cancelled) { progress("Folder: $it") }
+        val warnings = mutableListOf<ScanMessage>()
+        val candidates = GameScanner(context.contentResolver).scan(tree, cancelled) { progress(ScanMessage(R.string.detail_folder, it)) }
 
         val games = mutableListOf<Game>()
         // DLC packages by the title id of their game
         val dlc = mutableMapOf<String, MutableList<DlcPackage>>()
         for (candidate in candidates) {
             if (cancelled()) throw CancellationException()
-            progress("Reading: ${candidate.fallbackName}")
+            progress(ScanMessage(R.string.detail_reading, candidate.fallbackName))
             try {
                 when (val found = read(candidate)) {
                     is Found.AGame -> games += found.game
@@ -73,21 +81,27 @@ class LibraryRepository(private val context: Context) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                warnings += "${candidate.fallbackName}: ${e.message}"
+                android.util.Log.w("frey", "Game metadata unavailable", e)
+                warnings += ScanMessage(R.string.detail_bad_game, candidate.fallbackName)
             }
         }
 
         val gameTitles = games.map { it.titleId }.toSet()
         for ((titleId, packages) in dlc) {
-            if (titleId !in gameTitles) warnings += "DLC for a game not in the library ($titleId): ${packages.joinToString { it.name }}"
+            if (titleId !in gameTitles) {
+                warnings += ScanMessage(R.string.detail_missing_game, titleId, packages.joinToString { it.name })
+            }
         }
         val withCovers = games.map { it.copy(dlc = dlc[it.titleId].orEmpty().sortedBy { p -> p.name.lowercase(Locale.ROOT) }) }
             .distinctBy { it.uri }
             .sortedWith(compareBy<Game> { it.title.lowercase(Locale.ROOT) }.thenBy { it.disc })
             .map { game ->
             if (cancelled()) throw CancellationException()
-            progress("Cover: ${game.title}")
-            val cover = covers.cover(game.titleId, cancelled) { warnings += "${game.title}: $it" }
+            progress(ScanMessage(R.string.detail_loading_cover, game.title))
+            val cover = covers.cover(game.titleId, cancelled) {
+                android.util.Log.w("frey", it)
+                warnings += ScanMessage(R.string.detail_missing_cover, game.title)
+            }
             if (cover != null) game.copy(cover = cover.absolutePath) else game
         }
         check(root == selected) { "The games directory changed during the scan" }

@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Aydar Kamaltdinov
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Scalar PowerPC loads and stores (Book I). Both paths join with the
+//! Shared address translation and scalar PowerPC accesses (Book I). Both paths join with the
 //! guest-endian value in the same register. Only successful accesses update RA.
 
 use super::*;
@@ -15,6 +15,79 @@ pub(super) enum Ordering {
 }
 
 impl Emitter<'_> {
+    /// The effective address into ADDRESS (32 bits, zero-extended).
+    pub(super) fn effective_address(&mut self, form: Form, word: u32) {
+        match form {
+            Form::Displacement | Form::DisplacementDs => {
+                let displacement = match form {
+                    Form::Displacement => simm16(word),
+                    _ => ds14(word),
+                };
+                if ra(word) == 0 {
+                    self.asm
+                        .load_constant(false, ADDRESS, displacement as u32 as u64);
+                } else {
+                    // 32-bit operations on the register holding it: its low word
+                    let a = self.src(ra(word), A);
+                    self.add_constant(false, ADDRESS, a, displacement);
+                }
+            }
+            Form::Indexed => {
+                let b = self.src(rb(word), B);
+                if ra(word) == 0 {
+                    self.emit(arm64::logic_reg(false, Logic::Orr, false, ADDRESS, ZR, b));
+                } else {
+                    let a = self.src(ra(word), A);
+                    self.emit(arm64::add_reg(false, ADDRESS, a, b, 0));
+                }
+            }
+        }
+    }
+
+    /// Translates guest `ADDRESS` through the page table into a physical byte offset in `regs[1]`,
+    /// branching to `entry` if unmapped, page-crossing (`cross_bytes > 1`), or protected.
+    pub(super) fn translate_page_table(
+        &mut self,
+        [tmp_idx, dst, tmp_off, tmp_flag]: [Reg; 4],
+        store: bool,
+        cross_bytes: u32,
+        entry: Label,
+    ) {
+        self.emit(arm64::lsr(false, tmp_idx, ADDRESS, PAGE_SHIFT));
+        self.emit(arm64::load_store_register(
+            4, true, dst, PAGES, tmp_idx, true,
+        ));
+        self.asm.compare_zero_to(dst, false, false, entry);
+        self.emit(arm64::ubfx(false, tmp_off, ADDRESS, 0, PAGE_SHIFT));
+        if cross_bytes > 1 {
+            self.emit(arm64::cmp_imm(false, tmp_off, PAGE_BYTES - cross_bytes));
+            self.asm.b_cond_to(cond::HI, entry);
+        }
+        self.emit(arm64::sub_imm(false, dst, dst, 1));
+        self.emit(arm64::load_store_register(
+            1, true, tmp_flag, CODE_PAGES, dst, false,
+        ));
+        if !store {
+            self.emit(arm64::ubfx(
+                false,
+                tmp_flag,
+                tmp_flag,
+                crate::memory::PAGE_GPU_READ_BIT,
+                1,
+            ));
+        }
+        self.asm.compare_zero_to(tmp_flag, false, true, entry);
+        self.emit(arm64::add_reg(true, dst, tmp_off, dst, PAGE_SHIFT));
+    }
+
+    /// Both ordered fastmem and reservation accesses need natural alignment.
+    pub(super) fn check_alignment(&mut self, bytes: u32, unaligned: Label) {
+        if bytes > 1 {
+            self.emit(arm64::ubfx(false, T1, ADDRESS, 0, bytes.trailing_zeros()));
+            self.asm.compare_zero_to(T1, false, true, unaligned);
+        }
+    }
+
     pub(super) fn memory_access(&mut self, access: Access, word: u32, pc: u32, index: usize) {
         let started = self.asm.code.len();
         let ordering = self.access_ordering(access, ra(word), index);
@@ -23,7 +96,9 @@ impl Emitter<'_> {
         let entry = self.slow_entry();
         let loaded = if access.store { VALUE } else { data };
         let changed = [T0, T1, T2, T3, VALUE, loaded].map(|r| (false, r));
-        let known = self.asm.save_except(&mut self.snapshots.known, &changed);
+        let known = self
+            .asm
+            .save_except(&mut self.snapshots.known, &changed, |_| true);
 
         self.emit_access(access, ordering, data, entry.label);
         let join = self.bind_join();
@@ -53,10 +128,13 @@ impl Emitter<'_> {
         // Only word and doubleword integer stores publish pointers or release
         // locks. A later ordered store also orders earlier narrow and FP writes.
         if access.store && !access.float && access.bytes >= 4 {
-            if self.fastmem && super::super::ordered_stores() && base != STACK_REGISTER {
-                return Ordering::Release;
+            // Stack spills are ordered by the next shared store.
+            if super::super::ordered_stores() && base != STACK_REGISTER {
+                if self.fastmem {
+                    return Ordering::Release;
+                }
+                self.emit(arm64::DMB_ISHST);
             }
-            self.order_store(base);
         }
         if !access.store && !access.float && self.acquire_loads.get(index) == Some(&true) {
             return Ordering::Acquire;
@@ -146,13 +224,7 @@ impl Emitter<'_> {
     /// T1 = the host address of ADDRESS in the fastmem reservation, for the loads and stores
     /// with acquire and release, which need it aligned; `unaligned` otherwise
     fn aligned_fastmem_address(&mut self, bytes: u32, unaligned: Label) {
-        use host::*;
-        if bytes > 1 {
-            let mask = u64::from(bytes - 1);
-            let low = arm64::logic_imm(false, Logic::And, T1, ADDRESS, mask);
-            self.emit(low.expect("scalar alignment mask"));
-            self.asm.compare_zero_to(T1, false, true, unaligned);
-        }
+        self.check_alignment(bytes, unaligned);
         self.emit(arm64::add_reg(true, T1, SPARE, ADDRESS, 0));
     }
 

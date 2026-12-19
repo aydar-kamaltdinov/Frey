@@ -735,6 +735,125 @@ fn fastmem_is_available_on_four_kilobyte_hosts() {
 }
 
 #[test]
+fn counted_hint_before_mode_change_keeps_its_budget_charge() {
+    use crate::state::{msr, YIELD_HINT, YIELD_HINT_COST};
+    let Some(mut pair) = Pair::new() else { return };
+    pair.jit.count_yield_hints(true);
+    let mut memory = PagedMemory::new(true);
+    let mtmsrd = x_form(3, 0, 0, 178, false);
+    for (i, word) in [YIELD_HINT, mtmsrd, 0x4c00_012c, SC]
+        .into_iter()
+        .enumerate()
+    {
+        memory.write_u32(CODE + 4 * i as u32, word).unwrap();
+    }
+    let mut state = ThreadState {
+        pc: CODE,
+        retired_instructions: 100,
+        yield_hints: 2,
+        ..Default::default()
+    };
+    state.gpr[3] = msr::SF;
+    // The remaining instruction after mtmsrd is isync. The system call must wait.
+    let result = pair.jit.run(&mut state, &mut memory, YIELD_HINT_COST + 3);
+    assert_eq!(result, (3, None));
+    assert!(state.sixty_four_bit());
+    assert_eq!(state.pc, CODE + 12);
+    assert_eq!(state.yield_hints, 3);
+    assert_eq!(state.retired_instructions, 103);
+}
+
+#[test]
+fn counted_hint_loops_match_interpreter_at_budget_edges() {
+    use crate::state::YIELD_HINT_COST;
+    for ctr in [false, true] {
+        let Some(mut pair) = Pair::new() else { return };
+        pair.jit.count_yield_hints(true);
+        let mut memory = PagedMemory::new(true);
+        let mut code = vec![0x7c21_0b78]; // or r1,r1,r1
+        code.extend([0x7fff_fb78; 8]);
+        if ctr {
+            code.push(0x4200_ffe0); // bdnz -32
+        } else {
+            code.extend([d_form(13, 11, 11, 0xffff), 0x4082_ffdc]); // addic. and bne
+        }
+        let turn = code.len() as u64 - 1 + 8 * YIELD_HINT_COST;
+        code.extend([0x7c42_1378, SC]);
+        for (i, word) in code.into_iter().enumerate() {
+            memory.write_u32(CODE + 4 * i as u32, word).unwrap();
+        }
+        for initial in [3, 4, 5] {
+            for budget in [
+                turn,
+                1 + 2 * turn,
+                3 * turn,
+                1 + 3 * turn,
+                2 + 3 * turn,
+                6 * turn,
+            ] {
+                let mut expected = ThreadState {
+                    pc: CODE,
+                    ctr: initial,
+                    cr: 0x1234_5678,
+                    retired_instructions: 777,
+                    yield_hints: 9,
+                    ..Default::default()
+                };
+                expected.gpr[11] = initial;
+                expected.xer.so = true;
+                let mut actual = expected.clone();
+                let (ran, exit) = pair.jit.run(&mut actual, &mut memory, budget);
+                if budget <= 1 + (initial - 1) * turn {
+                    assert_eq!(actual.pc, CODE + 4);
+                    assert_eq!(actual.yield_hints, 9 + 8 * (budget - 1).div_ceil(turn));
+                }
+                assert!(ran > 0);
+                let mut last = None;
+                for _ in 0..ran {
+                    last = pair.interpreter.step(&mut expected, &mut memory);
+                    if last == Some(Exit::Yield) {
+                        expected.yield_hints += 1;
+                    }
+                }
+                assert_eq!(exit, last);
+                assert_eq!(actual.yield_hints, expected.yield_hints);
+                assert_states_match("spin countdown", &actual, &expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn counted_hints_preserve_loop_entries_and_budget() {
+    const HINT: u32 = 0x7FFF_FB78;
+    let mut memory = PagedMemory::new(true);
+    // Two hints once, then eight per iteration. The back edge enters the run.
+    for i in 0..10 {
+        memory.write_u32(CODE + 4 * i, HINT).unwrap();
+    }
+    memory.write_u32(CODE + 40, 0x4200_FFE0).unwrap(); // bdnz -32
+    memory.write_u32(CODE + 44, SC).unwrap();
+    let mut jit = Jit::<PagedMemory>::new();
+    if !jit.enabled() {
+        return;
+    }
+    jit.count_yield_hints(true);
+    let mut state = ThreadState {
+        pc: CODE,
+        ctr: 3,
+        ..Default::default()
+    };
+    state.gpr[31] = u64::MAX;
+    let (ran, exit) = jit.run(&mut state, &mut memory, 10 * crate::state::YIELD_HINT_COST);
+    assert_eq!(exit, None);
+    assert_eq!((ran, state.pc, state.yield_hints), (11, CODE + 8, 10));
+    let (ran, exit) = jit.run(&mut state, &mut memory, 100_000);
+    assert!(matches!(exit, Some(crate::interpreter::Exit::SystemCall { .. })));
+    assert_eq!((ran, state.ctr, state.yield_hints), (19, 0, 26));
+    assert_eq!(state.gpr[31], u64::MAX);
+}
+
+#[test]
 fn counted_yield_hints_use_up_the_budget_like_reported_ones() {
     use crate::state::YIELD_HINT_COST;
     const YIELD_HINT: u32 = 0x7FFF_FB78;
@@ -2584,6 +2703,7 @@ fn shifted_store_code(program: &[u32], fastmem: bool) -> Vec<u32> {
         },
         super::translate::Helpers {
             fallback: 0x1000,
+            system_call: 0x1000,
             read: 0x2000,
             write: 0x3000,
             usage_mark: 0,
@@ -2696,6 +2816,86 @@ fn lwarx_and_stwcx_are_native_with_lse() {
         let load = shifted_store_code(&[x_form(3, 0, 4, 20, false)], fastmem);
         assert!(store.iter().any(casal), "stwcx. fastmem {fastmem}");
         assert!(load.iter().any(ldar), "lwarx fastmem {fastmem}");
+    }
+}
+
+#[test]
+fn system_call_preserves_level_and_retires_once_on_every_exit() {
+    use super::CallAnswer;
+    let Some(mut pair) = Pair::new() else { return };
+    let mut memory = PagedMemory::new(true);
+    memory.write_u32(CODE, d_form(14, 3, 0, 7)).unwrap();
+    memory.write_u32(CODE + 4, SC | (0x65 << 5)).unwrap();
+    for (answer, expected) in [
+        (
+            CallAnswer::NotHandled,
+            Some(Exit::SystemCall { level: 0x65 }),
+        ),
+        (CallAnswer::EndSlice, None),
+        (
+            CallAnswer::EndQuantum,
+            Some(Exit::CallHandled { poll: false }),
+        ),
+        (CallAnswer::PollWait, Some(Exit::CallHandled { poll: true })),
+    ] {
+        let mut state = ThreadState {
+            pc: CODE,
+            retired_instructions: 17,
+            ..Default::default()
+        };
+        let mut visit = None;
+        let mut hook = |s: &mut ThreadState, _: &mut PagedMemory, site| {
+            visit = Some((site, s.pc, s.gpr[3]));
+            answer
+        };
+        let result = pair
+            .jit
+            .run_with_calls(&mut state, &mut memory, 20, Some(&mut hook));
+        assert_eq!(visit, Some((CODE + 4, CODE + 8, 7)));
+        assert_eq!(result, (2, expected));
+        assert_eq!((state.pc, state.retired_instructions), (CODE + 8, 19));
+    }
+}
+
+#[test]
+fn call_hook_redispatches_after_a_mode_change_or_redirect() {
+    use crate::state::{cr, msr};
+    let Some(mut pair) = Pair::new() else { return };
+    let mut memory = PagedMemory::new(true);
+    let add_record = x_form(5, 4, 0, 266, true); // add. r5,r4,r0
+    for (i, word) in [SC, add_record, SC].into_iter().enumerate() {
+        memory.write_u32(CODE + 4 * i as u32, word).unwrap();
+    }
+    // Link the caller to a continuation compiled for 32-bit comparisons.
+    let mut warm = ThreadState {
+        pc: CODE + 4,
+        ..Default::default()
+    };
+    pair.jit.run(&mut warm, &mut memory, 20);
+    for redirect in [false, true] {
+        let mut state = ThreadState {
+            pc: CODE,
+            ..Default::default()
+        };
+        state.gpr[4] = 1 << 32;
+        let mut hook = |s: &mut ThreadState, _: &mut PagedMemory, site| {
+            if site != CODE {
+                return super::CallAnswer::NotHandled;
+            }
+            if redirect {
+                s.pc = CODE + 8;
+            } else {
+                s.msr |= msr::SF;
+            }
+            super::CallAnswer::Continue
+        };
+        let result = pair
+            .jit
+            .run_with_calls(&mut state, &mut memory, 20, Some(&mut hook));
+        let ran = if redirect { 2 } else { 3 };
+        assert_eq!(result, (ran, Some(Exit::SystemCall { level: 0 })));
+        assert_eq!(state.pc, CODE + 12);
+        assert_eq!(state.cr >> 28, if redirect { 0 } else { cr::GT });
     }
 }
 
@@ -2892,6 +3092,7 @@ fn journaled_blocks_clear_their_byte_where_chained_blocks_enter() {
             },
             super::translate::Helpers {
                 fallback: 0x1000,
+                system_call: 0x1000,
                 read: 0x2000,
                 write: 0x3000,
                 usage_mark,
@@ -3550,6 +3751,7 @@ fn scalar_fpcr_rounding_emits_no_slow_stubs_and_chains_with_vmx() {
         },
         super::translate::Helpers {
             fallback: 0x1000,
+            system_call: 0x1000,
             read: 0x2000,
             write: 0x3000,
             usage_mark: 0,
@@ -4108,6 +4310,32 @@ fn in_block_vector_loop_preserves_proven_quiet_invariants_and_snan_priority() {
 }
 
 #[test]
+fn carry_results_branch_on_the_wrapped_low_word() {
+    let Some(mut pair) = Pair::new() else { return };
+    let mut random = Random(0xADD1_C000);
+    for (low, imm) in [
+        (0x7FFF_FFFFu32, 1i16),
+        (0x8000_0000, -1),
+        (0xFFFF_FFFF, 1),
+        (0x7FFF_FFFF, 4096),
+        (0x8000_0000, i16::MIN),
+        (0x8000, i16::MIN),
+    ] {
+        for bit in 0..4 {
+            let mut state = random_state(&mut random);
+            state.gpr[4] = 0x1234_5678_0000_0000 | u64::from(low);
+            let program = [
+                0x3484_0000 | imm as u16 as u32, // addic. r4,r4,imm
+                0x4180_0008 | (bit << 16),      // bc 12,bit,+8
+                0x38A5_0001,                    // addi r5,r5,1
+                SC,
+            ];
+            compare(&mut pair, &program, state, random.next(), true);
+        }
+    }
+}
+
+#[test]
 fn direct_flag_branches_and_prequieted_loop_vrs_match_the_interpreter() {
     let Some(mut pair) = Pair::new() else { return };
     let mut random = Random(0xFC3_D12E);
@@ -4564,6 +4792,7 @@ fn translator_census() {
             },
             super::translate::Helpers {
                 fallback: FALLBACK,
+                system_call: FALLBACK,
                 read: 0x2000,
                 write: 0x3000,
                 usage_mark: 0,
@@ -4806,6 +5035,47 @@ fn single_loads_and_stores_keep_signaling_nans() {
                 .map(|chunk| u32::from_be_bytes(chunk.try_into().unwrap()))
                 .collect();
             assert_eq!(words, expected, "{engine} fast {fast}");
+        }
+    }
+}
+
+#[test]
+fn counter_poll_tracks_the_load_only_on_a_taken_back_edge() {
+    if std::env::var_os("FREY_JIT_NO_SIDE_EXITS").is_some() {
+        return;
+    }
+    for fast in [false, true] {
+        let Some(mut pair) = Pair::new() else { return };
+        pair.jit.count_yield_hints(true);
+        let mut memory = PagedMemory::new(fast);
+        let program = [
+            0x80c5_0004, // lwz r6,4(r5)
+            0x7ce6_4050, // subf r7,r6,r8
+            0x7d09_3840, // cmplw cr2,r9,r7
+            0x4188_fff4, // blt cr2,-12
+            SC,
+        ];
+        for (i, word) in program.into_iter().enumerate() {
+            memory.write_u32(CODE + 4 * i as u32, word).unwrap();
+        }
+        let mut state = ThreadState {
+            pc: CODE,
+            ..Default::default()
+        };
+        state.gpr[5] = DATA.into();
+        state.gpr[8] = 15;
+        state.gpr[9] = 4;
+        for value in [3, 11] {
+            memory.write_u32(DATA + 4, value).unwrap();
+            let (_, exit) = pair.jit.run(&mut state, &mut memory, 4);
+            assert_eq!(state.gpr[6], u64::from(value));
+            if value == 3 {
+                assert_eq!(state.pc, CODE);
+                assert!(exit.is_none());
+                assert_eq!(state.poll_load, [DATA + 4, value]);
+            } else {
+                assert_eq!(state.poll_load[0], 0);
+            }
         }
     }
 }

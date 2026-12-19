@@ -13,7 +13,7 @@ import android.content.Context
 object GameLanguages {
     private const val PREFERENCES = "game-languages"
 
-    /** 0 tells the core to use its default, English */
+    /** No override. Resolve against the application language at launch. */
     const val DEFAULT = 0
 
     /** Names in their own language, by id (checked on a game's string tables, see the core's xconfig.rs) */

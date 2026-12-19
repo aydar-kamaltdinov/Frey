@@ -7,6 +7,7 @@ import android.app.Application
 import android.os.Handler
 import android.os.Looper
 import androidx.compose.runtime.getValue
+import dev.frey.emu.R
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
@@ -18,13 +19,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 class LibraryViewModel(application: Application) : AndroidViewModel(application) {
     val repository = LibraryRepository(application)
 
-    var games by mutableStateOf<List<Game>>(emptyList())
+    /** Null only while restoring the index. An empty list can show folder setup. */
+    var games by mutableStateOf<List<Game>?>(null)
         private set
     var busy by mutableStateOf(false)
         private set
-    var status by mutableStateOf("")
+    var status by mutableStateOf<ScanMessage?>(null)
         private set
-    var warnings by mutableStateOf<List<String>>(emptyList())
+    var warnings by mutableStateOf<List<ScanMessage>>(emptyList())
         private set
 
     private val worker = Executors.newSingleThreadExecutor()
@@ -33,11 +35,15 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     private var cleared = false
 
     init {
-        val root = repository.root
-        worker.execute {
-            val cached = repository.load()
-            main.post {
-                if (!cleared && !busy && repository.root == root) games = cached
+        if (repository.root.isBlank()) {
+            games = emptyList()
+        } else {
+            worker.execute {
+                val cached = repository.load()
+                main.post {
+                    // Selecting another folder supersedes the pending index.
+                    if (!cleared && games == null) games = cached
+                }
             }
         }
     }
@@ -46,7 +52,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         if (busy || repository.root.isBlank()) return
         busy = true
         val token = AtomicBoolean(false).also { cancel = it }
-        status = "Scanning the folder…"
+        status = ScanMessage(R.string.detail_scanning)
         warnings = emptyList()
         worker.execute {
             val result = runCatching {
@@ -61,13 +67,13 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                     .onSuccess {
                         games = it.games
                         warnings = it.warnings
-                        status = "Games found: ${it.games.size}"
+                        status = ScanMessage(R.string.detail_found, it.games.size)
                     }
                     .onFailure {
-                        status = if (it is CancellationException || token.get()) {
-                            "Scan cancelled"
-                        } else {
-                            "Could not refresh: ${it.message}"
+                        status = when {
+                            it is CancellationException || token.get() -> ScanMessage(R.string.detail_cancelled)
+                            it is ScanFailure -> it.reason
+                            else -> ScanMessage(R.string.detail_refresh_failed)
                         }
                     }
             }

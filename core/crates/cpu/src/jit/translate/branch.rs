@@ -98,14 +98,11 @@ impl Emitter<'_> {
         if (bit >> 2) != flags.field {
             return None;
         }
-        let (less, greater) = if flags.signed {
-            (cond::LT, cond::GT)
-        } else {
-            (cond::LO, cond::HI)
-        };
         let base = match bit & 3 {
-            0 => less,
-            1 => greater,
+            0 => flags.less,
+            // After arithmetic, positive means !N && !Z. Read the CR bit instead.
+            1 if flags.less == cond::LT => cond::GT,
+            1 if flags.less == cond::LO => cond::HI,
             2 => cond::EQ,
             _ => return None,
         };

@@ -35,7 +35,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import dev.frey.emu.R
 import dev.frey.emu.library.Game
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -90,7 +92,7 @@ fun GameCard(game: Game, onClick: () -> Unit, onLongClick: () -> Unit) {
             )
             Spacer(Modifier.height(4.dp))
             Text(
-                if (game.discs > 1) "${game.titleId} · Disc ${game.disc}/${game.discs}" else game.titleId,
+                if (game.discs > 1) game.titleId + " · " + stringResource(R.string.detail_disc, game.disc, game.discs) else game.titleId,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 style = MaterialTheme.typography.labelSmall,
             )

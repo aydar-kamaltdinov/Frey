@@ -1051,7 +1051,7 @@ impl CommandProcessor {
                 if bus.has_gpu_read(address, 4) {
                     self.materialize_gpu_read(bus, address);
                 }
-                bus.write_physical(address, p(2, payload));
+                bus.write_fence(address, p(2, payload));
             }
             EVENT_WRITE_EXT => {
                 // Screen extents of the draws before (D3D's predicated tiling turns them into

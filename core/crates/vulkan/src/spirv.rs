@@ -14,6 +14,15 @@ const VERSION_1_0: u32 = 0x0001_0000;
 /// The version with the group operations of Vulkan 1.1 (used when a module needs them).
 const VERSION_1_3: u32 = 0x0001_0300;
 
+// Initial section capacities in SPIR-V words. The shader translator appends
+// the body separately, leaving only the function header and local declarations.
+const INITIAL_ANNOTATION_WORDS: usize = 64;
+const INITIAL_GLOBAL_WORDS: usize = 128;
+const INITIAL_FUNCTION_WORDS: usize = 64;
+// Most profiled shaders declare around twenty types and at least as many scalars.
+const INITIAL_TYPE_ENTRIES: usize = 20;
+const INITIAL_SCALAR_ENTRIES: usize = 20;
+
 /// Opcodes used.
 pub mod op {
     pub const EXT_INST_IMPORT: u16 = 11;
@@ -104,6 +113,7 @@ pub mod op {
     pub const F_ORD_GREATER_THAN_EQUAL: u16 = 190;
     pub const F_ORD_LESS_THAN_EQUAL: u16 = 188;
     pub const ANY: u16 = 154;
+    pub const ALL: u16 = 155;
     pub const SHIFT_RIGHT_LOGICAL: u16 = 194;
     pub const SHIFT_RIGHT_ARITHMETIC: u16 = 195;
     pub const SHIFT_LEFT_LOGICAL: u16 = 196;
@@ -237,14 +247,33 @@ pub mod glsl {
 }
 
 /// Words of a literal string: UTF-8, null terminated, padded to whole words.
-fn string_words(text: &str) -> Vec<u32> {
-    let mut bytes = text.as_bytes().to_vec();
-    bytes.push(0);
-    bytes.resize(bytes.len().next_multiple_of(4), 0);
-    bytes
-        .chunks(4)
-        .map(|word| u32::from_le_bytes(word.try_into().expect("four bytes")))
-        .collect()
+fn string_words(text: &str) -> impl ExactSizeIterator<Item = u32> + '_ {
+    let bytes = text.as_bytes();
+    // Even an aligned string needs one more word for the terminator.
+    (0..bytes.len() / 4 + 1).map(move |i| {
+        let start = 4 * i;
+        let chunk = &bytes[start..bytes.len().min(start + 4)];
+        let mut word = [0; 4];
+        word[..chunk.len()].copy_from_slice(chunk);
+        u32::from_le_bytes(word)
+    })
+}
+
+/// Shader constants are usually four-component vectors. Keep their IDs
+/// inline so a lookup does not allocate even when the value already exists.
+#[derive(PartialEq, Eq, Hash)]
+enum Constituents {
+    Vector([Id; 4]),
+    Other(Box<[Id]>),
+}
+
+impl Constituents {
+    fn as_slice(&self) -> &[Id] {
+        match self {
+            Self::Vector(ids) => ids,
+            Self::Other(ids) => ids,
+        }
+    }
 }
 
 /// Keep common vector and pointer lookups allocation-free.
@@ -275,7 +304,7 @@ pub struct Module {
     int_ty: Option<Id>,
     uint_ty: Option<Id>,
     constants: HashMap<(Id, u32), Id>,
-    composite_constants: HashMap<(Id, Vec<Id>), Id>,
+    composite_constants: HashMap<(Id, Constituents), Id>,
     glsl: Option<Id>,
     /// SPIR-V 1.3 (group operations) rather than 1.0.
     version_1_3: bool,
@@ -313,7 +342,6 @@ fn result_instruction(
 #[derive(Default)]
 pub(crate) struct Instructions {
     words: Vec<u32>,
-    count: usize,
 }
 
 impl Instructions {
@@ -323,22 +351,55 @@ impl Instructions {
 
     pub(crate) fn push(&mut self, opcode: u16, operands: &[u32]) {
         instruction(&mut self.words, opcode, operands);
-        self.count += 1;
     }
 
     pub(crate) fn result(&mut self, opcode: u16, result_type: Id, id: Id, operands: &[u32]) {
         result_instruction(&mut self.words, opcode, result_type, id, operands);
-        self.count += 1;
     }
 
-    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = (u16, &[u32])> {
-        let mut words = self.words.as_slice();
-        (0..self.count).map(move |_| {
-            let header = words[0];
+    /// Keep adjacent instructions together so assembly can copy their encoded words once.
+    pub(crate) fn collect_runs<'a>(
+        &'a self,
+        runs: &mut Vec<&'a [u32]>,
+        mut keep: impl FnMut(&[u32]) -> bool,
+    ) {
+        let mut start = 0;
+        let mut end = 0;
+        for (_, operands) in self.iter() {
+            let next = end + 1 + operands.len();
+            if !keep(operands) {
+                if start < end {
+                    runs.push(&self.words[start..end]);
+                }
+                start = next;
+            }
+            end = next;
+        }
+        if start < end {
+            runs.push(&self.words[start..end]);
+        }
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (u16, &[u32])> {
+        Self::decode(&self.words)
+    }
+
+    /// Keep the opcode with its operands in a single borrowed slice.
+    fn encoded(mut words: &[u32]) -> impl Iterator<Item = &[u32]> {
+        std::iter::from_fn(move || {
+            let header = *words.first()?;
             let (current, rest) = words.split_at((header >> 16) as usize);
             words = rest;
-            (header as u16, &current[1..])
+            Some(current)
         })
+    }
+
+    pub(crate) fn records(&self) -> impl Iterator<Item = &[u32]> {
+        Self::encoded(&self.words)
+    }
+
+    pub(crate) fn decode(words: &[u32]) -> impl Iterator<Item = (u16, &[u32])> {
+        Self::encoded(words).map(|record| (record[0] as u16, &record[1..]))
     }
 }
 
@@ -346,9 +407,14 @@ impl Module {
     pub fn new() -> Self {
         let mut module = Self {
             next_id: 1,
-            annotations: Vec::with_capacity(64),
-            globals: Vec::with_capacity(128),
-            functions: Vec::with_capacity(512),
+            annotations: Vec::with_capacity(INITIAL_ANNOTATION_WORDS),
+            globals: Vec::with_capacity(INITIAL_GLOBAL_WORDS),
+            functions: Vec::with_capacity(INITIAL_FUNCTION_WORDS),
+            types: HashMap::with_capacity_and_hasher(INITIAL_TYPE_ENTRIES, Default::default()),
+            constants: HashMap::with_capacity_and_hasher(
+                INITIAL_SCALAR_ENTRIES,
+                Default::default(),
+            ),
             ..Self::default()
         };
         instruction(
@@ -599,7 +665,11 @@ impl Module {
 
     /// A composite constant (e.g. vec4 / uvec4), emitted once in the global section.
     pub fn constant_composite(&mut self, type_id: Id, constituents: &[Id]) -> Id {
-        let key = (type_id, constituents.to_vec());
+        let ids = match constituents.try_into() {
+            Ok(vector) => Constituents::Vector(vector),
+            Err(_) => Constituents::Other(constituents.into()),
+        };
+        let key = (type_id, ids);
         if let Some(&id) = self.composite_constants.get(&key) {
             return id;
         }
@@ -736,10 +806,11 @@ impl Module {
         let id = self.id();
         let name = string_words("GLSL.std.450");
         let count = 2 + name.len() as u32;
+        self.imports.reserve(count as usize);
         self.imports
             .push((count << 16) | u32::from(op::EXT_INST_IMPORT));
         self.imports.push(id);
-        self.imports.extend_from_slice(&name);
+        self.imports.extend(name);
         self.glsl = Some(id);
         id
     }
@@ -747,11 +818,12 @@ impl Module {
     pub fn entry_point(&mut self, model: u32, function: Id, name: &str, interface: &[Id]) {
         let name = string_words(name);
         let count = 3 + (name.len() + interface.len()) as u32;
+        self.entry_points.reserve(count as usize);
         self.entry_points
             .push((count << 16) | u32::from(op::ENTRY_POINT));
         self.entry_points.push(model);
         self.entry_points.push(function);
-        self.entry_points.extend_from_slice(&name);
+        self.entry_points.extend(name);
         self.entry_points.extend_from_slice(interface);
     }
 
@@ -801,6 +873,11 @@ impl Module {
 
     /// The module's words.
     pub fn finish(self) -> Vec<u32> {
+        self.finish_with_body(&[])
+    }
+
+    /// Append the live body after the function header and local declarations.
+    pub(crate) fn finish_with_body(self, body: &[&[u32]]) -> Vec<u32> {
         let version = if self.version_1_3 {
             VERSION_1_3
         } else {
@@ -814,7 +891,8 @@ impl Module {
             + self.execution_modes.len()
             + self.annotations.len()
             + self.globals.len()
-            + self.functions.len();
+            + self.functions.len()
+            + body.iter().map(|run| run.len()).sum::<usize>();
         let mut words = Vec::with_capacity(total);
         words.extend_from_slice(&[MAGIC, version, 0, self.next_id, 0]);
         for section in [
@@ -829,6 +907,9 @@ impl Module {
         ] {
             words.extend_from_slice(&section);
         }
+        for run in body {
+            words.extend_from_slice(run);
+        }
         words
     }
 }
@@ -838,14 +919,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn live_runs_split_at_gaps_and_keep_instruction_headers() {
+        let mut code = Instructions::default();
+        for id in [1, 2, 3, 4, 5, 6, 7] {
+            code.push(op::LABEL, &[id]);
+        }
+        let mut runs = Vec::new();
+        code.collect_runs(&mut runs, |args| matches!(args[0], 2 | 3 | 6));
+        assert_eq!(runs, [&code.words[2..6], &code.words[10..12]]);
+    }
+
+    #[test]
     fn buffered_instructions_preserve_result_ids_and_empty_operands() {
         let mut code = Instructions::default();
-        assert_eq!(code.iter().len(), 0);
+        assert!(code.is_empty());
         code.push(op::LABEL, &[3]);
         code.result(op::F_ADD, 4, 5, &[6, 7]);
         code.push(op::RETURN, &[]);
         let mut iter = code.iter();
-        assert_eq!(iter.len(), 3);
+        assert!(!code.is_empty());
         assert_eq!(iter.next(), Some((op::LABEL, &[3][..])));
         assert_eq!(iter.next(), Some((op::F_ADD, &[4, 5, 6, 7][..])));
         assert_eq!(iter.next(), Some((op::RETURN, &[][..])));
@@ -854,7 +946,12 @@ mod tests {
 
     #[test]
     fn strings_are_null_terminated_words() {
-        assert_eq!(string_words("main"), [0x6e69_616d, 0]);
+        for text in ["", "a", "ab", "abc", "main", "GLSL.std.450", "путь!"] {
+            let bytes: Vec<_> = string_words(text).flat_map(u32::to_le_bytes).collect();
+            assert_eq!(bytes.len(), (text.len() / 4 + 1) * 4);
+            assert_eq!(&bytes[..text.len()], text.as_bytes());
+            assert!(bytes[text.len()..].iter().all(|&b| b == 0));
+        }
     }
 
     #[test]
@@ -891,10 +988,19 @@ mod tests {
     fn composite_constants_are_deduplicated() {
         let mut module = Module::new();
         let float = module.float();
-        let vec4 = module.vector(float, 4);
         let zero = module.float_constant(0.0);
-        let a = module.constant_composite(vec4, &[zero; 4]);
-        let b = module.constant_composite(vec4, &[zero; 4]);
-        assert_eq!(a, b);
+        let one = module.float_constant(1.0);
+        for size in 2..=4 {
+            let ty = module.vector(float, size);
+            let mut ids = vec![zero; size as usize];
+            let a = module.constant_composite(ty, &ids);
+            assert_eq!(a, module.constant_composite(ty, &ids));
+            ids[size as usize - 1] = one;
+            let b = module.constant_composite(ty, &ids);
+            assert_ne!(a, b);
+            assert!(module
+                .composite_constants()
+                .any(|(id, parts)| id == b && parts == ids));
+        }
     }
 }

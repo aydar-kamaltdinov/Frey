@@ -6,21 +6,52 @@
 //! sampled-view tracking. Cache stamps always describe the state before those lookups.
 
 use super::*;
+use frey_gpu::registers::Registers;
+
+#[derive(Clone, Copy, Default)]
+struct TextureFetch {
+    binding: TextureBinding,
+    words: [u32; 6],
+}
+
+fn fetch_words(r: &Registers, binding: TextureBinding) -> &[u32; 6] {
+    r.range(reg::FETCH_CONSTANTS + 6 * binding.constant, 6)
+        .try_into()
+        .expect("SQ fetch constant")
+}
 
 pub(super) struct LastTextures {
     shaders: (u64, u64),
     stamp: DrawTextureStamp,
     memory_only: bool,
-    fetch_words: [[u32; 6]; DRAW_TEXTURE_WORDS],
+    fetches: [TextureFetch; DRAW_TEXTURE_WORDS],
+    count: usize,
     set: DrawTextures,
 }
 
+impl DrawTextureStamp {
+    fn retain_slots(&self, current: &Self, slots: &mut [Option<SlotTexture>]) {
+        if !current.has_epoch() || !self.matches_for_memory(current) {
+            slots.fill(None);
+        } else if self != current {
+            // Only resolve state changed. Ordinary memory textures are still valid.
+            for slot in slots {
+                if slot.is_some_and(|kept| !kept.texture.memory_only) {
+                    *slot = None;
+                }
+            }
+        }
+    }
+}
+
 impl LastTextures {
-    fn matches(&self, shaders: (u64, u64), stamp: DrawTextureStamp, words: &[[u32; 6]]) -> bool {
+    fn matches(&self, shaders: (u64, u64), stamp: DrawTextureStamp, r: &Registers) -> bool {
         stamp.has_epoch()
             && self.shaders == shaders
             && (self.stamp == stamp || (self.memory_only && self.stamp.matches_for_memory(&stamp)))
-            && self.fetch_words[..words.len()] == *words
+            && self.fetches[..self.count]
+                .iter()
+                .all(|f| *fetch_words(r, f.binding) == f.words)
     }
 }
 
@@ -34,104 +65,82 @@ impl VulkanRenderer {
         empty_scissor: bool,
         exporting: bool,
     ) -> Result<Option<DrawTextures>, String> {
-        let bindings = |shader| {
-            self.shaders[&shader]
-                .as_ref()
-                .expect("ok")
-                .translated
-                .texture_bindings
-                .as_slice()
-        };
-        let textures = bindings(key.pixel);
-        let vertex_textures = bindings(key.vertex);
-        let mut fetch_words = [[0; 6]; DRAW_TEXTURE_WORDS];
-        let count = textures.len() + vertex_textures.len();
-        let registers = bus.registers();
-        for (index, texture) in textures.iter().chain(vertex_textures).enumerate() {
-            let base = reg::FETCH_CONSTANTS + 6 * texture.constant;
-            fetch_words[index].copy_from_slice(registers.range(base, 6));
-        }
-        let pixel_words = &fetch_words[..textures.len()];
-        if self.log_left > 0 {
-            self.log_left -= 1;
-            self.log.push(self.describe_textures(
-                registers,
-                draw,
-                key,
-                target_key,
-                textures,
-                pixel_words,
-            ));
-        }
-        if let Some(skip) = &debug().skip_texture {
-            let skip = u32::from_str_radix(skip, 16).unwrap_or(0);
-            if pixel_words
-                .iter()
-                .any(|words| frey_gpu::bus::physical_address(words[1] & !0xFFF) == skip)
-            {
-                return Ok(None);
-            }
-        }
-
         let shaders = (key.vertex, key.pixel);
         let stamp = DrawTextureStamp {
             stamp: self.texture_stamp(bus),
             submission: self.submissions,
         };
-        let cached = self.previous_draw_textures.as_ref().filter(|last| {
-            DRAW_TEXTURE_MEMO.with(|on| *on) && last.matches(shaders, stamp, &fetch_words[..count])
-        });
-        let previous = cached.map(|last| last.set.clone());
-        let mut views = [(vk::ImageView::null(), vk::Sampler::null()); TEXTURE_SLOTS as usize];
-        let mut memory_only = true;
-        if previous.is_some() {
-            self.draw_textures_reused += 1;
-        } else {
-            // Lookup may mutate shader maps. Copy the active bindings only on a miss.
-            let mut list = [TextureBinding::default(); DRAW_TEXTURE_WORDS];
-            let pixel_count = textures.len();
-            list[..pixel_count].copy_from_slice(textures);
-            list[pixel_count..count].copy_from_slice(vertex_textures);
-            memory_only = self.lookup_texture_slots(
-                bus,
-                draw,
-                stamp,
-                list[..count].split_at(pixel_count),
-                &fetch_words[..count],
-                &mut views,
-            )?;
+        let registers = bus.registers();
+        if self.log_left > 0 {
+            self.log_left -= 1;
+            self.log
+                .push(self.describe_textures(registers, draw, key, target_key));
         }
+        if let Some(skip) = &debug().skip_texture {
+            let skip = u32::from_str_radix(skip, 16).unwrap_or(0);
+            if self.texture_bindings(key.pixel).iter().any(|&binding| {
+                frey_gpu::bus::physical_address(fetch_words(registers, binding)[1] & !0xFFF) == skip
+            }) {
+                return Ok(None);
+            }
+        }
+
+        let cached = self.previous_draw_textures.as_ref().filter(|last| {
+            DRAW_TEXTURE_MEMO.with(|on| *on) && last.matches(shaders, stamp, registers)
+        });
+        if let Some(last) = cached {
+            self.draw_textures_reused += 1;
+            if empty_scissor {
+                self.note_empty_scissor(registers, draw, exporting);
+                return Ok(None);
+            }
+            return Ok(Some(last.set.clone()));
+        }
+
+        // A lookup can mutate shader maps. Keep each binding with its SQ words.
+        let pixel = self.texture_bindings(key.pixel);
+        let vertex = self.texture_bindings(key.vertex);
+        let count = pixel.len() + vertex.len();
+        let mut fetches = [TextureFetch::default(); DRAW_TEXTURE_WORDS];
+        for (index, &binding) in pixel.iter().chain(vertex).enumerate() {
+            fetches[index] = TextureFetch {
+                binding,
+                words: *fetch_words(registers, binding),
+            };
+        }
+        let inputs = fetches[..count].split_at(pixel.len());
+        let (views, memory_only) = self.lookup_texture_slots(bus, draw, stamp, inputs)?;
         // Empty scissors left for exports or debugging must still perform texture lookups.
         if empty_scissor {
             self.note_empty_scissor(bus.registers(), draw, exporting);
             return Ok(None);
         }
-        if let Some(set) = previous {
-            return Ok(Some(set));
-        }
-
-        self.note_sampled_views(&views);
         let set = self.texture_set(views)?;
         // A lookup can create a resolved cube, so check eligibility after all lookups.
-        let plain = fetch_words[..count]
+        let plain = fetches[..count]
             .iter()
-            .all(|words| self.texture_memoizable(words));
+            .all(|f| self.texture_memoizable(&f.words));
         self.previous_draw_textures = plain.then(|| LastTextures {
             shaders,
             stamp,
             memory_only,
-            fetch_words,
+            fetches,
+            count,
             set: set.clone(),
         });
         Ok(Some(set))
     }
 
-    fn texture_set(&mut self, mut views: TextureViews) -> Result<DrawTextures, String> {
-        for binding in &mut views {
-            if binding.0 == vk::ImageView::null() {
-                *binding = (self.blank.view, self.sampler);
-            }
-        }
+    fn texture_bindings(&self, shader: u64) -> &[TextureBinding] {
+        &self.shaders[&shader]
+            .as_ref()
+            .expect("ok")
+            .interface()
+            .texture_bindings
+    }
+
+    fn texture_set(&mut self, views: TextureViews) -> Result<DrawTextures, String> {
+        self.note_sampled_views(&views);
         if self.context.device.push_descriptor.is_some() {
             return Ok(DrawTextures::Push(views.into()));
         }
@@ -151,69 +160,56 @@ impl VulkanRenderer {
         bus: &mut dyn GpuBus,
         draw: &Draw,
         texture_stamp: DrawTextureStamp,
-        (pixel, vertex): (&[TextureBinding], &[TextureBinding]),
-        fetch_words: &[[u32; 6]],
-        views: &mut TextureViews,
-    ) -> Result<bool, String> {
+        (pixel, vertex): (&[TextureFetch], &[TextureFetch]),
+    ) -> Result<(TextureViews, bool), String> {
+        let mut views = [(self.blank.view, self.sampler); TEXTURE_SLOTS as usize];
         let mut all_memory_only = true;
-        // Slot by slot: memory-only textures stay valid across resolve writes/layout
-        // transitions within the submission (`DrawTextureStamp::matches_for_memory`).
-        let full_holds = texture_stamp.has_epoch() && self.slot_textures_stamp == texture_stamp;
-        let memory_holds = texture_stamp.has_epoch()
-            && self.slot_textures_stamp.matches_for_memory(&texture_stamp);
-        if !memory_holds {
-            self.slot_textures = [None; TEXTURE_SLOTS as usize];
-        } else if !full_holds {
-            for slot in &mut self.slot_textures {
-                if slot.is_some_and(|kept| !kept.memory_only) {
-                    *slot = None;
-                }
-            }
-        }
-        // Legacy pixel bindings can extend into the vertex slots. Keep both fetches
-        // in the key and let the vertex binding take precedence, in that order.
+        self.slot_textures_stamp
+            .retain_slots(&texture_stamp, &mut self.slot_textures);
+
+        // Pixel and vertex slots are disjoint, so each slot is visited once.
         let ps = pixel.iter().enumerate().map(|(i, t)| (i, t, "PS"));
         let vs = vertex
             .iter()
             .enumerate()
             .map(|(i, t)| (shader::VERTEX_TEXTURE_FIRST as usize + i, t, "VS"));
-        for ((slot, &texture, stage), &words) in ps.chain(vs).zip(fetch_words) {
-            if let Some(kept) = self.slot_textures[slot].filter(|_| memory_holds) {
-                if kept.words == words && kept.sampler == texture.sampler {
-                    views[slot] = kept.binding;
-                    all_memory_only &= kept.memory_only;
-                    self.slot_textures_reused += 1;
-                    continue;
-                }
-            }
-            let looked_up = self.draw_texture(bus, texture, words, draw, stage)?;
-            views[slot] = looked_up.binding;
-            all_memory_only &= looked_up.memory_only;
-            self.slot_textures[slot] = self.texture_memoizable(&words).then_some(SlotTexture {
-                words,
-                sampler: texture.sampler,
-                binding: looked_up.binding,
-                memory_only: looked_up.memory_only,
-            });
+        for (slot, &fetch, stage) in ps.chain(vs) {
+            let TextureFetch { binding, words } = fetch;
+            let sampler = binding.sampler;
+            let cached = self.slot_textures[slot]
+                .filter(|kept| kept.sampler == sampler && kept.words == words);
+            let texture = if let Some(kept) = cached {
+                self.slot_textures_reused += 1;
+                kept.texture
+            } else {
+                let texture = self.draw_texture(bus, binding, words, draw, stage)?;
+                self.slot_textures[slot] = self.texture_memoizable(&words).then_some(SlotTexture {
+                    words,
+                    sampler,
+                    texture,
+                });
+                texture
+            };
+            views[slot] = texture.binding;
+            all_memory_only &= texture.memory_only;
         }
         self.slot_textures_stamp = texture_stamp;
-        Ok(all_memory_only)
+        Ok((views, all_memory_only))
     }
 
     #[cold]
     fn describe_textures(
         &self,
-        r: &frey_gpu::registers::Registers,
+        r: &Registers,
         draw: &Draw,
         key: &PipelineKey,
         target_key: TargetKey,
-        textures: &[TextureBinding],
-        fetch_words: &[[u32; 6]],
     ) -> String {
-        let described: Vec<String> = textures
+        let described: Vec<String> = self
+            .texture_bindings(key.pixel)
             .iter()
-            .zip(fetch_words)
-            .map(|(texture, words)| {
+            .map(|&texture| {
+                let words = fetch_words(r, texture);
                 let constant = texture.constant;
                 let f = FetchConstant::decode(words);
                 let resolved = self
@@ -272,26 +268,49 @@ mod tests {
                 submission: 3,
             },
             memory_only: false,
-            fetch_words: [[0; 6]; DRAW_TEXTURE_WORDS],
+            fetches: [TextureFetch::default(); DRAW_TEXTURE_WORDS],
+            count: 2,
             set: DrawTextures::Set(vk::DescriptorSet::null()),
         }
     }
 
     #[test]
+    #[ignore = "requires an available headless Vulkan device"]
+    fn reused_texture_set_tracks_reads_in_each_submission() {
+        use ash::vk::Handle;
+
+        let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+        let mut views = [(renderer.blank.view, renderer.sampler); TEXTURE_SLOTS as usize];
+        let sampled = renderer.blank_cube.view;
+        let handle = sampled.as_raw();
+        views[3].0 = sampled;
+        let set = renderer.texture_set(views).unwrap();
+        assert!(renderer.texture_set(views).unwrap() == set);
+        assert!(renderer.sampled_views_in_submission.contains(&handle));
+
+        renderer.flush().unwrap();
+        assert!(renderer.sampled_views_in_submission.is_empty());
+        assert!(renderer.texture_set(views).unwrap() == set);
+        assert!(renderer.sampled_views_in_submission.contains(&handle));
+    }
+
+    #[test]
     fn set_reuse_requires_the_same_shaders_submission_epoch_and_active_words() {
-        let last = previous();
-        let mut words = [[0; 6]; DRAW_TEXTURE_WORDS];
-        assert!(last.matches((1, 2), last.stamp, &words));
-        assert!(!last.matches((2, 1), last.stamp, &words));
+        let mut last = previous();
+        last.fetches[1].binding.constant = 7;
+        let mut r = Registers::default();
+        assert!(last.matches((1, 2), last.stamp, &r));
+        assert!(!last.matches((2, 1), last.stamp, &r));
         let mut stamp = last.stamp;
         stamp.submission += 1;
-        assert!(!last.matches((1, 2), stamp, &words));
+        assert!(!last.matches((1, 2), stamp, &r));
         stamp = last.stamp;
         stamp.stamp.epoch = None;
-        assert!(!last.matches((1, 2), stamp, &words));
-        words[DRAW_TEXTURE_WORDS - 1][5] = 1;
-        assert!(!last.matches((1, 2), last.stamp, &words));
-        assert!(last.matches((1, 2), last.stamp, &words[..1]));
+        assert!(!last.matches((1, 2), stamp, &r));
+        r.set(reg::FETCH_CONSTANTS + 6 * 6 + 5, 1);
+        assert!(last.matches((1, 2), last.stamp, &r));
+        r.set(reg::FETCH_CONSTANTS + 6 * 7 + 5, 1);
+        assert!(!last.matches((1, 2), last.stamp, &r));
     }
 
     #[test]
@@ -299,11 +318,39 @@ mod tests {
         let mut last = previous();
         let mut stamp = last.stamp;
         stamp.stamp.resolved_writes += 1;
-        let words = [[0; 6]];
-        assert!(!last.matches((1, 2), stamp, &words));
+        let r = Registers::default();
+        assert!(!last.matches((1, 2), stamp, &r));
         last.memory_only = true;
-        assert!(last.matches((1, 2), stamp, &words));
+        assert!(last.matches((1, 2), stamp, &r));
         stamp.stamp.resolve_coverage_generation += 1;
-        assert!(!last.matches((1, 2), stamp, &words));
+        assert!(!last.matches((1, 2), stamp, &r));
+    }
+
+    #[test]
+    fn texture_slots_require_tracked_memory_and_matching_resolve_state() {
+        let slot = |memory_only| {
+            Some(SlotTexture {
+                words: [0; 6],
+                sampler: Default::default(),
+                texture: DrawTexture {
+                    binding: Default::default(),
+                    memory_only,
+                },
+            })
+        };
+        let mut stamp = DrawTextureStamp::default();
+        let retained = |old: DrawTextureStamp, current| {
+            let mut slots = [slot(true), slot(false)];
+            old.retain_slots(&current, &mut slots);
+            slots.map(|s| s.is_some())
+        };
+        assert_eq!(retained(stamp, stamp), [false, false]);
+        stamp.stamp.epoch = Some(1);
+        assert_eq!(retained(stamp, stamp), [true, true]);
+        let mut next = stamp;
+        next.stamp.resolved_writes += 1;
+        assert_eq!(retained(stamp, next), [true, false]);
+        next.stamp.epoch = Some(2);
+        assert_eq!(retained(stamp, next), [false, false]);
     }
 }

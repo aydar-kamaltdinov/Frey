@@ -18,9 +18,12 @@
 //! saturating operations set VSCR[SAT] as it does. Memory accesses take the page table fast
 //! path; the slow path is the interpreter's handler (its address computation is the same).
 
-use super::{arm64, host, vr, Emitter};
+mod memory;
+
+use super::{arm64, host, Emitter};
 use crate::isa::fields::{field, ra, rb, rc, rt, sign_extend, va128, vb128, vd128};
 use crate::state::ThreadState;
+use crate::vmx::RSQRT_ROUND_SHIFT;
 use arm64::{simd, Narrow, Reg};
 use std::mem::offset_of;
 
@@ -35,6 +38,7 @@ const SECOND: Reg = 2;
 const THIRD: Reg = 3;
 const TEMP: Reg = 4;
 const WRAPPED: Reg = 5;
+pub(super) const SCRATCH: std::ops::RangeInclusive<Reg> = RESULT..=WRAPPED;
 /// Non-Java flush: `FLUSH_MASK` is 0x7FFFFFFF in each lane when VSCR[NJ] is set (else 0),
 /// `SMALLEST_NORMAL` 0x00800000
 const FLUSH_MASK: Reg = 6;
@@ -43,8 +47,6 @@ const SMALLEST_NORMAL: Reg = 7;
 /// VSCR[NJ] (bit 16 of the word)
 pub(super) const VSCR_NON_JAVA_BIT: u32 = 16;
 
-/// Host lane i holds i (TBL indices for lvlx/lvrx: guest element 15 - i)
-static ASCENDING: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 /// TBL indices of vpermwi128 by its 8-bit control: guest word i takes source word
 /// (control >> (6 - 2i)) & 3; host word lane j is guest word 3 - j
 fn permute_words_table() -> &'static [[u8; 16]; 256] {
@@ -295,23 +297,6 @@ fn pack(mnemonic: &str) -> Option<(Narrow, u32)> {
     })
 }
 
-/// Full-vector and element accesses: (store, element bytes or 16, VMX128 register field).
-fn access(mnemonic: &str) -> Option<(bool, u32, bool)> {
-    Some(match mnemonic {
-        // lvebx / lvehx / lvewx load the whole aligned vector as lvx (interpreter
-        // `load_element`): the element at the address is in place, the others are undefined
-        "lvx" | "lvxl" | "lvebx" | "lvehx" | "lvewx" => (false, VECTOR_BYTES, false),
-        "lvx128" | "lvxl128" | "lvewx128" => (false, VECTOR_BYTES, true),
-        "stvx" | "stvxl" => (true, VECTOR_BYTES, false),
-        "stvx128" | "stvxl128" => (true, VECTOR_BYTES, true),
-        "stvebx" => (true, 1, false),
-        "stvehx" => (true, 2, false),
-        "stvewx" => (true, 4, false),
-        "stvewx128" => (true, 4, true),
-        _ => return None,
-    })
-}
-
 /// Single-precision exponent field: shift, width and the all-ones value of infinities and NaNs
 const SINGLE_EXPONENT_SHIFT: u32 = 23;
 const SINGLE_EXPONENT_BITS: u32 = 8;
@@ -433,6 +418,21 @@ pub(super) fn uses_vector_fpcr(mnemonic: &str, word: u32) -> bool {
 }
 
 impl Emitter<'_> {
+    fn reciprocal(&mut self) {
+        self.emit(arm64::one_single_lanes(RESULT));
+        self.emit(arm64::simd3(simd::FDIV, 0, RESULT, RESULT, TABLE));
+    }
+
+    /// Round the reciprocal root as in the interpreter, keeping NaN lanes intact.
+    fn reciprocal_sqrt_estimate(&mut self) {
+        self.emit(arm64::simd2(simd::FSQRT, 0, TABLE, TABLE));
+        self.reciprocal();
+        self.emit(arm64::simd3(simd::FCMEQ, 0, TEMP, RESULT, RESULT));
+        self.emit(arm64::urshr_words(THIRD, RESULT, RSQRT_ROUND_SHIFT));
+        self.emit(arm64::shl_words(THIRD, THIRD, RSQRT_ROUND_SHIFT));
+        self.emit(arm64::simd3(simd::BIT, 0, RESULT, THIRD, TEMP));
+    }
+
     /// vmsum3fp128 / vmsum4fp128 with one rounding (interpreter `dot`): with the stepwise sum
     /// of the factors TABLE × SECOND in RESULT, replaces it by the products and their sum in
     /// double precision rounded once to single, unless the stepwise sum is not finite (its NaN
@@ -478,17 +478,6 @@ impl Emitter<'_> {
         self.emit(arm64::fmov_to_general(B, THIRD));
         self.emit(arm64::csel(false, A, A, B, arm64::cond::EQ));
         self.emit(arm64::fmov_from_general(RESULT, A));
-    }
-
-    /// Reverses the 16 bytes of `src` into `dst` (guest memory order ↔ register).
-    fn reverse_vector_into(&mut self, dst: Reg, src: Reg) {
-        self.emit(arm64::simd2(simd::REV64, 0, dst, src));
-        self.emit(arm64::ext(dst, dst, dst, 8));
-    }
-
-    /// Reverses the 16 bytes of `v` in place (guest memory order ↔ register).
-    fn reverse_vector(&mut self, v: Reg) {
-        self.reverse_vector_into(v, v);
     }
 
     /// VSCR[SAT] |= (RESULT != WRAPPED) (clobbers WRAPPED, A, B).
@@ -702,15 +691,8 @@ impl Emitter<'_> {
                     self.flushed_input(TABLE, vx, x);
                     match operation {
                         Unary::Round(op) => self.emit(arm64::simd2(op, 0, RESULT, TABLE)),
-                        Unary::Reciprocal => {
-                            self.emit(arm64::one_single_lanes(RESULT));
-                            self.emit(arm64::simd3(simd::FDIV, 0, RESULT, RESULT, TABLE));
-                        }
-                        Unary::ReciprocalSquareRoot => {
-                            self.emit(arm64::simd2(simd::FSQRT, 0, TABLE, TABLE));
-                            self.emit(arm64::one_single_lanes(RESULT));
-                            self.emit(arm64::simd3(simd::FDIV, 0, RESULT, RESULT, TABLE));
-                        }
+                        Unary::Reciprocal => self.reciprocal(),
+                        Unary::ReciprocalSquareRoot => self.reciprocal_sqrt_estimate(),
                     }
                     self.flush(RESULT);
                 }
@@ -1075,7 +1057,7 @@ impl Emitter<'_> {
                 let left = mnemonic.starts_with("lvl");
                 self.vector_shifted_load(handler, left, d, word, pc, index);
             }
-            _ => match access(mnemonic) {
+            _ => match memory::access(mnemonic) {
                 Some((store, bytes, wide_field)) => {
                     let register = if wide_field {
                         vd128(word) as usize
@@ -1343,255 +1325,5 @@ impl Emitter<'_> {
         self.asm
             .load_constant(true, host::CONSTANT, bytes.as_ptr() as u64);
         self.emit(arm64::ldr_q(v, host::CONSTANT, 0));
-    }
-
-    /// lvlx / lvrx: the aligned 16 bytes holding the address, shifted by its offset sh
-    /// (`interpreter::vector::load_store`). With host lane i = guest element 15 - i of the
-    /// loaded block, result lane i is block lane i - sh (lvlx) or i + 16 - sh (lvrx); TBL
-    /// gives 0 for indices past 15 (the zero fill).
-    fn vector_shifted_load(
-        &mut self,
-        handler: u64,
-        left: bool,
-        register: usize,
-        word: u32,
-        pc: u32,
-        index: usize,
-    ) {
-        use host::*;
-        if !self.fast {
-            self.emit_fallback(Some(handler), word, pc, index);
-            return;
-        }
-        self.effective_address(super::Form::Indexed, word);
-        self.emit(arm64::ubfx(false, VALUE, ADDRESS, 0, 4));
-        self.emit(arm64::clear_low_bits(ADDRESS, ADDRESS, 4));
-        let entry = self.slow_entry();
-        let base = if self.fastmem {
-            self.emit(arm64::mov(B, ADDRESS));
-            self.fault_sites.push((self.asm.code.len(), entry.label));
-            SPARE
-        } else {
-            self.translate_page_table([A, B, C, D], false, 1, entry.label);
-            PHYSICAL
-        };
-        self.emit(arm64::ldr_q_reg(TABLE, base, B));
-        self.reverse_vector(TABLE);
-        if left {
-            // i - sh
-            self.emit(arm64::dup_general(0, SECOND, VALUE));
-            self.load_constant_vector(THIRD, &ASCENDING);
-            self.emit(arm64::simd3(simd::SUB, 0, THIRD, THIRD, SECOND));
-        } else {
-            // i + 16 - sh
-            self.asm.load_constant(false, A, 16);
-            self.emit(arm64::sub_reg(false, A, A, VALUE));
-            self.emit(arm64::dup_general(0, SECOND, A));
-            self.load_constant_vector(THIRD, &ASCENDING);
-            self.emit(arm64::simd3(simd::ADD, 0, THIRD, THIRD, SECOND));
-        }
-        self.emit(arm64::tbl1(RESULT, TABLE, THIRD));
-        let join = self.bind_join();
-        let vd = self.dst_vr(register, RESULT);
-        self.move_simd(vd, RESULT);
-        self.commit_vr(vd, register);
-        self.push_handler_slow(
-            entry,
-            join,
-            handler,
-            word,
-            pc,
-            index,
-            0..0,
-            Some(vr(register)),
-        );
-    }
-
-    /// stvlx / stvrx: the register's bytes from the start (stvlx: to the address's block
-    /// end) or its end (stvrx: the block's bytes before the address), merged into the aligned
-    /// block by a byte mask. With host lane i = guest element 15 - i: block lane i takes
-    /// register lane i + sh (stvlx, where i < 16 - sh) or i + sh - 16 (stvrx, where
-    /// i >= 16 - sh).
-    fn vector_shifted_store(
-        &mut self,
-        handler: u64,
-        left: bool,
-        register: usize,
-        word: u32,
-        pc: u32,
-        index: usize,
-    ) {
-        use host::*;
-        // 16-byte vector stores are bulk data writes, never lock releases; a later
-        // 32/64-bit store still orders them.
-        if !self.fast {
-            self.emit_fallback(Some(handler), word, pc, index);
-            return;
-        }
-        self.effective_address(super::Form::Indexed, word);
-        let vsrc = self.src_vr(register, TABLE);
-        self.emit(arm64::ubfx(false, VALUE, ADDRESS, 0, 4));
-        self.emit(arm64::clear_low_bits(ADDRESS, ADDRESS, 4));
-        let entry = self.slow_entry();
-        let base = if self.fastmem {
-            self.emit(arm64::mov(B, ADDRESS));
-            SPARE
-        } else {
-            self.translate_page_table([A, B, C, D], true, 1, entry.label);
-            PHYSICAL
-        };
-        self.load_constant_vector(THIRD, &ASCENDING);
-        // TBL indices: lane + sh (- 16 for stvrx)
-        self.emit(arm64::dup_general(0, SECOND, VALUE));
-        self.emit(arm64::simd3(simd::ADD, 0, SECOND, THIRD, SECOND));
-        if !left {
-            self.emit(arm64::movi(0, TEMP, 16));
-            self.emit(arm64::simd3(simd::SUB, 0, SECOND, SECOND, TEMP));
-        }
-        self.emit(arm64::tbl1(RESULT, vsrc, SECOND));
-        // Only the bytes the instruction covers are stored: [sh, 16) of the block for stvlx,
-        // [0, sh) for stvrx (none when sh = 0), as the interpreter. Loading the whole block,
-        // merging and storing it back undid other threads' stores to the rest of the block
-        // between the load and the store (Fable II's heap: string bytes over map nodes and
-        // free lists, only with guest threads on several cores)
-        self.reverse_vector(RESULT);
-        self.emit(arm64::str_q(RESULT, CONTEXT, super::CONTEXT_SCRATCH));
-        // C: the first covered byte in the scratch, D: in guest memory, VALUE: their count
-        self.emit(arm64::add_imm(true, C, CONTEXT, super::CONTEXT_SCRATCH));
-        self.emit(arm64::add_reg(true, D, base, B, 0));
-        if left {
-            self.emit(arm64::add_reg(true, C, C, VALUE, 0));
-            self.emit(arm64::add_reg(true, D, D, VALUE, 0));
-            self.asm.load_constant(false, A, 16);
-            self.emit(arm64::sub_reg(false, VALUE, A, VALUE));
-        }
-        // By the count's bits: 16, 8, 4, 2, 1 bytes (16 only when the block is whole)
-        for (bit, bytes) in [(4u32, 16u32), (3, 8), (2, 4), (1, 2), (0, 1)] {
-            let skip = self.begin_conditional();
-            self.emit(arm64::ubfx(false, A, VALUE, bit, 1));
-            self.asm.compare_zero_to(A, false, false, skip);
-            if bytes == 16 {
-                self.emit(arm64::ldr_q_reg(TEMP, C, ZERO));
-                if self.fastmem {
-                    self.fault_sites.push((self.asm.code.len(), entry.label));
-                }
-                self.emit(arm64::str_q_reg(TEMP, D, ZERO));
-            } else {
-                self.emit(arm64::load_store_register(bytes, true, E, C, ZERO, false));
-                if self.fastmem {
-                    self.fault_sites.push((self.asm.code.len(), entry.label));
-                }
-                self.emit(arm64::load_store_register(bytes, false, E, D, ZERO, false));
-            }
-            if bit != 0 {
-                self.emit(arm64::add_imm(true, C, C, bytes));
-                self.emit(arm64::add_imm(true, D, D, bytes));
-            }
-            self.end_conditional(skip);
-        }
-        let join = self.bind_join();
-        self.push_handler_slow(entry, join, handler, word, pc, index, 0..0, None);
-    }
-
-    /// lvx/stvx (aligned 16 bytes) and stvebx/stvehx/stvewx (the element at the address).
-    #[allow(clippy::too_many_arguments)]
-    fn vector_access(
-        &mut self,
-        handler: u64,
-        store: bool,
-        bytes: u32,
-        register: usize,
-        word: u32,
-        pc: u32,
-        index: usize,
-    ) {
-        use host::*;
-        // Vector element/unaligned stores are bulk data writes, never lock releases.
-        if !self.fast {
-            self.emit_fallback(Some(handler), word, pc, index);
-            return;
-        }
-        // Effective address (32 bits) aligned to the access: it never crosses a page. A byte
-        // needs no alignment, and AND with no bits cleared has no encoding: a 32-bit move
-        let align = |d: Reg, n: Reg| match bytes.trailing_zeros() {
-            0 => arm64::logic_reg(false, arm64::Logic::Orr, false, d, arm64::ZR, n),
-            bits => arm64::clear_low_bits(d, n, bits),
-        };
-        if ra(word) == 0 {
-            let b = self.src(rb(word), B);
-            self.emit(align(ADDRESS, b));
-        } else {
-            self.effective_address(super::Form::Indexed, word);
-            self.emit(align(ADDRESS, ADDRESS));
-        }
-        let store_vr_src = store.then(|| self.src_vr(register, RESULT));
-        let load_vr_dst = (!store).then(|| self.dst_vr(register, RESULT));
-        let entry = self.slow_entry();
-        // Registers either way changes; what else is known survives (the slow path reloads it)
-        let target_vr = load_vr_dst.unwrap_or(RESULT);
-        let changed = [
-            (false, T0),
-            (false, T1),
-            (false, T2),
-            (false, T3),
-            (false, E),
-            (false, VALUE),
-            (true, RESULT),
-            (true, target_vr),
-        ];
-        let known = self
-            .asm
-            .save_except(&mut self.snapshots.known, &changed, |k| {
-                store || !k.covers(vr(register), VECTOR_BYTES)
-            });
-        let (base, offset_reg) = if self.fastmem {
-            (SPARE, ADDRESS)
-        } else {
-            self.translate_page_table([T0, T1, T2, T3], store, 1, entry.label);
-            (PHYSICAL, T1)
-        };
-        if let Some(vsrc) = store_vr_src {
-            self.reverse_vector_into(RESULT, vsrc);
-            if bytes == VECTOR_BYTES {
-                if self.fastmem {
-                    self.fault_sites.push((self.asm.code.len(), entry.label));
-                }
-                self.emit(arm64::str_q_reg(RESULT, base, offset_reg));
-            } else {
-                // The element's bytes in guest order, through the context's scratch. E, not
-                // T2: with fastmem T0 and T2 hold cached guest GPRs (`FASTMEM_CACHE_REGISTERS`)
-                self.emit(arm64::str_q(RESULT, CONTEXT, super::CONTEXT_SCRATCH));
-                self.emit(arm64::ubfx(false, E, ADDRESS, 0, 4));
-                self.emit(arm64::add_imm(true, T3, CONTEXT, super::CONTEXT_SCRATCH));
-                self.emit(arm64::load_store_register(bytes, true, VALUE, T3, E, false));
-                if self.fastmem {
-                    self.fault_sites.push((self.asm.code.len(), entry.label));
-                }
-                self.emit(arm64::load_store_register(
-                    bytes, false, VALUE, base, offset_reg, false,
-                ));
-            }
-        } else {
-            if self.fastmem {
-                self.fault_sites.push((self.asm.code.len(), entry.label));
-            }
-            self.emit(arm64::ldr_q_reg(target_vr, base, offset_reg));
-            self.reverse_vector(target_vr);
-        }
-        let join = self.bind_join();
-        self.asm.restore_saved(&self.snapshots.known[known.clone()]);
-        if let Some(vd) = load_vr_dst {
-            self.commit_vr(vd, register);
-        }
-        self.push_handler_slow(
-            entry,
-            join,
-            handler,
-            word,
-            pc,
-            index,
-            known,
-            (load_vr_dst == Some(RESULT)).then(|| vr(register)),
-        );
     }
 }

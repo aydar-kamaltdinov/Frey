@@ -151,6 +151,18 @@ pub(crate) enum PipelineRef {
     Pending(Arc<Pending>),
 }
 
+impl PipelineRef {
+    /// Promote a completed job in place. The caller decides whether to retry failures.
+    pub(crate) fn poll(&mut self) -> Result<Self, String> {
+        if let Self::Pending(job) = self {
+            if let Some(result) = job.try_get() {
+                *self = Self::Ready(result?);
+            }
+        }
+        Ok(self.clone())
+    }
+}
+
 /// What making a pipeline cost, for the report
 #[derive(Default, Clone)]
 pub(crate) struct Statistics {
@@ -436,6 +448,23 @@ impl Drop for PipelinePool {
 mod tests {
     use super::*;
     use ash::vk::Handle;
+
+    #[test]
+    fn polling_promotes_only_successful_jobs() {
+        let job = Arc::new(Pending::default());
+        let mut cached = PipelineRef::Pending(job.clone());
+        assert!(matches!(cached.poll(), Ok(PipelineRef::Pending(p)) if Arc::ptr_eq(&p, &job)));
+        let handle = vk::Pipeline::from_raw(1);
+        job.set(Ok(handle));
+        assert!(matches!(cached.poll(), Ok(PipelineRef::Ready(p)) if p == handle));
+        assert!(matches!(cached, PipelineRef::Ready(p) if p == handle));
+
+        let failed = Arc::new(Pending::default());
+        failed.set(Err("failed".into()));
+        let mut cached = PipelineRef::Pending(failed);
+        assert!(matches!(cached.poll(), Err(reason) if reason == "failed"));
+        assert!(matches!(cached, PipelineRef::Pending(_)));
+    }
 
     fn unstarted_pool() -> PipelinePool {
         PipelinePool {

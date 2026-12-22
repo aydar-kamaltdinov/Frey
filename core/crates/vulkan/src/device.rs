@@ -199,7 +199,7 @@ fn can_index_vertex_buffers(
     features.shader_storage_buffer_array_dynamic_indexing != 0
         && limits.max_per_stage_descriptor_storage_buffers >= STORAGE
         && limits.max_descriptor_set_storage_buffers >= STORAGE
-        && limits.max_per_stage_resources >= STORAGE + 2 + crate::shader::TEXTURE_BINDINGS
+        && limits.max_per_stage_resources >= STORAGE + 2 + crate::shader::PIXEL_TEXTURES
 }
 
 impl Device {

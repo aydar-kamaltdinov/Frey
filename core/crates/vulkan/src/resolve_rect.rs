@@ -139,7 +139,7 @@ pub(crate) fn rectangles(bus: &mut dyn GpuBus, draw: &Draw<'_>) -> Result<Vec<[i
 
 /// The depth every pixel of the rectangles of `rectangles` gets: the one z its vertices carry,
 /// when the shader exports the whole fetched position unchanged and w is one. The caller
-/// already requires disabled clipping. Apply the same Z offset as folded_transform before
+/// already requires disabled clipping. Apply the same Z offset as DrawViewport before
 /// clamping, so a constant-depth clear can be shared across MSAA layouts.
 pub(crate) fn rectangles_depth(bus: &mut dyn GpuBus, draw: &Draw<'_>) -> Result<f32, String> {
     let fetch = rectangle_fetch(draw, XYZW)?;
@@ -149,11 +149,11 @@ pub(crate) fn rectangles_depth(bus: &mut dyn GpuBus, draw: &Draw<'_>) -> Result<
         return Err("rectangles: viewport-transformed positions are unsupported".into());
     }
     let offset = f32::from_bits(r.get(reg::PA_CL_VPORT_XSCALE + 5));
-    let swizzle = fetch.dest_swizzle();
-    if (swizzle >> 9) & 7 != SWIZZLE_ONE {
+    let [_, _, z, w] = fetch.dest_channels();
+    if w != SWIZZLE_ONE {
         return Err("rectangles: w is not one".into());
     }
-    let depth = match (swizzle >> 6) & 7 {
+    let depth = match z {
         SWIZZLE_ZERO => 0.0,
         SWIZZLE_ONE => 1.0,
         SWIZZLE_Z if fetch.vertex_format() == FLOAT3 && fetch.vertex_stride() >= 3 => {
@@ -244,15 +244,13 @@ fn rectangle_fetch(draw: &Draw<'_>, mask: u32) -> Result<Fetch, String> {
         }
     }
     let fetch = found.ok_or("rectangles: no vertex fetch into the position register")?;
-    let swizzle = fetch.dest_swizzle();
     if !matches!(fetch.vertex_format(), FLOAT2 | FLOAT3)
         || fetch.source_register() != 0
         || fetch.vertex_source_swizzle() != 0
         || fetch.vertex_exponent_adjust() != 0
         || fetch.vertex_stride() < 2
         || fetch.predicate_select()
-        || swizzle & 7 != 0
-        || (swizzle >> 3) & 7 != 1
+        || !matches!(fetch.dest_channels(), [0, 1, ..])
     {
         return Err("rectangles: position fetch is not a plain float2/float3".into());
     }
@@ -280,7 +278,7 @@ fn straight_line_shader(words: &[u32]) -> Result<Vec<(bool, Slot)>, String> {
                         .ok_or("rectangles: truncated vertex shader")?;
                     for (i, &instruction) in body.iter().enumerate() {
                         instructions.push((
-                            clause.exec_sequence() & (1 << (2 * i)) != 0,
+                            clause.exec_flags().is_fetch(i as u32),
                             Slot::from_words(instruction),
                         ));
                     }
@@ -303,7 +301,6 @@ fn pass_through_fetch(words: &[u32]) -> Result<Fetch, String> {
     }
     let fetch = Fetch(instructions[0].1);
     let alu = Alu(instructions[1].1);
-    let swizzle = fetch.dest_swizzle();
     if fetch.opcode() != 0
         || fetch.vertex_format() != FLOAT2
         || fetch.source_register() != 0
@@ -312,9 +309,7 @@ fn pass_through_fetch(words: &[u32]) -> Result<Fetch, String> {
         || fetch.vertex_stride() < 2
         || fetch.predicate_select()
         || fetch.0.bit(62)
-        || swizzle & 7 != 0
-        || (swizzle >> 3) & 7 != 1
-        || (swizzle >> 9) & 7 != 5
+        || !matches!(fetch.dest_channels(), [0, 1, _, SWIZZLE_ONE])
         || !alu.export()
         || alu.vector_dest() != EXPORT_POSITION
         || alu.vector_write_mask() != 15
@@ -322,7 +317,7 @@ fn pass_through_fetch(words: &[u32]) -> Result<Fetch, String> {
         || alu.vector_opcode() != VECTOR_MAX
         || alu.vector_clamp()
         || alu.vector_dest_relative()
-        || alu.predicate_select() > 1
+        || alu.predicate().is_some()
         || !matches!(alu.scalar_opcode(), RETAIN_PREVIOUS | SCALAR_NONE)
     {
         return Err("resolve rectangle: vertex shader is not a float2 pass-through".into());

@@ -6,6 +6,7 @@
 use super::*;
 use crate::frame_costs::now_nanos;
 use crate::texture_decode::{Output, TextureDecoder};
+use std::borrow::Cow;
 
 enum TypedSource<'a> {
     Texels(&'a [u8]),
@@ -143,9 +144,57 @@ fn swizzle_rgba8(texels: &mut [u8], swizzle: u32) {
     }
 }
 
+/// The texels of a 32:32:32 float texture (swapped little-endian `source`, `size` = width,
+/// height, pitch in texels) as four floats each, W 1
+fn three_float_texels(
+    source: &[u8],
+    (width, height, pitch): (u32, u32, u32),
+    tiled: bool,
+) -> Vec<u8> {
+    let texel = THREE_FLOAT_BYTES as usize;
+    let mut texels = Vec::with_capacity((width * height * 16) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let index = if tiled {
+                tiling::tiled_offset(x, y, pitch, THREE_FLOAT_BYTES)
+            } else {
+                y * pitch + x
+            } as usize;
+            texels.extend_from_slice(&source[index * texel..(index + 1) * texel]);
+            texels.extend_from_slice(&1.0f32.to_le_bytes());
+        }
+    }
+    texels
+}
+
+/// A single endian-corrected face, ready for Vulkan. RGB needs a fourth
+/// component and D24FS8 needs depth conversion even when the rows are tight.
+fn typed_face_texels(
+    source: &[u8],
+    (width, height, pitch): (u32, u32, u32),
+    tiled: bool,
+    unit: u32,
+    format: u32,
+) -> Cow<'_, [u8]> {
+    if format == FORMAT_32_32_32_FLOAT {
+        return Cow::Owned(three_float_texels(source, (width, height, pitch), tiled));
+    }
+    if !tiled && width == pitch && format != FORMAT_24_8_FLOAT {
+        let bytes = width as usize * height as usize * unit as usize;
+        return Cow::Borrowed(&source[..bytes]);
+    }
+    let mut texels = gather_linear_texels(source, width, height, pitch, tiled, unit);
+    if format == FORMAT_24_8_FLOAT {
+        for word in texels.as_chunks_mut::<4>().0 {
+            *word = crate::depth_color::clear_depth(u32::from_le_bytes(*word), true).to_le_bytes();
+        }
+    }
+    Cow::Owned(texels)
+}
+
 /// Texels of `texel_bytes` in order, skipping the pitch's padding. Tiled texels are read at
 /// their tiled address.
-pub(super) fn gather_linear_texels(
+fn gather_linear_texels(
     source: &[u8],
     width: u32,
     height: u32,
@@ -1800,20 +1849,24 @@ impl VulkanRenderer {
             .filter(|&(unit, _, _)| faces == 1 || unit == 2)
         {
             frey_gpu::compressed::swap_endian(&mut source, fetch.endian);
-            let size = (width, height, pitch);
-            let tiled = fetch.tiled;
-            let texels = match fetch.format {
-                FORMAT_32_32_32_FLOAT => three_float_texels(&source, size, tiled),
-                FORMAT_24_8_FLOAT | FORMAT_32_FLOAT => {
-                    float_word_texels(&source, size, tiled, fetch.format == FORMAT_24_8_FLOAT)
+            let face_texels = |face| {
+                typed_face_texels(
+                    face,
+                    (width, height, pitch),
+                    fetch.tiled,
+                    unit,
+                    fetch.format,
+                )
+            };
+            let texels = if layout.cube {
+                // Vulkan packs the six faces together without the guest stride padding.
+                let mut packed = Vec::with_capacity((width * height * unit * faces) as usize);
+                for face in source.chunks(layout.face_stride as usize) {
+                    packed.extend_from_slice(&face_texels(face));
                 }
-                // A cube face starts at its padded guest stride. Vulkan takes the six
-                // faces tightly packed. Keep the 16-bit texels out of the RGBA8 decoder.
-                _ if layout.cube => source
-                    .chunks(layout.face_stride as usize)
-                    .flat_map(|face| gather_linear_texels(face, width, height, pitch, tiled, unit))
-                    .collect(),
-                _ => gather_linear_texels(&source, width, height, pitch, tiled, unit),
+                Cow::Owned(packed)
+            } else {
+                face_texels(&source)
             };
             self.frame_costs.uploads.prepare += now_nanos() - prepare;
             self.upload_typed_texture(&guest, TypedSource::Texels(&texels), format, 1, replicate)
@@ -2447,6 +2500,44 @@ mod tests {
         let mut texels = [1, 2, 3, 4, 9, 9];
         swizzle_rgba8(&mut texels, 2 | 1 << 3 | 0 << 6 | 3 << 9);
         assert_eq!(texels, [3, 2, 1, 4, 9, 9]);
+    }
+
+    #[test]
+    fn tight_float_rows_borrow_only_the_visible_texels() {
+        let source = [7; 80];
+        let texels = super::typed_face_texels(
+            &source,
+            (2, 2, 2),
+            false,
+            16,
+            super::FORMAT_32_32_32_32_FLOAT,
+        );
+        assert_eq!(texels.as_ptr(), source.as_ptr());
+        assert_eq!(&*texels, &source[..64]);
+    }
+
+    #[test]
+    fn tight_rgb_rows_still_need_a_fourth_component() {
+        let rgb =
+            super::typed_face_texels(&[0; 12], (1, 1, 1), false, 12, super::FORMAT_32_32_32_FLOAT);
+        assert_eq!(&rgb[12..], &1.0f32.to_le_bytes());
+    }
+
+    #[test]
+    fn a_24_8_float_texture_is_sampled_as_its_float_depth() {
+        // E4M20 0.5 with stencil A5, then 0.25 with stencil 5A and optional padding.
+        let words = [0xE000_00A5u32, 0xD000_005A, 0xFFFF_FFFF];
+        let source: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        for pitch in [2, 3] {
+            let face = |format| super::typed_face_texels(&source, (2, 1, pitch), false, 4, format);
+            let texels = face(super::FORMAT_24_8_FLOAT);
+            let depths: Vec<f32> = texels
+                .chunks_exact(4)
+                .map(|t| f32::from_le_bytes(t.try_into().unwrap()))
+                .collect();
+            assert_eq!(depths, [0.5, 0.25]);
+            assert_eq!(&*face(super::FORMAT_32_FLOAT), &source[..8]);
+        }
     }
 
     #[test]

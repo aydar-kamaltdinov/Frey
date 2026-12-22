@@ -618,9 +618,12 @@ fn compiler_loop<M: Memory + Send + 'static>(
                 })
             },
             helpers,
-            fast,
-            fastmem,
-            count_yield_hints,
+            translate::Options {
+                fast,
+                fastmem,
+                count_yield_hints,
+                record_starts: map.is_some(),
+            },
             &linked,
             |address| matches!(arena.load_slot(address), SLOT_QUEUED | 4..),
         );
@@ -640,7 +643,7 @@ fn compiler_loop<M: Memory + Send + 'static>(
             }
             continue;
         }
-        let Some(translation) = attempt else {
+        let Some(mut translation) = attempt else {
             // An instruction fetch fault is transient: mapping a new page need not
             // change the epoch. Only a readable but unsupported entry is memoized.
             let slot = if entry_fault {
@@ -686,8 +689,8 @@ fn compiler_loop<M: Memory + Send + 'static>(
 
         // SAFETY: compiler thread is the sole writer to `arena.code`.
         let code = unsafe { &mut *arena.code.get() };
-        let placed = place_split(&translation, hot_base, cold_base);
         let bytes = translation.code.len() * arm64::INSTRUCTION_BYTES;
+        let placed = place_split(&mut translation, hot_base, cold_base);
         code.install((hot_base, cold_base), &placed.hot, &placed.cold);
         let entry = hot_base as usize;
 
@@ -1834,7 +1837,7 @@ mod tests {
         let compile_and_place = |ring: &mut ring::Ring, pc: u32| -> (usize, Vec<usize>) {
             let mut reader = mem.clone();
             let linked = |_: u32| -> Option<u64> { None };
-            let translation = translate::translate(
+            let mut translation = translate::translate(
                 pc,
                 |addr| reader.read_u32(addr).ok(),
                 |w| {
@@ -1845,16 +1848,17 @@ mod tests {
                     })
                 },
                 helpers,
-                false,
-                false,
-                true,
+                translate::Options {
+                    count_yield_hints: true,
+                    ..Default::default()
+                },
                 &linked,
                 |_| false,
             )
             .expect("translate block");
             let (hot, cold) = split_bytes(&translation);
             let bases = code().block_addresses(hot, cold).expect("room in part");
-            let placed = place_split(&translation, bases.0, bases.1);
+            let placed = place_split(&mut translation, bases.0, bases.1);
             code().install(bases, &placed.hot, &placed.cold);
             let entry = bases.0 as usize;
             let site_addrs: Vec<usize> = translation

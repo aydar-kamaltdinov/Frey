@@ -8,7 +8,7 @@ use super::*;
 pub(super) fn texture_layout(fetch: &FetchConstant, address: u32) -> Layout {
     Layout {
         base: address,
-        pitch: fetch.width.next_multiple_of(tiling::TILE),
+        pitch: fetch.pitch.max(fetch.width).next_multiple_of(tiling::TILE),
         height: fetch.height,
         texel_bytes: resolve_texel_bytes(fetch.format),
     }
@@ -553,6 +553,7 @@ impl VulkanRenderer {
                         ..r.memory
                     };
                     read.place_tiles(&written, r.extent[0])
+                        .filter(|&(x, _)| x < fetch.width)
                         .map(|(x, y)| (base, [x, y]))
                 })
                 .collect();
@@ -756,6 +757,9 @@ impl VulkanRenderer {
             // What the cell's resolve marked stale in the whole (`mark_written`) is there now
             let cell_rows = cell.memory.rows(0, cell.extent[1]);
             if let Some(whole) = self.resolved.get_mut(&address) {
+                for span in cell.pending_readback.iter() {
+                    whole.pending_readback.add(span);
+                }
                 if let Some(stale) =
                     stale_after(&cell.memory, cell_rows, cell.write_end, &whole.memory)
                 {
@@ -767,11 +771,6 @@ impl VulkanRenderer {
             self.discard_image(cell.image);
         }
         self.note_resolve_memory(bus, address, memory.write_end());
-        if let Some(whole) = self.resolved.get(&address) {
-            if whole.writeback.is_some() && whole.watched_bytes > 0 {
-                bus.protect_gpu_read(address, whole.watched_bytes);
-            }
-        }
         self.last_binding = None;
         self.last_textures = None;
         Ok(())

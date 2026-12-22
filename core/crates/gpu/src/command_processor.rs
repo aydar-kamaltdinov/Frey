@@ -389,7 +389,7 @@ impl CommandProcessor {
             return false;
         };
         !self.indirect_stack.is_empty()
-            || bus.registers().get(CP_RB_WPTR) % ring.size_dwords.max(1) != self.read_pointer
+            || bus.registers().ring_write_pointer() % ring.size_dwords.max(1) != self.read_pointer
     }
 
     /// The renderer still owes results the title may poll for (`Renderer::results_pending`)
@@ -462,13 +462,13 @@ impl CommandProcessor {
         let size = ring.size_dwords.max(1);
         let registers = bus.registers();
         let trace_ring = registers.traces_ring_publication();
-        let write_pointer = registers.get(CP_RB_WPTR) % size;
+        let write_pointer = registers.ring_write_pointer() % size;
         let advanced = (write_pointer + size - self.statistics.last_write_pointer % size) % size;
         self.statistics.ring_written += advanced as u64;
         self.statistics.last_write_pointer = write_pointer;
         loop {
             self.service_gpu_read_requests(bus);
-            let raw_tail = bus.registers().get(CP_RB_WPTR);
+            let raw_tail = bus.registers().ring_write_pointer();
             let write_pointer = raw_tail % size;
             if self.read_pointer == write_pointer {
                 self.publish_read_pointer(bus);

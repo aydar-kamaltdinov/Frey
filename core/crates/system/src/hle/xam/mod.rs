@@ -27,6 +27,8 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
         notify::xam_notify_create_listener,
     ),
     ("XNotifyGetNext", notify::x_notify_get_next),
+    ("XNotifyPositionUI", notify::configure_notification_ui),
+    ("XNotifyDelayUI", notify::configure_notification_ui),
     ("XMsgStartIORequest", messages::x_msg_start_io_request),
     ("XMsgStartIORequestEx", messages::x_msg_start_io_request_ex),
     ("XMsgCancelIORequest", messages::x_msg_cancel_io_request),
@@ -48,7 +50,6 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
         video::xam_get_active_dash_app_info,
     ),
     ("XamGetLocaleEx", video::xam_get_locale),
-    ("XNotifyPositionUI", notify::x_notify_position_ui),
     (
         "XamUserWriteProfileSettings",
         user::xam_user_write_profile_settings,

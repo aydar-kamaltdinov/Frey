@@ -582,16 +582,12 @@ impl System {
     /// its own held/polling thread expiry, rounded up to at least 1 µs so sub-microsecond
     /// remainders never spin-hammer the kernel lock with `Duration::ZERO`.
     fn idle_wait_for(&self, worker: usize, now: u64) -> Duration {
-        let scheduler = &self.kernel.scheduler;
-        let nearest = [
-            self.next_event_time(),
-            scheduler.earliest_hold_end_for(worker, WORKERS, now),
-            scheduler.earliest_poll_end_for(worker, WORKERS, now),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
-        .unwrap_or(u64::MAX);
+        let nearest = self
+            .next_device_event()
+            .into_iter()
+            .chain(self.kernel.scheduler.idle_deadline(worker, WORKERS, now))
+            .min()
+            .unwrap_or(u64::MAX);
         let micros = nearest
             .saturating_sub(now)
             .div_ceil(TICKS_PER_MICROSECOND)
@@ -937,6 +933,7 @@ fn pick_locked(
         .store(false, Ordering::Relaxed);
     let sliced = system.kernel.scheduler.outranked(index, WORKERS);
     let thread = &mut system.kernel.scheduler.threads[index];
+    thread.dispatched();
     thread.running = true;
     if matches!(thread.status, ThreadStatus::PendingLoad(_)) {
         thread.status = ThreadStatus::Ready;
@@ -1391,11 +1388,21 @@ fn handle_exit(
             }
             _ => None,
         };
-        let check = crate::kernel::scheduler::WakeCheck::GuestCall {
-            thread,
-            site: call_site,
-            caller,
-            event,
+        use crate::kernel::scheduler::WakeCheck;
+        // Only a handoff yields. Recursive and uncontended releases return normally.
+        let check = if matches!((import, &after), (Some("RtlLeaveCriticalSection"), AfterExit::End)) {
+            WakeCheck::SectionReleased {
+                thread,
+                caller,
+                section: first_argument,
+            }
+        } else {
+            WakeCheck::GuestCall {
+                thread,
+                site: call_site,
+                caller,
+                event,
+            }
         };
         match system.settle_waits_after(now, Some(index), check) {
             Ok(ready) => run.wake.notify_workers(ready, worker),

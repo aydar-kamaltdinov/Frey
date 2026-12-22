@@ -29,13 +29,10 @@ use frey_gpu::fast_hash::{FastMap as HashMap, FastSet};
 
 use crate::pipeline_pool::{Pending, PipelinePool, PoolStats, Waiters};
 use crate::renderer::{color_attachments, PipelineKey, DEPTH_FORMAT};
-use crate::shader_module::LazyShaderModule;
+use crate::shader_module::{LazyShaderModule, VertexCode};
 
-/// A fast-built non-shader part (vertex input or fragment output)
+/// One library build per distinct set of inputs, shared across workers.
 type Part = Arc<OnceLock<Result<vk::Pipeline, vk::Result>>>;
-
-/// A compiled vertex library part shared by identical translated SPIR-V binaries
-type SharedVertexPipeline = Arc<OnceLock<Result<vk::Pipeline, String>>>;
 
 enum ShaderPartState {
     Pending(Waiters),
@@ -158,9 +155,8 @@ pub(crate) struct Libraries {
     vertex_inputs: Mutex<HashMap<i32, Part>>,
     /// By vertex shader key and depth clamping
     vertex_shaders: Mutex<HashMap<(u64, bool), Arc<ShaderPart>>>,
-    /// Deduplicated compiled pre-rasterization pipelines by `(spirv_hash, clamp, tessellated)`
-    /// with full SPIR-V word equality check so guest stream differences compile only once
-    vertex_spirv_parts: Mutex<HashMap<(u64, bool, bool), Vec<(Arc<[u32]>, SharedVertexPipeline)>>>,
+    /// Identical vertex code can be shared across different guest shaders.
+    vertex_spirv_parts: Mutex<HashMap<(VertexCode, bool, bool), Part>>,
     /// Hardware tessellation's fixed stages: the pre-rasterization part of a tessellated
     /// patch shader holds them with the title's shader as evaluation stage (`crate::tessellation`)
     patch_stages: Option<crate::tessellation::PatchStages>,
@@ -488,33 +484,16 @@ impl Libraries {
         tessellated: bool,
     ) -> Result<vk::Pipeline, String> {
         let compiled = module.get_or_build()?;
-        let Some(spirv) = &compiled.vertex_spirv else {
-            return self
-                .build_vertex_shader(key, compiled.module, clamp, tessellated)
-                .map_err(|e| e.to_string());
-        };
-        let shared = {
-            let mut map = self
-                .vertex_spirv_parts
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let bucket = map
-                .entry((compiled.spirv_hash, clamp, tessellated))
-                .or_default();
-            if let Some((_, existing)) = bucket.iter().find(|(words, _)| words[..] == spirv[..]) {
-                existing.clone()
-            } else {
-                let fresh = Arc::new(OnceLock::new());
-                bucket.push((spirv.clone(), fresh.clone()));
-                fresh
-            }
-        };
-        shared
-            .get_or_init(|| {
-                self.build_vertex_shader(key, compiled.module, clamp, tessellated)
-                    .map_err(|e| e.to_string())
-            })
-            .clone()
+        let build = || self.build_vertex_shader(key, compiled.module, clamp, tessellated);
+        match &compiled.vertex_spirv {
+            Some(code) => Self::part(
+                &self.vertex_spirv_parts,
+                (code.clone(), clamp, tessellated),
+                build,
+            ),
+            None => build(),
+        }
+        .map_err(|error| error.to_string())
     }
 
     fn vertex_clamp(&self, clip_disabled: bool) -> bool {
@@ -853,11 +832,7 @@ impl Libraries {
     /// Links and their parts, for the report
     pub(crate) fn report(&self) -> String {
         let stats = self.stats.lock().unwrap_or_else(|p| p.into_inner());
-        let unique_vertex = self
-            .vertex_spirv_parts
-            .lock()
-            .map(|m| m.values().map(Vec::len).sum::<usize>())
-            .unwrap_or(0);
+        let unique_vertex = self.vertex_spirv_parts.lock().map(|m| m.len()).unwrap_or(0);
         let vertex_slots = self.vertex_shaders.lock().map(|m| m.len()).unwrap_or(0);
         format!(
             "\n  pipeline libraries: {} links ({:.2} ms each, longest {:.1} ms); shader parts ready at {} links, built or waited for at {} ({:.0} ms); parts: {} vertex shaders, {} pixel shaders, {} outputs, {} vertex inputs",
@@ -1091,8 +1066,18 @@ mod tests {
             clip_disabled: false,
             samples: 1,
         };
+        let interface = crate::shader::translate(
+            &NULL_PIXEL_SHADER,
+            Stage::Pixel,
+            0,
+            0,
+            0,
+            &ControlConstants::default(),
+        )
+        .unwrap();
         let module = LazyShaderModule::ready(
             device,
+            interface,
             CompiledModule::new(vk::ShaderModule::null(), Vec::new(), false),
         );
         let vertex =
@@ -1235,7 +1220,7 @@ mod tests {
         ];
         vs_a[9] &= !(7 << 27);
         let mut vs_b = vs_a;
-        vs_b[9] |= 3 << 20;
+        vs_b[9] |= 1 << 20; // group 1, entry 0 = vertex constant 3
         vs_b[13] |= 1 << 30; // mini fetch inherits stream 3
 
         let deferred = |key, words: &[u32], stage| {
@@ -1266,6 +1251,8 @@ mod tests {
         let mod_b = deferred(102, &vs_b, Stage::Vertex);
         let mod_ps = deferred(201, &NULL_PIXEL_SHADER, Stage::Pixel);
         // None translated on the caller thread yet.
+        assert_eq!(mod_a.interface.vertex_slots, [0]);
+        assert_eq!(mod_b.interface.vertex_slots, [3]);
         assert!(mod_a.spirv_words().is_none());
         assert!(mod_ps.spirv_words().is_none());
 

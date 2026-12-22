@@ -189,12 +189,22 @@ fn a_texture_names_the_cells_resolved_at_whole_tiles_inside_it() {
     // Tile (1, 1) of a texture 4 tiles wide
     let cell = A + 5 * TILE_BYTES;
     add(&mut renderer, cell, 96, [64, 64]);
-    match renderer.texture_parts(&fetch, A) {
-        TextureParts::Cells(mut cells) => {
-            cells.sort();
-            assert_eq!(cells, vec![(rows, [0, 32]), (cell, [32, 32])]);
-        }
-        _ => panic!("not cells"),
+    // A narrower view keeps the same guest stride. The cell starts outside a 32-wide view.
+    let view = |width| FetchConstant {
+        width,
+        pitch: WIDTH,
+        ..fetch
+    };
+    assert!(!matches!(
+        renderer.texture_parts(&view(32), A),
+        TextureParts::Cells(_)
+    ));
+    for texture in [fetch, view(96)] {
+        let TextureParts::Cells(mut cells) = renderer.texture_parts(&texture, A) else {
+            panic!("missing tile for width {}", texture.width);
+        };
+        cells.sort();
+        assert_eq!(cells, vec![(rows, [0, 32]), (cell, [32, 32])]);
     }
     renderer.finish().unwrap();
 }
@@ -404,6 +414,7 @@ fn volatile_vertex_upload_observes_writes_within_the_same_submission() {
         registers: frey_gpu::registers::Registers,
         bytes: [u8; 16],
         version: u32,
+        lend: bool,
     }
     impl GpuBus for VertexBus {
         fn read_physical(&mut self, _: u32) -> u32 {
@@ -419,7 +430,11 @@ fn volatile_vertex_upload_observes_writes_within_the_same_submission() {
         }
         fn physical_bytes(&self, physical: u32, length: usize) -> Option<&[u8]> {
             assert_eq!(physical, ADDRESS);
-            self.bytes.get(..length)
+            self.lend.then(|| &self.bytes[..length])
+        }
+        fn read_bytes(&mut self, physical: u32, out: &mut [u8]) {
+            assert_eq!(physical, ADDRESS);
+            out.copy_from_slice(&self.bytes[..out.len()]);
         }
         fn watch(&mut self, _: u32, _: u32) {
             panic!("volatile uploads compare their bytes instead of watching pages");
@@ -435,6 +450,7 @@ fn volatile_vertex_upload_observes_writes_within_the_same_submission() {
         registers: Default::default(),
         bytes: [0x11; 16],
         version: 0,
+        lend: true,
     };
     let key = vertex_cache::VertexBufferKey { address: ADDRESS, endian: 2 };
     let history = renderer.vertex_rewrites.entry(key).or_default();
@@ -452,9 +468,15 @@ fn volatile_vertex_upload_observes_writes_within_the_same_submission() {
     };
     let before = upload(&mut bus);
     assert_eq!(upload(&mut bus), before);
-    bus.write_physical(ADDRESS, 0x2222_2222);
+    // A paged bus supplies the same bytes through read_bytes. Exercise both
+    // reuse and invalidation on this path with an endian-sensitive value.
+    bus.lend = false;
+    assert_eq!(upload(&mut bus), before);
+    bus.write_physical(ADDRESS, 0x1234_5678);
     let after = upload(&mut bus);
     assert_ne!(after, before);
+    assert_eq!(upload(&mut bus), after);
+    bus.lend = true;
     assert_eq!(upload(&mut bus), after);
     assert_eq!(renderer.submissions, submission);
     let mapped = renderer.slot.upload.mapped().expect("mapped upload buffer");
@@ -464,7 +486,7 @@ fn volatile_vertex_upload_observes_writes_within_the_same_submission() {
             mapped.cast::<u32>().add(before as usize).read(),
             0x1111_1111
         );
-        assert_eq!(mapped.cast::<u32>().add(after as usize).read(), 0x2222_2222);
+        assert_eq!(mapped.cast::<u32>().add(after as usize).read(), 0x1234_5678);
     }
 }
 
@@ -1575,4 +1597,52 @@ fn copies_after_a_refused_one(polled: bool) -> u64 {
 fn a_texture_whose_copy_was_refused_is_copied_by_the_second_try() {
     assert_eq!(copies_after_a_refused_one(false), 2, "watched");
     assert_eq!(copies_after_a_refused_one(true), 2, "polled");
+}
+
+/// A palette can be rebound shorter than the copy already in the vertex cache.
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn short_vertex_binding_never_reads_the_next_allocation() {
+    struct Palette(Bus);
+    impl GpuBus for Palette {
+        fn registers(&mut self) -> &mut frey_gpu::registers::Registers {
+            self.0.registers()
+        }
+        fn read_physical(&mut self, address: u32) -> u32 {
+            let size = self.registers().get(reg::FETCH_CONSTANTS + 1);
+            assert!(address < (size & !3), "read past the current binding");
+            1 + address / 4
+        }
+        fn write_physical(&mut self, _: u32, _: u32) {
+            unreachable!()
+        }
+        fn range_version(&self, _: u32, _: u32) -> Option<u32> {
+            Some(1)
+        }
+    }
+
+    let mut renderer = VulkanRenderer::new().unwrap();
+    let mut bus = Palette(Bus {
+        registers: Default::default(),
+    });
+    let size = reg::FETCH_CONSTANTS + 1;
+    bus.registers().set(size, (4 << 2) | 2);
+    let mut full = || renderer.upload_vertex_words(&mut bus, 0, 4, 0, true).unwrap();
+    full();
+    assert!(full().in_cache);
+
+    bus.registers().set(size, (2 << 2) | 2);
+    let dump = VulkanRenderer::vertex_words(&mut bus, 0, 4, true).unwrap();
+    assert_eq!(dump, [1, 2, 0, 0]);
+    for first in [0, 1, 3] {
+        let slot = renderer.upload_vertex_words(&mut bus, 0, 4, first, true).unwrap();
+        assert!(!slot.in_cache);
+        let start = slot.base.wrapping_add(first) as usize;
+        let mapped = renderer.slot.upload.mapped().unwrap();
+        // SAFETY: the upload just wrote first..4 in the current slot.
+        let words = unsafe {
+            std::slice::from_raw_parts(mapped.cast::<u32>().add(start), 4 - first as usize)
+        };
+        assert_eq!(words, &dump[first as usize..]);
+    }
 }

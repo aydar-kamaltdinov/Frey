@@ -6,10 +6,73 @@
 
 use super::*;
 
+/// Integer registers available to every pass over a block. Without fastmem
+/// x21-x23 hold page tables, and T0/T2 are needed for address translation.
+#[derive(Clone, Copy)]
+pub(super) struct RegisterLayout {
+    condition: Option<Reg>,
+    pub(super) counters_in_registers: bool,
+    pub(super) gp_cache: &'static [Reg],
+}
+
+impl RegisterLayout {
+    /// The frame initializer and generated blocks must agree on x21/x22.
+    pub(super) fn uses_counters(fastmem: bool) -> bool {
+        fastmem && *COUNTER_IN_REGISTER
+    }
+
+    pub(super) fn new(fastmem: bool) -> Self {
+        Self {
+            condition: fastmem.then_some(host::CONDITION),
+            counters_in_registers: Self::uses_counters(fastmem),
+            gp_cache: if fastmem && WIDE_CACHE.with(|on| *on) {
+                &FASTMEM_CACHE_REGISTERS
+            } else {
+                &CACHE_REGISTERS
+            },
+        }
+    }
+
+    /// These operands survive direct links and never occupy a block cache slot.
+    pub(super) fn pinned(&self, guest: usize) -> Option<Reg> {
+        match guest {
+            1 => Some(host::GPR1),
+            31 => Some(host::GPR31),
+            CR_GUEST => self.condition,
+            _ => None,
+        }
+    }
+}
+
 impl Emitter<'_> {
+    /// Handlers can inspect CR and add to the retired count. The two pinned
+    /// GPRs already write through to ThreadState at every commit.
+    pub(super) fn save_for_helper(&mut self) {
+        if let Some(cr) = self.layout.condition {
+            self.emit(cache_store(cr, CR_GUEST));
+        }
+        if self.layout.counters_in_registers {
+            self.emit(arm64::str_x(host::RETIRED, host::STATE, retired()));
+        }
+    }
+
+    /// Restore the chain's registers even on an exceptional return. A handler
+    /// can change guest state and lower the instruction limit.
+    pub(super) fn reload_after_helper(&mut self) {
+        self.emit(cache_load(host::GPR1, 1));
+        self.emit(cache_load(host::GPR31, 31));
+        if let Some(cr) = self.layout.condition {
+            self.emit(cache_load(cr, CR_GUEST));
+        }
+        if self.layout.counters_in_registers {
+            self.emit(arm64::ldr_x(host::RETIRED, host::STATE, retired()));
+            self.emit(arm64::ldr_x(host::LIMIT, host::CONTEXT, CONTEXT_LIMIT));
+        }
+    }
+
     fn pool_for(&self, class: RegClass) -> &'static [Reg] {
         match class {
-            RegClass::Gp => cache_registers(self.fastmem),
+            RegClass::Gp => self.layout.gp_cache,
             RegClass::Fpr => fpr_cache_registers(self.has_vector),
             RegClass::Vr => vr_cache_registers(self.float_mode, self.has_scalar_float),
         }
@@ -47,7 +110,7 @@ impl Emitter<'_> {
     }
 
     pub(super) fn store_gpr(&mut self, s: Reg, register: usize) {
-        if let Some(cached) = cached_gpr(register) {
+        if let Some(cached) = self.layout.pinned(register) {
             // r1 and r31 stay current in the state (chained blocks and helpers rely on it)
             self.emit(arm64::str_x(s, host::STATE, gpr(register)));
             if cached != s {
@@ -96,15 +159,62 @@ impl Emitter<'_> {
         host
     }
 
-    /// A guest GPR as an operand: the host register holding it (r1, r31, a cached one), else
-    /// loaded into `scratch`. The low word of it is the W form of the same register.
+    fn resident_integer(&mut self, register: usize) -> Option<Reg> {
+        self.layout
+            .pinned(register)
+            .or_else(|| self.cached(register, true, false))
+    }
+
+    /// A guest move needs at most one load or MOV. Look up the source before
+    /// allocating the destination so register eviction sees the read.
+    pub(super) fn copy_gpr(&mut self, target: usize, source: usize, record: bool) {
+        if source == target {
+            if record {
+                let value = self.src(source, host::A);
+                self.record(value);
+            }
+            return;
+        }
+        let value = self.resident_integer(source);
+        let d = self
+            .layout
+            .pinned(target)
+            .unwrap_or_else(|| self.dst(target, host::A));
+        match value {
+            Some(s) => self.emit(arm64::mov(d, s)),
+            None => self.emit(arm64::ldr_x(d, host::STATE, gpr(source))),
+        }
+        self.commit_recorded(d, target, record);
+    }
+
+    /// Read a GPR, CR or CTR from its pinned register, the block cache or the state.
     pub(super) fn src(&mut self, register: usize, scratch: Reg) -> Reg {
-        match cached_gpr(register).or_else(|| self.cached(register, true, false)) {
+        match self.resident_integer(register) {
             Some(host) => host,
             None => {
-                self.emit(arm64::ldr_x(scratch, host::STATE, gpr(register)));
+                self.emit(cache_load(scratch, register));
                 scratch
             }
+        }
+    }
+
+    /// CR and CTR writes cannot fault. Preserve the old bits for partial writes.
+    pub(super) fn special_destination(&mut self, guest: usize, scratch: Reg, keep: bool) -> Reg {
+        if let Some(reg) = self.layout.pinned(guest) {
+            return reg;
+        }
+        if self.caching() {
+            return self.cached_for_write(guest, keep);
+        }
+        if keep {
+            self.emit(cache_load(scratch, guest));
+        }
+        scratch
+    }
+
+    pub(super) fn commit_special(&mut self, guest: usize, reg: Reg) {
+        if self.layout.pinned(guest).is_none() && !self.caching() {
+            self.emit(cache_store(reg, guest));
         }
     }
 
@@ -113,7 +223,7 @@ impl Emitter<'_> {
     /// Operands are taken first (`src`), so the least recently used register this may give
     /// back is never one of them.
     pub(super) fn dst(&mut self, register: usize, scratch: Reg) -> Reg {
-        if cached_gpr(register).is_some() || self.in_stub || !CACHE_GPRS.with(|on| *on) {
+        if self.layout.pinned(register).is_some() || !self.caching() {
             return scratch;
         }
         match self.cached(register, false, true) {

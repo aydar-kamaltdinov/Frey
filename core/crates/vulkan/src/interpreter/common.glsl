@@ -47,59 +47,32 @@ layout(push_constant) uniform Push {
     uvec4 program;    // interpreter: (vertex entry, pixel entry, round mode, vertex flags); compute interpreter: (first output vec4, first vertex, vertex entry, -)
 } push;
 
-layout(set = 1, binding = 2) uniform sampler2D t0;
-layout(set = 1, binding = 3) uniform sampler2D t1;
-layout(set = 1, binding = 4) uniform sampler2D t2;
-layout(set = 1, binding = 5) uniform sampler2D t3;
-layout(set = 1, binding = 6) uniform sampler2D t4;
-layout(set = 1, binding = 7) uniform sampler2D t5;
-layout(set = 1, binding = 8) uniform sampler2D t6;
-layout(set = 1, binding = 9) uniform sampler2D t7;
-layout(set = 1, binding = 10) uniform sampler2D t8;
-layout(set = 1, binding = 11) uniform sampler2D t9;
-layout(set = 1, binding = 12) uniform sampler2D t10;
-layout(set = 1, binding = 13) uniform sampler2D t11;
-layout(set = 1, binding = 14) uniform sampler2D t12;
-layout(set = 1, binding = 15) uniform sampler2D t13;
-layout(set = 1, binding = 16) uniform sampler2D t14;
-layout(set = 1, binding = 17) uniform sampler2D t15;
-
+// Keep each descriptor statically indexed. Slot n is binding 2 + n.
 #ifdef PIXEL_STAGE
-// The same bindings as 3D and cube textures (aliases: a draw binds each as its fetch
-// constant's dimension, and the program samples it only through the matching one)
-layout(set = 1, binding = 2) uniform sampler3D v0;
-layout(set = 1, binding = 3) uniform sampler3D v1;
-layout(set = 1, binding = 4) uniform sampler3D v2;
-layout(set = 1, binding = 5) uniform sampler3D v3;
-layout(set = 1, binding = 6) uniform sampler3D v4;
-layout(set = 1, binding = 7) uniform sampler3D v5;
-layout(set = 1, binding = 8) uniform sampler3D v6;
-layout(set = 1, binding = 9) uniform sampler3D v7;
-layout(set = 1, binding = 10) uniform sampler3D v8;
-layout(set = 1, binding = 11) uniform sampler3D v9;
-layout(set = 1, binding = 12) uniform sampler3D v10;
-layout(set = 1, binding = 13) uniform sampler3D v11;
-layout(set = 1, binding = 14) uniform sampler3D v12;
-layout(set = 1, binding = 15) uniform sampler3D v13;
-layout(set = 1, binding = 16) uniform sampler3D v14;
-layout(set = 1, binding = 17) uniform sampler3D v15;
-layout(set = 1, binding = 2) uniform samplerCube c0;
-layout(set = 1, binding = 3) uniform samplerCube c1;
-layout(set = 1, binding = 4) uniform samplerCube c2;
-layout(set = 1, binding = 5) uniform samplerCube c3;
-layout(set = 1, binding = 6) uniform samplerCube c4;
-layout(set = 1, binding = 7) uniform samplerCube c5;
-layout(set = 1, binding = 8) uniform samplerCube c6;
-layout(set = 1, binding = 9) uniform samplerCube c7;
-layout(set = 1, binding = 10) uniform samplerCube c8;
-layout(set = 1, binding = 11) uniform samplerCube c9;
-layout(set = 1, binding = 12) uniform samplerCube c10;
-layout(set = 1, binding = 13) uniform samplerCube c11;
-layout(set = 1, binding = 14) uniform samplerCube c12;
-layout(set = 1, binding = 15) uniform samplerCube c13;
-layout(set = 1, binding = 16) uniform samplerCube c14;
-layout(set = 1, binding = 17) uniform samplerCube c15;
+#define FOR_EACH_TEXTURE(F) \
+    F(0) F(1) F(2) F(3) F(4) F(5) F(6) F(7) \
+    F(8) F(9) F(10) F(11) F(12) F(13) F(14) F(15)
+#else
+#define FOR_EACH_TEXTURE(F) F(16) F(17) F(18) F(19)
 #endif
+
+// All three image types alias the same combined descriptor. Declare its
+// sampler once so Metal has a single sampler argument for the binding.
+#ifdef PIXEL_STAGE
+#define TEXTURE_SLOT(n) \
+    layout(set = 1, binding = 2 + n) uniform sampler s##n; \
+    layout(set = 1, binding = 2 + n) uniform texture2D t##n; \
+    layout(set = 1, binding = 2 + n) uniform texture3D v##n; \
+    layout(set = 1, binding = 2 + n) uniform textureCube c##n;
+#define TEX_2D(n) sampler2D(t##n, s##n)
+#define TEX_3D(n) sampler3D(v##n, s##n)
+#define TEX_CUBE(n) samplerCube(c##n, s##n)
+#else
+#define TEXTURE_SLOT(n) layout(set = 1, binding = 2 + n) uniform sampler2D t##n;
+#define TEX_2D(n) t##n
+#endif
+FOR_EACH_TEXTURE(TEXTURE_SLOT)
+#undef TEXTURE_SLOT
 
 // --- Program entries (`interpreter.rs`) ------------------------------------------------------
 
@@ -223,152 +196,61 @@ vec4 sampleBinding(uint binding, vec2 uv, bool explicitLod, float lod) {
     switch (binding) {
 #ifdef COMPUTE_STAGE
     // No implicit LOD in compute: vertex shaders sample the top level (or the register LOD)
-    case 0u: return textureLod(t0, uv, lod);
-    case 1u: return textureLod(t1, uv, lod);
-    case 2u: return textureLod(t2, uv, lod);
-    case 3u: return textureLod(t3, uv, lod);
-    case 4u: return textureLod(t4, uv, lod);
-    case 5u: return textureLod(t5, uv, lod);
-    case 6u: return textureLod(t6, uv, lod);
-    case 7u: return textureLod(t7, uv, lod);
-    case 8u: return textureLod(t8, uv, lod);
-    case 9u: return textureLod(t9, uv, lod);
-    case 10u: return textureLod(t10, uv, lod);
-    case 11u: return textureLod(t11, uv, lod);
-    case 12u: return textureLod(t12, uv, lod);
-    case 13u: return textureLod(t13, uv, lod);
-    case 14u: return textureLod(t14, uv, lod);
-    case 15u: return textureLod(t15, uv, lod);
+#define FETCH(n) case uint(n): return textureLod(TEX_2D(n), uv, lod);
 #else
-    case 0u: return explicitLod ? textureLod(t0, uv, lod) : texture(t0, uv);
-    case 1u: return explicitLod ? textureLod(t1, uv, lod) : texture(t1, uv);
-    case 2u: return explicitLod ? textureLod(t2, uv, lod) : texture(t2, uv);
-    case 3u: return explicitLod ? textureLod(t3, uv, lod) : texture(t3, uv);
-    case 4u: return explicitLod ? textureLod(t4, uv, lod) : texture(t4, uv);
-    case 5u: return explicitLod ? textureLod(t5, uv, lod) : texture(t5, uv);
-    case 6u: return explicitLod ? textureLod(t6, uv, lod) : texture(t6, uv);
-    case 7u: return explicitLod ? textureLod(t7, uv, lod) : texture(t7, uv);
-    case 8u: return explicitLod ? textureLod(t8, uv, lod) : texture(t8, uv);
-    case 9u: return explicitLod ? textureLod(t9, uv, lod) : texture(t9, uv);
-    case 10u: return explicitLod ? textureLod(t10, uv, lod) : texture(t10, uv);
-    case 11u: return explicitLod ? textureLod(t11, uv, lod) : texture(t11, uv);
-    case 12u: return explicitLod ? textureLod(t12, uv, lod) : texture(t12, uv);
-    case 13u: return explicitLod ? textureLod(t13, uv, lod) : texture(t13, uv);
-    case 14u: return explicitLod ? textureLod(t14, uv, lod) : texture(t14, uv);
-    case 15u: return explicitLod ? textureLod(t15, uv, lod) : texture(t15, uv);
+#define FETCH(n) case uint(n): return \
+    explicitLod ? textureLod(TEX_2D(n), uv, lod) : texture(TEX_2D(n), uv);
 #endif
+        FOR_EACH_TEXTURE(FETCH)
+#undef FETCH
     }
     return vec4(0.0);
 }
 
 ivec2 sizeOf(uint binding) {
     switch (binding) {
-    case 0u: return textureSize(t0, 0);
-    case 1u: return textureSize(t1, 0);
-    case 2u: return textureSize(t2, 0);
-    case 3u: return textureSize(t3, 0);
-    case 4u: return textureSize(t4, 0);
-    case 5u: return textureSize(t5, 0);
-    case 6u: return textureSize(t6, 0);
-    case 7u: return textureSize(t7, 0);
-    case 8u: return textureSize(t8, 0);
-    case 9u: return textureSize(t9, 0);
-    case 10u: return textureSize(t10, 0);
-    case 11u: return textureSize(t11, 0);
-    case 12u: return textureSize(t12, 0);
-    case 13u: return textureSize(t13, 0);
-    case 14u: return textureSize(t14, 0);
-    case 15u: return textureSize(t15, 0);
+#define FETCH(n) case uint(n): return textureSize(TEX_2D(n), 0);
+        FOR_EACH_TEXTURE(FETCH)
+#undef FETCH
     }
     return ivec2(1);
 }
 
-
 #ifdef PIXEL_STAGE
 vec4 sampleVolume(uint binding, vec3 uvw, bool explicitLod, float lod) {
     switch (binding) {
-    case 0u: return explicitLod ? textureLod(v0, uvw, lod) : texture(v0, uvw);
-    case 1u: return explicitLod ? textureLod(v1, uvw, lod) : texture(v1, uvw);
-    case 2u: return explicitLod ? textureLod(v2, uvw, lod) : texture(v2, uvw);
-    case 3u: return explicitLod ? textureLod(v3, uvw, lod) : texture(v3, uvw);
-    case 4u: return explicitLod ? textureLod(v4, uvw, lod) : texture(v4, uvw);
-    case 5u: return explicitLod ? textureLod(v5, uvw, lod) : texture(v5, uvw);
-    case 6u: return explicitLod ? textureLod(v6, uvw, lod) : texture(v6, uvw);
-    case 7u: return explicitLod ? textureLod(v7, uvw, lod) : texture(v7, uvw);
-    case 8u: return explicitLod ? textureLod(v8, uvw, lod) : texture(v8, uvw);
-    case 9u: return explicitLod ? textureLod(v9, uvw, lod) : texture(v9, uvw);
-    case 10u: return explicitLod ? textureLod(v10, uvw, lod) : texture(v10, uvw);
-    case 11u: return explicitLod ? textureLod(v11, uvw, lod) : texture(v11, uvw);
-    case 12u: return explicitLod ? textureLod(v12, uvw, lod) : texture(v12, uvw);
-    case 13u: return explicitLod ? textureLod(v13, uvw, lod) : texture(v13, uvw);
-    case 14u: return explicitLod ? textureLod(v14, uvw, lod) : texture(v14, uvw);
-    case 15u: return explicitLod ? textureLod(v15, uvw, lod) : texture(v15, uvw);
+#define FETCH(n) case uint(n): return \
+    explicitLod ? textureLod(TEX_3D(n), uvw, lod) : texture(TEX_3D(n), uvw);
+        FOR_EACH_TEXTURE(FETCH)
+#undef FETCH
     }
     return vec4(0.0);
 }
 
 vec4 sampleCube(uint binding, vec3 direction, bool explicitLod, float lod) {
     switch (binding) {
-    case 0u: return explicitLod ? textureLod(c0, direction, lod) : texture(c0, direction);
-    case 1u: return explicitLod ? textureLod(c1, direction, lod) : texture(c1, direction);
-    case 2u: return explicitLod ? textureLod(c2, direction, lod) : texture(c2, direction);
-    case 3u: return explicitLod ? textureLod(c3, direction, lod) : texture(c3, direction);
-    case 4u: return explicitLod ? textureLod(c4, direction, lod) : texture(c4, direction);
-    case 5u: return explicitLod ? textureLod(c5, direction, lod) : texture(c5, direction);
-    case 6u: return explicitLod ? textureLod(c6, direction, lod) : texture(c6, direction);
-    case 7u: return explicitLod ? textureLod(c7, direction, lod) : texture(c7, direction);
-    case 8u: return explicitLod ? textureLod(c8, direction, lod) : texture(c8, direction);
-    case 9u: return explicitLod ? textureLod(c9, direction, lod) : texture(c9, direction);
-    case 10u: return explicitLod ? textureLod(c10, direction, lod) : texture(c10, direction);
-    case 11u: return explicitLod ? textureLod(c11, direction, lod) : texture(c11, direction);
-    case 12u: return explicitLod ? textureLod(c12, direction, lod) : texture(c12, direction);
-    case 13u: return explicitLod ? textureLod(c13, direction, lod) : texture(c13, direction);
-    case 14u: return explicitLod ? textureLod(c14, direction, lod) : texture(c14, direction);
-    case 15u: return explicitLod ? textureLod(c15, direction, lod) : texture(c15, direction);
+#define FETCH(n) case uint(n): return \
+    explicitLod ? textureLod(TEX_CUBE(n), direction, lod) : texture(TEX_CUBE(n), direction);
+        FOR_EACH_TEXTURE(FETCH)
+#undef FETCH
     }
     return vec4(0.0);
 }
 
 ivec3 volumeSize(uint binding) {
     switch (binding) {
-    case 0u: return textureSize(v0, 0);
-    case 1u: return textureSize(v1, 0);
-    case 2u: return textureSize(v2, 0);
-    case 3u: return textureSize(v3, 0);
-    case 4u: return textureSize(v4, 0);
-    case 5u: return textureSize(v5, 0);
-    case 6u: return textureSize(v6, 0);
-    case 7u: return textureSize(v7, 0);
-    case 8u: return textureSize(v8, 0);
-    case 9u: return textureSize(v9, 0);
-    case 10u: return textureSize(v10, 0);
-    case 11u: return textureSize(v11, 0);
-    case 12u: return textureSize(v12, 0);
-    case 13u: return textureSize(v13, 0);
-    case 14u: return textureSize(v14, 0);
-    case 15u: return textureSize(v15, 0);
+#define FETCH(n) case uint(n): return textureSize(TEX_3D(n), 0);
+        FOR_EACH_TEXTURE(FETCH)
+#undef FETCH
     }
     return ivec3(1);
 }
 
 ivec2 cubeSize(uint binding) {
     switch (binding) {
-    case 0u: return textureSize(c0, 0);
-    case 1u: return textureSize(c1, 0);
-    case 2u: return textureSize(c2, 0);
-    case 3u: return textureSize(c3, 0);
-    case 4u: return textureSize(c4, 0);
-    case 5u: return textureSize(c5, 0);
-    case 6u: return textureSize(c6, 0);
-    case 7u: return textureSize(c7, 0);
-    case 8u: return textureSize(c8, 0);
-    case 9u: return textureSize(c9, 0);
-    case 10u: return textureSize(c10, 0);
-    case 11u: return textureSize(c11, 0);
-    case 12u: return textureSize(c12, 0);
-    case 13u: return textureSize(c13, 0);
-    case 14u: return textureSize(c14, 0);
-    case 15u: return textureSize(c15, 0);
+#define FETCH(n) case uint(n): return textureSize(TEX_CUBE(n), 0);
+        FOR_EACH_TEXTURE(FETCH)
+#undef FETCH
     }
     return ivec2(1);
 }

@@ -8,27 +8,51 @@ use super::*;
 use host::*;
 
 impl Emitter<'_> {
-    pub(super) fn src_cr(&mut self, scratch: Reg) -> Reg {
-        self.cached(CR_GUEST, true, false).unwrap_or_else(|| {
-            self.emit(arm64::ldr_w(scratch, STATE, cr()));
-            scratch
-        })
+    pub(super) fn compare(&mut self, mnemonic: &str, word: u32) {
+        let wide = word & COMPARE_DOUBLEWORD != 0;
+        let field = crfd(word);
+        let a = self.src(ra(word), A);
+        match mnemonic {
+            "cmpli" if uimm16(word) == 0 => {
+                self.emit(arm64::cmp_imm(wide, a, 0));
+                // Unsigned: only EQ (2) or GT (4). Preserve NZCV for a following bc.
+                self.emit(arm64::cset(C, cond::NE));
+                self.emit(arm64::ldrb(E, STATE, XER_SO));
+                self.emit(arm64::add_imm(false, E, E, 2));
+                self.emit(arm64::add_reg(false, C, E, C, 1));
+                return self.finish_compare(field, cond::LO);
+            }
+            "cmpli" => self.compare_immediate(wide, a, uimm16(word) as i64),
+            "cmpi" => self.compare_immediate(wide, a, simm16(word) as i64),
+            _ => {
+                let b = self.src(rb(word), B);
+                self.emit(arm64::cmp_reg(wide, a, b));
+            }
+        }
+        let signed = matches!(mnemonic, "cmp" | "cmpi");
+        self.compare_field(field, if signed { cond::LT } else { cond::LO });
     }
 
-    fn cr_destination(&mut self, scratch: Reg, keep: bool) -> Reg {
-        if self.caching() {
-            return self.cached_for_write(CR_GUEST, keep);
+    pub(super) fn compare_immediate(&mut self, wide: bool, a: Reg, value: i64) {
+        match value {
+            0..=4095 => self.emit(arm64::cmp_imm(wide, a, value as u32)),
+            -4095..=-1 => self.emit(arm64::cmn_imm(wide, a, -value as u32)),
+            _ => {
+                let bits = if wide {
+                    value as u64
+                } else {
+                    value as u32 as u64
+                };
+                let operand = self.constant_operand(wide, bits);
+                self.emit(arm64::cmp_reg(wide, a, operand));
+            }
         }
-        if keep {
-            self.emit(arm64::ldr_w(scratch, STATE, cr()));
-        }
-        scratch
     }
 
-    fn commit_cr(&mut self, register: Reg) {
-        if !self.caching() {
-            self.emit(arm64::str_w(register, STATE, cr()));
-        }
+    /// Record forms set CR0 from the signed low word in 32-bit mode.
+    pub(super) fn record(&mut self, value: Reg) {
+        self.emit(arm64::cmp_imm(false, value, 0));
+        self.compare_field(0, cond::LT);
     }
 
     /// The low-word operation already set C for XER and N/Z for CR0.
@@ -50,18 +74,22 @@ impl Emitter<'_> {
         self.emit(arm64::lslv(true, C, E, C));
         self.emit(arm64::ldrb(E, STATE, XER_SO));
         self.emit(arm64::add_reg(false, C, C, E, 0));
+        self.finish_compare(field, less);
+    }
+
+    fn finish_compare(&mut self, field: u32, less: u32) {
         self.set_cr_field(field, C);
         self.last_cr_flags = Some(LiveCrFlags { field, less });
     }
 
     pub(super) fn set_cr_field(&mut self, field: u32, value: Reg) {
-        let cr = self.cr_destination(D, true);
+        let cr = self.special_destination(CR_GUEST, D, true);
         self.emit(arm64::bfi(false, cr, value, (7 - field) * 4, 4));
-        self.commit_cr(cr);
+        self.commit_special(CR_GUEST, cr);
     }
 
     pub(super) fn read_cr_fields(&mut self, target: usize, mask: u32) {
-        let cr = self.src_cr(A);
+        let cr = self.src(CR_GUEST, A);
         let d = self.dst(target, A);
         if mask == u32::MAX {
             if d != cr {
@@ -78,7 +106,7 @@ impl Emitter<'_> {
             return;
         }
         let value = self.src(source, B);
-        let cr = self.cr_destination(A, mask != u32::MAX);
+        let cr = self.special_destination(CR_GUEST, A, mask != u32::MAX);
         let low = mask.trailing_zeros();
         let width = mask.count_ones();
         if width + low + mask.leading_zeros() == 32 {
@@ -96,12 +124,12 @@ impl Emitter<'_> {
             self.emit(arm64::logic_reg(false, Logic::And, false, B, value, C));
             self.emit(arm64::logic_reg(false, Logic::Orr, false, cr, cr, B));
         }
-        self.commit_cr(cr);
+        self.commit_special(CR_GUEST, cr);
     }
 
     pub(super) fn cr_logic(&mut self, mnemonic: &str, word: u32) {
         let (target, a, b) = (field(word, 21, 5), field(word, 16, 5), field(word, 11, 5));
-        let cr = self.cr_destination(A, true);
+        let cr = self.special_destination(CR_GUEST, A, true);
         self.emit(arm64::ubfx(false, B, cr, 31 - a, 1));
         self.emit(arm64::ubfx(false, C, cr, 31 - b, 1));
         let (op, invert_b, invert_result) = match mnemonic {
@@ -120,6 +148,6 @@ impl Emitter<'_> {
         }
         // BFI reads only bit zero, including after an inverted operand.
         self.emit(arm64::bfi(false, cr, B, 31 - target, 1));
-        self.commit_cr(cr);
+        self.commit_special(CR_GUEST, cr);
     }
 }

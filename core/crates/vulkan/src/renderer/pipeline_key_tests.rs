@@ -14,9 +14,8 @@ fn fragment_prebuild_and_pipeline_use_draw_alpha_to_coverage() {
     assert!(!draw_alpha_to_coverage(true, ALPHA_TO_MASK_ENABLE));
 }
 
-#[test]
-fn attachment_formats_reuse_pipelines_for_guest_formats_with_the_same_vk_format() {
-    let key = |format| PipelineKey {
+fn key(format: u32) -> PipelineKey {
+    PipelineKey {
         vertex: 1,
         pixel: 2,
         blend: [0; MAX_TARGETS],
@@ -40,7 +39,43 @@ fn attachment_formats_reuse_pipelines_for_guest_formats_with_the_same_vk_format(
         ]),
         clip_disabled: false,
         samples: 1,
+    }
+}
+
+#[test]
+fn pipeline_statistics_preserve_samples_and_point_topology() {
+    let base = key(0);
+    let multisampled = PipelineKey { samples: 4, ..base };
+    let other = PipelineKey {
+        vertex: 7,
+        pixel: 9,
+        ..base
     };
+    let points = PipelineKey {
+        topology: vk::PrimitiveTopology::POINT_LIST.as_raw(),
+        ..base
+    };
+    assert!(base.without_shaders() == other.without_shaders());
+    assert!(base.without_shaders() != multisampled.without_shaders());
+    assert!(base.without_dynamic_state() != multisampled.without_dynamic_state());
+    assert!(base.without_dynamic_state() != points.without_dynamic_state());
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn interpreter_measurement_before_first_draw_is_empty() {
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    assert!(renderer.measure_interpreter().contains("no pipelines"));
+
+    let base = key(0);
+    renderer.note_pipeline_variant(base);
+    renderer.note_pipeline_variant(PipelineKey { samples: 4, ..base });
+    assert_eq!(renderer.pipeline_variant_fields.len(), 1);
+    assert_eq!(renderer.pipeline_variant_fields["samples"], 1);
+}
+
+#[test]
+fn attachment_formats_reuse_pipelines_for_guest_formats_with_the_same_vk_format() {
     let float10 = key(COLOR_2_10_10_10_FLOAT);
     let float16 = key(7);
     assert!(float10 == float16);

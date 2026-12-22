@@ -24,6 +24,7 @@ pub mod profiles;
 pub mod scheduler;
 pub mod spin_loops;
 pub mod thread_block;
+mod thread_objects;
 pub mod time;
 pub mod timers;
 pub mod title_update;
@@ -97,11 +98,7 @@ pub struct Kernel {
     /// (`system::create_thread`): titles that start threads all the time (Alone in the Dark,
     /// thousands in a minute) ran the system data window out
     pub spare_thread_blocks: std::collections::VecDeque<thread_block::ThreadBlock>,
-    /// Stand-ins for exited threads whose handles stay open (a signaled thread header, 16
-    /// bytes, instead of the whole KTHREAD), live and free ones: Alone in the Dark never
-    /// closes the handles of its thousands of one-shot worker threads
-    pub thread_tombstones: frey_gpu::fast_hash::FastSet<u32>,
-    pub free_thread_tombstones: Vec<u32>,
+    pub(crate) thread_objects: thread_objects::ThreadObjects,
     /// The title's KPROCESS (made with the first thread; 0 before)
     pub title_process: u32,
     /// Address of the stub threads return to when their start routine ends

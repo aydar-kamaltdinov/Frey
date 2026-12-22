@@ -7,7 +7,7 @@
 
 use frey_gpu::shader::disasm::slots;
 pub(crate) use frey_gpu::shader::ucode::control_flow;
-use frey_gpu::shader::ucode::{CfOpcode, Fetch, FETCH_GET_COMPUTED_LOD, FETCH_TEXTURE};
+use frey_gpu::shader::ucode::{Cf, CfOpcode, Fetch, Slot, FETCH_GET_COMPUTED_LOD, FETCH_TEXTURE};
 
 /// Texture fetch constants in a stage.
 pub const TEXTURE_CONSTANTS: u32 = 32;
@@ -81,102 +81,114 @@ impl ControlConstants {
 /// The bool constants and loop ids a shader's control flow reads: only those enter the key of
 /// its translation
 pub fn control_constants_used(words: &[u32]) -> (Vec<u32>, Vec<u32>) {
-    let inputs = program_inputs(words);
+    let slots = slots(words);
+    let inputs = ProgramInputs::analyze(&slots, &control_flow(&slots));
     (inputs.bools, inputs.loops)
 }
 
+/// A texture constant and the optional boolean test on its EXEC clause.
+pub(crate) type TextureUse = (u32, Option<(u32, bool)>);
+
+/// Constants referenced by texture fetches, in use order. A use outside
+/// a boolean guard supersedes any earlier guarded uses of the same constant.
+pub fn texture_constants_used(words: &[u32]) -> Vec<TextureUse> {
+    let slots = slots(words);
+    ProgramInputs::analyze(&slots, &control_flow(&slots)).textures
+}
+
+#[derive(Default)]
 pub(crate) struct ProgramInputs {
     pub bools: Vec<u32>,
     pub loops: Vec<u32>,
+    pub textures: Vec<TextureUse>,
     pub used_slots: usize,
 }
 
-/// Include the complete control region and every EXEC range, even conditional
-/// clauses and jump targets after the first EXEC_END.
-pub(crate) fn program_inputs(words: &[u32]) -> ProgramInputs {
-    let clauses = control_flow(&slots(words));
-    let mut used_slots = clauses.len().div_ceil(2);
-    let (mut bools, mut loops) = (Vec::new(), Vec::new());
-    for clause in clauses {
-        if clause.opcode().is_exec() && clause.exec_count() != 0 {
-            used_slots = used_slots.max((clause.exec_address() + clause.exec_count()) as usize);
-        }
-        match clause.opcode() {
-            CfOpcode::CondExec
-            | CfOpcode::CondExecEnd
-            | CfOpcode::CondExecPredClean
-            | CfOpcode::CondExecPredCleanEnd => bools.push(clause.bool_address()),
-            CfOpcode::CondJmp if !clause.force_call() && !clause.predicated_jump() => {
-                bools.push(clause.bool_address())
-            }
-            CfOpcode::LoopStart => loops.push(clause.loop_id()),
-            _ => {}
-        }
-    }
-    ProgramInputs {
-        bools,
-        loops,
-        used_slots,
-    }
-}
-
-/// Texture fetch constants (`0..32`) referenced by `FETCH_TEXTURE`, `FETCH_GET_WEIGHTS` or
-/// `FETCH_GET_COMPUTED_LOD`
-/// instructions in `words`, paired with `Some((bool_address, expected))` when the enclosing
-/// clause is bool-conditioned (`CondExec`/`CondExecEnd`) or `None` when unconditional/predicated.
-/// Used by the renderer to compute 3D/cube texture dimension masks before translating and
-/// pre-compiling a pixel shader, avoiding a throwaway `(0, 0)` translation and pipeline part.
-pub fn texture_constants_used(words: &[u32]) -> Vec<(u32, Option<(u32, bool)>)> {
-    let slots = slots(words);
-    let mut textures: Vec<(u32, Option<(u32, bool)>)> = Vec::new();
-    for clause in control_flow(&slots) {
-        let cond = match clause.opcode() {
-            CfOpcode::Exec
-            | CfOpcode::ExecEnd
-            | CfOpcode::CondPredExec
-            | CfOpcode::CondPredExecEnd => None,
-            CfOpcode::CondExec
-            | CfOpcode::CondExecEnd
-            | CfOpcode::CondExecPredClean
-            | CfOpcode::CondExecPredCleanEnd => Some((clause.bool_address(), clause.condition())),
-            _ => continue,
+impl ProgramInputs {
+    /// Include the complete control region and every EXEC range, even conditional
+    /// clauses and jump targets after the first EXEC_END.
+    pub(crate) fn analyze(slots: &[Slot], clauses: &[Cf]) -> Self {
+        let mut inputs = Self {
+            used_slots: clauses.len().div_ceil(2),
+            ..Self::default()
         };
-        let mut sequence = clause.exec_sequence();
-        for i in 0..clause.exec_count() {
-            if sequence & 1 != 0 {
-                let address = (clause.exec_address() + i) as usize;
-                if let Some(&slot) = slots.get(address) {
-                    let fetch = Fetch(slot);
-                    if matches!(
-                        fetch.opcode(),
-                        FETCH_TEXTURE | FETCH_GET_WEIGHTS | FETCH_GET_COMPUTED_LOD
-                    ) {
-                        let constant = fetch.texture_constant();
-                        if constant < TEXTURE_CONSTANTS {
-                            if cond.is_none() {
-                                if !textures.contains(&(constant, None)) {
-                                    textures.retain(|&(c, _)| c != constant);
-                                    textures.push((constant, None));
-                                }
-                            } else if !textures.contains(&(constant, None))
-                                && !textures.contains(&(constant, cond))
-                            {
-                                textures.push((constant, cond));
-                            }
-                        }
-                    }
+        for &clause in clauses {
+            match clause.opcode() {
+                CfOpcode::CondJmp if !clause.force_call() && !clause.predicated_jump() => {
+                    inputs.bools.push(clause.bool_address())
                 }
+                CfOpcode::LoopStart => inputs.loops.push(clause.loop_id()),
+                op if op.is_exec() => inputs.record_exec(slots, clause),
+                _ => {}
             }
-            sequence >>= 2;
+        }
+        inputs
+    }
+
+    fn record_exec(&mut self, slots: &[Slot], clause: Cf) {
+        let guard = match clause.opcode() {
+            CfOpcode::CondExec
+            | CfOpcode::CondExecEnd
+            | CfOpcode::CondExecPredClean
+            | CfOpcode::CondExecPredCleanEnd => {
+                self.bools.push(clause.bool_address());
+                Some((clause.bool_address(), clause.condition()))
+            }
+            _ => None,
+        };
+        if clause.exec_count() == 0 {
+            return;
+        }
+        self.used_slots = self
+            .used_slots
+            .max((clause.exec_address() + clause.exec_count()) as usize);
+        for (address, is_fetch) in clause.exec_instructions() {
+            if !is_fetch {
+                continue;
+            }
+            let Some(&slot) = slots.get(address) else {
+                continue;
+            };
+            let fetch = Fetch(slot);
+            if matches!(
+                fetch.opcode(),
+                FETCH_TEXTURE | FETCH_GET_WEIGHTS | FETCH_GET_COMPUTED_LOD
+            ) {
+                self.record_texture(fetch.texture_constant(), guard);
+            }
         }
     }
-    textures
+
+    fn record_texture(&mut self, constant: u32, guard: Option<(u32, bool)>) {
+        if constant >= TEXTURE_CONSTANTS || self.textures.contains(&(constant, None)) {
+            return;
+        }
+        if guard.is_none() {
+            self.textures.retain(|&(c, _)| c != constant);
+        } else if self.textures.contains(&(constant, guard)) {
+            return;
+        }
+        self.textures.push((constant, guard));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use frey_gpu::shader::ucode::{cf_pair, Cf, Slot};
+    use frey_gpu::shader::ucode::cf_pair;
+
+    #[test]
+    fn unconditional_texture_use_replaces_only_its_own_guards() {
+        let mut inputs = ProgramInputs::default();
+        inputs.record_texture(3, Some((2, true)));
+        inputs.record_texture(4, Some((1, false)));
+        inputs.record_texture(3, Some((2, false)));
+        inputs.record_texture(3, Some((2, true)));
+        assert_eq!(inputs.textures.len(), 3);
+        inputs.record_texture(3, None);
+        inputs.record_texture(3, Some((4, true)));
+        assert_eq!(inputs.textures, [(4, Some((1, false))), (3, None)]);
+    }
 
     // Previous eager scan retained as a compatibility oracle for the bounded pass above.
     fn reference(slots: &[Slot]) -> Vec<Cf> {

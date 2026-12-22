@@ -84,19 +84,46 @@ impl Helpers {
     }
 }
 
-/// Compiles on `helper` with `build` (given a device, cache, layout and the two modules),
-/// returning the pipeline cache data it produced and the milliseconds it took
-pub(crate) fn compile_on_helper(
-    helper: &Helper,
-    vertex: &[u32],
-    pixel: &[u32],
-    build: &dyn Fn(
+type Build<'a> = dyn Fn(
         &ash::Device,
         vk::PipelineCache,
         vk::PipelineLayout,
         vk::ShaderModule,
         vk::ShaderModule,
-    ) -> Result<vk::Pipeline, String>,
+    ) -> Result<vk::Pipeline, String>
+    + 'a;
+
+impl Helper {
+    /// Warm a temporary cache on the helper, then build on the renderer's device.
+    pub(crate) fn build_with_cache(
+        &self,
+        device: &ash::Device,
+        vertex: &[u32],
+        pixel: &[u32],
+        build: &Build<'_>,
+        local: impl FnOnce(vk::PipelineCache) -> Result<vk::Pipeline, String>,
+    ) -> Result<vk::Pipeline, String> {
+        let (data, helper_ms) = compile_on_helper(self, vertex, pixel, build)?;
+        let began = std::time::Instant::now();
+        let cache = cache_with(device, &data)?;
+        let result = local(cache);
+        // SAFETY: the synchronous build has finished using the temporary cache.
+        unsafe { device.destroy_pipeline_cache(cache, None) };
+        if frey_gpu::renderer::pipeline_trace_enabled() {
+            eprintln!(
+                "helper pipeline: compiled {helper_ms:.1} ms on the helper, made {:.1} ms from {} KiB",
+                began.elapsed().as_secs_f64() * 1000.0, data.len() / 1024
+            );
+        }
+        result
+    }
+}
+
+fn compile_on_helper(
+    helper: &Helper,
+    vertex: &[u32],
+    pixel: &[u32],
+    build: &Build<'_>,
 ) -> Result<(Vec<u8>, f64), String> {
     let device = &helper.device;
     let began = std::time::Instant::now();
@@ -108,7 +135,13 @@ pub(crate) fn compile_on_helper(
                 .map_err(|error| error.to_string())
         };
         let vertex_module = module(vertex)?;
-        let pixel_module = module(pixel)?;
+        let pixel_module = match module(pixel) {
+            Ok(pixel) => pixel,
+            Err(error) => {
+                device.destroy_shader_module(vertex_module, None);
+                return Err(error);
+            }
+        };
         let cache = device
             .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
             .map_err(|error| error.to_string());
@@ -130,7 +163,7 @@ pub(crate) fn compile_on_helper(
 }
 
 /// A pipeline cache on `device` holding `data` (destroy it after use)
-pub(crate) fn cache_with(device: &ash::Device, data: &[u8]) -> Result<vk::PipelineCache, String> {
+fn cache_with(device: &ash::Device, data: &[u8]) -> Result<vk::PipelineCache, String> {
     // SAFETY: data a device on the same physical device gave out
     unsafe {
         device

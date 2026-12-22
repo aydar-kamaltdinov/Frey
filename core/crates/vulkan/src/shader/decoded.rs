@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::{ControlConstants, Stage, REGISTERS};
-use crate::shader_analysis::control_flow;
+use crate::shader_analysis::{control_flow, ProgramInputs};
 use frey_gpu::shader::disasm::slots;
 use frey_gpu::shader::ucode::{Cf, CfOpcode, Slot};
 
@@ -40,6 +40,10 @@ impl DecodedShader {
             clauses,
             jumps,
         }
+    }
+
+    pub(crate) fn program_inputs(&self) -> ProgramInputs {
+        ProgramInputs::analyze(&self.slots, &self.clauses)
     }
 
     pub(super) fn validate(&self, stage: Stage, control: &ControlConstants) -> Result<(), String> {

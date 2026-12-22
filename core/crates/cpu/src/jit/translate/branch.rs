@@ -7,17 +7,32 @@
 
 use super::*;
 
-/// A 32-bit test in C or the cached CTR. Neither is overwritten by the
-/// retirement and budget checks before a block-ending branch.
+/// C and cached guest registers survive retirement and budget checks.
 #[derive(Clone, Copy)]
 pub(super) struct BranchFlag {
     reg: Reg,
+    bit: Option<u32>,
     nonzero: bool,
 }
 
 impl BranchFlag {
+    /// A CSEL or a distant side exit needs an isolated flag in a W register.
+    fn into_word(self, asm: &mut Assembler) -> Self {
+        let Some(bit) = self.bit else { return self };
+        asm.emit(arm64::ubfx(false, host::C, self.reg, bit, 1));
+        Self {
+            reg: host::C,
+            bit: None,
+            ..self
+        }
+    }
+
     pub(super) fn branch(self, asm: &mut Assembler, taken: bool, target: Label) {
-        asm.compare_zero_to(self.reg, false, self.nonzero == taken, target);
+        let set = self.nonzero == taken;
+        match self.bit {
+            Some(bit) => asm.branch_on_bit(self.reg, bit, set, target),
+            None => asm.compare_zero_to(self.reg, false, set, target),
+        }
     }
 }
 
@@ -45,25 +60,27 @@ impl Emitter<'_> {
         }
     }
 
-    /// Single tests can branch directly on the low CTR word or extracted CR bit.
+    /// Single tests can branch directly on the low CTR word or a CR bit.
     fn branch_flag(&mut self, word: u32, decrement: bool) -> BranchFlag {
         use host::*;
         let bo = bo(word);
-        let nonzero = match (decrement, bo & BO_IGNORE_CONDITION == 0) {
+        match (decrement, bo & BO_IGNORE_CONDITION == 0) {
             (true, false) => {
                 return BranchFlag {
                     reg: self.decrement_ctr(C),
+                    bit: None,
                     nonzero: bo & BO_CTR_ZERO == 0,
                 }
             }
             (false, true) => {
-                let cr = self.src_cr(B);
-                self.emit(arm64::ubfx(false, C, cr, 31 - bi(word), 1));
-                bo & BO_CONDITION_VALUE != 0
+                return BranchFlag {
+                    reg: self.src(CR_GUEST, C),
+                    bit: Some(31 - bi(word)),
+                    nonzero: bo & BO_CONDITION_VALUE != 0,
+                };
             }
             (false, false) => {
                 self.emit(arm64::movz(false, C, 1, 0));
-                true
             }
             (true, true) => {
                 let r = self.decrement_ctr(A);
@@ -74,16 +91,19 @@ impl Emitter<'_> {
                     cond::NE
                 };
                 self.emit(arm64::cset(C, when));
-                let cr = self.src_cr(B);
+                let cr = self.src(CR_GUEST, B);
                 self.emit(arm64::ubfx(false, B, cr, 31 - bi(word), 1));
                 if bo & BO_CONDITION_VALUE == 0 {
                     self.emit(arm64::eor_one(B, B));
                 }
                 self.emit(arm64::logic_reg(false, Logic::And, false, C, C, B));
-                true
             }
-        };
-        BranchFlag { reg: C, nonzero }
+        }
+        BranchFlag {
+            reg: C,
+            bit: None,
+            nonzero: true,
+        }
     }
 
     /// When `bc` immediately follows a compare of the same CR field (`LT`, `GT`, or `EQ`) without
@@ -123,7 +143,10 @@ impl Emitter<'_> {
                 };
                 self.asm.b_cond_to(chosen, target);
             }
-            BranchTest::Flag(flag) => flag.branch(self.asm, !invert, target),
+            // The inverted branch skips just the loop back edge. A taken
+            // side exit targets a separate cold path beyond TBZ range.
+            BranchTest::Flag(flag) if invert => flag.branch(self.asm, false, target),
+            BranchTest::Flag(flag) => flag.into_word(self.asm).branch(self.asm, true, target),
         }
     }
 
@@ -145,7 +168,7 @@ impl Emitter<'_> {
         lost.1 |= lost_ready;
     }
 
-    /// bc (LK = 0) leaving the block when taken (`Slow::SideExit`), falling through in it
+    /// A taken bc (LK = 0) either repeats a local loop or exits to another block.
     pub(super) fn side_exit_branch(
         &mut self,
         word: u32,
@@ -153,7 +176,6 @@ impl Emitter<'_> {
         index: usize,
         prev_cr_flags: Option<LiveCrFlags>,
     ) {
-        use host::*;
         let bo = bo(word);
         let target = target(word, pc);
         let decrement = bo & BO_KEEP_CTR == 0;
@@ -162,48 +184,42 @@ impl Emitter<'_> {
             None => BranchTest::Flag(self.branch_flag(word, decrement)),
         };
         let entry = self.slow_entry();
-        // A branch back to a loop head of this block: straight there while the quantum
-        // lasts, its instructions counted as each iteration begins (the block's own count at
-        // its end covers the first pass); past the limit, out through the side exit
         let back_edge = self
             .loop_heads
             .iter()
             .enumerate()
             .find(|(_, head)| head.head == target)
             .and_then(|(at, head)| head.entry.map(|entry| (at, entry)));
-        if let Some((at, head)) = back_edge {
-            self.check_loop_entry(at, head);
-            let iteration = index + 1 - (target.wrapping_sub(self.start) / 4) as usize;
-            let known = self.asm.snapshot();
-            let not_taken = self.begin_conditional();
-            self.emit_branch_test(test, true, not_taken);
-            // The preheader is retired at block exit. It still counts towards the
-            // current budget, but only the loop body repeats on the next pass.
-            let count = if self.counter_in_register() {
-                RETIRED
-            } else {
-                self.emit(arm64::ldr_x(A, STATE, retired()));
-                A
-            };
-            self.add_constant(true, D, count, (index + 1) as i64);
-            self.compare_limit(D);
-            self.asm.b_cond_to(cond::HS, entry.label);
-            self.emit_cache_for_head(at);
-            self.add_constant(true, count, count, iteration as i64);
-            if !self.counter_in_register() {
-                self.emit(arm64::str_x(count, STATE, retired()));
-            }
-            self.asm.b_to(head.label);
-            self.end_conditional(not_taken);
-            // Only the not-taken way reaches here, before anything above changed
-            self.asm.restore(known, &[]);
-        } else {
+        let Some((at, head)) = back_edge else {
             self.emit_branch_test(test, false, entry.label);
-        }
-        self.slow.push(Slow::SideExit {
+            self.slow.push(Slow::SideExit {
+                entry,
+                target,
+                executed: index + 1,
+            });
+            return;
+        };
+
+        self.check_loop_entry(at, head);
+        let known = self.asm.snapshot();
+        let not_taken = self.begin_conditional();
+        self.emit_branch_test(test, true, not_taken);
+        // Retire one iteration. The prefix counts towards the limit but is
+        // charged only once, on exit (including the normal fallthrough).
+        let prefix = (target.wrapping_sub(self.start) / 4) as usize;
+        let total = self.retire_block(index + 1, prefix);
+        self.compare_limit(total);
+        self.asm.b_cond_to(cond::HS, entry.label);
+        self.emit_cache_for_head(at);
+        self.asm.b_to(head.label);
+        self.end_conditional(not_taken);
+        self.asm.restore(known, &[]);
+        // The limit was already reached. Return without another budget test
+        // or a lookup of the block we just left.
+        self.slow.push(Slow::Return {
             entry,
-            target,
-            executed: index + 1,
+            next: target,
+            pending: prefix,
         });
     }
 
@@ -213,19 +229,7 @@ impl Emitter<'_> {
         let decrement = bo & BO_KEEP_CTR == 0 && mnemonic != "bcctr";
         let not_taken = pc.wrapping_add(4);
         let taken = (mnemonic == "bc").then(|| target(word, pc));
-        if let Some(address) = taken {
-            if STATIC_BRANCH_ENDS.with(|on| *on) {
-                let flag = self.branch_flag(word, decrement);
-                self.link(word, pc);
-                self.end = Some(BlockEnd::StaticBranch {
-                    taken: address,
-                    not_taken,
-                    flag,
-                });
-                return;
-            }
-            self.asm.load_constant(false, E, address as u64);
-        } else {
+        if taken.is_none() {
             if mnemonic == "bclr" {
                 self.emit(arm64::ldr_x(E, STATE, lr()));
             } else {
@@ -241,11 +245,16 @@ impl Emitter<'_> {
         }
         let flag = self.branch_flag(word, decrement);
         self.link(word, pc);
-        self.asm.load_constant(false, D, not_taken as u64);
-        self.emit(arm64::cmp_imm(false, flag.reg, 0));
-        let when = if flag.nonzero { cond::NE } else { cond::EQ };
-        self.emit(arm64::csel(false, E, E, D, when));
-        self.emit(arm64::str_w(E, STATE, super::pc()));
+        if let Some(target) = taken.filter(|_| !STATIC_BRANCH_ENDS.with(|on| *on)) {
+            let flag = flag.into_word(self.asm);
+            self.asm.load_constant(false, E, u64::from(target));
+            self.asm.load_constant(false, D, u64::from(not_taken));
+            self.emit(arm64::cmp_imm(false, flag.reg, 0));
+            let when = if flag.nonzero { cond::NE } else { cond::EQ };
+            self.emit(arm64::csel(false, C, E, D, when));
+            self.end = Some(BlockEnd::Indirect);
+            return;
+        }
         self.end = Some(BlockEnd::Branch {
             taken,
             not_taken,

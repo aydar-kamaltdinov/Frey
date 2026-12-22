@@ -11,84 +11,56 @@ use super::{
     DEPTH_WRITE, STENCIL_ENABLE,
 };
 
-/// Makes the graphics pipeline for `key` (any thread: the pipeline threads, `pipeline_pool`)
-#[allow(clippy::too_many_arguments)]
+/// State independent of the logical device on which the pipeline is built.
+/// Helper devices supply their own layout, cache and shader module handles.
+pub(super) struct PipelineBuild {
+    key: PipelineKey,
+    topology: vk::PrimitiveTopology,
+    depth_clamp: bool,
+    eds3: crate::dynamic_state::Eds3Caps,
+    pub(super) extra: vk::PipelineCreateFlags,
+    pub(super) base: vk::Pipeline,
+    pub(super) pixel_spec: Option<[u32; 3]>,
+    pub(super) tessellation: Option<crate::tessellation::PatchStages>,
+}
+
+impl super::VulkanRenderer {
+    pub(super) fn pipeline_build(
+        &self,
+        key: PipelineKey,
+        topology: vk::PrimitiveTopology,
+    ) -> PipelineBuild {
+        PipelineBuild {
+            key,
+            topology,
+            depth_clamp: self.context.device.depth_clamp,
+            eds3: self.context.device.eds3,
+            extra: vk::PipelineCreateFlags::empty(),
+            base: vk::Pipeline::null(),
+            pixel_spec: None,
+            tessellation: None,
+        }
+    }
+}
+
 pub(super) fn build_pipeline(
+    build: &PipelineBuild,
     device: &ash::Device,
     cache: vk::PipelineCache,
     layout: vk::PipelineLayout,
-    key: PipelineKey,
-    topology: vk::PrimitiveTopology,
     vertex: vk::ShaderModule,
     pixel: vk::ShaderModule,
-    depth_clamp: bool,
-    eds3: crate::dynamic_state::Eds3Caps,
 ) -> Result<vk::Pipeline, String> {
-    build_pipeline_from(
-        device,
-        cache,
-        layout,
+    let PipelineBuild {
         key,
         topology,
-        vertex,
-        pixel,
         depth_clamp,
         eds3,
-        vk::PipelineCreateFlags::empty(),
-        vk::Pipeline::null(),
-        None,
-        None,
-    )
-}
-
-/// `build_pipeline` with the interpreter's debug pixel specialization constants
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_pipeline_spec(
-    device: &ash::Device,
-    cache: vk::PipelineCache,
-    layout: vk::PipelineLayout,
-    key: PipelineKey,
-    topology: vk::PrimitiveTopology,
-    vertex: vk::ShaderModule,
-    pixel: vk::ShaderModule,
-    depth_clamp: bool,
-    eds3: crate::dynamic_state::Eds3Caps,
-    pixel_spec: Option<[u32; 3]>,
-) -> Result<vk::Pipeline, String> {
-    build_pipeline_from(
-        device,
-        cache,
-        layout,
-        key,
-        topology,
-        vertex,
-        pixel,
-        depth_clamp,
-        eds3,
-        vk::PipelineCreateFlags::empty(),
-        vk::Pipeline::null(),
+        extra,
+        base,
         pixel_spec,
-        None,
-    )
-}
-
-/// `build_pipeline` with extra creation flags and a base pipeline (derivatives; measuring)
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_pipeline_from(
-    device: &ash::Device,
-    cache: vk::PipelineCache,
-    layout: vk::PipelineLayout,
-    key: PipelineKey,
-    topology: vk::PrimitiveTopology,
-    vertex: vk::ShaderModule,
-    pixel: vk::ShaderModule,
-    depth_clamp: bool,
-    eds3: crate::dynamic_state::Eds3Caps,
-    extra: vk::PipelineCreateFlags,
-    base: vk::Pipeline,
-    pixel_spec: Option<[u32; 3]>,
-    tessellation: Option<crate::tessellation::PatchStages>,
-) -> Result<vk::Pipeline, String> {
+        tessellation,
+    } = *build;
     let mut spec_entries = [vk::SpecializationMapEntry::default(); 3];
     let mut spec_data = [0u8; 12];
     let spec_len = if let Some(ps) = pixel_spec {

@@ -360,9 +360,52 @@ pub fn wsa_fd_is_set(call: &mut Call) -> Result<Outcome, Failure> {
     no_network(call, "NetDll___WSAFDIsSet", 0)
 }
 
-/// NetDll_inet_addr(text) → INADDR_NONE
+/// Winsock inet_addr (Microsoft Learn, winsock2.h). Each leading field
+/// supplies one octet. The last field occupies all remaining bits.
+fn ipv4_number(text: &[u8]) -> Option<u32> {
+    if text == b" " {
+        return Some(0);
+    }
+    let text = std::str::from_utf8(text).ok()?;
+    let mut fields = text.split('.').peekable();
+    let mut address = 0;
+    let mut remaining = 32;
+    while let Some(field) = fields.next() {
+        let (digits, radix) = match field.as_bytes() {
+            [b'0', b'x' | b'X', ..] => (&field[2..], 16),
+            [b'0', ..] => (field, 8),
+            _ => (field, 10),
+        };
+        if digits.starts_with('+') {
+            return None;
+        }
+        let value = u32::from_str_radix(digits, radix).ok()?;
+        if fields.peek().is_none() {
+            return (value <= u32::MAX >> (32 - remaining)).then_some(address | value);
+        }
+        if remaining == 8 || value > 255 {
+            return None;
+        }
+        remaining -= 8;
+        address |= value << remaining;
+    }
+    None
+}
+
+/// NetDll_inet_addr(text) takes the string directly in r3, without a
+/// caller ID. Parsing is local even on an offline console. Guest words are big-endian.
 pub fn inet_addr(call: &mut Call) -> Result<Outcome, Failure> {
-    no_network(call, "NetDll_inet_addr", INADDR_NONE)
+    const TEXT_LIMIT: usize = 64;
+    let text = call.argument_u32(0);
+    if text == 0 {
+        return Ok(Outcome::Return(INADDR_NONE));
+    }
+    let bytes = call.memory.read_c_string(text, TEXT_LIMIT)?;
+    if bytes.len() == TEXT_LIMIT {
+        return Ok(Outcome::Return(INADDR_NONE));
+    }
+    let address = ipv4_number(&bytes).map_or(INADDR_NONE, u64::from);
+    Ok(Outcome::Return(address))
 }
 
 /// NetDll_XNetInAddrToString(caller, IN_ADDR, char* buffer, int length) → 0 (Shadow of Mordor
@@ -798,6 +841,48 @@ mod tests {
             }),
             Ok(Outcome::Return(code)) if code == WSAVERNOTSUPPORTED
         ));
+    }
+
+    #[test]
+    fn inet_addr_parses_local_addresses_without_a_network_or_caller_id() {
+        let mut setup = setup();
+        let mut state = ThreadState::default();
+        let (mut data, image) = (Default::default(), Default::default());
+        state.gpr[3] = LIST.into();
+        setup.memory.write_bytes(LIST, b"127.0.0.1\0").unwrap();
+        assert!(matches!(
+            inet_addr(&mut Call {
+                state: &mut state,
+                memory: &mut setup.memory,
+                data: &mut data,
+                kernel: &mut setup.kernel,
+                image: &image,
+            }),
+            Ok(Outcome::Return(0x7F00_0001))
+        ));
+    }
+
+    #[test]
+    fn inet_addr_checks_the_width_of_each_field() {
+        assert_eq!(ipv4_number(b"192.168.1.42"), Some(0xC0A8_012A));
+        assert_eq!(ipv4_number(b"127.1"), Some(0x7F00_0001));
+        assert_eq!(ipv4_number(b"0177.0.0x1234"), Some(0x7F00_1234));
+        assert_eq!(ipv4_number(b"0x80000000"), Some(0x8000_0000));
+        for text in [
+            "",
+            "localhost",
+            "1..2",
+            "1.2.3.4.5",
+            "256.0.0.1",
+            "1.2.65536",
+            "1.16777216",
+            "1.2.3.256",
+            "4294967296",
+            "+1",
+            "0x",
+        ] {
+            assert_eq!(ipv4_number(text.as_bytes()), None, "{text}");
+        }
     }
 
     #[test]

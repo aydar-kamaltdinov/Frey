@@ -4,7 +4,32 @@
 //! Guest shader translation, the cache of compiled variants, and which shaders one draw runs.
 
 use super::*;
+use crate::shader_analysis::TextureUse;
 use crate::shader_module::{LazyShaderModule, ModuleRecipe};
+use frey_gpu::registers::Registers;
+
+/// Facts needed after looking up a shader, including while selecting the other stage.
+pub(super) struct SelectedShader {
+    pub(super) key: u64,
+    pub(super) export_records: u32,
+    pub(super) colors: u32,
+    pub(super) tessellated: bool,
+    interpolants: u32,
+}
+
+impl Shader {
+    pub(crate) fn interface(&self) -> &Translated {
+        &self.module.interface
+    }
+
+    fn new(module: std::sync::Arc<LazyShaderModule>) -> Self {
+        Self {
+            vertex_plan: vertex_upload::VertexPlan::new(&module.interface),
+            module,
+            program: Err("not prepared".into()),
+        }
+    }
+}
 
 impl VulkanRenderer {
     /// `stage_state`: `clip_disabled` for `Stage::Vertex`, `alpha_to_coverage` for `Stage::Pixel`.
@@ -14,34 +39,52 @@ impl VulkanRenderer {
         words_hash: u64,
         stage: Stage,
         interpolants: u32,
-        (volumes, cubes): (u32, u32),
+        registers: Option<&Registers>,
         stage_state: bool,
-    ) -> Result<u64, String> {
-        let mut control = self.control;
-        let (key, collisions) = self.shader_variants.resolve(
+    ) -> Result<SelectedShader, String> {
+        let dimensions = |textures: &[TextureUse]| match registers {
+            Some(r) => Self::pixel_texture_kinds(r, &self.control, &self.resolved, textures),
+            None => (0, 0),
+        };
+        let variant = self.shader_variants.resolve(
             (words, words_hash),
             stage,
             interpolants,
-            (volumes, cubes),
-            &mut control,
+            dimensions,
+            &self.control,
             self.frames,
         );
-        for _ in 0..collisions {
+        let key = variant.key;
+        for _ in 0..variant.collisions {
             self.ignored_note("shader cache key collision (resolved by probing)");
         }
         let status = |result: &Result<Shader, String>| match result {
-            Ok(_) => Ok(key),
+            Ok(shader) => {
+                let interface = shader.interface();
+                Ok(SelectedShader {
+                    key,
+                    export_records: interface.memexport_records,
+                    colors: interface.colors,
+                    tessellated: interface.tessellated,
+                    interpolants: interface.interpolants,
+                })
+            }
             Err(reason) => Err(format!("{stage:?} shader: {reason}")),
         };
         if let Some(cached) = self.shaders.get(&key) {
             return status(cached);
         }
-        let keep_vertex_spirv = stage == Stage::Vertex && self.libraries.is_some();
+        // The collision test compares the actual modules even on devices without GPL.
+        let keep_vertex_spirv = stage == Stage::Vertex && (self.libraries.is_some() || cfg!(test));
         let began = std::time::Instant::now();
 
+        let control = variant.constants(&self.control);
+        let (volumes, cubes) = variant.kinds;
         let recipe = ModuleRecipe {
             key,
-            decoded: shader::DecodedShader::new(words),
+            decoded: variant
+                .decoded
+                .unwrap_or_else(|| shader::DecodedShader::new(words)),
             stage,
             interpolants,
             volumes,
@@ -57,7 +100,7 @@ impl VulkanRenderer {
         let result = self.compile_shader(words, words_hash, recipe);
         // What the translation left out, per shader translated
         if let Ok(shader) = &result {
-            for what in &shader.translated.notes {
+            for what in &shader.interface().notes {
                 self.ignored_note(&format!("shader: {what}"));
             }
         }
@@ -71,7 +114,7 @@ impl VulkanRenderer {
         // With pipeline libraries the shader's part is built now, on a pipeline thread, long
         // before a draw pairs it (`pipeline_library`)
         if let (Some(libraries), Ok(shader)) = (&self.libraries, &result) {
-            let (module, tessellated) = (shader.module.clone(), shader.translated.tessellated);
+            let module = shader.module.clone();
             if stage == Stage::Pixel {
                 let samples = self.current_samples.max(1);
                 let _ = libraries.prebuild_fragment_shader(
@@ -87,7 +130,7 @@ impl VulkanRenderer {
                     key,
                     module,
                     stage_state,
-                    tessellated,
+                    shader.interface().tessellated,
                 );
             }
         }
@@ -126,15 +169,10 @@ impl VulkanRenderer {
                     let module = LazyShaderModule::deferred(
                         device,
                         recipe,
-                        translated.clone(),
+                        translated,
                         self.shader_compile_stats.clone(),
                     );
-                    return Ok(Shader {
-                        vertex_plan: vertex_upload::VertexPlan::new(&translated),
-                        translated,
-                        module,
-                        program: Err("not prepared".into()),
-                    });
+                    return Ok(Shader::new(module));
                 }
                 Ok(None) => self.shader_paths.not_inspectable += 1,
                 Err(reason) => {
@@ -147,63 +185,49 @@ impl VulkanRenderer {
         }
         shader::SHOW_THIS.with(|this| this.set(show));
         shader::CAPTURE_THIS.with(|this| this.set(capture));
-        let (translated, module) = LazyShaderModule::compile(device, recipe)?;
-        let program = if self.interpreter.is_some() && interpreter_mode() != InterpreterMode::Off {
-            self.prepare_program(words, stage, &translated, kinds, &control)
-        } else {
-            Err("not prepared".into())
-        };
-        Ok(Shader {
-            vertex_plan: vertex_upload::VertexPlan::new(&translated),
-            translated,
-            module,
-            program,
-        })
+        let mut shader = Shader::new(LazyShaderModule::compile(device, recipe)?);
+        if self.interpreter.is_some() && interpreter_mode() != InterpreterMode::Off {
+            shader.program =
+                self.prepare_program(words, stage, shader.interface(), kinds, &control);
+        }
+        Ok(shader)
     }
 
-    /// Chooses the vertex and pixel shaders for one draw.
-    ///
-    /// A tessellated shader that also exports memory is translated again as the CPU grid.
-    /// A depth-only draw whose pixel shader exports nothing runs the null pixel shader, so a
-    /// leftover alpha-test kill cannot discard the depth, stencil, or occlusion fragment.
     /// Which fetches are volumes or square cubes, read before the pixel shader is translated.
-    fn pixel_texture_kinds(&mut self, bus: &mut dyn GpuBus, draw: &Draw) -> (u32, u32) {
-        let mut kinds = (0u32, 0u32);
-        let control = self.control;
-        let registers = bus.registers();
-        let textures_used = self
-            .textures_used
-            .entry(draw.pixel_hash)
-            .or_insert_with(|| shader::texture_constants_used(draw.pixel_shader));
-        for &(constant, cond) in textures_used.iter() {
-            if let Some((addr, expected)) = cond {
-                if control.bool(addr) != expected {
-                    continue;
-                }
+    fn pixel_texture_kinds(
+        registers: &Registers,
+        control: &shader::ControlConstants,
+        resolved: &HashMap<u32, Resolved>,
+        textures: &[TextureUse],
+    ) -> (u32, u32) {
+        let (mut volumes, mut cubes) = (0, 0);
+        for &(constant, guard) in textures {
+            if guard.is_some_and(|(address, expected)| control.bool(address) != expected) {
+                continue;
             }
             let base = reg::FETCH_CONSTANTS + 6 * constant;
             match (registers.get(base + 5) >> 9) & 3 {
-                TEXTURE_DIMENSION_3D => kinds.0 |= 1 << constant,
+                TEXTURE_DIMENSION_3D => volumes |= 1 << constant,
                 // A stacked 2D texture of a resolve output is sampled as a volume of its slices
                 // (`texture_stacked`); one in memory stays a 2D texture as before
                 TEXTURE_DIMENSION_2D
                     if registers.get(base + 1) & TEXTURE_STACKED != 0
-                        && self.resolved.contains_key(&frey_gpu::bus::physical_address(
+                        && resolved.contains_key(&frey_gpu::bus::physical_address(
                             registers.get(base + 1) & !0xFFF,
                         )) =>
                 {
-                    kinds.0 |= 1 << constant
+                    volumes |= 1 << constant
                 }
                 TEXTURE_DIMENSION_CUBE => {
                     let words: [u32; 6] = std::array::from_fn(|i| registers.get(base + i as u32));
                     if is_square_cube(&words) {
-                        kinds.1 |= 1 << constant;
+                        cubes |= 1 << constant;
                     }
                 }
                 _ => {}
             }
         }
-        kinds
+        (volumes, cubes)
     }
 
     /// Debugging (`FREY_LOG_DRAW_TEXTURES`, `FREY_LOG_FRAME_TEXTURES`): each texture that draw
@@ -247,7 +271,7 @@ impl VulkanRenderer {
             bus.registers().get(reg::RB_COLOR_INFO)
         );
         let textures: &[u32] = match &self.shaders[&pixel] {
-            Ok(shader) => &shader.translated.textures,
+            Ok(shader) => &shader.interface().textures,
             Err(_) => &[],
         };
         for &constant in textures {
@@ -295,6 +319,32 @@ impl VulkanRenderer {
         );
     }
 
+    fn log_vertex_error(bus: &mut dyn GpuBus, draw: &Draw, reason: &str) {
+        // Debugging (env FREY_LOG_MEMEXPORT): the raw float constants of memory-export
+        // vertex shaders' first draws
+        static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if reason.contains("export 32")
+            && debug().log_memexport
+            && SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6
+        {
+            let r = bus.registers();
+            let raw = |c: u32| -> Vec<u32> {
+                (0..4)
+                    .map(|i| r.get(reg::FLOAT_CONSTANTS + 4 * c + i))
+                    .collect()
+            };
+            eprintln!(
+                "memexport vs {:016x} count {} C8 {:08X?} C9 {:08X?} C47 {:08X?}",
+                draw.vertex_hash,
+                draw.count(),
+                raw(8),
+                raw(9),
+                raw(47)
+            );
+        }
+    }
+
+    /// Chooses the vertex and pixel shaders for one draw.
     pub(super) fn prepare_draw_shaders(
         &mut self,
         bus: &mut dyn GpuBus,
@@ -303,107 +353,54 @@ impl VulkanRenderer {
         clip_disabled: bool,
         alpha_to_coverage: bool,
     ) -> Result<DrawShaders, String> {
-        let vertex = match self.shader(
-            draw.vertex_shader,
-            draw.vertex_hash,
-            Stage::Vertex,
-            0,
-            (0, 0),
-            clip_disabled,
-        ) {
-            Ok(vertex) => vertex,
-            Err(reason) => {
-                // Debugging (env FREY_LOG_MEMEXPORT): the raw float constants of memory-export
-                // vertex shaders' first draws
-                static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if reason.contains("export 32")
-                    && debug().log_memexport
-                    && SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6
-                {
-                    let r = bus.registers();
-                    let raw = |c: u32| -> Vec<u32> {
-                        (0..4)
-                            .map(|i| r.get(reg::FLOAT_CONSTANTS + 4 * c + i))
-                            .collect()
-                    };
-                    eprintln!(
-                        "memexport vs {:016x} count {} C8 {:08X?} C9 {:08X?} C47 {:08X?}",
-                        draw.vertex_hash,
-                        draw.count(),
-                        raw(8),
-                        raw(9),
-                        raw(47)
-                    );
-                }
-                return Err(reason);
-            }
-        };
-        stages.mark(DrawStage::VertexShader);
-        let translated = |renderer: &Self, vertex: u64| {
-            renderer.shaders[&vertex]
-                .as_ref()
-                .ok()
-                .map(|shader| (shader.translated.memexport, shader.translated.tessellated))
-        };
-        // A tessellated patch shader exporting memory has no vertex index to export by: it
-        // is translated as the CPU-grid vertex shader instead
-        let vertex = if translated(self, vertex) == Some((true, true)) {
-            self.control.patch &= !shader::PATCH_HARDWARE;
-            self.shader(
+        let select_vertex = |renderer: &mut Self| {
+            renderer.shader(
                 draw.vertex_shader,
                 draw.vertex_hash,
                 Stage::Vertex,
                 0,
-                (0, 0),
+                None,
                 clip_disabled,
-            )?
-        } else {
-            vertex
+            )
         };
-        let tessellated = translated(self, vertex).is_some_and(|(_, tessellated)| tessellated);
+        let mut vertex =
+            select_vertex(self).inspect_err(|reason| Self::log_vertex_error(bus, draw, reason))?;
+        stages.mark(DrawStage::VertexShader);
+        // Patch evaluation has no vertex index for a memory export. Use the CPU grid.
+        if vertex.tessellated && vertex.export_records != 0 {
+            self.control.patch &= !shader::PATCH_HARDWARE;
+            vertex = select_vertex(self)?;
+        }
         stages.mark(DrawStage::Exporting);
-        let interpolants = self.shaders[&vertex]
-            .as_ref()
-            .expect("ok")
-            .translated
-            .interpolants;
         // Depth-only draws with PS_EXPORT_MODE == 0 correspond to D3D9 SetPixelShader(NULL):
         // the command stream leaves the previous draw's pixel shader loaded, which may contain
         // alpha-test KILL instructions that would otherwise discard opaque depth/stencil/occlusion
         // fragments (e.g. Gears of War 3 shadow-map, stencil-mask, and Z-prepass draws).
         let null_pixel = self.depth_only
             && bus.registers().get(frey_gpu::registers::SQ_PROGRAM_CNTL) & PS_EXPORT_MODE_MASK == 0;
-        let pixel = if null_pixel {
+        let (words, hash, interpolants) = if null_pixel {
             self.control.param_gen = 0;
-            self.shader(
-                &shader::NULL_PIXEL_SHADER,
+            (
+                shader::NULL_PIXEL_SHADER.as_slice(),
                 self.null_pixel_hash,
-                Stage::Pixel,
                 0,
-                (0, 0),
-                alpha_to_coverage,
-            )?
+            )
         } else {
-            // Cube and volume fetches are known before translation, so the pixel shader is
-            // not compiled once at (0, 0) and thrown away.
-            let kinds = self.pixel_texture_kinds(bus, draw);
-            self.shader(
-                draw.pixel_shader,
-                draw.pixel_hash,
-                Stage::Pixel,
-                interpolants,
-                kinds,
-                alpha_to_coverage,
-            )?
+            (draw.pixel_shader, draw.pixel_hash, vertex.interpolants)
         };
-        self.log_draw_textures(bus, draw, pixel);
-        let exporting = self.exported_records(vertex) + self.exported_records(pixel) != 0;
+        let pixel = self.shader(
+            words,
+            hash,
+            Stage::Pixel,
+            interpolants,
+            Some(bus.registers()),
+            alpha_to_coverage,
+        )?;
+        self.log_draw_textures(bus, draw, pixel.key);
         stages.mark(DrawStage::PixelShader);
         Ok(DrawShaders {
             vertex,
             pixel,
-            tessellated,
-            exporting,
             null_pixel,
         })
     }
@@ -441,7 +438,7 @@ impl VulkanRenderer {
             );
             let mut line = line;
             if let Some(Ok(shader)) = self.shaders.get(&pixel) {
-                for &texture in &shader.translated.textures {
+                for &texture in &shader.interface().textures {
                     let words: [u32; 6] = std::array::from_fn(|i| {
                         r.get(reg::FETCH_CONSTANTS + 6 * texture + i as u32)
                     });
@@ -470,7 +467,7 @@ impl VulkanRenderer {
         {
             let textures = self.shaders[&pixel]
                 .as_ref()
-                .map(|shader| shader.translated.textures.clone())
+                .map(|shader| shader.interface().textures.clone())
                 .unwrap_or_default();
             if textures.len() == 3 {
                 let mut line = format!(
@@ -496,5 +493,45 @@ impl VulkanRenderer {
                 self.log.push(line);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_texture_references_follow_the_current_binding_and_guard() {
+        let words = shader::tests::sample_program(&[(5, [3; 3])]);
+        let mut variants = shader_variants::ShaderVariants::default();
+        let mut registers = Registers::default();
+        let resolved = HashMap::default();
+        let control = shader::ControlConstants::default();
+        let mut select = |dimension| {
+            registers.set(reg::FETCH_CONSTANTS + 6 * 5 + 5, dimension << 9);
+            variants.resolve(
+                (&words, 1),
+                Stage::Pixel,
+                0,
+                |uses| VulkanRenderer::pixel_texture_kinds(&registers, &control, &resolved, uses),
+                &control,
+                0,
+            )
+        };
+        let volume = select(TEXTURE_DIMENSION_3D);
+        let cube = select(TEXTURE_DIMENSION_CUBE);
+        assert!(volume.decoded.is_some());
+        assert!(cube.decoded.is_none());
+        assert_eq!(volume.kinds, (1 << 5, 0));
+        assert_eq!(cube.kinds, (0, 1 << 5));
+        assert_ne!(volume.key, cube.key);
+        assert_eq!(volume.key, select(TEXTURE_DIMENSION_3D).key);
+
+        let guarded = [(5, Some((17, true)))];
+        let kinds = |c| VulkanRenderer::pixel_texture_kinds(&registers, c, &resolved, &guarded);
+        assert_eq!(kinds(&control), (0, 0));
+        let mut enabled = control;
+        enabled.bools[0] = 1 << 17;
+        assert_eq!(kinds(&enabled), volume.kinds);
     }
 }

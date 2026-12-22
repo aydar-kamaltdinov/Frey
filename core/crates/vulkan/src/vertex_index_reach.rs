@@ -47,23 +47,6 @@ const ELEMENT_LIMIT: f32 = 16_777_216.0;
 /// is above both (2^-24 and 2.5 x 2^-23).
 const RELATIVE_ERROR: f32 = 1.0 / 1_048_576.0;
 
-/// The opcodes `Definitions::scalar` reads: the instructions worth collecting for it
-pub(crate) const READ_OPCODES: [u16; 13] = [
-    op::COMPOSITE_EXTRACT,
-    op::COMPOSITE_INSERT,
-    op::COMPOSITE_CONSTRUCT,
-    op::VECTOR_SHUFFLE,
-    op::SELECT,
-    op::F_ADD,
-    op::F_SUB,
-    op::F_MUL,
-    op::F_DIV,
-    op::F_NEGATE,
-    op::EXT_INST,
-    op::CONVERT_U_TO_F,
-    op::CONVERT_S_TO_F,
-];
-
 /// A fetch index as the shader computes it
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
@@ -216,6 +199,15 @@ impl Expr {
     ) -> Option<(u32, u32)> {
         if lowest > highest || highest as f32 > ELEMENT_LIMIT {
             return None;
+        }
+        // An unsigned integer field used directly as an index has no arithmetic
+        // to round. Adding a spare element here would put a full palette past
+        // its binding and force a padded upload even for an in-range draw.
+        if let Expr::Fetched(field) = self {
+            if field.integer && !field.signed && field.bits <= f32::MANTISSA_DIGITS {
+                let (low, high) = fetched(field).unwrap_or_else(|| field.range());
+                return Some((low as u32, high as u32));
+            }
         }
         let index = Interval::of(&[lowest as f32, highest as f32])?;
         let reach = self.interval(index, constant, fetched)?;
@@ -397,15 +389,31 @@ pub(crate) fn slot_words_with(
     (first, vertices.saturating_mul(per_vertex))
 }
 
-/// What a translated function's values are, for reading a fetch index back as an [`Expr`]
+pub type FetchedFields = FastMap<Id, FetchedField>;
+
+/// The operands of a result, without the result type or ID.
+pub trait InstructionLookup {
+    fn expression(&self, id: Id) -> Option<(u16, &[u32])>;
+}
+
+impl InstructionLookup for FastMap<Id, (u16, &[u32])> {
+    fn expression(&self, id: Id) -> Option<(u16, &[u32])> {
+        let &(opcode, words) = self.get(&id)?;
+        Some((opcode, words.get(2..)?))
+    }
+}
+
+/// Sparse definitions for standalone analysis. Instruction words include the result type and ID.
+pub type Definitions<'a> = IndexSources<'a, FastMap<Id, (u16, &'a [u32])>>;
+
+/// Inputs for reading a fetch index back as an [`Expr`].
 #[derive(Default)]
-pub struct Definitions<'a> {
-    /// Result id → its instruction's opcode and words (result type, result id, operands)
-    pub instructions: FastMap<Id, (u16, &'a [u32])>,
+pub struct IndexSources<'a, I> {
+    pub instructions: I,
     /// Float constants of the module
     pub literals: FastMap<Id, f32>,
     /// Composite constants of the module: their constituents
-    pub composites: FastMap<Id, Vec<Id>>,
+    pub composites: FastMap<Id, &'a [Id]>,
     /// Loaded float constants of the stage: the load's id → the constant vector's number
     pub constants: FastMap<Id, u32>,
     /// The value register 0 starts with when it is (vertex index, 0, 0, 0)
@@ -413,7 +421,7 @@ pub struct Definitions<'a> {
     /// The GLSL.std.450 import's id
     pub glsl: Option<Id>,
     /// Values that are a field fetched with the vertex's own index
-    pub fetched: FastMap<Id, FetchedField>,
+    pub fetched: FetchedFields,
 }
 
 /// Field ranges remembered before they are all dropped (one per skinned mesh and field)
@@ -495,7 +503,7 @@ impl FieldRanges {
     }
 }
 
-impl Definitions<'_> {
+impl<I: InstructionLookup> IndexSources<'_, I> {
     /// Float value `id` as an expression; None when an instruction on the way is not one
     /// of those read here
     pub fn scalar(&self, id: Id) -> Option<Expr> {
@@ -511,8 +519,7 @@ impl Definitions<'_> {
         if let Some(&field) = self.fetched.get(&id) {
             return Some(Expr::Fetched(field));
         }
-        let &(opcode, words) = self.instructions.get(&id)?;
-        let operands = words.get(2..)?;
+        let (opcode, operands) = self.instructions.expression(id)?;
         let scalar = |at: usize, left: &mut u32| -> Option<Box<Expr>> {
             Some(Box::new(self.scalar_within(*operands.get(at)?, left)?))
         };
@@ -561,8 +568,7 @@ impl Definitions<'_> {
         if let Some(parts) = self.composites.get(&id) {
             return self.scalar_within(*parts.get(component as usize)?, left);
         }
-        let &(opcode, words) = self.instructions.get(&id)?;
-        let operands = words.get(2..)?;
+        let (opcode, operands) = self.instructions.expression(id)?;
         let both = |make: fn(Box<Expr>, Box<Expr>) -> Expr, left: &mut u32| -> Option<Expr> {
             let a = self.component_within(*operands.first()?, component, left)?;
             let b = self.component_within(*operands.get(1)?, component, left)?;
@@ -978,6 +984,23 @@ mod tests {
         let mut fields = Vec::new();
         Expr::Add(boxed(index.clone()), boxed(index)).fields(&mut fields);
         assert_eq!(fields, vec![field]);
+    }
+
+    #[test]
+    fn raw_unsigned_indices_end_at_the_last_palette_entry() {
+        let field = FetchedField {
+            slot: 0,
+            stride: 7,
+            word: 3,
+            bit: 0,
+            bits: 8,
+            signed: false,
+            integer: true,
+        };
+        let index = Expr::Fetched(field);
+        let known = |_: &FetchedField| Some((2.0, 34.0));
+        assert_eq!(index.elements_with(0, 100, &none, &known), Some((2, 34)));
+        assert_eq!(index.elements(0, 100, &none), Some((0, 255)));
     }
 
     #[test]

@@ -37,6 +37,21 @@ pub(crate) struct Asked<'a> {
     pub textures: u32,
 }
 
+impl Asked<'_> {
+    /// Check and upload gains for exactly the same active texture constants.
+    pub(crate) fn texture_slots(&self) -> impl Iterator<Item = usize> {
+        let mut mask = self.textures;
+        std::iter::from_fn(move || {
+            if mask == 0 {
+                return None;
+            }
+            let slot = mask.trailing_zeros();
+            mask &= mask - 1;
+            Some(slot as usize)
+        })
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum BlockUse {
     Upload,
@@ -79,10 +94,7 @@ impl StageBlock {
         gain: impl Fn(usize) -> [u32; VECTOR_WORDS],
     ) -> BlockUse {
         let mut answer = self.check_vectors(asked);
-        let mut textures = asked.textures;
-        while textures != 0 {
-            let texture = textures.trailing_zeros() as usize;
-            textures &= textures - 1;
+        for texture in asked.texture_slots() {
             let current = gain(texture);
             if (self.textures_held >> texture) & 1 == 0 || self.texture_gains[texture] != current {
                 self.texture_gains[texture] = current;
@@ -255,6 +267,12 @@ mod tests {
             textures,
             ..asked(1, &none, &constants, &none)
         };
+        assert_eq!(
+            with_texture(0x8000_0005)
+                .texture_slots()
+                .collect::<Vec<_>>(),
+            [0, 2, 31]
+        );
         let gain = |texture: usize| [texture as u32 + 1; VECTOR_WORDS];
         assert_eq!(block.check(&with_texture(0b01), gain), BlockUse::Upload);
         block.wrote(&with_texture(0b01), 0);

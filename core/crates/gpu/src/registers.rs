@@ -63,8 +63,8 @@ pub const VERTEX_FETCH_CONSTANTS: u32 = 0x4800;
 pub const RBBM_STATUS_IDLE: u32 = 0;
 
 /// The register file. Clones share it: the CPU's MMIO window and a command processor on its
-/// own thread see one set of values. Values are relaxed atomics (plain loads and stores on the
-/// host); whoever hands work across threads orders it with fences (`frey_system::gpu_thread`).
+/// own thread see one set of values. Ordinary accesses are relaxed. The ring write pointer
+/// publishes command memory to the processor, even when it is already running.
 #[derive(Clone)]
 pub struct Registers {
     values: Arc<[AtomicU32]>,
@@ -104,17 +104,22 @@ const FLOAT_CONSTANT_FIRST: u32 = 0x4000;
 const FLOAT_CONSTANT_STAGE_WORDS: u32 = 0x400;
 
 impl Registers {
-    /// Publishes CPU-written ring words and, when tracing, their visibility time.
+    /// Publish all packet words before the command processor sees the new tail.
     pub fn publish_ring_pointer(&mut self, value: u32) {
-        if let Some(trace) = self.ring_publication.clone() {
+        let tail = &self.values[CP_RB_WPTR as usize];
+        if let Some(trace) = &self.ring_publication {
             let mut trace = trace.lock().unwrap_or_else(|poison| poison.into_inner());
-            let previous = self.get(CP_RB_WPTR);
-            self.set(CP_RB_WPTR, value);
+            let previous = tail.swap(value, Ordering::Release);
             // Sample after the actual store, so the trace never credits an earlier time.
             trace.publish(previous, value, crate::freeze_journal::seconds());
         } else {
-            self.set(CP_RB_WPTR, value);
+            tail.store(value, Ordering::Release);
         }
+    }
+
+    /// The processor may observe new work while draining the ring, without a wakeup.
+    pub(crate) fn ring_write_pointer(&self) -> u32 {
+        self.values[CP_RB_WPTR as usize].load(Ordering::Acquire)
     }
 
     /// Forget publication history across a ring configuration change.
@@ -159,7 +164,16 @@ impl Registers {
     /// n, vertex 0-255, pixel 256-511). One reader takes them (the renderer): with them it
     /// compares only what was written instead of every constant a draw reads
     pub fn take_constant_dirty(&self) -> [u64; 8] {
-        std::array::from_fn(|word| self.constant_dirty[word].swap(0, Ordering::Relaxed))
+        std::array::from_fn(|index| {
+            let word = &self.constant_dirty[index];
+            // A write after a clean read stays pending. For a dirty word, take
+            // the swap's value so it includes any writes since the load.
+            if word.load(Ordering::Relaxed) == 0 {
+                0
+            } else {
+                word.swap(0, Ordering::Relaxed)
+            }
+        })
     }
 
     /// Mark the vectors touched by a register run after storing its values. The same
@@ -374,6 +388,29 @@ mod constant_dirty_tests {
         assert_eq!(registers.get(first), 0x1234_5678);
         assert_eq!(registers.get(first + 1), 0xABCD_EF01);
         assert_eq!(registers.take_constant_dirty(), [0, 0, 0, 1 << 63, 1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn concurrent_constant_writes_survive_a_dirty_mask_read() {
+        let reader = Registers::default();
+        let mut writer = reader.clone();
+        let writes = std::thread::spawn(move || {
+            for vector in 0..512 {
+                writer.set(FLOAT_CONSTANT_FIRST + 4 * vector, 1);
+            }
+        });
+        let mut seen = [0; 8];
+        while !writes.is_finished() {
+            for (all, dirty) in seen.iter_mut().zip(reader.take_constant_dirty()) {
+                *all |= dirty;
+            }
+            std::thread::yield_now();
+        }
+        writes.join().unwrap();
+        for (all, dirty) in seen.into_iter().zip(reader.take_constant_dirty()) {
+            assert_eq!(all | dirty, u64::MAX);
+        }
+        assert_eq!(reader.take_constant_dirty(), [0; 8]);
     }
 
     #[test]

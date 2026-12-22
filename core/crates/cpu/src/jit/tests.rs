@@ -644,6 +644,77 @@ fn access_like(mnemonic: &str) -> bool {
 }
 
 #[test]
+fn unsigned_zero_compares_preserve_so_and_branch_flags() {
+    let Some(mut pair) = Pair::new() else { return };
+    let mut random = Random(0xC011);
+    for wide in [0, 1] {
+        for value in [0, 1, 1 << 32, u64::MAX] {
+            for so in [false, true] {
+                let mut state = random_state(&mut random);
+                state.gpr[3] = value;
+                state.xer.so = so;
+                let cmp = d_form(10, (6 << 2) | wide, 3, 0);
+                for bit in 24..28 {
+                    let branch = (16 << 26) | (12 << 21) | (bit << 16) | 8;
+                    let program = [cmp, branch, d_form(14, 4, 0, 1)];
+                    compare(&mut pair, &program, state.clone(), random.next(), true);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn branches_on_each_cr_bit_match_the_interpreter() {
+    let Some(mut pair) = Pair::new() else { return };
+    let mut random = Random(0xBC32);
+    for bit in 0..32 {
+        // crnor bit,bit,bit toggles the tested bit without setting host flags.
+        // Take the branch once and fall through on the second iteration.
+        let toggle = (19 << 26) | (bit << 21) | (bit << 16) | (bit << 11) | (33 << 1);
+        for (bo, initial) in [(4, true), (12, false)] {
+            let mut state = random_state(&mut random);
+            state.set_cr_bit(bit, initial);
+            let branch = (16 << 26) | (bo << 21) | (bit << 16) | 0xFFFC;
+            // LK = 0 stays in the loop. LK = 1 ends the block and updates LR.
+            for link in [0, 1] {
+                let program = [toggle, branch | link];
+                compare(&mut pair, &program, state.clone(), random.next(), true);
+            }
+        }
+    }
+}
+
+#[test]
+fn conditional_links_stop_at_the_budget_before_entering_a_cached_target() {
+    // bcl and bclrl both write LR, even when the branch falls through.
+    let branch_if_true = (12 << 21) | 1;
+    for opcode in [(16 << 26) | 8, (19 << 26) | (16 << 1)] {
+        let Some(mut pair) = Pair::new() else { return };
+        let mut memory = PagedMemory::new(true);
+        let branch: u32 = opcode | branch_if_true;
+        memory.fill(CODE, &branch.to_be_bytes());
+        memory.fill(CODE + 4, &SC.to_be_bytes());
+        memory.fill(CODE + 8, &SC.to_be_bytes());
+        // First populate both targets, then stop exactly at the branch.
+        for budget in [2, 1] {
+            for taken in [false, true] {
+                let mut state = ThreadState {
+                    pc: CODE,
+                    lr: u64::from(CODE + 8) | 3,
+                    ..ThreadState::default()
+                };
+                state.set_cr_bit(0, taken);
+                let mut reference = state.clone();
+                let expected = pair.interpreter.run(&mut reference, &mut memory, budget);
+                assert_eq!(pair.jit.run(&mut state, &mut memory, budget), expected);
+                assert_states_match("conditional link at budget", &state, &reference);
+            }
+        }
+    }
+}
+
+#[test]
 fn branches_match_the_interpreter() {
     let Some(mut pair) = Pair::new() else { return };
     let mut random = Random(0xB4A7C4);
@@ -702,16 +773,26 @@ fn fallbacks_and_blocks_of_many_instructions_match() {
 
 #[test]
 fn stores_into_code_change_the_epoch() {
-    // stw r4,0x10(r3) with r3 = CODE: the store goes through Memory and invalidates
+    check_code_store(0x9083_0010, 0x6000_0000, 0x6000_0000); // stw r4,0x10(r3)
+}
+
+#[test]
+fn shifted_vector_stores_into_code_change_the_epoch() {
+    check_code_store(0x7C23_250E, 0x11, 0xFF00_0000); // stvlx v1,r3,r4
+    check_code_store(0x7C23_254E, 0x13, 0x0000_00FF); // stvrx v1,r3,r4
+}
+
+fn check_code_store(store: u32, r4: u64, expected: u32) {
     let mut memory = PagedMemory::new(true);
-    memory.write_u32(CODE, 0x9083_0010).unwrap();
+    memory.write_u32(CODE, store).unwrap();
     memory.write_u32(CODE + 4, SC).unwrap();
+    memory.write_u32(CODE + 0x10, u32::MAX).unwrap();
     let mut state = ThreadState {
         pc: CODE,
         ..ThreadState::default()
     };
     state.gpr[3] = CODE as u64;
-    state.gpr[4] = 0x6000_0000;
+    state.gpr[4] = r4;
     let mut jit = Jit::<PagedMemory>::new();
     if !jit.enabled() {
         return;
@@ -720,7 +801,7 @@ fn stores_into_code_change_the_epoch() {
     let faults = crate::fastmem::faults();
     jit.run(&mut state, &mut memory, 10);
     assert_ne!(memory.code_epoch(), epoch);
-    assert_eq!(memory.read_u32(CODE + 0x10).unwrap(), 0x6000_0000);
+    assert_eq!(memory.read_u32(CODE + 0x10).unwrap(), expected);
     // With fastmem the code page is read-only: the store faulted into its slow path
     if memory.fastmem.is_some() {
         assert!(crate::fastmem::faults() > faults);
@@ -916,13 +997,24 @@ fn the_loop_budget_includes_the_preheader() {
     {
         memory.write_u32(CODE + 4 * i as u32, word).unwrap();
     }
-    let mut state = ThreadState {
-        pc: CODE,
-        ctr: 3,
-        ..Default::default()
-    };
-    assert_eq!(pair.jit.run(&mut state, &mut memory, 3), (3, None));
-    assert_eq!((state.pc, state.gpr[3], state.ctr), (CODE + 4, 1, 2));
+    // One addi before the loop, then two instructions per iteration.
+    // Check the exact stop and resume PC, not just the final instruction count.
+    for (budget, iterations) in [(3, 1), (4, 2), (5, 2), (6, 3)] {
+        let mut state = ThreadState {
+            pc: CODE,
+            ctr: 5,
+            retired_instructions: 100,
+            ..Default::default()
+        };
+        let steps = 1 + 2 * iterations;
+        assert_eq!(pair.jit.run(&mut state, &mut memory, budget), (steps, None));
+        assert_eq!(state.retired_instructions, 100 + steps);
+        assert_eq!(state.pc, CODE + 4);
+        assert_eq!((state.gpr[3], state.ctr), (iterations, 5 - iterations));
+        assert_eq!(pair.jit.run(&mut state, &mut memory, 2), (2, None));
+        assert_eq!(state.pc, CODE + 4);
+        assert_eq!((state.gpr[3], state.ctr), (iterations + 1, 4 - iterations));
+    }
 }
 
 #[test]
@@ -1292,6 +1384,31 @@ fn chained_loops_match_the_interpreter() {
 }
 
 #[test]
+fn integer_move_aliases_match_the_interpreter() {
+    let Some(mut pair) = Pair::new() else { return };
+    let mut random = Random(0xC0F1);
+    for (source, target) in [(0, 3), (3, 0), (3, 1), (1, 31), (31, 4), (7, 7), (31, 31)] {
+        let mut state = random_state(&mut random);
+        state.gpr[source as usize] = 0x1234_5678_8000_0000;
+        // A zero base means zero for addi, but r0 for the logical forms.
+        for word in [
+            d_form(14, target, source, 0),
+            d_form(15, target, source, 0),
+            d_form(24, source, target, 0),
+            d_form(25, source, target, 0),
+            d_form(26, source, target, 0),
+            d_form(27, source, target, 0),
+            d_form(28, source, target, 0), // andi. clears the result
+            x_form(source, target, source, 28, true),
+            x_form(source, target, source, 444, true),
+            x_form(source, target, source, 444, false), // includes the yield hint
+        ] {
+            compare(&mut pair, &[word], state.clone(), random.next(), true);
+        }
+    }
+}
+
+#[test]
 fn cached_gprs_stay_current_across_chained_blocks() {
     let Some(mut pair) = Pair::new() else { return };
     let program = [
@@ -1364,6 +1481,39 @@ fn cached_gprs_match_on_direct_and_byte_reversed_stores_and_loads() {
             compare(&mut pair, &program, state, 0xCA5E, fast);
         }
     }
+}
+
+#[test]
+fn copied_gpr_survives_source_overwrite_and_slow_access() {
+    let Some(mut pair) = Pair::exclusive() else {
+        return;
+    };
+    let mut state = ThreadState {
+        pc: CODE,
+        ..Default::default()
+    };
+    state.gpr[3] = 0x1234_5678_89AB_CDEF;
+    state.gpr[4] = u64::from(DATA + PAGE - 1);
+    // Cross a page in the software MMU and force an unaligned helper in fastmem.
+    super::set_ordered_stores(true);
+    for fast in [false, true] {
+        for access in [
+            d_form(32, 5, 4, 0),        // lwz r5,0(r4)
+            d_form(36, 5, 4, 0),        // stw r5,0(r4)
+            x_form(5, 0, 4, 20, false), // lwarx r5,0,r4
+        ] {
+            let program = [
+                x_form(3, 30, 3, 444, false), // mr r30,r3
+                d_form(14, 3, 0, 1),          // li r3,1
+                access,
+                0x2B05_0000,          // cmplwi cr6,r5,0
+                0x419A_0008,          // beq cr6,+8
+                d_form(14, 6, 30, 4), // addi r6,r30,4
+            ];
+            compare(&mut pair, &program, state.clone(), 0xC0FFEE, fast);
+        }
+    }
+    super::set_ordered_stores(false);
 }
 
 #[test]
@@ -2708,14 +2858,39 @@ fn shifted_store_code(program: &[u32], fastmem: bool) -> Vec<u32> {
             write: 0x3000,
             usage_mark: 0,
         },
-        true,
-        fastmem,
-        false,
+        super::translate::Options {
+            fast: true,
+            fastmem,
+            ..Default::default()
+        },
         &|_| None,
         |_| false,
     )
     .expect("translated")
     .code
+}
+
+#[test]
+fn shifted_vector_accesses_match_the_interpreter_at_every_offset() {
+    let Some(mut pair) = Pair::new() else { return };
+    let mut random = Random(0x5A17_0FF5);
+    for store in [0x7C23_250E, 0x7C23_254E] {
+        // Read both parts back and keep the original source live across the store.
+        let program = [
+            store,
+            x_form(2, 3, 4, 103, false), // lvx
+            x_form(6, 3, 4, 519, false), // lvlx
+            x_form(7, 3, 4, 551, false), // lvrx
+            x_form(1, 0, 5, 231, false), // stvx
+        ];
+        for offset in 0..16 {
+            let mut state = random_state(&mut random);
+            state.gpr[3] = u64::from(DATA + 0x100);
+            state.gpr[4] = offset;
+            state.gpr[5] = u64::from(DATA + 0x200);
+            compare(&mut pair, &program, state, random.next(), true);
+        }
+    }
 }
 
 #[test]
@@ -2816,6 +2991,51 @@ fn lwarx_and_stwcx_are_native_with_lse() {
         let load = shifted_store_code(&[x_form(3, 0, 4, 20, false)], fastmem);
         assert!(store.iter().any(casal), "stwcx. fastmem {fastmem}");
         assert!(load.iter().any(ldar), "lwarx fastmem {fastmem}");
+    }
+}
+
+#[test]
+fn condition_register_survives_chaining_and_round_trips_through_handlers() {
+    use super::CallAnswer;
+    for fast in [false, true] {
+        let Some(mut pair) = Pair::new() else { return };
+        let mut memory = PagedMemory::new(fast);
+        let code = [
+            d_form(11, 6 << 2, 3, 0), // cmpwi cr6,r3,0
+            0x4800_0004,              // b +4
+            SC,
+            x_form(4, 0, 0, 19, false), // mfcr r4
+            SC,
+        ];
+        for (i, word) in code.into_iter().enumerate() {
+            memory.write_u32(CODE + 4 * i as u32, word).unwrap();
+        }
+        // Repeat after the jump and syscall fallthrough have direct links.
+        for _ in 0..2 {
+            let mut state = ThreadState {
+                pc: CODE,
+                cr: 0xabcd_ef01,
+                ..Default::default()
+            };
+            let mut seen = Vec::new();
+            let mut hook = |s: &mut ThreadState, _: &mut PagedMemory, site| {
+                seen.push(s.cr);
+                if site == CODE + 8 {
+                    s.cr = 0x8765_4321;
+                    CallAnswer::Continue
+                } else {
+                    s.cr = 0x1234_5678;
+                    CallAnswer::EndSlice
+                }
+            };
+            let result = pair
+                .jit
+                .run_with_calls(&mut state, &mut memory, 20, Some(&mut hook));
+            assert_eq!(result, (5, None));
+            assert_eq!(seen, [0xabcd_ef21, 0x8765_4321]);
+            assert_eq!(state.gpr[4], 0x8765_4321);
+            assert_eq!(state.cr, 0x1234_5678);
+        }
     }
 }
 
@@ -3097,9 +3317,11 @@ fn journaled_blocks_clear_their_byte_where_chained_blocks_enter() {
                 write: 0x3000,
                 usage_mark,
             },
-            true,
-            true,
-            false,
+            super::translate::Options {
+                fast: true,
+                fastmem: true,
+                ..Default::default()
+            },
             &|_| None,
             |_| false,
         )
@@ -3519,7 +3741,7 @@ fn benchmark_far_cry_job_loop() {
 #[test]
 fn split_reservation_includes_only_crossing_conditional_veneers() {
     use super::arm64::Branch::{Always, Condition};
-    let translation = super::translate::Translation {
+    let mut translation = super::translate::Translation {
         code: vec![0; 8],
         instructions: 4,
         main_words: 4,
@@ -3540,7 +3762,9 @@ fn split_reservation_includes_only_crossing_conditional_veneers() {
     };
     let sizes = super::split_bytes(&translation);
     assert_eq!(sizes, (24, 16));
-    let block = super::place_split(&translation, 0x1000, 0x30_0000);
+    let buffer = translation.code.as_ptr();
+    let block = super::place_split(&mut translation, 0x1000, 0x30_0000);
+    assert_eq!(block.hot.as_ptr(), buffer);
     assert_eq!(sizes, (block.hot.len() * 4, block.cold.len() * 4));
 }
 
@@ -3756,9 +3980,7 @@ fn scalar_fpcr_rounding_emits_no_slow_stubs_and_chains_with_vmx() {
             write: 0x3000,
             usage_mark: 0,
         },
-        false,
-        false,
-        false,
+        super::translate::Options::default(),
         &|_| None,
         |_| false,
     )
@@ -4310,6 +4532,36 @@ fn in_block_vector_loop_preserves_proven_quiet_invariants_and_snan_priority() {
 }
 
 #[test]
+fn masked_words_set_cr0_and_branch_like_the_interpreter() {
+    let Some(mut pair) = Pair::new() else { return };
+    let mut random = Random(0xA4D5);
+    // Overwrite the source. Check the upper half, CR0 including SO, and
+    // the immediately following branch that consumes live host flags.
+    let rotate = |sh: u32, mb: u32, me: u32| {
+        (21 << 26) | (3 << 21) | (3 << 16) | (sh << 11) | (mb << 6) | (me << 1) | 1
+    };
+    for mask in [
+        d_form(28, 3, 3, 0),
+        d_form(28, 3, 3, 0x5355),
+        d_form(29, 3, 3, 0x8000),
+        d_form(29, 3, 3, 0xAF00),
+        rotate(0, 0, 7),
+        rotate(5, 16, 23),
+        rotate(0, 0, 31),
+        rotate(9, 24, 7),
+    ] {
+        for low in [0, 0x8000_0000, 0x7FFF_FFFF, u32::MAX] {
+            for bit in 0..4 {
+                let mut state = random_state(&mut random);
+                state.gpr[3] = 0xDEAD_BEEF_0000_0000 | u64::from(low);
+                let program = [mask, 0x4180_0008 | (bit << 16), 0x3884_0001];
+                compare(&mut pair, &program, state, random.next(), true);
+            }
+        }
+    }
+}
+
+#[test]
 fn carry_results_branch_on_the_wrapped_low_word() {
     let Some(mut pair) = Pair::new() else { return };
     let mut random = Random(0xADD1_C000);
@@ -4579,6 +4831,26 @@ fn release_stores_match_aligned_and_split_page_writes() {
 }
 
 #[test]
+fn word_shifts_use_six_count_bits_and_preserve_branch_state() {
+    let Some(mut pair) = Pair::new() else { return };
+    let mut random = Random(0x5157);
+    for count in 0..64 {
+        for xo in [24, 536] {
+            for record in [false, true] {
+                let mut state = random_state(&mut random);
+                state.gpr[3] = 0xFFFF_FFFF_8123_4567;
+                state.gpr[4] = 0xFFFF_FFFF_FFFF_FFC0 | count;
+                // Overwrite the count, then branch on CR0.EQ.
+                let op = x_form(3, 4, 4, xo, record);
+                let program = [op, 0x4182_0008, 0x38A5_0001];
+                let fast = count & 1 == 0;
+                compare_budget_open(&mut pair, &program, state, random.next(), fast, 1);
+            }
+        }
+    }
+}
+
+#[test]
 fn shift_counts_and_overlapping_registers_match_the_interpreter() {
     let Some(mut pair) = Pair::new() else { return };
     let mut random = Random(0x51F7);
@@ -4797,9 +5069,11 @@ fn translator_census() {
                 write: 0x3000,
                 usage_mark: 0,
             },
-            true,
-            true,
-            false,
+            super::translate::Options {
+                fast: true,
+                fastmem: true,
+                ..Default::default()
+            },
             &|_| None,
             |_| false,
         )

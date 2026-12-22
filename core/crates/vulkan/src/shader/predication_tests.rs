@@ -3,18 +3,78 @@
 
 use super::*;
 
+#[test]
+fn coissued_constant_multiply_reads_the_channel_before_the_vector_write() {
+    // MAXv R0.y = max(C1.y, C1.y) and MUL_CONST_0 R4.w = C2.x * R0.y.
+    let alu = Alu(Slot::from_words([
+        (4 << 8) | (2 << 16) | (8 << 20) | (CONSTANT_SCALAR_FIRST << 26),
+        0x41,
+        (2 << 24) | (1 << 16) | (1 << 8) | 2,
+    ]));
+    let mut b = Builder::new(Stage::Pixel, 0, &ControlConstants::default());
+    let old = b.fconst(3.0);
+    b.write_channel(0, 1, old);
+    b.alu_body(alu).unwrap();
+    assert_ne!(b.load_register_channel(0, 1), old);
+    let product = b.load_register_channel(4, 3);
+    assert!(b.body.iter().any(|(opcode, words)| {
+        opcode == op::F_MUL && words[1] == product && words[3] == old
+    }));
+}
+
+#[test]
+fn branch_state_reaches_the_matching_loop_variables() {
+    use StateRegister::*;
+    let mut b = Builder::new(Stage::Pixel, 0, &ControlConstants::default());
+    let condition = b.m.bool_constant(true);
+    let states = [
+        (Predicate, b.boolean, b.predicate, condition),
+        (Previous, b.float, b.previous, b.fconst(1.0)),
+        (Address, b.int, b.address, b.m.int_constant(2)),
+        (Skip, b.int, b.skip, b.m.int_constant(3)),
+        (TextureLod, b.float, b.texture_lod, b.fconst(4.0)),
+        (GradientH, b.vec4, b.gradients[0], b.vconst([5.0; 4])),
+        (GradientV, b.vec4, b.gradients[1], b.vconst([6.0; 4])),
+    ];
+    let before = b.state;
+    b.branch_merging(condition, |b| {
+        for (reg, _, _, value) in states {
+            b.store_state(reg, value);
+        }
+        Ok(())
+    })
+    .unwrap();
+    let merged = b.state;
+    b.enter_loop();
+    let count = b.body.iter().count();
+    b.enter_loop();
+    b.leave_loop();
+    assert_eq!(b.body.iter().count(), count, "nested loop shares storage");
+    b.leave_loop();
+    for (reg, ty, pointer, value) in states {
+        let slot = reg as usize;
+        let phi = merged[slot];
+        let loaded = b.load_state(reg);
+        assert!(b.body.iter().any(|(op, words)| {
+            op == op::PHI && words[..3] == [ty, phi, value] && words[4] == before[slot]
+        }));
+        assert!(b.body.iter().any(|i| i == (op::STORE, &[pointer, phi])));
+        assert!(b.body.iter().any(|i| i == (op::LOAD, &[ty, loaded, pointer])));
+    }
+}
+
 fn reset_register(structured: bool) -> Translated {
     let mut shader = Builder::new(Stage::Vertex, 0, &ControlConstants::default());
     let row = shader.load_constant_at(0, ConstantAddress::Absolute);
     let x = shader.component(row, 0);
     let zero = shader.fconst(0.0);
     let condition = shader.compare(op::F_ORD_GREATER_THAN, x, zero, false);
-    shader.store_predicate(condition);
+    shader.store_state(StateRegister::Predicate, condition);
     let initial = shader.initial_register(2);
     shader.write(2, 0xf, false, row).unwrap();
     let reset = |b: &mut Builder| {
         let disabled = b.m.bool_constant(false);
-        b.store_predicate(disabled);
+        b.store_state(StateRegister::Predicate, disabled);
         b.write(2, 0xf, false, initial)
     };
     if structured {
@@ -49,6 +109,42 @@ fn conditionally_restoring_an_initial_value_keeps_the_other_arm() {
         return;
     };
     assert_eq!(result, vec![[[0; 4]; 2], [inputs[1]; 2]]);
+}
+
+#[test]
+#[ignore = "requires headless Vulkan with vertex stores"]
+fn partial_exports_zero_unwritten_channels_even_when_skipped() {
+    let programs = [false, true].map(|branch| {
+        let mut b = Builder::new(Stage::Vertex, 0, &ControlConstants::default());
+        let row = b.load_constant_at(0, ConstantAddress::Absolute);
+        let x = b.component(row, 0);
+        let zero = b.fconst(0.0);
+        let positive = b.compare(op::F_ORD_GREATER_THAN, x, zero, false);
+        b.write(0, 0b0011, true, row).unwrap();
+        let write_z = |b: &mut Builder| b.write(1, 0b0100, true, row);
+        if branch {
+            b.branch_merging(positive, write_z).unwrap();
+        } else {
+            b.when_active(positive, write_z).unwrap();
+        }
+        let [xy, z] = [0, 1].map(|i| {
+            let output = b.stage_interface.outputs[i].unwrap();
+            b.compute(op::LOAD, b.vec4, &[output])
+        });
+        let result = b.compute(op::F_ADD, b.vec4, &[xy, z]);
+        let address = b.vconst([0.0; 4]);
+        b.memory_export(EXPORT_ADDRESS, 0xf, address).unwrap();
+        b.memory_export(EXPORT_DATA_FIRST, 0xf, result).unwrap();
+        b.finish()
+    });
+    let pos = 1.0_f32.to_bits();
+    let neg = (-1.0_f32).to_bits();
+    let inputs = [[pos; 4], [neg; 4]];
+    if let Some(result) =
+        super::vertex_test::exports(programs, inputs.iter().map(|row| row.as_slice()))
+    {
+        assert_eq!(result, vec![[[pos, pos, pos, 0]; 2], [[neg, neg, 0, 0]; 2]]);
+    }
 }
 
 fn pack_cf_pair(first: u64, second: u64) -> [u32; 3] {
@@ -109,26 +205,20 @@ fn scalar_ssa_registers_avoid_vec4_shuffles_and_preserve_computed_fetch_reach() 
         translate(&words, Stage::Vertex, 0, 0, 0, &ControlConstants::default()).unwrap();
     super::tests::validate(&translated.spirv);
 
-    let mut shuffles = 0usize;
-    let mut inserts = 0usize;
     let mut insts = &translated.spirv[5..];
     while let Some(&word) = insts.first() {
         let size = (word >> 16) as usize;
         match word as u16 {
-            op::VECTOR_SHUFFLE => shuffles += 1,
-            op::COMPOSITE_INSERT => inserts += 1,
+            // The epilogue extracts XY and XYZ. A register merge would produce four lanes.
+            op::VECTOR_SHUFFLE => {
+                let selectors = &insts[5..size];
+                assert!(selectors.len() < 4, "unexpected vec4 shuffle {selectors:?}");
+            }
+            op::COMPOSITE_INSERT => panic!("unexpected insert in scalar SSA mode"),
             _ => {}
         }
         insts = &insts[size..];
     }
-    assert_eq!(
-        shuffles, 0,
-        "expected zero OpVectorShuffle in scalar SSA mode"
-    );
-    assert_eq!(
-        inserts, 0,
-        "expected zero OpCompositeInsert in scalar SSA mode"
-    );
     assert_eq!(
         translated.vertex_computed,
         vec![Some(ComputedFetch {
@@ -284,6 +374,11 @@ fn spirv_loop_with_forward_condjmp_and_early_exit_break_validates_in_both_stages
         let translated = translate(&words, stage, 0, 0, 0, &control).unwrap();
         super::tests::validate(&translated.spirv);
 
+        let inspected = inspect_interface(&DecodedShader::new(&words), stage, &control, 0, 0)
+            .unwrap()
+            .expect("structured loops with forward jumps can be inspected");
+        assert_eq!(inspected.interface_difference(&translated), None);
+
         let mut loop_merges = 0usize;
         let mut insts = &translated.spirv[5..];
         while let Some(&word) = insts.first() {
@@ -416,4 +511,14 @@ fn pixel_guards_without_samples_branch_and_with_samples_keep_the_lane_mask() {
     super::tests::validate(&vertex.spirv);
     assert_eq!(merges(&vertex), merges(&vertex_masked));
     assert_eq!(vertex.spirv, vertex_masked.spirv);
+}
+
+#[test]
+fn relative_writes_cover_only_reached_registers_and_report_the_first_overflow() {
+    assert_eq!(relative_registers(4, 2, -2, 4), Ok(0b1010101));
+    assert_eq!(relative_registers(4, 59, 0, 8), Ok(1 << 63));
+    assert_eq!(
+        relative_registers(4, 2, -2, 6),
+        Err("relative destination r4 + aL -6".into())
+    );
 }

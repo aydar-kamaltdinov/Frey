@@ -4,6 +4,7 @@
 package dev.frey.emu.run
 
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.view.Surface
@@ -60,6 +61,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import dev.frey.emu.BuildConfig
 import dev.frey.emu.R
 import dev.frey.emu.core.ControllerState
 import dev.frey.emu.core.NativeCore
@@ -211,13 +213,16 @@ fun RunScreen(path: String, gameLanguage: Int, onBack: () -> Unit) {
                 null
             }
             val reportFile = File(context.getExternalFilesDir(null), REPORT_FILE)
+            val reportHeader = "Frey ${BuildConfig.VERSION_NAME} (${BuildConfig.GIT_COMMIT}), " +
+                "${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}\n"
+            fun sessionReport(handle: Long) = reportHeader + NativeCore.sessionReport(handle)
             sessions.run(
                 open = ::open,
                 publish = { session = it },
                 close = { handle ->
                     try {
                         NativeCore.setSurface(handle, null)
-                        runCatching { reportFile.writeText(NativeCore.sessionReport(handle)) }
+                        runCatching { reportFile.writeText(sessionReport(handle)) }
                     } finally {
                         NativeCore.closeSession(handle)
                     }
@@ -233,7 +238,7 @@ fun RunScreen(path: String, gameLanguage: Int, onBack: () -> Unit) {
                         val needOverlay = overlayVisible && runs % REPORT_OVERLAY_RUNS == 0
                         val needCheckpoint = runs % REPORT_SAVE_RUNS == 0
                         if (running && !needOverlay && !needCheckpoint) continue
-                        val text = NativeCore.sessionReport(handle)
+                        val text = sessionReport(handle)
                         if (!running) {
                             runCatching { reportFile.writeText(text) }
                             withContext(Dispatchers.Main) {

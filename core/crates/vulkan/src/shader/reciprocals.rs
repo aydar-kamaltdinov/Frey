@@ -14,8 +14,7 @@
 //! through the clauses (loops and jumps too): a register written again holds none. Covered:
 //! vector MUL. MULADD, the dot products and the scalar multiplies stay plain.
 
-use std::collections::HashMap;
-
+use super::loops::loop_end;
 use super::*;
 
 /// RECIP_CLAMP, RECIP_FF, RECIP_IEEE, RECIPSQ_CLAMP, RECIPSQ_FF, RECIPSQ_IEEE
@@ -23,10 +22,8 @@ const RECIPROCAL_FIRST: u32 = 17;
 const RECIPROCAL_LAST: u32 = 22;
 const VECTOR_MAX: u32 = 2;
 const VECTOR_MIN: u32 = 3;
-const SCALAR_MAX: u32 = 5;
-const SCALAR_MIN: u32 = 6;
-/// The channels of src3 a scalar operation of two operands reads
-const SCALAR_OPERANDS: [usize; 2] = [0, 3];
+/// Scalar copy operations read the W lane of the swizzled third operand.
+const SCALAR_W: u32 = 1 << 3;
 
 /// What holds a reciprocal, or a copy of one, at one point of the shader.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,29 +50,28 @@ impl Held {
 
     /// The destination channels for which `source` reads a reciprocal.
     fn channels_holding(&self, source: AluSource) -> u32 {
-        (0..4)
-            .map(|channel| 1 << channel)
-            .filter(|&channel| self.holds(source, channel))
-            .fold(0, |mask, channel| mask | channel)
-    }
-
-    /// Whether `source` reads a reciprocal for a destination channel in `mask`.
-    fn holds(&self, source: AluSource, mask: u32) -> bool {
-        source.temporary && self.registers[source.index as usize] & channels_read(source, mask) != 0
-    }
-
-    fn run(&mut self, operation: Operation) {
-        match operation {
-            Operation::Alu(alu) => self.run_alu(alu),
-            Operation::Fetch(fetch) => self.run_fetch(fetch),
+        if !source.temporary {
+            return 0;
         }
+        let held = self.registers[source.index as usize];
+        let mut mask = 0;
+        for (lane, channel) in source.channels().into_iter().enumerate() {
+            if held & (1 << channel) != 0 {
+                mask |= 1 << lane;
+            }
+        }
+        mask
+    }
+
+    fn holds(&self, source: AluSource, mask: u32) -> bool {
+        self.channels_holding(source) & mask != 0
     }
 
     fn run_alu(&mut self, alu: Alu) {
         // Both units read their operands before either writes
         let vector = vector_copy(alu).map_or(0, |source| self.channels_holding(source));
         let scalar = self.scalar_result(alu);
-        let predicated = alu.predicate_select() & 2 != 0;
+        let predicated = alu.predicate().is_some();
 
         if !alu.export() {
             self.write(Write {
@@ -102,11 +98,16 @@ impl Held {
 
     /// Whether the scalar result is a reciprocal or a copy of one.
     fn scalar_result(&self, alu: Alu) -> bool {
-        let opcode = alu.scalar_opcode();
-        let copied = scalar_copy(alu).is_some_and(|(source, channel)| self.holds(source, channel));
-        (RECIPROCAL_FIRST..=RECIPROCAL_LAST).contains(&opcode)
-            || copied
-            || (opcode == RETAIN_PREVIOUS && self.previous)
+        match alu.scalar_opcode() {
+            RECIPROCAL_FIRST..=RECIPROCAL_LAST => true,
+            RETAIN_PREVIOUS => self.previous || self.holds(alu.source(3), SCALAR_W),
+            SCALAR_MAX | SCALAR_MIN => {
+                let source = alu.source(3);
+                let [x, _, _, w] = source.channels();
+                x == w && self.holds(source, SCALAR_W)
+            }
+            _ => false,
+        }
     }
 
     /// Texels and vertex data are no reciprocals.
@@ -114,9 +115,12 @@ impl Held {
         if !matches!(fetch.opcode(), FETCH_VERTEX | FETCH_TEXTURE) {
             return;
         }
-        let channels = (0..4)
-            .filter(|channel| fetch.dest_swizzle() >> (3 * channel) & 7 != SELECT_KEEP)
-            .fold(0, |mask, channel| mask | 1 << channel);
+        let mut channels = 0;
+        for (lane, select) in fetch.dest_channels().into_iter().enumerate() {
+            if select != SELECT_KEEP {
+                channels |= 1 << lane;
+            }
+        }
         self.write(Write {
             register: fetch.dest_register(),
             indexed: false,
@@ -154,62 +158,83 @@ struct Write {
     predicated: bool,
 }
 
-#[derive(Clone, Copy)]
-enum Operation {
-    Alu(Alu),
-    Fetch(Fetch),
-}
-
 /// Per ALU instruction (its words), the destination channels for which its first and second
 /// operand may be a reciprocal. Equal instructions at different places share their answer.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct ReciprocalOperands(HashMap<u128, [u32; 2]>);
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct ReciprocalOperands(FastMap<Alu, [u32; 2]>);
 
 impl ReciprocalOperands {
-    /// Follows the reciprocals through the clauses `cfs` along every way the shader can take.
     pub(super) fn of_shader(cfs: &[Cf], slots: &[Slot]) -> Self {
         let mut found = Self::default();
-        // What holds a reciprocal where each clause starts; `None`: not reached yet
-        let mut at_clause: Vec<Option<Held>> = vec![None; cfs.len()];
-        let mut waiting = Vec::new();
-        if let Some(first) = at_clause.first_mut() {
-            *first = Some(Held::NOTHING);
-            waiting.push(0);
-        }
-
-        while let Some(index) = waiting.pop() {
-            let Some(before) = at_clause[index].clone() else {
-                continue;
-            };
-            let mut after = before.clone();
-            for operation in operations(cfs[index], slots) {
-                found.note(operation, &after);
-                after.run(operation);
-            }
-            // A clause can be skipped: by its condition, by a jump, or in some lanes only
-            if !matches!(cfs[index].opcode(), CfOpcode::Exec | CfOpcode::ExecEnd) {
-                after.join(&before);
-            }
-
-            for next in next_clauses(cfs, index) {
-                let mut joined = at_clause[next].clone().unwrap_or(Held::NOTHING);
-                joined.join(&after);
-                if at_clause[next].as_ref() != Some(&joined) {
-                    at_clause[next] = Some(joined);
-                    waiting.push(next);
-                }
+        if cfs.iter().any(|cf| {
+            matches!(
+                cf.opcode(),
+                CfOpcode::CondJmp | CfOpcode::LoopStart | CfOpcode::LoopEnd
+            )
+        }) {
+            found.follow_branches(cfs, slots);
+        } else {
+            let mut held = Held::NOTHING;
+            for &clause in cfs {
+                held = found.run_clause(clause, slots, &held);
             }
         }
         found
     }
 
-    fn note(&mut self, operation: Operation, held: &Held) {
-        let Operation::Alu(alu) = operation else {
+    /// Revisit a clause only when a new path brings in more reciprocal channels.
+    fn follow_branches(&mut self, cfs: &[Cf], slots: &[Slot]) {
+        let mut inputs = vec![None; cfs.len()];
+        inputs[0] = Some(Held::NOTHING);
+        let mut waiting = vec![0];
+        while let Some(index) = waiting.pop() {
+            let before = inputs[index].as_ref().expect("queued clause has an input");
+            let after = self.run_clause(cfs[index], slots, before);
+            for next in next_clauses(cfs, index) {
+                let mut joined = after.clone();
+                if let Some(previous) = &inputs[next] {
+                    joined.join(previous);
+                    if joined == *previous {
+                        continue;
+                    }
+                }
+                inputs[next] = Some(joined);
+                waiting.push(next);
+            }
+        }
+    }
+
+    fn run_clause(&mut self, clause: Cf, slots: &[Slot], before: &Held) -> Held {
+        let mut held = before.clone();
+        for (address, fetch) in clause.exec_instructions() {
+            let Some(&slot) = slots.get(address) else {
+                continue;
+            };
+            if fetch {
+                held.run_fetch(Fetch(slot));
+                continue;
+            }
+            let alu = Alu(slot);
+            self.note_multiply(alu, &held);
+            held.run_alu(alu);
+        }
+        // Lanes that skip a conditional EXEC keep their incoming values.
+        if clause.opcode().is_exec()
+            && !matches!(clause.opcode(), CfOpcode::Exec | CfOpcode::ExecEnd)
+        {
+            held.join(before);
+        }
+        held
+    }
+
+    /// Only vector MUL consumes the masks. Read them before either unit writes.
+    fn note_multiply(&mut self, alu: Alu, held: &Held) {
+        if alu.vector_opcode() != VECTOR_MUL {
             return;
-        };
+        }
         let operands = [1, 2].map(|number| held.channels_holding(alu.source(number)));
         if operands != [0, 0] {
-            let noted = self.0.entry(alu.0 .0).or_default();
+            let noted = self.0.entry(alu).or_default();
             noted[0] |= operands[0];
             noted[1] |= operands[1];
         }
@@ -217,86 +242,34 @@ impl ReciprocalOperands {
 
     /// Whether the first, the second operand of `alu` may be a reciprocal in a channel of `mask`.
     fn of(&self, alu: Alu, mask: u32) -> [bool; 2] {
-        let operands = self.0.get(&alu.0 .0).copied().unwrap_or_default();
+        let operands = self.0.get(&alu).copied().unwrap_or_default();
         operands.map(|channels| channels & mask != 0)
     }
 }
 
-/// The clauses that can run after clause `index`.
-fn next_clauses(cfs: &[Cf], index: usize) -> Vec<usize> {
-    let mut next = vec![index + 1];
-    match cfs[index].opcode() {
-        CfOpcode::CondJmp => next.push(cfs[index].jump_address() as usize),
-        CfOpcode::LoopStart => next.extend(loop_end(cfs, index).map(|end| end + 1)),
-        CfOpcode::LoopEnd => {
-            next.extend((0..index).filter(|&start| loop_end(cfs, start) == Some(index)))
-        }
-        _ => {}
-    }
-    next.retain(|&clause| clause < cfs.len());
-    next
-}
-
-/// The LOOP_END that closes the LOOP_START at `start` (loops nest).
-fn loop_end(cfs: &[Cf], start: usize) -> Option<usize> {
-    if cfs[start].opcode() != CfOpcode::LoopStart {
-        return None;
-    }
-    let mut depth = 0;
-    (start..cfs.len()).find(|&index| {
-        match cfs[index].opcode() {
-            CfOpcode::LoopStart => depth += 1,
-            CfOpcode::LoopEnd => depth -= 1,
-            _ => {}
-        }
-        depth == 0
-    })
-}
-
-/// The instructions an execution clause runs.
-fn operations(clause: Cf, slots: &[Slot]) -> impl Iterator<Item = Operation> + '_ {
-    let count = if clause.opcode().is_exec() {
-        clause.exec_count()
-    } else {
-        0
+/// A clause can fall through and take at most one other edge.
+fn next_clauses(cfs: &[Cf], index: usize) -> impl Iterator<Item = usize> + '_ {
+    let other = match cfs[index].opcode() {
+        CfOpcode::CondJmp => Some(cfs[index].jump_address() as usize),
+        CfOpcode::LoopStart => loop_end(cfs, index).map(|end| end + 1),
+        CfOpcode::LoopEnd => (0..index)
+            .rev()
+            .find(|&start| loop_end(cfs, start) == Some(index)),
+        _ => None,
     };
-    (0..count).filter_map(move |index| {
-        let slot = *slots.get((clause.exec_address() + index) as usize)?;
-        // Two bits per instruction, the lower one set for a fetch
-        let fetch = clause.exec_sequence() >> (2 * index) & 1 != 0;
-        Some(if fetch {
-            Operation::Fetch(Fetch(slot))
-        } else {
-            Operation::Alu(Alu(slot))
-        })
-    })
-}
-
-/// The register channels `source` reads for the destination channels in `mask`.
-fn channels_read(source: AluSource, mask: u32) -> u8 {
-    let channels = source.channels();
-    (0..4)
-        .filter(|channel| mask & (1 << channel) != 0)
-        .fold(0, |read, channel| read | 1 << channels[channel])
+    std::iter::once(index + 1)
+        .chain(other)
+        .filter(move |&next| next < cfs.len())
 }
 
 /// The operand a vector move copies: Microsoft's compiler writes it as the larger of a value
 /// and itself.
 fn vector_copy(alu: Alu) -> Option<AluSource> {
-    let same = alu.source(1) == alu.source(2);
-    (matches!(alu.vector_opcode(), VECTOR_MAX | VECTOR_MIN) && same).then(|| alu.source(1))
-}
-
-/// The operand a scalar move copies and the mask of the channel it reads.
-fn scalar_copy(alu: Alu) -> Option<(AluSource, u32)> {
-    let source = alu.source(3);
-    let [x, w] = SCALAR_OPERANDS.map(|operand| source.channels()[operand]);
-    let copies = match alu.scalar_opcode() {
-        SCALAR_MAX | SCALAR_MIN => x == w,
-        RETAIN_PREVIOUS => true,
-        _ => false,
-    };
-    copies.then_some((source, 1 << SCALAR_OPERANDS[1]))
+    if !matches!(alu.vector_opcode(), VECTOR_MAX | VECTOR_MIN) {
+        return None;
+    }
+    let source = alu.source(1);
+    (source == alu.source(2)).then_some(source)
 }
 
 impl Builder {
@@ -442,6 +415,35 @@ mod tests {
     }
 
     #[test]
+    fn sampler_retry_keeps_reciprocal_guards() {
+        let mut shader = DecodedShader::new(&super::super::tests::sampler_overflow_program());
+        let first = shader.slots.len() as u64;
+        shader
+            .slots
+            .extend([RECIPSQ_R0W, MUL_BY_R0W].map(Slot::from_words));
+        shader
+            .clauses
+            .insert(0, Cf(clause(CfOpcode::Exec, first) | 2 << 12));
+
+        let compile = |mode| {
+            translate_decoded(
+                &shader,
+                Stage::Pixel,
+                0,
+                0,
+                0,
+                &ControlConstants::default(),
+                DeviceOptions::default(),
+                mode,
+            )
+            .unwrap()
+        };
+        let retry = compile(SamplerMode::Instruction);
+        assert_eq!(retry.sampler_mode, SamplerMode::FetchConstants);
+        assert_eq!(retry.spirv, compile(SamplerMode::FetchConstants).spirv);
+    }
+
+    #[test]
     fn a_loop_brings_a_reciprocal_back_to_its_start() {
         let body = [exec(CfOpcode::Exec, 0), exec(CfOpcode::Exec, 1)];
         let code = [MUL_BY_R0W, RECIPSQ_R0W];
@@ -516,6 +518,23 @@ mod tests {
             code = &code[size..];
         }
         guarded
+    }
+
+    #[test]
+    fn matching_predicates_do_not_prove_a_product_is_safe() {
+        // With C0 = FLT_MAX, C1 = 2 and C2 = 0, R9 overflows and the overwrite
+        // supplies zero. Even though the reciprocal cannot reach this MUL, dropping
+        // the zero guard would let infinity * 0 reach the exported position.
+        let multiply_constants = [0xc8070009, 0, 0x01000100]; // R9.xyz = C0 * C1
+        let when_clear = |[a, b, c]: [u32; 3]| [a, b | (2 << 27), c];
+        let overwrite = [0xc8080000, 0, 0x02020200]; // R0.w = MAX(C2.w, C2.w)
+        let code = [
+            multiply_constants,
+            RECIPSQ_R0W,
+            when_clear(overwrite),
+            when_clear(MUL_BY_R0W),
+        ];
+        assert_eq!(guarded_products(&code), 3);
     }
 
     /// An overflowed R2 makes R0.w 0 beside an infinite R9: the product has to be 0, not NaN.

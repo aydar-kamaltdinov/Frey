@@ -49,14 +49,12 @@ use crate::geometry_state::{
     primitive, reg, MULTI_PRIM_IB_ENABLE, SOURCE_AUTO, SOURCE_DMA, TESS_MODE_ADAPTIVE,
     TESS_MODE_MASK,
 };
-use crate::guest_data::{
-    float_to_half, read_swapped_words, read_vertex_words, swapped_words_equal,
-};
+use crate::guest_data::{float_to_half, read_vertex_words, swapped_words_equal};
 use crate::index_cache;
 use crate::texture_descriptors::{DrawTextures, TextureViews};
 use crate::resolve_memory::{find_band, overlap, stale_after, BandCandidate, Layout, Ranges};
 use crate::sampler_cache::{self, SamplerOverride, TextureBinding};
-use crate::shader::{self, Translated};
+use crate::shader::{self, Translated, ALPHA_FUNCTION_ALWAYS};
 use crate::slot_descriptors::ImageBindings;
 use crate::submission_slot::{Slot, SAMPLE_QUERIES};
 use crate::upload::UPLOAD_BYTES;
@@ -79,9 +77,13 @@ mod draw_setup;
 mod early_writes;
 mod edram_claims;
 mod frame;
+mod interpreted_draw;
+mod interpreter_measure;
+use interpreted_draw::{interpreter_mode, InterpreterMode, InterpreterState, PROGRAM_WORDS};
 mod memexport;
 mod pass;
 mod pipeline_build;
+mod pipeline_compile;
 mod readback_debug;
 mod resolve_pass;
 mod resolved_cube;
@@ -94,20 +96,22 @@ mod targets;
 mod texture_bind;
 mod texture_memo;
 mod texture_upload;
+mod vertex_copy;
 mod vertex_upload;
+mod viewport;
 mod visibility;
 mod writeback;
 
 use attachment_clear::{has_pending_attachment_clear, PendingClear, PendingDepthClear};
 use draw_textures::LastTextures;
 use texture_memo::{TextureFootprint, TextureMemoEntry, TextureMemoKind, MAX_MEMO_RESOLVE_PARTS};
-use pipeline_build::{build_pipeline, build_pipeline_from, build_pipeline_spec};
+use pipeline_build::build_pipeline;
 use resolved_cube::ResolvedCube;
 use submission::{Flight, Garbage};
 use writeback::{ReadbackSource, ResolveWriteback, Writeback};
 
 /// RB_SURFACE_INFO MSAA field of 2x surfaces, and where the console's resolved depth sample
-/// lies from the pixel centre there (`folded_transform`)
+/// lies from the pixel centre there (`viewport`)
 const MSAA_2X_SAMPLES: u32 = 1;
 const MSAA_2X_SAMPLE: (f32, f32) = (-0.25, 0.25);
 const MSAA_4X_SAMPLES: u32 = 2;
@@ -415,7 +419,6 @@ const DEPTH_FLOAT: u32 = 1 << 16;
 const COPY_CONTROL_DEPTH_CLEAR: u32 = 1 << 9;
 /// RB_COLORCONTROL alpha test: function (adreno_compare_func) and enable; RB_ALPHA_REF
 const ALPHA_FUNCTION_MASK: u32 = 0x7;
-const ALPHA_FUNCTION_ALWAYS: u32 = 7;
 const ALPHA_TEST_ENABLE: u32 = 1 << 3;
 /// RB_COLORCONTROL (Mesa rnndb adreno-a2xx.xml): shader color 0 alpha masks sample
 /// coverage independently of alpha testing and blending.
@@ -466,9 +469,7 @@ const FETCH_TYPE_TEXTURE: u32 = 2;
 const TEXTURE_STACKED: u32 = 1 << 10;
 const TEXTURE_DIMENSION_CUBE: u32 = 3;
 pub(crate) const TEXTURE_SLOTS: u32 = shader::TEXTURE_BINDINGS;
-/// Legacy fragments can use the vertex range. Preserve their raw words as well as
-/// the vertex declarations when comparing the combined draw's memo key.
-const DRAW_TEXTURE_WORDS: usize = (TEXTURE_SLOTS + shader::VERTEX_TEXTURES) as usize;
+const DRAW_TEXTURE_WORDS: usize = TEXTURE_SLOTS as usize;
 
 /// Vertex cache events listed in the report (`FREY_LOG_VERTICES=1` prints all)
 const VERTEX_JOURNAL_EVENTS: usize = 300;
@@ -529,15 +530,9 @@ pub(crate) struct PipelineKey {
 /// Values already fixed when a draw's pipeline key is chosen.
 struct DrawKeyInputs {
     topology: vk::PrimitiveTopology,
-    color_control: u32,
-    target_key: TargetKey,
-    scale: u32,
-    sample_scale: u32,
-    clip_cntl: u32,
-    clip_disabled: bool,
+    control: DrawControl,
     vertex: u64,
     pixel: u64,
-    alpha_to_coverage: bool,
     tessellated: bool,
     exporting: bool,
 }
@@ -578,8 +573,16 @@ struct EarlyCullCounts {
     color_encoding: u64,
 }
 
-/// What `prepare_draw_raster` decided, under the names `draw_color_with` already uses.
+/// The CPU bounds check and the recorded draw must use the same projection.
+struct DrawViewport {
+    transform: [f32; 8],
+    viewport: vk::Viewport,
+    vport_snap: [f32; 8],
+    round_mode: u32,
+}
+
 struct DrawRasterPlan {
+    projection: DrawViewport,
     rectangles: bool,
     topology: vk::PrimitiveTopology,
     key: PipelineKey,
@@ -598,139 +601,8 @@ struct DrawRasterPlan {
 
 struct Shader {
     vertex_plan: vertex_upload::VertexPlan,
-    translated: Translated,
     module: std::sync::Arc<crate::shader_module::LazyShaderModule>,
-    /// Its program for the interpreter: first entry in `programs`, exports depth; or why it
-    /// cannot run there (`interpreter::lower`)
-    program: Result<(u32, bool, usize), String>,
-}
-
-/// When draws use the interpreter (env FREY_INTERPRETER: "hybrid" draws with it while a draw's
-/// own pipeline is being made, "only" every draw it can run; off by default)
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum InterpreterMode {
-    Off,
-    Hybrid,
-    Only,
-}
-
-fn select_draw_pipeline(
-    translated: crate::pipeline_pool::PipelineRef,
-    interpreted: Option<(crate::pipeline_pool::PipelineRef, [u32; 2])>,
-) -> (crate::pipeline_pool::PipelineRef, Option<[u32; 2]>) {
-    match interpreted {
-        Some((pipeline, programs)) => (pipeline, Some(programs)),
-        None => (translated, None),
-    }
-}
-
-#[cfg(test)]
-mod draw_pipeline_selection_tests {
-    use super::select_draw_pipeline;
-
-    #[test]
-    fn a_refused_interpreter_keeps_the_translated_pipeline() {
-        use crate::pipeline_pool::PipelineRef;
-        use ash::vk::{self, Handle};
-
-        let translated = vk::Pipeline::from_raw(1);
-        let interpreted = vk::Pipeline::from_raw(2);
-        let (selected, programs) = select_draw_pipeline(PipelineRef::Ready(translated), None);
-        assert!(matches!(selected, PipelineRef::Ready(pipeline) if pipeline == translated));
-        assert_eq!(programs, None);
-
-        let (selected, programs) = select_draw_pipeline(
-            PipelineRef::Ready(translated),
-            Some((PipelineRef::Ready(interpreted), [0, 1])),
-        );
-        assert!(matches!(selected, PipelineRef::Ready(pipeline) if pipeline == interpreted));
-        assert_eq!(programs, Some([0, 1]));
-    }
-}
-
-/// Debugging (env FREY_INTERPRETER_DRAWS=a-b): the interpreter draws only draws a..b (the
-/// renderer's draw count), to find a draw it gets wrong
-fn interpreter_draw_range() -> Option<std::ops::Range<u64>> {
-    static RANGE: std::sync::OnceLock<Option<std::ops::Range<u64>>> = std::sync::OnceLock::new();
-    RANGE
-        .get_or_init(|| {
-            let text = std::env::var("FREY_INTERPRETER_DRAWS").ok()?;
-            let (a, b) = text.split_once('-')?;
-            Some(a.parse().ok()?..b.parse().ok()?)
-        })
-        .clone()
-}
-
-/// Debugging (env FREY_INTERPRETER_SHADERS=prefix,...): the interpreter draws only draws whose
-/// vertex or pixel shader hash starts with one of them
-fn interpreter_shader_filter() -> Option<Vec<String>> {
-    static FILTER: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
-    FILTER
-        .get_or_init(|| {
-            Some(
-                std::env::var("FREY_INTERPRETER_SHADERS")
-                    .ok()?
-                    .split(',')
-                    .map(str::to_string)
-                    .collect(),
-            )
-        })
-        .clone()
-}
-
-fn interpreter_stages() -> &'static str {
-    static STAGES: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    STAGES.get_or_init(|| std::env::var("FREY_INTERPRETER_STAGES").unwrap_or_default())
-}
-
-/// The interpreter's FREY_PS_SHOW constants for a pixel shader (`InterpreterState::show`)
-fn show_for(pixel_hash: u64) -> [i32; 3] {
-    let none = crate::interpreter::SHOW_DISABLED;
-    static ENV: std::sync::OnceLock<Option<(String, String)>> = std::sync::OnceLock::new();
-    let Some((what, prefix)) = ENV
-        .get_or_init(|| {
-            Some((
-                std::env::var("FREY_PS_SHOW").ok()?,
-                std::env::var("FREY_PS_SHOW_HASH").ok()?,
-            ))
-        })
-        .clone()
-    else {
-        return none;
-    };
-    if !format!("{pixel_hash:016x}").starts_with(&prefix) {
-        return none;
-    }
-    let scale: f32 = env_once!("FREY_PS_SHOW_SCALE")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1.0 / 16.0);
-    crate::interpreter::show_constants(&what, scale).unwrap_or(none)
-}
-
-fn interpreter_mode() -> InterpreterMode {
-    static MODE: std::sync::OnceLock<InterpreterMode> = std::sync::OnceLock::new();
-    // Off by default: on Adreno 830 the interpreter's pixel shader runs ~100x slower than a
-    // translated one (GoW: 1.3 s of GPU a frame), too slow to stand in even for a few frames
-    *MODE.get_or_init(|| match std::env::var("FREY_INTERPRETER").as_deref() {
-        Ok("hybrid") => InterpreterMode::Hybrid,
-        Ok("only") => InterpreterMode::Only,
-        _ => InterpreterMode::Off,
-    })
-}
-
-/// Words of the interpreter's program buffer (`programs`): 4 MiB
-const PROGRAM_WORDS: usize = 1 << 20;
-
-/// An interpreter pipeline's fixed state: the pipeline key without its shaders, the pixel
-/// program's depth export and the targets the pixel shader clamps (specialization constants)
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct InterpreterState {
-    key: PipelineKey,
-    writes_depth: bool,
-    /// The vertex and pixel programs' register files (`interpreter::register_file`)
-    register_files: [usize; 2],
-    /// Debugging (FREY_PS_SHOW with FREY_PS_SHOW_HASH): shown register, component, scale bits
-    show: [i32; 3],
+    program: interpreted_draw::Program,
 }
 
 /// Passes taller than this many rows are logged by FREY_TALL_PASS_LOG
@@ -782,9 +654,9 @@ struct Resolved {
     version: u64,
     /// Changes whenever another output marks rows of this output stale (`mark_written`).
     stale_version: u64,
-    /// Latest `version` whose contents have been written back to guest memory. While less than
-    /// `version`, guest RAM lags behind the GPU image and `PAGE_GPU_READ` traps CPU reads.
-    materialized_version: u64,
+    /// Guest byte ranges written since the last readback was queued. A band
+    /// shares its parent's Vulkan image, but can touch only its own allocation.
+    pending_readback: Ranges,
     /// Resolve layout parameters when this output can be materialized back to guest RAM.
     writeback: Option<ResolveWriteback>,
     /// True when a 7e3 float EDRAM target was resolved via FORMAT_2_10_10_10 as a bit-exact
@@ -821,7 +693,7 @@ impl Resolved {
             layout,
             version,
             stale_version: 0,
-            materialized_version: 0,
+            pending_readback: Ranges::default(),
             writeback: None,
             float10_alias: false,
             memory,
@@ -999,8 +871,7 @@ impl DrawStages {
 struct SlotTexture {
     words: [u32; 6],
     sampler: SamplerOverride,
-    binding: (vk::ImageView, vk::Sampler),
-    memory_only: bool,
+    texture: DrawTexture,
 }
 
 #[derive(Clone, Copy)]
@@ -1157,11 +1028,9 @@ struct PositionStream {
 struct VertexUploadInputs<'a> {
     indices: &'a [u32],
     cached_indices: Option<index_cache::Range>,
-    vertex: u64,
-    pixel: u64,
+    shaders: &'a DrawShaders,
     maximum_index: Option<u32>,
     lowest_index: u32,
-    tessellated: bool,
     rectangles: bool,
     /// The pixels the draw can reach: a pixel shader's memory export has records for each
     scissor: vk::Rect2D,
@@ -1241,10 +1110,8 @@ struct PipelineLookupInputs<'a> {
 
 /// The shaders one draw runs, after memexport and null-pixel substitutions.
 struct DrawShaders {
-    vertex: u64,
-    pixel: u64,
-    tessellated: bool,
-    exporting: bool,
+    vertex: shaders::SelectedShader,
+    pixel: shaders::SelectedShader,
     null_pixel: bool,
 }
 
@@ -1269,7 +1136,7 @@ struct DrawPassInputs<'a> {
     target_key: TargetKey,
     scissor: vk::Rect2D,
     scale: u32,
-    pixel: u64,
+    exported_colors: u32,
     color_mask: u32,
     transform: &'a [f32; 8],
     slots: &'a [u32; shader::VERTEX_SLOTS],
@@ -1952,8 +1819,6 @@ pub struct VulkanRenderer {
     restart_draw: bool,
     /// Draws prepared again after the upload buffer filled (report)
     draws_restarted: u64,
-    /// Per pixel shader (its words' hash): texture fetch constants referenced by its microcode
-    textures_used: HashMap<u64, Vec<(u32, Option<(u32, bool)>)>>,
     /// This draw's bool and loop constants (`control_constants`)
     control: shader::ControlConstants,
     pipelines: HashMap<PipelineKey, crate::pipeline_pool::PipelineRef>,
@@ -2247,16 +2112,10 @@ pub struct VulkanRenderer {
     /// of the stamps of `previous_draw_textures` and `slot_textures`
     resolved_generation: u64,
     slot_textures_reused: u64,
-    /// Per vertex fetch constant: its words, the words its cache entry covers, the answer and
-    /// the stamp (memory epoch, submission, cache evictions) of its last answer from the
-    /// vertex cache; answers taken from there (`upload_vertex_words`)
-    vertex_slot_memo:
-        [Option<((u32, u32), u32, SlotBase, (Option<u64>, u64, u64))>; VERTEX_FETCH_CONSTANTS],
+    /// Last cached binding for each vertex fetch constant.
+    vertex_slot_memo: [Option<vertex_upload::SlotMemo>; VERTEX_FETCH_CONSTANTS],
     vertex_slots_reused: u64,
-    /// Ranges of the vertex fields fetch indices are made from (bone indices), by mesh
-    field_ranges: crate::vertex_index_reach::FieldRanges,
-    /// Those of the draw being prepared (kept for its allocation)
-    field_bounds: Vec<(crate::vertex_index_reach::FetchedField, (f32, f32))>,
+    vertex_ranges: vertex_upload::VertexRanges,
     /// The descriptor set and constants offset bound last in the open command buffer
     last_binding: Option<(u64, vk::DescriptorSet, u32)>,
     /// The texture set bound last in the open command buffer
@@ -2532,7 +2391,6 @@ impl VulkanRenderer {
                 preparing_draw: false,
                 restart_draw: false,
                 draws_restarted: 0,
-                textures_used: HashMap::default(),
                 control: Default::default(),
                 pipelines: HashMap::default(),
                 interpreter,
@@ -2672,8 +2530,7 @@ impl VulkanRenderer {
                 resolved_generation: 0,
                 slot_textures_reused: 0,
                 vertex_slot_memo: [None; VERTEX_FETCH_CONSTANTS],
-                field_ranges: Default::default(),
-                field_bounds: Vec::new(),
+                vertex_ranges: Default::default(),
                 vertex_slots_reused: 0,
                 texture_memo_misses: [0; 5],
                 index_lists_unkept: [0; 4],
@@ -2939,45 +2796,8 @@ fn begin_target_pass(
     };
 }
 
-/// The texels of a texture of 32-bit words (`source`, endian swapped) `size` = (width, height,
-/// pitch) in texels, as 32-bit floats: the words themselves, or (`depth`) the depth of each
-/// D24FS8 word (24_8 float)
-fn float_word_texels(source: &[u8], size: (u32, u32, u32), tiled: bool, depth: bool) -> Vec<u8> {
-    let (width, height, pitch) = size;
-    let mut texels = texture_upload::gather_linear_texels(source, width, height, pitch, tiled, 4);
-    if depth {
-        for word in texels.as_chunks_mut::<4>().0 {
-            *word = crate::depth_color::clear_depth(u32::from_le_bytes(*word), true).to_le_bytes();
-        }
-    }
-    texels
-}
-
 /// Bytes of a 32:32:32 float texel in memory
 const THREE_FLOAT_BYTES: u32 = 12;
-
-/// The texels of a 32:32:32 float texture (swapped little-endian `source`, `size` = width,
-/// height, pitch in texels) as four floats each, W 1
-fn three_float_texels(
-    source: &[u8],
-    (width, height, pitch): (u32, u32, u32),
-    tiled: bool,
-) -> Vec<u8> {
-    let texel = THREE_FLOAT_BYTES as usize;
-    let mut texels = Vec::with_capacity((width * height * 16) as usize);
-    for y in 0..height {
-        for x in 0..width {
-            let index = if tiled {
-                tiling::tiled_offset(x, y, pitch, THREE_FLOAT_BYTES)
-            } else {
-                y * pitch + x
-            } as usize;
-            texels.extend_from_slice(&source[index * texel..(index + 1) * texel]);
-            texels.extend_from_slice(&1.0f32.to_le_bytes());
-        }
-    }
-    texels
-}
 
 /// Guest source block edge and bytes per block for formats we upload from memory.
 fn texture_source_element(format: u32) -> Option<(u32, u32)> {
@@ -3558,8 +3378,11 @@ pub(crate) fn make_pipeline_layout(
                         .binding(shader::BINDING_FIRST_TEXTURE + slot)
                         .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                         .descriptor_count(1)
-                        // Vertex shaders fetch textures too (`shader::VERTEX_TEXTURE_FIRST`)
-                        .stage_flags(stages),
+                        .stage_flags(if slot < shader::VERTEX_TEXTURE_FIRST {
+                            vk::ShaderStageFlags::FRAGMENT
+                        } else {
+                            vk::ShaderStageFlags::VERTEX
+                        }),
                 );
             }
             // Pushed at the draws with push descriptors (`texture_descriptors::DrawTextures::Push`)

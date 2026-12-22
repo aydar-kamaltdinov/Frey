@@ -95,6 +95,31 @@ impl Input {
         // Bound the cold scan and its scratch fallback, even for very sparse index buffers.
         (range.valid() && range.bytes <= 4 << 20).then_some(range)
     }
+
+    fn decode_bounds(self, bytes: &[u8], first: u32, indices: &[u32]) -> Option<ObjectBounds> {
+        let mut vertices = bounds_indices(indices).map(|index| {
+            let start = ((index - first) * self.fetch.stride * 4) as usize;
+            let mut words = [0; 4];
+            let end = start + self.fetch.words as usize * 4;
+            copy_swapped_words(&bytes[start..end], &mut words, self.vertex_info & 3);
+            self.fetch.decode(&words)
+        });
+        let mut bounds = ObjectBounds::from_vertex(vertices.next()??);
+        for vertex in vertices {
+            bounds.include(vertex?);
+        }
+        Some(bounds)
+    }
+}
+
+/// Shared vertices cannot extend the bounds twice. A slot collision only
+/// causes another decode, since we compare the full index before skipping.
+fn bounds_indices(indices: &[u32]) -> impl Iterator<Item = u32> + '_ {
+    let mut recent = [u32::MAX; 64]; // Input::vertices requires indices below 2^24.
+    indices.iter().copied().filter(move |&index| {
+        let slot = &mut recent[index as usize % 64];
+        std::mem::replace(slot, index) != index
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -209,17 +234,7 @@ impl Cache {
                 &self.vertex_bytes
             }
         };
-        let mut vertices = self.indices.iter().map(|&index| {
-            let start = ((index - first) * input.fetch.stride * 4) as usize;
-            let mut words = [0; 4];
-            let end = start + input.fetch.words as usize * 4;
-            copy_swapped_words(&bytes[start..end], &mut words, input.vertex_info & 3);
-            input.fetch.decode(&words)
-        });
-        let mut bounds = ObjectBounds::from_vertex(vertices.next()??);
-        for vertex in vertices {
-            bounds.include(vertex?);
-        }
+        let bounds = input.decode_bounds(bytes, first, &self.indices)?;
         if vertex_range.version(bus) != Some(vertex_version)
             || index_range.version(bus) != Some(index_version)
         {
@@ -239,5 +254,15 @@ impl Cache {
             },
         );
         Some(bounds)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn shared_vertices_are_skipped_but_colliding_indices_are_kept() {
+        let indices = [1, 2, 3, 3, 2, 4, 65, 1, 65];
+        let kept = super::bounds_indices(&indices).collect::<Vec<_>>();
+        assert_eq!(kept, [1, 2, 3, 4, 65, 1, 65]);
     }
 }

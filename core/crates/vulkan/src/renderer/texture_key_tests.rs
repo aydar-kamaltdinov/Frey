@@ -7,24 +7,6 @@ use super::{
 };
 
 #[test]
-fn a_24_8_float_texture_is_sampled_as_its_float_depth() {
-    // E4M20 0.5 with stencil A5, then 0.25 with stencil 5A; a pitch wider than the texture
-    let words = [0xE000_00A5u32, 0xD000_005A, 0xFFFF_FFFF];
-    let source: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let texels = super::float_word_texels(&source, (2, 1, 3), false, true);
-    let depths: Vec<f32> = texels
-        .chunks_exact(4)
-        .map(|t| f32::from_le_bytes(t.try_into().unwrap()))
-        .collect();
-    assert_eq!(depths, [0.5, 0.25]);
-    // 32-bit float textures keep their words
-    assert_eq!(
-        super::float_word_texels(&source, (2, 1, 3), false, false),
-        source[..8]
-    );
-}
-
-#[test]
 fn strips_sampler_bits_from_texture_key_word0() {
     // Same tiled/pitch/sRGB texture with different clamp_x/y/z bits (GoW1 pattern)
     assert_eq!(

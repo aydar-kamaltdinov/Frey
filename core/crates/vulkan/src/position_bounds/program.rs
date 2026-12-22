@@ -35,7 +35,7 @@ impl PositionFetch {
             format::K_32_32_32_32_FLOAT => (4, 4),
             _ => return None,
         };
-        let swizzle = std::array::from_fn(|lane| (fetch.dest_swizzle() >> (3 * lane)) & 7);
+        let swizzle = fetch.dest_channels();
         let stride = fetch.vertex_stride();
         let offset = fetch.vertex_offset();
         if fetch.0.bit(VERTEX_FETCH_MINI_BIT)
@@ -118,7 +118,7 @@ impl PositionProgram {
                 let count = clause.exec_count() as usize;
                 first_instruction = first_instruction.min(address);
                 for (i, &slot) in slots.get(address..address + count)?.iter().enumerate() {
-                    if (clause.exec_sequence() >> (2 * i)) & 1 != 0 {
+                    if clause.exec_flags().is_fetch(i as u32) {
                         let fetch = Fetch(slot);
                         let dest = fetch.dest_register() as usize;
                         fetched[dest] = if intact_vertex_id && fetch.opcode() == FETCH_VERTEX {
@@ -126,7 +126,7 @@ impl PositionProgram {
                         } else {
                             None
                         };
-                        intact_vertex_id &= dest != 0 || fetch.dest_swizzle() & 7 == 7;
+                        intact_vertex_id &= !fetch.writes_vertex_index();
                         continue;
                     }
                     let alu = Alu(slot);
@@ -169,7 +169,7 @@ impl PositionProgram {
                         || alu.vector_dest_relative()
                         || alu.scalar_dest_relative()
                         || alu.has_relative_constant()
-                        || alu.predicate_select() >= 2
+                        || alu.predicate().is_some()
                     {
                         return None;
                     }

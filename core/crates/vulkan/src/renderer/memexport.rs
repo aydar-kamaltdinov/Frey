@@ -77,14 +77,6 @@ impl Writes {
 }
 
 impl VulkanRenderer {
-    /// Memory-export records one vertex or pixel of shader `key` writes: 0 when it exports none.
-    pub(super) fn exported_records(&self, key: u64) -> u32 {
-        match &self.shaders[&key] {
-            Ok(shader) if shader.translated.memexport => shader.translated.memexport_records,
-            _ => 0,
-        }
-    }
-
     /// Makes earlier exports visible before reading guest inputs for this draw.
     pub(super) fn synchronize_draw_exports(
         &mut self,
@@ -192,7 +184,7 @@ impl VulkanRenderer {
         }
         let shader = |key: u64| self.shaders.get(&key).and_then(|s| s.as_ref().ok());
         if let Some(vs) = shader(vertex) {
-            for &constant in &vs.translated.vertex_slots {
+            for &constant in &vs.interface().vertex_slots {
                 let base = reg::FETCH_CONSTANTS + 2 * constant;
                 let (address, size) = (r.get(base) & !3, (r.get(base + 1) >> 2) & 0xFF_FFFF);
                 if touches(address, size * 4) {
@@ -204,7 +196,7 @@ impl VulkanRenderer {
             }
         }
         for translated in [shader(vertex), shader(pixel)].into_iter().flatten() {
-            for &constant in &translated.translated.textures {
+            for &constant in &translated.interface().textures {
                 let base = reg::FETCH_CONSTANTS + 6 * constant;
                 let w1 = r.get(base + 1) & 0xFFFF_F000;
                 let w5 = r.get(base + 5) & 0xFFFF_F000;

@@ -10,7 +10,7 @@
 //! first and refers to ALU/FETCH instructions by 96-bit slot address.
 
 /// A 96-bit instruction as one number (word 0 = bits 0-31).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Slot(pub u128);
 
 impl Slot {
@@ -112,6 +112,25 @@ pub enum AllocBuffer {
     Memory,
 }
 
+/// EXEC packs two flags per instruction, starting with the lowest pair.
+/// The two flags are independent: both ALU and FETCH may serialize.
+#[derive(Clone, Copy)]
+pub struct ExecSequence(pub u32);
+
+impl ExecSequence {
+    pub fn starting_at(self, index: u32) -> Self {
+        Self(self.0 >> (2 * index))
+    }
+
+    pub fn is_fetch(self, index: u32) -> bool {
+        self.starting_at(index).0 & 1 != 0
+    }
+
+    pub fn serializes(self, index: u32) -> bool {
+        self.starting_at(index).0 & 2 != 0
+    }
+}
+
 /// One 48-bit CF instruction (`instr_cf_t`), as its low 48 bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cf(pub u64);
@@ -126,13 +145,16 @@ impl Cf {
     }
 
     // EXEC family (`instr_cf_exec_t`)
+    const EXEC_COUNT_BITS: u32 = 3;
+    pub const MAX_EXEC_COUNT: usize = (1 << Self::EXEC_COUNT_BITS) - 1;
+
     /// First ALU/FETCH slot, in the low field before the count at bit 12.
     /// Fable II's Xenos shaders use slots beyond the A2xx 9-bit range.
     pub fn exec_address(self) -> u32 {
         self.bits(0, 12)
     }
     pub fn exec_count(self) -> u32 {
-        self.bits(12, 3)
+        self.bits(12, Self::EXEC_COUNT_BITS)
     }
     pub fn exec_yield(self) -> bool {
         self.bits(15, 1) != 0
@@ -141,6 +163,22 @@ impl Cf {
     pub fn exec_sequence(self) -> u32 {
         self.bits(16, 12)
     }
+    pub fn exec_flags(self) -> ExecSequence {
+        ExecSequence(self.exec_sequence())
+    }
+
+    /// Slot address and FETCH flag for each instruction in execution order.
+    /// Non-EXEC control-flow instructions have no instruction slots.
+    pub fn exec_instructions(self) -> impl Iterator<Item = (usize, bool)> {
+        let count = if self.opcode().is_exec() {
+            self.exec_count()
+        } else {
+            0
+        };
+        let sequence = self.exec_flags();
+        (0..count).map(move |i| ((self.exec_address() + i) as usize, sequence.is_fetch(i)))
+    }
+
     pub fn exec_vertex_cache(self) -> u32 {
         self.bits(28, 6)
     }
@@ -239,6 +277,14 @@ impl AluSource {
     pub fn channels(&self) -> [u32; 4] {
         std::array::from_fn(|i| ((self.swizzle >> (2 * i)) + i as u32) & 3)
     }
+
+    /// Source channels needed for the selected destination lanes.
+    pub fn read_mask(self, lanes: u32) -> u8 {
+        let channels = self.channels();
+        (0..4)
+            .filter(|lane| lanes & (1 << lane) != 0)
+            .fold(0, |read, lane| read | 1 << channels[lane])
+    }
 }
 
 /// The operands of MUL/ADD/SUB_CONST_0/1 (`Alu::constant_scalar_operands`).
@@ -255,7 +301,7 @@ pub struct ConstantScalarOperands {
 pub const CONSTANT_SCALAR_FIRST: u32 = 42;
 pub const CONSTANT_SCALAR_LAST: u32 = 47;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Alu(pub Slot);
 
 impl Alu {
@@ -293,6 +339,14 @@ impl Alu {
     /// 0/1: unpredicated; 2: execute when the predicate is false; 3: when true
     pub fn predicate_select(self) -> u32 {
         self.0.bits(32 + 27, 2)
+    }
+    /// Required predicate value, or None when this instruction always runs.
+    pub fn predicate(self) -> Option<bool> {
+        match self.predicate_select() {
+            2 => Some(false),
+            3 => Some(true),
+            _ => None,
+        }
     }
     /// Addressing mode for relative constant operands (bit 61): `true` selects `a0` (`MOVA*`),
     /// `false` selects the loop counter `aL` (`LOOP_START`).
@@ -509,6 +563,12 @@ pub const FETCH_GET_COMPUTED_LOD: u32 = 17;
 pub const FETCH_SET_GRADIENTS_HORIZONTAL: u32 = 25;
 pub const FETCH_SET_GRADIENTS_VERTICAL: u32 = 26;
 
+/// Special destination selectors beyond the four fetched components.
+pub const SELECT_ZERO: u32 = 4;
+pub const SELECT_ONE: u32 = 5;
+pub const SELECT_RESERVED: u32 = 6;
+pub const SELECT_KEEP: u32 = 7;
+
 impl Fetch {
     pub fn opcode(self) -> u32 {
         self.0.bits(0, 5)
@@ -522,6 +582,14 @@ impl Fetch {
     /// Per destination channel, 3 bits: 0-3 x/y/z/w, 4 = 0, 5 = 1, 7 = keep
     pub fn dest_swizzle(self) -> u32 {
         self.0.bits(32, 12)
+    }
+    pub fn dest_channels(self) -> [u32; 4] {
+        let packed = self.dest_swizzle();
+        std::array::from_fn(|lane| (packed >> (3 * lane)) & 7)
+    }
+    /// R0.x holds the incoming vertex index until the first write to that lane.
+    pub fn writes_vertex_index(self) -> bool {
+        self.dest_register() == 0 && self.dest_channels()[0] != SELECT_KEEP
     }
     pub fn predicate_select(self) -> bool {
         self.0.bit(32 + 31)
@@ -567,6 +635,10 @@ impl Fetch {
     /// Three source channels, 2 bits each
     pub fn texture_source_swizzle(self) -> u32 {
         self.0.bits(26, 6)
+    }
+    pub fn texture_source_channels(self) -> [u32; 3] {
+        let packed = self.texture_source_swizzle();
+        std::array::from_fn(|lane| (packed >> (2 * lane)) & 3)
     }
     pub fn texture_unnormalized(self) -> bool {
         self.0.bit(25)
@@ -630,6 +702,34 @@ impl Fetch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fetch_channels_follow_lane_order_and_preserve_the_vertex_index() {
+        let fetch = Fetch(Slot((0o5417 << 32) | (0b01_10_11 << 26)));
+        assert_eq!(fetch.texture_source_channels(), [3, 2, 1]);
+        assert_eq!(
+            fetch.dest_channels(),
+            [SELECT_KEEP, 1, SELECT_ZERO, SELECT_ONE]
+        );
+        assert!(!fetch.writes_vertex_index());
+        assert!(Fetch(Slot(0)).writes_vertex_index());
+    }
+
+    #[test]
+    fn exec_sequence_keeps_serialization_separate_from_fetch() {
+        let clause = Cf((1 << 44) | (0b11_01_10_00 << 16) | (4 << 12) | 9);
+        let seq = clause.exec_flags();
+        assert_eq!(
+            clause.exec_instructions().collect::<Vec<_>>(),
+            [(9, false), (10, false), (11, true), (12, true)]
+        );
+        assert_eq!(
+            [0, 1, 2, 3].map(|i| seq.serializes(i)),
+            [false, true, false, true]
+        );
+        assert!(seq.starting_at(2).is_fetch(0));
+        assert_eq!(Cf(7 << 12).exec_instructions().count(), 0);
+    }
 
     #[test]
     fn cf_pairs_split_at_bit_48() {

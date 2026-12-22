@@ -6,11 +6,11 @@
 //!
 //! Non-Java mode (VSCR[NJ]) flushes denormal inputs and results to zero, as the PEM specifies;
 //! the system layer starts threads with NJ set (assumption until measured).
-//! Estimates (vrefp, vrsqrtefp, vexptefp, vlogefp) return exact values, which satisfy the PEM's
-//! error bounds but are not bit-identical to Xenon.
+//! vrsqrtefp supplies a reduced-precision seed. Other estimates use host math.
 
 use super::lanes::{floats, from_floats, from_words, words};
 use super::Context;
+use crate::vmx::RSQRT_ROUND_SHIFT;
 
 impl Context {
     fn flush(&self, value: f32) -> f32 {
@@ -204,13 +204,15 @@ pub fn reciprocal_estimate(b: u128, context: &mut Context) -> u128 {
 }
 
 pub fn reciprocal_square_root_estimate(b: u128, context: &mut Context) -> u128 {
-    // Never below 2^-126 (singles stay below 2^128)
-    map1(
-        b,
-        context,
-        |x| 1.0 / x.sqrt(),
-        |x| f64::from(1.0 / x.sqrt()),
-    )
+    const UNIT: u32 = 1 << RSQRT_ROUND_SHIFT;
+    // A finite nonzero result is always normal. Preserve quieted NaN payloads.
+    from_floats(floats(b).map(|x| {
+        let seed = 1.0 / context.flush(x).sqrt();
+        if seed.is_nan() {
+            return seed;
+        }
+        f32::from_bits((seed.to_bits() + UNIT / 2) & !(UNIT - 1))
+    }))
 }
 
 pub fn exp2_estimate(b: u128, context: &mut Context) -> u128 {
@@ -342,6 +344,53 @@ pub fn dot4(a: u128, b: u128, context: &mut Context) -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reciprocal_root_estimates_meet_the_altivec_error_bound() {
+        let mut context = Context::default();
+        for exponent in 0..255 {
+            for fraction in [1, 0x123456, 0x400000, 0x7fffff] {
+                let x = f32::from_bits(exponent << 23 | fraction);
+                let estimate = reciprocal_square_root_estimate(from_floats([x; 4]), &mut context);
+                let relative_error = f64::from(floats(estimate)[0]) * f64::from(x).sqrt() - 1.0;
+                assert!(
+                    relative_error.abs() <= 1.0 / 4096.0,
+                    "{x}: {relative_error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reciprocal_root_keeps_special_values_and_flushes_inputs_in_non_java_mode() {
+        let mut context = Context::default();
+        let input = from_floats([0.0, -0.0, f32::INFINITY, -1.0]);
+        let result = floats(reciprocal_square_root_estimate(input, &mut context));
+        assert_eq!(result[..3], [f32::INFINITY, f32::NEG_INFINITY, 0.0]);
+        assert!(result[3].is_nan());
+        context.non_java = true;
+        let input = from_words([1, 0x80000001, 0x7fc00123, 0x7f800123]);
+        let result = words(reciprocal_square_root_estimate(input, &mut context));
+        assert_eq!(result, [0x7f800000, 0xff800000, 0x7fc00123, 0x7fc00123]);
+    }
+
+    #[test]
+    fn refined_direction_stays_in_the_acos_domain() {
+        // A Newton step in single precision can round a full-precision seed
+        // back to itself, leaving this direction's squared length above one.
+        let mut c = Context::default();
+        let direction = from_words([0xbf1cee34, 0, 0xbf4a424c, 0]);
+        let length2 = dot4(direction, direction, &mut c);
+        let seed = reciprocal_square_root_estimate(length2, &mut c);
+        let half = from_floats([0.5; 4]);
+        let half_length2 = multiply(length2, half, &mut c);
+        let square = multiply(seed, seed, &mut c);
+        let correction = negative_multiply_subtract(half_length2, square, half, &c);
+        let scale = multiply_add(seed, correction, seed, &c);
+        let unit = multiply(direction, scale, &mut c);
+        let cosine = floats(dot4(unit, unit, &mut c))[0];
+        assert!((1.0 - f32::EPSILON..=1.0).contains(&cosine));
+    }
 
     /// vnmsubfp negates the rounded difference: an exact zero difference gives -0, also when a
     /// flushed denormal made it (Far Cry 3's values: -1.97e16 × -0 - denormal)

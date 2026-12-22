@@ -375,6 +375,9 @@ pub struct Audio {
     pub frames_late: u64,
     pub latest_frame_ticks: u64,
     pub schedule_restarts: u64,
+    /// Number of client periods skipped when moving the deadline forward.
+    pub skipped_periods: u64,
+    pub recent_restarts: std::collections::VecDeque<String>,
 }
 
 #[cfg(test)]

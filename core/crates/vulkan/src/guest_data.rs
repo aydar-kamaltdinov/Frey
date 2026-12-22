@@ -47,17 +47,6 @@ fn read_and_swap(bus: &mut dyn GpuBus, address: u32, words: &mut [u32], endian: 
     swap_words(words, endian);
 }
 
-pub(crate) fn read_swapped_words(
-    bus: &mut dyn GpuBus,
-    address: u32,
-    count: usize,
-    endian: u32,
-) -> Vec<u32> {
-    let mut words = vec![0; count];
-    read_and_swap(bus, address, &mut words, endian);
-    words
-}
-
 fn swap_word(word: u32, endian: u32) -> u32 {
     match endian {
         ENDIAN_NONE => word,
@@ -67,7 +56,7 @@ fn swap_word(word: u32, endian: u32) -> u32 {
     }
 }
 
-/// Guest bytes to words as `read_swapped_words` makes them. Decode only complete words.
+/// Convert guest bytes to host words. Decode only complete words.
 pub(crate) fn copy_swapped_words(bytes: &[u8], out: &mut [u32], endian: u32) {
     let (source, _) = bytes.as_chunks::<4>();
     for (dst, &src) in out.iter_mut().zip(source) {

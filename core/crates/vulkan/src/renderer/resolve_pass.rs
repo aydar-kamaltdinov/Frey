@@ -423,11 +423,11 @@ impl VulkanRenderer {
         bus: &mut dyn GpuBus,
         address: u32,
         info: u32,
-        copied_end: u32,
+        (start, end): (u32, u32),
         own_image: bool,
     ) -> Result<(), String> {
-        self.note_resolve_memory(bus, address, copied_end);
-        let (version, watched_bytes, wb) = {
+        self.note_resolve_memory(bus, address, end);
+        let wb = {
             let resolved = self.resolved.get_mut(&address).expect("resolved");
             let wb = ResolveWriteback {
                 width: resolved.image.width,
@@ -436,14 +436,16 @@ impl VulkanRenderer {
                 guest_bytes: resolved.memory.texel_bytes,
             };
             resolved.writeback = Some(wb);
-            (resolved.version, resolved.watched_bytes, wb)
+            let end = end.min(address + resolved.watched_bytes);
+            if start < end {
+                resolved.pending_readback.add((start, end));
+                bus.protect_gpu_read(start, end - start);
+            }
+            wb
         };
-        if watched_bytes > 0 {
-            bus.protect_gpu_read(address, watched_bytes);
-        }
         if own_image && self.cpu_read_targets.remove(&address) {
             self.mark(|| "resolve: memory write-back".to_string());
-            self.record_writeback_source(ReadbackSource::Live(address), address, version, wb)?;
+            self.record_writeback_source(ReadbackSource::Live(address), address, wb)?;
             self.flush()?;
         }
         Ok(())
@@ -758,7 +760,7 @@ impl VulkanRenderer {
                 bus,
                 address,
                 info,
-                copied_end,
+                (written.base, copied_end),
                 band.is_none(),
             )?;
         }

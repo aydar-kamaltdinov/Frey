@@ -7,12 +7,82 @@
 use ash::vk;
 
 use super::{
-    occlusion_results, texel_bytes, HashMap, VertexRequest, VulkanRenderer, DRAW_STAGE_NAMES,
-    PASS_END_NAMES, VERTEX_ADDRESSES_TRACKED,
+    occlusion_results, texel_bytes, HashMap, HashSet, PipelineKey, VertexRequest, VulkanRenderer,
+    DRAW_STAGE_NAMES, PASS_END_NAMES, VERTEX_ADDRESSES_TRACKED,
 };
 use crate::guest_data::half_to_f32;
 
+impl PipelineKey {
+    pub(super) fn without_shaders(self) -> Self {
+        Self {
+            vertex: 0,
+            pixel: 0,
+            ..self
+        }
+    }
+
+    /// The report treats culling, topology and depth as dynamic. Points
+    /// still require a distinct shader interface.
+    pub(super) fn without_dynamic_state(self) -> Self {
+        let topology = if self.topology == vk::PrimitiveTopology::POINT_LIST.as_raw() {
+            vk::PrimitiveTopology::POINT_LIST
+        } else {
+            vk::PrimitiveTopology::TRIANGLE_LIST
+        };
+        Self {
+            cull: 0,
+            depth: 0,
+            topology: topology.as_raw(),
+            ..self
+        }
+    }
+}
+
 impl VulkanRenderer {
+    /// Count each difference from the first pipeline built for this shader pair.
+    pub(super) fn note_pipeline_variant(&mut self, key: PipelineKey) {
+        use std::collections::hash_map::Entry;
+
+        let first = match self.pipeline_pair_first.entry((key.vertex, key.pixel)) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => {
+                entry.insert(key);
+                return;
+            }
+        };
+        for (name, changed) in [
+            ("blend", first.blend != key.blend),
+            ("color mask", first.color_mask != key.color_mask),
+            (
+                "alpha to coverage",
+                first.alpha_to_coverage != key.alpha_to_coverage,
+            ),
+            ("targets", first.targets != key.targets),
+            ("formats", first.formats != key.formats),
+            ("clip", first.clip_disabled != key.clip_disabled),
+            ("topology", first.topology != key.topology),
+            ("cull", first.cull != key.cull),
+            ("depth", first.depth != key.depth),
+            ("samples", first.samples != key.samples),
+        ] {
+            if changed {
+                *self.pipeline_variant_fields.entry(name).or_default() += 1;
+            }
+        }
+    }
+
+    fn pipeline_count_by<T: Eq + std::hash::Hash>(
+        &self,
+        group: impl Fn(PipelineKey) -> T,
+    ) -> usize {
+        self.pipelines
+            .keys()
+            .copied()
+            .map(group)
+            .collect::<HashSet<_>>()
+            .len()
+    }
+
     pub(super) fn diagnostic_report(&self) -> String {
         let pipeline_statistics = self.pipeline_pool.statistics();
         let interpreter = if env_once!("FREY_INTERPRETER_MEASURE").is_some() {
@@ -73,10 +143,10 @@ impl VulkanRenderer {
                 reasons.iter().take(8).map(|(reason, count)| format!("{count} {reason}")).collect::<Vec<_>>().join(", ")
             },
             self.pipelines.len(),
-            self.pipelines.keys().map(|k| (k.vertex, k.pixel, k.blend, k.color_mask, k.alpha_to_coverage, k.targets, k.formats, k.clip_disabled, k.topology == vk::PrimitiveTopology::POINT_LIST.as_raw())).collect::<frey_gpu::fast_hash::FastSet<_>>().len(),
-            self.pipelines.keys().map(|k| (k.vertex, k.pixel)).collect::<frey_gpu::fast_hash::FastSet<_>>().len(),
-            self.pipelines.keys().map(|k| (k.blend, k.color_mask, k.alpha_to_coverage, k.targets, k.formats, k.clip_disabled, k.topology == vk::PrimitiveTopology::POINT_LIST.as_raw())).collect::<frey_gpu::fast_hash::FastSet<_>>().len(),
-            self.pipelines.keys().map(|k| (k.blend, k.color_mask, k.alpha_to_coverage, k.targets, k.formats, k.clip_disabled, k.topology, k.cull, k.depth)).collect::<frey_gpu::fast_hash::FastSet<_>>().len(),
+            self.pipeline_count_by(PipelineKey::without_dynamic_state),
+            self.pipeline_count_by(|key| (key.vertex, key.pixel)),
+            self.pipeline_count_by(|key| key.without_shaders().without_dynamic_state()),
+            self.pipeline_count_by(PipelineKey::without_shaders),
             pipeline_statistics
                 .slowest
                 .iter()
@@ -173,7 +243,7 @@ impl VulkanRenderer {
                 self.shader_paths.debugging,
             )
         } + &format!(
-            "\n  submissions made early (GPU idle): {}; draws with the previous draw's textures: {}, slots with their previous texture: {}, vertex constants with their previous answer: {}; textures answered from the memo: {} (missed: cube over resolve outputs {}, cube/3D {}, memory written {}, cache changed {}, new {}); descriptor sets made: {}; slots' lists forgotten: {} (images destroyed: by line {:?}), {} (too long), {} (slot used often), {} (pool filled: {} pools added)\n  submission retirement waits: {:.1} ms total, {:.1} ms longest ({:.1} ms at fences); waits for memory exports: {} (draws that went on without waiting: {}); by reason: {}",
+            "\n  submissions made early (GPU idle): {}; draws with the previous draw's textures: {}, slots with their previous texture: {}, vertex constants with their previous answer: {}; textures answered from the memo: {} (missed: cube over resolve outputs {}, cube/3D {}, texture epoch changed {}, cache changed {}, new {}); descriptor sets made: {}; slots' lists forgotten: {} (images destroyed: by line {:?}), {} (too long), {} (slot used often), {} (pool filled: {} pools added)\n  submission retirement waits: {:.1} ms total, {:.1} ms longest ({:.1} ms at fences); waits for memory exports: {} (draws that went on without waiting: {}); by reason: {}",
             self.early_submissions,
             self.draw_textures_reused,
             self.slot_textures_reused,
@@ -325,7 +395,9 @@ impl VulkanRenderer {
             .map(|(a, n)| format!("{a:08X} x{n}"))
             .collect();
         format!(
-            "\n  vertex buffer requests: {} bound again, missed {} (no copy) + {} (copy too short) + {} (memory written since); copied into the cache {}, copied for the draw only {} (no memory version) + {} (cache full) + {} (rewritten every time) + {} (a part of a copy written over)\n  vertex buffer addresses that missed: {} distinct{}, {} missed once; most misses: {}",
+            "\n  vertex padding: bindings={} affected_frames={}\n  vertex buffer requests: {} bound again, missed {} (no copy) + {} (copy too short) + {} (memory written since); copied into the cache {}, copied for the draw only {} (no memory version) + {} (cache full) + {} (rewritten every time) + {} (a part of a copy written over)\n  vertex buffer addresses that missed: {} distinct{}, {} missed once; most misses: {}",
+            self.vertex_ranges.padding.bindings,
+            self.vertex_ranges.padding.frames,
             r[VertexRequest::Hit as usize],
             r[VertexRequest::NoEntry as usize],
             r[VertexRequest::Short as usize],
@@ -341,7 +413,7 @@ impl VulkanRenderer {
             top.join(", ")
         ) + &format!(
             "\n  fields of vertices that fetch indices are made from: {} ranges read from memory, {} remembered",
-            self.field_ranges.read, self.field_ranges.remembered
+            self.vertex_ranges.fields.read, self.vertex_ranges.fields.remembered
         ) + &self
             .vertex_journal
             .iter()

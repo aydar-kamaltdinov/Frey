@@ -41,13 +41,35 @@ impl ShaderCompileStats {
     }
 }
 
+/// Hash before taking the shared pipeline lock. Equality still compares
+/// every word, including for different shaders with the same digest.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct VertexCode {
+    digest: u64,
+    words: Arc<[u32]>,
+}
+
+impl VertexCode {
+    fn new(words: Arc<[u32]>) -> Self {
+        let mut hasher = FastHasher::default();
+        words.hash(&mut hasher);
+        Self {
+            digest: hasher.finish(),
+            words,
+        }
+    }
+}
+
+impl Hash for VertexCode {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.digest);
+    }
+}
+
 pub(crate) struct CompiledModule {
     pub(crate) module: vk::ShaderModule,
     pub(crate) spirv_words: usize,
-    pub(crate) spirv_hash: u64,
-    /// Retained only for vertex shaders when pipeline libraries are enabled so identical
-    /// translated vertex SPIR-V binaries share a single compiled pre-rasterization part.
-    pub(crate) vertex_spirv: Option<Arc<[u32]>>,
+    pub(crate) vertex_spirv: Option<VertexCode>,
     /// The SPIR-V, kept when pipelines are compiled on helper devices (`helper_compile`)
     pub(crate) spirv: Option<Arc<[u32]>>,
 }
@@ -81,6 +103,7 @@ impl ModuleRecipe {
             self.cubes,
             &self.control,
             self.device,
+            inspected.map_or(shader::SamplerMode::Instruction, |i| i.sampler_mode),
         )?;
         // Draws were already bound by the inspected interface: a translation that
         // reads other slots, textures or constants would draw wrongly, so it fails
@@ -129,53 +152,49 @@ impl ModuleRecipe {
 impl CompiledModule {
     pub(crate) fn new(module: vk::ShaderModule, words: Vec<u32>, keep_vertex: bool) -> Self {
         let spirv_words = words.len();
-        let spirv_hash = hash_spirv(&words);
         let helper = crate::helper_compile::enabled();
-        let kept: Option<Arc<[u32]>> = (keep_vertex || helper).then(|| Arc::from(words));
+        let kept = (keep_vertex || helper).then(|| Arc::<[u32]>::from(words));
+        let spirv = if helper { kept.clone() } else { None };
         Self {
             module,
             spirv_words,
-            spirv_hash,
-            vertex_spirv: kept.clone().filter(|_| keep_vertex),
-            spirv: kept.filter(|_| helper),
+            vertex_spirv: kept.filter(|_| keep_vertex).map(VertexCode::new),
+            spirv,
         }
     }
 }
 
 struct PendingModule {
     recipe: ModuleRecipe,
-    interface: shader::Translated,
     stats: Arc<ShaderCompileStats>,
 }
 
 pub(crate) struct LazyShaderModule {
+    /// Draws bind the same immutable interface that the worker validates.
+    pub(crate) interface: shader::Translated,
     device: ash::Device,
     built: OnceLock<Result<CompiledModule, String>>,
-    // Release the recipe and interface storage after the first build.
+    // Release the decoded microcode after the first build.
     pending: Mutex<Option<Box<PendingModule>>>,
 }
 
-pub(crate) fn hash_spirv(words: &[u32]) -> u64 {
-    let mut hasher = FastHasher::default();
-    words.hash(&mut hasher);
-    hasher.finish()
-}
-
 impl LazyShaderModule {
-    pub(crate) fn ready(device: ash::Device, module: CompiledModule) -> Arc<Self> {
+    pub(crate) fn ready(
+        device: ash::Device,
+        interface: shader::Translated,
+        module: CompiledModule,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            interface,
             device,
             built: OnceLock::from(Ok(module)),
             pending: Mutex::new(None),
         })
     }
 
-    pub(crate) fn compile(
-        device: ash::Device,
-        recipe: ModuleRecipe,
-    ) -> Result<(shader::Translated, Arc<Self>), String> {
+    pub(crate) fn compile(device: ash::Device, recipe: ModuleRecipe) -> Result<Arc<Self>, String> {
         let (translated, module) = recipe.build(&device, None)?;
-        Ok((translated, Self::ready(device, module)))
+        Ok(Self::ready(device, translated, module))
     }
 
     /// Defer SPIR-V generation and module creation until a pipeline needs it.
@@ -186,13 +205,10 @@ impl LazyShaderModule {
         stats: Arc<ShaderCompileStats>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            interface,
             device,
             built: OnceLock::new(),
-            pending: Mutex::new(Some(Box::new(PendingModule {
-                recipe,
-                interface,
-                stats,
-            }))),
+            pending: Mutex::new(Some(Box::new(PendingModule { recipe, stats }))),
         })
     }
 
@@ -206,9 +222,7 @@ impl LazyShaderModule {
                     .take()
                     .ok_or_else(|| "shader module recipe missing".to_string())?;
                 let began = Instant::now();
-                let (_, module) = pending
-                    .recipe
-                    .build(&self.device, Some(&pending.interface))?;
+                let (_, module) = pending.recipe.build(&self.device, Some(&self.interface))?;
                 pending.stats.record(began.elapsed().as_nanos() as u64);
                 Ok(module)
             })
@@ -238,5 +252,23 @@ impl LazyShaderModule {
                 unsafe { self.device.destroy_shader_module(compiled.module, None) };
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vertex_cache_keeps_distinct_binaries_with_the_same_digest() {
+        let first = VertexCode::new(Arc::from([1, 2, 3]));
+        let collision = VertexCode {
+            digest: first.digest,
+            words: Arc::from([1, 2, 4]),
+        };
+        let mut keys = frey_gpu::fast_hash::FastSet::default();
+        assert!(keys.insert(first));
+        assert!(keys.insert(collision));
+        assert!(!keys.insert(VertexCode::new(Arc::from([1, 2, 3]))));
     }
 }

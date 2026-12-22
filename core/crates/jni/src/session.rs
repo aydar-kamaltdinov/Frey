@@ -654,6 +654,7 @@ impl Session {
         let seconds = self.running_time.as_secs_f64().max(1e-9);
         let mut lines = vec![
             format!("renderer: {}", self.renderer),
+            format!("title ID: {:08X}", self.system.image.title_id),
             format!(
                 "guest swaps: {} processed, {:.1}/s",
                 graphics.frames(),
@@ -720,6 +721,14 @@ impl Session {
             seconds(&workers.lock_wait),
             seconds(&workers.idle)
         ));
+        if audio.schedule_restarts != 0 {
+            lines.push(format!(
+                "audio restarts: {} client periods skipped, latest {} (freeze journal clock)",
+                audio.skipped_periods,
+                audio.recent_restarts.len()
+            ));
+            lines.extend(audio.recent_restarts.iter().cloned());
+        }
         lines.extend(self.system.lock_report());
         lines.extend(self.system.timeout_report());
         lines.push(frey_gpu::freeze_journal::report());

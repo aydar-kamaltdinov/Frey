@@ -7,32 +7,15 @@
 
 use super::*;
 
-pub(crate) fn vertex_binding(fetch: Fetch, last: &mut Option<(u32, u32)>) -> (u32, u32) {
-    if fetch.0.bit(VERTEX_FETCH_MINI_BIT) {
-        if let Some(binding) = *last {
-            return binding;
-        }
-    }
-    let binding = (fetch.vertex_constant(), fetch.vertex_stride());
-    *last = Some(binding);
-    binding
-}
-
-pub(super) fn vertex_words(format: u32) -> Result<u32, String> {
-    Ok(match format {
-        format::K_32_FLOAT => 1,
-        format::K_32_32_FLOAT => 2,
-        format::K_32_32_32_FLOAT => 3,
-        format::K_32_32_32_32_FLOAT => 4,
-        other => {
-            packed_layout(other)
-                .and_then(|(fields, _)| fields.last())
-                .ok_or_else(|| format!("vertex format {other}"))?
-                .0
-                + 1
-        }
-    })
-}
+/// Texture fetch instruction filter: point sampling (`Fetch::texture_filters`)
+const FILTER_POINT: u32 = 0;
+/// A fetch instruction's filter field that leaves the fetch constant's filter in force
+/// (`instr_tex_filter_t` TEX_FILTER_USE_FETCH_CONST), and the same for its anisotropy
+/// (`instr_aniso_filter_t` ANISO_FILTER_USE_FETCH_CONST)
+const FILTER_FROM_CONSTANT: u32 = 3;
+const ANISOTROPY_FROM_CONSTANT: u32 = 7;
+const FILTER_RESERVED: u32 = 2;
+const ANISOTROPY_RESERVED: u32 = 6;
 
 pub(super) fn texture_usage(bindings: &[TextureBinding]) -> (Vec<u32>, u32) {
     let mut mask = 0;
@@ -56,97 +39,165 @@ pub(super) struct SampledTexture {
     is_cube: bool,
 }
 
-pub(super) struct TexturePlan {
-    pub(super) texture: TextureBinding,
-    pub(super) limit: u32,
-    register_gradients: bool,
-    exact_sampler: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextureOp {
+    Weights,
+    ComputedLod,
+    Sample(LodSource),
 }
 
-pub(super) fn texture_plan(
-    fetch: Fetch,
-    query: TextureQuery,
-    vertex: bool,
-    volumes: u32,
-    cubes: u32,
-    overrides: bool,
-    notes: &mut Vec<&'static str>,
-) -> Result<TexturePlan, String> {
-    questions::texture_fetch(fetch, |question| note_once(notes, question));
-    let constant = fetch.texture_constant();
-    let weights = query != TextureQuery::Texels;
-    if query == TextureQuery::ComputedLod && vertex {
-        return Err("TEX_GET_COMP_TEX_LOD outside a pixel shader".into());
-    }
-    // USE_REG_GRADIENTS takes the place of the derivatives the computed LOD comes from
-    let register_gradients = fetch.texture_register_gradients()
-        && fetch.texture_computed_lod()
-        && query == TextureQuery::Texels;
-    if register_gradients && cubes & (1 << constant) != 0 {
-        return Err("register gradients for a cube texture".into());
-    }
-    let [mag, min, mip] = fetch.texture_filters();
-    // Vulkan does not filter volume slices separately from the other coordinates.
-    let exact_sampler = overrides && volumes & (1 << constant) == 0;
-    let sampler = if exact_sampler && !weights {
-        SamplerOverride::from_fetch(fetch)
-    } else {
-        SamplerOverride::default()
-    };
-    if !weights {
-        if mag == 2 || min == 2 {
-            note_once(
-                notes,
-                "texture fetch with reserved magnification or minification filter",
-            );
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LodSource {
+    Explicit,
+    Implicit,
+    RegisterGradients,
+}
+
+impl LodSource {
+    fn decode(fetch: Fetch, stage: Stage) -> Self {
+        // USE_REG_GRADIENTS replaces derivatives only when USE_COMP_LOD is set.
+        if !fetch.texture_computed_lod() {
+            return Self::Explicit;
         }
-        if !exact_sampler && mip != FILTER_FROM_CONSTANT {
-            note_once(
-                notes,
-                "texture fetch MIP filter override ignored (the fetch constant's used)",
-            );
+        if fetch.texture_register_gradients() {
+            return Self::RegisterGradients;
         }
-        let anisotropy = fetch.texture_anisotropy();
-        if anisotropy == 6 || !exact_sampler && anisotropy != ANISOTROPY_FROM_CONSTANT {
-            note_once(
-                notes,
-                "texture fetch anisotropy override ignored (the fetch constant's used)",
-            );
-        }
-        if fetch.texture_volume_filters() != [FILTER_FROM_CONSTANT; 2] {
-            note_once(
-                notes,
-                "texture fetch volume filter override ignored (the fetch constant's used)",
-            );
+        match stage {
+            Stage::Pixel => Self::Implicit,
+            Stage::Vertex => Self::Explicit,
         }
     }
-    let texture = TextureBinding { constant, sampler };
-    if vertex && (cubes | volumes) & (1 << constant) != 0 {
-        return Err("cube or 3D texture fetch in a vertex shader".into());
+}
+
+impl TextureOp {
+    fn decode(fetch: Fetch, stage: Stage) -> Result<Self, String> {
+        match fetch.opcode() {
+            FETCH_GET_WEIGHTS => Ok(Self::Weights),
+            FETCH_GET_COMPUTED_LOD if stage == Stage::Pixel => Ok(Self::ComputedLod),
+            FETCH_GET_COMPUTED_LOD => Err("TEX_GET_COMP_TEX_LOD outside a pixel shader".into()),
+            FETCH_TEXTURE => Ok(Self::Sample(LodSource::decode(fetch, stage))),
+            other => Err(format!("fetch opcode {other}")),
+        }
     }
-    let unnormalized = fetch.texture_unnormalized();
-    if unnormalized && cubes & (1 << constant) != 0 {
-        return Err("unnormalized cube texture coordinates".into());
+}
+
+pub(super) struct TexturePlan {
+    slot: usize,
+    volume: bool,
+    cube: bool,
+    operation: TextureOp,
+    snap_to_center: bool,
+}
+
+impl ShaderUsage {
+    pub(super) fn texture_plan(
+        &mut self,
+        fetch: Fetch,
+        stage: Stage,
+        masked: bool,
+        volumes: u32,
+        cubes: u32,
+    ) -> Result<TexturePlan, String> {
+        let notes = &mut self.notes;
+        let operation = TextureOp::decode(fetch, stage)?;
+        questions::texture_fetch(fetch, |question| note_once(notes, question));
+        let constant = fetch.texture_constant();
+        let cube = cubes & (1 << constant) != 0;
+        let volume = volumes & (1 << constant) != 0;
+        if cube && operation == TextureOp::Sample(LodSource::RegisterGradients) {
+            return Err("register gradients for a cube texture".into());
+        }
+        if stage == Stage::Vertex && (cube || volume) {
+            return Err("cube or 3D texture fetch in a vertex shader".into());
+        }
+        if cube && fetch.texture_unnormalized() {
+            return Err("unnormalized cube texture coordinates".into());
+        }
+
+        // Vulkan does not filter volume slices separately from the other coordinates.
+        let overrides = self.sampler_mode == SamplerMode::Instruction;
+        let exact = overrides && !volume;
+        let samples = matches!(operation, TextureOp::Sample(_));
+        if samples {
+            note_sampling_options(fetch, exact, notes);
+        }
+        if masked && operation == TextureOp::Sample(LodSource::Implicit) {
+            note_once(
+                notes,
+                "implicit-LOD sample under a predicate: taken by every lane (lane mask)",
+            );
+        }
+        let sampler = if samples && exact {
+            SamplerOverride::from_fetch(fetch)
+        } else {
+            SamplerOverride::default()
+        };
+        // Approximate point sampling only when the sampler cannot represent the fetch.
+        let point = matches!(fetch.texture_filters(), [FILTER_POINT, FILTER_POINT, _]);
+        let snap_to_center = samples && !exact && !cube && point;
+        let slot = self.bind_texture(stage, TextureBinding { constant, sampler })?;
+        Ok(TexturePlan {
+            slot,
+            volume,
+            cube,
+            operation,
+            snap_to_center,
+        })
     }
 
-    let limit = if vertex {
-        VERTEX_TEXTURES
-    } else if overrides {
-        VERTEX_TEXTURE_FIRST
-    } else {
-        TEXTURE_BINDINGS
-    };
-    Ok(TexturePlan {
-        texture,
-        register_gradients,
-        exact_sampler,
-        limit,
-    })
+    fn bind_texture(&mut self, stage: Stage, binding: TextureBinding) -> Result<usize, String> {
+        if let Some(slot) = self.bindings.iter().position(|&b| b == binding) {
+            return Ok(slot);
+        }
+        let limit = match stage {
+            Stage::Vertex => VERTEX_TEXTURES,
+            Stage::Pixel => PIXEL_TEXTURES,
+        };
+        let slot = self.bindings.len();
+        if slot >= limit as usize {
+            self.bindings_full = true;
+            return Err("too many shader texture bindings".into());
+        }
+        self.bindings.push(binding);
+        Ok(slot)
+    }
+}
+
+fn note_sampling_options(fetch: Fetch, exact_sampler: bool, notes: &mut Vec<&'static str>) {
+    let [mag, min, mip] = fetch.texture_filters();
+    if mag == FILTER_RESERVED || min == FILTER_RESERVED {
+        note_once(
+            notes,
+            "texture fetch with reserved magnification or minification filter",
+        );
+    }
+    if !exact_sampler && mip != FILTER_FROM_CONSTANT {
+        note_once(
+            notes,
+            "texture fetch MIP filter override ignored (the fetch constant's used)",
+        );
+    }
+    let anisotropy = fetch.texture_anisotropy();
+    if anisotropy == ANISOTROPY_RESERVED
+        || (!exact_sampler && anisotropy != ANISOTROPY_FROM_CONSTANT)
+    {
+        note_once(
+            notes,
+            "texture fetch anisotropy override ignored (the fetch constant's used)",
+        );
+    }
+    if fetch.texture_volume_filters() != [FILTER_FROM_CONSTANT; 2] {
+        note_once(
+            notes,
+            "texture fetch volume filter override ignored (the fetch constant's used)",
+        );
+    }
+    if fetch.texture_lod_bias() != 0 {
+        note_once(notes, "texture fetch LOD_BIAS: 1/16 level units assumed");
+    }
 }
 
 impl Builder {
-    // Fetch
-
     pub(super) fn fetch(&mut self, fetch: Fetch) -> Result<(), String> {
         if fetch.predicate_select() {
             let wanted = fetch.predicate_condition();
@@ -163,23 +214,20 @@ impl Builder {
             // read; its register store keeps the old value elsewhere too)
             FETCH_VERTEX => match self.active {
                 Some(active) => {
-                    self.branch_merging(active, |builder| builder.vertex_fetch_batch(&[fetch]))
+                    self.branch_merging(active, |builder| builder.vertex_fetch_batch(&[fetch.0]))
                 }
-                None => self.vertex_fetch_batch(&[fetch]),
+                None => self.vertex_fetch_batch(&[fetch.0]),
             },
-            FETCH_TEXTURE => self.texture_fetch(fetch, TextureQuery::Texels),
-            FETCH_GET_WEIGHTS => self.texture_fetch(fetch, TextureQuery::Weights),
-            FETCH_GET_COMPUTED_LOD => self.texture_fetch(fetch, TextureQuery::ComputedLod),
-            FETCH_SET_GRADIENTS_HORIZONTAL => self.set_gradients(fetch, 0),
-            FETCH_SET_GRADIENTS_VERTICAL => self.set_gradients(fetch, 1),
+            FETCH_SET_GRADIENTS_HORIZONTAL => self.set_gradients(fetch, StateRegister::GradientH),
+            FETCH_SET_GRADIENTS_VERTICAL => self.set_gradients(fetch, StateRegister::GradientV),
             FETCH_GET_GRADIENTS => self.gradients(fetch),
-            other => Err(format!("fetch opcode {other}")),
+            _ => self.texture_fetch(fetch),
         }
     }
 
     /// Writes fetched `components` (up to 4 floats, missing as 0, 0, 0, 1) through the
     /// destination swizzle.
-    fn write_fetched(&mut self, fetch: Fetch, components: &[Id]) -> Result<(), String> {
+    pub(super) fn write_fetched(&mut self, fetch: Fetch, components: &[Id]) -> Result<(), String> {
         self.write_swizzled(fetch, |builder, select| {
             components
                 .get(select as usize)
@@ -195,22 +243,16 @@ impl Builder {
     ) -> Result<(), String> {
         let mut values = [0 as Id; 4];
         let mut mask = 0u32;
-        let mut swizzle = fetch.dest_swizzle();
-        for (channel, output) in values.iter_mut().enumerate() {
-            let select = swizzle & 7;
-            swizzle >>= 3;
-            let value = match select {
+        for (channel, select) in fetch.dest_channels().into_iter().enumerate() {
+            values[channel] = match select {
                 0..=3 => component(self, select),
-                SELECT_ZERO => self.fconst(0.0),
+                SELECT_ZERO | SELECT_KEEP => self.fconst(0.0),
                 SELECT_ONE => self.fconst(1.0),
-                SELECT_KEEP => {
-                    *output = self.fconst(0.0);
-                    continue;
-                }
                 other => return Err(format!("fetch destination select {other}")),
             };
-            mask |= 1 << channel;
-            *output = value;
+            if select != SELECT_KEEP {
+                mask |= 1 << channel;
+            }
         }
         if self.ssa_registers() {
             let dest = fetch.dest_register();
@@ -221,286 +263,10 @@ impl Builder {
             }
             return Ok(());
         }
-        let vec4 = self.vec4;
-        let vector = self.compute(op::COMPOSITE_CONSTRUCT, vec4, &values);
-        for (c, &v) in values.iter().enumerate() {
-            self.block_values.components.insert((vector, c as u32), v);
-        }
+        let vector = self.vector_from_channels(values);
         self.write(fetch.dest_register(), mask, false, vector)
     }
 
-    /// Loads `push.slots[slot]` once in `entry`, returning `(in_cache, base_word_offset)`.
-    fn vertex_slot_base(&mut self, slot: usize) -> (Id, Id) {
-        if let Some(pair) = self.slot_bases[slot] {
-            return pair;
-        }
-        let (uint, boolean) = (self.uint, self.boolean);
-        let (in_cache, base) = self.in_entry(|b| {
-            let pointer = b.m.pointer(value::STORAGE_PUSH_CONSTANT, uint);
-            let (member, row, column) = (
-                b.m.int_constant(2),
-                b.m.int_constant(slot as i32 / 4),
-                b.m.int_constant(slot as i32 % 4),
-            );
-            let push = b.push;
-            let base_pointer = b.compute(op::ACCESS_CHAIN, pointer, &[push, member, row, column]);
-            let base = b.compute(op::LOAD, uint, &[base_pointer]);
-            let (member, component) = (
-                b.m.int_constant(VERTEX_FLAGS_MEMBER),
-                b.m.int_constant(VERTEX_FLAGS_COMPONENT),
-            );
-            let flags_pointer = b.compute(op::ACCESS_CHAIN, pointer, &[push, member, component]);
-            let flags = b.compute(op::LOAD, uint, &[flags_pointer]);
-            let cache_bit = b.m.uint_constant(1 << (SLOTS_IN_CACHE_SHIFT + slot as u32));
-            let flag = b.compute(op::BITWISE_AND, uint, &[flags, cache_bit]);
-            let zero_word = b.m.uint_constant(0);
-            let in_cache = b.compute(op::I_NOT_EQUAL, boolean, &[flag, zero_word]);
-            (in_cache, base)
-        });
-        self.slot_bases[slot] = Some((in_cache, base));
-        (in_cache, base)
-    }
-
-    /// Emits one or more consecutive vertex fetches sharing the same vertex slot under a
-    /// single per-draw buffer selection, deduplicating index calculation and cutting CFG blocks.
-    pub(super) fn vertex_fetch_batch(&mut self, fetches: &[Fetch]) -> Result<(), String> {
-        for &fetch in fetches {
-            let notes = &mut self.notes;
-            questions::vertex_fetch(fetch, |question| note_once(notes, question));
-        }
-        if self.stage != Stage::Vertex {
-            return Err("vertex fetch in a pixel shader".into());
-        }
-        let (int, uint, float) = (self.int, self.uint, self.float);
-        let zero_word = self.m.uint_constant(0);
-        let mut slot_id = None;
-        let mut slot_pair = (0, 0);
-        // With each: its slot and stride when it takes the vertex's own index
-        type Own = Option<(usize, u32)>;
-        let mut planned: Vec<(Fetch, usize, [Id; 4], Own)> = Vec::with_capacity(fetches.len());
-        for &fetch in fetches {
-            if fetch.vertex_exponent_adjust() != 0 {
-                return Err("vertex fetch exponent adjust".into());
-            }
-            let (constant, stride) = vertex_binding(fetch, &mut self.last_fetch);
-            let slot = match self.vertex_slots.iter().position(|&c| c == constant) {
-                Some(slot) => slot,
-                None if self.vertex_slots.len() < VERTEX_SLOTS => {
-                    self.vertex_slots.push(constant);
-                    self.vertex_words.push(0);
-                    self.vertex_strides.push(stride);
-                    self.vertex_range_strides.push(stride);
-                    self.vertex_element_words.push(0);
-                    self.vertex_slots.len() - 1
-                }
-                None => return Err("too many vertex buffers".into()),
-            };
-            let (_, base) = if slot_id == Some(slot) {
-                slot_pair
-            } else {
-                let pair = self.vertex_slot_base(slot);
-                slot_id = Some(slot);
-                slot_pair = pair;
-                pair
-            };
-            // index = floor(R[src].swizzle): the fetch truncates. Fable II's occlusion boxes fetch
-            // their bounds at (vertex + 0.5) / 48 before truncating it themselves; rounded, the
-            // second half of every box took the next box's bounds and the box folded into its
-            // house, which hid it (sectors drawn every other frame pair)
-            let index =
-                self.load_register_channel(fetch.source_register(), fetch.vertex_source_swizzle());
-            let index_value = index;
-            let truncated = self.glsl(float, glsl::FLOOR, &[index]);
-            let index = self.compute(op::CONVERT_F_TO_U, uint, &[truncated]);
-            let stride_const = self.m.uint_constant(stride);
-            let scaled = self.compute(op::I_MUL, uint, &[index, stride_const]);
-            let offset = self.m.uint_constant(fetch.vertex_offset());
-            let first = self.compute(op::I_ADD, uint, &[base, scaled]);
-            let first = self.compute(op::I_ADD, uint, &[first, offset]);
-            let format_words = vertex_words(fetch.vertex_format())?;
-            let used = stride.max(fetch.vertex_offset() + format_words);
-            // An index the shader computed (Fable II's roofs add C20.x to the vertex index to read
-            // their vertex colours) reaches past the draw's highest index: the whole buffer
-            let computed = fetch.source_register() != 0
-                || fetch.vertex_source_swizzle() != 0
-                || self.index_written;
-            if self.position_fetch.is_none() && fetch.vertex_format() != format::K_8_8_8_8 {
-                self.position_fetch = Some((slot, fetch.vertex_offset()));
-                self.position_format = fetch.vertex_format();
-                self.position_signed = fetch.vertex_signed();
-                self.position_index_computed = computed;
-            }
-            if computed || self.vertex_range_strides[slot] != stride {
-                self.vertex_range_strides[slot] = 0;
-            }
-            self.vertex_element_words[slot] = self.vertex_element_words[slot].max(used);
-            self.fetch_indices.push(FetchIndex {
-                slot,
-                value: index_value,
-                stride,
-                computed,
-            });
-            let used = if computed { WHOLE_BUFFER } else { used };
-            self.vertex_words[slot] = self.vertex_words[slot].max(used);
-            let word_count = (format_words as usize).min(4);
-            let mut addresses = [zero_word; 4];
-            for (k, address) in addresses.iter_mut().take(word_count).enumerate() {
-                *address = if k == 0 {
-                    first
-                } else {
-                    let k_const = self.m.uint_constant(k as u32);
-                    self.compute(op::I_ADD, uint, &[first, k_const])
-                };
-            }
-            planned.push((
-                fetch,
-                word_count,
-                addresses,
-                (!computed).then_some((slot, stride)),
-            ));
-        }
-        // The selector comes solely from a push constant. All invocations of
-        // the draw select the same descriptor, even when their indices differ.
-        let in_cache = slot_pair.0;
-        let pointer = self.m.pointer(value::STORAGE_UNIFORM, uint);
-        let zero = self.m.int_constant(0);
-        let (vertices, cache) = (self.vertices, self.vertex_cache);
-        let loads = |b: &mut Self, buffer: Id, selector: Option<Id>| {
-            let mut all = Vec::with_capacity(planned.len());
-            for &(_, count, addresses, _) in &planned {
-                let mut words = [zero_word; 4];
-                for k in 0..count {
-                    let element = if let Some(index) = selector {
-                        b.compute(
-                            op::ACCESS_CHAIN,
-                            pointer,
-                            &[buffer, index, zero, addresses[k]],
-                        )
-                    } else {
-                        b.compute(op::ACCESS_CHAIN, pointer, &[buffer, zero, addresses[k]])
-                    };
-                    words[k] = b.compute(op::LOAD, uint, &[element]);
-                }
-                all.push(words);
-            }
-            all
-        };
-        let fetched_all = if self.indexed_vertex_buffers {
-            let one = self.m.uint_constant(1);
-            let selector = self.compute(op::SELECT, uint, &[in_cache, zero_word, one]);
-            loads(self, cache, Some(selector))
-        } else {
-            // Separate bindings: only read the selected buffer. The other
-            // buffer need not be large enough to contain the same word index.
-            let (cached, upload, merge) = (self.m.id(), self.m.id(), self.m.id());
-            self.code(op::SELECTION_MERGE, &[merge, value::SELECTION_CONTROL_NONE]);
-            self.code(op::BRANCH_CONDITIONAL, &[in_cache, cached, upload]);
-            self.label(cached);
-            let mut words = loads(self, cache, None);
-            self.code(op::BRANCH, &[merge]);
-            self.label(upload);
-            let uploaded = loads(self, vertices, None);
-            self.code(op::BRANCH, &[merge]);
-            self.label(merge);
-            for ((row, other), &(_, count, _, _)) in words.iter_mut().zip(uploaded).zip(&planned) {
-                for k in 0..count {
-                    row[k] = self.compute(op::PHI, uint, &[row[k], cached, other[k], upload]);
-                }
-            }
-            words
-        };
-        for (&(fetch, count, _, own), fetched_words) in planned.iter().zip(fetched_all) {
-            let components: Vec<Id> = match fetch.vertex_format() {
-                format::K_32_FLOAT
-                | format::K_32_32_FLOAT
-                | format::K_32_32_32_FLOAT
-                | format::K_32_32_32_32_FLOAT => (0..count)
-                    .map(|k| {
-                        let bits = fetched_words[k];
-                        self.compute(op::BITCAST, float, &[bits])
-                    })
-                    .collect(),
-                other => {
-                    let Some((fields, half)) = packed_layout(other) else {
-                        return Err(format!("vertex format {other}"));
-                    };
-                    let signed = fetch.vertex_signed();
-                    let integer = fetch.vertex_integer();
-                    let vec2 = self.m.vector(float, 2);
-                    let mut unpacked_halves: [Option<Id>; 2] = [None; 2];
-                    fields
-                        .iter()
-                        .map(|&(index, offset, bits)| {
-                            let raw = fetched_words[index as usize];
-                            if half {
-                                // Two half floats per word, component 0 in the low half
-                                let pair =
-                                    *unpacked_halves[index as usize].get_or_insert_with(|| {
-                                        self.glsl(vec2, glsl::UNPACK_HALF_2X16, &[raw])
-                                    });
-                                return self.component(pair, offset / 16);
-                            }
-                            let (at, count) = (
-                                self.m.int_constant(offset as i32),
-                                self.m.int_constant(bits as i32),
-                            );
-                            let value = if signed {
-                                let raw = self.compute(op::BITCAST, int, &[raw]);
-                                let field = if bits == 32 {
-                                    raw
-                                } else {
-                                    self.compute(op::BIT_FIELD_S_EXTRACT, int, &[raw, at, count])
-                                };
-                                self.compute(op::CONVERT_S_TO_F, float, &[field])
-                            } else {
-                                let field = if bits == 32 {
-                                    raw
-                                } else {
-                                    self.compute(op::BIT_FIELD_U_EXTRACT, uint, &[raw, at, count])
-                                };
-                                self.compute(op::CONVERT_U_TO_F, float, &[field])
-                            };
-                            let decoded = if integer {
-                                value
-                            } else {
-                                // Normalized: signed to [-1, 1] by 2^(bits-1) - 1, unsigned to
-                                // [0, 1] by 2^bits - 1
-                                let range = if signed {
-                                    ((1u64 << (bits - 1)) - 1) as f32
-                                } else {
-                                    ((1u64 << bits) - 1) as f32
-                                };
-                                let scale = self.fconst(1.0 / range);
-                                let scaled = self.compute(op::F_MUL, float, &[value, scale]);
-                                let (low, high) = (self.fconst(-1.0), self.fconst(1.0));
-                                self.glsl(float, glsl::N_CLAMP, &[scaled, low, high])
-                            };
-                            if let Some((slot, stride)) = own {
-                                self.fetched_fields.insert(
-                                    decoded,
-                                    crate::vertex_index_reach::FetchedField {
-                                        slot,
-                                        stride,
-                                        word: fetch.vertex_offset() + index,
-                                        bit: offset,
-                                        bits,
-                                        signed,
-                                        integer,
-                                    },
-                                );
-                            }
-                            decoded
-                        })
-                        .collect()
-                }
-            };
-            self.write_fetched(fetch, &components)?;
-        }
-        Ok(())
-    }
-
-    /// A texture sample, or with `weights` the bilinear weights of the sample (TEX_GET_WEIGHTS:
-    /// fract(coordinate * size - 0.5) in x and y, 0 in z and w)
     /// TEX_GET_GRADIENTS: the screen-space derivatives of the source's first two components,
     /// (d/dx s, d/dy s, d/dx t, d/dy t). Forza Horizon 2's curve shader (ps 7d6239dc) takes
     /// the gradient of its implicit function f from x and y (`R0._xy_ = R0.www`) and divides
@@ -510,11 +276,9 @@ impl Builder {
             return Err("TEX_GET_GRADIENTS outside a pixel shader".into());
         }
         let reg = fetch.source_register();
-        let swizzle = fetch.texture_source_swizzle();
-        let (s, t) = (
-            self.load_register_channel(reg, swizzle & 3),
-            self.load_register_channel(reg, (swizzle >> 2) & 3),
-        );
+        let [x, y, _] = fetch.texture_source_channels();
+        let s = self.load_register_channel(reg, x);
+        let t = self.load_register_channel(reg, y);
         let float = self.float;
         let components = [
             self.compute(op::DPDX, float, &[s]),
@@ -530,23 +294,23 @@ impl Builder {
     /// samples inside a predicated clause, where no derivatives exist on the console either)
     fn set_texture_lod(&mut self, fetch: Fetch) -> Result<(), String> {
         let lod =
-            self.load_register_channel(fetch.source_register(), fetch.texture_source_swizzle() & 3);
-        self.store_texture_lod(lod);
+            self.load_register_channel(fetch.source_register(), fetch.texture_source_channels()[0]);
+        self.store_state(StateRegister::TextureLod, lod);
         Ok(())
     }
 
-    /// TEX_SET_GRADIENTS_H (`direction` 0) or _V (1): the selected x, y, z of the source
+    /// TEX_SET_GRADIENTS_H or _V: the selected x, y, z of the source
     /// register, the derivatives later fetches with USE_REG_GRADIENTS take for their LOD
-    fn set_gradients(&mut self, fetch: Fetch, direction: usize) -> Result<(), String> {
-        let (reg, swizzle) = (fetch.source_register(), fetch.texture_source_swizzle());
+    fn set_gradients(&mut self, fetch: Fetch, direction: StateRegister) -> Result<(), String> {
+        let reg = fetch.source_register();
         let zero = self.fconst(0.0);
-        let mut parts = [zero; 4];
-        for (index, part) in parts.iter_mut().take(3).enumerate() {
-            *part = self.load_register_channel(reg, (swizzle >> (2 * index)) & 3);
-        }
+        let [s, t, r] = fetch
+            .texture_source_channels()
+            .map(|lane| self.load_register_channel(reg, lane));
+        let parts = [s, t, r, zero];
         let vec4 = self.vec4;
         let gradients = self.compute(op::COMPOSITE_CONSTRUCT, vec4, &parts);
-        self.store_gradients(direction, gradients);
+        self.store_state(direction, gradients);
         Ok(())
     }
 
@@ -555,12 +319,12 @@ impl Builder {
     /// scales the coordinates), times `scale` when an added LOD moves the level (2^lod)
     fn register_gradient(
         &mut self,
-        direction: usize,
+        direction: StateRegister,
         count: u32,
         inv_size: Option<Id>,
         scale: Option<Id>,
     ) -> Id {
-        let gradients = self.load_gradients(direction);
+        let gradients = self.load_state(direction);
         let fvec = self.m.vector(self.float, count);
         let operands = [gradients, gradients, 0, 1, 2, 3];
         let mut gradient = self.compute(op::VECTOR_SHUFFLE, fvec, &operands[..2 + count as usize]);
@@ -573,27 +337,19 @@ impl Builder {
         gradient
     }
 
-    fn sampled_image(
-        &mut self,
-        texture: TextureBinding,
-        limit: u32,
-    ) -> Result<SampledTexture, String> {
-        if let Some(&(_, source)) = self.samplers.iter().find(|s| s.0 == texture) {
-            return Ok(source);
+    fn sampled_image(&mut self, plan: &TexturePlan) -> SampledTexture {
+        if let Some(&image) = self.sampled_images.get(plan.slot) {
+            return image;
         }
+        debug_assert_eq!(plan.slot, self.sampled_images.len());
         // Vertex shaders' textures after the pixel shader's (one set for both)
         let first = if self.stage == Stage::Vertex {
             VERTEX_TEXTURE_FIRST
         } else {
             0
         };
-        if self.samplers.len() as u32 >= limit {
-            self.sampler_bindings_full = true;
-            return Err("too many shader texture bindings".into());
-        }
-        let binding = BINDING_FIRST_TEXTURE + first + self.samplers.len() as u32;
-        let volume = self.volumes & (1 << texture.constant) != 0;
-        let is_cube = self.cubes & (1 << texture.constant) != 0;
+        let binding = BINDING_FIRST_TEXTURE + first + plan.slot as u32;
+        let (volume, is_cube) = (plan.volume, plan.cube);
         let dimension = if volume {
             value::DIM_3D
         } else if is_cube {
@@ -616,85 +372,81 @@ impl Builder {
             count: if volume { 3 } else { 2 },
             is_cube,
         };
-        self.samplers.push((texture, source));
-        Ok(source)
+        self.sampled_images.push(source);
+        source
     }
 
     fn texture_coordinates(
         &mut self,
         fetch: Fetch,
-        query: TextureQuery,
-        exact_sampler: bool,
+        plan: &TexturePlan,
         source: SampledTexture,
     ) -> Id {
         let SampledTexture { count, is_cube, .. } = source;
-        let weights = query != TextureQuery::Texels;
-        let [mag, min, _] = fetch.texture_filters();
-        let unnormalized = fetch.texture_unnormalized();
         let reg = fetch.source_register();
-        let swizzle = fetch.texture_source_swizzle();
-        let (s, t) = (
-            self.load_register_channel(reg, swizzle & 3),
-            self.load_register_channel(reg, (swizzle >> 2) & 3),
-        );
+        let [x, y, z] = fetch.texture_source_channels();
+        let s = self.load_register_channel(reg, x);
+        let t = self.load_register_channel(reg, y);
 
-        let cube_weights = is_cube && query == TextureQuery::Weights;
-        let coordinates = if cube_weights {
+        // A cube sample uses a direction. Weights use the 2D coordinates on its face.
+        if is_cube && plan.operation != TextureOp::Weights {
+            let face = self.load_register_channel(reg, z);
+            return self.cube_direction(s, t, face);
+        }
+        let coordinates = if is_cube {
             let one = self.fconst(1.0);
             let u = self.compute(op::F_SUB, self.float, &[s, one]);
             let v = self.compute(op::F_SUB, self.float, &[t, one]);
             let vec2 = self.m.vector(self.float, 2);
             self.compute(op::COMPOSITE_CONSTRUCT, vec2, &[u, v])
-        } else if is_cube {
-            let face = self.load_register_channel(reg, (swizzle >> 4) & 3);
-            self.cube_direction(s, t, face)
         } else if count == 3 {
-            let r = self.load_register_channel(reg, (swizzle >> 4) & 3);
+            let r = self.load_register_channel(reg, z);
             let vec3 = self.m.vector(self.float, 3);
             self.compute(op::COMPOSITE_CONSTRUCT, vec3, &[s, t, r])
         } else {
             let vec2 = self.m.vector(self.float, 2);
             self.compute(op::COMPOSITE_CONSTRUCT, vec2, &[s, t])
         };
-        // Texel offsets (half texels) move the coordinates by offset / size: downsampling
-        // and blur filters take their neighbours so (Gears of War's 16-sample downsample).
-        // Unnormalized coordinates (in texels; Fable II's 32-bit float luminance reads) are
-        // divided by the size, after the offset in texels
+        let coordinates = self.offset_coordinates(fetch, source, coordinates);
+        if !plan.snap_to_center {
+            return coordinates;
+        }
+        let fvec = self.m.vector(self.float, count);
+        let (size, inv_size) = self.texture_size(source);
+        let texels = self.compute(op::F_MUL, fvec, &[coordinates, size]);
+        let floor = self.glsl(fvec, glsl::FLOOR, &[texels]);
+        let half = self.float_vector_constant(fvec, count, 0.5);
+        let centre = self.compute(op::F_ADD, fvec, &[floor, half]);
+        self.compute(op::F_MUL, fvec, &[centre, inv_size])
+    }
+
+    /// Offsets are in half texels. For unnormalized coordinates, apply the
+    /// offset before dividing by the extent. Otherwise scale only the offset.
+    fn offset_coordinates(&mut self, fetch: Fetch, source: SampledTexture, coordinates: Id) -> Id {
         let offsets = fetch.texture_offsets();
-        let coordinates = if (offsets != [0; 3] || unnormalized) && (!is_cube || cube_weights) {
-            let fvec = self.m.vector(self.float, count);
-            let (_, inv_size) = self.texture_size(source);
-            let mut parts = [0; 3];
-            let parts = &mut parts[..count as usize];
-            for (part, offset) in parts.iter_mut().zip(offsets) {
-                *part = self.fconst(offset as f32 / 2.0);
-            }
-            let offset = self.m.constant_composite(fvec, parts);
-            if unnormalized {
-                let moved = self.compute(op::F_ADD, fvec, &[coordinates, offset]);
-                self.compute(op::F_MUL, fvec, &[moved, inv_size])
-            } else {
-                let delta = self.compute(op::F_MUL, fvec, &[offset, inv_size]);
-                self.compute(op::F_ADD, fvec, &[coordinates, delta])
-            }
+        let unnormalized = fetch.texture_unnormalized();
+        if offsets == [0; 3] && !unnormalized {
+            return coordinates;
+        }
+        let count = source.count;
+        let fvec = self.m.vector(self.float, count);
+        let (_, inv_size) = self.texture_size(source);
+        let mut parts = [0; 3];
+        let parts = &mut parts[..count as usize];
+        for (part, offset) in parts.iter_mut().zip(offsets) {
+            *part = self.fconst(offset as f32 / 2.0);
+        }
+        let offset = self.m.constant_composite(fvec, parts);
+        if unnormalized {
+            let moved = self.compute(op::F_ADD, fvec, &[coordinates, offset]);
+            self.compute(op::F_MUL, fvec, &[moved, inv_size])
         } else {
-            coordinates
-        };
-        // Legacy point approximation when the descriptor slots cannot hold all samplers
-        // or the fetch requires independent 3D slice filters.
-        if !exact_sampler && mag == FILTER_POINT && min == FILTER_POINT && !is_cube && !weights {
-            let fvec = self.m.vector(self.float, count);
-            let (size, inv_size) = self.texture_size(source);
-            let texels = self.compute(op::F_MUL, fvec, &[coordinates, size]);
-            let floor = self.glsl(fvec, glsl::FLOOR, &[texels]);
-            let half = self.float_vector_constant(fvec, count, 0.5);
-            let centre = self.compute(op::F_ADD, fvec, &[floor, half]);
-            self.compute(op::F_MUL, fvec, &[centre, inv_size])
-        } else {
-            coordinates
+            let delta = self.compute(op::F_MUL, fvec, &[offset, inv_size]);
+            self.compute(op::F_ADD, fvec, &[coordinates, delta])
         }
     }
 
+    /// TEX_GET_WEIGHTS returns fract(coordinate * size - 0.5) on each sampled axis.
     fn write_texture_weights(
         &mut self,
         fetch: Fetch,
@@ -722,121 +474,124 @@ impl Builder {
             .constant_composite(ty, &[scalar; 4][..count as usize])
     }
 
-    fn texture_fetch(&mut self, fetch: Fetch, query: TextureQuery) -> Result<(), String> {
-        let vertex = self.stage == Stage::Vertex;
-        let TexturePlan {
-            texture,
-            register_gradients,
-            exact_sampler,
-            limit,
-        } = texture_plan(
+    fn texture_fetch(&mut self, fetch: Fetch) -> Result<(), String> {
+        let plan = self.usage.texture_plan(
             fetch,
-            query,
-            vertex,
+            self.stage,
+            self.active.is_some(),
             self.volumes,
             self.cubes,
-            self.sampler_overrides,
-            &mut self.notes,
         )?;
-        let constant = texture.constant;
-        let source = self.sampled_image(texture, limit)?;
-        let SampledTexture { image, count, .. } = source;
-        let coordinates = self.texture_coordinates(fetch, query, exact_sampler, source);
-        if query == TextureQuery::Weights {
-            return self.write_texture_weights(fetch, source, coordinates);
-        }
-        let vec4 = self.vec4;
-        if query == TextureQuery::ComputedLod {
-            // OpImageQueryLod: (the level accessed, the LOD computed relative to the base);
-            // the computed one
-            self.m.enable_image_query();
-            let vec2 = self.m.vector(self.float, 2);
-            let lod = self.compute(op::IMAGE_QUERY_LOD, vec2, &[image, coordinates]);
-            let computed = self.component(lod, 1);
-            return self.write_fetched(fetch, &[computed]);
-        }
-        // The LOD is the sum of its enabled parts (`instr_fetch_tex_t`): the one computed from
-        // the coordinates' derivatives (USE_COMP_LOD; pixel shaders only, vertex shaders have
-        // no derivatives: Fable II's vertex textures read the top level), the register's
-        // (USE_REG_LOD, set by TEX_SET_TEX_LOD) and the instruction's LOD_BIAS. The shader
-        // compiler's output shows the sum: Forza Horizon 2 samples with both the computed and
-        // the register LOD where the register holds a literal constant (ps 1920a01a: a
-        // tex2Dbias), and with the register alone for explicit levels (ps 0b2292ca).
-        let register = fetch.texture_register_lod() && !ignore_register_lod();
-        let computed = fetch.texture_computed_lod() && !vertex;
-        let float = self.float;
-        let mut added = register.then(|| self.load_texture_lod());
-        if fetch.texture_lod_bias() != 0 {
-            // Units assumed: 4 fraction bits, as D3D9's sampler bias range of +-4 would fit
-            // 7 signed bits; the references name the field without its radix
-            self.note("texture fetch LOD_BIAS: 1/16 level units assumed");
-            let bias = self.fconst(fetch.texture_lod_bias() as f32 / 16.0);
-            added = Some(match added {
-                Some(lod) => self.compute(op::F_ADD, float, &[lod, bias]),
-                None => bias,
-            });
-        }
-        let shader_gain = self.sampler_lod_bias_limit.map(|limit| {
-            let (gain, bias) = self.texture_gain_and_lod_bias(constant, limit);
-            // Vulkan adds sampler bias to implicit Bias before the combined clamp.
-            // An explicit Lod has no Bias operand, so add the clamped sampler bias to Lod.
-            added = Some(match added {
-                Some(lod) => self.compute(op::F_ADD, float, &[lod, bias]),
-                None => bias,
-            });
-            gain
-        });
-        let texel = if register_gradients {
-            // Explicit derivatives have no bias operand: an added LOD scales them by 2^lod,
-            // which moves the computed LOD by exactly that much
-            let inv_size = fetch
-                .texture_unnormalized()
-                .then(|| self.texture_size(source).1);
-            let scale = added.map(|lod| self.glsl(float, glsl::EXP2, &[lod]));
-            let horizontal = self.register_gradient(0, count, inv_size, scale);
-            let vertical = self.register_gradient(1, count, inv_size, scale);
-            self.compute(
-                op::IMAGE_SAMPLE_EXPLICIT_LOD,
-                vec4,
-                &[
-                    image,
-                    coordinates,
-                    value::IMAGE_OPERANDS_GRAD,
-                    horizontal,
-                    vertical,
-                ],
-            )
-        } else if computed {
-            // Under a predicate or jump: all lanes still sample (`when_active`), so the
-            // derivatives are defined (with FREY_PREDICATE_BRANCHES they are not)
-            if self.active.is_some() {
-                self.note("implicit-LOD sample under a predicate: taken by every lane (lane mask)");
+        let source = self.sampled_image(&plan);
+        let coordinates = self.texture_coordinates(fetch, &plan, source);
+        match plan.operation {
+            TextureOp::Weights => self.write_texture_weights(fetch, source, coordinates),
+            TextureOp::ComputedLod => {
+                // OpImageQueryLod returns the accessed level and the computed level.
+                self.m.enable_image_query();
+                let vec2 = self.m.vector(self.float, 2);
+                let lod = self.compute(op::IMAGE_QUERY_LOD, vec2, &[source.image, coordinates]);
+                let computed = self.component(lod, 1);
+                self.write_fetched(fetch, &[computed])
             }
-            match added {
+            TextureOp::Sample(lod) => {
+                let (added, gain) = self.texture_adjustments(fetch);
+                let texel = self.sample_texel(fetch, source, coordinates, lod, added);
+                self.write_texel(fetch, texel, gain)
+            }
+        }
+    }
+
+    /// The register LOD and instruction bias add to the selected level. Forza Horizon 2
+    /// uses both register and computed LOD for tex2Dbias, and the register alone for
+    /// explicit levels. Some devices also supply gain and sampler bias in one uniform.
+    fn texture_adjustments(&mut self, fetch: Fetch) -> (Option<Id>, Option<Id>) {
+        let register = fetch.texture_register_lod() && !ignore_register_lod();
+        let mut added = register.then(|| self.load_state(StateRegister::TextureLod));
+        let bias = fetch.texture_lod_bias();
+        if bias != 0 {
+            let bias = self.fconst(bias as f32 / 16.0);
+            added = Some(self.add_lod_bias(added, bias));
+        }
+        let Some(limit) = self.sampler_lod_bias_limit else {
+            return (added, None);
+        };
+        let (gain, bias) = self.texture_gain_and_lod_bias(fetch.texture_constant(), limit);
+        (Some(self.add_lod_bias(added, bias)), Some(gain))
+    }
+
+    fn add_lod_bias(&mut self, level: Option<Id>, bias: Id) -> Id {
+        match level {
+            Some(lod) => self.compute(op::F_ADD, self.float, &[lod, bias]),
+            None => bias,
+        }
+    }
+
+    fn sample_texel(
+        &mut self,
+        fetch: Fetch,
+        source: SampledTexture,
+        coordinates: Id,
+        lod: LodSource,
+        added: Option<Id>,
+    ) -> Id {
+        let SampledTexture { image, count, .. } = source;
+        let vec4 = self.vec4;
+        match lod {
+            LodSource::RegisterGradients => {
+                // Explicit derivatives have no bias operand: an added LOD scales them by 2^lod,
+                // which moves the computed LOD by exactly that much
+                let inv_size = fetch
+                    .texture_unnormalized()
+                    .then(|| self.texture_size(source).1);
+                let scale = added.map(|lod| self.glsl(self.float, glsl::EXP2, &[lod]));
+                let horizontal =
+                    self.register_gradient(StateRegister::GradientH, count, inv_size, scale);
+                let vertical =
+                    self.register_gradient(StateRegister::GradientV, count, inv_size, scale);
+                self.compute(
+                    op::IMAGE_SAMPLE_EXPLICIT_LOD,
+                    vec4,
+                    &[
+                        image,
+                        coordinates,
+                        value::IMAGE_OPERANDS_GRAD,
+                        horizontal,
+                        vertical,
+                    ],
+                )
+            }
+            LodSource::Implicit => match added {
                 Some(bias) => self.compute(
                     op::IMAGE_SAMPLE_IMPLICIT_LOD,
                     vec4,
                     &[image, coordinates, value::IMAGE_OPERANDS_BIAS, bias],
                 ),
                 None => self.compute(op::IMAGE_SAMPLE_IMPLICIT_LOD, vec4, &[image, coordinates]),
+            },
+            LodSource::Explicit => {
+                let lod = added.unwrap_or_else(|| self.fconst(0.0));
+                self.compute(
+                    op::IMAGE_SAMPLE_EXPLICIT_LOD,
+                    vec4,
+                    &[image, coordinates, value::IMAGE_OPERANDS_LOD, lod],
+                )
             }
-        } else {
-            let lod = added.unwrap_or_else(|| self.fconst(0.0));
-            self.compute(
-                op::IMAGE_SAMPLE_EXPLICIT_LOD,
-                vec4,
-                &[image, coordinates, value::IMAGE_OPERANDS_LOD, lod],
-            )
-        };
-        // SQ_TEX_3 EXP_ADJUST applies to sampled values, in both stages, before this
-        // instruction's destination selects. Descriptor-injected 0 and 1 have identity
-        // gains, preserving the swizzle applied by the texture binding paths.
-        // TEX_GET_WEIGHTS returned above: coordinate weights are not sampled texels.
-        let gain = shader_gain
-            .unwrap_or_else(|| self.load_uniform_cached(self.texture_uniform_index(constant)));
-        let texel = self.compute(op::F_MUL, vec4, &[texel, gain]);
+        }
+    }
+
+    /// SQ_TEX_3 EXP_ADJUST precedes the destination swizzle. The descriptor supplies
+    /// identity gain for its injected zeros and ones.
+    fn write_texel(
+        &mut self,
+        fetch: Fetch,
+        texel: Id,
+        shader_gain: Option<Id>,
+    ) -> Result<(), String> {
+        let gain = shader_gain.unwrap_or_else(|| self.load_texture_gain(fetch.texture_constant()));
+        let texel = self.compute(op::F_MUL, self.vec4, &[texel, gain]);
         // Fast path: identity destination swizzle [0, 1, 2, 3] avoids 4x extract + construct.
-        if fetch.dest_swizzle() == 0o3210 {
+        if fetch.dest_channels() == [0, 1, 2, 3] {
             return self.write(fetch.dest_register(), 0xF, false, texel);
         }
         // Extract only referenced channels. component() caches them for this block.

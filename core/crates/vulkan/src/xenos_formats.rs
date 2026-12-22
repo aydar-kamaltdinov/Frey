@@ -170,10 +170,13 @@ fn integer_range(format: u32) -> Option<[f32; 4]> {
 /// small, the restored depth was all but zero). Signed components keep the fraction (their
 /// integer reading is not known here).
 pub(crate) fn fetch_gain_bits(word0: u32, word1: u32, word3: u32) -> [u32; 4] {
-    let gain = bias_scale(signed_bias(word3 >> TEXTURE_EXPONENT_SHIFT));
-    let range = (word3 & TEXTURE_NUM_FORMAT_INTEGER != 0)
-        .then(|| integer_range(word1 & 0x3F))
-        .flatten();
+    let bias = signed_bias(word3 >> TEXTURE_EXPONENT_SHIFT);
+    let integer = word3 & TEXTURE_NUM_FORMAT_INTEGER != 0;
+    if !integer && bias == 0 {
+        return [1.0f32.to_bits(); 4];
+    }
+    let gain = bias_scale(bias);
+    let range = integer.then(|| integer_range(word1 & 0x3F)).flatten();
     std::array::from_fn(|component| {
         let select = (word3 >> (TEXTURE_SWIZZLE_SHIFT + component as u32 * TEXTURE_SWIZZLE_BITS))
             & ((1 << TEXTURE_SWIZZLE_BITS) - 1);

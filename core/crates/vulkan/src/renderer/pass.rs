@@ -291,7 +291,7 @@ impl VulkanRenderer {
             target_key,
             scissor,
             scale,
-            pixel,
+            exported_colors,
             color_mask,
             transform,
             slots,
@@ -358,35 +358,15 @@ impl VulkanRenderer {
         let mut attachment_count = 0;
         let mut area_width = 0;
         let mut area_height = self.pass_height;
-        // What the colour mask lets through at most. A pass that has claimed that much has all
-        // the draw needs; only past it is the pixel shader looked up for what it exports
-        // (targets it does not export keep EDRAM's bits)
-        let mut edram_need = Self::edram_need(
+        // A masked-in attachment keeps its old EDRAM contents if the shader never exports it.
+        let edram_need = Self::edram_need(
             &mut self.depth_planes_memo,
             bus,
             &bound,
             color_mask,
-            u32::MAX,
+            exported_colors,
             bottom,
         );
-        let clear_shaped = self.depth_only && draw.primitive() == primitive::RECTANGLE_LIST;
-        if clear_shaped
-            || !self
-                .pass_claim
-                .is_some_and(|claimed| claimed.covers(&edram_need))
-        {
-            let exported = self.shaders[&pixel]
-                .as_ref()
-                .map_or(u32::MAX, |shader| shader.translated.colors);
-            edram_need = Self::edram_need(
-                &mut self.depth_planes_memo,
-                bus,
-                &bound,
-                color_mask,
-                exported,
-                bottom,
-            );
-        }
         if self.depth_only
             && edram_need.written == 0
             && draw.primitive() == primitive::RECTANGLE_LIST

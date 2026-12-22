@@ -6,6 +6,87 @@
 
 use super::*;
 
+/// VR cache registers a loop using more VRs than the pool holds leaves unbound (`loop_registers`):
+/// a VMX float loop of 84 instructions from a game's job workers went from 3.68 to 3.44 host
+/// words per guest instruction with 8 free; 4 or 12 free did less (`benchmark_vmx128_float_loop`)
+const LOOP_FREE_VECTOR_REGISTERS: usize = 8;
+
+/// Translations of a block with loops that narrow what the heads assume (`LoopHead::unkept`)
+/// before giving up on head assumptions altogether
+const HEAD_ASSUMPTION_PASSES: usize = 3;
+
+/// Count uses once, then reuse the plan if a branch back invalidates a head assumption.
+pub(super) fn translate_loop(
+    asm: &mut Assembler,
+    heads: &mut [LoopHead],
+    mut options: PassOptions<'_>,
+) -> Option<Translation> {
+    // FPRs and VRs are cached even when GPR caching is off.
+    let plan = if LOOP_BINDING.with(|on| *on) {
+        bind_registers(asm, heads, &mut options)
+    } else {
+        UsePlan::default()
+    };
+    let options = PassOptions {
+        planned: &plan,
+        ..options
+    };
+    // A branch back can lose a flushed VR or the flush constants. Retry with
+    // just the lost facts removed, then fall back to assuming nothing.
+    for _ in 0..HEAD_ASSUMPTION_PASSES {
+        let kept = translate_pass(
+            asm,
+            heads,
+            PassOptions {
+                keep_flushed_at_heads: true,
+                ..options
+            },
+        );
+        if kept.translation.is_some() {
+            return kept.translation;
+        }
+        let mut narrowed = false;
+        for (head, (lost, lost_ready)) in heads.iter_mut().zip(&kept.lost_at_heads) {
+            let before = head.unkept;
+            head.unkept.add_all(lost);
+            narrowed |= head.unkept != before || (*lost_ready && !head.unkept_ready);
+            head.unkept_ready |= lost_ready;
+        }
+        if !narrowed {
+            break;
+        }
+    }
+    for head in heads.iter_mut() {
+        head.unkept = FlushedVectors::default();
+        head.unkept_ready = false;
+    }
+    translate_pass(asm, heads, options).translation
+}
+
+fn bind_registers(
+    asm: &mut Assembler,
+    heads: &mut [LoopHead],
+    options: &mut PassOptions<'_>,
+) -> UsePlan {
+    let first = translate_pass(
+        asm,
+        heads,
+        PassOptions {
+            count_uses: true,
+            ..*options
+        },
+    );
+    let uses = first.uses.unwrap_or_default();
+    if options.float_mode == FloatMode::VectorHardware && first.fallbacks > 0 {
+        options.float_mode = FloatMode::Default;
+    }
+    for head in heads {
+        head.bound = loop_registers(head, &uses, options);
+        head.prequiet = float_only_loop_vrs(head, &uses);
+    }
+    UsePlan::new(uses)
+}
+
 type Sites = frey_hash::FastMap<usize, Vec<UseSite>>;
 
 /// Loops that fit in the host registers never evict a value. Build the lookup table
@@ -102,13 +183,10 @@ pub(super) fn next_use(
 /// The registers bound at a loop's head: those live across the loop head (read before being
 /// overwritten in the loop) come first, then the most frequently accessed intra-iteration
 /// temporaries for any remaining host registers of each class.
-pub(super) fn loop_registers(
+fn loop_registers(
     head: &LoopHead,
     uses: &[CacheUse],
-    fastmem: bool,
-    float_mode: FloatMode,
-    has_scalar: bool,
-    has_vector: bool,
+    options: &PassOptions<'_>,
 ) -> Vec<(Reg, usize, bool)> {
     // Guest numbers include the VMX128 register file. Keep only the active
     // registers in the sortable list and index them directly while counting.
@@ -117,7 +195,7 @@ pub(super) fn loop_registers(
     let mut regs: Vec<LoopRegUse> = Vec::new();
     for &u in uses {
         if u.pc.wrapping_sub(head.head) > head.last.wrapping_sub(head.head)
-            || cached_gpr(u.register).is_some()
+            || options.layout.pinned(u.register).is_some()
         {
             continue;
         }
@@ -149,7 +227,7 @@ pub(super) fn loop_registers(
             &mut bound,
             &regs,
             RegClass::Gp,
-            cache_registers(fastmem),
+            options.layout.gp_cache,
             true,
         );
     }
@@ -157,13 +235,13 @@ pub(super) fn loop_registers(
         &mut bound,
         &regs,
         RegClass::Fpr,
-        fpr_cache_registers(has_vector),
+        fpr_cache_registers(options.has_vector),
         false,
     );
     // A loop using more VRs than there are cache registers keeps some unbound for the values
     // it makes as it goes: with every register bound, each new value evicted a bound one, to
     // be stored and loaded again at the branch back in every pass
-    let vr_pool = vr_cache_registers(float_mode, has_scalar);
+    let vr_pool = vr_cache_registers(options.float_mode, options.has_scalar_float);
     let loop_vrs = regs
         .iter()
         .filter(|entry| guest_class(entry.register) == RegClass::Vr)
@@ -200,7 +278,7 @@ fn bind_class(
 /// Read-only bound VRs of `head` whose every access from `head.head` to the end of the block is
 /// a VMX float read (`CacheUse::float_read`), so quieting SNaN lanes in the preheader is
 /// unobservable by any integer/bitwise/store instruction and never written back to `ThreadState`.
-pub(super) fn float_only_loop_vrs(head: &LoopHead, uses: &[CacheUse]) -> FlushedVectors {
+fn float_only_loop_vrs(head: &LoopHead, uses: &[CacheUse]) -> FlushedVectors {
     let mut set = FlushedVectors::default();
     for &(_, guest, written) in &head.bound {
         if !written && guest >= VR_GUEST_BASE {

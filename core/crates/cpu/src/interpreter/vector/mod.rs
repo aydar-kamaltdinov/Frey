@@ -28,6 +28,7 @@ use crate::memory::{Memory, MemoryFault};
 /// VSCR bits (AltiVec PEM 2.3.2)
 const VSCR_NON_JAVA: u32 = 1 << 16;
 const VSCR_SATURATED: u32 = 1;
+
 /// CR field of vector record forms
 const RECORD_FIELD: u32 = 6;
 /// Record bit of the VMX128 compares, part of their extended opcode

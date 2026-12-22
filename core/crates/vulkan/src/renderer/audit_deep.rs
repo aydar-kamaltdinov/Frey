@@ -58,11 +58,11 @@ fn padded_shaders_share_only_unreferenced_slots_and_matching_state() {
                 (words, frey_gpu::renderer::shader_hash(words)),
                 stage,
                 0,
-                kinds,
-                &mut shader::ControlConstants::default(),
+                |_| kinds,
+                &shader::ControlConstants::default(),
                 0,
             )
-            .0
+            .key
     };
     let end = (2u64 << 44) | (1 << 12) | 1;
     let mut words = pack_cf(&[end, 0]);
@@ -89,14 +89,15 @@ fn colliding_shader_variants_keep_distinct_stable_keys() {
     let mut key = |first, second| {
         let mut control = shader::ControlConstants::default();
         control.loops[..2].copy_from_slice(&[first, second]);
-        variants.resolve(
+        let variant = variants.resolve(
             (&words, 0x12345678),
             Stage::Vertex,
             0,
-            (0, 0),
-            &mut control,
+            |_| (0, 0),
+            &control,
             0,
-        )
+        );
+        (variant.key, variant.collisions)
     };
     let a = key(0x10001, 0x10001);
     let b = key(0x10003, 0x10101);
@@ -121,8 +122,9 @@ fn audit_deep_shader_control_key_collision() {
     let key = |renderer: &mut VulkanRenderer, control| {
         renderer.control = control;
         renderer
-            .shader(&words, 0x12345678, Stage::Vertex, 0, (0, 0), false)
+            .shader(&words, 0x12345678, Stage::Vertex, 0, None, false)
             .unwrap()
+            .key
     };
     let (ka, kb) = (key(&mut renderer, a), key(&mut renderer, b));
     assert_ne!(
@@ -134,16 +136,18 @@ fn audit_deep_shader_control_key_collision() {
         ka,
         "the first state finds its own entry again"
     );
-    let spirv_hash = |key| {
+    let vertex_code = |key| {
         renderer.shaders[&key]
             .as_ref()
             .unwrap()
             .module
             .get_or_build()
             .unwrap()
-            .spirv_hash
+            .vertex_spirv
+            .as_ref()
+            .unwrap()
     };
-    assert_ne!(spirv_hash(ka), spirv_hash(kb));
+    assert!(vertex_code(ka) != vertex_code(kb));
 }
 
 #[test]
@@ -152,13 +156,13 @@ fn unbiased_clip_only_specializes_vertex_shader_keys() {
     let words = synthetic_loops(1, true);
     for stage in [Stage::Vertex, Stage::Pixel] {
         let mut key = |enabled| {
-            let mut control = shader::ControlConstants {
+            let control = shader::ControlConstants {
                 clip_unbiased_depth: enabled,
                 ..Default::default()
             };
             variants
-                .resolve((&words, 0x12345678), stage, 0, (0, 0), &mut control, 0)
-                .0
+                .resolve((&words, 0x12345678), stage, 0, |_| (0, 0), &control, 0)
+                .key
         };
         let plain = key(false);
         assert_eq!(plain != key(true), stage == Stage::Vertex);

@@ -137,7 +137,7 @@ impl Emitter<'_> {
         let native = self.scalar_float_natively(mnemonic, word);
         debug_assert!(native, "{mnemonic} rounds by mode but is not translated");
         let join = self.bind_join();
-        self.push_handler_slow(entry, join, handler, word, pc, index, 0..0, None);
+        self.push_handler_slow(entry, join, handler, word, pc, index, None);
         true
     }
 

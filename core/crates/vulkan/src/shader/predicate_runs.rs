@@ -8,172 +8,156 @@
 use super::dot4::{writes_predicate_alu, DOT4};
 use super::*;
 
-fn alu_clause<'a>(
-    cf: Cf,
-    slots: &'a [Slot],
-    control: &ControlConstants,
-) -> Option<(&'a [Slot], bool)> {
-    let opcode = cf.opcode();
-    if !matches!(
-        opcode,
-        CfOpcode::Exec | CfOpcode::CondPredExec | CfOpcode::CondExec | CfOpcode::CondExecPredClean
-    ) || cf.exec_count() == 0
-    {
-        return None;
-    }
-    let sequence = cf.exec_sequence();
-    if !(0..cf.exec_count()).all(|i| (sequence >> (2 * i)) & 1 == 0) {
-        return None;
-    }
-    let begin = cf.exec_address() as usize;
-    let code = slots.get(begin..begin + cf.exec_count() as usize)?;
-    if !code.iter().all(|&slot| {
-        let alu = Alu(slot);
-        !alu.export() && (opcode != CfOpcode::CondPredExec || !writes_predicate_alu(alu))
-    }) {
-        return None;
-    }
-    let enabled = match opcode {
-        CfOpcode::CondExec | CfOpcode::CondExecPredClean => {
-            control.bool(cf.bool_address()) == cf.condition()
-        }
-        _ => true,
-    };
-    Some((code, enabled))
+type Instruction = (Option<bool>, Alu);
+
+fn clause_slots(cf: Cf) -> std::ops::Range<usize> {
+    let start = cf.exec_address() as usize;
+    start..start + cf.exec_count() as usize
 }
 
-/// Return the number of clauses examined starting at `start_index` and whether they
-/// were emitted. Stops at jump targets and backward-jump loop headers so CFG boundaries
-/// stay exact.
+#[derive(Default)]
+struct ClauseInfo {
+    instructions: usize,
+    conditional: bool,
+    dots: usize,
+}
+
+/// Exports and writes to the clause predicate must keep their original boundary.
+fn alu_clause(cf: Cf, slots: &[Slot], control: &ControlConstants) -> Option<ClauseInfo> {
+    let opcode = cf.opcode();
+    if !opcode.is_exec() || opcode.is_end() || cf.exec_count() == 0 {
+        return None;
+    }
+    let code = slots.get(clause_slots(cf))?;
+    let condition = Condition::exec(cf, control);
+    let predicated = matches!(condition, Condition::Predicate(_));
+    let mut info = ClauseInfo::default();
+    for (i, &slot) in code.iter().enumerate() {
+        let alu = Alu(slot);
+        if cf.exec_flags().is_fetch(i as u32)
+            || alu.export()
+            || (predicated && writes_predicate_alu(alu))
+        {
+            return None;
+        }
+        if condition != Condition::Never {
+            info.instructions += 1;
+            info.conditional |= predicated || alu.predicate().is_some();
+            info.dots += usize::from(alu.vector_opcode() == DOT4);
+        }
+    }
+    Some(info)
+}
+
+/// Only collect instructions when a predicate can be shared or a DOT4 batch
+/// may cross a clause boundary. The caller skips rescanning rejected prefixes.
 pub(super) fn emit(
     builder: &mut Builder,
     cfs: &[Cf],
-    start_index: usize,
-    range_end: usize,
+    start: usize,
+    end: usize,
     slots: &[Slot],
     control: &ControlConstants,
 ) -> Result<(usize, bool), String> {
     let mut count = 0;
-    let mut has_conditional = false;
-    let mut dot4_count = 0usize;
-    while start_index + count < range_end {
-        let idx = start_index + count;
-        // emit_clauses already handled a back edge to the first clause.
-        // Every later jump target (forward or backward) ends this run.
-        if count > 0 && builder.is_jump_target(idx) {
+    let mut capacity = 0;
+    let mut conditional = false;
+    let mut dots = 0;
+    for &cf in &cfs[start..end] {
+        if count > 0 && builder.is_jump_target(start + count) {
             break;
         }
-        let cf = cfs[idx];
-        let Some((code, enabled)) = alu_clause(cf, slots, control) else {
+        let Some(info) = alu_clause(cf, slots, control) else {
             break;
         };
-        if enabled {
-            has_conditional |= cf.opcode() == CfOpcode::CondPredExec
-                || code
-                    .iter()
-                    .any(|&slot| Alu(slot).predicate_select() & 2 != 0);
-            dot4_count += code
-                .iter()
-                .filter(|&&slot| Alu(slot).vector_opcode() == DOT4)
-                .count();
-        }
         count += 1;
+        capacity += info.instructions;
+        conditional |= info.conditional;
+        dots += info.dots;
     }
-    if count == 0 || (!has_conditional && !(count >= 2 && dot4_count >= 2)) {
+    let cross_clause_dots = count >= 2 && dots >= 2;
+    if !conditional && !cross_clause_dots {
         return Ok((count.max(1), false));
     }
-    let mut instructions = Vec::new();
-    for &cf in &cfs[start_index..start_index + count] {
-        questions::control_flow(cf, |q| note_once(&mut builder.notes, q));
-        let (code, enabled) = alu_clause(cf, slots, control).unwrap();
-        if !enabled {
+    let mut instructions = Vec::with_capacity(capacity.min(MAX_EMITTED_INSTRUCTIONS as usize));
+    for &cf in &cfs[start..start + count] {
+        questions::control_flow(cf, |q| note_once(&mut builder.usage.notes, q));
+        let predicate = match Condition::exec(cf, control) {
+            Condition::Never => continue,
+            Condition::Always => None,
+            Condition::Predicate(wanted) => Some(wanted),
+        };
+        exec::account_instructions(&mut builder.emitted_instructions, cf)?;
+        collect_clause(
+            builder,
+            &slots[clause_slots(cf)],
+            predicate,
+            &mut instructions,
+        );
+    }
+    emit_groups(builder, &instructions)?;
+    Ok((count, true))
+}
+
+fn collect_clause(
+    builder: &mut Builder,
+    code: &[Slot],
+    predicate: Option<bool>,
+    out: &mut Vec<Instruction>,
+) {
+    for &slot in code {
+        let alu = Alu(slot);
+        if !alu::needs_vector(alu.vector_opcode(), alu.vector_write_mask())
+            && !alu::scalar_active(alu)
+        {
+            builder.note_alu(alu);
             continue;
         }
-        builder.emitted_instructions += cf.exec_count();
-        if builder.emitted_instructions > MAX_EMITTED_INSTRUCTIONS {
-            return Err(format!(
-                "unrolled loops past {MAX_EMITTED_INSTRUCTIONS} instructions"
-            ));
+        // Opposite conditions on the clause and instruction cannot both hold.
+        let local = alu.predicate();
+        if matches!((predicate, local), (Some(a), Some(b)) if a != b) {
+            continue;
         }
-        let clause_pred = (cf.opcode() == CfOpcode::CondPredExec).then(|| cf.condition());
-        for &slot in code {
-            let alu = Alu(slot);
-            let vop = alu.vector_opcode();
-            let sop = alu.scalar_opcode();
-            let v_active = alu.vector_write_mask() != 0
-                || is_vector_kill(vop)
-                || (PREDICATE_PUSH_FIRST..=PREDICATE_PUSH_LAST).contains(&vop);
-            let s_active =
-                sop != SCALAR_NONE && !(sop == RETAIN_PREVIOUS && alu.scalar_write_mask() == 0);
-            if !v_active && !s_active {
-                questions::alu(alu, VECTOR_OPCODES[vop as usize].1, |q| {
-                    note_once(&mut builder.notes, q)
-                });
-                continue;
-            }
-            let mask = alu.predicate_select();
-            let local = (mask & 2 != 0).then_some(mask & 1 != 0);
-            if local.is_some() && clause_pred.is_some() && local != clause_pred {
-                continue;
-            }
-            instructions.push((clause_pred.or(local), alu));
-        }
+        out.push((predicate.or(local), alu));
     }
-    let mut code = instructions.as_slice();
-    while let Some(&(mask, first)) = code.first() {
-        let Some(wanted) = mask else {
-            let batched = builder.try_dot4_pair_batch(code, false)?;
-            if batched != 0 {
-                code = &code[batched..];
-            } else {
-                builder.alu(first)?;
-                code = &code[1..];
-            }
+}
+
+/// A predicate write is the last instruction to see the old value.
+fn same_group(&(predicate, alu): &Instruction, &(next, _): &Instruction) -> bool {
+    predicate == next && (predicate.is_none() || !writes_predicate_alu(alu))
+}
+
+fn emit_groups(builder: &mut Builder, code: &[Instruction]) -> Result<(), String> {
+    for group in code.chunk_by(same_group) {
+        let Some(wanted) = group[0].0 else {
+            emit_rows(builder, group)?;
             continue;
         };
-        let mut length = 1;
-        // The instruction that changes the predicate is the last user of its old value.
-        while length < code.len()
-            && !writes_predicate_alu(code[length - 1].1)
-            && code[length].0 == mask
-        {
-            length += 1;
-        }
         let condition = builder.predicate_condition(wanted);
-        let group = &code[..length];
-        // A short sequence needs fewer instructions with masked writes. Longer
-        // sequences share one branch and merge only live final channel values.
-        if length >= 4 {
-            builder.branch_merging(condition, |b| {
-                let mut sub = group;
-                while let Some(&(_, alu)) = sub.first() {
-                    let batched = b.try_dot4_pair_batch(sub, true)?;
-                    if batched != 0 {
-                        sub = &sub[batched..];
-                    } else {
-                        questions::alu(alu, VECTOR_OPCODES[alu.vector_opcode() as usize].1, |q| {
-                            note_once(&mut b.notes, q)
-                        });
-                        b.alu_body(alu)?;
-                        sub = &sub[1..];
-                    }
-                }
-                Ok(())
-            })?;
+        // Short groups cost fewer instructions with masked writes.
+        if group.len() < 4 {
+            builder.when_active(condition, |b| emit_rows(b, group))?;
         } else {
-            builder.when_active(condition, |b| {
-                for &(_, alu) in group {
-                    questions::alu(alu, VECTOR_OPCODES[alu.vector_opcode() as usize].1, |q| {
-                        note_once(&mut b.notes, q)
-                    });
-                    b.alu_body(alu)?;
-                }
-                Ok(())
-            })?;
+            builder.branch_merging(condition, |b| emit_rows(b, group))?;
         }
-        code = &code[length..];
     }
-    Ok((count, true))
+    Ok(())
+}
+
+fn emit_rows(builder: &mut Builder, mut code: &[Instruction]) -> Result<(), String> {
+    while let Some(&(_, alu)) = code.first() {
+        if builder.active.is_none() && alu.vector_opcode() == DOT4 {
+            let consumed = builder.try_dot4_rows(code.iter().map(|&(_, alu)| alu))?;
+            if consumed != 0 {
+                code = &code[consumed..];
+                continue;
+            }
+        }
+        builder.note_alu(alu);
+        builder.alu_body(alu)?;
+        code = &code[1..];
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -210,7 +194,7 @@ mod tests {
         let x = b.component(input, 0);
         let zero = b.fconst(0.0);
         let condition = b.compare(op::F_ORD_GREATER_THAN, x, zero, false);
-        b.store_predicate(condition);
+        b.store_state(StateRegister::Predicate, condition);
         b.write(2, 15, false, input).unwrap();
         let slots = [
             copy(1, 1, 3),
@@ -265,7 +249,7 @@ mod tests {
         let x = b.component(input, 0);
         let zero = b.fconst(0.0);
         let condition = b.compare(op::F_ORD_GREATER_THAN, x, zero, false);
-        b.store_predicate(condition);
+        b.store_state(StateRegister::Predicate, condition);
         let slots = [copy(1, 1, 3), copy(1, 2, 3), copy(1, 4, 3), copy(1, 8, 3)];
         let clauses = [clause(1, 0, 4, false)];
         assert_eq!(

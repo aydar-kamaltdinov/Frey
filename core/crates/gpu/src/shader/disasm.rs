@@ -91,12 +91,8 @@ fn alu(text: &mut String, alu: Alu, stage: Stage, serialize: bool) {
         "\t   {}ALU:\t{name}",
         if serialize { "(S)" } else { "   " }
     );
-    if alu.predicate_select() & 2 != 0 {
-        text.push_str(if alu.predicate_select() & 1 != 0 {
-            "EQ"
-        } else {
-            "NE"
-        });
+    if let Some(wanted) = alu.predicate() {
+        text.push_str(if wanted { "EQ" } else { "NE" });
     }
     text.push('\t');
     destination(
@@ -181,10 +177,15 @@ fn alu(text: &mut String, alu: Alu, stage: Stage, serialize: bool) {
 
 fn fetch_destination(text: &mut String, fetch: Fetch) {
     let _ = write!(text, "\tR{}.", fetch.dest_register());
-    let mut swizzle = fetch.dest_swizzle();
-    for _ in 0..4 {
-        text.push(FETCH_CHANNELS[(swizzle & 7) as usize]);
-        swizzle >>= 3;
+    for channel in fetch.dest_channels() {
+        text.push(FETCH_CHANNELS[channel as usize]);
+    }
+}
+
+fn texture_source(text: &mut String, fetch: Fetch) {
+    let _ = write!(text, " = R{}.", fetch.source_register());
+    for channel in fetch.texture_source_channels() {
+        text.push(CHANNELS[channel as usize]);
     }
 }
 
@@ -239,12 +240,7 @@ fn fetch(text: &mut String, fetch: Fetch, serialize: bool) {
         FETCH_TEXTURE => {
             text.push_str("SAMPLE");
             fetch_destination(text, fetch);
-            let _ = write!(text, " = R{}.", fetch.source_register());
-            let mut swizzle = fetch.texture_source_swizzle();
-            for _ in 0..3 {
-                text.push(CHANNELS[(swizzle & 3) as usize]);
-                swizzle >>= 2;
-            }
+            texture_source(text, fetch);
             let _ = write!(text, " CONST({})", fetch.texture_constant());
             const FILTERS: [&str; 4] = ["POINT", "LINEAR", "BASEMAP", ""];
             for (name, filter) in ["MAG", "MIN", "MIP"].iter().zip(fetch.texture_filters()) {
@@ -304,12 +300,7 @@ fn fetch(text: &mut String, fetch: Fetch, serialize: bool) {
                 }
             }
             fetch_destination(text, fetch);
-            let _ = write!(text, " = R{}.", fetch.source_register());
-            let mut swizzle = fetch.texture_source_swizzle();
-            for _ in 0..3 {
-                text.push(CHANNELS[(swizzle & 3) as usize]);
-                swizzle >>= 2;
-            }
+            texture_source(text, fetch);
         }
     }
     text.push('\n');
@@ -382,19 +373,18 @@ pub fn disassemble(words: &[u32], stage: Stage) -> String {
     for clause in clauses {
         cf(&mut text, clause);
         if clause.opcode().is_exec() {
-            let mut sequence = clause.exec_sequence();
+            let sequence = clause.exec_flags();
             for i in 0..clause.exec_count() {
                 let address = (clause.exec_address() + i) as usize;
                 let Some(&slot) = slots.get(address) else {
                     text.push_str("\t   (past the end)\n");
                     break;
                 };
-                if sequence & 1 != 0 {
-                    fetch(&mut text, Fetch(slot), sequence & 2 != 0);
+                if sequence.is_fetch(i) {
+                    fetch(&mut text, Fetch(slot), sequence.serializes(i));
                 } else {
-                    alu(&mut text, Alu(slot), stage, sequence & 2 != 0);
+                    alu(&mut text, Alu(slot), stage, sequence.serializes(i));
                 }
-                sequence >>= 2;
             }
         }
     }

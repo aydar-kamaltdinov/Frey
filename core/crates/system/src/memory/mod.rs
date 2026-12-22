@@ -1473,11 +1473,10 @@ impl Memory for GuestMemory {
         if is_gpu_register(address) {
             let register = self.gpu_register_access(address, data.len(), true)?;
             let value = u32::from_be_bytes(data.try_into().unwrap());
-            // The ring's packets were written before: published with the register
-            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
             if register == frey_gpu::registers::CP_RB_WPTR {
                 self.gpu_registers.publish_ring_pointer(value);
             } else {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
                 self.gpu_registers.set(register, value);
             }
             // Debugging (env FREY_TRACE_GPU_WRITE=<hex register>): CPU writes of that register
@@ -1674,6 +1673,51 @@ mod tests {
         assert_eq!(memory.gpu_registers.get(0x1C5), 5);
         assert_eq!(memory.read_u32(GPU_REGISTERS_BASE + 0x714).unwrap(), 5);
         assert!(memory.read_u8(GPU_REGISTERS_BASE).is_err());
+    }
+
+    #[test]
+    fn a_running_command_processor_sees_packets_published_without_a_wakeup() {
+        use frey_gpu::command_processor::CommandProcessor;
+        use frey_gpu::pm4::opcodes::MEM_WRITE;
+        use frey_gpu::registers::CP_RB_WPTR;
+
+        const PACKETS: u32 = 128;
+        let mut memory = GuestMemory::new();
+        let mut bus = memory.gpu_view();
+        let (ready, started) = std::sync::mpsc::channel();
+        let gpu = std::thread::spawn(move || {
+            let mut cp = CommandProcessor::default();
+            cp.set_ring(0x1000, 512);
+            cp.process(&mut bus);
+            ready.send(()).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while cp.read_pointer != 3 * PACKETS {
+                assert!(std::time::Instant::now() < deadline);
+                cp.process(&mut bus);
+                std::thread::yield_now();
+            }
+            for i in 0..PACKETS {
+                assert_eq!(bus.read_physical(0x2000 + i * 4), i + 1);
+            }
+        });
+        started.recv().unwrap();
+        // Each packet has its own storage. Only the MMIO tail publishes its payload.
+        for i in 0..PACKETS {
+            let words = [
+                0xc001_0000 | (u32::from(MEM_WRITE) << 8),
+                0x2002 + i * 4,
+                i + 1,
+            ];
+            for (j, word) in words.into_iter().enumerate() {
+                memory
+                    .write_u32(0xA000_1000 + 12 * i + 4 * j as u32, word)
+                    .unwrap();
+            }
+            memory
+                .write_u32(GPU_REGISTERS_BASE + 4 * CP_RB_WPTR, 3 * (i + 1))
+                .unwrap();
+        }
+        gpu.join().unwrap();
     }
 
     #[test]

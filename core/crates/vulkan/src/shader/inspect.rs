@@ -14,18 +14,13 @@ use frey_gpu::shader::disasm::Stage;
 use frey_gpu::shader::questions;
 use frey_gpu::shader::ucode::*;
 
-use crate::sampler_cache::TextureBinding;
-use crate::shader_analysis::{ControlConstants, FETCH_GET_WEIGHTS};
+use crate::shader_analysis::ControlConstants;
 
 use super::{
-    constant_runs, format, loop_can_use_spirv, note_once, predicate_branches,
-    scalar_operation_translated, unrolled_size, vector_operation_translated, DecodedShader, Jumps,
-    SkipKnown, TextureQuery, Translated, COLOR_TARGETS, EXPORT_ADDRESS, EXPORT_DATA_FIRST,
-    EXPORT_DEPTH, EXPORT_POINT_SIZE, EXPORT_POSITION, FETCH_GET_GRADIENTS, FETCH_SET_TEXTURE_LOD,
-    INTERPOLANTS, MAX_EMITTED_INSTRUCTIONS, MAX_UNROLLED_ITERATIONS, MEMEXPORT_DATA,
-    PATCH_HARDWARE, PATCH_QUAD, PREDICATE_CLEAR, REGISTERS, SCALAR_SET_GREATER, SELECT_KEEP,
-    SELECT_ONE, SELECT_ZERO, SKIP_ALL, SPIRV_LOOP_MIN_BODY, SPIRV_LOOP_MIN_ITERATIONS,
-    STAGE_CONSTANTS, VERTEX_SLOTS,
+    interface::Export, loops::LoopPlan, note_once, predicate_branches, relative_registers,
+    scalar_operation_translated, vector_operation_translated, Condition, DecodedShader, Jumps,
+    Reach, SamplerMode, ShaderUsage, SkipKnown, Translated, FETCH_GET_GRADIENTS,
+    FETCH_SET_TEXTURE_LOD, PREDICATE_CLEAR, SKIP_ALL,
 };
 
 pub(crate) fn inspect_interface(
@@ -39,341 +34,67 @@ pub(crate) fn inspect_interface(
         return Ok(None);
     }
     decoded.validate(stage, control)?;
-    let DecodedShader {
-        slots,
-        clauses: cfs,
-        jumps,
-    } = decoded;
-    if *jumps == Jumps::IncludesBackEdge {
+    if decoded.jumps == Jumps::IncludesBackEdge {
         return Ok(None);
     }
-    let jumps = *jumps != Jumps::None;
-    let run = |overrides: bool, exhausted: bool| {
+    SamplerMode::Instruction.with_fallback(|sampler_mode| {
         let mut inspector = Inspector {
             stage,
-            patch: control.patch,
+            usage: ShaderUsage::new(stage, control.patch, sampler_mode),
             volumes,
             cubes,
-            jumps,
+            jumps: decoded.jumps != Jumps::None,
             skip_known: SkipKnown::Exactly(0),
-            masked_depth: 0,
-            branch_depth: 0,
-            loop_ranges: Vec::new(),
+            loop_range: None,
             emitted_instructions: 0,
-            sampler_overrides: overrides,
-            sampler_bindings_full: false,
             needs_full_translate: false,
-            samplers: Vec::new(),
-            vertex_slots: Vec::new(),
-            vertex_words: Vec::new(),
-            vertex_strides: Vec::new(),
-            vertex_range_strides: Vec::new(),
-            position_fetch: None,
-            position_format: 0,
-            position_signed: false,
-            position_index_computed: false,
-            last_fetch: None,
             index_written: false,
-            interpolants_written: 0,
-            colors_written: 0,
-            constants_read: 0,
-            constants_used: [0; 4],
-            notes: Vec::new(),
         };
-        if exhausted {
-            inspector.note(
-                "sampler overrides exceed this stage's descriptor slots; using fetch constants",
-            );
-        }
-        let res = inspector.walk_clauses(cfs, slots, 0, cfs.len(), control);
-        let full = inspector.sampler_bindings_full;
+        let res = inspector.walk_clauses(decoded, 0..decoded.clauses.len(), control);
+        let full = inspector.usage.bindings_full;
         (res.map(|()| inspector.finish()), full)
-    };
-    let (result, full) = run(true, false);
-    if full {
-        run(false, true).0
-    } else {
-        result
-    }
+    })
 }
 
 struct Inspector {
     stage: Stage,
-    patch: u32,
+    usage: ShaderUsage,
     volumes: u32,
     cubes: u32,
     jumps: bool,
     skip_known: SkipKnown,
-    /// Non-zero when executing under a runtime lane mask (`when_active` in `Builder`).
-    masked_depth: u32,
-    /// Non-zero when executing inside a structured selection (`branch_merging` in `Builder`).
-    branch_depth: u32,
-    /// Enclosing `(start, step, count)` loop bounds for `aL`-relative register destinations.
-    loop_ranges: Vec<(i32, i32, u32)>,
+    /// Innermost (start, step, count) for aL-relative destinations.
+    loop_range: Option<(i32, i32, u32)>,
     emitted_instructions: u32,
-    sampler_overrides: bool,
-    sampler_bindings_full: bool,
     needs_full_translate: bool,
-    samplers: Vec<TextureBinding>,
-    vertex_slots: Vec<u32>,
-    vertex_words: Vec<u32>,
-    vertex_strides: Vec<u32>,
-    vertex_range_strides: Vec<u32>,
-    position_fetch: Option<(usize, u32)>,
-    position_format: u32,
-    position_signed: bool,
-    position_index_computed: bool,
-    last_fetch: Option<(u32, u32)>,
     index_written: bool,
-    interpolants_written: u32,
-    colors_written: u32,
-    constants_read: u32,
-    constants_used: [u64; 4],
-    notes: Vec<&'static str>,
 }
 
 impl Inspector {
-    fn tessellated(&self) -> bool {
-        self.stage == Stage::Vertex
-            && self.patch & PATCH_QUAD != 0
-            && self.patch & PATCH_HARDWARE != 0
-    }
-
-    fn note(&mut self, what: &'static str) {
-        note_once(&mut self.notes, what);
-    }
-
-    fn needs_runtime_skip_check(&self, index: usize) -> bool {
-        if !self.jumps {
-            return false;
-        }
-        let clause = index as i32;
-        match self.skip_known {
-            SkipKnown::Exactly(skip) if skip > clause => false,
-            SkipKnown::Exactly(skip) | SkipKnown::AtMost(skip) if skip <= clause => false,
-            SkipKnown::Exactly(_) | SkipKnown::AtMost(_) => true,
-        }
-    }
-
-    fn set_skip(&mut self, clause: i32) {
-        self.skip_known = if self.masked_depth == 0 && self.branch_depth == 0 {
-            SkipKnown::Exactly(clause)
-        } else {
-            match self.skip_known {
-                SkipKnown::Exactly(skip) | SkipKnown::AtMost(skip) => {
-                    SkipKnown::AtMost(skip.max(clause))
-                }
-            }
-        };
-    }
-
-    fn with_masked(
-        &mut self,
-        body: impl FnOnce(&mut Self) -> Result<(), String>,
-    ) -> Result<(), String> {
-        self.masked_depth += 1;
-        let result = body(self);
-        self.masked_depth -= 1;
-        result
-    }
-
-    fn with_branch(
-        &mut self,
-        body: impl FnOnce(&mut Self) -> Result<(), String>,
-    ) -> Result<(), String> {
-        self.branch_depth += 1;
-        let result = body(self);
-        self.branch_depth -= 1;
-        result
-    }
-
-    fn unless_skipped(
-        &mut self,
-        index: usize,
-        body: impl FnOnce(&mut Self) -> Result<(), String>,
-    ) -> Result<(), String> {
-        if !self.jumps {
-            return body(self);
-        }
-        let clause = index as i32;
-        match self.skip_known {
-            SkipKnown::Exactly(skip) if skip > clause => return Ok(()),
-            SkipKnown::Exactly(skip) | SkipKnown::AtMost(skip) if skip <= clause => {
-                return body(self);
-            }
-            SkipKnown::Exactly(_) | SkipKnown::AtMost(_) => {}
-        }
-        self.with_masked(body)
-    }
-
     fn walk_clauses(
         &mut self,
-        cfs: &[Cf],
-        slots: &[Slot],
-        start: usize,
-        end: usize,
+        shader: &DecodedShader,
+        range: std::ops::Range<usize>,
         control: &ControlConstants,
     ) -> Result<(), String> {
-        let mut index = start;
-        while index < end {
-            if self.needs_full_translate {
-                return Ok(());
-            }
-            let clause = cfs[index];
+        let mut index = range.start;
+        while index < range.end && !self.needs_full_translate {
+            let clause = shader.clauses[index];
             let opcode = clause.opcode();
-            if self.jumps {
-                if let SkipKnown::Exactly(skip) = self.skip_known {
-                    if opcode != CfOpcode::LoopStart && skip > index as i32 {
-                        index += 1;
-                        continue;
-                    }
-                }
+            let reach = self.skip_known.reach(index, self.jumps);
+            if reach == Reach::None && opcode != CfOpcode::LoopStart {
+                index += 1;
+                continue;
             }
-            let notes = &mut self.notes;
-            questions::control_flow(clause, |question| note_once(notes, question));
+            questions::control_flow(clause, |question| {
+                note_once(&mut self.usage.notes, question)
+            });
             match opcode {
                 CfOpcode::Nop | CfOpcode::Alloc | CfOpcode::MarkVsFetchDone => {}
-                CfOpcode::Exec
-                | CfOpcode::ExecEnd
-                | CfOpcode::CondExec
-                | CfOpcode::CondExecEnd
-                | CfOpcode::CondPredExec
-                | CfOpcode::CondPredExecEnd
-                | CfOpcode::CondExecPredClean
-                | CfOpcode::CondExecPredCleanEnd => {
-                    let is_end = opcode.is_end();
-                    // In Stage::Vertex without active lane mask, runtime skip checks coalesce
-                    // into a structured `branch_merging` (`active == None`), whereas Stage::Pixel
-                    // uses `when_active`.
-                    let vertex_branch_skip = self.stage == Stage::Vertex
-                        && self.masked_depth == 0
-                        && self.needs_runtime_skip_check(index)
-                        && !is_end;
-                    let exec_clause = |inspector: &mut Self| -> Result<(), String> {
-                        match opcode {
-                            CfOpcode::Exec | CfOpcode::ExecEnd => {
-                                inspector.inspect_exec(clause, slots)?
-                            }
-                            CfOpcode::CondExec
-                            | CfOpcode::CondExecEnd
-                            | CfOpcode::CondExecPredClean
-                            | CfOpcode::CondExecPredCleanEnd => {
-                                if control.bool(clause.bool_address()) == clause.condition() {
-                                    inspector.inspect_exec(clause, slots)?;
-                                }
-                            }
-                            _ if inspector.stage == Stage::Vertex => {
-                                inspector.with_branch(|s| s.inspect_exec(clause, slots))?;
-                            }
-                            _ => {
-                                inspector.with_masked(|s| s.inspect_exec(clause, slots))?;
-                            }
-                        }
-                        if is_end {
-                            inspector.set_skip(SKIP_ALL);
-                        }
-                        Ok(())
-                    };
-                    if vertex_branch_skip {
-                        let saved = self.skip_known;
-                        self.with_branch(|s| {
-                            s.skip_known = SkipKnown::AtMost(index as i32);
-                            exec_clause(s)
-                        })?;
-                        self.skip_known = saved;
-                    } else {
-                        self.unless_skipped(index, exec_clause)?;
-                    }
-                }
-                CfOpcode::CondJmp => {
-                    let target = clause.jump_address() as usize;
-                    if target <= index {
-                        return Err(format!(
-                            "jump {index} -> {target} (backward, not a nested loop)"
-                        ));
-                    }
-                    self.unless_skipped(index, |inspector| {
-                        if clause.force_call() {
-                            inspector.set_skip(target as i32);
-                        } else if clause.predicated_jump() {
-                            inspector.with_masked(|s| {
-                                s.set_skip(target as i32);
-                                Ok(())
-                            })?;
-                        } else if control.bool(clause.bool_address()) == clause.condition() {
-                            inspector.set_skip(target as i32);
-                        }
-                        Ok(())
-                    })?;
-                }
+                op if op.is_exec() => self.inspect_exec(clause, &shader.slots, control, reach)?,
+                CfOpcode::CondJmp => self.inspect_jump(index, clause, control, reach)?,
                 CfOpcode::LoopStart => {
-                    let mut depth = 0;
-                    let close = (index + 1..end)
-                        .find(|&i| match cfs[i].opcode() {
-                            CfOpcode::LoopStart => {
-                                depth += 1;
-                                false
-                            }
-                            CfOpcode::LoopEnd if depth == 0 => true,
-                            CfOpcode::LoopEnd => {
-                                depth -= 1;
-                                false
-                            }
-                            _ => false,
-                        })
-                        .ok_or("LOOP_START without its LOOP_END")?;
-                    let count = control.loop_count(clause.loop_id());
-                    if count > MAX_UNROLLED_ITERATIONS {
-                        return Err(format!("loop of {count} iterations"));
-                    }
-                    if self.jumps {
-                        if let SkipKnown::Exactly(skip) = self.skip_known {
-                            if skip > close as i32 {
-                                index = close + 1;
-                                continue;
-                            }
-                        }
-                    }
-                    let body_size = unrolled_size(cfs, index + 1, close, control);
-                    let use_spirv = (count >= SPIRV_LOOP_MIN_ITERATIONS
-                        || (count >= 2 && body_size >= SPIRV_LOOP_MIN_BODY))
-                        && loop_can_use_spirv(cfs, slots, index, close, false);
-                    let added = if use_spirv {
-                        body_size
-                    } else {
-                        u64::from(count) * body_size
-                    };
-                    if u64::from(self.emitted_instructions) + added
-                        > u64::from(MAX_EMITTED_INSTRUCTIONS)
-                    {
-                        return Err(format!(
-                            "unrolled loops past {MAX_EMITTED_INSTRUCTIONS} instructions"
-                        ));
-                    }
-                    if count == 0 {
-                        index = close + 1;
-                        continue;
-                    }
-                    // If a multi-iteration loop contains jumps or ends inside its body, defer
-                    // to `Builder` so intra-loop skip state across unrolled vs SPIR-V loops
-                    // stays single-sourced.
-                    if count > 1
-                        && cfs[index + 1..close]
-                            .iter()
-                            .any(|c| c.opcode() == CfOpcode::CondJmp || c.opcode().is_end())
-                    {
-                        self.needs_full_translate = true;
-                        return Ok(());
-                    }
-                    let (loop_start, loop_step) = control.loop_start_step(clause.loop_id());
-                    let before_instructions = self.emitted_instructions;
-                    self.loop_ranges.push((loop_start, loop_step, count));
-                    let body_res = self.walk_clauses(cfs, slots, index + 1, close, control);
-                    self.loop_ranges.pop();
-                    body_res?;
-                    self.emitted_instructions = before_instructions.saturating_add(added as u32);
-                    index = close + 1;
-                    continue;
+                    index = self.inspect_loop(shader, index..range.end, control)?;
                 }
                 other => return Err(format!("control flow {other:?}")),
             }
@@ -382,222 +103,197 @@ impl Inspector {
         Ok(())
     }
 
-    fn inspect_exec(&mut self, clause: Cf, slots: &[Slot]) -> Result<(), String> {
-        self.emitted_instructions += clause.exec_count();
-        if self.emitted_instructions > MAX_EMITTED_INSTRUCTIONS {
-            return Err(format!(
-                "unrolled loops past {MAX_EMITTED_INSTRUCTIONS} instructions"
-            ));
-        }
-        let sequence = clause.exec_sequence();
-        for i in 0..clause.exec_count() {
-            if self.needs_full_translate {
-                return Ok(());
-            }
-            let address = (clause.exec_address() + i) as usize;
-            let slot = *slots
-                .get(address)
-                .ok_or_else(|| format!("instruction {address} past the end"))?;
-            let is_fetch = (sequence >> (2 * i)) & 1 != 0;
-            if is_fetch {
-                let fetch = Fetch(slot);
-                if fetch.predicate_select() {
-                    self.with_masked(|s| s.inspect_fetch(fetch))?;
-                } else {
-                    self.inspect_fetch(fetch)?;
-                }
-            } else {
-                let alu = Alu(slot);
-                if alu.predicate_select() & 2 != 0 {
-                    self.with_masked(|s| s.inspect_alu(alu))?;
-                } else {
-                    self.inspect_alu(alu)?;
-                }
-            }
+    fn inspect_jump(
+        &mut self,
+        index: usize,
+        clause: Cf,
+        control: &ControlConstants,
+        reach: Reach,
+    ) -> Result<(), String> {
+        let (target, condition) = Condition::forward_jump(index, clause, control)?;
+        if condition != Condition::Never {
+            let all_lanes = reach == Reach::All && condition == Condition::Always;
+            self.skip_known.store(target, all_lanes);
         }
         Ok(())
     }
 
-    fn record_constant(&mut self, index: u32, relative: bool) {
-        if !relative {
-            self.constants_read = self.constants_read.max(index + 1);
-            if index < STAGE_CONSTANTS {
-                self.constants_used[index as usize / 64] |= 1 << (index % 64);
-            }
-        } else {
-            self.constants_read = STAGE_CONSTANTS;
-            self.constants_used = [u64::MAX; 4];
+    /// Return the matching LOOP_END so the outer walk can advance past it.
+    fn inspect_loop(
+        &mut self,
+        shader: &DecodedShader,
+        range: std::ops::Range<usize>,
+        control: &ControlConstants,
+    ) -> Result<usize, String> {
+        let start = range.start;
+        let plan = LoopPlan::new(
+            &shader.clauses,
+            &shader.slots,
+            range,
+            control,
+            self.jumps.then_some(self.skip_known),
+            self.emitted_instructions,
+            false,
+        )?;
+        if plan.count == 0 {
+            return Ok(plan.close);
         }
+        // An unrolled loop can visit different clauses in each copy.
+        let body = start + 1..plan.close;
+        if !plan.structured
+            && plan.count > 1
+            && shader.clauses[body.clone()]
+                .iter()
+                .any(|c| c.opcode() == CfOpcode::CondJmp || c.opcode().is_end())
+        {
+            self.needs_full_translate = true;
+            return Ok(plan.close);
+        }
+        let (initial, step) = control.loop_start_step(shader.clauses[start].loop_id());
+        let outer = self.loop_range.replace((initial, step, plan.count));
+        let before = self.emitted_instructions;
+        if plan.structured {
+            let flow = plan.flow(self.skip_known, self.jumps, self.stage == Stage::Vertex);
+            self.skip_known = flow.entry;
+            self.walk_clauses(shader, body, control)?;
+            self.skip_known = flow.after;
+        } else {
+            self.walk_clauses(shader, body, control)?;
+        }
+        self.loop_range = outer;
+        self.emitted_instructions = before + plan.instructions;
+        Ok(plan.close)
+    }
+
+    fn inspect_exec(
+        &mut self,
+        clause: Cf,
+        slots: &[Slot],
+        control: &ControlConstants,
+        reach: Reach,
+    ) -> Result<(), String> {
+        let condition = Condition::exec(clause, control);
+        if condition != Condition::Never {
+            // Only pixel fetches with implicit LOD need lane-mask diagnostics.
+            let masked = self.stage == Stage::Pixel
+                && (reach == Reach::Partial || matches!(condition, Condition::Predicate(_)));
+            self.inspect_instructions(clause, slots, masked)?;
+        }
+        // EXEC_END terminates every lane that reached it, even with a false predicate.
+        if clause.opcode().is_end() {
+            self.skip_known.store(SKIP_ALL, reach == Reach::All);
+        }
+        Ok(())
+    }
+
+    fn inspect_instructions(
+        &mut self,
+        clause: Cf,
+        slots: &[Slot],
+        masked: bool,
+    ) -> Result<(), String> {
+        super::exec::account_instructions(&mut self.emitted_instructions, clause)?;
+        for (address, is_fetch) in clause.exec_instructions() {
+            if self.needs_full_translate {
+                return Ok(());
+            }
+            let slot = *slots
+                .get(address)
+                .ok_or_else(|| format!("instruction {address} past the end"))?;
+            if is_fetch {
+                let fetch = Fetch(slot);
+                self.inspect_fetch(fetch, masked || fetch.predicate_select())?;
+            } else {
+                self.inspect_alu(Alu(slot))?;
+            }
+        }
+        Ok(())
     }
 
     fn touch_source(&mut self, alu: Alu, number: u32) {
         let source = alu.source(number);
         if !source.temporary {
             let relative = alu.constant_relative(number);
-            self.record_constant(source.index, relative);
+            self.usage.constants.record(source.index, relative);
         }
     }
 
-    fn validate_and_note_dest(
-        &mut self,
-        dest: u32,
-        relative: bool,
-        export: bool,
-        mask: u32,
-    ) -> Result<(), String> {
-        if export {
-            if mask == 0 {
-                return Ok(());
+    fn note_register_write(&mut self, dest: u32, relative: bool, mask: u32) -> Result<(), String> {
+        let writes_r0 = if relative {
+            let (start, step, count) = self.loop_range.unwrap_or((0, 0, 1));
+            relative_registers(dest, start, step, count)? & 1 != 0
+        } else {
+            dest == 0
+        };
+        self.index_written |= writes_r0 && mask & 1 != 0;
+        Ok(())
+    }
+
+    fn inspect_scalar(&mut self, alu: Alu) -> Result<(), String> {
+        let opcode = alu.scalar_opcode();
+        match opcode {
+            CONSTANT_SCALAR_FIRST..=CONSTANT_SCALAR_LAST => {
+                self.usage
+                    .constants
+                    .record(alu.constant_scalar_operands().constant, false);
             }
-            if (EXPORT_ADDRESS..EXPORT_DATA_FIRST + MEMEXPORT_DATA).contains(&dest) {
-                self.needs_full_translate = true;
-                return Ok(());
+            PREDICATE_CLEAR => {}
+            _ if !scalar_operation_translated(opcode) => {
+                return Err(format!("scalar {}", SCALAR_OPCODES[opcode as usize]));
             }
-            match (self.stage, dest) {
-                (Stage::Vertex, EXPORT_POSITION | EXPORT_POINT_SIZE) => {}
-                (Stage::Vertex, n) if n < INTERPOLANTS => {
-                    self.interpolants_written |= 1 << n;
-                }
-                (Stage::Pixel, EXPORT_DEPTH) => {}
-                (Stage::Pixel, n) if n < COLOR_TARGETS => {
-                    self.colors_written |= 1 << n;
-                }
-                (stage, n) => return Err(format!("{stage:?} export {n}")),
-            }
-            return Ok(());
-        }
-        if !relative {
-            if mask != 0 && dest == 0 && mask & 1 != 0 {
-                self.index_written = true;
-            }
-            return Ok(());
-        }
-        let (start, step, count) = self.loop_ranges.last().copied().unwrap_or((0, 0, 1));
-        for it in 0..count as i32 {
-            let al = start + it * step;
-            let index = dest as i32 + al;
-            if !(0..REGISTERS as i32).contains(&index) {
-                return Err(format!("relative destination r{dest} + aL {al}"));
-            }
-            if mask != 0 && index == 0 && mask & 1 != 0 {
-                self.index_written = true;
-            }
+            _ if !super::alu::scalar_folds_to_zero(alu) => self.touch_source(alu, 3),
+            _ => {}
         }
         Ok(())
     }
 
     fn inspect_alu(&mut self, alu: Alu) -> Result<(), String> {
-        let vector_opcode = alu.vector_opcode();
-        let (_, source_count) = *VECTOR_OPCODES
-            .get(vector_opcode as usize)
+        let opcode = alu.vector_opcode();
+        let &(name, source_count) = VECTOR_OPCODES
+            .get(opcode as usize)
             .ok_or_else(|| "vector ?".to_string())?;
-        let notes = &mut self.notes;
-        questions::alu(alu, source_count, |question| note_once(notes, question));
+        questions::alu(alu, source_count, |question| {
+            note_once(&mut self.usage.notes, question)
+        });
 
-        // Validate destination indices before reading operands, matching `Builder::alu_body`.
-        self.validate_and_note_dest(
-            alu.vector_dest(),
-            alu.vector_dest_relative(),
-            alu.export(),
-            0,
-        )?;
-        self.validate_and_note_dest(
-            alu.scalar_dest(),
-            alu.scalar_dest_relative(),
-            alu.export(),
-            0,
-        )?;
-
-        let scalar_opcode = alu.scalar_opcode();
-        let scalar_active = super::alu::scalar_active(alu);
-        let both_write = super::alu::shared_export_mask(alu);
-        let vector_mask = alu.vector_write_mask() & !both_write;
-
-        // Scalar operand constant tracking + opcode validation (`read_scalar_operands` + `scalar_operation`).
-        if scalar_active {
-            if (CONSTANT_SCALAR_FIRST..=CONSTANT_SCALAR_LAST).contains(&scalar_opcode) {
-                let operands = alu.constant_scalar_operands();
-                self.record_constant(operands.constant, false);
-            } else if scalar_opcode != PREDICATE_CLEAR {
-                let src3 = alu.source(3);
-                // The translator's one fold (`SETGTs -|x|` is 0.0) reads no register
-                let folded_zero =
-                    scalar_opcode == SCALAR_SET_GREATER && src3.absolute && src3.negate;
-                if !folded_zero {
-                    self.touch_source(alu, 3);
-                }
-                if !scalar_operation_translated(scalar_opcode) {
-                    let name = SCALAR_OPCODES
-                        .get(scalar_opcode as usize)
-                        .copied()
-                        .unwrap_or("?");
-                    return Err(format!("scalar {name}"));
-                }
-            }
+        let scalar = super::alu::scalar_active(alu);
+        let scalar_mask = if scalar { alu.scalar_write_mask() } else { 0 };
+        let vector_mask = alu.vector_write_mask();
+        // Like alu_body, validate both register destinations before reading operands,
+        // even for a masked write. Only writes to R0.x change later vertex indexing.
+        if !alu.export() {
+            self.note_register_write(alu.vector_dest(), alu.vector_dest_relative(), vector_mask)?;
+            self.note_register_write(alu.scalar_dest(), alu.scalar_dest_relative(), scalar_mask)?;
         }
-
-        // Vector operand constant tracking + opcode validation (`alu_body` + `vector_operation`).
-        if super::alu::needs_vector(vector_opcode, vector_mask) {
-            if !vector_operation_translated(vector_opcode) {
-                let name = VECTOR_OPCODES
-                    .get(vector_opcode as usize)
-                    .map_or("?", |o| o.0);
+        if scalar {
+            self.inspect_scalar(alu)?;
+        }
+        let computed = vector_mask & !super::alu::shared_export_mask(alu);
+        if super::alu::needs_vector(opcode, computed) {
+            if !vector_operation_translated(opcode) {
                 return Err(format!("vector {name}"));
             }
             for src in 1..=source_count {
                 self.touch_source(alu, src);
             }
         }
-
-        if both_write != 0 {
-            self.validate_and_note_dest(
-                alu.vector_dest(),
-                alu.vector_dest_relative(),
-                true,
-                both_write,
-            )?;
-        }
-        if vector_mask != 0 {
-            self.validate_and_note_dest(
-                alu.vector_dest(),
-                alu.vector_dest_relative(),
-                alu.export(),
-                vector_mask,
-            )?;
-        }
-        if scalar_active {
-            let scalar_mask = alu.scalar_write_mask() & !both_write;
-            if scalar_mask != 0 {
-                let (dest, rel) = if alu.export() {
-                    (alu.vector_dest(), alu.vector_dest_relative())
-                } else {
-                    (alu.scalar_dest(), alu.scalar_dest_relative())
-                };
-                self.validate_and_note_dest(dest, rel, alu.export(), scalar_mask)?;
-            }
+        // Both units export through vector_dest, including channels set to 1.0.
+        if alu.export() && (vector_mask | scalar_mask) != 0 {
+            let export = self.usage.record_export(self.stage, alu.vector_dest())?;
+            self.needs_full_translate |= matches!(export, Export::Memory);
         }
         Ok(())
     }
 
     fn validate_fetch_dest(&mut self, fetch: Fetch) -> Result<(), String> {
-        let mut mask = 0u32;
-        let mut swizzle = fetch.dest_swizzle();
-        for channel in 0..4 {
-            let select = swizzle & 7;
-            swizzle >>= 3;
-            match select {
-                0..=3 | SELECT_ZERO | SELECT_ONE => mask |= 1 << channel,
-                SELECT_KEEP => {}
-                other => return Err(format!("fetch destination select {other}")),
-            }
+        if fetch.dest_channels().contains(&SELECT_RESERVED) {
+            return Err(format!("fetch destination select {SELECT_RESERVED}"));
         }
-        if mask != 0 && fetch.dest_register() == 0 && mask & 1 != 0 {
-            self.index_written = true;
-        }
+        self.index_written |= fetch.writes_vertex_index();
         Ok(())
     }
 
-    fn inspect_fetch(&mut self, fetch: Fetch) -> Result<(), String> {
+    fn inspect_fetch(&mut self, fetch: Fetch, masked: bool) -> Result<(), String> {
         match fetch.opcode() {
             FETCH_SET_TEXTURE_LOD => Ok(()),
             FETCH_GET_GRADIENTS => {
@@ -608,94 +304,31 @@ impl Inspector {
             }
             FETCH_VERTEX => self.inspect_vertex_fetch(fetch),
             FETCH_SET_GRADIENTS_HORIZONTAL | FETCH_SET_GRADIENTS_VERTICAL => Ok(()),
-            FETCH_TEXTURE => self.inspect_texture_fetch(fetch, TextureQuery::Texels),
-            FETCH_GET_WEIGHTS => self.inspect_texture_fetch(fetch, TextureQuery::Weights),
-            FETCH_GET_COMPUTED_LOD => self.inspect_texture_fetch(fetch, TextureQuery::ComputedLod),
-            other => Err(format!("fetch opcode {other}")),
+            _ => self.inspect_texture_fetch(fetch, masked),
         }
     }
 
     fn inspect_vertex_fetch(&mut self, fetch: Fetch) -> Result<(), String> {
-        let notes = &mut self.notes;
+        let notes = &mut self.usage.notes;
         questions::vertex_fetch(fetch, |question| note_once(notes, question));
         if self.stage != Stage::Vertex {
             return Err("vertex fetch in a pixel shader".into());
         }
-        if !self.loop_ranges.is_empty() {
+        if self.loop_range.is_some() {
             self.needs_full_translate = true;
             return Ok(());
         }
-        if fetch.vertex_exponent_adjust() != 0 {
-            return Err("vertex fetch exponent adjust".into());
-        }
-        let (constant, stride) = super::vertex_binding(fetch, &mut self.last_fetch);
-        let slot = match self.vertex_slots.iter().position(|&c| c == constant) {
-            Some(slot) => slot,
-            None if self.vertex_slots.len() < VERTEX_SLOTS => {
-                self.vertex_slots.push(constant);
-                self.vertex_words.push(0);
-                self.vertex_strides.push(stride);
-                self.vertex_range_strides.push(stride);
-                self.vertex_slots.len() - 1
-            }
-            None => return Err("too many vertex buffers".into()),
-        };
-        let format_words = super::fetch::vertex_words(fetch.vertex_format())?;
-        let computed = fetch.source_register() != 0
-            || fetch.vertex_source_swizzle() != 0
-            || self.index_written;
-        if computed {
+        let access = self.usage.inputs.record(fetch, self.index_written)?;
+        if access.computed {
             self.needs_full_translate = true;
             return Ok(());
         }
-        let used = stride.max(fetch.vertex_offset() + format_words);
-        if self.position_fetch.is_none() && fetch.vertex_format() != format::K_8_8_8_8 {
-            self.position_fetch = Some((slot, fetch.vertex_offset()));
-            self.position_format = fetch.vertex_format();
-            self.position_signed = fetch.vertex_signed();
-            self.position_index_computed = false;
-        }
-        if self.vertex_range_strides[slot] != stride {
-            self.vertex_range_strides[slot] = 0;
-        }
-        self.vertex_words[slot] = self.vertex_words[slot].max(used);
         self.validate_fetch_dest(fetch)
     }
 
-    fn inspect_texture_fetch(&mut self, fetch: Fetch, query: TextureQuery) -> Result<(), String> {
-        let vertex = self.stage == Stage::Vertex;
-        let plan = super::fetch::texture_plan(
-            fetch,
-            query,
-            vertex,
-            self.volumes,
-            self.cubes,
-            self.sampler_overrides,
-            &mut self.notes,
-        )?;
-        if !self.samplers.contains(&plan.texture) {
-            if self.samplers.len() as u32 >= plan.limit {
-                self.sampler_bindings_full = true;
-                return Err("too many shader texture bindings".into());
-            }
-            self.samplers.push(plan.texture);
-        }
-        if query != TextureQuery::Texels {
-            return self.validate_fetch_dest(fetch);
-        }
-        if fetch.texture_lod_bias() != 0 {
-            self.note("texture fetch LOD_BIAS: 1/16 level units assumed");
-        }
-        let computed = fetch.texture_computed_lod() && !vertex;
-        if computed && self.masked_depth > 0 {
-            self.note("implicit-LOD sample under a predicate: taken by every lane (lane mask)");
-        }
-        if fetch.dest_swizzle() == 0o3210 {
-            if fetch.dest_register() == 0 {
-                self.index_written = true;
-            }
-            return Ok(());
-        }
+    fn inspect_texture_fetch(&mut self, fetch: Fetch, masked: bool) -> Result<(), String> {
+        self.usage
+            .texture_plan(fetch, self.stage, masked, self.volumes, self.cubes)?;
         self.validate_fetch_dest(fetch)
     }
 
@@ -703,41 +336,15 @@ impl Inspector {
         if self.needs_full_translate {
             return None;
         }
-        let tessellated = self.tessellated();
-        let vertex_computed = vec![None; self.vertex_slots.len()];
-        let texture_bindings = self.samplers;
-        let (textures, texture_mask) = super::fetch::texture_usage(&texture_bindings);
-        Some(Translated {
-            spirv: Vec::new(),
-            vertex_slots: self.vertex_slots,
-            vertex_words: self.vertex_words,
-            vertex_strides: self.vertex_strides,
-            vertex_range_strides: self.vertex_range_strides,
-            vertex_computed,
-            position_fetch: self.position_fetch,
-            position_format: self.position_format,
-            position_signed: self.position_signed,
-            position_index_computed: self.position_index_computed,
-            textures,
-            texture_bindings,
-            texture_mask,
-            memexport: false,
-            memexport_records: 0,
-            tessellated,
-            interpolants: self.interpolants_written,
-            colors: self.colors_written,
-            constants: self.constants_read,
-            constants_used: self.constants_used,
-            constant_runs: constant_runs(&self.constants_used),
-            notes: self.notes,
-        })
+        let vertex_computed = vec![None; self.usage.inputs.slots.len()];
+        Some(self.usage.finish(Vec::new(), vertex_computed, 0))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shader::tests::{sample_program, FABLE_DOWNSAMPLE, VERTEX};
+    use crate::shader::tests::{sampler_overflow_program, FABLE_DOWNSAMPLE, VERTEX};
     use crate::shader::translate;
 
     fn assert_interface_matches(
@@ -775,10 +382,7 @@ mod tests {
         };
         assert_interface_matches(&FABLE_DOWNSAMPLE, Stage::Pixel, 0, 0, 0, &with_param_gen);
 
-        let overflow_samples: Vec<_> = (0..crate::shader::TEXTURE_BINDINGS)
-            .map(|slot| (slot, [0, 0, 0]))
-            .collect();
-        let overflow_words = sample_program(&overflow_samples);
+        let overflow_words = sampler_overflow_program();
         assert_interface_matches(&overflow_words, Stage::Pixel, 0, 0, 0, &control);
     }
 

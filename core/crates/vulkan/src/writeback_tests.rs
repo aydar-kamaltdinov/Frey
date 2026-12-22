@@ -170,6 +170,7 @@ fn insert_resolved_rgba(renderer: &mut VulkanRenderer, address: u32, width: u32,
     resolved.stale = Ranges::default();
     resolved.extent = [width, height];
     resolved.watched_bytes = width * height * 4;
+    resolved.pending_readback.add(layout.line());
     resolved.writeback = Some(ResolveWriteback {
         width,
         height,
@@ -264,10 +265,12 @@ fn on_demand_readback_materializes_any_size_and_promotes_cpu_target() {
     renderer.resolved_writes += 1;
     let next_version = renderer.resolved_writes;
     let wb = renderer.resolved[&CPU_ADDR].writeback.unwrap();
-    renderer.resolved.get_mut(&CPU_ADDR).unwrap().version = next_version;
+    let output = renderer.resolved.get_mut(&CPU_ADDR).unwrap();
+    output.version = next_version;
+    output.pending_readback.add(output.memory.line());
     bus.protect_gpu_read(CPU_ADDR, 128 * 128 * 4);
     renderer
-        .record_writeback_source(ReadbackSource::Live(CPU_ADDR), CPU_ADDR, next_version, wb)
+        .record_writeback_source(ReadbackSource::Live(CPU_ADDR), CPU_ADDR, wb)
         .expect("adaptive record");
     renderer.flush().expect("adaptive flush");
     assert!(renderer.results_pending());
@@ -369,10 +372,12 @@ fn async_readback_request_flushes_without_duplicate_submit_and_completes_on_idle
     renderer.resolved_writes += 1;
     let next_version = renderer.resolved_writes;
     let wb = renderer.resolved[&CPU_ADDR].writeback.unwrap();
-    renderer.resolved.get_mut(&CPU_ADDR).unwrap().version = next_version;
+    let output = renderer.resolved.get_mut(&CPU_ADDR).unwrap();
+    output.version = next_version;
+    output.pending_readback.add(output.memory.line());
     bus.protect_gpu_read(CPU_ADDR, 64 * 32 * 4);
     renderer
-        .record_writeback_source(ReadbackSource::Live(CPU_ADDR), CPU_ADDR, next_version, wb)
+        .record_writeback_source(ReadbackSource::Live(CPU_ADDR), CPU_ADDR, wb)
         .expect("adaptive record");
     renderer.flush().expect("adaptive flush");
     let submitted = renderer.submissions;
@@ -396,8 +401,7 @@ fn rgba_writeback_matches_per_texel_swizzle_before_endian_conversion() {
                     let copy = Writeback {
                         buffer: Default::default(),
                         address: 0,
-                        version: 1,
-                        watched_bytes: 0,
+                        ranges: Ranges::default(),
                         width,
                         height,
                         tiled,
@@ -455,7 +459,7 @@ fn a_single_cpu_fault_predicts_only_one_whole_resolve() {
         renderer.resolved_writes += 1;
         renderer.resolved.get_mut(&ADDRESS).unwrap().version = renderer.resolved_writes;
         renderer
-            .publish_color_resolve(bus, ADDRESS, 0, ADDRESS + BYTES, whole)
+            .publish_color_resolve(bus, ADDRESS, 0, (ADDRESS, ADDRESS + BYTES), whole)
             .unwrap();
     };
 
@@ -478,7 +482,7 @@ fn a_single_cpu_fault_predicts_only_one_whole_resolve() {
     assert_eq!(bus.writes.len(), 3);
     assert!(!bus.has_gpu_read(ADDRESS, BYTES));
     let output = &renderer.resolved[&ADDRESS];
-    assert_eq!(output.materialized_version, output.version);
+    assert!(output.pending_readback.is_empty());
     assert!(renderer.cpu_read_targets.contains(&ADDRESS));
 }
 
@@ -500,9 +504,11 @@ fn a_right_edge_tile_does_not_protect_or_overwrite_the_next_allocation() {
     let end = strip.copied_watch_end([0, 0], [64, 768], true);
     assert_eq!(end, NEXT);
     insert_resolved_rgba(&mut renderer, strip.base, strip.pitch, strip.height);
-    renderer.resolved.get_mut(&strip.base).unwrap().watched_bytes = 0;
+    let output = renderer.resolved.get_mut(&strip.base).unwrap();
+    output.watched_bytes = 0;
+    output.pending_readback = Ranges::default();
     renderer
-        .publish_color_resolve(&mut bus, strip.base, 0, end, true)
+        .publish_color_resolve(&mut bus, strip.base, 0, (strip.base, end), true)
         .unwrap();
     assert!(bus.has_gpu_read(NEXT - 1, 1));
     assert!(!bus.has_gpu_read(NEXT, 1));
@@ -555,12 +561,7 @@ fn a_cpu_read_does_not_wait_for_a_later_speculative_copy() {
     renderer.request_gpu_read(&mut bus, A);
     let output = &renderer.resolved[&B];
     renderer
-        .record_writeback_source(
-            ReadbackSource::Live(B),
-            B,
-            output.version,
-            output.writeback.unwrap(),
-        )
+        .record_writeback_source(ReadbackSource::Live(B), B, output.writeback.unwrap())
         .unwrap();
     renderer.flush().unwrap();
     release.send(()).unwrap();
@@ -574,4 +575,34 @@ fn a_cpu_read_does_not_wait_for_a_later_speculative_copy() {
     renderer.drain_overlapping_writebacks(&mut bus, B, 4096);
     assert!(!bus.has_gpu_read(B, 4096));
     assert_eq!(bus.writes.len(), 2);
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn a_new_band_does_not_restore_an_old_image_over_cpu_data() {
+    const BASE: u32 = 0x0400_0000;
+    const ROW: u32 = 512 * 4;
+    const START: u32 = BASE + 128 * ROW;
+    const END: u32 = START + 256 * ROW;
+    let mut renderer = VulkanRenderer::new().unwrap();
+    let mut bus = ReadTrapBus::default();
+    insert_resolved_rgba(&mut renderer, BASE, 512, 512);
+    bus.protect_gpu_read(BASE, 512 * ROW);
+    renderer.materialize_gpu_read(&mut bus, BASE);
+    bus.writes.clear();
+
+    // The title reuses both sides of the band for compressed textures.
+    renderer.resolved_writes += 1;
+    renderer.resolved.get_mut(&BASE).unwrap().version = renderer.resolved_writes;
+    renderer
+        .publish_color_resolve(&mut bus, BASE, 0, (START, END), false)
+        .unwrap();
+    renderer.materialize_gpu_read(&mut bus, START);
+    let spans: Vec<_> = bus
+        .writes
+        .iter()
+        .map(|(a, b)| (*a, *a + b.len() as u32))
+        .collect();
+    assert_eq!(spans, [(START, END)]);
+    assert!(!bus.has_gpu_read(BASE, 512 * ROW));
 }

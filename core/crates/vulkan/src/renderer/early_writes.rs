@@ -54,7 +54,7 @@ impl VulkanRenderer {
     /// not run before the draw
     pub(super) fn note_sampled_views(&mut self, views: &[(vk::ImageView, vk::Sampler)]) {
         for &(view, _) in views {
-            if view != vk::ImageView::null() {
+            if view != self.blank.view {
                 self.sampled_views_in_submission.insert(view.as_raw());
             }
         }

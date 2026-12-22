@@ -15,6 +15,14 @@ pub(super) enum Ordering {
 }
 
 impl Emitter<'_> {
+    /// Record the exact instruction that can fault in the fastmem view.
+    pub(super) fn emit_guest_access(&mut self, instruction: u32, slow: Label) {
+        if self.fastmem {
+            self.fault_sites.push((self.asm.code.len(), slow));
+        }
+        self.emit(instruction);
+    }
+
     /// The effective address into ADDRESS (32 bits, zero-extended).
     pub(super) fn effective_address(&mut self, form: Form, word: u32) {
         match form {
@@ -94,15 +102,10 @@ impl Emitter<'_> {
         self.effective_address(access.form, word);
         let data = self.access_register(access, rt(word));
         let entry = self.slow_entry();
-        let loaded = if access.store { VALUE } else { data };
-        let changed = [T0, T1, T2, T3, VALUE, loaded].map(|r| (false, r));
-        let known = self
-            .asm
-            .save_except(&mut self.snapshots.known, &changed, |_| true);
+        let known = self.save_scratch(|_| true);
 
         self.emit_access(access, ordering, data, entry.label);
-        let join = self.bind_join();
-        self.asm.restore_saved(&self.snapshots.known[known.clone()]);
+        let join = self.bind_join_with_scratch(known);
         if !access.store {
             self.finish_load(access, rt(word), data);
         }
@@ -119,7 +122,6 @@ impl Emitter<'_> {
             index,
             ordering,
             update_register: ra(word),
-            known,
             data,
         });
     }
@@ -192,10 +194,7 @@ impl Emitter<'_> {
         } else {
             arm64::load_store_register(bytes, !access.store, operand, base, offset, false)
         };
-        if self.fastmem {
-            self.fault_sites.push((self.asm.code.len(), entry));
-        }
-        self.emit(instruction);
+        self.emit_guest_access(instruction, entry);
         if !self.fastmem && ordering == Ordering::Acquire {
             self.emit(arm64::DMB_ISHLD);
         }

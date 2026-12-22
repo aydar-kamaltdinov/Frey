@@ -35,8 +35,7 @@ pub(super) struct Writeback {
     pub(super) address: u32,
     pub(super) width: u32,
     pub(super) height: u32,
-    pub(super) version: u64,
-    pub(super) watched_bytes: u32,
+    pub(super) ranges: Ranges,
     pub(super) endian: u32,
     pub(super) tiled: bool,
     pub(super) texel_bytes: u32,
@@ -146,14 +145,8 @@ pub(crate) fn clean_overlapping_resolves(
         .collect()
 }
 
-fn resolve_span(base: u32, resolved: &Resolved) -> Option<(u32, u32)> {
-    resolved.writeback?;
-    let bytes = resolved.watched_bytes;
-    (bytes > 0).then(|| (base, base.saturating_add(bytes)))
-}
-
 fn writeback_overlaps(wb: &Writeback, start: u32, end: u32) -> bool {
-    wb.address < end && wb.address.saturating_add(wb.watched_bytes) > start
+    wb.ranges.intersects((start, end))
 }
 
 impl VulkanRenderer {
@@ -167,7 +160,7 @@ impl VulkanRenderer {
             .iter()
             .map(|(&key, r)| (key.0, ReadbackSource::Parked(key), r));
         live.chain(parked)
-            .filter(|(_, _, r)| r.materialized_version < r.version && !r.stale.covers(r.memory.line()))
+            .filter(|(_, _, r)| !r.pending_readback.is_empty() && !r.stale.covers(r.memory.line()))
     }
 
     fn pending_writeback_flight(&self, matches: impl Fn(&Writeback) -> bool) -> Option<u64> {
@@ -223,13 +216,13 @@ impl VulkanRenderer {
         }
         let outputs = self
             .unmaterialized_outputs()
-            .filter_map(|(base, _, r)| resolve_span(base, r));
+            .flat_map(|(_, _, r)| r.pending_readback.iter());
         let writebacks = self
             .writebacks_recorded
             .iter()
             .chain(&self.writebacks_ready)
             .chain(self.in_flight.iter().flat_map(|f| &f.writebacks))
-            .map(|w| (w.address, w.address.saturating_add(w.watched_bytes)));
+            .flat_map(|w| w.ranges.iter());
 
         let mut clear = Ranges::default();
         clear.add((start, end));
@@ -252,16 +245,15 @@ impl VulkanRenderer {
         &mut self,
         source: ReadbackSource,
         address: u32,
-        version: u64,
         wb: ResolveWriteback,
     ) -> Result<(), String> {
         let (width, height, info, guest_bytes) = (wb.width, wb.height, wb.info, wb.guest_bytes);
-        let (texel_bytes, watched_bytes) = {
+        let texel_bytes = {
             let resolved = match source {
                 ReadbackSource::Live(addr) => &self.resolved[&addr],
                 ReadbackSource::Parked(key) => &self.parked[&key],
             };
-            (texel_bytes(resolved.image.format), resolved.watched_bytes)
+            texel_bytes(resolved.image.format)
         };
         // May be invoked mid-frame from a CPU read-trap while a render pass is open.
         self.end_pass(PassEnd::Resolve);
@@ -303,23 +295,14 @@ impl VulkanRenderer {
         );
         resolved.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
 
-        // Supersede any earlier unflushed copy to the same address.
-        let mut index = 0;
-        while index < self.writebacks_recorded.len() {
-            if self.writebacks_recorded[index].address == address {
-                let superseded = self.writebacks_recorded.swap_remove(index);
-                self.garbage.buffers.push(superseded.buffer);
-            } else {
-                index += 1;
-            }
-        }
+        // A later resolve may reuse this image before the fence retires.
+        // Transfer ownership of only the bands covered by this copy.
         self.writebacks_recorded.push(Writeback {
             buffer,
             address,
             width,
             height,
-            version,
-            watched_bytes,
+            ranges: std::mem::take(&mut resolved.pending_readback),
             endian: info & 3,
             tiled: info & (1 << 3) == 0,
             texel_bytes,
@@ -394,57 +377,30 @@ impl VulkanRenderer {
             .unmaterialized_outputs()
             .filter_map(|(base, source, r)| {
                 let wb = r.writeback?;
-                let (s, e) = resolve_span(base, r)?;
-                (s < page_end && e > page_start).then_some((r.version, base, source, wb))
+                r.pending_readback
+                    .intersects((page_start, page_end))
+                    .then_some((r.version, base, source, wb))
             })
             .collect();
         sources.sort_by_key(|&(version, _, _, _)| version);
 
-        let mut need_flush = false;
-        let mut wait_flight: Option<u64> = None;
-        for (version, base, source, wb) in sources {
+        for (_, base, source, wb) in sources {
             if learn_cpu_target && matches!(source, ReadbackSource::Live(_)) {
                 self.cpu_read_targets.insert(base);
             }
-            let covers = |w: &Writeback| w.address == base && w.version >= version;
-            if self.writebacks_ready.iter().any(covers) {
-                continue;
-            }
-            if self.writebacks_recorded.iter().any(covers) {
-                need_flush = true;
-                continue;
-            }
-            if let Some(flight) = self.pending_writeback_flight(covers) {
-                wait_flight = Some(wait_flight.map_or(flight, |n| n.max(flight)));
-                continue;
-            }
-            if let Err(error) = self.record_writeback_source(source, base, version, wb) {
+            if let Err(error) = self.record_writeback_source(source, base, wb) {
                 self.log.push(format!("resolve readback record: {error}"));
-                continue;
-            }
-            need_flush = true;
-        }
-
-        if !need_flush {
-            if self
-                .writebacks_recorded
-                .iter()
-                .any(|w| writeback_overlaps(w, page_start, page_end))
-            {
-                need_flush = true;
-            } else if let Some(flight) =
-                self.pending_writeback_flight(|w| writeback_overlaps(w, page_start, page_end))
-            {
-                wait_flight = Some(wait_flight.map_or(flight, |n| n.max(flight)));
             }
         }
 
+        let overlaps = |w: &Writeback| writeback_overlaps(w, page_start, page_end);
+        let need_flush = self.writebacks_recorded.iter().any(overlaps);
         if wait {
             if need_flush {
                 if let Err(error) = self.finish_for("resolve readback") {
                     self.log.push(format!("resolve readback: {error}"));
                 }
-            } else if let Some(target) = wait_flight {
+            } else if let Some(target) = self.pending_writeback_flight(overlaps) {
                 self.retire_writeback_flight(target);
             }
             if !self.writebacks_ready.is_empty() {
@@ -481,6 +437,28 @@ impl VulkanRenderer {
         }
     }
 
+    /// Refresh the versions of clean outputs sharing these pages. An unrelated
+    /// CPU write must still invalidate its output at the next texture lookup.
+    fn commit_readback(&mut self, bus: &mut dyn GpuBus, base: u32, start: u32, data: &[u8]) {
+        let bytes = data.len() as u32;
+        let clean = clean_overlapping_resolves(&self.resolve_memory, bus, start, bytes);
+        if self.resolve_memory.contains_key(&base)
+            && !self
+                .cached_texture_ranges
+                .intersects((start, start + bytes))
+        {
+            bus.materialize_gpu_bytes(start, data);
+        } else {
+            bus.write_bytes(start, data);
+        }
+        for addr in clean {
+            if let Some((bytes, version)) = self.resolve_memory.get_mut(&addr) {
+                *version = bus.range_version(addr, *bytes);
+                bus.take_dirty(addr, *bytes);
+            }
+        }
+    }
+
     /// Commits all completed resolve write-backs into guest memory and lifts `PAGE_GPU_READ`.
     pub(super) fn write_back_resolves(&mut self, bus: &mut dyn GpuBus) {
         let ready = std::mem::take(&mut self.writebacks_ready);
@@ -500,56 +478,16 @@ impl VulkanRenderer {
                 std::slice::from_raw_parts(mapped, (width * height) as usize * image_size)
             };
             let mut memory = std::mem::take(&mut self.source_scratch);
-            // The staging image includes unwritten tiles. The page after the
-            // last copied tile may already hold unrelated guest objects.
-            let end = writeback
-                .pack_into(texels, &mut memory)
-                .min(writeback.watched_bytes as usize);
-            let writeback_range = (
-                writeback.address,
-                writeback.address.saturating_add(end as u32),
-            );
-            // Any watched resolve output sharing guest pages with this writeback whose version was
-            // still clean before our store is not a CPU overwrite either; refresh its watched
-            // version alongside `writeback.address` after the store.
-            let clean_overlapping = clean_overlapping_resolves(
-                &self.resolve_memory,
-                bus,
-                writeback.address,
-                end as u32,
-            );
-            if self.resolve_memory.contains_key(&writeback.address)
-                && !self.cached_texture_ranges.intersects(writeback_range)
-            {
-                bus.materialize_gpu_bytes(writeback.address, &memory[..end]);
-            } else {
-                bus.write_bytes(writeback.address, &memory[..end]);
+            let end = writeback.pack_into(texels, &mut memory);
+            for (start, limit) in writeback.ranges.iter() {
+                let from = (start - writeback.address) as usize;
+                let to = end.min((limit - writeback.address) as usize);
+                if from < to {
+                    self.commit_readback(bus, writeback.address, start, &memory[from..to]);
+                }
+                written_ranges.push((start, limit - start));
             }
             self.source_scratch = memory;
-            for addr in clean_overlapping {
-                if let Some((bytes, version)) = self.resolve_memory.get_mut(&addr) {
-                    *version = bus.range_version(addr, *bytes);
-                    bus.take_dirty(addr, *bytes);
-                }
-            }
-            if let Some(resolved) = self.resolved.get_mut(&writeback.address) {
-                resolved.materialized_version =
-                    resolved.materialized_version.max(writeback.version);
-            }
-            for (&(base, ..), parked) in &mut self.parked {
-                if base == writeback.address {
-                    parked.materialized_version =
-                        parked.materialized_version.max(writeback.version);
-                }
-            }
-            let unprotect_bytes = self
-                .resolve_memory
-                .get(&writeback.address)
-                .map(|&(bytes, _)| bytes)
-                .unwrap_or(writeback.watched_bytes)
-                .max(writeback.watched_bytes)
-                .max(end as u32);
-            written_ranges.push((writeback.address, unprotect_bytes));
             self.garbage.buffers.push(writeback.buffer);
         }
         // Order written-back texels before lifting `PAGE_GPU_READ` on weakly ordered hosts.

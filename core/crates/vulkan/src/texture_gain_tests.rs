@@ -90,14 +90,15 @@ fn interpreter_pipeline_cache_is_destroyed_with_renderer() {
     {
         let hash = frey_gpu::renderer::shader_hash(words);
         let key = renderer
-            .shader(words, hash, stage, 0, (0, 0), false)
-            .unwrap();
+            .shader(words, hash, stage, 0, None, false)
+            .unwrap()
+            .key;
         let mut translated = renderer.shaders.remove(&key).unwrap().unwrap();
         if translated.program.is_err() {
             translated.program = renderer.prepare_program(
                 words,
                 stage,
-                &translated.translated,
+                translated.interface(),
                 (0, 0),
                 &Default::default(),
             );
@@ -931,6 +932,36 @@ fn distance_vector_is_one_then_the_product_of_the_y_components() {
 
 #[test]
 #[ignore = "requires an available headless Vulkan device"]
+fn thirteenth_pixel_texture_survives_a_vertex_texture_fetch() {
+    let mut bus = TextureBus::new([12, 34, 56, 255]);
+    let expected = [203, 101, 51, 255];
+    let last = 0x6000;
+    bus.memory[last..last + 4].copy_from_slice(&expected);
+    for slot in 2..=13 {
+        for i in 0..6 {
+            let word = bus.registers.get(reg::FETCH_CONSTANTS + TEXTURE_SLOT * 6 + i);
+            bus.registers.set(reg::FETCH_CONSTANTS + slot * 6 + i, word);
+        }
+    }
+    bus.registers
+        .set(reg::FETCH_CONSTANTS + 13 * 6 + 1, last as u32 | FORMAT_8_8_8_8);
+
+    // Two EXEC clauses of six fetches, then EXEC_END with the last fetch and export.
+    let six = (1u128 << 44) | (0x555 << 16) | (6 << 12);
+    let end = (2u128 << 44) | (1 << 16) | (2 << 12) | 14;
+    let mut pixel = Vec::from(words((six | 2) | ((six | 8) << 48)));
+    pixel.extend(words(end));
+    for constant in 1..=13 {
+        pixel.extend(words(sample(constant)));
+    }
+    pixel.extend(words(export(1, 0)));
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    draw(&mut renderer, &mut bus, &vertex_sample(), &pixel);
+    assert_region(&target_pixels(&mut renderer), 0, HEIGHT, expected);
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
 fn vertex_texture_fetch_reads_the_shared_runtime_gain_uniforms() {
     let mut bus = TextureBus::new([32, 48, 64, 96]);
     bus.texture(TEXTURE_ADDRESS, FORMAT_8_8_8_8, [1, 1], 1, IDENTITY);
@@ -957,6 +988,9 @@ fn fixed_function_alpha_test_is_applied_only_to_draws_that_enable_it() {
     bus.band(0, 4);
     bus.registers.set(reg::RB_COLORCONTROL, less);
     draw(&mut renderer, &mut bus, &POSITION, &pixel);
+    // ALWAYS must also pass unordered comparisons when the tested module
+    // serves a later draw with the fixed alpha test disabled.
+    bus.registers.set(reg::RB_ALPHA_REF, f32::NAN.to_bits());
     bus.band(4, 8);
     bus.registers.set(reg::RB_COLORCONTROL, 1 << 5);
     draw(&mut renderer, &mut bus, &POSITION, &pixel);
@@ -972,6 +1006,36 @@ fn fixed_function_alpha_test_is_applied_only_to_draws_that_enable_it() {
     assert_region(&pixels, 0, 4, [0; 4]);
     assert_region(&pixels, 4, 12, input);
     assert_region(&pixels, 12, HEIGHT, [0; 4]);
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn all_alpha_functions_match_ordered_comparisons() {
+    let input = [31, 79, 157, 255];
+    let pixel = pixel_sample();
+    for (reference, relation) in [(2.0f32, 1), (1.0, 2), (0.5, 4), (f32::NAN, 0)] {
+        let mut bus = TextureBus::new(input);
+        let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+        bus.registers.set(reg::RB_ALPHA_REF, reference.to_bits());
+        for function in 0..8 {
+            bus.band(function * 2, function * 2 + 2);
+            bus.registers.set(
+                reg::RB_COLORCONTROL,
+                (1 << 5) | ALPHA_TEST_ENABLE | function,
+            );
+            draw(&mut renderer, &mut bus, &POSITION, &pixel);
+        }
+        let pixels = target_pixels(&mut renderer);
+        for function in 0..8 {
+            let passes = function == 7 || function & relation != 0;
+            assert_region(
+                &pixels,
+                function * 2,
+                function * 2 + 2,
+                if passes { input } else { [0; 4] },
+            );
+        }
+    }
 }
 
 /// A matching resolve copies every channel unchanged and the output can be sampled immediately.

@@ -118,26 +118,24 @@ impl VulkanRenderer {
         {
             self.flush()?;
         }
+        let control = self.prepare_draw_control(bus, draw)?;
         let DrawControl {
             target_key,
             scale,
             sample_scale,
             depth_offset,
             depth_bias_slope,
-            clip_cntl,
             clip_disabled,
-            color_control,
             alpha_to_coverage,
             alpha_function,
-        } = self.prepare_draw_control(bus, draw)?;
+            ..
+        } = control;
         stages.mark(DrawStage::TargetsAndControl);
-        let DrawShaders {
-            vertex,
-            pixel,
-            tessellated,
-            exporting,
-            null_pixel,
-        } = self.prepare_draw_shaders(bus, draw, &mut stages, clip_disabled, alpha_to_coverage)?;
+        let shaders =
+            self.prepare_draw_shaders(bus, draw, &mut stages, clip_disabled, alpha_to_coverage)?;
+        let (vertex, pixel) = (shaders.vertex.key, shaders.pixel.key);
+        let tessellated = shaders.vertex.tessellated;
+        let exporting = shaders.vertex.export_records != 0 || shaders.pixel.export_records != 0;
         self.synchronize_draw_exports(bus, draw, (vertex, pixel), exporting, &mut stages)?;
         let uploads_begin = self.submissions;
         self.note_draw_shaders(bus, draw, pixel);
@@ -151,6 +149,13 @@ impl VulkanRenderer {
         stages.mark(DrawStage::Indices);
         let indices: &Vec<u32> = index_list;
         let Some(DrawRasterPlan {
+            projection:
+                DrawViewport {
+                    transform,
+                    viewport,
+                    vport_snap,
+                    round_mode,
+                },
             rectangles,
             topology,
             key,
@@ -172,15 +177,9 @@ impl VulkanRenderer {
             cached_indices,
             DrawKeyInputs {
                 topology,
-                color_control,
-                target_key,
-                scale,
-                sample_scale,
-                clip_cntl,
-                clip_disabled,
+                control,
                 vertex,
                 pixel,
-                alpha_to_coverage,
                 tessellated,
                 exporting,
             },
@@ -195,7 +194,7 @@ impl VulkanRenderer {
             PipelineLookupInputs {
                 key,
                 topology,
-                null_pixel,
+                null_pixel: shaders.null_pixel,
                 raster_depth: raster.depth,
                 log_pixel_key,
                 log_draw_index,
@@ -220,29 +219,21 @@ impl VulkanRenderer {
             VertexUploadInputs {
                 indices,
                 cached_indices,
-                vertex,
-                pixel,
+                shaders: &shaders,
                 maximum_index,
                 lowest_index,
-                tessellated,
                 rectangles,
                 scissor,
             },
         )?;
         stages.mark(DrawStage::VertexBuffers);
-        let Some(set) = self.bind_draw_textures(bus, draw, &key, target_key, empty_scissor, exporting)?
+        let Some(set) =
+            self.bind_draw_textures(bus, draw, &key, target_key, empty_scissor, exporting)?
         else {
             return Ok(());
         };
         self.restart_if_submitted_since(uploads_begin)?;
         stages.mark(DrawStage::Textures);
-        let (transform, viewport, vport_snap, round_mode) = Self::transform(
-            bus,
-            target_key.pitch as f32,
-            TARGET_HEIGHT as f32,
-            scale as f32,
-            target_key.samples,
-        );
         let buffer_set = self.buffer_set()?;
         let stencil = [reg::RB_STENCILREFMASK, reg::RB_STENCILREFMASK_BF]
             .map(|register| bus.registers().get(register));
@@ -256,7 +247,7 @@ impl VulkanRenderer {
                 target_key,
                 scissor,
                 scale,
-                pixel,
+                exported_colors: shaders.pixel.colors,
                 color_mask,
                 transform: &transform,
                 slots: &slots,

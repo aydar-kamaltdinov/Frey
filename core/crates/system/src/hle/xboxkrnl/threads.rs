@@ -343,5 +343,6 @@ pub fn ob_lookup_thread_by_thread_id(call: &mut Call) -> Result<Outcome, Failure
         return Ok(Outcome::Return(status::INVALID_PARAMETER as u64));
     };
     call.memory.write_u32(out, kthread)?;
+    call.kernel.thread_objects.reference(kthread);
     Ok(Outcome::Return(status::SUCCESS as u64))
 }

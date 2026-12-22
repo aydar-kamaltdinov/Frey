@@ -293,16 +293,16 @@ fn allocate_stack(
 /// still be looked at by a thread that has not closed its handle yet
 const SPARE_BLOCKS_KEPT: usize = 16;
 
-/// The oldest exited thread's blocks no open handle names any more, once enough wait, and the
+/// The oldest unreferenced blocks with no open handles, once enough wait, and the
 /// index of that exited thread's record (for the new thread to take)
 fn take_spare_block(kernel: &mut Kernel) -> Option<(ThreadBlock, Option<usize>)> {
     if kernel.spare_thread_blocks.len() <= SPARE_BLOCKS_KEPT {
         return None;
     }
-    let position = kernel
-        .spare_thread_blocks
-        .iter()
-        .position(|block| !kernel.handles.has_object(block.kthread))?;
+    let position = kernel.spare_thread_blocks.iter().position(|block| {
+        !kernel.thread_objects.referenced(block.kthread)
+            && !kernel.handles.has_object(block.kthread)
+    })?;
     let spare = kernel.spare_thread_blocks.remove(position)?;
     let record = kernel.scheduler.threads.iter().position(|thread| {
         matches!(thread.status, ThreadStatus::Exited(_)) && thread.block.kthread == spare.kthread
@@ -347,6 +347,7 @@ pub fn create_thread(
         &layout,
     )?;
     objects::initialize(memory, block.kthread, ObjectType::Thread, 0)?;
+    kernel.thread_objects.register(block.kthread);
     if kernel.title_process == 0 {
         use crate::kernel::layout::process;
         kernel.title_process = data.allocate(memory, process::SIZE)?;
@@ -382,6 +383,7 @@ pub fn create_thread(
         affinity: 0,
         disable_boost: false,
         waiting_since: None,
+        wait_stats: None,
         backoff_until: 0,
         tick_wait: None,
         poll_until: 0,
@@ -795,6 +797,7 @@ impl System {
             let budget = quantum().min(max_steps - steps);
             let began = self.kernel.clock.elapsed_nanos();
             let thread_id = self.kernel.scheduler.threads[index].block.id;
+            self.kernel.scheduler.threads[index].dispatched();
             let (ran, stop) = self.run_thread(index, budget);
             self.log_traced_pcs(thread_id);
             let thread = &mut self.kernel.scheduler.threads[index];
@@ -814,12 +817,17 @@ impl System {
         }
     }
 
-    /// Earliest event shared by all workers. A vertical blank can wake guest
-    /// code only when the title has registered an interrupt callback.
     fn next_event_time(&self) -> Option<u64> {
+        self.next_device_event()
+            .into_iter()
+            .chain(self.kernel.scheduler.earliest_deadline())
+            .min()
+    }
+
+    /// A vertical blank can wake guest code only with an interrupt callback.
+    fn next_device_event(&self) -> Option<u64> {
         let graphics = &self.kernel.graphics;
         [
-            self.kernel.scheduler.earliest_deadline(),
             self.kernel.timers.earliest(),
             graphics.interrupt_callback.map(|_| graphics.next_vblank),
         ]
@@ -1050,7 +1058,6 @@ impl System {
     fn exit_thread(&mut self, index: usize, code: u32) -> Option<Stop> {
         self.wake_pending = true;
         let block = self.kernel.scheduler.threads[index].block;
-        let kthread = block.kthread;
         self.kernel.scheduler.threads[index].cancel_tick_wait();
         self.kernel.scheduler.threads[index].status = ThreadStatus::Exited(code);
         // Its stack goes back to the title's virtual memory: nothing runs on it any more (the
@@ -1060,47 +1067,25 @@ impl System {
                 .kernel
                 .virtual_memory
                 .release(&mut self.memory, block.stack_limit);
-            // Open handles move to a small signaled stand-in, so the blocks are free to reuse
-            if self.kernel.handles.has_object(kthread) {
-                match self.thread_tombstone() {
-                    Ok(tombstone) => {
-                        self.kernel.handles.repoint(kthread, tombstone);
-                        self.kernel.spare_thread_blocks.push_back(block);
-                    }
-                    Err(fault) => {
-                        return Some(Stop::Cpu {
-                            exit: Exit::MemoryFault(fault),
-                            pc: 0,
-                            thread: index as u32,
-                        })
-                    }
-                }
-            } else {
-                self.kernel.spare_thread_blocks.push_back(block);
-            }
         }
-        if let Err(fault) = objects::set_signal_state(&mut self.memory, kthread, 1) {
+        let kernel = &mut self.kernel;
+        if let Err(fault) = kernel.thread_objects.exit(
+            &mut self.memory,
+            &mut self.data,
+            &mut kernel.handles,
+            block,
+            code,
+        ) {
             return Some(Stop::Cpu {
                 exit: Exit::MemoryFault(fault),
                 pc: 0,
                 thread: index as u32,
             });
         }
+        if index != 0 {
+            kernel.spare_thread_blocks.push_back(block);
+        }
         (index == 0).then_some(Stop::Exited(code))
-    }
-
-    /// A signaled thread header standing in for an exited thread's KTHREAD (waits on it end at
-    /// once; nothing past the header is read once a thread has exited)
-    fn thread_tombstone(&mut self) -> Result<u32, frey_cpu::memory::MemoryFault> {
-        let tombstone = match self.kernel.free_thread_tombstones.pop() {
-            Some(tombstone) => tombstone,
-            None => self
-                .data
-                .allocate(&mut self.memory, objects::header::SIZE)?,
-        };
-        objects::initialize(&mut self.memory, tombstone, ObjectType::Thread, 1)?;
-        self.kernel.thread_tombstones.insert(tombstone);
-        Ok(tombstone)
     }
 
     /// Debugging (`FREY_TRACE_PC`): the traced instructions thread `thread_id` ran in its
@@ -1247,7 +1232,7 @@ impl System {
         let time = &self.worker_time;
         let seconds = |nanos: u64| nanos as f64 / 1e9;
         let mut lines = vec![format!(
-            "kernel lock: picks {} ({} found nothing) {:.1} s, give-backs {:.1} s",
+            "kernel lock: picks {} ({} found nothing) {:.4} s, give-backs {:.4} s",
             time.picks.load(Relaxed) + time.idle_picks.load(Relaxed),
             time.idle_picks.load(Relaxed),
             seconds(time.locked_picks.load(Relaxed)),
@@ -1393,10 +1378,10 @@ impl System {
         if self.kernel.graphics.swaps_requested != swaps {
             let active = parallel::current_quantum_nanos()
                 .map(|partial| self.thread_time.get(&thread_id).map_or(0, |t| t.2) + partial);
-            self.kernel
-                .scheduler
+            let scheduler = &mut self.kernel.scheduler;
+            scheduler
                 .swaps
-                .request(thread_id, state, active);
+                .request(&mut scheduler.threads[index], state, active);
         }
         if signals_before.is_some_and(|before| before != crate::kernel::objects::signals()) {
             self.wake_pending = true;
@@ -1537,7 +1522,9 @@ impl System {
                 let thread = &mut self.kernel.scheduler.threads[index];
                 thread.status = ThreadStatus::Waiting(wait);
                 thread.waiting_since = Some(since);
-                self.kernel.scheduler.swaps.begin_wait(thread_id);
+                if let Some(stats) = &mut thread.wait_stats {
+                    stats.begin();
+                }
                 AfterCall::EndQuantum
             }
             Ok(Outcome::ExitThread(code)) => match self.exit_thread(index, code) {
@@ -1854,6 +1841,82 @@ mod audit_deep {
         assert!(system.memory.is_mapped(block.kthread));
     }
 
+    fn object_call(system: &mut System, name: &'static str, argument: u32) -> u32 {
+        let mut state = (*system.main_thread().state).clone();
+        let site = add_test_import(system, name);
+        let out = system.data.allocate(&mut system.memory, 4).unwrap();
+        state.gpr[3] = argument as u64;
+        state.gpr[5] = out as u64;
+        assert!(matches!(
+            system.call_import(0, &mut state, site),
+            AfterCall::Continue
+        ));
+        assert_eq!(state.gpr[3], 0);
+        system.memory.read_u32(out).unwrap()
+    }
+
+    #[test]
+    fn exited_thread_handles_keep_their_exit_status_across_allocations() {
+        let mut system = three_threads();
+        for (index, code) in [(1, 0), (2, 0xc000_0001)] {
+            let thread = &system.kernel.scheduler.threads[index];
+            let (handle, original) = (thread.handle, thread.block.kthread);
+            assert!(system.exit_thread(index, code).is_none());
+            // Other system allocations must not become part of the thread a
+            // title inspects through ObReferenceObjectByHandle (UFC 3).
+            let next = system.data.allocate(&mut system.memory, 0x200).unwrap();
+            system.memory.write_bytes(next, &[0x55; 0x200]).unwrap();
+            let exited = object_call(&mut system, "ObReferenceObjectByHandle", handle);
+            for object in [exited, original] {
+                assert_eq!(
+                    objects::signal_state(&mut system.memory, object).unwrap(),
+                    1
+                );
+                assert_eq!(system.memory.read_u32(object + 0x140).unwrap(), code);
+            }
+            assert_eq!(system.memory.read_u32(next + 0x130).unwrap(), 0x5555_5555);
+        }
+    }
+
+    #[test]
+    fn duplicated_handles_and_references_share_the_exited_thread_until_the_last_release() {
+        let mut system = three_threads();
+        let handle = system.kernel.scheduler.threads[1].handle;
+        assert!(system.exit_thread(1, 7).is_none());
+        let header = system.kernel.handles.object(handle).unwrap();
+        let duplicate = system.kernel.handles.insert(header);
+        let object = object_call(&mut system, "ObReferenceObjectByHandle", handle);
+        assert_eq!(
+            object_call(&mut system, "ObReferenceObjectByHandle", duplicate),
+            object
+        );
+        object_call(&mut system, "NtClose", handle);
+        object_call(&mut system, "NtClose", duplicate);
+        object_call(&mut system, "ObDereferenceObject", object);
+        assert!(system.kernel.thread_objects.referenced(object));
+        assert_eq!(system.memory.read_u32(object + 0x140).unwrap(), 7);
+        object_call(&mut system, "ObDereferenceObject", object);
+        let handle = system.kernel.scheduler.threads[2].handle;
+        assert!(system.exit_thread(2, 0).is_none());
+        let reused = object_call(&mut system, "ObReferenceObjectByHandle", handle);
+        assert_eq!(reused, object);
+        assert_eq!(system.memory.read_u32(reused + 0x140).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_reference_obtained_before_exit_keeps_the_original_thread_alive() {
+        let mut system = three_threads();
+        let handle = system.kernel.scheduler.threads[1].handle;
+        let object = object_call(&mut system, "ObReferenceObjectByHandle", handle);
+        assert!(system.exit_thread(1, 11).is_none());
+        assert_eq!(system.kernel.handles.object(handle), Some(object));
+        object_call(&mut system, "NtClose", handle);
+        assert!(system.kernel.thread_objects.referenced(object));
+        assert_eq!(system.memory.read_u32(object + 0x140).unwrap(), 11);
+        object_call(&mut system, "ObDereferenceObject", object);
+        assert!(!system.kernel.thread_objects.referenced(object));
+    }
+
     /// Thousands of short threads whose handles are never closed (Alone in the Dark): the handles
     /// move to signaled stand-ins and the blocks are reused, so the system data stays small
     #[test]
@@ -1898,7 +1961,7 @@ mod audit_deep {
         // Every open handle names a signaled stand-in
         for &handle in &handles[..10] {
             let object = system.kernel.handles.object(handle).unwrap();
-            assert!(system.kernel.thread_tombstones.contains(&object));
+            assert!(system.kernel.thread_objects.is_header(object));
             let signal = system
                 .memory
                 .read_u32(object + objects::header::SIGNAL_STATE)

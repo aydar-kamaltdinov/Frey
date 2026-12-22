@@ -9,8 +9,6 @@ use frey_gpu::fast_hash::FastMap;
 
 use crate::spirv::{op, Id, Instructions, Module};
 
-type Instruction<'a> = (u16, &'a [u32]);
-
 /// Keep common arithmetic keys inline. Arity matters even for zero operands.
 #[derive(PartialEq, Eq, Hash)]
 enum Operands {
@@ -46,7 +44,7 @@ impl From<&[u32]> for Operands {
 #[derive(Default)]
 pub(super) struct BlockValues {
     /// Channel reads, including lanes known when the vector was built.
-    pub(super) components: FastMap<(Id, u32), Id>,
+    pub(super) components: FastMap<Id, [Option<Id>; 4]>,
     /// Pure instructions keyed by opcode, result type and operands.
     computed: FastMap<(u16, Id, Operands), Id>,
     /// Relative uniform loads `c[index + a0]` keyed by `(a0_id, index)`.
@@ -132,6 +130,7 @@ fn reusable(opcode: u16, operands: &[u32]) -> bool {
         | op::F_ORD_GREATER_THAN_EQUAL
         | op::F_ORD_LESS_THAN_EQUAL
         | op::ANY
+        | op::ALL
         | op::SHIFT_RIGHT_LOGICAL
         | op::SHIFT_RIGHT_ARITHMETIC
         | op::SHIFT_LEFT_LOGICAL
@@ -170,41 +169,79 @@ fn removable(opcode: u16, operands: &[u32]) -> bool {
         )
 }
 
-/// Trace operands from side effects through dense module IDs. Each definition enters the
-/// worklist at most once, including loop-carried Phi inputs. As before, literal operands
-/// aliasing an ID conservatively keep that value. Never size the table from an operand.
-pub(super) fn remove_unused<'a>(
-    sections: &'a [Instructions],
-    bound: Id,
-) -> impl Iterator<Item = Instruction<'a>> {
-    let mut function = Vec::with_capacity(sections.iter().map(|s| s.iter().len()).sum());
-    let mut definitions = vec![usize::MAX; bound as usize];
-    let mut pending = Vec::new();
-    for (opcode, words) in sections.iter().flat_map(Instructions::iter) {
-        let keep = words.len() < 2 || !removable(opcode, &words[2..]);
-        if keep {
-            pending.push(words);
-        } else {
-            definitions[words[1] as usize] = function.len();
-        }
-        function.push((opcode, words, keep));
+/// OpExtInst starts with a module import and a literal instruction number.
+/// Only the following arguments can refer to values defined in the function.
+fn result_inputs(record: &[u32]) -> &[u32] {
+    match record {
+        [header, _, _, _, _, args @ ..] if *header as u16 == op::EXT_INST => args,
+        _ => &record[3..], // skip the header, result type and result ID
     }
-    while let Some(operands) = pending.pop() {
-        for &operand in operands {
-            let Some(def) = definitions.get_mut(operand as usize) else {
-                continue;
-            };
-            if *def != usize::MAX {
-                let (_, words, keep) = &mut function[std::mem::replace(def, usize::MAX)];
-                *keep = true;
-                // Result type and result ID are not inputs to the instruction.
-                pending.push(&words[2..]);
+}
+
+/// Result IDs are dense and bounded by the module. Vertex fetch analysis reads
+/// this table before dead code elimination consumes it to mark live results.
+pub(super) struct Function<'a> {
+    sections: &'a [Instructions],
+    results: Vec<Option<&'a [u32]>>,
+    roots: Vec<&'a [u32]>,
+}
+
+impl<'a> Function<'a> {
+    pub(super) fn new(sections: &'a [Instructions], bound: Id) -> Self {
+        let mut results = vec![None; bound as usize];
+        let mut roots = Vec::new();
+        for record in sections.iter().flat_map(Instructions::records) {
+            match record {
+                [header, _, id, inputs @ ..] if removable(*header as u16, inputs) => {
+                    results[*id as usize] = Some(record);
+                }
+                [header, _, _, ..] if *header as u16 == op::EXT_INST => {
+                    roots.push(result_inputs(record));
+                }
+                _ => roots.push(&record[1..]),
             }
         }
+        Self {
+            sections,
+            results,
+            roots,
+        }
     }
-    function
-        .into_iter()
-        .filter_map(|(opcode, words, keep)| keep.then_some((opcode, words)))
+
+    /// Each definition enters the worklist once at most, including loop-carried
+    /// Phi inputs. Other instruction literals may conservatively keep a value.
+    pub(super) fn remove_unused(self, mut visit_live: impl FnMut(Id)) -> Vec<&'a [u32]> {
+        let mut unused = self.results;
+        let mut pending = self.roots;
+        while let Some(operands) = pending.pop() {
+            for &operand in operands {
+                if let Some(result) = unused.get_mut(operand as usize).and_then(Option::take) {
+                    pending.push(result_inputs(result));
+                }
+            }
+        }
+        // Reuse the drained worklist for slices of consecutive live instructions.
+        let mut runs = pending;
+        for section in self.sections {
+            section.collect_runs(&mut runs, |words| {
+                let Some(&id) = words.get(1) else { return true };
+                // Side effects have already marked all their operands live.
+                if unused.get(id as usize).is_some_and(Option::is_some) {
+                    return false;
+                }
+                visit_live(id);
+                true
+            });
+        }
+        runs
+    }
+}
+
+impl crate::vertex_index_reach::InstructionLookup for &Function<'_> {
+    fn expression(&self, id: Id) -> Option<(u16, &[u32])> {
+        let record = self.results.get(id as usize)?.as_ref()?;
+        Some((record[0] as u16, &record[3..]))
+    }
 }
 
 #[cfg(test)]
@@ -217,7 +254,10 @@ mod tests {
         for (opcode, words) in code {
             section.push(opcode, &words);
         }
-        super::remove_unused(&[section], 64)
+        Function::new(&[section], 128)
+            .remove_unused(|_| {})
+            .into_iter()
+            .flat_map(Instructions::decode)
             .map(|(op, words)| (op, words.to_vec()))
             .collect()
     }
@@ -242,6 +282,53 @@ mod tests {
     }
 
     #[test]
+    fn fetch_analysis_can_read_a_result_before_pruning_it() {
+        use crate::vertex_index_reach::{Expr, IndexSources};
+
+        let mut section = Instructions::default();
+        section.result(op::COMPOSITE_EXTRACT, 1, 4, &[3, 0]);
+        section.push(op::RETURN, &[]);
+        let sections = [section];
+        let function = Function::new(&sections, 5);
+        let sources = IndexSources {
+            instructions: &function,
+            literals: Default::default(),
+            composites: Default::default(),
+            constants: Default::default(),
+            index_register: Some(3),
+            glsl: None,
+            fetched: Default::default(),
+        };
+        assert_eq!(sources.scalar(4), Some(Expr::Index));
+        assert_eq!(sources.scalar(u32::MAX), None);
+        let runs = function.remove_unused(|_| {});
+        let kept: Vec<_> = runs.into_iter().flat_map(Instructions::decode).collect();
+        assert_eq!(kept, [(op::RETURN, &[][..])]);
+    }
+
+    #[test]
+    fn roots_keep_cross_section_inputs_and_ignore_out_of_range_literals() {
+        let mut first = Instructions::default();
+        first.result(op::I_ADD, 1, 4, &[2, 3]);
+        first.result(op::I_ADD, 1, 5, &[4, 3]);
+        let mut last = Instructions::default();
+        last.push(op::STORE, &[6, 4]);
+        last.push(op::BRANCH_CONDITIONAL, &[7, 8, 9, u32::MAX, 1]);
+        last.push(op::RETURN, &[]);
+        let sections = [first, last];
+        let kept: Vec<_> = Function::new(&sections, 10)
+            .remove_unused(|_| {})
+            .into_iter()
+            .flat_map(Instructions::decode)
+            .map(|(op, _)| op)
+            .collect();
+        assert_eq!(
+            kept,
+            [op::I_ADD, op::STORE, op::BRANCH_CONDITIONAL, op::RETURN]
+        );
+    }
+
+    #[test]
     fn nested_back_edges_keep_only_the_live_cycle() {
         let outer = (op::PHI, vec![1, 10, 2, 20, 11, 21]);
         let inner = (op::PHI, vec![1, 11, 10, 22, 12, 23]);
@@ -251,6 +338,18 @@ mod tests {
         let mut code = live.clone();
         code.push((op::PHI, vec![1, 13, 14, 20, 2, 21]));
         code.push((op::F_ADD, vec![1, 14, 13, 3]));
+        assert_eq!(remove_unused(code), live);
+    }
+
+    #[test]
+    fn glsl_instruction_numbers_are_not_value_dependencies() {
+        let unused = (op::F_ADD, vec![1, glsl::N_CLAMP, 3, 4]);
+        let input = (op::F_ADD, vec![1, 5, 3, 4]);
+        let clamp = (op::EXT_INST, vec![1, 6, 2, glsl::N_CLAMP, 5, 7, 8]);
+        let store = (op::STORE, vec![9, 6]);
+        let live = vec![input, clamp, store];
+        let mut code = vec![unused];
+        code.extend_from_slice(&live);
         assert_eq!(remove_unused(code), live);
     }
 

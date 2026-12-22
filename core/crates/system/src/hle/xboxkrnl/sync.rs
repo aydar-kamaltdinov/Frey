@@ -460,22 +460,14 @@ pub fn nt_close(call: &mut Call) -> Result<Outcome, Failure> {
         let _held = contended.lock().unwrap_or_else(|p| p.into_inner());
         call.kernel.handles.close(handle)
     };
-    if closed {
-        if let Some(object) = object {
-            if !call.kernel.handles.has_object(object) {
-                call.kernel.files.open.remove(&object);
-                // An exited thread's stand-in goes back for reuse with its last handle
-                if call.kernel.thread_tombstones.remove(&object) {
-                    call.kernel.free_thread_tombstones.push(object);
-                }
-            }
-        }
+    if !closed {
+        return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
     }
-    Ok(Outcome::Return(if closed {
-        status::SUCCESS
-    } else {
-        status::INVALID_HANDLE
-    } as u64))
+    if let Some(object) = object.filter(|&o| !call.kernel.handles.has_object(o)) {
+        call.kernel.files.open.remove(&object);
+        call.kernel.thread_objects.last_handle_closed(object);
+    }
+    Ok(Outcome::Return(status::SUCCESS as u64))
 }
 
 /// ObReferenceObjectByHandle(handle, object type, PVOID* object)
@@ -485,12 +477,25 @@ pub fn ob_reference_object_by_handle(call: &mut Call) -> Result<Outcome, Failure
     let Some(object) = object(call, handle) else {
         return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
     };
+    let kernel = &mut call.kernel;
+    let object = kernel.thread_objects.expose(
+        call.memory,
+        call.data,
+        &mut kernel.handles,
+        object,
+        kernel.title_process,
+    )?;
     call.memory.write_u32(out, object)?;
+    kernel.thread_objects.reference(object);
     Ok(Outcome::Return(status::SUCCESS as u64))
 }
 
-/// ObDereferenceObject(object): reference counts are not kept yet
-pub fn ob_dereference_object(_call: &mut Call) -> Result<Outcome, Failure> {
+/// ObDereferenceObject(object): thread pointers pin the object independently of handles.
+pub fn ob_dereference_object(call: &mut Call) -> Result<Outcome, Failure> {
+    let object = call.argument_u32(0);
+    call.kernel
+        .thread_objects
+        .dereference(&call.kernel.handles, object);
     Ok(Outcome::Return(0))
 }
 

@@ -34,15 +34,12 @@ impl Emitter<'_> {
         );
         self.effective_address(Form::Indexed, word);
         let entry = self.slow_entry();
-        let changed = [A, B, C, D, E, T0, T1, T2, T3, VALUE].map(|reg| (false, reg));
         let reservation_bytes = std::mem::size_of::<Reservation>() as u32;
         // Both paths update the reservation and either the destination GPR or CR.
         let (output, width) = if store { (cr(), 4) } else { (gpr(rt(word)), 8) };
-        let known = self
-            .asm
-            .save_except(&mut self.snapshots.known, &changed, |k| {
-                !k.covers(reservation(0), reservation_bytes) && !k.covers(output, width)
-            });
+        let known = self.save_scratch(|k| {
+            k.vector && !k.covers(reservation(0), reservation_bytes) && !k.covers(output, width)
+        });
         self.check_alignment(bytes, entry.label);
         self.asm
             .load_constant(true, B, crate::state::reservation_generation_address());
@@ -55,14 +52,12 @@ impl Emitter<'_> {
         }
         if !store {
             self.emit(arm64::ldar(true, D, B));
-            if self.fastmem {
-                self.fault_sites.push((self.asm.code.len(), entry.label));
-            }
-            if wide {
-                self.emit(arm64::ldr_x(VALUE, T1, 0));
+            let load = if wide {
+                arm64::ldr_x(VALUE, T1, 0)
             } else {
-                self.emit(arm64::ldr_w(VALUE, T1, 0));
-            }
+                arm64::ldr_w(VALUE, T1, 0)
+            };
+            self.emit_guest_access(load, entry.label);
             self.emit(arm64::rev(bytes, VALUE, VALUE));
             self.emit(arm64::str_w(ADDRESS, STATE, address));
             self.emit(arm64::movz(false, A, bytes, 0));
@@ -94,10 +89,7 @@ impl Emitter<'_> {
             self.emit(arm64::mov(D, E));
             self.load_gpr(VALUE, rt(word));
             self.emit(arm64::rev(bytes, VALUE, VALUE));
-            if self.fastmem {
-                self.fault_sites.push((self.asm.code.len(), entry.label));
-            }
-            self.emit(arm64::casal(wide, E, VALUE, T1));
+            self.emit_guest_access(arm64::casal(wide, E, VALUE, T1), entry.label);
             self.emit(arm64::cmp_reg(wide, E, D));
             self.asm.b_cond_to(cond::NE, failed);
             self.emit(arm64::movz(false, C, 1, 0));
@@ -115,8 +107,7 @@ impl Emitter<'_> {
             self.emit(arm64::add_reg(false, C, C, E, 0));
             self.set_cr_field(0, C);
         }
-        let join = self.bind_join();
-        self.asm.restore_saved(&self.snapshots.known[known.clone()]);
-        self.push_handler_slow(entry, join, handler, word, pc, index, known, None);
+        let join = self.bind_join_with_scratch(known);
+        self.push_handler_slow(entry, join, handler, word, pc, index, None);
     }
 }

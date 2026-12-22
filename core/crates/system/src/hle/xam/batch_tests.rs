@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Aydar Kamaltdinov
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Tests of the XAM calls added for Fable II's missing imports, through real `Call`s.
+//! Tests of XAM imports through real `Call`s.
 
 use frey_cpu::memory::Memory;
 use frey_cpu::state::ThreadState;
@@ -35,6 +35,17 @@ fn run(
     match outcome {
         Ok(Outcome::Return(value)) => (value, memory),
         other => panic!("not a return: {:?}", other.err()),
+    }
+}
+
+#[test]
+fn notification_delay_returns_immediately_without_a_system_overlay() {
+    let name = crate::hle::names::lookup("xam.xex", 0x028D).unwrap();
+    assert_eq!(name, "XNotifyDelayUI");
+    let delay = crate::hle::find("xam.xex", name).expect("notification UI import");
+    for argument in [0, 1] {
+        let (result, _) = run(delay, &[argument], |_| {});
+        assert_eq!(result, 0);
     }
 }
 

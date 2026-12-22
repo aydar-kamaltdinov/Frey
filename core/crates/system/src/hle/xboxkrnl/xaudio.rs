@@ -58,6 +58,49 @@ const CLIENT_PRIORITY: i32 = 31;
 /// Frames the schedule may fall behind before it restarts from now (instead of calling the
 /// title back in a burst)
 const MAX_FRAMES_BEHIND: u64 = 8;
+const RESTARTS_KEPT: usize = 16;
+
+/// Both deadlines lie on the same grid. Moving to the new deadline skips
+/// the old slot and all intervening slots, even if we only just missed one.
+fn skipped_periods(deadline: u64, now: u64) -> u64 {
+    if deadline + MAX_FRAMES_BEHIND * FRAME_TICKS < now {
+        (now - deadline).div_ceil(FRAME_TICKS)
+    } else {
+        0
+    }
+}
+
+#[test]
+fn a_restart_counts_only_periods_actually_skipped() {
+    let due = 12 * FRAME_TICKS;
+    let limit = due + MAX_FRAMES_BEHIND * FRAME_TICKS;
+    assert_eq!(skipped_periods(due, due - 1), 0);
+    assert_eq!(skipped_periods(due, limit), 0);
+    assert_eq!(skipped_periods(due, limit + 1), 9);
+    assert_eq!(skipped_periods(due, limit + FRAME_TICKS), 9);
+    assert_eq!(skipped_periods(due, limit + FRAME_TICKS + 1), 10);
+}
+
+fn trace_callback(call: &mut Call, skipped: u64, late: u64) {
+    let current = call.current_thread();
+    let Some(thread) = call.kernel.scheduler.by_kthread(current) else {
+        return;
+    };
+    let Some(stats) = thread.wait_stats.as_deref_mut() else {
+        return;
+    };
+    if skipped != 0 {
+        let recent = &mut call.kernel.audio.recent_restarts;
+        if recent.len() == RESTARTS_KEPT {
+            recent.pop_front();
+        }
+        let at = frey_gpu::freeze_journal::seconds();
+        let id = thread.block.id;
+        let late_ms = late as f64 / 10_000.0;
+        recent.push_back(format!("  {at:.3} s t{id} late {late_ms:.2} ms, skipped {skipped} periods, last cycle: {stats}"));
+    }
+    *stats = Default::default();
+}
 
 /// Internal call at the top of the stub: wait until the next audio frame. Frames are due on a
 /// fixed schedule (the previous deadline + one frame): waiting a frame from the call drifted
@@ -77,8 +120,11 @@ pub fn wait_for_frame(call: &mut Call) -> Result<Outcome, Failure> {
         audio.frames_late += 1;
         audio.latest_frame_ticks = audio.latest_frame_ticks.max(now - deadline);
     }
-    if deadline + MAX_FRAMES_BEHIND * FRAME_TICKS < now {
+    let skipped = skipped_periods(deadline, now);
+    trace_callback(call, skipped, now.saturating_sub(deadline));
+    if skipped != 0 {
         deadline = on_grid;
+        call.kernel.audio.skipped_periods += skipped;
         call.kernel.audio.schedule_restarts += 1;
     }
     call.kernel.audio.frame_deadlines.insert(client, deadline);
@@ -139,6 +185,7 @@ pub fn x_audio_register_render_driver_client(call: &mut Call) -> Result<Outcome,
     let thread = &mut call.kernel.scheduler.threads[index];
     thread.state.gpr[CLIENT_REGISTER] = client as u64;
     thread.priority = CLIENT_PRIORITY;
+    thread.wait_stats = Some(Default::default());
     let driver = DRIVER_HANDLE_BASE + thread.block.id;
     call.kernel.audio.render_clients.insert(driver, client);
     let clients = call.kernel.audio.render_clients.len();

@@ -452,19 +452,16 @@ impl Lowering<'_> {
                         _ => Some(clause.condition()),
                     };
                     let head = self.guard(index, predicate);
-                    let mut sequence = clause.exec_sequence();
-                    for i in 0..clause.exec_count() {
-                        let address = (clause.exec_address() + i) as usize;
+                    for (address, is_fetch) in clause.exec_instructions() {
                         let slot = *self
                             .slots
                             .get(address)
                             .ok_or_else(|| format!("instruction {address} past the end"))?;
-                        if sequence & 1 != 0 {
+                        if is_fetch {
                             self.fetch(head, slot)?;
                         } else {
                             self.alu(head, slot)?;
                         }
-                        sequence >>= 2;
                     }
                     if opcode.is_end() {
                         self.push(self.guard(index, None) | KIND_END_CLAUSE, [0; 3], [0; 4])?;

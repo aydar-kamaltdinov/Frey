@@ -321,15 +321,16 @@ pub fn mrs_cntvct(t: Reg) -> u32 {
     0xD53B_E040 | t
 }
 
-/// Logical shifted register: AND, ORR, EOR, and their inverted-operand forms.
+/// Logical shifted register: AND, ORR, EOR, ANDS, and their inverted-operand forms.
 #[derive(Clone, Copy)]
 pub enum Logic {
     And = 0,
     Orr = 1,
     Eor = 2,
+    Ands = 3,
 }
 
-/// AND / ORR / EOR Rd, Rn, #value when `value` is a bitmask immediate (a rotated run of ones
+/// AND / ORR / EOR / ANDS Rd, Rn, #value when `value` is a bitmask immediate (a rotated run of ones
 /// repeated in elements of 2-64 bits, ARMv8 DecodeBitMasks); None otherwise. Masks of rlwinm
 /// and many andi./ori operands are: one instruction instead of a constant built in a register.
 pub fn logic_imm(wide: bool, op: Logic, d: Reg, n: Reg, value: u64) -> Option<u32> {
@@ -735,6 +736,12 @@ pub fn sshr_words(d: Reg, n: Reg, shift: u32) -> u32 {
     0x4F00_0400 | ((WORD_LANES - shift) << 16) | (n << 5) | d
 }
 
+/// URSHR Vd.4S, Vn.4S, #shift (1-32): unsigned words rounded before shifting.
+pub fn urshr_words(d: Reg, n: Reg, shift: u32) -> u32 {
+    debug_assert!((1..=32).contains(&shift));
+    0x6F00_2400 | ((64 - shift) << 16) | (n << 5) | d
+}
+
 /// SHL Vd.4S, Vn.4S, #shift (0-31): words shifted left
 pub fn shl_words(d: Reg, n: Reg, shift: u32) -> u32 {
     /// immh:immb of 32-bit lanes: 32 + shift
@@ -965,6 +972,8 @@ pub enum Branch {
     Condition(u32),
     /// CBZ / CBNZ: ±1 MiB
     CompareZero(Reg, bool, bool),
+    /// TBZ / TBNZ of a W register: ±32 KiB.
+    TestBit(Reg, u32, bool),
 }
 
 impl Branch {
@@ -980,6 +989,15 @@ impl Branch {
             Branch::CompareZero(t, wide, nonzero) => (-(1i64 << 18)..(1i64 << 18))
                 .contains(&offset)
                 .then(|| compare_zero(t, wide, nonzero, offset as i32)),
+            Branch::TestBit(t, bit, set) => {
+                (bit < 32 && (-8192..8192).contains(&offset)).then(|| {
+                    0x3600_0000
+                        | ((set as u32) << 24)
+                        | (bit << 19)
+                        | (((offset as u32) & 0x3fff) << 5)
+                        | t
+                })
+            }
         }
     }
 }
@@ -1014,6 +1032,13 @@ pub struct Known {
 }
 
 impl Known {
+    /// A W move also extracts the low word of an X register on a little-endian host.
+    fn can_supply(self, load: Self) -> bool {
+        self.vector == load.vector
+            && self.offset == load.offset
+            && (self.bytes == load.bytes || (!self.vector && self.bytes == 8 && load.bytes == 4))
+    }
+
     /// Whether it holds any of the state bytes `offset..offset + bytes`
     pub fn covers(&self, offset: u32, bytes: u32) -> bool {
         self.offset < offset + bytes && offset < self.offset + self.bytes
@@ -1032,12 +1057,9 @@ impl Known {
 }
 
 /// An unsigned-offset load or store of the guest state (LDR/STR Xt, Wt, Bt, Dt, Qt, [base, #imm])
-struct StateAccess {
-    load: bool,
-    vector: bool,
-    register: Reg,
-    offset: u32,
-    bytes: u32,
+enum StateAccess {
+    Load(Known),
+    Store(Known),
 }
 
 /// The load/store unsigned-offset class: size(31-30) 111 V(26) 01 opc(23-22) imm12 Rn Rt
@@ -1152,12 +1174,16 @@ impl Assembler {
             (true, 0, 3) => (true, 16),
             _ => return None,
         };
-        Some(StateAccess {
-            load,
+        let field = Known {
             vector,
             register,
             offset,
             bytes,
+        };
+        Some(if load {
+            StateAccess::Load(field)
+        } else {
+            StateAccess::Store(field)
         })
     }
 
@@ -1178,25 +1204,14 @@ impl Assembler {
 
     /// Keep the same register facts for a fast path and the fault stub emitted
     /// later. The caller owns the backing storage for the entire translation.
-    pub(super) fn save_except(
+    pub(super) fn save_matching(
         &self,
         out: &mut Vec<Known>,
-        changed: &[(bool, Reg)],
         keep: impl Fn(&Known) -> bool,
     ) -> std::ops::Range<usize> {
         let start = out.len();
-        out.extend(
-            self.known
-                .iter()
-                .copied()
-                .filter(|k| !changed.contains(&(k.vector, k.register)) && keep(k)),
-        );
+        out.extend(self.known.iter().copied().filter(keep));
         start..out.len()
-    }
-
-    pub(super) fn restore_saved(&mut self, saved: &[Known]) {
-        self.known.clear();
-        self.known.extend_from_slice(saved);
     }
 
     /// At a label just bound (`bind` forgot everything): what was known at `snapshot`, but
@@ -1218,72 +1233,67 @@ impl Assembler {
             .retain(|known| !(known.vector == vector && known.register == register));
     }
 
-    fn forget_bytes(&mut self, offset: u32, bytes: u32) {
-        self.known
-            .retain(|known| known.offset + known.bytes <= offset || offset + bytes <= known.offset);
+    fn track_store(&mut self, field: Known) {
+        self.known.retain(|k| !k.covers(field.offset, field.bytes));
+        // A narrow store leaves the register's upper bits untouched. A load clears them.
+        let full = if field.vector { 16 } else { 8 };
+        if field.bytes == full && (field.vector || field.register != ZR) {
+            self.known.push(field);
+        }
     }
 
-    /// What `word` does to the known registers; Some(replacement) when it is a forwarded load
-    /// (empty: drop it).
-    fn track(&mut self, word: u32) -> Option<Option<u32>> {
-        let (state, guest_memory, context) = self.state?;
-        if let Some(access) = Self::state_access(word, state) {
-            let (vector, register) = (access.vector, access.register);
-            if access.load {
-                let held = self.known.iter().copied().find(|known| {
-                    known.vector == vector
-                        && known.offset == access.offset
-                        && (known.bytes == access.bytes
-                            // The low word of a doubleword (little-endian host)
-                            || (!vector && known.bytes == 8 && access.bytes == 4))
-                });
-                self.forget_typed(vector, register);
-                if vector || register != ZR {
-                    self.known.push(Known {
-                        vector,
-                        register,
-                        offset: access.offset,
-                        bytes: access.bytes,
-                    });
-                }
-                if let Some(held) = held {
-                    self.forwarded += 1;
-                    if held.register == register && held.bytes == access.bytes {
-                        return Some(None);
-                    }
-                    return Some(Some(match (vector, access.bytes) {
-                        (true, _) => simd3(simd::ORR, 0, register, held.register, held.register),
-                        (false, 8) => mov(register, held.register),
-                        (false, _) => {
-                            logic_reg(false, Logic::Orr, false, register, ZR, held.register)
-                        }
-                    }));
-                }
-                return None;
+    fn forward_load(&mut self, word: u32, field: Known) -> Option<u32> {
+        let dst = field.register;
+        // Look for a source while invalidating the old destination. An exact
+        // match wins over any other register holding the same bytes.
+        let mut source = None;
+        self.known.retain(|held| {
+            if held.can_supply(field) && (source.is_none() || *held == field) {
+                source = Some(*held);
             }
-            self.forget_bytes(access.offset, access.bytes);
-            // STRB only writes the low 8 bits of Wt (upper bits of Wt may be nonzero), so
-            // only 4/8/16-byte stores record the source register as holding the full value.
-            if access.bytes >= 4 && (vector || register != ZR) {
-                self.known.push(Known {
-                    vector,
-                    register,
-                    offset: access.offset,
-                    bytes: access.bytes,
-                });
-            }
+            held.vector != field.vector || held.register != dst
+        });
+        if field.vector || dst != ZR {
+            self.known.push(field);
+        }
+        let Some(held) = source else {
+            return Some(word);
+        };
+        self.forwarded += 1;
+        if held == field {
             return None;
+        }
+        let src = held.register;
+        Some(match (field.vector, field.bytes) {
+            (true, _) => simd3(simd::ORR, 0, dst, src, src),
+            (false, 8) => mov(dst, src),
+            (false, _) => logic_reg(false, Logic::Orr, false, dst, ZR, src),
+        })
+    }
+
+    /// Update register facts and return the instruction to emit, if any.
+    fn track(&mut self, word: u32) -> Option<u32> {
+        let Some((state, guest_memory, context)) = self.state else {
+            return Some(word);
+        };
+        match Self::state_access(word, state) {
+            Some(StateAccess::Load(field)) => return self.forward_load(word, field),
+            Some(StateAccess::Store(field)) => {
+                self.track_store(field);
+                return Some(word);
+            }
+            None => {}
         }
         // Calls (BL, BLR): helpers may change any state and scratch register
         if word & 0xFC00_0000 == 0x9400_0000 || word & 0xFFFF_FC1F == 0xD63F_0000 {
             self.known.clear();
-            return None;
+            return Some(word);
         }
         let non_aliasing_base =
             |base: Reg| base == guest_memory || base == SP || context == Some(base);
         if word & LOAD_STORE_MASK == LOAD_STORE {
             self.track_memory_access(word, non_aliasing_base);
-            return None;
+            return Some(word);
         }
         // Anything else may write its first register field (Rd / Rt): in the file its
         // encoding names, or in both when it is not one of the listed groups
@@ -1294,7 +1304,7 @@ impl Assembler {
             Written::Vector => self.forget_typed(true, destination),
             Written::Either => self.forget_register(destination),
         }
-        None
+        Some(word)
     }
 
     /// A load or store other than a plain guest state access (`track`): what it loads is
@@ -1358,10 +1368,8 @@ impl Assembler {
     }
 
     pub fn emit(&mut self, word: u32) {
-        match self.track(word) {
-            Some(Some(replacement)) => self.code.push(replacement),
-            Some(None) => {}
-            None => self.code.push(word),
+        if let Some(instruction) = self.track(word) {
+            self.code.push(instruction);
         }
     }
 
@@ -1380,6 +1388,14 @@ impl Assembler {
         self.known.clear();
         debug_assert!(self.labels[label.0].is_none());
         self.labels[label.0] = Some(self.code.len());
+    }
+
+    /// Both paths guarantee exactly these register facts at the join.
+    pub(super) fn join_with(&mut self, saved: &[Known]) -> Label {
+        let label = self.label();
+        self.bind(label);
+        self.known.extend_from_slice(saved);
+        label
     }
 
     /// Return point immediately after a branch to out-of-line repair code.
@@ -1409,6 +1425,11 @@ impl Assembler {
     /// CBZ / CBNZ (`nonzero`) of Wt (`wide` false) or Xt.
     pub fn compare_zero_to(&mut self, t: Reg, wide: bool, nonzero: bool, label: Label) {
         self.branch_to(label, Branch::CompareZero(t, wide, nonzero));
+    }
+
+    /// Short skips within one path only. Cold paths may be relocated out of reach.
+    pub fn branch_on_bit(&mut self, t: Reg, bit: u32, set: bool, label: Label) {
+        self.branch_to(label, Branch::TestBit(t, bit, set));
     }
 
     /// Loads a constant into Wd / Xd in as few instructions as it takes: one ORR for a bitmask
@@ -1455,21 +1476,25 @@ impl Assembler {
 
     /// The code with every branch resolved, and those branches: (instruction, target, kind),
     /// for moving parts of the code apart (`Jit` installs a block's slow paths elsewhere)
-    pub fn finish_with_branches(mut self) -> (Vec<u32>, Vec<(usize, usize, Branch)>) {
+    pub fn finish_with_branches(&mut self) -> (Vec<u32>, Vec<(usize, usize, Branch)>) {
         for (at, target, branch) in &mut self.sites {
             *target = self.labels[*target].expect("branch to an unbound label");
-            let offset = *target as i32 - *at as i32;
-            self.code[*at] = match *branch {
-                Branch::Always => b(offset),
-                Branch::Condition(condition) => b_cond(condition, offset),
-                Branch::CompareZero(t, wide, nonzero) => compare_zero(t, wide, nonzero, offset),
-            };
+            self.code[*at] = branch
+                .encode(*target as i64 - *at as i64)
+                .expect("branch to a local label out of range");
         }
-        (self.code, self.sites)
+        // The installed block owns its code and relocations. Keep label and
+        // forwarding storage, but never carry their contents into the next block.
+        let result = (
+            std::mem::take(&mut self.code),
+            std::mem::take(&mut self.sites),
+        );
+        self.restart();
+        result
     }
 
     /// The code with every branch resolved.
-    pub fn finish(self) -> Vec<u32> {
+    pub fn finish(mut self) -> Vec<u32> {
         self.finish_with_branches().0
     }
 }
@@ -1497,6 +1522,37 @@ mod tests {
         asm.emit(load);
         asm.emit(load);
         assert_eq!(asm.finish(), [load, load]);
+    }
+
+    #[test]
+    fn finishing_a_block_transfers_its_code_but_no_register_facts() {
+        let mut asm = Assembler::default();
+        let load = ldr_x(2, 19, 0);
+        asm.forward_state(19, 26, None);
+        let label = asm.label();
+        asm.b_to(label);
+        asm.bind(label);
+        asm.emit(load);
+        asm.emit(load);
+        let (code, sites) = asm.finish_with_branches();
+
+        assert_eq!(asm.label(), Label(0));
+        asm.emit(load);
+        asm.emit(load);
+        assert_eq!(asm.finish(), [load, load]);
+        assert_eq!(code, [b(1), load]);
+        assert!(matches!(sites.as_slice(), [(0, 1, Branch::Always)]));
+    }
+
+    #[test]
+    fn word_bit_branches_check_their_short_range() {
+        let clear = Branch::TestBit(3, 0, false);
+        let set = Branch::TestBit(7, 31, true);
+        assert_eq!(clear.encode(-8192), Some(0x3604_0003));
+        assert_eq!(set.encode(8191), Some(0x37FB_FFE7));
+        assert_eq!(clear.encode(-8193), None);
+        assert_eq!(set.encode(8192), None);
+        assert_eq!(Branch::TestBit(0, 32, true).encode(1), None);
     }
 
     #[test]
@@ -1539,6 +1595,34 @@ mod tests {
         asm.bind(repair);
         asm.b_to(join);
         assert_eq!(asm.finish()[4], b(-1));
+    }
+
+    #[test]
+    fn reloading_a_second_copy_needs_no_move_back_to_itself() {
+        let mut asm = Assembler::default();
+        asm.forward_state(19, 22, None);
+        let first = ldr_x(9, 19, 0);
+        let second = ldr_x(10, 19, 0);
+        for word in [first, second, second, first] {
+            asm.emit(word);
+        }
+        assert_eq!(asm.code, [first, mov(10, 9)]);
+    }
+
+    #[test]
+    fn narrow_stores_do_not_clear_the_source_registers_upper_bits() {
+        // A subsequent narrow load must clear the upper half, even into the same register.
+        for (wide, store, narrow) in [
+            (ldr_x(9, 19, 0), str_w(9, 19, 32), ldr_w(9, 19, 32)),
+            (ldr_q(9, 19, 0), str_d(9, 19, 32), ldr_d(9, 19, 32)),
+        ] {
+            let mut asm = Assembler::default();
+            asm.forward_state(19, 22, None);
+            for word in [wide, store, narrow, wide] {
+                asm.emit(word);
+            }
+            assert_eq!(asm.code, [wide, store, narrow, wide]);
+        }
     }
 
     #[test]
@@ -1780,6 +1864,7 @@ mod system_assembler {
             (simd3(simd::UQSUB, 1, 3, 4, 5), "uqsub v3.8h, v4.8h, v5.8h"),
             (simd3(simd::SSHL, 1, 0, 1, 3), "sshl v0.8h, v1.8h, v3.8h"),
             (simd3(simd::USHL, 2, 0, 1, 3), "ushl v0.4s, v1.4s, v3.4s"),
+            (urshr_words(0, 1, 11), "urshr v0.4s, v1.4s, #11"),
             (simd3(simd::SMAX, 1, 0, 1, 2), "smax v0.8h, v1.8h, v2.8h"),
             (simd3(simd::UMAX, 0, 0, 1, 2), "umax v0.16b, v1.16b, v2.16b"),
             (simd3(simd::SMIN, 2, 0, 1, 2), "smin v0.4s, v1.4s, v2.4s"),

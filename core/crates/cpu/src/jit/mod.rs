@@ -925,14 +925,16 @@ fn split_bytes(translation: &translate::Translation) -> (usize, usize) {
     )
 }
 
-/// Splits `translation` at its `cold_start` for the two execution addresses: branches between
-/// the parts pointed again (a B directly, B.cond / CBZ through a veneer B at the end of its
-/// part), jumps into other blocks pointed there
-fn place_split(translation: &translate::Translation, hot_base: u64, cold_base: u64) -> Placed {
+/// Takes the code buffer, keeping its allocation for the hot path. Only the cold suffix
+/// moves to a new buffer. The metadata stays available for installation. Branches between
+/// the parts are retargeted directly (B) or via a veneer at the end of the source part.
+fn place_split(translation: &mut translate::Translation, hot_base: u64, cold_base: u64) -> Placed {
     let split = translation.cold_start;
+    let mut hot = std::mem::take(&mut translation.code);
+    let cold = hot.split_off(split);
     let mut placed = Placed {
-        hot: translation.code[..split].to_vec(),
-        cold: translation.code[split..].to_vec(),
+        hot,
+        cold,
         hot_base,
         cold_base,
         cold_start: split,
@@ -1196,9 +1198,12 @@ impl<M: Memory> Jit<M> {
                     })
                 },
                 helpers,
-                fast,
-                fastmem,
-                self.count_yield_hints,
+                translate::Options {
+                    fast,
+                    fastmem,
+                    count_yield_hints: self.count_yield_hints,
+                    record_starts: self.map.is_some(),
+                },
                 &linked,
                 |_| false,
             )?;
@@ -1213,9 +1218,9 @@ impl<M: Memory> Jit<M> {
             }
             self.flush();
         }
-        let (translation, hot_base, cold_base) = translation?;
-        let placed = place_split(&translation, hot_base, cold_base);
+        let (mut translation, hot_base, cold_base) = translation?;
         let bytes = translation.code.len() * arm64::INSTRUCTION_BYTES;
+        let placed = place_split(&mut translation, hot_base, cold_base);
         self.code
             .as_mut()?
             .install((hot_base, cold_base), &placed.hot, &placed.cold);

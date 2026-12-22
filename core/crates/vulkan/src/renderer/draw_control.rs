@@ -5,6 +5,13 @@
 
 use super::*;
 
+/// SQ constant blocks are contiguous and never written through MMIO.
+fn constant_block<const N: usize>(r: &frey_gpu::registers::Registers, base: u32) -> [u32; N] {
+    r.range(base, N as u32)
+        .try_into()
+        .expect("SQ constants fit the register file")
+}
+
 impl VulkanRenderer {
     /// The EDRAM target this draw writes, and the control constants its shaders specialize on.
     pub(super) fn prepare_draw_control(
@@ -74,7 +81,7 @@ impl VulkanRenderer {
         // instead of clamping to [0, 1].
         self.float10_restoring = false;
         if unorm_targets != 0 {
-            let restoring_float10 = (0..TEXTURE_SLOTS).any(|slot| {
+            let restoring_float10 = (0..shader::PIXEL_TEXTURES).any(|slot| {
                 let base = reg::FETCH_CONSTANTS + slot * 6;
                 let word1 = r.get(base + 1);
                 let fmt = word1 & 0x3F;
@@ -124,8 +131,8 @@ impl VulkanRenderer {
             // cannot be bounded by `3 * indices`; leave their extents as whole surface.
             capture_position: patch & shader::PATCH_HARDWARE == 0
                 && self.extents.as_ref().is_some_and(|extents| extents.armed()),
-            bools: std::array::from_fn(|i| r.get(BOOL_CONSTANTS + i as u32)),
-            loops: std::array::from_fn(|i| r.get(LOOP_CONSTANTS + i as u32)),
+            bools: constant_block(r, BOOL_CONSTANTS),
+            loops: constant_block(r, LOOP_CONSTANTS),
             float10_targets,
             unorm_targets,
             // Debugging (env FREY_PATCH=<bits>, `shader::PATCH_*`) while the convention is settled

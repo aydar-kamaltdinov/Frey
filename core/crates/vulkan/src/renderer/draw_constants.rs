@@ -7,9 +7,23 @@ use super::*;
 
 use crate::constant_blocks::{Asked, BlockUse};
 
+/// Vertex blocks end with texture gains, pixel blocks start with the header
+/// and gains. Reserve the used prefix but keep the full descriptor in bounds.
+fn block_vectors(stage: Stage, read: u32, textures: u32) -> (u32, u32) {
+    use shader::{
+        PIXEL_STAGE_FIRST, PIXEL_TEXTURE_GAIN_FIRST, PIXEL_UNIFORM_VECTORS, TEXTURE_GAIN_FIRST,
+        UNIFORM_VECTORS,
+    };
+    let gains = u32::BITS - textures.leading_zeros();
+    match stage {
+        Stage::Vertex if gains == 0 => (read.max(1), UNIFORM_VECTORS),
+        Stage::Vertex => (TEXTURE_GAIN_FIRST + gains, UNIFORM_VECTORS),
+        Stage::Pixel if read == 0 => (PIXEL_TEXTURE_GAIN_FIRST + gains, PIXEL_UNIFORM_VECTORS),
+        Stage::Pixel => (PIXEL_STAGE_FIRST + read, PIXEL_UNIFORM_VECTORS),
+    }
+}
+
 impl VulkanRenderer {
-    /// Both stages bind a full uniform block. Advance only past the last vector
-    /// used, keeping the rest of the binding in bounds even at the end of a slot.
     fn upload_constants(
         &mut self,
         stage: Stage,
@@ -18,25 +32,7 @@ impl VulkanRenderer {
         asked: &Asked<'_>,
         last: &mut LastConstants,
     ) -> Result<(), String> {
-        let gains = u32::BITS - asked.textures.leading_zeros();
-        let (advance, capacity) = match stage {
-            Stage::Vertex => {
-                let end = if gains == 0 {
-                    read.max(1)
-                } else {
-                    shader::TEXTURE_GAIN_FIRST + gains
-                };
-                (end, shader::UNIFORM_VECTORS)
-            }
-            Stage::Pixel => {
-                let end = if read == 0 {
-                    shader::PIXEL_TEXTURE_GAIN_FIRST + gains
-                } else {
-                    shader::PIXEL_STAGE_FIRST + read
-                };
-                (end, shader::PIXEL_UNIFORM_VECTORS)
-            }
-        };
+        let (advance, capacity) = block_vectors(stage, read, asked.textures);
         let offset = self.reserve_with_tail(u64::from(advance) * 16, u64::from(capacity) * 16)?;
         let at = |vector: u32| offset + u64::from(vector) * 16;
         let upload = &mut self.slot.upload;
@@ -56,13 +52,10 @@ impl VulkanRenderer {
                 )
             }
         };
-        let mut textures = asked.textures;
-        while textures != 0 {
-            let slot = textures.trailing_zeros();
-            textures &= textures - 1;
+        for slot in asked.texture_slots() {
             upload.write(
-                at(gains_first + slot),
-                word_bytes(&block.texture_gains[slot as usize]),
+                at(gains_first + slot as u32),
+                word_bytes(&block.texture_gains[slot]),
             );
         }
 
@@ -70,7 +63,7 @@ impl VulkanRenderer {
         // Both the register slice and the CPU mirror cover that entire stage.
         let mut written = 0;
         if let Ok(shader) = &self.shaders[&key] {
-            for &(first, count) in &shader.translated.constant_runs {
+            for &(first, count) in &shader.interface().constant_runs {
                 debug_assert!(first + count <= read);
                 let start = first as usize * 4;
                 let end = start + count as usize * 4;
@@ -105,11 +98,12 @@ impl VulkanRenderer {
             self.shaders[&key]
                 .as_ref()
                 .map_or((0, [0u64; 4], 0u32, 0u32), |shader| {
+                    let interface = shader.interface();
                     (
-                        shader.translated.constants,
-                        shader.translated.constants_used,
-                        shader.translated.texture_mask,
-                        shader.translated.colors,
+                        interface.constants,
+                        interface.constants_used,
+                        interface.texture_mask,
+                        interface.colors,
                     )
                 })
         };

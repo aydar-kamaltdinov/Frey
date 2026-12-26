@@ -177,6 +177,17 @@ impl VulkanRenderer {
         draw: &Draw,
         exporting: bool,
     ) {
+        // Some titles issue dummy draws when repartitioning shader registers.
+        // Count these without formatting a warning for every draw. Keep the
+        // detailed diagnostic for potential writes and ordinary clipped draws.
+        if !exporting
+            && r.get(reg::RB_SURFACE_INFO) & 0x3FFF == 0
+            && r.get(reg::RB_COLOR_MASK) & 0xFFFF == 0
+            && r.get(reg::RB_DEPTHCONTROL) == 0
+        {
+            self.zero_pitch_draws += 1;
+            return;
+        }
         let note = format!(
             "draw with an empty scissor skipped{}: vs {:08x}{} ps {:08x} tl {:08X} br {:08X} window {:08X} surface {:08X}",
             if self.counting_samples { " while samples are counted" } else { "" },
@@ -191,13 +202,15 @@ impl VulkanRenderer {
         self.ignored_note(&note);
     }
     /// Whether the open pass has the targets and depth base `key` and the depth image
-    /// `depth_key` (two passes without colour targets differ only by it)
+    /// `depth_key` (two passes without colour targets differ only by it), the targets bound
+    /// through the same views (`gamma`)
     pub(super) fn open_pass_is(
         &self,
         key: ([Option<TargetKey>; MAX_TARGETS], u32),
         depth_key: DepthKey,
+        gamma: GammaTargets,
     ) -> bool {
-        self.pass == Some(key) && self.pass_depth == depth_key
+        self.pass == Some(key) && self.pass_depth == depth_key && self.pass_gamma == gamma
     }
     /// FREY_LOG_SAMPLES in its frame window
     pub(super) fn logging_samples(&self) -> bool {
@@ -213,12 +226,7 @@ impl VulkanRenderer {
     /// `None` is a depth-only rectangle that filled its depth clear in place: the draw is done.
     /// A wide-open scissor on a screen-space rectangle is cut to the rectangles' pixel
     /// bottom, so a clear does not load and store 2048 rows of EDRAM.
-    fn rectangle_pass_bottom(
-        bus: &mut dyn GpuBus,
-        draw: &Draw,
-        bottom: u32,
-        scale: u32,
-    ) -> u32 {
+    fn rectangle_pass_bottom(bus: &mut dyn GpuBus, draw: &Draw, bottom: u32, scale: u32) -> u32 {
         if bottom < TARGET_HEIGHT {
             return bottom;
         }
@@ -248,13 +256,14 @@ impl VulkanRenderer {
         &mut self,
         pass_key: ([Option<TargetKey>; MAX_TARGETS], u32),
         depth_key: DepthKey,
+        gamma: GammaTargets,
         bottom: u32,
         layout: u32,
         window: u32,
     ) -> u32 {
         let seed = match self.pass_seed {
             Some((seed_window, first_bottom))
-                if self.open_pass_is(pass_key, depth_key) && seed_window == window =>
+                if self.open_pass_is(pass_key, depth_key, gamma) && seed_window == window =>
             {
                 (seed_window, first_bottom)
             }
@@ -283,25 +292,26 @@ impl VulkanRenderer {
         &mut self,
         bus: &mut dyn GpuBus,
         draw: &Draw,
-        inputs: DrawPassInputs<'_>,
+        setup: &DrawSetup<'_>,
+        plan: &DrawRasterPlan,
+        vertices: &PreparedVertices<'_>,
+        programs: Option<[u32; 2]>,
     ) -> Result<Option<DrawPass>, String> {
-        let DrawPassInputs {
-            keys,
-            tessellated,
+        let DrawControl {
             target_key,
-            scissor,
             scale,
-            exported_colors,
-            color_mask,
-            transform,
-            slots,
             depth_offset,
-            vport_snap,
-            slots_in_cache,
-            programs,
-            round_mode,
-        } = inputs;
-        let mut bound = keys;
+            ..
+        } = setup.control;
+        let tessellated = setup.shaders.vertex.tessellated;
+        let exported_colors = setup.shaders.pixel.colors;
+        let DrawRasterPlan {
+            scissor,
+            color_mask,
+            ..
+        } = *plan;
+        let mut bound = plan.keys;
+        let mut gamma = plan.gamma;
         let mut pass_key = (bound, bus.registers().get(reg::RB_DEPTH_INFO) & 0xFFF);
         // Before the unused-attachment merge, so a patch pass keeps this draw's own targets
         // (`PassEnd::Tessellation`)
@@ -331,8 +341,10 @@ impl VulkanRenderer {
                 }
                 // At least the first target shared: the same pitch and samples, so the same
                 // depth buffer (a draw without colour targets keeps its own pass)
-                if mine_count > 0 && prefix_matches {
+                let same_views = self.pass_gamma.first(mine_count) == gamma;
+                if mine_count > 0 && prefix_matches && same_views {
                     bound = open.0;
+                    gamma = self.pass_gamma;
                     pass_key = open;
                     self.passes_kept_for_fewer_targets += 1;
                 }
@@ -374,9 +386,11 @@ impl VulkanRenderer {
         {
             return Ok(None);
         }
-        if !(self.open_pass_is(pass_key, depth_key)
+        if !(self.open_pass_is(pass_key, depth_key, gamma)
             && bottom <= self.pass_height
-            && self.pass_claim.is_some_and(|claimed| claimed.covers(&edram_need))
+            && self
+                .pass_claim
+                .is_some_and(|claimed| claimed.covers(&edram_need))
             && !attachment_clear::color_clear_in_pass(
                 &self.pending_clears,
                 &bound,
@@ -403,21 +417,28 @@ impl VulkanRenderer {
             let window = bus.registers().get(reg::PA_SC_WINDOW_OFFSET);
             // Whole rows of EDRAM tiles: a tile is claimed and filled whole, and the part of
             // its clear below the pass would wait for a pass of its own
-            area_height = self.pass_row_count(pass_key, depth_key, bottom, layout, window);
+            area_height = self.pass_row_count(pass_key, depth_key, gamma, bottom, layout, window);
             self.depth_rows(depth_key, area_height)?;
             for target in bound.iter().flatten() {
                 self.target_rows(*target, area_height)?;
             }
             // What other images hold of the pass's tiles comes into its own first
-            let same_pass = self.open_pass_is(pass_key, depth_key);
+            let same_pass = self.open_pass_is(pass_key, depth_key, gamma);
             let overwrite = if edram_need.written == 0 {
                 Self::rectangles_overwrite(bus, draw, scissor, scale)
             } else {
                 None
             };
-            self.claim_pass(bus, &bound, depth_key, edram_need, overwrite, same_pass)?;
+            let colours = if edram_need.written == 0 {
+                None
+            } else {
+                Self::colour_overwrite(bus, draw, setup, plan)
+            };
+            self.claim_pass(
+                bus, &bound, depth_key, edram_need, overwrite, colours, same_pass,
+            )?;
             let pass_stays_open =
-                self.open_pass_is(pass_key, depth_key) && area_height <= self.pass_height;
+                self.open_pass_is(pass_key, depth_key, gamma) && area_height <= self.pass_height;
             if pass_stays_open {
                 self.clear_inside_open_pass(&bound, depth_key, (area_width, self.pass_height));
             }
@@ -448,10 +469,15 @@ impl VulkanRenderer {
                     area_height,
                     vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                 )?;
-                color_views[attachment_count] = self.targets[target].image.view;
+                let image = &self.targets[target].image;
+                color_views[attachment_count] = if gamma.contains(attachment_count) {
+                    image.srgb_view.expect("8:8:8:8 targets have one")
+                } else {
+                    image.view
+                };
                 attachment_count += 1;
             }
-            if !self.open_pass_is(pass_key, depth_key) || area_height > self.pass_height {
+            if !self.open_pass_is(pass_key, depth_key, gamma) || area_height > self.pass_height {
                 // Closes the pass's query too. The claim made above is of the pass that
                 // begins now, not of the one ended: its next draw finds it
                 let claim = self.pass_claim;
@@ -487,17 +513,18 @@ impl VulkanRenderer {
         };
 
         let push = pack_push_constants(
-            &transform,
-            &slots,
+            &plan.projection.transform,
+            &vertices.slots,
             [point_size, depth_offset, point_min, point_max],
-            &vport_snap,
-            slots_in_cache << shader::SLOTS_IN_CACHE_SHIFT,
+            &plan.projection.vport_snap,
+            vertices.slots_in_cache << shader::SLOTS_IN_CACHE_SHIFT,
             programs,
-            round_mode,
+            plan.projection.round_mode,
         );
         Ok(Some(DrawPass {
             pass_key,
             depth_key,
+            gamma,
             area_width,
             area_height,
             bottom,

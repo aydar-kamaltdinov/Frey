@@ -526,6 +526,25 @@ fn pixel_history_retires_a_draw_with_memory_exports() {
 
 #[test]
 #[ignore = "requires an available headless Vulkan device"]
+fn a_guest_fence_waits_for_counts_but_not_private_draws() {
+    let mut bus = TextureBus::new([31, 79, 157, 229]);
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    let pixel = pixel_sample();
+    draw(&mut renderer, &mut bus, &POSITION, &pixel);
+    assert_eq!(renderer.work_recorded(), 0);
+
+    renderer.sample_count(&mut bus, 0x6000);
+    let ticket = renderer.submissions + 1;
+    assert_eq!(renderer.work_recorded(), ticket);
+    renderer.flush().expect("submit sample count");
+    draw(&mut renderer, &mut bus, &POSITION, &pixel);
+    assert_eq!(renderer.work_recorded(), ticket);
+    renderer.finish_work(ticket);
+    assert!(renderer.complete_work(&mut bus) >= ticket);
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
 fn empty_sample_events_reuse_the_prefix_and_draws_keep_their_scale() {
     let mut bus = TextureBus::new([31, 79, 157, 229]);
     let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
@@ -533,6 +552,14 @@ fn empty_sample_events_reuse_the_prefix_and_draws_keep_their_scale() {
     let events = [0x6000, 0x6040, 0x6080, 0x60c0];
     draw(&mut renderer, &mut bus, &POSITION, &pixel);
     renderer.sample_count(&mut bus, events[0]);
+    // A nonempty window on a zero-pitch surface cannot add coverage, even
+    // when the guest requests 4x MSAA. The next real draw uses its own scale.
+    bus.registers.set(reg::RB_SURFACE_INFO, 2 << 16);
+    bus.registers.set(reg::RB_COLOR_MASK, 0);
+    draw(&mut renderer, &mut bus, &POSITION, &pixel);
+    assert_eq!(renderer.zero_pitch_draws, 1);
+    bus.registers.set(reg::RB_SURFACE_INFO, WIDTH);
+    bus.registers.set(reg::RB_COLOR_MASK, 0xF);
     renderer.sample_count(&mut bus, events[1]);
     assert_eq!(renderer.slot.queries_ended, 0);
     assert_eq!(renderer.slot.open_query_scale, None);
@@ -1042,10 +1069,48 @@ fn all_alpha_functions_match_ordered_comparisons() {
 #[test]
 #[ignore = "requires an available headless Vulkan device"]
 fn matching_colour_resolve_preserves_bytes_for_texture_reads() {
+    let input = [31, 79, 157, 229];
+    assert_region(&colour_round_trip(input, 0), 0, HEIGHT, input);
+}
+
+/// Gamma target writes and gamma texture reads must agree through a raw resolve.
+/// Quantization can move RGB by a code or two. Alpha stays linear throughout.
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn gamma_resolve_round_trip_preserves_linear_colour() {
+    let input = [64, 128, 192, 229];
+    let pixels = colour_round_trip(input, GAMMA_RGB);
+    // EDRAM backing images can be taller than the drawn rectangle.
+    let drawn = &pixels[..(WIDTH * HEIGHT * 4) as usize];
+    for texel in drawn.chunks_exact(4) {
+        for channel in 0..3 {
+            assert!(
+                texel[channel].abs_diff(input[channel]) <= 2,
+                "{texel:?} vs {input:?}"
+            );
+        }
+        assert_eq!(texel[3], input[3]);
+    }
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn biased_resolve_decodes_rgb_and_preserves_alpha() {
+    // SQ_TEX_SIGN_UNSIGNED_BIASED on RGB. Neutral displacement is near zero.
+    let pixels = colour_round_trip([128, 192, 64, 229], 0b10_10_10);
+    assert_region(&pixels, 0, HEIGHT, [1, 129, 0, 229]);
+}
+
+fn colour_round_trip(input: [u8; 4], signs: u32) -> Vec<u8> {
     use frey_gpu::texture::FORMAT_8_8_8_8;
 
-    let input = [31, 79, 157, 229];
     let mut bus = TextureBus::new(input);
+    if signs == GAMMA_RGB {
+        bus.registers.set(
+            reg::RB_COLOR_INFO,
+            crate::xenos_formats::COLOR_8_8_8_8_GAMMA << 16,
+        );
+    }
     let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
     let pixel = pixel_sample();
     draw(&mut renderer, &mut bus, &POSITION, &pixel);
@@ -1074,8 +1139,14 @@ fn matching_colour_resolve_preserves_bytes_for_texture_reads() {
         0,
         IDENTITY,
     );
+    bus.registers.set(reg::RB_COLOR_INFO, 0);
+    if signs != 0 {
+        let fetch = reg::FETCH_CONSTANTS + TEXTURE_SLOT * 6;
+        let descriptor = bus.registers.get(fetch) | (signs << 2);
+        bus.registers.set(fetch, descriptor);
+    }
     draw(&mut renderer, &mut bus, &POSITION, &pixel);
-    assert_region(&target_pixels(&mut renderer), 0, HEIGHT, input);
+    target_pixels(&mut renderer)
 }
 
 /// The existing resolve scales RGB only. Alpha is zero in this fixture so no assumption

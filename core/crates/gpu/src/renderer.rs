@@ -160,6 +160,25 @@ pub trait Renderer: Send {
         false
     }
 
+    /// Monotonic ticket for work that must complete before the guest observes a fence.
+    /// Private work can remain queued if all later accesses are ordered against it.
+    fn work_recorded(&self) -> u64 {
+        0
+    }
+
+    /// The ticket up to which the GPU is done, without waiting. What that work leaves in
+    /// memory for the title (exports, sample counts) is there when this returns.
+    fn complete_work(&mut self, _bus: &mut dyn GpuBus) -> u64 {
+        0
+    }
+
+    /// The title may be waiting for `ticket`: work not sent yet goes to the GPU, at once or
+    /// (`now` false) only if the GPU has nothing else to do.
+    fn submit_work(&mut self, _ticket: u64, _now: bool) {}
+
+    /// Waits until the GPU is done with `ticket`
+    fn finish_work(&mut self, _ticket: u64) {}
+
     /// Waits until the GPU finished everything submitted (before reading results now, as a
     /// last screenshot): frames are otherwise shown once their submission finished.
     fn finish(&mut self) {}

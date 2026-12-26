@@ -425,3 +425,98 @@ fn the_graphics_interrupt_thread_outranks_a_spinning_title_thread() {
         scheduler.threads[title].running = false;
     }
 }
+
+#[test]
+fn section_lookup_uses_the_requested_modules_resources() {
+    use crate::kernel::modules::Module;
+    use frey_formats::xex::resources::Resource;
+
+    let resource = |address| Resource {
+        name: "shared".into(),
+        address,
+        size: 128,
+    };
+    let mut image = crate::loader::LoadedImage::default();
+    image.module_handle = 0x9100_0000;
+    image.resources.push(resource(0x8200_1000));
+    let mut kernel = crate::kernel::Kernel::default();
+    let dll = 0x9000_0000;
+    kernel.modules.loaded.push(Module {
+        name: "audio.dll".into(),
+        handle: dll,
+        base: 0x8800_0000,
+        exports: Default::default(),
+        references: 1,
+        resources: vec![resource(0x8800_2000)],
+    });
+    let mut memory = GuestMemory::new();
+    memory.map(MEMORY, 4096).unwrap();
+    memory.write_bytes(MEMORY, b"shared\0").unwrap();
+    let mut call = Call {
+        memory: &mut memory,
+        kernel: &mut kernel,
+        image: &image,
+        state: &mut ThreadState::default(),
+        data: &mut Default::default(),
+    };
+    call.state.gpr[4] = (MEMORY + 16).into();
+    assert_eq!(
+        returned(super::executable::xex_get_module_handle(&mut call)),
+        0
+    );
+    let title = call.memory.read_u32(MEMORY + 16).unwrap();
+    assert_eq!(title, image.module_handle);
+    for (handle, expected) in [(dll, 0x8800_2000), (title, 0x8200_1000)] {
+        call.state.gpr[3..7].copy_from_slice(&[
+            handle.into(),
+            MEMORY.into(),
+            (MEMORY + 8).into(),
+            (MEMORY + 12).into(),
+        ]);
+        assert_eq!(
+            returned(super::executable::xex_get_module_section(&mut call)),
+            0
+        );
+        assert_eq!(call.memory.read_u32(MEMORY + 8).unwrap(), expected);
+        assert_eq!(call.memory.read_u32(MEMORY + 12).unwrap(), 128);
+    }
+}
+
+#[test]
+fn aes_cbc_updates_the_feed_in_place() {
+    // NIST SP 800-38A, F.2.1 / F.2.2, first block.
+    let key = 0x2b7e151628aed2a6abf7158809cf4f3cu128.to_be_bytes();
+    let iv = 0x000102030405060708090a0b0c0d0e0fu128.to_be_bytes();
+    let plain = 0x6bc1bee22e409f96e93d7e117393172au128.to_be_bytes();
+    let cipher = 0x7649abac8119b246cee98e9b12e9197du128.to_be_bytes();
+    let (state, data, feed) = (MEMORY, MEMORY + 512, MEMORY + 528);
+    let mut memory = GuestMemory::new();
+    memory.map(MEMORY, 4096).unwrap();
+    memory.write_bytes(data, &key).unwrap();
+    let mut call = Call {
+        memory: &mut memory,
+        kernel: &mut Default::default(),
+        image: &Default::default(),
+        state: &mut ThreadState::default(),
+        data: &mut Default::default(),
+    };
+    call.state.gpr[3..8].copy_from_slice(&[
+        state.into(),
+        data.into(),
+        16,
+        data.into(),
+        feed.into(),
+    ]);
+    returned(super::crypt::xe_crypt_aes_key(&mut call));
+    for (encrypt, input, expected) in [(1, plain, cipher), (0, cipher, plain)] {
+        call.state.gpr[8] = encrypt;
+        call.memory.write_bytes(data, &input).unwrap();
+        call.memory.write_bytes(feed, &iv).unwrap();
+        returned(super::crypt::xe_crypt_aes_cbc(&mut call));
+        let mut block = [0; 16];
+        call.memory.read(data, &mut block).unwrap();
+        assert_eq!(block, expected);
+        call.memory.read(feed, &mut block).unwrap();
+        assert_eq!(block, cipher);
+    }
+}

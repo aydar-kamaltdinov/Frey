@@ -25,11 +25,13 @@ pub fn xex_check_executable_privilege(call: &mut Call) -> Result<Outcome, Failur
 /// XexGetModuleHandle(name, HANDLE*): a module the title loaded (XexLoadImage) or xam.xex,
 /// whose functions are then looked up by ordinal (`xam_procedure`): NHL Legacy creates its
 /// saves with XamContentCreateInternal found so (836FB170) and could not save without it.
-/// Other names are not found.
+/// A null name selects the title itself.
 pub fn xex_get_module_handle(call: &mut Call) -> Result<Outcome, Failure> {
     let (name_at, out) = (call.argument_u32(0), call.argument_u32(1));
     let name = read_name(call, name_at)?;
-    let handle = if crate::kernel::modules::file_name(&name) == XAM {
+    let handle = if name_at == 0 {
+        Some(call.image.module_handle)
+    } else if crate::kernel::modules::file_name(&name) == XAM {
         Some(xam_handle(call)?)
     } else {
         call.kernel
@@ -97,15 +99,14 @@ pub fn xex_load_image(call: &mut Call) -> Result<Outcome, Failure> {
             .push(format!("XexLoadImage: {name} not found"));
         return Ok(Outcome::Return(status::DLL_NOT_FOUND as u64));
     };
-    let shared: Vec<_> = call
-        .image
-        .variables
-        .iter()
-        .chain(&call.kernel.modules.variables)
-        .cloned()
-        .collect();
-    let (image, exports) = crate::loader::load_module(&xex, call.memory, call.data, &shared)
-        .map_err(|error| Failure::Unsupported(format!("loading module {name}: {error:?}")))?;
+    let (image, exports) = crate::loader::load_module(
+        &xex,
+        call.memory,
+        call.data,
+        call.image,
+        &call.kernel.modules,
+    )
+    .map_err(|error| Failure::Unsupported(format!("loading module {name}: {error:?}")))?;
     if image.tls.slot_count != 0 {
         return Err(Failure::Unsupported(format!(
             "module {name} with TLS slots"
@@ -132,6 +133,7 @@ pub fn xex_load_image(call: &mut Call) -> Result<Outcome, Failure> {
         name: file_name,
         handle,
         base: image.base,
+        resources: image.resources,
         exports,
         references: 1,
     });
@@ -271,10 +273,10 @@ fn read_name(call: &mut Call, at: u32) -> Result<String, Failure> {
     Ok(name)
 }
 
-/// XexGetModuleSection(module, name, data*, size*): a named resource of the title's own image
-/// (XEX resource info), whatever module handle comes (only the title is loaded). Section names
-/// are C strings of up to 8 characters.
+/// XexGetModuleSection(module, name, data*, size*). The eight-byte resource
+/// name is local to the requested image, including dynamically loaded DLLs.
 pub fn xex_get_module_section(call: &mut Call) -> Result<Outcome, Failure> {
+    let handle = call.argument_u32(0);
     const NAME_LENGTH: u32 = 8;
     let (name_at, data_out, size_out) = (
         call.argument_u32(1),
@@ -288,16 +290,21 @@ pub fn xex_get_module_section(call: &mut Call) -> Result<Outcome, Failure> {
             byte => name.push(byte as char),
         }
     }
-    let Some(&(_, address, size)) = call.image.resources.iter().find(|(n, _, _)| *n == name) else {
-        call.kernel
-            .note_once(&format!("XexGetModuleSection: no section {name:?}"));
+    let resources = match call.kernel.modules.by_handle(handle) {
+        Some(module) => &module.resources,
+        None => &call.image.resources,
+    };
+    let Some(resource) = resources.iter().find(|r| r.name == name) else {
+        call.kernel.note_once(&format!(
+            "XexGetModuleSection: no section {name:?} in module {handle:08X}"
+        ));
         return Ok(Outcome::Return(status::NOT_FOUND as u64));
     };
     if data_out != 0 {
-        call.memory.write_u32(data_out, address)?;
+        call.memory.write_u32(data_out, resource.address)?;
     }
     if size_out != 0 {
-        call.memory.write_u32(size_out, size)?;
+        call.memory.write_u32(size_out, resource.size)?;
     }
     Ok(Outcome::Return(status::SUCCESS as u64))
 }

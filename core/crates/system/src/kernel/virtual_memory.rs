@@ -52,6 +52,7 @@ pub struct Region {
     pub page_size: PageSize,
     /// Page protection given at allocation (PAGE_* flags)
     pub protect: u32,
+    fiber_top: Option<u32>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -68,6 +69,51 @@ pub struct VirtualMemory {
 }
 
 impl VirtualMemory {
+    /// Stacks grow down from the top of the virtual range. The system data
+    /// window is small and cannot reclaim individual allocations.
+    pub fn allocate_stack(
+        &mut self,
+        memory: &mut GuestMemory,
+        size: u32,
+    ) -> Result<u32, MemoryFault> {
+        const PAGE_READWRITE: u32 = 0x04;
+        let base = self
+            .reserve(0, size, PageSize::Large, true)
+            .map_err(|_| MemoryFault {
+                address: 0,
+                write: true,
+            })?;
+        if self.commit(memory, base, size).is_err() {
+            self.regions.remove(&base);
+            return Err(MemoryFault {
+                address: base,
+                write: true,
+            });
+        }
+        self.set_protect(base, PAGE_READWRITE);
+        Ok(base)
+    }
+
+    pub fn create_fiber_stack(&mut self, memory: &mut GuestMemory, size: u32) -> Option<u32> {
+        let size = size.checked_next_multiple_of(PAGE_SIZE)?;
+        if size == 0 {
+            return None;
+        }
+        let limit = self.allocate_stack(memory, size).ok()?;
+        let top = limit + size;
+        self.regions.get_mut(&limit)?.fiber_top = Some(top);
+        Some(top)
+    }
+
+    pub fn delete_fiber_stack(&mut self, memory: &mut GuestMemory, top: u32) {
+        let Some((limit, region)) = self.region_of(top.saturating_sub(1)) else {
+            return;
+        };
+        if region.fiber_top == Some(top) {
+            let _ = self.release(memory, limit);
+        }
+    }
+
     /// Reserves `size` bytes; at `address` when non-zero, else the lowest (or highest) free range.
     pub fn reserve(
         &mut self,
@@ -100,6 +146,7 @@ impl VirtualMemory {
                     size,
                     page_size,
                     protect: 0,
+                    fiber_top: None,
                 },
             );
             return Ok(base);
@@ -117,6 +164,7 @@ impl VirtualMemory {
                 size,
                 page_size,
                 protect: 0,
+                fiber_top: None,
             },
         );
         Ok(base)
@@ -258,6 +306,29 @@ impl VirtualMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fiber_stacks_are_reclaimed_without_releasing_thread_stacks() {
+        let mut vm = VirtualMemory::default();
+        let mut memory = GuestMemory::new();
+        let thread = vm.allocate_stack(&mut memory, SIZE_64K).unwrap();
+        vm.delete_fiber_stack(&mut memory, thread + SIZE_64K);
+        assert!(memory.is_mapped(thread));
+        for size in [0, u32::MAX] {
+            assert_eq!(vm.create_fiber_stack(&mut memory, size), None);
+        }
+        let baseline = vm.reserved_bytes();
+        for size in [1, PAGE_SIZE + 1, SIZE_64K, SIZE_64K + 1] {
+            let top = vm.create_fiber_stack(&mut memory, size).unwrap();
+            let limit = top - size.next_multiple_of(PAGE_SIZE);
+            vm.delete_fiber_stack(&mut memory, top - 1);
+            assert!(memory.is_mapped(limit));
+            assert!(memory.is_mapped(top - 1));
+            vm.delete_fiber_stack(&mut memory, top);
+            assert!(!memory.is_mapped(limit));
+            assert_eq!(vm.reserved_bytes(), baseline);
+        }
+    }
 
     #[test]
     fn reservations_do_not_overlap() {

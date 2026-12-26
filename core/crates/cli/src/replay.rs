@@ -199,6 +199,12 @@ fn main() -> ExitCode {
                     None => renderer.draw(&mut replay.bus, &draw),
                 };
                 if let Err(reason) = result {
+                    if !dropped.contains_key(&reason) {
+                        eprintln!(
+                            "draw dropped: {reason}; the first: vs {:016x} ps {:016x} initiator {:08X}",
+                            draw.vertex_hash, draw.pixel_hash, draw.initiator
+                        );
+                    }
                     *dropped.entry(reason).or_default() += 1;
                 }
                 draw_time += began.elapsed();

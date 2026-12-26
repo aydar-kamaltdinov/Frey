@@ -910,8 +910,8 @@ fn split_bytes(translation: &translate::Translation) -> (usize, usize) {
     let split = translation.cold_start;
     let mut hot = split;
     let mut cold = translation.code.len() - split;
-    for &(from, to, kind) in &translation.branches {
-        if (from < split) != (to < split) && !matches!(kind, arm64::Branch::Always) {
+    for &(from, _, kind) in &translation.branches {
+        if !matches!(kind, arm64::Branch::Always) {
             if from < split {
                 hot += 1;
             } else {
@@ -944,32 +944,20 @@ fn place_split(translation: &mut translate::Translation, hot_base: u64, cold_bas
             .expect("branch between a block's parts out of range")
     };
     for &(at, target, kind) in &translation.branches {
-        if (at < split) == (target < split) {
-            continue;
-        }
         let (from, to) = (placed.address(at), placed.address(target));
-        match kind {
-            arm64::Branch::Always => {
-                let word = encode(kind, from, to);
-                if at < split {
-                    placed.hot[at] = word;
-                } else {
-                    placed.cold[at - split] = word;
-                }
-            }
-            _ => {
-                // Through a veneer at the end of the branch's own part
-                let (part, base) = if at < split {
-                    (&mut placed.hot, hot_base)
-                } else {
-                    (&mut placed.cold, cold_base)
-                };
-                let veneer = base + 4 * part.len() as u64;
-                part.push(encode(arm64::Branch::Always, veneer, to));
-                let local = if at < split { at } else { at - split };
-                part[local] = encode(kind, from, veneer);
-            }
-        }
+        let (part, base, local) = if at < split {
+            (&mut placed.hot, hot_base, at)
+        } else {
+            (&mut placed.cold, cold_base, at - split)
+        };
+        let destination = if matches!(kind, arm64::Branch::Always) {
+            to
+        } else {
+            let veneer = base + 4 * part.len() as u64;
+            part.push(encode(arm64::Branch::Always, veneer, to));
+            veneer
+        };
+        part[local] = encode(kind, from, destination);
     }
     for &(at, target) in &translation.far_jumps {
         let word = encode(arm64::Branch::Always, placed.address(at), target);

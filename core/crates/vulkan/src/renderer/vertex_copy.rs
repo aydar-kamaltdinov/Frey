@@ -323,19 +323,24 @@ impl VulkanRenderer {
             crate::frame_costs::now_nanos().saturating_sub(began),
             std::sync::atomic::Ordering::Relaxed,
         );
-        // SAFETY: the place lies inside the mapped cache buffer; no submission reads it
-        // (new places only)
-        let out = unsafe {
-            std::slice::from_raw_parts_mut(
-                self.vertex_cache_buffer
-                    .mapped
-                    .expect("mapped")
-                    .cast::<u32>()
-                    .add(offset as usize),
-                words as usize,
-            )
-        };
-        read_vertex_words(bus, address, out, endian);
+        if self
+            .shared_vertices(bus, address, endian, words, offset)
+            .is_none()
+        {
+            // SAFETY: the place lies inside the mapped cache buffer; no submission reads it
+            // (new places only)
+            let out = unsafe {
+                std::slice::from_raw_parts_mut(
+                    self.vertex_cache_buffer
+                        .mapped
+                        .expect("mapped")
+                        .cast::<u32>()
+                        .add(offset as usize),
+                    words as usize,
+                )
+            };
+            read_vertex_words(bus, address, out, endian);
+        }
         self.vertex_words_copied += u64::from(words);
         self.vertex_rewrites.entry(key).or_default().copied();
         self.vertex_words_window[miss.kind as usize][VertexRequest::Cached as usize] +=
@@ -398,6 +403,8 @@ impl VulkanRenderer {
         }
         self.vertex_words_copied += u64::from(copied);
         self.vertex_words_window[miss.kind as usize][reason as usize] += u64::from(copied);
+        // A transient range deliberately avoids page watches. A DMA pin would
+        // put protection back and force snapshots when the ring is rewritten.
         let (start, out) = self.reserve_vertex_words(copied)?;
         read_vertex_words(bus, source_address, out, endian);
         // The shader adds the element's word offset in the whole buffer.

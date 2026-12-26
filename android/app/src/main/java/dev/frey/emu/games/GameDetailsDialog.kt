@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.dp
 import dev.frey.emu.R
 import dev.frey.emu.BuildConfig
 import dev.frey.emu.library.Game
+import dev.frey.emu.library.GameData
 import dev.frey.emu.library.SaveTransfer
 import dev.frey.emu.settings.AppLanguage
 import dev.frey.emu.settings.GameLanguages
@@ -46,6 +47,7 @@ import dev.frey.emu.library.NameSource
 fun GameDetailsDialog(game: Game, onLaunch: () -> Unit, onDismiss: () -> Unit) {
     val context = LocalContext.current
     var message by remember { mutableStateOf<String?>(null) }
+    var confirmClear by remember(game) { mutableStateOf(false) }
     // A zip whose saves come from another profile: asked before importing
     var foreign by remember { mutableStateOf<Pair<Uri, SaveTransfer.Manifest>?>(null) }
     // The language chosen for the game, and the game's languages while the list is open
@@ -117,6 +119,11 @@ fun GameDetailsDialog(game: Game, onLaunch: () -> Unit, onDismiss: () -> Unit) {
                     TextButton(onClick = { importer.launch(arrayOf(ZIP_TYPE, "application/octet-stream")) }) {
                         Text(stringResource(R.string.detail_import))
                     }
+                    if (GameData.validTitle(game.titleId)) {
+                        TextButton(onClick = { confirmClear = true }) {
+                            Text(stringResource(R.string.detail_clear), color = MaterialTheme.colorScheme.error)
+                        }
+                    }
                 }
                 message?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
             }
@@ -124,6 +131,12 @@ fun GameDetailsDialog(game: Game, onLaunch: () -> Unit, onDismiss: () -> Unit) {
         confirmButton = { TextButton(onClick = onLaunch) { Text(stringResource(R.string.detail_launch)) } },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.close)) } },
     )
+    if (confirmClear) {
+        ClearGameDataDialog(game, onCancel = { confirmClear = false }) { result ->
+            confirmClear = false
+            message = context.getString(result)
+        }
+    }
     languages?.let { available ->
         LanguageDialog(
             available = available,

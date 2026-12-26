@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
@@ -26,6 +28,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
@@ -42,7 +45,8 @@ private const val SUPPORT_NAME = "boosty.to"
 /** Settings that take effect when a game starts. */
 @Composable
 fun SettingsDialog(settings: AppSettings, onLanguage: (AppLanguage) -> Unit, onDismiss: () -> Unit) {
-    var showFps by remember { mutableStateOf(settings.showFps) }
+    var displayMode by remember { mutableStateOf(settings.displayMode) }
+    var monitoring by remember { mutableStateOf(settings.monitoring) }
     var showReport by remember { mutableStateOf(settings.showReport) }
     val context = LocalContext.current
     var gpuDriver by remember { mutableStateOf(settings.vulkanDriver.orEmpty()) }
@@ -118,15 +122,14 @@ fun SettingsDialog(settings: AppSettings, onLanguage: (AppLanguage) -> Unit, onD
                     choice = tuDebug.ifEmpty { stringResource(R.string.pref_none) },
                     onClick = { editingTuDebug = true },
                 )
-                OptionRow(
-                    title = stringResource(R.string.pref_fps),
-                    summary = stringResource(R.string.pref_fps_hint),
-                    checked = showFps,
-                    onChange = {
-                        showFps = it
-                        settings.showFps = it
-                    },
-                )
+                DisplayModeRow(displayMode) {
+                    displayMode = it
+                    settings.displayMode = it
+                }
+                MonitoringRow(monitoring) {
+                    monitoring = it
+                    settings.monitoring = it
+                }
                 OptionRow(
                     title = stringResource(R.string.pref_debug),
                     summary = stringResource(R.string.pref_debug_hint),
@@ -156,6 +159,60 @@ fun SettingsDialog(settings: AppSettings, onLanguage: (AppLanguage) -> Unit, onD
                     )
                 }
                 AboutSection()
+            }
+        },
+    )
+}
+
+/** Localized choices shared by the library and the running game. */
+interface ModeOption {
+    val label: Int
+    val description: Int
+}
+
+@Composable
+internal fun MonitoringRow(mode: MonitoringMode, onSelect: (MonitoringMode) -> Unit) {
+    ModeRow(stringResource(R.string.monitoring), MonitoringMode.entries, mode, onSelect)
+}
+
+@Composable
+internal fun DisplayModeRow(mode: DisplayMode, onSelect: (DisplayMode) -> Unit) {
+    ModeRow(stringResource(R.string.pref_display_mode), DisplayMode.entries, mode, onSelect)
+}
+
+@Composable
+private fun <T : ModeOption> ModeRow(title: String, options: List<T>, mode: T, onSelect: (T) -> Unit) {
+    var choosing by remember { mutableStateOf(false) }
+    ChoiceRow(
+        title = title,
+        summary = stringResource(mode.description),
+        choice = stringResource(mode.label),
+        onClick = { choosing = true },
+    )
+    if (!choosing) return
+    AlertDialog(
+        onDismissRequest = { choosing = false },
+        title = { Text(title) },
+        confirmButton = { TextButton(onClick = { choosing = false }) { Text(stringResource(R.string.pref_cancel)) } },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()).selectableGroup()) {
+                for (option in options) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                            .selectable(selected = mode == option, role = Role.RadioButton) {
+                                onSelect(option)
+                                choosing = false
+                            }
+                            .padding(vertical = 8.dp),
+                    ) {
+                        RadioButton(selected = mode == option, onClick = null)
+                        Column(Modifier.padding(start = 12.dp)) {
+                            Text(stringResource(option.label), style = MaterialTheme.typography.bodyLarge)
+                            Text(stringResource(option.description), style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
             }
         },
     )

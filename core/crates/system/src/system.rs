@@ -262,33 +262,6 @@ fn stack_bytes(size: u32) -> u32 {
     size.max(1).next_multiple_of(crate::memory::map::SIZE_64K)
 }
 
-/// A thread's stack of `size` bytes from the title's virtual memory (64 KiB pages, from the
-/// top), committed: the console kernel keeps stacks out of the title's own allocations too, but
-/// our system data window is 16 MiB, never freed, and ran out when Alone in the Dark started
-/// its 35th thread (ExCreateThread stopped on a fault at 9FFDF310). Released when the thread
-/// exits (`System::exit_thread`).
-fn allocate_stack(
-    memory: &mut GuestMemory,
-    kernel: &mut Kernel,
-    size: u32,
-) -> Result<u32, frey_cpu::memory::MemoryFault> {
-    use crate::kernel::virtual_memory::PageSize;
-    let fault = |address| frey_cpu::memory::MemoryFault {
-        address,
-        write: true,
-    };
-    let base = kernel
-        .virtual_memory
-        .reserve(0, size, PageSize::Large, true)
-        .map_err(|_| fault(0))?;
-    kernel
-        .virtual_memory
-        .commit(memory, base, size)
-        .map_err(|_| fault(base))?;
-    kernel.virtual_memory.set_protect(base, PAGE_READWRITE);
-    Ok(base)
-}
-
 /// Exited threads' blocks waiting before one is taken again: a just-exited thread's object may
 /// still be looked at by a thread that has not closed its handle yet
 const SPARE_BLOCKS_KEPT: usize = 16;
@@ -310,9 +283,6 @@ fn take_spare_block(kernel: &mut Kernel) -> Option<(ThreadBlock, Option<usize>)>
     Some((spare, record))
 }
 
-/// PAGE_READWRITE (winnt.h): what a stack's pages allow
-const PAGE_READWRITE: u32 = 0x04;
-
 /// Creates a guest thread object (KTHREAD with its header, stack, PCR) ready to run `pc`.
 pub fn create_thread(
     memory: &mut GuestMemory,
@@ -331,7 +301,7 @@ pub fn create_thread(
         stack_size
     });
     let layout = kernel.tls.layout;
-    let stack_limit = allocate_stack(memory, kernel, stack_size)?;
+    let stack_limit = kernel.virtual_memory.allocate_stack(memory, stack_size)?;
     let (spare, record) = match take_spare_block(kernel) {
         Some((block, record)) => (Some(block), record),
         None => (None, None),
@@ -466,8 +436,8 @@ impl System {
     }
 
     /// Loads an executable a title started in its place (`take_launch`), its launch data set
-    pub fn load_launch(launch: Launch) -> Result<Self, LoadError> {
-        let mut system = Self::load(&launch.xex, launch.disc)?;
+    pub fn load_launch(launch: Launch, memory: GuestMemory) -> Result<Self, LoadError> {
+        let mut system = Self::load_into(&launch.xex, launch.disc, memory)?;
         system.kernel.launch_data = launch.launch_data;
         system.kernel.files.content.adopt(launch.packages);
         Ok(system)
@@ -477,7 +447,15 @@ impl System {
         xex: &Xex,
         disc: Option<std::sync::Arc<dyn frey_formats::volume::Volume>>,
     ) -> Result<Self, LoadError> {
-        let mut memory = GuestMemory::new();
+        Self::load_into(xex, disc, GuestMemory::new())
+    }
+
+    /// Load into fresh memory selected by the host before any guest threads start.
+    pub fn load_into(
+        xex: &Xex,
+        disc: Option<std::sync::Arc<dyn frey_formats::volume::Volume>>,
+        mut memory: GuestMemory,
+    ) -> Result<Self, LoadError> {
         crate::kernel::video::initialize_display_registers(&mut memory.gpu_registers);
         let mut data = SystemData::default();
 
@@ -1059,6 +1037,7 @@ impl System {
         self.wake_pending = true;
         let block = self.kernel.scheduler.threads[index].block;
         self.kernel.scheduler.threads[index].cancel_tick_wait();
+        self.kernel.scheduler.ports.release(block.kthread);
         self.kernel.scheduler.threads[index].status = ThreadStatus::Exited(code);
         // Its stack goes back to the title's virtual memory: nothing runs on it any more (the
         // thread object stays for its handles)
@@ -1519,7 +1498,9 @@ impl System {
                         .unwrap_or_else(|p| p.into_inner())
                         .extend(wait.objects.iter().copied());
                 }
-                let thread = &mut self.kernel.scheduler.threads[index];
+                let scheduler = &mut self.kernel.scheduler;
+                let thread = &mut scheduler.threads[index];
+                self.wake_pending |= scheduler.ports.release(thread.block.kthread);
                 thread.status = ThreadStatus::Waiting(wait);
                 thread.waiting_since = Some(since);
                 if let Some(stats) = &mut thread.wait_stats {

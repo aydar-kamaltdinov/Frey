@@ -64,7 +64,7 @@ impl Builder {
         slots: &[Slot],
         control: &ControlConstants,
     ) -> Result<(), String> {
-        let condition = Condition::exec(clause, control);
+        let condition = Condition::exec(clause, control, self.usage.flags);
         // Only a runtime guard needs to know whether to keep the pixel quad together.
         let guarded = matches!(condition, Condition::Predicate(_)) || reach == Reach::Partial;
         let samples = guarded && clause_samples(self.stage, clause, slots);
@@ -73,6 +73,11 @@ impl Builder {
             match condition {
                 Condition::Never => {}
                 Condition::Always => run(builder)?,
+                // Every lane goes the same way, so a quad's derivatives hold inside
+                Condition::Flag(index, wanted) => {
+                    let flag = builder.flag_condition(index, wanted);
+                    builder.branch_merging(flag, run)?;
+                }
                 Condition::Predicate(wanted)
                     if builder.stage == Stage::Vertex && builder.trace.is_none() =>
                 {

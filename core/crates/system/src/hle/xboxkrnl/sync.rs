@@ -22,7 +22,7 @@ const MAXIMUM_WAIT_OBJECTS: u32 = 64;
 
 /// Starts a wait with an NT timeout (PLARGE_INTEGER, 0 for none): completes at once when
 /// possible, else parks the thread.
-fn wait(
+pub(super) fn wait(
     call: &mut Call,
     objects: Vec<u32>,
     kind: WaitKind,
@@ -53,8 +53,11 @@ pub(crate) fn wait_until(
             wait.objects
         )));
     }
-    let contended = call.kernel.scheduler.contended.clone();
-    match scheduler::evaluate_marking(call.memory, &wait, thread, now, &contended)? {
+    match call
+        .kernel
+        .scheduler
+        .evaluate_marking(call.memory, &wait, thread, now)?
+    {
         Some(result) => Ok(Outcome::Return(result as u64)),
         None => Ok(Outcome::Wait(wait)),
     }
@@ -464,6 +467,7 @@ pub fn nt_close(call: &mut Call) -> Result<Outcome, Failure> {
         return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
     }
     if let Some(object) = object.filter(|&o| !call.kernel.handles.has_object(o)) {
+        call.kernel.scheduler.ports.close(object);
         call.kernel.files.open.remove(&object);
         call.kernel.thread_objects.last_handle_closed(object);
     }

@@ -5,7 +5,7 @@
 //! A jump can skip a whole clause. Its own condition only guards the instructions:
 //! even a disabled conditional EXEC_END still ends the shader for lanes that reach it.
 
-use super::{Cf, CfOpcode, ControlConstants};
+use super::{Cf, CfOpcode, ControlConstants, RuntimeFlags};
 
 /// The `skip` value(s) translation can prove at a point of the code: its stores are constants,
 /// so it is exactly one value until a jump is taken in some lanes only (a predicated jump or
@@ -58,14 +58,23 @@ pub(super) enum Condition {
     Always,
     Never,
     Predicate(bool),
+    /// A bool constant tested while the shader runs (`RuntimeFlags`), the same for all lanes
+    Flag(u32, bool),
 }
 
 impl Condition {
-    pub(super) fn exec(clause: Cf, control: &ControlConstants) -> Self {
+    pub(super) fn exec(
+        clause: Cf,
+        control: &ControlConstants,
+        flags: RuntimeFlags,
+    ) -> Self {
         match clause.opcode() {
             CfOpcode::Exec | CfOpcode::ExecEnd => Self::Always,
             CfOpcode::CondPredExec | CfOpcode::CondPredExecEnd => {
                 Self::Predicate(clause.condition())
+            }
+            _ if flags.has(clause.bool_address()) => {
+                Self::Flag(clause.bool_address(), clause.condition())
             }
             // COND_EXEC_PRED_CLEAN also tests a boolean constant.
             _ => Self::from_constant(clause, control),

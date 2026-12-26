@@ -24,6 +24,37 @@ fn rectangle(x: u32, y: u32, width: u32, height: u32) -> vk::Rect2D {
 }
 
 #[test]
+fn full_clear_replaces_only_earlier_rectangles_of_the_same_attachment() {
+    let area = rectangle(0, 0, WIDTH, HEIGHT);
+    let half = rectangle(0, 0, WIDTH / 2, HEIGHT);
+    let below = rectangle(0, HEIGHT, WIDTH, HEIGHT);
+    let depth = vk::ImageAspectFlags::DEPTH;
+    let color = vk::ImageAspectFlags::COLOR;
+    let mut pending = vec![
+        (half, color),
+        (half, depth),
+        (area, DEPTH_STENCIL),
+        (area, depth),
+        (below, depth),
+    ];
+    let mut rectangles = Vec::new();
+    let mut take = |mask| {
+        attachment_clear::take_load_clear(&mut pending, area, &mut rectangles, |&(rect, aspect)| {
+            aspect
+                .intersects(mask)
+                .then(|| (rect, vk::ClearAttachment::default().aspect_mask(aspect)))
+        })
+    };
+    assert!(take(color).is_none());
+    assert!(take(DEPTH_STENCIL).is_some());
+    assert_eq!(pending, [(below, depth)]);
+    assert_eq!(rectangles.len(), 2);
+    assert_eq!(rectangles[0].0.aspect_mask, color);
+    assert_eq!(rectangles[1].0.aspect_mask, depth);
+    assert_eq!(rectangles[1].1.rect, area);
+}
+
+#[test]
 #[ignore = "requires an available headless Vulkan device"]
 fn rendering_loads_prior_color_depth_and_stencil_after_an_instance_ends() {
     for across_submission in [false, true] {
@@ -494,4 +525,162 @@ fn a_draw_after_a_clear_inside_the_pass_still_reads_its_buffers() {
             assert_eq!(&pixels[at..at + 4], &[255, 0, 0, 255], "pixel ({x}, {y})");
         }
     }
+}
+
+/// RB_COLOR_INFO format 1 encodes what draws and blending write, not what clears do (their
+/// value is the word in EDRAM); format 0 on the same image goes on in another pass, unencoded
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn the_gamma_target_format_encodes_draws_and_blends_linear_colours() {
+    const GAMMA_FORMAT: u32 = COLOR_8_8_8_8_GAMMA << 16;
+    const BLEND_ONE_ONE: u32 = 0x0101_0101;
+    /// sRGB of 0.25 and 0.5
+    const ENCODED_QUARTER: u8 = 137;
+    const ENCODED_HALF: u8 = 188;
+    const CLEARED: u8 = 0x40;
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    let mut bus = rectangle_bus(WIDTH, HEIGHT);
+    let quarter = WIDTH / 4;
+    let raw_info = bus.registers.get(reg::COLOR_INFO_REGISTERS[0]);
+    // Blending on (BLEND_DISABLE clear), the alpha test off
+    bus.registers.set(reg::RB_COLORCONTROL, 0);
+    bus.registers.set(
+        reg::RB_COLOR_CLEAR,
+        u32::from_le_bytes([CLEARED, CLEARED, CLEARED, 0xFF]),
+    );
+    let target = renderer.color_target(&mut bus).unwrap();
+    renderer
+        .clear_rect(
+            &mut bus,
+            target,
+            rectangle(0, 0, WIDTH, HEIGHT),
+            true,
+            false,
+        )
+        .unwrap();
+    let program = constant_color_program();
+    let draw = rectangle_draw(&program);
+    constant_color(&mut bus, [0.25, 0.25, 0.25, 0.25]);
+    // Column by column: gamma, gamma twice added up, unencoded; the last one stays cleared
+    let columns = [(0, GAMMA_FORMAT, 1), (1, GAMMA_FORMAT, 2), (2, 0, 1)];
+    for (column, format, times) in columns {
+        bus.registers
+            .set(reg::COLOR_INFO_REGISTERS[0], raw_info | format);
+        bus.registers
+            .set(reg::PA_SC_WINDOW_SCISSOR_TL, column * quarter);
+        bus.registers.set(
+            reg::PA_SC_WINDOW_SCISSOR_BR,
+            (column + 1) * quarter | (HEIGHT << 16),
+        );
+        for time in 0..times {
+            let blend = if time == 0 {
+                0x0001_0001
+            } else {
+                BLEND_ONE_ONE
+            };
+            bus.registers.set(reg::BLEND_REGISTERS[0], blend);
+            renderer.draw(&mut bus, &draw).unwrap();
+        }
+    }
+    assert_eq!(renderer.passes_begun[0], 2, "one pass a target format");
+    renderer.finish().unwrap();
+    let image = &renderer.targets[&target];
+    let bytes = renderer
+        .context
+        .read_image(&image.image, image.layout)
+        .unwrap();
+    let expected = [
+        [ENCODED_QUARTER, ENCODED_QUARTER, ENCODED_QUARTER, 64],
+        [ENCODED_HALF, ENCODED_HALF, ENCODED_HALF, 128],
+        [64, 64, 64, 64],
+        [CLEARED, CLEARED, CLEARED, 0xFF],
+    ];
+    for (column, expected) in expected.iter().enumerate() {
+        let at = column * quarter as usize * 4;
+        for (channel, value) in expected.iter().enumerate() {
+            let read = bytes[at + channel];
+            assert!(
+                read.abs_diff(*value) <= 1,
+                "column {column} channel {channel}: {read}, expected {value}"
+            );
+        }
+    }
+}
+
+/// EDRAM words in another colour format are brought over only where the draw may leave them:
+/// not under a rectangle that writes every channel, but under one that blends, writes some of
+/// the channels, or covers a part of the tiles
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn a_rectangle_written_whole_loads_nothing_from_another_format() {
+    const OTHER_FORMAT: u32 = 3 << 16;
+    const ONE_TILE: u32 = 80;
+    const ROWS: u32 = 16;
+    const COPY: u32 = 0x0001_0001;
+    const BLEND_ONE_ONE: u32 = 0x0101_0101;
+    const RED: u32 = 0b0001;
+    const ALL: u32 = 0b1111;
+    let program = constant_color_program();
+    let draw = rectangle_draw(&program);
+    for (blend, mask, width, loads) in [
+        (COPY, ALL, 2 * ONE_TILE, 0),
+        (BLEND_ONE_ONE, ALL, 2 * ONE_TILE, 1),
+        (COPY, RED, 2 * ONE_TILE, 1),
+        (COPY, ALL, ONE_TILE + ONE_TILE / 2, 1),
+    ] {
+        let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+        let mut bus = rectangle_bus(2 * ONE_TILE, ROWS);
+        constant_color(&mut bus, [1.0; 4]);
+        let info = bus.registers.get(reg::RB_COLOR_INFO);
+        bus.registers.set(reg::RB_COLOR_INFO, info | OTHER_FORMAT);
+        renderer.draw(&mut bus, &draw).unwrap();
+        bus.registers.set(reg::RB_COLOR_INFO, info);
+        bus.registers.set(reg::RB_COLORCONTROL, 0);
+        bus.registers.set(reg::BLEND_REGISTERS[0], blend);
+        bus.registers.set(reg::RB_COLOR_MASK, mask);
+        bus.registers
+            .set(reg::PA_SC_WINDOW_SCISSOR_BR, width | (ROWS << 16));
+        let before = renderer.passes_begun[1];
+        renderer.draw(&mut bus, &draw).unwrap();
+        assert_eq!(
+            renderer.passes_begun[1] - before,
+            loads,
+            "blend {blend:08X} mask {mask:X} width {width}"
+        );
+        renderer.finish().unwrap();
+    }
+}
+
+/// A partial gamma pass must preserve the stored bytes outside the scissor.
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn gamma_pass_preserves_every_unwritten_byte() {
+    let mut renderer = VulkanRenderer::new().unwrap();
+    let mut bus = rectangle_bus(WIDTH, HEIGHT);
+    let key = renderer.color_target(&mut bus).unwrap();
+    for byte in 0..=255u32 {
+        bus.registers.set(reg::RB_COLOR_CLEAR, byte * 0x01010101);
+        let pixel = rectangle(byte % WIDTH, byte / WIDTH, 1, 1);
+        renderer
+            .clear_rect(&mut bus, key, pixel, true, false)
+            .unwrap();
+    }
+    bus.registers
+        .set(reg::RB_COLOR_INFO, COLOR_8_8_8_8_GAMMA << 16);
+    bus.registers.set(reg::PA_SC_WINDOW_SCISSOR_TL, 8 << 16);
+    constant_color(&mut bus, [1.0; 4]);
+    let program = constant_color_program();
+    for _ in 0..2 {
+        renderer.draw(&mut bus, &rectangle_draw(&program)).unwrap();
+        renderer.finish().unwrap();
+    }
+    let target = &renderer.targets[&key];
+    let pixels = renderer
+        .context
+        .read_image(&target.image, target.layout)
+        .unwrap();
+    for byte in 0..=255usize {
+        assert_eq!(&pixels[byte * 4..][..4], &[byte as u8; 4]);
+    }
+    assert_eq!(&pixels[256 * 4..][..4], &[255; 4]);
 }

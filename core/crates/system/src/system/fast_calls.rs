@@ -27,6 +27,7 @@ use std::sync::atomic::Ordering;
 use frey_cpu::memory::{Memory, MemoryFault};
 use frey_cpu::state::ThreadState;
 
+use super::spin_trace::Action;
 use super::System;
 use crate::address_map::AddressMap;
 use crate::hle::xboxkrnl::strings::{self, Conversion};
@@ -363,12 +364,12 @@ fn run_with_kthread(
             take_spin_lock(state, memory, argument(0) as u32)? as u64
         }
         FastCall::ReleaseSpinLockFromRaisedIrql => {
-            release_spin_lock(memory, argument(0) as u32)?;
+            release_spin_lock(state, memory, argument(0) as u32)?;
             0
         }
         FastCall::ReleaseSpinLock => {
             let irql = argument(1);
-            release_spin_lock(memory, argument(0) as u32)?;
+            release_spin_lock(state, memory, argument(0) as u32)?;
             swap_irql(state, memory, irql)?;
             0
         }
@@ -636,28 +637,31 @@ pub fn take_spin_lock(
     lock: u32,
 ) -> Result<bool, MemoryFault> {
     let thread = current_thread(None, state, memory)?;
+    let lr = state.lr as u32;
     if memory.compare_exchange(lock, 4, 0, thread as u64)? {
-        super::spin_trace::note(lock, thread, || {
-            format!("took it (lr {:08X})", state.lr as u32)
-        });
+        super::spin_trace::event(memory, lock, thread, Action::Took, lr);
         return Ok(true);
     }
     let owner = memory.read_u32(lock)?;
     if owner != thread {
-        super::spin_trace::failed(lock, thread);
+        super::spin_trace::failed(lock);
         CONTENDED.with(|last| last.set((lock, owner, thread)));
         FAILED_OWNER.with(|failed| failed.set(owner));
+        return Ok(false);
     }
-    Ok(owner == thread)
+    super::spin_trace::event(memory, lock, thread, Action::TookAgain, lr);
+    Ok(true)
 }
 
 /// Releases spin lock `lock`: the guarded stores before are seen first
-pub fn release_spin_lock(memory: &mut GuestMemory, lock: u32) -> Result<(), MemoryFault> {
+pub fn release_spin_lock(
+    state: &ThreadState,
+    memory: &mut GuestMemory,
+    lock: u32,
+) -> Result<(), MemoryFault> {
     if super::spin_trace::target() == Some(lock) {
-        let owner = memory.read_u32(lock)?;
-        super::spin_trace::note(lock, owner, || {
-            "released it (the owner before the release)".into()
-        });
+        let thread = current_thread(None, state, memory)?;
+        super::spin_trace::event(memory, lock, thread, Action::Releases, state.lr as u32);
     }
     std::sync::atomic::fence(Ordering::Release);
     memory.write_u32(lock, 0)

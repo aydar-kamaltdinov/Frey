@@ -15,11 +15,12 @@ use frey_gpu::edram::{Rect, SampleSize, Samples, Surface};
 
 use super::attachment_clear::{PendingClear, PendingDepthClear};
 use super::{
-    attachment_sync, DepthKey, PassEnd, TargetKey, VulkanRenderer, DEPTH_FLOAT, DEPTH_LAYOUT,
-    MAX_TARGETS,
+    attachment_sync, primitive, DepthKey, DrawRasterPlan, DrawSetup, PassEnd, TargetKey,
+    VulkanRenderer, DEPTH_FLOAT, DEPTH_LAYOUT, MAX_TARGETS,
 };
 use crate::edram_transfer::{fill_colour_value, fill_depth_value, Reading, Source, COLOUR_FORMATS};
 use crate::geometry_state::reg;
+use crate::shader::ALPHA_FUNCTION_ALWAYS;
 use crate::slot_descriptors::ImageBindings;
 use crate::xenos_formats::{
     stencil_states, DEPTH_ENABLE, DEPTH_WRITE, STENCIL_BACKFACE, STENCIL_ENABLE,
@@ -42,6 +43,12 @@ const FORMAT_2_10_10_10_FLOAT: u32 = 3;
 const COLOR_MASK_BITS: u32 = 4;
 const COLOR_MASK_CHANNELS: u32 = 0xF;
 
+/// The red channel's bit of a target's write mask
+const COLOR_MASK_RED: u32 = 1;
+
+/// Bits of `PassClaim::written` an attachment
+const WRITTEN_BITS: u32 = 2;
+
 /// reg::RB_STENCILREFMASK STENCILWRITEMASK (bits 16-23)
 const STENCIL_WRITE_MASK_SHIFT: u32 = 16;
 const STENCIL_WRITE_MASK: u32 = 0xFF;
@@ -53,7 +60,8 @@ const DEPTH_FORMAT_SHIFT: u32 = 16;
 /// What a draw needs of EDRAM, or what the open pass has claimed for its draws
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct PassClaim {
-    /// Bound colour targets written, a bit each by attachment
+    /// Planes of the words of bound colour targets written, `WRITTEN_BITS` bits
+    /// (`Planes::bits`) each by attachment
     pub(super) written: u32,
     /// Planes of the depth buffer used, and those of them written
     pub(super) depth: Planes,
@@ -220,6 +228,30 @@ pub(super) fn overwritten_planes(control: u32, front_mask: u32, back_mask: u32) 
     planes
 }
 
+/// The planes of a colour target's words a draw through write mask `channels` changes. An
+/// 8:8:8:8 word keeps red in bits 7-0, where a depth buffer has its stencil: titles write
+/// stencil through red alone, and the depth of those words must stay exactly what it was (it
+/// is kept finer than 24 bits, and would come back rounded from a trip through the word)
+fn written_planes(format: u32, channels: u32) -> Planes {
+    if channels == 0 {
+        return Planes::NONE;
+    }
+    if ColorFormat::bits_field(format) != FORMAT_8_8_8_8 {
+        return Planes::WORD;
+    }
+    let low = if channels & COLOR_MASK_RED != 0 {
+        Planes::LOW8
+    } else {
+        Planes::NONE
+    };
+    let high = if channels & !COLOR_MASK_RED != 0 {
+        Planes::HIGH24
+    } else {
+        Planes::NONE
+    };
+    low.with(high)
+}
+
 fn guest_samples(msaa: u32) -> Samples {
     Samples::from_field(msaa).unwrap_or(Samples::One)
 }
@@ -250,6 +282,34 @@ fn rows_within_edram(surface: &Surface, rows: u32) -> u32 {
     let tile_rows = (frey_gpu::edram::TILES - surface.base % frey_gpu::edram::TILES)
         / surface.tiles_across().max(1);
     rows.min(tile_rows * surface.rows_per_tile())
+}
+
+/// PA_CL_CLIP_CNTL: the six user clip planes' enables
+const USER_CLIP_PLANES: u32 = 0x3F;
+
+/// Colour attachments (a bit each) a draw writes whole within `rects`, in their images' pixels
+pub(super) struct ColourOverwrite {
+    attachments: u32,
+    rects: Vec<Rect>,
+}
+
+impl ColourOverwrite {
+    /// The tiles of `attachment`'s `surface` written at every sample
+    fn whole_tiles(&self, attachment: usize, surface: &Surface) -> Vec<u32> {
+        if self.attachments & (1 << attachment) == 0 {
+            return Vec::new();
+        }
+        self.rects
+            .iter()
+            .flat_map(|rect| {
+                let bottom = rows_within_edram(surface, rect.y.saturating_add(rect.height));
+                surface.whole_tiles(Rect {
+                    height: bottom.saturating_sub(rect.y),
+                    ..*rect
+                })
+            })
+            .collect()
+    }
 }
 
 /// `rect` of `to`, loaded from the image of `from`, with the rows past the end of EDRAM. A
@@ -297,20 +357,18 @@ fn rect_within_edram(surface: &Surface, rect: vk::Rect2D) -> Rect {
 
 /// Whether `to`, reading tiles `from` holds, sees what `from` put there. The tiles lie the
 /// same way in both (as many across, rows starting at the same tiles, samples of one size)
-/// and the bits mean the same: colour formats of the same bits, depth and depth, or depth and
-/// 8:8:8:8 colour (titles clear one through the other). Any other pair is one surface's
-/// place taken for another: on the console its bits would come out as scattered pieces, and
-/// no title draws from that
+/// and the surfaces are both colour (a word stays as it is when its format changes: Halo
+/// Reach lights debris into 2:10:10:10 float, then draws the rest of the scene over the same
+/// tiles as 8:8:8:8), both depth, or depth and 8:8:8:8 colour (titles clear one through the
+/// other). Any other pair is one surface's place taken for another: on the console its bits
+/// would come out as scattered pieces, and no title draws from that
 fn carries(to: &Reading, from: &Reading) -> bool {
     let (a, b) = (&to.surface, &from.surface);
     let across = a.tiles_across();
     let apart = a.base.abs_diff(b.base);
     let laid_alike = across == b.tiles_across() && a.size == b.size && apart % across.max(1) == 0;
     let bits_alike = match (a.depth, b.depth) {
-        (true, true) => true,
-        (false, false) => {
-            ColorFormat::bits_field(to.format) == ColorFormat::bits_field(from.format)
-        }
+        (true, true) | (false, false) => true,
         (false, true) => ColorFormat::bits_field(to.format) == FORMAT_8_8_8_8,
         (true, false) => ColorFormat::bits_field(from.format) == FORMAT_8_8_8_8,
     };
@@ -485,6 +543,66 @@ impl VulkanRenderer {
         (!rects.is_empty()).then_some((rects, planes))
     }
 
+    /// The colour attachments a rectangle list writes whole and where: every channel of every
+    /// pixel of the rectangles, whatever was there. What EDRAM held under them is not wanted
+    pub(super) fn colour_overwrite(
+        bus: &mut dyn GpuBus,
+        draw: &super::Draw,
+        setup: &DrawSetup<'_>,
+        plan: &DrawRasterPlan,
+    ) -> Option<ColourOverwrite> {
+        let control = &setup.control;
+        if draw.primitive() != primitive::RECTANGLE_LIST
+            || plan.empty_scissor
+            || control.alpha_to_coverage
+            || control.alpha_function != ALPHA_FUNCTION_ALWAYS
+        {
+            return None;
+        }
+        let state = &plan.pipeline.blend_state;
+        let attachments = (0..MAX_TARGETS as u32)
+            .filter(|&index| {
+                let mask = plan.color_mask >> (COLOR_MASK_BITS * index) & COLOR_MASK_CHANNELS;
+                mask == COLOR_MASK_CHANNELS
+                    && setup.shaders.pixel.colors & (1 << index) != 0
+                    && state.blend[index as usize] == 0
+            })
+            .fold(0, |attachments, index| attachments | 1 << index);
+        let r = bus.registers();
+        let tests = DEPTH_ENABLE | STENCIL_ENABLE;
+        if attachments == 0
+            || r.get(reg::RB_DEPTHCONTROL) & tests != 0
+            || r.get(reg::PA_CL_CLIP_CNTL) & USER_CLIP_PLANES != 0
+            || crate::shader_analysis::may_discard(draw.pixel_shader)
+        {
+            return None;
+        }
+        let scissor = plan.scissor;
+        let (left, top) = (
+            scissor.offset.x.max(0) as u32,
+            scissor.offset.y.max(0) as u32,
+        );
+        let (right, bottom) = (left + scissor.extent.width, top + scissor.extent.height);
+        let rects = crate::resolve_rect::rectangle_positions(bus, draw)
+            .ok()?
+            .iter()
+            .filter_map(|corners| {
+                let [l, t, r, b] = plan
+                    .projection
+                    .covered_pixels(corners, control.clip_disabled)?;
+                let (l, r) = (l.max(left), r.min(right));
+                let (t, b) = (t.max(top), b.min(bottom));
+                (r > l && b > t).then(|| Rect {
+                    x: l,
+                    y: t,
+                    width: r - l,
+                    height: b - t,
+                })
+            })
+            .collect::<Vec<_>>();
+        (!rects.is_empty()).then_some(ColourOverwrite { attachments, rects })
+    }
+
     /// A depth-only rectangle list that writes one word over whole tiles is a title's clear:
     /// its tiles are noted as filled, as a resolve's clear does, and the draw is left out.
     /// Whoever uses the tiles next clears its own image; another reading of them (Fable II
@@ -580,11 +698,12 @@ impl VulkanRenderer {
         bottom: u32,
     ) -> PassClaim {
         let mut written = 0;
-        for (attachment, _) in bound.iter().flatten().enumerate() {
-            let channels =
-                (color_mask >> (COLOR_MASK_BITS * attachment as u32)) & COLOR_MASK_CHANNELS;
-            if channels != 0 && exported & (1 << attachment) != 0 {
-                written |= 1 << attachment;
+        for (attachment, key) in bound.iter().flatten().enumerate() {
+            let attachment = attachment as u32;
+            let channels = (color_mask >> (COLOR_MASK_BITS * attachment)) & COLOR_MASK_CHANNELS;
+            if exported & (1 << attachment) != 0 {
+                let planes = written_planes(key.format, channels);
+                written |= planes.bits() << (WRITTEN_BITS * attachment);
             }
         }
         let r = bus.registers();
@@ -608,8 +727,8 @@ impl VulkanRenderer {
 
     /// Claims what a draw `need`s for the pass on `bound` and `depth_key`, with what the pass
     /// claimed before when it is still open (`same_pass`). `overwrite`: rectangles of the
-    /// depth image the draw writes whole in the planes given (not loaded). Loads end the open
-    /// pass; the images exist with the rows needed
+    /// depth image the draw writes whole in the planes given (not loaded); `colours`: the same
+    /// of the colour images. Loads end the open pass; the images exist with the rows needed
     #[allow(clippy::too_many_arguments)]
     pub(super) fn claim_pass(
         &mut self,
@@ -618,6 +737,7 @@ impl VulkanRenderer {
         depth_key: DepthKey,
         need: PassClaim,
         overwrite: Option<(Vec<Rect>, Planes)>,
+        colours: Option<ColourOverwrite>,
         same_pass: bool,
     ) -> Result<(), String> {
         let claim = match self.pass_claim {
@@ -628,7 +748,8 @@ impl VulkanRenderer {
         let mut loads = Vec::new();
         let mut lost = 0;
         for (attachment, key) in bound.iter().flatten().enumerate() {
-            if claim.written & (1 << attachment) == 0 {
+            let planes = Planes::from_bits(claim.written >> (WRITTEN_BITS * attachment as u32));
+            if planes.is_empty() {
                 continue;
             }
             if key.samples > 1 {
@@ -646,11 +767,14 @@ impl VulkanRenderer {
             }
             let surface = colour_surface(*key, self.colour_format(*key));
             let span = surface.span(rows_within_edram(&surface, claim.rows));
-            let access = Access::word(true);
+            let access = Access::word_changing(planes);
             spans[attachment] = Some((Holder::Colour(*key), span, access));
+            let whole = colours.as_ref().map_or(Vec::new(), |colours| {
+                colours.whole_tiles(attachment, &surface)
+            });
             let claimed =
                 self.edram
-                    .claim_span(Holder::Colour(*key), span, access, &[], Planes::NONE);
+                    .claim_span(Holder::Colour(*key), span, access, &whole, Planes::WORD);
             lost += claimed.lost.len();
             loads.extend(claimed.loads);
         }
@@ -1294,9 +1418,9 @@ mod tests {
         // Another width: the tiles lie in other rows
         assert!(!carries(&colour(0, 1280, 0, 3), &colour(0, 560, 0, 3)));
         assert!(!carries(&depth(0, 1040, 0), &depth(0, 1280, 0)));
-        // Other bits at the same place
-        assert!(!carries(&colour(0, 560, 0, 0), &colour(0, 560, 0, 3)));
-        assert!(!carries(&colour(0, 320, 0, 14), &colour(0, 320, 0, 3)));
+        // Another colour format at the same place: the same words
+        assert!(carries(&colour(0, 560, 0, 0), &colour(0, 560, 0, 3)));
+        assert!(carries(&colour(0, 320, 0, 14), &colour(0, 320, 0, 3)));
         // 64-bit samples against 32-bit ones
         assert!(!carries(&colour(0, 640, 0, 7), &colour(0, 1280, 0, 0)));
         // The same bits under two names
@@ -1308,15 +1432,25 @@ mod tests {
     }
 
     #[test]
+    fn red_of_8888_is_the_stencil_plane() {
+        assert_eq!(written_planes(0, 0b0001), Planes::LOW8);
+        assert_eq!(written_planes(1, 0b1110), Planes::HIGH24);
+        assert_eq!(written_planes(0, 0b1111), Planes::WORD);
+        assert_eq!(written_planes(0, 0), Planes::NONE);
+        // Other formats keep their channels across the byte boundary
+        assert_eq!(written_planes(3, 0b0001), Planes::WORD);
+    }
+
+    #[test]
     fn a_pass_claim_covers_what_it_holds() {
         let pass = PassClaim {
-            written: 0b01,
+            written: Planes::LOW8.bits(),
             depth: Planes::WORD,
             depth_written: Planes::HIGH24,
             rows: 720,
         };
         let need = PassClaim {
-            written: 0b01,
+            written: Planes::LOW8.bits(),
             depth: Planes::HIGH24,
             depth_written: Planes::NONE,
             rows: 576,
@@ -1324,7 +1458,7 @@ mod tests {
         assert!(pass.covers(&need));
         assert!(!pass.covers(&PassClaim { rows: 721, ..need }));
         assert!(!pass.covers(&PassClaim {
-            written: 0b11,
+            written: Planes::WORD.bits(),
             ..need
         }));
         assert!(!pass.covers(&PassClaim {

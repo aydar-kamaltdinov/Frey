@@ -1,8 +1,8 @@
 // Copyright (C) 2026 Aydar Kamaltdinov
 // SPDX-License-Identifier: GPL-3.0-only
 
-use super::*;
-use crate::guest_data::half_to_f32;
+use crate::geometry::expand_rectangles;
+use crate::guest_data::{float_to_half, half_to_f32};
 
 fn assert_full_rectangle(indices: &[u32], points: &[[f64; 2]], expected_area: f64) {
     assert_eq!(indices.len(), 6);
@@ -60,7 +60,7 @@ fn signed_short4_rectangles_complete_components_and_uv_for_every_corner_order() 
                 vertex(extent, extent, 1.0, 1.0),
             ]
             .concat()];
-            let indices = VulkanRenderer::expand_rectangles(
+            let indices = expand_rectangles(
                 &order,
                 &mut data,
                 &[5],
@@ -104,7 +104,7 @@ fn unsigned_short4_rectangles_keep_values_above_the_signed_range() {
     ]
     .concat()];
     let indices =
-        VulkanRenderer::expand_rectangles(&[0, 1, 2], &mut data, &[4], Some((0, 0)), 26, false)
+        expand_rectangles(&[0, 1, 2], &mut data, &[4], Some((0, 0)), 26, false)
             .unwrap();
     assert_eq!(&data[0][12..], &vertex(100, 60000, 0.0, 1.0));
     let points: Vec<_> = data[0]
@@ -125,7 +125,7 @@ fn float2_rectangles_keep_float_positions_and_uv() {
     ]
     .concat()];
     let indices =
-        VulkanRenderer::expand_rectangles(&[0, 1, 2], &mut data, &[4], Some((0, 0)), 37, false)
+        expand_rectangles(&[0, 1, 2], &mut data, &[4], Some((0, 0)), 37, false)
             .unwrap();
     assert_eq!(&data[0][12..], &vertex(-100.0, 50.0, 0.0, 1.0));
     let points: Vec<_> = data[0]
@@ -156,7 +156,7 @@ fn half2_rectangles_complete_half_components_and_float_uv() {
     ]
     .concat()];
     let indices =
-        VulkanRenderer::expand_rectangles(&[0, 1, 2], &mut data, &[3], Some((0, 0)), 31, false)
+        expand_rectangles(&[0, 1, 2], &mut data, &[3], Some((0, 0)), 31, false)
             .unwrap();
     assert_eq!(&data[0][9..], &vertex(-2.0, 4.0, 0.0, 1.0));
     let points: Vec<_> = data[0]

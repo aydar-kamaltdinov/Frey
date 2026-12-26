@@ -50,6 +50,7 @@ pub fn block_bytes(format: u32) -> Option<u32> {
         FORMAT_DXT5A => Some(8),
         FORMAT_DXN => Some(16),
         FORMAT_DXT3A => Some(8),
+        FORMAT_CTX1 => Some(8),
         _ => None,
     }
 }
@@ -67,6 +68,24 @@ pub const FORMAT_DXT3A: u32 = 58;
 
 /// Two channels: two DXT5 alpha blocks, X then Y (16 bytes; Fable II's normal maps)
 pub const FORMAT_DXN: u32 = 49;
+
+/// Two channels in 8 bytes: a DXT1 block whose endpoints are 8:8 pairs instead of 5:6:5
+/// colours, always with four levels (Halo: Reach's normal maps). X is the high byte: a normal
+/// map's slopes come from one height field, so dX/dv = dY/du, and of 17 maps where that tells
+/// the channels apart 16 have it so
+pub const FORMAT_CTX1: u32 = 60;
+
+/// The 16 (X, Y) pairs of a CTX1 block
+fn pair_block(block: &[u8]) -> [[u8; 2]; 16] {
+    let level = |channel: usize, weight: u32| {
+        let (first, second) = (block[channel] as u32, block[channel + 2] as u32);
+        (((3 - weight) * first + weight * second) / 3) as u8
+    };
+    // Index 0 and 1 are the endpoints, 2 and 3 a third and two thirds of the way
+    let palette = [0, 3, 1, 2].map(|weight| [level(1, weight), level(0, weight)]);
+    let indices = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+    std::array::from_fn(|i| palette[((indices >> (2 * i)) & 3) as usize])
+}
 
 /// The 16 values of a DXT5 alpha block (8 bytes: two endpoints, 3-bit indices).
 fn alpha_block(block: &[u8]) -> [u8; 16] {
@@ -117,6 +136,11 @@ pub fn decode_block(format: u32, block: &[u8]) -> [[u8; 4]; 16] {
                 *texel = [x[i], y[i], 0, 255];
             }
         }
+        FORMAT_CTX1 => {
+            for (texel, [x, y]) in texels.iter_mut().zip(pair_block(block)) {
+                *texel = [x, y, 0, 255];
+            }
+        }
         FORMAT_DXT5A => {
             for (texel, value) in texels.iter_mut().zip(alpha_block(&block[..8])) {
                 *texel = [value; 4];
@@ -160,6 +184,18 @@ mod tests {
         // c0 < c1: index 3 is transparent black
         let block = [0x00, 0x00, 0xFF, 0xFF, 0b11_00_00_00, 0, 0, 0];
         assert_eq!(decode_block(FORMAT_DXT1, &block)[3], [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn ctx1_interpolates_pairs_in_four_levels_whatever_the_endpoints_order() {
+        // (X, Y): (0, 240) to (90, 30); indices 0,1,2,3 in the first row
+        let block = [240, 0, 30, 90, 0b11_10_01_00, 0, 0, 0];
+        let texels = decode_block(FORMAT_CTX1, &block);
+        assert_eq!(texels[0], [0, 240, 0, 255]);
+        assert_eq!(texels[1], [90, 30, 0, 255]);
+        assert_eq!(texels[2], [30, 170, 0, 255]);
+        assert_eq!(texels[3], [60, 100, 0, 255]);
+        assert_eq!(block_bytes(FORMAT_CTX1), Some(8));
     }
 
     #[test]

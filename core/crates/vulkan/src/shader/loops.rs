@@ -32,7 +32,10 @@ pub(super) fn loop_end(cfs: &[Cf], start: usize) -> Option<usize> {
 pub(super) struct LoopPlan {
     index: usize,
     pub(super) close: usize,
+    /// Iterations of this draw; the shader may serve others too (`runtime`)
     pub(super) count: u32,
+    /// The count is read from the constant block (`RuntimeLoops`)
+    runtime: bool,
     pub(super) instructions: u32,
     pub(super) structured: bool,
     jump_target: Option<i32>,
@@ -53,27 +56,31 @@ impl LoopPlan {
         skip: Option<SkipKnown>,
         emitted: u32,
         traced: bool,
+        runtime: RuntimeLoops,
     ) -> Result<Self, String> {
         let index = range.start;
         let close = loop_end(&cfs[..range.end], index).ok_or("LOOP_START without its LOOP_END")?;
         let count = control.loop_count(cfs[index].loop_id());
-        if count > MAX_UNROLLED_ITERATIONS {
-            return Err(format!("loop of {count} iterations"));
-        }
         if count == 0 || matches!(skip, Some(SkipKnown::Exactly(target)) if target > close as i32) {
             return Ok(Self {
                 index,
                 close,
                 count: 0,
+                runtime: false,
                 instructions: 0,
                 structured: false,
                 jump_target: None,
             });
         }
-        let size = unrolled_size(&mut cfs[index + 1..close].iter(), control);
-        let structured = (count >= SPIRV_LOOP_MIN_ITERATIONS
+        let size = unrolled_size(&mut cfs[index + 1..close].iter(), control, runtime);
+        let runtime = runtime.has(cfs[index].loop_id());
+        let structured = (runtime
+            || count >= SPIRV_LOOP_MIN_ITERATIONS
             || (count >= 2 && size >= SPIRV_LOOP_MIN_BODY))
             && loop_can_use_spirv(cfs, slots, index, close, traced);
+        if !structured && count > MAX_UNROLLED_ITERATIONS {
+            return Err(format!("loop of {count} iterations"));
+        }
         let copies = if structured { 1 } else { count };
         let instructions = size.saturating_mul(u64::from(copies));
         if instructions > u64::from(MAX_EMITTED_INSTRUCTIONS.saturating_sub(emitted)) {
@@ -85,6 +92,7 @@ impl LoopPlan {
             index,
             close,
             count,
+            runtime,
             instructions: instructions as u32,
             structured,
             jump_target: cfs[index + 1..close]
@@ -145,18 +153,29 @@ impl LoopPlan {
             result
         };
         if self.structured {
-            self.emit_structured(builder, flow.exit_on_skip, has_jumps, |b, counter| {
-                b.skip_known = flow.entry;
-                body(
-                    b,
-                    LoopAl::Dynamic {
-                        counter,
-                        start,
-                        step,
-                        count: self.count,
-                    },
-                )
-            })?;
+            let limit = if self.runtime {
+                builder.loop_count(shader.clauses[self.index].loop_id())
+            } else {
+                builder.m.int_constant(self.count as i32)
+            };
+            self.emit_structured(
+                builder,
+                limit,
+                flow.exit_on_skip,
+                has_jumps,
+                |b, counter| {
+                    b.skip_known = flow.entry;
+                    body(
+                        b,
+                        LoopAl::Dynamic {
+                            counter,
+                            start,
+                            step,
+                            count: self.count,
+                        },
+                    )
+                },
+            )?;
             builder.skip_known = flow.after;
         } else {
             for iteration in 0..self.count {
@@ -173,17 +192,17 @@ impl LoopPlan {
     fn emit_structured(
         &self,
         builder: &mut Builder,
+        limit: Id,
         exit_on_skip: bool,
         has_inner_jumps: bool,
         body: impl FnOnce(&mut Builder, Id) -> Result<(), String>,
     ) -> Result<(), String> {
-        let (count, close) = (self.count, self.close);
+        let close = self.close;
         builder.enter_loop();
         let counter = builder.m.id();
         builder.loop_counters.push(counter);
         let zero = builder.m.int_constant(0);
         let one = builder.m.int_constant(1);
-        let limit = builder.m.int_constant(count as i32);
         let (int, boolean) = (builder.int, builder.boolean);
         let (header, body_label, cont, merge) = (
             builder.m.id(),
@@ -234,18 +253,26 @@ impl LoopPlan {
     }
 }
 
-/// Count a balanced body once. A nested call consumes its own LOOP_END.
+/// Count a balanced body once, a loop inside as often as it is written out: once when its
+/// count is read at run time, so that the budget does not depend on it. A nested call consumes its own LOOP_END.
 /// Saturate before checking the budget, even for deeply nested guest loops.
-fn unrolled_size(body: &mut std::slice::Iter<'_, Cf>, control: &ControlConstants) -> u64 {
+fn unrolled_size(
+    body: &mut std::slice::Iter<'_, Cf>,
+    control: &ControlConstants,
+    runtime: RuntimeLoops,
+) -> u64 {
     let mut size = 0u64;
     while let Some(clause) = body.next() {
         let added = match clause.opcode() {
             CfOpcode::LoopEnd => break,
             CfOpcode::LoopStart => {
-                let count = control
-                    .loop_count(clause.loop_id())
-                    .min(MAX_UNROLLED_ITERATIONS);
-                u64::from(count).saturating_mul(unrolled_size(body, control))
+                let id = clause.loop_id();
+                let count = match control.loop_count(id) {
+                    0 => 0,
+                    _ if runtime.has(id) => 1,
+                    count => count,
+                };
+                u64::from(count).saturating_mul(unrolled_size(body, control, runtime))
             }
             opcode if opcode.is_exec() => u64::from(clause.exec_count()),
             _ => continue,
@@ -253,6 +280,22 @@ fn unrolled_size(body: &mut std::slice::Iter<'_, Cf>, control: &ControlConstants
         size = size.saturating_add(added);
     }
     size
+}
+
+/// Whether one translation can serve every nonzero count of the loop at `index`: its body
+/// can be a SPIR-V loop's and writes no r[n + aL] (the count bounds the registers written)
+pub(crate) fn loop_count_can_vary(cfs: &[Cf], slots: &[Slot], index: usize) -> bool {
+    let Some(close) = loop_end(cfs, index) else {
+        return false;
+    };
+    let relative_writes = cfs[index + 1..close]
+        .iter()
+        .filter(|cf| cf.opcode().is_exec())
+        .flat_map(|cf| cf.exec_instructions())
+        .filter(|&(_, is_fetch)| !is_fetch)
+        .filter_map(|(address, _)| slots.get(address))
+        .any(|&slot| Alu(slot).vector_dest_relative() || Alu(slot).scalar_dest_relative());
+    !relative_writes && loop_can_use_spirv(cfs, slots, index, close, false)
 }
 
 /// Whether `LOOP_START..LOOP_END` at `loop_index..=close` can be emitted as a structured

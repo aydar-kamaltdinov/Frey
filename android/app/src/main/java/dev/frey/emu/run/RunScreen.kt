@@ -56,6 +56,8 @@ import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
@@ -66,6 +68,12 @@ import dev.frey.emu.R
 import dev.frey.emu.core.ControllerState
 import dev.frey.emu.core.NativeCore
 import dev.frey.emu.settings.Profiles
+import dev.frey.emu.settings.DisplayMode
+import dev.frey.emu.settings.DisplayModeRow
+import dev.frey.emu.settings.MonitoringMode
+import dev.frey.emu.settings.MonitoringRow
+import dev.frey.emu.settings.SCANOUT_WIDTH
+import dev.frey.emu.settings.SCANOUT_HEIGHT
 import dev.frey.emu.settings.AppSettings
 import dev.frey.emu.LaunchOptions
 import dev.frey.emu.settings.Drivers
@@ -93,10 +101,6 @@ private const val TEMPERATURE_INTERVAL_MS = 2_000L
 
 /** Translucency of what lies over the game frame. */
 private const val OVERLAY_ALPHA = 0.6f
-
-/** The swapchain buffer size: the Xbox 360's 720p scanout, scaled to the screen by the compositor */
-private const val SCANOUT_WIDTH = 1280
-private const val SCANOUT_HEIGHT = 720
 
 /** The session's report, in the app's external files directory (reachable by `adb pull`). */
 private const val REPORT_FILE = "report.txt"
@@ -164,7 +168,8 @@ fun RunScreen(path: String, gameLanguage: Int, onBack: () -> Unit) {
     var fps by remember { mutableStateOf<Float?>(null) }
     var presented by remember { mutableStateOf(false) }
     val settings = remember { AppSettings(context.applicationContext) }
-    var showFps by remember { mutableStateOf(settings.showFps) }
+    var displayMode by remember { mutableStateOf(settings.displayMode) }
+    var monitoring by remember { mutableStateOf(settings.monitoring) }
     var showLog by remember { mutableStateOf(settings.showReport) }
     val showLogAtomic = remember { java.util.concurrent.atomic.AtomicBoolean(settings.showReport) }
     val controller = remember { ControllerState() }
@@ -295,11 +300,15 @@ fun RunScreen(path: String, gameLanguage: Int, onBack: () -> Unit) {
     BackHandler { showMenu = true }
     if (showMenu) {
         RunMenu(
-            fps = showFps,
-            onFps = {
-                showFps = it
-                // The same setting as in the library's settings: kept for the next games
-                settings.showFps = it
+            displayMode = displayMode,
+            onDisplayMode = {
+                displayMode = it
+                settings.displayMode = it
+            },
+            monitoring = monitoring,
+            onMonitoring = {
+                monitoring = it
+                settings.monitoring = it
             },
             touchControls = showTouchControls,
             onTouchControls = { showTouchControls = it },
@@ -370,9 +379,17 @@ fun RunScreen(path: String, gameLanguage: Int, onBack: () -> Unit) {
                     )
                 },
         ) {
-            // The compositor fills the entire window without cropping the guest frame.
+            // Center the surface independently of the controls. Crop can extend past the window.
             AndroidView(
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier.layout { measurable, constraints ->
+                    val width = constraints.maxWidth
+                    val height = constraints.maxHeight
+                    val frame = displayMode.frameSize(width, height)
+                    val view = measurable.measure(Constraints.fixed(frame.width, frame.height))
+                    layout(width, height) {
+                        view.place((width - frame.width) / 2, (height - frame.height) / 2)
+                    }
+                },
                 factory = { viewContext ->
                     SurfaceView(viewContext).apply {
                         // The console's 1280x720 output size: the display hardware scales the
@@ -421,8 +438,8 @@ fun RunScreen(path: String, gameLanguage: Int, onBack: () -> Unit) {
                     .padding(12.dp),
             )
         }
-        fps?.takeIf { showFps }?.let { value ->
-            PerformanceOverlay(value, Modifier.align(Alignment.TopStart).displayCutoutPadding())
+        if (monitoring != MonitoringMode.OFF) fps?.let { value ->
+            PerformanceOverlay(value, monitoring, Modifier.align(Alignment.TopStart).displayCutoutPadding())
         }
         // Small and translucent in the corner, so the frame stays unobstructed
         IconButton(
@@ -442,8 +459,10 @@ fun RunScreen(path: String, gameLanguage: Int, onBack: () -> Unit) {
 /** The game settings: opened by the back button and by the button in the corner. */
 @Composable
 private fun RunMenu(
-    fps: Boolean,
-    onFps: (Boolean) -> Unit,
+    displayMode: DisplayMode,
+    onDisplayMode: (DisplayMode) -> Unit,
+    monitoring: MonitoringMode,
+    onMonitoring: (MonitoringMode) -> Unit,
     touchControls: Boolean,
     onTouchControls: (Boolean) -> Unit,
     log: Boolean,
@@ -456,8 +475,9 @@ private fun RunMenu(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.run_settings)) },
         text = {
-            Column {
-                MenuSwitch(stringResource(R.string.run_fps), fps, onFps)
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                DisplayModeRow(displayMode, onDisplayMode)
+                MonitoringRow(monitoring, onMonitoring)
                 MenuSwitch(stringResource(R.string.run_controls), touchControls, onTouchControls)
                 MenuSwitch(stringResource(R.string.run_report), log, onLog)
                 // The scene as it is now, replayed on the Mac (frey-replay): for picture bugs
@@ -486,16 +506,23 @@ private fun MenuSwitch(title: String, checked: Boolean, onChange: (Boolean) -> U
 }
 
 @Composable
-private fun PerformanceOverlay(fps: Float, modifier: Modifier) {
-    val temperatures by produceState(Temperatures(null, null)) {
-        val sensors = withContext(Dispatchers.IO) { ThermalSensors() }
-        while (isActive) {
-            value = withContext(Dispatchers.IO) { sensors.read() }
-            delay(TEMPERATURE_INTERVAL_MS)
+private fun PerformanceOverlay(fps: Float, mode: MonitoringMode, modifier: Modifier) {
+    val counter = "FPS %.1f".format(fps)
+    val label = if (mode == MonitoringMode.ADVANCED) {
+        val context = LocalContext.current.applicationContext
+        val temperatures by produceState(Temperatures(null, null), context) {
+            val sensors = withContext(Dispatchers.IO) { ThermalSensors() }
+            while (isActive) {
+                value = withContext(Dispatchers.IO) { sensors.read(batteryTemperature(context)) }
+                delay(TEMPERATURE_INTERVAL_MS)
+            }
         }
+        "$counter  ${temperatures.label()}"
+    } else {
+        counter
     }
     Text(
-        text = "FPS %.1f  ".format(fps) + temperatures.label(),
+        text = label,
         color = Color.White,
         fontFamily = FontFamily.Monospace,
         fontSize = 10.sp,

@@ -19,6 +19,8 @@ use frey_formats::volume::Volume;
 use frey_formats::xex::Xex;
 use frey_system::kernel::graphics::Graphics;
 use frey_system::kernel::input::Controls;
+use frey_system::loader::LoadError;
+use frey_system::memory::GuestMemory;
 use frey_system::{Stop, System};
 
 use crate::window::{Display, Frame};
@@ -157,15 +159,19 @@ fn load(path: &Path) -> Result<(Xex, Option<Arc<dyn Volume>>), String> {
     Ok((Xex::read(storage.as_ref()).map_err(error)?, None))
 }
 
-/// Everything a loaded executable needs before it runs in the app: the live view, the Vulkan
-/// renderer (wrapped in the recorder `record` starts) and the GPU thread; the renderer's
-/// device name
-fn prepare(system: &mut System, record: &Arc<AtomicU32>) -> Result<String, String> {
-    // The live view on the device's loopback (reach it with adb forward); a busy port only
-    // leaves it off
+/// Import RAM before loading the executable. Both the initial title and a
+/// replacement executable must use the allocation owned by their own renderer.
+fn prepare(
+    load: impl FnOnce(GuestMemory) -> Result<System, LoadError>,
+    record: &Arc<AtomicU32>,
+) -> Result<(System, String), String> {
+    let mut renderer = frey_vulkan::renderer::VulkanRenderer::new()?;
+    let (memory, backing) = renderer.guest_memory();
+    eprintln!("guest RAM: {backing}");
+    let mut system = load(memory).map_err(|e| format!("load: {e:?}"))?;
+    let name = format!("{}\nguest RAM: {backing}", renderer.device_name());
+    // A busy loopback port only leaves the live view off.
     let _ = system.start_live(frey_system::live::DEFAULT_PORT, "");
-    let renderer = frey_vulkan::renderer::VulkanRenderer::new()?;
-    let name = renderer.device_name().to_string();
     system
         .kernel
         .graphics
@@ -173,7 +179,7 @@ fn prepare(system: &mut System, record: &Arc<AtomicU32>) -> Result<String, Strin
     if frey_system::gpu_thread::wanted() {
         system.start_gpu_thread();
     }
-    Ok(name)
+    Ok((system, name))
 }
 
 impl Session {
@@ -184,7 +190,8 @@ impl Session {
         // The freeze journal starts fresh with each title session
         frey_gpu::freeze_journal::reset();
         frey_gpu::freeze_journal::start_host_probe();
-        let mut system = System::load(&xex, disc).map_err(|e| format!("load: {e:?}"))?;
+        let record = Arc::default();
+        let (mut system, name) = prepare(|memory| System::load_into(&xex, disc, memory), &record)?;
         // The app shows sign-in prompts (a name field with the system keyboard)
         system
             .kernel
@@ -193,8 +200,6 @@ impl Session {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .host = true;
-        let record: Arc<AtomicU32> = Arc::default();
-        let name = prepare(&mut system, &record)?;
         #[cfg(target_os = "android")]
         let sound = crate::sound::Sound::start(system.kernel.audio.output.clone());
         let controls: Arc<Mutex<Controls>> = Arc::default();
@@ -269,22 +274,17 @@ impl Session {
         let output = self.system.kernel.audio.output.clone();
         // The old executable's renderer and GPU thread go before the new ones start
         self.system.release_graphics();
-        let mut system = match System::load_launch(launch) {
-            Ok(system) => system,
+        let loaded = prepare(|memory| System::load_launch(launch, memory), &self.record);
+        let (mut system, name) = match loaded {
+            Ok(loaded) => loaded,
             Err(error) => {
-                self.stop = Some(format!("launch: load: {error:?}"));
+                self.stop = Some(format!("launch: {error}"));
                 return Some(false);
             }
         };
+        self.renderer = name;
         system.kernel.profiles.signin = signin;
         system.kernel.audio.output = output;
-        match prepare(&mut system, &self.record) {
-            Ok(name) => self.renderer = name,
-            Err(error) => {
-                self.stop = Some(format!("launch: renderer: {error}"));
-                return Some(false);
-            }
-        }
         system.controls = Some(self.controls.clone());
         self.system = system;
         self.log_lines = Default::default();

@@ -3,15 +3,31 @@
 
 package dev.frey.emu.run
 
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
 import java.io.File
 import java.io.IOException
 import kotlin.math.roundToInt
 
-internal data class Temperatures(val cpu: Int?, val gpu: Int?) {
-    fun label(): String = "CPU ${degrees(cpu)}  GPU ${degrees(gpu)}"
+internal data class Temperatures(val cpu: Int?, val gpu: Int?, val battery: Int? = null) {
+    fun label(): String = "CPU ${degrees(cpu)}  GPU ${degrees(gpu)}  BAT ${degrees(battery)}"
 
     private fun degrees(value: Int?) = value?.let { "$it°C" } ?: "—"
 }
+
+/** Android reports battery temperature in tenths of a degree, independently of sysfs access. */
+internal fun batteryTemperature(context: Context): Int? = try {
+    val status = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+    val raw = status?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
+    batteryCelsius(raw)
+} catch (_: SecurityException) {
+    null
+}
+
+internal fun batteryCelsius(tenths: Int?): Int? =
+    tenths?.takeIf { it in -500..1000 }?.let { (it / 10f).roundToInt() }
 
 /** Read only named CPU/GPU sensors. Access to sysfs depends on the device firmware. */
 internal class ThermalSensors(
@@ -38,9 +54,10 @@ internal class ThermalSensors(
         }
     }
 
-    fun read() = Temperatures(
+    fun read(battery: Int? = null) = Temperatures(
         cpu.hottest(),
         kgsl.celsius() ?: gpu.hottest(),
+        battery,
     )
 
     private fun List<File>.hottest() = mapNotNull { it.celsius() }.maxOrNull()

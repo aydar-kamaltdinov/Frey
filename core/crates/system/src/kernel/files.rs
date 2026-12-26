@@ -40,8 +40,9 @@ pub struct OpenFile {
     pub path: String,
     pub node: Node,
     pub position: u64,
-    /// Opened without FILE_SYNCHRONOUS_IO_*: reads with an event or APC report STATUS_PENDING
+    /// Opened without FILE_SYNCHRONOUS_IO_*: reads with an event, APC or port report STATUS_PENDING
     pub asynchronous: bool,
+    pub(crate) completion: Option<super::io_completion::Binding>,
     /// Next entry index of a directory enumeration
     pub enumeration: usize,
     /// The name mask of the directory enumeration, from its first NtQueryDirectoryFile
@@ -63,6 +64,8 @@ pub struct FileSystem {
     pub log: FileLog,
     /// Content packages (saves) and their mount roots
     pub content: Content,
+    /// Per-run scratch drives. Never enumerate or flush these as saved games.
+    caches: [Arc<ContentVolume>; 2],
 }
 
 /// Lines of the file request log kept unless every one is asked for (env FREY_FILE_LOG):
@@ -184,17 +187,18 @@ impl FileSystem {
                 });
             }
         }
-        for (root, package) in &self.content.mounts {
-            let rest = (path == *root)
-                .then_some("")
-                .or_else(|| path.strip_prefix(&format!("{root}\\")));
-            if let Some(rest) = rest {
-                return Some(Resolved {
-                    volume: package.clone(),
-                    path: rest.trim_matches('\\').replace('\\', "/"),
-                    content: Some(package.clone()),
-                });
-            }
+        let (root, rest) = path.split_once('\\').unwrap_or((&path, ""));
+        let writable = self.content.mounts.get(root).or_else(|| match root {
+            "cache0:" => Some(&self.caches[0]),
+            "cache1:" => Some(&self.caches[1]),
+            _ => None,
+        });
+        if let Some(package) = writable {
+            return Some(Resolved {
+                volume: package.clone(),
+                path: rest.trim_matches('\\').replace('\\', "/"),
+                content: Some(package.clone()),
+            });
         }
         let rest = DISC_ALIASES
             .iter()
@@ -241,6 +245,24 @@ mod tests {
     fn disc() -> Arc<dyn Volume> {
         let file: Arc<dyn ReadAt> = Arc::new(MemoryStorage::new(b"data".to_vec()));
         Arc::new(FolderVolume::from_files(vec![("NFS/ZDIR.BIN".into(), file)]).unwrap())
+    }
+
+    #[test]
+    fn scratch_drives_are_writable_and_isolated_per_run() {
+        let files = FileSystem::default();
+        let cache = files.resolve(r"\??\CACHE1:\").unwrap().content.unwrap();
+        cache.create_directory("autosave");
+        cache
+            .create("autosave/a", false)
+            .write_at(0, b"data")
+            .unwrap();
+        let exists = |fs: &FileSystem, path: &str| {
+            FileSystem::open_node(&fs.resolve(path).unwrap()).is_some()
+        };
+        assert!(exists(&files, "cache1:/autosave/a"));
+        assert!(!exists(&files, "cache0:/autosave/a"));
+        assert!(!exists(&FileSystem::default(), "cache1:/autosave/a"));
+        assert!(files.content.mounts.is_empty());
     }
 
     #[test]

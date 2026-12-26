@@ -131,7 +131,8 @@ pub struct Image {
     pub place: ImagePlace,
     pub view: vk::ImageView,
     /// An `R8G8B8A8_SRGB` view of an `R8G8B8A8_UNORM` resolve output (`output_image`): a
-    /// texture reading the output with gamma channels decodes them to linear
+    /// texture reading the output with gamma channels decodes them to linear. Of an
+    /// `R8G8B8A8_UNORM` colour target (`image_msaa`): draws in the gamma format encode through it
     pub srgb_view: Option<vk::ImageView>,
     pub format: vk::Format,
     pub width: u32,
@@ -444,7 +445,8 @@ impl Context {
         )
     }
 
-    /// A 2D multisampled image (1 mip level), for hardware MSAA color and depth targets.
+    /// A 2D multisampled image (1 mip level), for hardware MSAA color and depth targets;
+    /// an `R8G8B8A8_UNORM` one also gets an `R8G8B8A8_SRGB` view (`Image::srgb_view`).
     pub fn image_msaa(
         &self,
         width: u32,
@@ -463,7 +465,7 @@ impl Context {
             SINGLE_MIP_LEVEL,
             samples,
             vk::ComponentMapping::default(),
-            false,
+            true,
         )
     }
 
@@ -530,9 +532,7 @@ impl Context {
         with_srgb_view: bool,
     ) -> Result<Image, vk::Result> {
         // An sRGB view needs the image mutable in format, limited to the two formats viewed
-        let srgb_mutable = with_srgb_view
-            && format == vk::Format::R8G8B8A8_UNORM
-            && samples == vk::SampleCountFlags::TYPE_1;
+        let srgb_mutable = with_srgb_view && format == vk::Format::R8G8B8A8_UNORM;
         let view_formats = [vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SRGB];
         let mut format_list = vk::ImageFormatListCreateInfo::default().view_formats(&view_formats);
         // SAFETY: object creation with valid infos; the memory is bound once
@@ -821,7 +821,33 @@ impl Context {
         image: &Image,
         layout: vk::ImageLayout,
     ) -> Result<Vec<u8>, vk::Result> {
-        let size = image.width as u64 * image.height as u64 * u64::from(texel_bytes(image.format));
+        self.read_image_level(image, layout, 0)
+    }
+
+    pub(crate) fn read_image_level(
+        &self,
+        image: &Image,
+        layout: vk::ImageLayout,
+        level: u32,
+    ) -> Result<Vec<u8>, vk::Result> {
+        assert!(level < image.levels);
+        let width = (image.width >> level).max(1);
+        let height = (image.height >> level).max(1);
+        // Vulkan copies compressed blocks, including the last partial block.
+        let blocks = u64::from(width.div_ceil(4)) * u64::from(height.div_ceil(4));
+        let size = match image.format {
+            vk::Format::BC1_RGBA_UNORM_BLOCK
+            | vk::Format::BC1_RGBA_SRGB_BLOCK
+            | vk::Format::BC4_UNORM_BLOCK
+            | vk::Format::BC4_SNORM_BLOCK => blocks * 8,
+            vk::Format::BC2_UNORM_BLOCK
+            | vk::Format::BC2_SRGB_BLOCK
+            | vk::Format::BC3_UNORM_BLOCK
+            | vk::Format::BC3_SRGB_BLOCK
+            | vk::Format::BC5_UNORM_BLOCK
+            | vk::Format::BC5_SNORM_BLOCK => blocks * 16,
+            _ => u64::from(width) * u64::from(height) * u64::from(texel_bytes(image.format)),
+        };
         let staging = self.buffer(size, vk::BufferUsageFlags::TRANSFER_DST, true)?;
         self.submit_and_wait(|device, command| {
             barrier(
@@ -838,10 +864,10 @@ impl Context {
                 image.aspect
             };
             let region = vk::BufferImageCopy::default()
-                .image_subresource(layers(aspect))
+                .image_subresource(layers(aspect).mip_level(level))
                 .image_extent(vk::Extent3D {
-                    width: image.width,
-                    height: image.height,
+                    width,
+                    height,
                     depth: 1,
                 });
             // SAFETY: the image is in TRANSFER_SRC layout, the buffer large enough

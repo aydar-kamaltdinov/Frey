@@ -235,6 +235,45 @@ struct Shared {
 }
 
 impl Shared {
+    fn wait_queued(&self, number: u64) -> bool {
+        let submitted = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
+        let submitted = self
+            .submitted_changed
+            .wait_while(submitted, |s| {
+                s.next <= number && !self.has_error.load(Ordering::Acquire)
+            })
+            .unwrap_or_else(|p| p.into_inner());
+        submitted.next > number
+    }
+
+    fn wait_dma(
+        &self,
+        number: u64,
+        wait: impl Fn() -> Result<(), vk::Result>,
+        idle: impl FnOnce() -> Result<(), vk::Result>,
+    ) {
+        if !self.wait_queued(number) {
+            return; // The recorder stopped before submitting this read.
+        }
+        let error = loop {
+            match wait() {
+                Ok(()) => return,
+                Err(vk::Result::TIMEOUT) => continue,
+                Err(error) => break error,
+            }
+        };
+        // Only a stopped recorder can cancel later submissions. A writer's fence
+        // error must leave their guards intact while the recorder keeps running.
+        self.note(format!("DMA fence {number}: {error}"));
+        if error != vk::Result::ERROR_DEVICE_LOST {
+            let result = idle();
+            assert!(
+                matches!(result, Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST)),
+                "cannot establish completion of DMA read {number}: {result:?}"
+            );
+        }
+    }
+
     fn note_submitted(&self, number: u64, early_timestamp: bool) {
         let mut submitted = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
         submitted.next = number + 1;
@@ -447,6 +486,29 @@ impl Recorder {
         began_early
     }
 
+    /// Only a conflicting writer pays for a wait. The slot drops its read guards
+    /// before the fence can be reset or destroyed, joining any waiter in progress.
+    pub(crate) fn dma_wait(
+        &self,
+        device: Arc<Device>,
+        number: u64,
+        fence: vk::Fence,
+    ) -> frey_gpu::bus::WaitForRead {
+        let shared = self.shared.clone();
+        std::sync::Arc::new(move || {
+            shared.wait_dma(
+                number,
+                // SAFETY: wait_dma checks submission first. The guard keeps the fence alive.
+                || unsafe { device.device.wait_for_fences(&[fence], true, u64::MAX) },
+                || {
+                    let queue = device.queue.lock();
+                    // SAFETY: this is the queue that owns the read, exclusively held.
+                    unsafe { device.device.queue_wait_idle(queue.handle) }
+                },
+            );
+        })
+    }
+
     /// Whether submission `number` is on the queue: its fence may be queried from now on
     /// (vkQueueSubmit uses the fence with external synchronization, so a status query while
     /// the recording thread submits it is a race)
@@ -461,22 +523,11 @@ impl Recorder {
             return Ok(());
         }
         let s = &self.shared;
-        let mut submitted = s.submitted.lock().unwrap_or_else(|p| p.into_inner());
-        if submitted.next > number {
-            return Ok(());
-        }
         let began = Instant::now();
         crate::stall::gpu_waits(crate::stall::Wait::QueueSubmit, number);
-        while submitted.next <= number && !s.has_error.load(Ordering::Acquire) {
-            submitted = s
-                .submitted_changed
-                .wait(submitted)
-                .unwrap_or_else(|p| p.into_inner());
-        }
+        let queued = s.wait_queued(number);
         crate::stall::gpu_done();
         let waited = began.elapsed().as_nanos() as u64;
-        let queued = submitted.next > number;
-        drop(submitted);
         s.submission_waits.fetch_add(1, Ordering::Relaxed);
         s.submission_wait_nanos.fetch_add(waited, Ordering::Relaxed);
         journal_if_long(waited, || {
@@ -1263,6 +1314,32 @@ mod tests {
         bound.after_draw(false);
         assert!(bound.blend.is_none());
         assert!(bound.blend_constants.is_none());
+    }
+
+    #[test]
+    fn dma_wait_failure_does_not_cancel_later_submissions() {
+        let shared = Shared::default();
+        shared.note_submitted(0, false);
+        let mut drained = false;
+        shared.wait_dma(
+            0,
+            || Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
+            || {
+                drained = true;
+                Ok(())
+            },
+        );
+        assert!(drained);
+        assert!(!shared.has_error.load(Ordering::Acquire));
+
+        shared.note_submitted(1, false);
+        shared.fail("recorder stopped before submission 2".into());
+        assert!(shared.wait_queued(1));
+        shared.wait_dma(
+            2,
+            || panic!("unsubmitted fence"),
+            || panic!("unexpected drain"),
+        );
     }
 
     #[test]

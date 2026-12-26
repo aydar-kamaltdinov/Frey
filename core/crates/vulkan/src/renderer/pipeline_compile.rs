@@ -161,20 +161,14 @@ impl VulkanRenderer {
         &mut self,
         bus: &mut dyn GpuBus,
         draw: &Draw,
-        inputs: PipelineLookupInputs<'_>,
+        plan: &DrawRasterPlan,
+        null_pixel: bool,
     ) -> Result<(PipelineRef, Option<[u32; 2]>), String> {
-        let PipelineLookupInputs {
-            key,
-            topology,
-            null_pixel,
-            raster_depth,
-            log_pixel_key,
-            log_draw_index,
-        } = inputs;
+        let RasterPipeline { key, topology, .. } = plan.pipeline;
         let pipeline = self.pipeline(key, topology)?;
         // Debugging (env FREY_LOG_PIXEL_KEY=<key prefix>@<frame>): every draw of that frame whose
         // pixel shader part key starts with the prefix, with what makes it costly on the GPU
-        if let Some(spec) = log_pixel_key {
+        if let Some(spec) = plan.log_pixel_key {
             let (prefix, frame) = spec.split_once('@').unwrap_or((&spec[..], "0"));
             if frame.parse() == Ok(self.frames) && format!("{:016x}", key.pixel).starts_with(prefix)
             {
@@ -197,7 +191,7 @@ impl VulkanRenderer {
             }
         }
         // Debugging (env FREY_LOG_DRAW_INDEX=n,m,...): the shaders of those draws
-        if let Some(list) = log_draw_index {
+        if let Some(list) = plan.log_draw_index {
             let listed = list.split(',').any(|n| match n.split_once('-') {
                 Some((a, b)) => {
                     a.parse().is_ok_and(|a: u64| a <= self.draws)
@@ -208,7 +202,7 @@ impl VulkanRenderer {
             if listed {
                 eprintln!(
                     "draw {}: vs {:016x} ps {:016x} (keys {:016x}/{:016x}) blend {:08x?} mask {:x} a2c {} formats {:?} depth {:x} raster depth {:x} targets {} float10 {:x} unorm {:x} memexport vs {:?} ps {:?}",
-                    self.draws, draw.vertex_hash, draw.pixel_hash, key.vertex, key.pixel, key.blend, key.color_mask, key.alpha_to_coverage, key.formats, key.depth, raster_depth, key.targets, self.control.float10_targets, self.control.unorm_targets,
+                    self.draws, draw.vertex_hash, draw.pixel_hash, key.vertex, key.pixel, key.blend, key.color_mask, key.alpha_to_coverage, key.formats, key.depth, plan.pipeline.raster.depth, key.targets, self.control.float10_targets, self.control.unorm_targets,
                     self.shaders.get(&key.vertex).map(|s| s.as_ref().map(|s| s.interface().memexport).ok()),
                     self.shaders.get(&key.pixel).map(|s| s.as_ref().map(|s| s.interface().memexport).ok())
                 );

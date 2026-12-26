@@ -75,14 +75,17 @@ fn visit(
     let epoch = memory.direct_ram_epoch()?;
     while count != 0 {
         let n = count.min((PAGE - (address as usize & (PAGE - 1))) / 4);
-        let src = memory.direct_ram_words(address, n)?;
-        if src.len() != n || n == 0 {
+        if n == 0 {
             return None;
         }
-        for v in src {
-            if !word(u32::from_be(v.load(Ordering::Acquire))) {
-                return None;
-            }
+        let matched = memory.with_direct_ram_words(address, n, |src| {
+            src.len() == n
+                && src
+                    .iter()
+                    .all(|v| word(u32::from_be(v.load(Ordering::Acquire))))
+        })?;
+        if !matched {
+            return None;
         }
         count -= n;
         if count != 0 {

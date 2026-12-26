@@ -58,6 +58,25 @@ impl FetchConstant {
     }
 }
 
+/// Memory a 2D texture of fetch `format` takes, tiled (base level; over-counting only makes
+/// a reader wait more): 4×4 blocks of a compressed format, else its texel size
+pub fn memory_bytes(format: u32, width: u32, height: u32) -> u32 {
+    if let Some(block) = crate::compressed::block_bytes(format) {
+        return crate::tiling::tiled_size(width.div_ceil(4), height.div_ceil(4), block);
+    }
+    // Xenos texture formats by size: 32:32:32:32 (float), 32:32:32 float, the 64-bit
+    // 16:16:16:16 and 32:32 kinds, the 16-bit and 8-bit ones; others 32-bit
+    let texel = match format {
+        35 | 38 => 16,
+        57 => 12,
+        26 | 29 | 32 | 34 | 37 => 8,
+        3 | 4 | 5 | 10 | 15 | 24 | 27 | 30 => 2,
+        2 | 8 | 9 => 1,
+        _ => 4,
+    };
+    crate::tiling::tiled_size(width, height, texel)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

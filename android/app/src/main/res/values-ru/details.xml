@@ -30,6 +30,11 @@
     <string name="detail_open">Не удалось открыть файл.</string>
     <string name="detail_export_ok">Экспортировано файлов: %1$d.</string>
     <string name="detail_export_failed">Не удалось экспортировать сохранения.</string>
+    <string name="detail_clear">Очистить данные игры</string>
+    <string name="detail_clear_title">Очистить данные «%1$s»?</string>
+    <string name="detail_clear_warning">Будут удалены сохранения, внутриигровой профиль, настройки игры и достижения текущего игрока.</string>
+    <string name="detail_clear_ok">Данные игры удалены.</string>
+    <string name="detail_clear_failed">Не удалось удалить все данные игры.</string>
     <string name="detail_import_ok">Импортировано файлов: %1$d. Предыдущие сохранения находятся в папке save-backups.</string>
     <string name="detail_import_failed">Не удалось импортировать сохранения.</string>
     <string name="detail_unexpected">Неожиданный файл в архиве: %1$s</string>

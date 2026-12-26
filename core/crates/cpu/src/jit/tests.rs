@@ -3741,6 +3741,7 @@ fn benchmark_far_cry_job_loop() {
 #[test]
 fn split_reservation_includes_only_crossing_conditional_veneers() {
     use super::arm64::Branch::{Always, Condition};
+    use super::arm64::b;
     let mut translation = super::translate::Translation {
         code: vec![0; 8],
         instructions: 4,
@@ -3754,7 +3755,6 @@ fn split_reservation_includes_only_crossing_conditional_veneers() {
         starts: vec![],
         branches: vec![
             (0, 6, Condition(0)),
-            (1, 2, Condition(0)),
             (2, 5, Always),
             (5, 0, Condition(1)),
             (6, 0, Always),
@@ -3765,6 +3765,13 @@ fn split_reservation_includes_only_crossing_conditional_veneers() {
     let buffer = translation.code.as_ptr();
     let block = super::place_split(&mut translation, 0x1000, 0x30_0000);
     assert_eq!(block.hot.as_ptr(), buffer);
+    let distance = (0x30_0000 - 0x1000) / 4;
+    assert_eq!(block.hot[0], Condition(0).encode(5).unwrap());
+    assert_eq!(block.hot[2], b(distance - 2));
+    assert_eq!(block.hot[5], b(distance + 1 - 5));
+    assert_eq!(block.cold[0], Condition(1).encode(3).unwrap());
+    assert_eq!(block.cold[1], b(-distance - 1));
+    assert_eq!(block.cold[3], b(-distance - 3));
     assert_eq!(sizes, (block.hot.len() * 4, block.cold.len() * 4));
 }
 

@@ -6,20 +6,11 @@
 use super::*;
 use frey_gpu::registers::Registers;
 
-/// The pipeline key a draw will look up, and the dynamic state recorded beside it.
-struct RasterPipeline {
-    key: PipelineKey,
-    topology: vk::PrimitiveTopology,
-    raster: crate::dynamic_state::Raster,
-    blend_state: crate::dynamic_state::Blend,
-    depth_clamp_draw: bool,
-    eds3: crate::dynamic_state::Eds3Caps,
-}
-
 /// Colour targets a draw binds, and the mask nibbles that still write them.
 struct DrawColorTargets {
     keys: [Option<TargetKey>; MAX_TARGETS],
     targets: u32,
+    gamma: GammaTargets,
     color_mask: u32,
 }
 
@@ -67,72 +58,6 @@ fn take_unique_targets(found: &[TargetKey]) -> ([Option<TargetKey>; MAX_TARGETS]
 }
 
 impl VulkanRenderer {
-    /// Notes (in the report) a draw whose first vertices' float positions are not finite or
-    /// beyond 1e6 in magnitude
-    pub(super) fn check_positions(
-        &mut self,
-        bus: &mut dyn GpuBus,
-        draw: &Draw,
-        positions: PositionStream,
-    ) -> Result<(), String> {
-        let PositionStream {
-            constant,
-            stride,
-            offset,
-            format,
-            vertices,
-        } = positions;
-        const CHECKED_VERTICES: u32 = 64;
-        const FAR: f32 = 1.0e6;
-        let components = match format {
-            shader::format::K_32_FLOAT => 1,
-            shader::format::K_32_32_FLOAT => 2,
-            shader::format::K_32_32_32_FLOAT => 3,
-            shader::format::K_32_32_32_32_FLOAT => 4,
-            _ => return Ok(()),
-        };
-        let count = vertices.min(CHECKED_VERTICES);
-        let stride = stride.max(offset + components);
-        let words = Self::vertex_words(bus, constant, count * stride, false)?;
-        for vertex in 0..count {
-            let at = (vertex * stride + offset) as usize;
-            let Some(values) = words.get(at..at + components as usize) else {
-                break;
-            };
-            let floats: Vec<f32> = values.iter().map(|&w| f32::from_bits(w)).collect();
-            if floats.iter().any(|v| !v.is_finite() || v.abs() > FAR) {
-                let note = format!(
-                    "suspicious vertex positions: vs {:08x} format {format} stride {stride} vertex {vertex} {floats:?}",
-                    draw.vertex_hash >> 32
-                );
-                self.ignored_note(&note);
-                // Debugging (env FREY_LOG_SUSPICIOUS_VERTICES=1): where the buffer is and the
-                // words of the vertices around the first bad one (stderr)
-                if env_once!("FREY_LOG_SUSPICIOUS_VERTICES").is_some() {
-                    let base = reg::FETCH_CONSTANTS + 2 * constant;
-                    let (first, second) =
-                        (bus.registers().get(base), bus.registers().get(base + 1));
-                    eprintln!(
-                        "{note}: buffer {:08X}, {} words, fetch words {first:08X} {second:08X}",
-                        first & !3,
-                        (second >> 2) & 0xFF_FFFF
-                    );
-                    for near in vertex.saturating_sub(2)..(vertex + 3).min(count) {
-                        let at = (near * stride) as usize;
-                        let row: Vec<String> = words
-                            .get(at..at + stride as usize)
-                            .unwrap_or(&[])
-                            .iter()
-                            .map(|w| format!("{w:08X}"))
-                            .collect();
-                        eprintln!("  vertex {near}: {}", row.join(" "));
-                    }
-                }
-                break;
-            }
-        }
-        Ok(())
-    }
     /// The depth offset of polygon offset (PA_SU_SC_MODE_CNTL POLY_OFFSET_FRONT/BACK_ENABLE,
     /// PA_SU_POLY_OFFSET_FRONT/BACK_OFFSET, a2xx rnndb; the title sets it, e.g. 0.0001 on Fable
     /// II's occlusion boxes and points).
@@ -180,324 +105,7 @@ impl VulkanRenderer {
             (f32::from_bits(scale) / 16.0) * factor,
         )
     }
-    /// The vertex indices of a draw as a triangle/line/point list for Vulkan.
-    /// The draw's vertex indices into `source` (`words`: scratch), both reused from draw to
-    /// draw so no index list is allocated; the topology to draw them with.
-    /// Writes the final index list and returns its topology and largest emitted index
-    /// (`crate::geometry::indices`).
-    pub(super) fn indices(
-        bus: &mut dyn GpuBus,
-        draw: &Draw,
-        words: &mut Vec<u32>,
-        source: &mut Vec<u32>,
-    ) -> Result<(vk::PrimitiveTopology, Option<u32>), String> {
-        let d = debug();
-        crate::geometry::indices(
-            bus,
-            draw,
-            words,
-            source,
-            crate::geometry::IndexDebug {
-                log_draw_state: d.log_draw_state,
-                log_patches: d.log_patches.as_deref(),
-                patch: d.patch,
-                log_unknown_primitives: d.log_unknown_primitives,
-            },
-        )
-    }
-    /// The draw's index list ready for drawing (`PreparedList`): its topology, the highest and
-    /// the lowest vertex index, and its range in the index cache when it is kept there. Otherwise the list is in
-    /// `source` (`indices`). Index buffers in guest memory are kept
-    /// (`index_cache`) unless the draw changes its vertices (rectangles, patches), exports
-    /// memory or is being dumped.
-    pub(super) fn prepared_indices(
-        &mut self,
-        bus: &mut dyn GpuBus,
-        draw: &Draw,
-        exporting: bool,
-        tessellated: bool,
-        words: &mut Vec<u32>,
-        source: &mut Vec<u32>,
-    ) -> Result<PreparedList, String> {
-        use primitive::*;
-        // Auto indices (0..count, no buffer) are kept too: their list depends on the count,
-        // primitive, offset and restart index only (never rewritten). Made and copied for
-        // every such draw, they were part of the 40 % of Fable II's draws that missed the cache
-        let auto = draw.source_select() == SOURCE_AUTO;
-        let kept = (draw.source_select() == SOURCE_DMA
-            || (auto && AUTO_INDEX_LISTS.with(|on| *on)))
-            && draw.count() > 0
-            && !exporting
-            && draw.primitive() != RECTANGLE_LIST
-            && (draw.primitive() != QUAD_PATCH
-                || (debug().patch.is_none() && debug().log_patches.is_none()))
-            && debug().dump_draw.is_none()
-            && !debug().log_draw_state;
-        // A quad patch list is a grid per patch, shaped by the tessellation mode and levels:
-        // kept under them (each list was made again for every draw, 1.3-1.6 ms of Fable II's
-        // GPU thread a frame for 700 small patch draws)
-        let tessellation = if draw.primitive() == QUAD_PATCH {
-            let r = bus.registers();
-            [
-                r.get(reg::VGT_HOS_CNTL) & TESS_MODE_MASK,
-                r.get(reg::VGT_HOS_MIN_TESS_LEVEL),
-                r.get(reg::VGT_HOS_MAX_TESS_LEVEL),
-            ]
-        } else {
-            [0; 3]
-        };
-        if tessellated || (kept && draw.primitive() == QUAD_PATCH) {
-            return self.prepared_patch_list(bus, draw, words, source, tessellation, tessellated);
-        }
-        if !kept {
-            self.index_lists_unkept[(draw.source_select() & 3) as usize] += 1;
-            let (topology, maximum) = Self::indices(bus, draw, words, source)?;
-            return Ok(PreparedList::unkept(topology, maximum, source));
-        }
-        let registers = bus.registers();
-        let restart = registers.get(reg::PA_SU_SC_MODE_CNTL) & MULTI_PRIM_IB_ENABLE != 0
-            && matches!(draw.primitive(), TRIANGLE_STRIP | TRIANGLE_FAN | LINE_STRIP);
-        let index_key = |base, wide, swap| index_cache::Key {
-            base,
-            count: draw.count(),
-            state: index_cache::Key::state(wide, swap, draw.primitive()),
-            offset: registers.get(reg::VGT_INDX_OFFSET),
-            reset: restart.then(|| registers.get(reg::VGT_MULTI_PRIM_IB_RESET_INDEX)),
-            tessellation,
-            grid: 0,
-        };
-        if auto {
-            // No guest address is u32::MAX. An auto list cannot alias a buffer.
-            let key = index_key(u32::MAX, false, 0);
-            if let Some(entry) = self.index_cache.lookup(key, 0, self.submissions) {
-                source.clear();
-                self.auto_lists_reused += 1;
-                return Ok(PreparedList::kept(entry));
-            }
-            let (topology, maximum) = Self::indices(bus, draw, words, source)?;
-            let range = self.keep_index_list(key, 0, None, topology, maximum, source);
-            return Ok(PreparedList::new(topology, maximum, source, range));
-        }
-        // The bytes `indices` reads: whole words from the word boundary
-        let size = if draw.index_32() { 4 } else { 2 };
-        let base = draw.payload.first().copied().unwrap_or(0) & !(size - 1);
-        let swap = draw.payload.get(1).copied().unwrap_or(0) >> 30;
-        let (start, bytes) = (
-            base & !3,
-            ((base & 3) + draw.count() * size).next_multiple_of(4),
-        );
-        let key = index_key(base, draw.index_32(), swap);
-        // A checked epoch can reuse the list without querying the byte range.
-        let epoch = bus.gpu_epoch();
-        let check_epoch = epoch.is_some_and(|_| INDEX_EPOCH_CHECK.with(|on| *on));
-        let version = match self.index_cache.find(
-            key,
-            start,
-            bytes,
-            self.frames,
-            epoch,
-            check_epoch,
-            self.submissions,
-            || bus.range_version(start, bytes),
-        ) {
-            index_cache::Found::Hit(entry) => {
-                source.clear();
-                return Ok(PreparedList::kept(entry));
-            }
-            index_cache::Found::Unkept => {
-                let (topology, maximum) = Self::indices(bus, draw, words, source)?;
-                return Ok(PreparedList::unkept(topology, maximum, source));
-            }
-            index_cache::Found::Miss(version) => version,
-        };
-        if self
-            .index_cache
-            .observe_before_watch(start, bytes, self.frames, |page| {
-                bus.range_version(page << 12, 4096)
-            })
-        {
-            let (topology, maximum) = Self::indices(bus, draw, words, source)?;
-            return Ok(PreparedList::unkept(topology, maximum, source));
-        }
-        // The version, then the watch, then the read (`version_then_watch`)
-        let version = bus.range_version(start, bytes).unwrap_or(version);
-        let began = crate::frame_costs::now_nanos();
-        bus.watch_as(frey_gpu::bus::Watched::Indices, start, bytes);
-        WATCH_NANOS[0].fetch_add(
-            crate::frame_costs::now_nanos().saturating_sub(began),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        let (topology, maximum) = Self::indices(bus, draw, words, source)?;
-        let range = self.keep_index_list(key, version, epoch, topology, maximum, source);
-        Ok(PreparedList::new(topology, maximum, source, range))
-    }
-    /// A quad patch draw's list from guest memory, kept by its grid: the list depends only on
-    /// each patch's number and segments (`geometry::patch_cells`), so the few raw values are
-    /// read for every draw and the grid is made only for a new shape. Fable II's adaptive
-    /// terrain factors come from memory exports written every frame, yet round to the same
-    /// segments: made for every draw, their grids were ~1 ms of the GPU thread a frame
-    pub(super) fn prepared_patch_list(
-        &mut self,
-        bus: &mut dyn GpuBus,
-        draw: &Draw,
-        words: &mut Vec<u32>,
-        source: &mut Vec<u32>,
-        tessellation: [u32; 3],
-        tessellated: bool,
-    ) -> Result<PreparedList, String> {
-        crate::geometry::read_indices(bus, draw, words, source)?;
-        let offset = bus.registers().get(reg::VGT_INDX_OFFSET);
-        // Adaptive draws' values are edge factors: no offset (`geometry::indices`)
-        if tessellation[0] != TESS_MODE_ADAPTIVE && offset != 0 {
-            for index in source.iter_mut() {
-                *index = index.wrapping_add(offset);
-            }
-        }
-        let template = match source.as_slice() {
-            &[patch] if !tessellated && tessellation[0] != TESS_MODE_ADAPTIVE => {
-                let level = f32::from_bits(bus.registers().get(reg::VGT_HOS_MAX_TESS_LEVEL));
-                let segments = crate::geometry::patch_segments(level);
-                crate::geometry::patch_grid_vertex_offset(patch, segments)
-                    .map(|(offset, maximum)| (patch, segments, offset, maximum))
-            }
-            _ => None,
-        };
-        if let Some((patch, segments, vertex_offset, maximum)) = template {
-            let range = self.index_cache.quad_grid_template(
-                segments,
-                vertex_offset,
-                self.submissions,
-                self.retired,
-                |offset| {
-                    let mapped = self.index_cache_buffer.mapped.expect("mapped");
-                    // SAFETY: the allocation has three words per square. Each write is
-                    // six halfwords, at a word-aligned offset and outside all live allocations.
-                    unsafe {
-                        let out = mapped.cast::<u32>().add(offset as usize).cast::<[u16; 6]>();
-                        for (position, cell) in
-                            crate::geometry::quad_grid_template(segments).enumerate()
-                        {
-                            out.add(position).write(cell);
-                        }
-                    }
-                },
-            );
-            if range.is_some() {
-                source.clear();
-            } else {
-                crate::geometry::patch_grid(&[(patch, segments)], true, source);
-            }
-            let topology = vk::PrimitiveTopology::TRIANGLE_LIST;
-            return Ok(PreparedList::new(topology, Some(maximum), source, range));
-        }
-        let cells = crate::geometry::patch_cells(bus, source);
-        // FNV-1a over the cells
-        let grid = cells
-            .iter()
-            .fold(0xCBF2_9CE4_8422_2325u64, |hash, &(p, segments)| {
-                let hash = (hash ^ u64::from(p)).wrapping_mul(0x0100_0000_01B3);
-                (hash ^ u64::from(segments)).wrapping_mul(0x0100_0000_01B3)
-            });
-        let key = index_cache::Key {
-            base: u32::MAX,
-            count: draw.count(),
-            // Hardware tessellated lists (one cell a patch) apart from grids
-            state: index_cache::Key::state(false, 0, primitive::QUAD_PATCH)
-                | (tessellated as u32) << 31,
-            offset: 0,
-            reset: None,
-            tessellation,
-            grid,
-        };
-        if let Some(entry) = self.index_cache.lookup(key, 0, self.submissions) {
-            source.clear();
-            return Ok(PreparedList::kept(entry));
-        }
-        // Tessellated: a cell a patch for the tessellator (`crate::tessellation`); else the
-        // grid's triangles
-        let topology = if tessellated {
-            source.clear();
-            source.extend(
-                cells
-                    .iter()
-                    .map(|&(patch, segments)| crate::tessellation::cell(patch, segments)),
-            );
-            vk::PrimitiveTopology::PATCH_LIST
-        } else {
-            crate::geometry::patch_grid(&cells, true, source);
-            vk::PrimitiveTopology::TRIANGLE_LIST
-        };
-        let maximum = source.iter().copied().max();
-        let range = self.keep_index_list(key, 0, None, topology, maximum, source);
-        Ok(PreparedList::new(topology, maximum, source, range))
-    }
-    /// `source` copied into the index cache under `key` at `version`: its range, or
-    /// None (empty, or no room)
-    pub(super) fn keep_index_list(
-        &mut self,
-        key: index_cache::Key,
-        version: u32,
-        checked: Option<u64>,
-        topology: vk::PrimitiveTopology,
-        maximum: Option<u32>,
-        source: &[u32],
-    ) -> Option<index_cache::Range> {
-        if source.is_empty() {
-            return None;
-        }
-        let words = source.len() as u32;
-        let offset = self.index_cache.place(key, words, self.retired)?;
-        // SAFETY: the place lies inside the mapped cache buffer; no submission reads it (new
-        // places only)
-        let out = unsafe {
-            std::slice::from_raw_parts_mut(
-                self.index_cache_buffer
-                    .mapped
-                    .expect("mapped")
-                    .cast::<u32>()
-                    .add(offset as usize),
-                words as usize,
-            )
-        };
-        out.copy_from_slice(source);
-        let data = index_cache::Prepared {
-            topology,
-            maximum,
-            minimum: lowest_index(source),
-            checked,
-            packed_count: None,
-        };
-        let last_used = self.submissions;
-        self.index_cache.insert(
-            key,
-            vertex_cache::Entry {
-                offset,
-                words,
-                version,
-                last_used,
-                data,
-            },
-        );
-        Some(data.range(offset, words))
-    }
-    /// Rectangle list expansion (`crate::geometry::expand_rectangles`).
-    pub(super) fn expand_rectangles(
-        indices: &[u32],
-        data: &mut [Vec<u32>],
-        strides: &[u32],
-        position: Option<(usize, u32)>,
-        position_format: u32,
-        position_signed: bool,
-    ) -> Result<Vec<u32>, String> {
-        crate::geometry::expand_rectangles(
-            indices,
-            data,
-            strides,
-            position,
-            position_format,
-            position_signed,
-        )
-    }
+
     pub(super) fn draw_scissor(
         r: &frey_gpu::registers::Registers,
         pitch: u32,
@@ -548,14 +156,6 @@ impl VulkanRenderer {
             },
         }
     }
-    /// A texture dump (`FREY_DUMP_TEXTURES`) written now: kept until the renderer was dropped,
-    /// none were written when a run ended by its time limit
-    pub(super) fn write_dump((path, texels): (String, Vec<u8>)) {
-        if let Some(directory) = std::path::Path::new(&path).parent() {
-            let _ = std::fs::create_dir_all(directory);
-        }
-        let _ = std::fs::write(&path, texels);
-    }
 
     /// The colour targets this draw binds. A depth-only draw borrows the open pass's targets.
     /// A colour draw binds the targets `RB_COLOR_MASK` names, on the surface's layout.
@@ -592,13 +192,18 @@ impl VulkanRenderer {
         );
         let open = self
             .pass
-            .filter(|&open| self.open_pass_is(open, depth_key))
+            .filter(|&open| self.open_pass_is(open, depth_key, self.pass_gamma))
             .map(|(open, _)| open);
         self.passes_kept_for_fewer_targets += open.is_some() as u64;
         let (keys, targets) = depth_only_targets(open);
         DrawColorTargets {
             keys,
             targets,
+            gamma: if open.is_some() {
+                self.pass_gamma
+            } else {
+                GammaTargets::default()
+            },
             color_mask: 0,
         }
     }
@@ -627,8 +232,35 @@ impl VulkanRenderer {
         Ok(DrawColorTargets {
             keys,
             targets,
+            gamma: self.gamma_targets(bus.registers(), &keys, color_mask),
             color_mask: bound_color_mask(color_mask, targets),
         })
+    }
+
+    /// The targets of `keys` in the gamma format. One this draw does not write stays as the
+    /// open pass has it: the view makes no difference to it, another pass would
+    fn gamma_targets(
+        &self,
+        registers: &Registers,
+        keys: &[Option<TargetKey>; MAX_TARGETS],
+        color_mask: u32,
+    ) -> GammaTargets {
+        let mut gamma = GammaTargets::default();
+        for (index, key) in keys.iter().enumerate().filter(|(_, key)| key.is_some()) {
+            let written = bound_color_mask(color_mask >> (4 * index), 1) != 0;
+            let open = self.pass.is_some_and(|(open, _)| open[index] == *key);
+            gamma.set(
+                index,
+                if open && !written {
+                    self.pass_gamma.contains(index)
+                } else {
+                    is_gamma_color_format(color_info_format(
+                        registers.get(reg::COLOR_INFO_REGISTERS[index]),
+                    ))
+                },
+            );
+        }
+        gamma
     }
 
     fn can_cull_triangles(&self, draw: &Draw, tessellated: bool) -> bool {
@@ -651,16 +283,16 @@ impl VulkanRenderer {
     fn cull_blockers(
         &self,
         r: &Registers,
-        inputs: &DrawKeyInputs,
-        keys: &[Option<TargetKey>; MAX_TARGETS],
+        setup: &DrawSetup<'_>,
+        (keys, gamma): (&[Option<TargetKey>; MAX_TARGETS], GammaTargets),
         scissor: vk::Rect2D,
     ) -> EarlyCullBlock {
         let DrawControl {
             target_key,
             sample_scale,
             ..
-        } = inputs.control;
-        let tessellated = inputs.tessellated;
+        } = setup.control;
+        let tessellated = setup.shaders.vertex.tessellated;
         let depth_base = r.get(reg::RB_DEPTH_INFO) & 0xFFF;
         let depth_key = (
             depth_base,
@@ -690,7 +322,7 @@ impl VulkanRenderer {
                 &self.pending_clears,
                 &self.pending_depth_clears,
             ),
-            pass: !self.open_pass_is((*keys, depth_base), depth_key)
+            pass: !self.open_pass_is((*keys, depth_base), depth_key, gamma)
                 || (self.pass_tessellated != tessellated && env_once!("FREY_TESS_PASS").is_some()),
             height: scissor.offset.y as u32 + scissor.extent.height > self.pass_height,
             query: self.counting_samples && self.slot.open_query_scale != Some(sample_scale),
@@ -734,7 +366,7 @@ impl VulkanRenderer {
         &self,
         registers: &Registers,
         draw: &Draw,
-        inputs: &DrawKeyInputs,
+        setup: &DrawSetup<'_>,
         colors: &DrawColorTargets,
         rectangles: bool,
     ) -> RasterPipeline {
@@ -744,16 +376,17 @@ impl VulkanRenderer {
             clip_disabled,
             alpha_to_coverage,
             ..
-        } = inputs.control;
+        } = setup.control;
         let DrawColorTargets {
             keys,
             targets,
+            gamma,
             color_mask,
         } = *colors;
         let topology = if rectangles {
             vk::PrimitiveTopology::TRIANGLE_LIST
         } else {
-            inputs.topology
+            setup.list.topology
         };
         let blend = if color_control & (1 << 5) != 0 {
             [0; MAX_TARGETS]
@@ -763,13 +396,13 @@ impl VulkanRenderer {
                 blend_control_for_mask(registers.get(reg::BLEND_REGISTERS[target]), mask)
             })
         };
-        let formats = pipeline_attachment_formats(keys);
+        let formats = pipeline_attachment_formats(keys, gamma);
         let mut key = PipelineKey {
             formats,
             clip_disabled,
             samples: target_key.samples.max(1),
-            vertex: inputs.vertex,
-            pixel: inputs.pixel,
+            vertex: setup.shaders.vertex.key,
+            pixel: setup.shaders.pixel.key,
             blend,
             targets,
             color_mask,
@@ -874,14 +507,12 @@ impl VulkanRenderer {
         &mut self,
         bus: &mut dyn GpuBus,
         draw: &Draw,
-        indices: &[u32],
-        cached_indices: Option<index_cache::Range>,
-        inputs: DrawKeyInputs,
+        setup: &DrawSetup<'_>,
     ) -> Result<Option<DrawRasterPlan>, String> {
         let DrawControl {
             target_key, scale, ..
-        } = inputs.control;
-        if indices.is_empty() && cached_indices.is_none() {
+        } = setup.control;
+        if setup.indices.is_empty() && setup.list.range.is_none() {
             self.ignored_note(&format!(
                 "draw without indices skipped (primitive {})",
                 draw.primitive()
@@ -892,6 +523,7 @@ impl VulkanRenderer {
         let DrawColorTargets {
             keys,
             targets,
+            gamma,
             color_mask,
         } = colors;
         // Debugging (env FREY_LOG_FRAME_DRAWS=<frame>): the images each draw of that frame
@@ -915,14 +547,14 @@ impl VulkanRenderer {
             eprintln!("frame draw targets: scale {scale} mask {color_mask:04X} {images:?}");
         }
         let registers = bus.registers();
-        self.note_raster_state(registers, &inputs.control);
+        self.note_raster_state(registers, &setup.control);
         let scissor = Self::draw_scissor(registers, target_key.pitch, scale);
         let empty_scissor = scissor.extent.width == 0 || scissor.extent.height == 0;
         let log_pixel_key = env_once!("FREY_LOG_PIXEL_KEY");
         let log_draw_index = env_once!("FREY_LOG_DRAW_INDEX");
         // No raster work can reach the recorder with this scissor. Shader checks, export
         // synchronization and colour/depth alias bookkeeping have already run.
-        let can_skip = !inputs.exporting
+        let can_skip = !setup.shaders.exporting()
             && self.log_left == 0
             && log_pixel_key.is_none()
             && log_draw_index.is_none()
@@ -931,14 +563,14 @@ impl VulkanRenderer {
             && debug().dump_draw.is_none()
             && debug().skip_texture.is_none();
         if empty_scissor && can_skip {
-            self.note_empty_scissor(bus.registers(), draw, inputs.exporting);
+            self.note_empty_scissor(bus.registers(), draw, setup.shaders.exporting());
             return Ok(None);
         }
 
-        let projection = DrawViewport::from_registers(registers, &inputs.control);
+        let projection = DrawViewport::from_registers(registers, &setup.control);
         let position_cull_late = if can_skip
             && projection.vport_snap[0] != 0.0
-            && self.can_cull_triangles(draw, inputs.tessellated)
+            && self.can_cull_triangles(draw, setup.shaders.vertex.tessellated)
             && self.position_bounds.misses(
                 bus,
                 draw,
@@ -947,7 +579,7 @@ impl VulkanRenderer {
                 projection.transform[0],
                 scissor,
             ) {
-            let blocked = self.cull_blockers(bus.registers(), &inputs, &keys, scissor);
+            let blocked = self.cull_blockers(bus.registers(), setup, (&keys, gamma), scissor);
             if !blocked.blocks() {
                 self.position_culled[0][0] += 1;
                 self.position_culled[0][1] += u64::from(draw.count());
@@ -959,29 +591,18 @@ impl VulkanRenderer {
         };
 
         // geometry::indices marks rectangle lists with the patch topology.
-        let rectangles =
-            inputs.topology == vk::PrimitiveTopology::PATCH_LIST && !inputs.tessellated;
-        let RasterPipeline {
-            key,
-            topology,
-            raster,
-            blend_state,
-            depth_clamp_draw,
-            eds3,
-        } = self.raster_pipeline(bus.registers(), draw, &inputs, &colors, rectangles);
+        let rectangles = setup.list.topology == vk::PrimitiveTopology::PATCH_LIST
+            && !setup.shaders.vertex.tessellated;
+        let pipeline = self.raster_pipeline(bus.registers(), draw, setup, &colors, rectangles);
         Ok(Some(DrawRasterPlan {
             projection,
             rectangles,
-            topology,
-            key,
-            raster,
-            blend_state,
-            depth_clamp_draw,
-            eds3,
+            pipeline,
             scissor,
             empty_scissor,
             position_cull_late,
             keys,
+            gamma,
             color_mask,
             log_pixel_key,
             log_draw_index,

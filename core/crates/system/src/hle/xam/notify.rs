@@ -76,8 +76,8 @@ pub fn x_notify_get_next(call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(1))
 }
 
-/// XNotifyPositionUI and XNotifyDelayUI control the system overlay. Frey has
-/// no overlay to configure. Leave the caller and XNotifyGetNext queue running.
-pub fn configure_notification_ui(_call: &mut Call) -> Result<Outcome, Failure> {
+/// Frey has no dashboard overlay. Accept notification settings and custom
+/// action registration without generating button presses or changing the queue.
+pub fn configure_overlay(_call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(0))
 }

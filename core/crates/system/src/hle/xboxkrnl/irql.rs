@@ -42,6 +42,7 @@ impl Call<'_> {
 
     fn release_spin_lock(&mut self, lock: u32) -> Result<(), Failure> {
         Ok(crate::system::fast_calls::release_spin_lock(
+            self.state,
             self.memory,
             lock,
         )?)

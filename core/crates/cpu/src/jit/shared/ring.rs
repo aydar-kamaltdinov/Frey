@@ -457,10 +457,7 @@ fn wait_for_workers<M: Memory + Send + 'static>(
     let began = super::super::trace::now_nanos();
     let mut said = false;
     cache.leave_waiting.store(true, Ordering::SeqCst);
-    let mut queue = cache
-        .queue
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
+    let mut queue = cache.lock_queue();
     // A worker wakes the compiler under the queue lock: the check below and the sleep after
     // it cannot miss a wake between them
     let left = loop {

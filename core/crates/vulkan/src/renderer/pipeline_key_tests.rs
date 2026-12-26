@@ -25,18 +25,21 @@ fn key(format: u32) -> PipelineKey {
         cull: 0,
         topology: vk::PrimitiveTopology::TRIANGLE_LIST.as_raw(),
         depth: 0,
-        formats: pipeline_attachment_formats([
-            Some(TargetKey {
-                base: 0,
-                format,
-                pitch: 1280,
-                samples: 1,
-                msaa: 0,
-            }),
-            None,
-            None,
-            None,
-        ]),
+        formats: pipeline_attachment_formats(
+            [
+                Some(TargetKey {
+                    base: 0,
+                    format,
+                    pitch: 1280,
+                    samples: 1,
+                    msaa: 0,
+                }),
+                None,
+                None,
+                None,
+            ],
+            GammaTargets::default(),
+        ),
         clip_disabled: false,
         samples: 1,
     }

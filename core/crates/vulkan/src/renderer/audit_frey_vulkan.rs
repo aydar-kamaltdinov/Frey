@@ -18,6 +18,36 @@ impl GpuBus for Bus {
 
 #[test]
 #[ignore = "requires an available headless Vulkan device"]
+fn linear_r8_refresh_keeps_the_snapshot_and_skips_row_padding() {
+    const BASE: u32 = 0x200_000;
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    let mut bus = frey_gpu::replay::ReplayBus::default();
+    // Two rows of four texels at a pitch of 32. Padding must never become row two.
+    let words = [
+        FETCH_TYPE_TEXTURE | (1 << 22),
+        BASE | frey_gpu::texture::FORMAT_8,
+        3 | (1 << 13),
+        0,
+        0,
+        TEXTURE_DIMENSION_2D << 9,
+    ];
+    renderer.texture_words(&mut bus, words).unwrap();
+    bus.write_physical(BASE, 0x0102_0304);
+    bus.write_physical(BASE + 4, u32::MAX);
+    bus.write_physical(BASE + 32, 0x0506_0708);
+    renderer.texture_words(&mut bus, words).unwrap();
+    bus.write_physical(BASE, 0);
+    renderer.finish().unwrap();
+    let texture = renderer.textures.values().next().unwrap();
+    let pixels = renderer
+        .context
+        .read_image(&texture.image, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .unwrap();
+    assert_eq!(pixels, [1, 2, 3, 4, 5, 6, 7, 8]);
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
 fn fixed_cube_from_guest_memory_keeps_its_texel_format() {
     let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
     let mut bus = Bus {
@@ -130,7 +160,10 @@ fn resolved_cube_replaces_an_image_when_its_face_size_changes() {
     add_faces(&mut renderer, 128, vk::Format::R16_UNORM);
     let fixed = renderer.resolved_cube(BASE, 128).unwrap().unwrap();
     assert_ne!(rgba, fixed);
-    assert_eq!(renderer.resolved_cubes[&BASE].image.format, vk::Format::R16_UNORM);
+    assert_eq!(
+        renderer.resolved_cubes[&BASE].image.format,
+        vk::Format::R16_UNORM
+    );
     let copies = renderer.passes_begun[1];
     assert_eq!(renderer.resolved_cube(BASE, 128).unwrap(), Some(fixed));
     assert_eq!(renderer.passes_begun[1], copies);
@@ -269,13 +302,12 @@ fn a_texture_takes_each_block_of_rows_from_the_output_that_wrote_it_last() {
             0,
         ])
     };
-    let parts = |renderer: &mut VulkanRenderer, height| match renderer
-        .texture_parts(&fetch(height), A)
-    {
-        TextureParts::Outputs(parts) => parts,
-        TextureParts::Memory => panic!("read from memory"),
-        TextureParts::Cells(_) => panic!("cells of a texture"),
-    };
+    let parts =
+        |renderer: &mut VulkanRenderer, height| match renderer.texture_parts(&fetch(height), A) {
+            TextureParts::Outputs(parts) => parts,
+            TextureParts::Memory => panic!("read from memory"),
+            TextureParts::Cells(_) => panic!("cells of a texture"),
+        };
     let part = |source, from_y, to_y, rows| Part {
         source: Source::Live(source),
         from_y,
@@ -387,7 +419,10 @@ fn a_store_right_after_the_watch_makes_the_cached_vertex_copy_stale() {
         version: 0,
         watched: false,
     };
-    let key = vertex_cache::VertexBufferKey { address: ADDRESS, endian: 2 };
+    let key = vertex_cache::VertexBufferKey {
+        address: ADDRESS,
+        endian: 2,
+    };
     let mut upload = |bus: &mut RacingBus| {
         renderer
             .upload_vertex_words_looked_up(bus, key.address, key.endian, 4, 4, 0)
@@ -452,7 +487,10 @@ fn volatile_vertex_upload_observes_writes_within_the_same_submission() {
         version: 0,
         lend: true,
     };
-    let key = vertex_cache::VertexBufferKey { address: ADDRESS, endian: 2 };
+    let key = vertex_cache::VertexBufferKey {
+        address: ADDRESS,
+        endian: 2,
+    };
     let history = renderer.vertex_rewrites.entry(key).or_default();
     for frame in 1..=4 {
         history.is_volatile(frame, true);
@@ -794,11 +832,9 @@ fn colour_band_leaves_packed_depth_rows_for_an_8888_fetch() {
         .set(reg::RB_COPY_DEST_PITCH, WIDTH | (ROWS << 16));
     renderer.resolve_depth(&mut bus, area, [0, 0]).unwrap();
     let memory = renderer.resolved[&DESTINATION].memory;
-    assert!(
-        renderer.packed_depth[&DESTINATION]
-            .memory
-            .same_rows(&memory)
-    );
+    assert!(renderer.packed_depth[&DESTINATION]
+        .memory
+        .same_rows(&memory));
     renderer.park(DESTINATION);
     let color = renderer
         .context
@@ -810,7 +846,6 @@ fn colour_band_leaves_packed_depth_rows_for_an_8888_fetch() {
         )
         .unwrap();
     renderer.clear_new_image(color.image);
-    renderer.resolved_writes += 1;
     renderer.resolved_generation += 1;
     let output = Resolved::new(
         color,
@@ -838,8 +873,7 @@ fn colour_band_leaves_packed_depth_rows_for_an_8888_fetch() {
         1 << 9,
     ];
     for (index, word) in words.into_iter().enumerate() {
-        bus.registers
-            .set(reg::FETCH_CONSTANTS + index as u32, word);
+        bus.registers.set(reg::FETCH_CONSTANTS + index as u32, word);
     }
     let decoded = FetchConstant::decode(&words);
     let TextureParts::Outputs(parts) = renderer.texture_parts(&decoded, DESTINATION) else {
@@ -853,11 +887,7 @@ fn colour_band_leaves_packed_depth_rows_for_an_8888_fetch() {
     );
     renderer.texture(&mut bus, 0).unwrap();
     renderer.finish().unwrap();
-    let cropped = renderer
-        .cropped
-        .values()
-        .next()
-        .expect("stitched texture");
+    let cropped = renderer.cropped.values().next().expect("stitched texture");
     let bytes = renderer
         .context
         .read_image(&cropped.image, cropped.layout)
@@ -865,7 +895,9 @@ fn colour_band_leaves_packed_depth_rows_for_an_8888_fetch() {
     let split = (WIDTH * ROWS * 4) as usize;
     assert_eq!(bytes.len(), 2 * split);
     assert!(
-        bytes[..split].chunks_exact(4).all(|pixel| pixel == [0, 0, 0, 0]),
+        bytes[..split]
+            .chunks_exact(4)
+            .all(|pixel| pixel == [0, 0, 0, 0]),
         "colour rows"
     );
     // Identity 8:8:8:8 puts the low byte (stencil) in red.
@@ -960,7 +992,7 @@ fn depth_only_draw_takes_the_open_pass_formats() {
     // Not VK_FORMAT_UNDEFINED for the pass's attachment (Turnip lost the colour drawn
     // after such a pipeline in Fable II's scene pass)
     assert_eq!(
-        pipeline_attachment_formats(targets)[0],
+        pipeline_attachment_formats(targets, GammaTargets::default())[0],
         vk::Format::R16G16B16A16_SFLOAT
     );
     let (targets, count) = depth_only_targets(None);
@@ -1049,8 +1081,8 @@ fn tiled_resolve_keeps_scene_when_other_rectangles_are_scissored_out() {
     }
     // gpu-005's homebrew float2 pass-through shader, not game-derived microcode.
     const VERTEX_SHADER: [u32; 15] = [
-        0x10011002, 0x00001200, 0xc4000000, 0, 0x1003c200, 0x22000000, 0x00080000, 0x00253b48,
-        2, 0xc80f803e, 0, 0xc2000000, 0, 0, 0,
+        0x10011002, 0x00001200, 0xc4000000, 0, 0x1003c200, 0x22000000, 0x00080000, 0x00253b48, 2,
+        0xc80f803e, 0, 0xc2000000, 0, 0, 0,
     ];
     const WIDTH: u32 = 32;
     const ROWS: u32 = 32;
@@ -1337,21 +1369,65 @@ fn restore_float10_changes_the_draw_texture_stamp_and_view() {
 
 #[test]
 #[ignore = "requires an available headless Vulkan device"]
+fn converted_texture_cache_distinguishes_generated_mips() {
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    let mut bus = frey_gpu::replay::ReplayBus::default();
+    for (format, bits) in [(frey_gpu::texture::FORMAT_8, 8), (FORMAT_16, 16)] {
+        let target = crate::texture_sign::converted_format([bits; 4]);
+        let can_blit = renderer
+            .samplers
+            .supports_linear_blit(&renderer.context.device, target);
+        let mut words = [
+            FETCH_TYPE_TEXTURE | (1 << 22) | (1 << 2), // signed red
+            0x200_000 | format,
+            31 | (31 << 13),
+            0,
+            0,
+            TEXTURE_DIMENSION_2D << 9,
+        ];
+        let base = renderer.texture_words(&mut bus, words).unwrap();
+        words[4] = 3 << 6;
+        let chain = renderer.texture_words(&mut bus, words).unwrap();
+        let image = renderer
+            .textures
+            .values()
+            .find(|texture| texture.image.image == chain.image)
+            .expect("cached image");
+        assert_eq!(
+            image.image.levels,
+            if can_blit { 4 } else { 1 },
+            "format {format}"
+        );
+        assert_eq!(chain.handle != base.handle, can_blit, "format {format}");
+        words[4] = 0;
+        assert_eq!(
+            renderer.texture_words(&mut bus, words).unwrap().handle,
+            base.handle
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
 fn memory_texture_memo_survives_unrelated_upload_but_not_guest_write() {
     const BASE: u32 = 0x200_000;
     const REWRITTEN: usize = 2;
     let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
     let mut bus = frey_gpu::replay::ReplayBus::default();
-    let words = |address| [
-        FETCH_TYPE_TEXTURE | (1 << 22),
-        address | FORMAT_8_8_8_8,
-        31 | (31 << 13),
-        (1 << 3 | 2 << 6 | 3 << 9) << 1,
-        0,
-        TEXTURE_DIMENSION_2D << 9,
-    ];
+    let words = |address| {
+        [
+            FETCH_TYPE_TEXTURE | (1 << 22),
+            address | FORMAT_8_8_8_8,
+            31 | (31 << 13),
+            (1 << 3 | 2 << 6 | 3 << 9) << 1,
+            0,
+            TEXTURE_DIMENSION_2D << 9,
+        ]
+    };
     let first = renderer.texture_words(&mut bus, words(BASE)).unwrap();
-    renderer.texture_words(&mut bus, words(BASE + 0x10000)).unwrap();
+    renderer
+        .texture_words(&mut bus, words(BASE + 0x10000))
+        .unwrap();
     let again = renderer.texture_words(&mut bus, words(BASE)).unwrap();
     assert_eq!(again.handle, first.handle);
     assert_eq!(renderer.texture_memo_hits, 1);
@@ -1564,13 +1640,17 @@ fn copies_after_a_refused_one(polled: bool) -> u64 {
     };
     let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
 
-    renderer.texture_volume(&mut bus, ADDRESS, &words, &fetch).unwrap();
+    renderer
+        .texture_volume(&mut bus, ADDRESS, &words, &fetch)
+        .unwrap();
     if polled {
         for texture in renderer.textures.values_mut() {
             texture.volatility.volatile_until = u64::MAX;
         }
         // Its first copy as a polled texture takes the hash
-        renderer.texture_volume(&mut bus, ADDRESS, &words, &fetch).unwrap();
+        renderer
+            .texture_volume(&mut bus, ADDRESS, &words, &fetch)
+            .unwrap();
     }
     // A polled texture is looked at once a submission
     renderer.flush().unwrap();
@@ -1583,8 +1663,12 @@ fn copies_after_a_refused_one(polled: bool) -> u64 {
     assert!(refused.is_err() && renderer.restart_draw);
 
     // The second try copies it; after that it is current
-    renderer.texture_volume(&mut bus, ADDRESS, &words, &fetch).unwrap();
-    renderer.texture_volume(&mut bus, ADDRESS, &words, &fetch).unwrap();
+    renderer
+        .texture_volume(&mut bus, ADDRESS, &words, &fetch)
+        .unwrap();
+    renderer
+        .texture_volume(&mut bus, ADDRESS, &words, &fetch)
+        .unwrap();
     let copies = renderer.upload_reasons[REWRITTEN] - before;
     renderer.finish().unwrap();
     copies
@@ -1627,7 +1711,11 @@ fn short_vertex_binding_never_reads_the_next_allocation() {
     });
     let size = reg::FETCH_CONSTANTS + 1;
     bus.registers().set(size, (4 << 2) | 2);
-    let mut full = || renderer.upload_vertex_words(&mut bus, 0, 4, 0, true).unwrap();
+    let mut full = || {
+        renderer
+            .upload_vertex_words(&mut bus, 0, 4, 0, true)
+            .unwrap()
+    };
     full();
     assert!(full().in_cache);
 
@@ -1635,7 +1723,9 @@ fn short_vertex_binding_never_reads_the_next_allocation() {
     let dump = VulkanRenderer::vertex_words(&mut bus, 0, 4, true).unwrap();
     assert_eq!(dump, [1, 2, 0, 0]);
     for first in [0, 1, 3] {
-        let slot = renderer.upload_vertex_words(&mut bus, 0, 4, first, true).unwrap();
+        let slot = renderer
+            .upload_vertex_words(&mut bus, 0, 4, first, true)
+            .unwrap();
         assert!(!slot.in_cache);
         let start = slot.base.wrapping_add(first) as usize;
         let mapped = renderer.slot.upload.mapped().unwrap();

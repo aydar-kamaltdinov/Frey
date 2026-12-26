@@ -6,6 +6,8 @@
 //! swaps and checked the source and destination sizes. Each thread writes disjoint texel
 //! rows, including a partial final block row, with no dependency on Vulkan object lifetime.
 
+pub(crate) mod texels;
+
 use frey_gpu::tiling;
 
 use crate::xenos_formats::{

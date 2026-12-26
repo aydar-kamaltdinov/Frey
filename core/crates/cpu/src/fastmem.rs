@@ -17,33 +17,18 @@
 //! pages (Apple silicon's 16 KiB) cannot show. Elsewhere `Fastmem::new` gives None and the
 //! page-table path stays. Env FREY_FASTMEM=0 turns it off.
 
-#![cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
-    allow(dead_code, unused_imports)
-)]
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
+mod dma_views;
 
-use std::ffi::c_void;
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "android")),
+    path = "fastmem/unavailable.rs"
+)]
+mod mapping;
+pub use mapping::monotonic_nanos;
 
 /// Host page size fastmem works with
 pub const HOST_PAGE: usize = 4096;
-/// The reservation: every 32-bit effective address plus one PROT_NONE guard page so a
-/// multi-byte access near 0xFFFF_FFFF faults cleanly into the slow path instead of crossing
-/// past the 4 GiB reservation into unrelated host memory.
-const SPAN: usize = (1 << 32) + HOST_PAGE;
-
-pub struct Fastmem {
-    /// The reservation's start: guest address `a` is at `base + a`
-    base: *mut u8,
-    /// The physical memory object and its own mapping (the system's view)
-    fd: i32,
-    physical: *mut u8,
-    physical_size: usize,
-}
-
-// SAFETY: the mappings are process-wide; mmap/mprotect are thread-safe and the pointers are
-// only used to compute addresses for them
-unsafe impl Send for Fastmem {}
-unsafe impl Sync for Fastmem {}
 
 /// Host page protection applied to fastmem guest views.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,71 +41,40 @@ pub enum Protection {
     ReadWrite,
 }
 
+pub struct Fastmem {
+    /// The reservation's start: guest address `a` is at `base + a`
+    base: *mut u8,
+    /// The physical memory object and its own mapping (the system's view)
+    physical: *mut u8,
+    physical_size: usize,
+    backing: mapping::Backing,
+}
+
+// SAFETY: the mappings are process-wide; mmap/mprotect are thread-safe and the pointers are
+// only used to compute addresses for them
+unsafe impl Send for Fastmem {}
+unsafe impl Sync for Fastmem {}
+
 impl Fastmem {
     /// The physical memory object of `physical_size` bytes and the reservation, when the host
     /// supports fastmem (and it is not turned off).
     pub fn new(physical_size: usize) -> Option<Self> {
-        if std::env::var("FREY_FASTMEM").as_deref() == Ok("0") {
-            return None;
-        }
-        Self::create(physical_size)
+        Self::create(physical_size, None)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn create(physical_size: usize) -> Option<Self> {
-        // SAFETY: plain system calls; every result is checked and cleaned up on failure
-        unsafe {
-            if libc::sysconf(libc::_SC_PAGESIZE) as usize != HOST_PAGE {
-                return None;
-            }
-            let name = c"frey-physical";
-            let fd = libc::syscall(libc::SYS_memfd_create, name.as_ptr(), libc::MFD_CLOEXEC) as i32;
-            if fd < 0 {
-                return None;
-            }
-            if libc::ftruncate(fd, physical_size as libc::off_t) != 0 {
-                libc::close(fd);
-                return None;
-            }
-            let physical = libc::mmap(
-                std::ptr::null_mut(),
-                physical_size,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd,
-                0,
-            );
-            if physical == libc::MAP_FAILED {
-                libc::close(fd);
-                return None;
-            }
-            let base = libc::mmap(
-                std::ptr::null_mut(),
-                SPAN,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
-                -1,
-                0,
-            );
-            if base == libc::MAP_FAILED {
-                libc::munmap(physical, physical_size);
-                libc::close(fd);
-                return None;
-            }
-            install_handler();
-            BASE.store(base as usize, std::sync::atomic::Ordering::Relaxed);
-            Some(Self {
-                base: base.cast(),
-                fd,
-                physical: physical.cast(),
-                physical_size,
-            })
-        }
+    /// The caller retains the Vulkan import, while Fastmem owns the CPU descriptor.
+    ///
+    /// # Safety
+    /// The file must contain at least physical_size bytes of coherent shared RAM
+    /// for the entire lifetime of this Fastmem and must never be truncated.
+    pub unsafe fn from_dma_buf(fd: std::fs::File, physical_size: usize) -> Option<Self> {
+        Self::create(physical_size, Some(fd))
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    fn create(_physical_size: usize) -> Option<Self> {
-        None
+    /// The reservation survives a DMA-BUF mapping failure, but no access through
+    /// it can succeed again. Fault sites must then use the software path.
+    pub fn views_active(&self) -> bool {
+        self.backing.active()
     }
 
     /// Where guest address 0 is
@@ -136,44 +90,13 @@ impl Fastmem {
     /// Shows physical bytes `offset..offset + bytes` at guest address `address` (both host
     /// page aligned), writable or read-only.
     pub fn map(&self, address: u32, offset: usize, bytes: usize, writable: bool) {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        // SAFETY: inside our reservation (MAP_FIXED replaces what was there)
-        unsafe {
-            debug_assert!(offset + bytes <= self.physical_size);
-            let protection = if writable {
-                libc::PROT_READ | libc::PROT_WRITE
-            } else {
-                libc::PROT_READ
-            };
-            libc::mmap(
-                self.base.add(address as usize).cast::<c_void>(),
-                bytes,
-                protection,
-                libc::MAP_SHARED | libc::MAP_FIXED,
-                self.fd,
-                offset as libc::off_t,
-            );
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let _ = (address, offset, bytes, writable);
+        debug_assert!(offset + bytes <= self.physical_size);
+        self.replace(address, bytes, Some((offset, writable)));
     }
 
     /// Makes `bytes` at `address` inaccessible again (unmapped guest pages).
     pub fn unmap(&self, address: u32, bytes: usize) {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        // SAFETY: inside our reservation
-        unsafe {
-            libc::mmap(
-                self.base.add(address as usize).cast::<c_void>(),
-                bytes,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED,
-                -1,
-                0,
-            );
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let _ = (address, bytes);
+        self.replace(address, bytes, None);
     }
 
     /// Write protection of a mapped range.
@@ -187,39 +110,6 @@ impl Fastmem {
                 Protection::Read
             },
         );
-    }
-
-    /// Sets host memory protection (`PROT_NONE`, `PROT_READ`, or `PROT_READ | PROT_WRITE`) on
-    /// a mapped fastmem range.
-    pub fn protect_mode(&self, address: u32, bytes: usize, mode: Protection) {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        // SAFETY: inside our reservation
-        unsafe {
-            let protection = match mode {
-                Protection::None => libc::PROT_NONE,
-                Protection::Read => libc::PROT_READ,
-                Protection::ReadWrite => libc::PROT_READ | libc::PROT_WRITE,
-            };
-            libc::mprotect(
-                self.base.add(address as usize).cast::<c_void>(),
-                bytes,
-                protection,
-            );
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let _ = (address, bytes, mode);
-    }
-}
-
-impl Drop for Fastmem {
-    fn drop(&mut self) {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        // SAFETY: our mappings and descriptor
-        unsafe {
-            libc::munmap(self.base.cast(), SPAN);
-            libc::munmap(self.physical.cast(), self.physical_size);
-            libc::close(self.fd);
-        }
     }
 }
 
@@ -488,8 +378,6 @@ static FAULTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 /// The same by the guest address's top 4 bits (statistics: windows, MMIO, image)
 static FAULTS_BY_REGION: [std::sync::atomic::AtomicU64; 16] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 16];
-/// The base, for the fault address's guest address (statistics)
-static BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Faults of generated code sent to slow paths so far
 pub fn faults() -> u64 {
@@ -522,19 +410,6 @@ thread_local! {
     static LAST_FAULT: std::cell::Cell<Option<FaultInfo>> = const { std::cell::Cell::new(None) };
 }
 
-/// The monotonic clock the handler stamps faults with, in nanoseconds
-pub fn monotonic_nanos() -> u64 {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    // SAFETY: a plain clock read into a local (async-signal-safe)
-    unsafe {
-        let mut time: libc::timespec = std::mem::zeroed();
-        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time);
-        time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    0
-}
-
 /// This thread's last fault sent to a slow path, once.
 pub fn take_last_fault() -> Option<FaultInfo> {
     LAST_FAULT.with(|last| last.take())
@@ -552,76 +427,4 @@ pub fn record_persistent_fault(site: usize) {
 /// The fault sites the signal handler consults on this thread (the JIT sets them as it runs).
 pub fn set_active_sites(sites: *const FaultSites) {
     ACTIVE_SITES.with(|active| active.set(sites));
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-static PREVIOUS: std::sync::OnceLock<[libc::sigaction; 2]> = std::sync::OnceLock::new();
-
-/// Installs the SIGSEGV/SIGBUS handler once, keeping the previous ones to chain to.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn install_handler() {
-    PREVIOUS.get_or_init(|| {
-        // SAFETY: a handler installed the documented way; the previous ones kept to chain
-        unsafe {
-            let mut previous: [libc::sigaction; 2] = std::mem::zeroed();
-            for (index, signal) in [libc::SIGSEGV, libc::SIGBUS].into_iter().enumerate() {
-                let mut action: libc::sigaction = std::mem::zeroed();
-                action.sa_sigaction = handler as *const () as usize;
-                action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
-                libc::sigemptyset(&mut action.sa_mask);
-                libc::sigaction(signal, &action, &mut previous[index]);
-            }
-            previous
-        }
-    });
-}
-
-/// A fault at a recorded access of generated code resumes at its slow path; anything else goes
-/// to the handler that was there before (or the default action).
-#[cfg(any(target_os = "linux", target_os = "android"))]
-extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *mut c_void) {
-    // SAFETY: the kernel's signal frame; only reads of our own table and the pc are done
-    unsafe {
-        #[cfg(target_arch = "aarch64")]
-        {
-            let entered = monotonic_nanos();
-            let context = &mut *context.cast::<libc::ucontext_t>();
-            let pc = context.uc_mcontext.pc as usize;
-            let sites = ACTIVE_SITES.with(|active| active.get());
-            if !sites.is_null() {
-                if let Some((resume, site)) = (*sites).resume(pc) {
-                    context.uc_mcontext.pc = resume as u64;
-                    FAULTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let guest = (context.uc_mcontext.fault_address as usize)
-                        .wrapping_sub(BASE.load(std::sync::atomic::Ordering::Relaxed));
-                    FAULTS_BY_REGION[(guest >> 28) & 15]
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    LAST_FAULT.with(|last| {
-                        last.set(Some(FaultInfo {
-                            entered,
-                            guest: guest as u32,
-                            site,
-                        }))
-                    });
-                    return;
-                }
-            }
-        }
-        let index = if signal == libc::SIGBUS { 1 } else { 0 };
-        let Some(previous) = PREVIOUS.get() else {
-            return;
-        };
-        let previous = &previous[index];
-        if previous.sa_flags & libc::SA_SIGINFO != 0 && previous.sa_sigaction > 1 {
-            let chained: extern "C" fn(i32, *mut libc::siginfo_t, *mut c_void) =
-                std::mem::transmute(previous.sa_sigaction);
-            chained(signal, info, context);
-        } else if previous.sa_sigaction > 1 {
-            let chained: extern "C" fn(i32) = std::mem::transmute(previous.sa_sigaction);
-            chained(signal);
-        } else {
-            // Default action: restore it and return, so the fault repeats and terminates
-            libc::signal(signal, libc::SIG_DFL);
-        }
-    }
 }

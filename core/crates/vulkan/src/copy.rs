@@ -15,7 +15,7 @@ const VERTEX_SPIRV: &[u8] = include_bytes!("copy/copy.vert.spv");
 const FRAGMENT_SPIRV: &[u8] = include_bytes!("copy/copy.frag.spv");
 /// The fragment shader's push constant: the source origin minus the destination origin, the
 /// colour scale (a resolve's exponent bias; 1 otherwise) and the gather (`Gather`) with the
-/// clamp in bits 9-11 (`Clamp`)
+/// conversion starting at bit 9 (`Clamp`)
 const PUSH_BYTES: u32 = 16;
 
 /// How a destination pixel takes the source (`copy/copy.frag`): one texel, or the samples of a
@@ -69,11 +69,11 @@ pub const FORMATS: [vk::Format; 8] = [
     vk::Format::R16_SFLOAT,
     vk::Format::R16_UNORM,
 ];
-/// Bits 9-11 of the gather word: the result clamped (`Clamp`)
+/// First conversion bit in the gather word (`Clamp`)
 const CLAMP_SHIFT: u32 = 9;
 
-/// The range a copy clamps its result to: what a resolve into a fixed-point format stores
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Conversion applied by the copy shader when storing or reading a resolve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Clamp {
     None,
     /// 0..1 (unsigned normalized)
@@ -90,6 +90,31 @@ pub enum Clamp {
     /// fixed-point format with an integer number format stores the integers, and the output
     /// holds what a fetch of them reads as a fraction (an integer fetch times the range again)
     Unsigned16Integer,
+    /// The word of an 8:8:8:8 texel as the four fields of a 2:10:10:10 one: a 2:10:10:10
+    /// texture of an 8:8:8:8 output reads its bits
+    Word8888As2101010,
+    /// The same, the word with red and blue swapped (`RESOLVE_SWAP_RED_BLUE`)
+    SwappedWord8888As2101010,
+    /// Map selected image channels from [0, 1] to [-1, 1] before sampling.
+    Biased(u8),
+}
+
+impl Clamp {
+    // copy.frag: three range bits followed by the four biased channel bits.
+    fn code(self) -> u32 {
+        const RANGE_BITS: u32 = 3;
+        match self {
+            Self::None => 0,
+            Self::Unit => 1,
+            Self::SignedUnit => 2,
+            Self::Float7e3Bits => 3,
+            Self::Float7e3Range => 4,
+            Self::Unsigned16Integer => 5,
+            Self::Word8888As2101010 => 6,
+            Self::SwappedWord8888As2101010 => 7,
+            Self::Biased(mask) => u32::from(mask) << RANGE_BITS,
+        }
+    }
 }
 /// One triangle covers the viewport
 const VERTICES: u32 = 3;
@@ -412,7 +437,7 @@ impl CopyPipeline {
             .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
             .load_op(vk::AttachmentLoadOp::DONT_CARE)
             .store_op(vk::AttachmentStoreOp::STORE)];
-        let gather = gather.code() | (clamp as u32) << CLAMP_SHIFT;
+        let gather = gather.code() | clamp.code() << CLAMP_SHIFT;
         let mut push = [0u8; PUSH_BYTES as usize];
         push[0..4].copy_from_slice(&delta[0].to_le_bytes());
         push[4..8].copy_from_slice(&delta[1].to_le_bytes());

@@ -390,27 +390,40 @@ impl VulkanRenderer {
         }
         Ok(ClassifiedView { view, memory_only })
     }
+
     pub(super) fn texture_memory_result(
         &mut self,
         view: SampledView,
         key: &crate::texture_cache_log::Key,
         words: &[u32; 6],
-        bytes: u32,
     ) -> (SampledView, TextureMemoKind) {
-        let frame = self.frames;
-        let (polled, mip_span) = self.textures.get(key).map_or((false, None), |texture| {
-            let dense = texture.mips.map(|(address, bytes, _)| (address, bytes));
-            let tail = texture.sparse_mips.as_ref().map(|s| (s.address, s.bytes));
-            (texture.is_polled(frame), mip_span(dense, tail))
-        });
-        let footprint = TextureFootprint::new(words, key.0, bytes, mip_span);
         self.refresh_resolve_ranges();
-        let kind = if footprint.overlaps(&self.resolve_ranges) {
+        let kind = self.textures[key].memo_kind(words, key.0, self.frames, &self.resolve_ranges);
+        (view, kind)
+    }
+}
+
+impl Texture {
+    pub(super) fn mip_span(&self) -> Option<(u32, u32)> {
+        let dense = self.mips.map(|(address, bytes, _)| (address, bytes));
+        let tail = self.sparse_mips.as_ref().map(|s| (s.address, s.bytes));
+        mip_span(dense, tail)
+    }
+
+    pub(super) fn memo_kind(
+        &self,
+        words: &[u32; 6],
+        address: u32,
+        frame: u64,
+        resolves: &Ranges,
+    ) -> TextureMemoKind {
+        let footprint = TextureFootprint::new(words, address, self.bytes, self.mip_span());
+        let polled = self.is_polled(frame);
+        if footprint.overlaps(resolves) {
             TextureMemoKind::Full { polled }
         } else {
             TextureMemoKind::Memory { polled, footprint }
-        };
-        (view, kind)
+        }
     }
 }
 

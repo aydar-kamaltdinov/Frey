@@ -20,6 +20,7 @@ use std::sync::{
 use frey_cpu::memory::{Memory, MemoryFault};
 use frey_cpu::state::ThreadState;
 
+use super::io_completion::{Outputs, Ports};
 use super::objects;
 use super::thread_block::ThreadBlock;
 use crate::hle::status;
@@ -31,6 +32,7 @@ use wait_trace::{Completion, WaitStats};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WaitKind {
+    IoCompletion(Outputs),
     Any,
     All,
     /// KeDelayExecutionThread: only the deadline ends it, with STATUS_SUCCESS
@@ -364,6 +366,7 @@ impl GuestThread {
 
 #[derive(Default)]
 pub struct Scheduler {
+    pub(crate) ports: Ports,
     pub(crate) swaps: swap::Swaps,
     pub threads: Vec<GuestThread>,
     /// Finished waits by (thread id, return address, its caller): count and total FILETIME ticks — where
@@ -433,23 +436,25 @@ pub fn evaluate(
     thread: u32,
     now: u64,
 ) -> Result<Option<u32>, MemoryFault> {
-    evaluate_marking(memory, wait, thread, now, &Contended::default())
+    evaluate_held(memory, wait, thread, now, &mut Ports::default())
 }
 
-/// `evaluate` under the `Contended` lock; an unsatisfied wait marks its objects there
-pub fn evaluate_marking(
-    memory: &mut GuestMemory,
-    wait: &Wait,
-    thread: u32,
-    now: u64,
-    contended: &Contended,
-) -> Result<Option<u32>, MemoryFault> {
-    let mut contended = contended.lock().unwrap_or_else(|p| p.into_inner());
-    let result = evaluate_held(memory, wait, thread, now)?;
-    if result.is_none() {
-        contended.extend(wait.objects.iter().copied());
+impl Scheduler {
+    /// Mark unsatisfied waits under the same lock as the initial attempt.
+    pub(crate) fn evaluate_marking(
+        &mut self,
+        memory: &mut GuestMemory,
+        wait: &Wait,
+        thread: u32,
+        now: u64,
+    ) -> Result<Option<u32>, MemoryFault> {
+        let mut contended = self.contended.lock().unwrap_or_else(|p| p.into_inner());
+        let result = evaluate_held(memory, wait, thread, now, &mut self.ports)?;
+        if result.is_none() {
+            contended.extend(wait.objects.iter().copied());
+        }
+        Ok(result)
     }
-    Ok(result)
 }
 
 fn evaluate_held(
@@ -457,8 +462,14 @@ fn evaluate_held(
     wait: &Wait,
     thread: u32,
     now: u64,
+    ports: &mut Ports,
 ) -> Result<Option<u32>, MemoryFault> {
     match wait.kind {
+        WaitKind::IoCompletion(out) => {
+            if let Some(result) = ports.remove(memory, wait.objects[0], thread, out)? {
+                return Ok(Some(result));
+            }
+        }
         WaitKind::Delay => {}
         WaitKind::Any => {
             for (index, &object) in wait.objects.iter().enumerate() {
@@ -545,7 +556,9 @@ impl Scheduler {
                 continue;
             }
             let deadline = wait.deadline;
-            if let Some(result) = evaluate_held(memory, wait, thread.block.kthread, now)? {
+            if let Some(result) =
+                evaluate_held(memory, wait, thread.block.kthread, now, &mut self.ports)?
+            {
                 woke = true;
                 if let (Some(stats), Some((since, _, caller))) =
                     (&mut thread.wait_stats, thread.waiting_since)
@@ -912,6 +925,51 @@ mod tests {
             running: false,
             satisfied_wait: None,
         }
+    }
+
+    #[test]
+    fn io_completion_wakes_one_worker_and_leaves_timeout_outputs_untouched() {
+        use crate::kernel::io_completion::Packet;
+        let mut memory = GuestMemory::new();
+        let mut scheduler = Scheduler::default();
+        initialize(&mut memory, A, ObjectType::Queue, 0).unwrap();
+        scheduler.ports.create(A, 1);
+        for i in 0..2 {
+            let mut worker = blank_thread();
+            worker.block.kthread = THREAD + i * 0x100;
+            let block = B + i * 16;
+            memory.write_u32(block, 0xdeadbeef).unwrap();
+            worker.status = ThreadStatus::Waiting(Wait {
+                objects: vec![A],
+                kind: WaitKind::IoCompletion(Outputs {
+                    key: 0,
+                    context: 0,
+                    io_status: block,
+                }),
+                deadline: Some(50),
+            });
+            scheduler.spawn(worker);
+        }
+        scheduler.wake(&mut memory, 1).unwrap();
+        assert_eq!(scheduler.runnable_count(), 0);
+        let packet = Packet {
+            key: 0,
+            context: 0,
+            status: status::SUCCESS,
+            information: 32,
+        };
+        scheduler.ports.post(&mut memory, A, packet).unwrap();
+        scheduler.ports.post(&mut memory, A, packet).unwrap();
+        scheduler.wake(&mut memory, 20).unwrap();
+        assert_eq!(scheduler.runnable_count(), 1);
+        assert_eq!(memory.read_u64(B).unwrap(), 32);
+        scheduler.wake(&mut memory, 50).unwrap();
+        assert_eq!(
+            scheduler.threads[1].state.gpr[3],
+            u64::from(status::TIMEOUT)
+        );
+        assert_eq!(memory.read_u32(B + 16).unwrap(), 0xdeadbeef);
+        assert_eq!(objects::signal_state(&mut memory, A).unwrap(), 1);
     }
 
     #[test]

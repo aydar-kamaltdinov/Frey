@@ -14,6 +14,7 @@ pub mod map;
 mod pages;
 pub use pages::watch_costs_report;
 mod pool;
+mod single_store;
 pub mod xma;
 pub mod xma_decoder;
 mod xma_frames;
@@ -182,11 +183,40 @@ impl Default for GuestMemory {
     }
 }
 
+// SAFETY: the owner returned with the pointer retains either the physical
+// allocation or the page state that owns the fastmem mapping.
+unsafe impl frey_gpu::bus::GuestRam for GuestMemory {
+    const BYTES: u64 = PHYSICAL_SIZE as u64;
+
+    unsafe fn from_dma_buf(fd: std::fs::File, ram: frey_gpu::bus::RamId) -> Option<Self> {
+        // SAFETY: the renderer supplies a new system-heap allocation of this size.
+        let fastmem = unsafe { frey_cpu::fastmem::Fastmem::from_dma_buf(fd, PHYSICAL_SIZE)? };
+        let mut pages = PageState::new(Some(fastmem));
+        if !pages.views_active() {
+            return None;
+        }
+        pages.enable_dma_reads(ram);
+        Some(Self::with_pages(pages))
+    }
+
+    fn host_memory(&mut self) -> Option<(*mut u8, frey_gpu::bus::HostBacking)> {
+        let owner: frey_gpu::bus::HostBacking = match &self.physical {
+            Physical::Owned(bytes) => bytes.clone(),
+            Physical::Shared(_) => self.pages_state.clone(),
+        };
+        Some((self.physical.as_mut_ptr_shared(), owner))
+    }
+}
+
 impl GuestMemory {
     pub fn new() -> Self {
-        let pages_state = Arc::new(PageState::new(frey_cpu::fastmem::Fastmem::new(
+        Self::with_pages(PageState::new(frey_cpu::fastmem::Fastmem::new(
             PHYSICAL_SIZE,
-        )));
+        )))
+    }
+
+    fn with_pages(pages: PageState) -> Self {
+        let pages_state = Arc::new(pages);
         let physical = match pages_state.fastmem_physical() {
             Some(shared) => Physical::Shared(shared),
             None => Physical::Owned(Arc::new(OwnedPhysical(std::cell::UnsafeCell::new(
@@ -446,21 +476,9 @@ impl GuestMemory {
         }
     }
 
-    /// Direct atomic view of `count` adjacent 32-bit big-endian words inside one unflagged
-    /// physical RAM page, avoiding repeated page-table translations and watch checks.
-    /// Returns `None` when the range is unaligned, spans pages, hits MMIO/debug watches, or
-    /// belongs to a flagged page.
-    #[inline(always)]
-    pub fn direct_ram_words(&self, address: u32, count: usize) -> Option<&[AtomicU32]> {
-        if self.watch.is_some() || watched::range().is_some() {
-            return None;
-        }
-        self.unflagged_ram_words(address, count)
-    }
-
     /// A clean poll guard permits scheduler reads, but never direct guest stores.
     pub(crate) fn checked_word(&self, address: u32) -> Option<u32> {
-        let words = self.ram_words_allowing(address, 1, pages::PAGE_POLL)?;
+        let (_, words) = self.ram_words_allowing(address, 1, pages::PAGE_POLL)?;
         Some(u32::from_be(words[0].load(Ordering::Acquire)))
     }
 
@@ -470,8 +488,7 @@ impl GuestMemory {
 
     pub(crate) fn observe_word(&self, address: u32) -> Option<PollGuard> {
         let epoch = self.pages_state.direct_ram_epoch()?;
-        self.unflagged_ram_words(address, 1)?;
-        let page = self.translate(address, true).ok()? >> PAGE_SHIFT;
+        let (page, _) = self.ram_words_allowing(address, 1, 0)?;
         let guard = self.pages_state.observe(page, address)?;
         // An unmap before the guard took effect could have missed its invalidation.
         (self.pages_state.direct_ram_epoch() == Some(epoch)).then_some(guard)
@@ -482,23 +499,30 @@ impl GuestMemory {
     #[inline]
     fn unflagged_ram_words(&self, address: u32, count: usize) -> Option<&[AtomicU32]> {
         self.ram_words_allowing(address, count, 0)
+            .map(|(_, words)| words)
     }
 
     #[inline]
-    fn ram_words_allowing(&self, address: u32, count: usize, allow: u8) -> Option<&[AtomicU32]> {
-        let bytes = count.checked_mul(4)?;
+    fn ram_words_allowing(
+        &self,
+        address: u32,
+        count: usize,
+        allow: u8,
+    ) -> Option<(usize, &[AtomicU32])> {
+        let remaining = PAGE_SIZE - (address & (PAGE_SIZE - 1));
         if address & 3 != 0
-            || bytes == 0
-            || (address & (PAGE_SIZE - 1)) as usize + bytes > PAGE_SIZE as usize
+            || count == 0
+            || count > remaining as usize / 4
             || is_gpu_register(address)
         {
             return None;
         }
         let start = self.translate(address, true).ok()?;
-        if self.pages_state.flags(start >> PAGE_SHIFT) & !allow != 0 {
+        let page = start >> PAGE_SHIFT;
+        if self.pages_state.flags(page) & !allow != 0 {
             return None;
         }
-        // SAFETY: `start..start + bytes` is 4-byte aligned, stays inside one mapped physical
+        // SAFETY: the words are 4-byte aligned and stay inside one mapped physical
         // RAM page with no GPU/code flags, and `physical` outlives `&self`.
         unsafe {
             let ptr = self
@@ -506,7 +530,7 @@ impl GuestMemory {
                 .as_mut_ptr_shared()
                 .add(start)
                 .cast::<AtomicU32>();
-            Some(std::slice::from_raw_parts(ptr, count))
+            Some((page, std::slice::from_raw_parts(ptr, count)))
         }
     }
 
@@ -592,7 +616,13 @@ impl GuestMemory {
             .unprotect_gpu_read(frames.start << PAGE_SHIFT, frames.end << PAGE_SHIFT);
         self.pages_state.clear_wake_pages(frames.clone());
         if needs_zero {
-            self.physical[frame_bytes(frames.clone())].fill(0);
+            let bytes = frame_bytes(frames.clone());
+            pages_state.writing(
+                self.physical.as_mut_ptr_shared(),
+                bytes.start,
+                bytes.len(),
+                || self.physical[bytes].fill(0),
+            );
         }
         self.touch_pages(frames);
     }
@@ -1069,7 +1099,7 @@ impl GpuBus for GuestMemory {
             self.watch_log.push((true, value));
         }
         let start = gpu_address(physical);
-        self.physical[start..start + 4].copy_from_slice(&value.to_be_bytes());
+        self.store_ram(start, &value.to_be_bytes());
         self.touch(start, 4);
     }
 
@@ -1139,6 +1169,11 @@ impl GpuBus for GuestMemory {
         }
     }
 
+    fn gpu_store_done(&mut self, physical: u32, length: u32, textures: bool) {
+        self.pages_state
+            .gpu_store_done(gpu_address(physical), length as usize, textures);
+    }
+
     fn has_gpu_read(&self, physical: u32, length: u32) -> bool {
         let start = gpu_address(physical);
         let end = (start + length.max(1) as usize).min(PHYSICAL_SIZE);
@@ -1169,12 +1204,22 @@ impl GpuBus for GuestMemory {
         let end = (start + data.len()).min(PHYSICAL_SIZE);
         let first = start >> PAGE_SHIFT;
         let last = (end.max(start + 1) - 1) >> PAGE_SHIFT;
-        self.physical[start..end].copy_from_slice(&data[..end - start]);
+        self.store_ram(start, &data[..end - start]);
         self.touch_pages(first..last + 1);
     }
 }
 
 impl GuestMemory {
+    #[inline]
+    fn store_ram(&mut self, start: usize, data: &[u8]) {
+        self.pages_state
+            .writing(self.physical.as_mut_ptr_shared(), start, data.len(), || {
+                let target = &mut self.physical[start..start + data.len()];
+                // SAFETY: the slice is as long as the data
+                unsafe { single_store::store(target.as_mut_ptr(), data) };
+            });
+    }
+
     /// Copies guest bytes at `address` into `buffer`, page by page, without allocating.
     fn read_slow(&self, address: u32, buffer: &mut [u8]) -> Result<(), MemoryFault> {
         let mut done = 0usize;
@@ -1206,7 +1251,7 @@ impl GuestMemory {
             let chunk = in_page.min(data.len() - done);
             let start = self.translate(current, true)?;
             self.ensure_cpu_accessible(start, chunk);
-            self.physical[start..start + chunk].copy_from_slice(&data[done..done + chunk]);
+            self.store_ram(start, &data[done..done + chunk]);
             self.touch(start, chunk);
             done += chunk;
         }
@@ -1318,7 +1363,7 @@ impl GuestMemory {
                 return Memory::write(self, address, &bytes);
             };
             self.ensure_cpu_accessible(start, N);
-            self.physical[start..start + N].copy_from_slice(&bytes);
+            self.store_ram(start, &bytes);
             self.touch_page(start);
             Ok(())
         } else {
@@ -1370,11 +1415,18 @@ impl Memory for GuestMemory {
         self.pages_state.direct_ram_epoch()
     }
 
-    fn direct_ram_words(&self, address: u32, count: usize) -> Option<&[AtomicU32]> {
-        if is_xma_register(address) {
+    #[inline]
+    fn with_direct_ram_words<T>(
+        &self,
+        address: u32,
+        count: usize,
+        access: impl FnOnce(&[AtomicU32]) -> T,
+    ) -> Option<T> {
+        if self.watch.is_some() || watched::range().is_some() || is_xma_register(address) {
             return None;
         }
-        GuestMemory::direct_ram_words(self, address, count)
+        let (page, words) = self.ram_words_allowing(address, count, 0)?;
+        self.pages_state.with_unpinned_page(page, || access(words))
     }
 
     fn watch_code(&mut self, address: u32) -> Result<(), MemoryFault> {
@@ -1436,27 +1488,29 @@ impl Memory for GuestMemory {
         // SAFETY: an aligned word inside physical memory (translate); other host threads
         // access it only atomically or as plain guest stores, as the console's cores would
         self.ensure_cpu_accessible(start, size);
-        let swapped = unsafe {
-            let pointer = self.physical.as_mut_ptr().add(start);
-            match size {
-                4 => AtomicU32::from_ptr(pointer.cast())
-                    .compare_exchange(
-                        (expected as u32).to_be(),
-                        (new as u32).to_be(),
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .is_ok(),
-                _ => AtomicU64::from_ptr(pointer.cast())
-                    .compare_exchange(
-                        expected.to_be(),
-                        new.to_be(),
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .is_ok(),
-            }
-        };
+        let swapped =
+            self.pages_state
+                .writing(self.physical.as_mut_ptr_shared(), start, size, || unsafe {
+                    let pointer = self.physical.as_mut_ptr().add(start);
+                    match size {
+                        4 => AtomicU32::from_ptr(pointer.cast())
+                            .compare_exchange(
+                                (expected as u32).to_be(),
+                                (new as u32).to_be(),
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok(),
+                        _ => AtomicU64::from_ptr(pointer.cast())
+                            .compare_exchange(
+                                expected.to_be(),
+                                new.to_be(),
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok(),
+                    }
+                });
         if swapped {
             let bytes = new.to_be_bytes();
             watched::note(address, &bytes[8 - size..], self.watch_instruction);
@@ -1518,7 +1572,7 @@ impl Memory for GuestMemory {
                 Err(fault) => return Err(fault),
             };
             self.ensure_cpu_accessible(start, data.len());
-            self.physical[start..start + data.len()].copy_from_slice(data);
+            self.store_ram(start, data);
             // After the bytes: a woken GPU thread reads the new value (PAGE_WAKE)
             self.touch_page(start);
             return Ok(());
@@ -1637,15 +1691,23 @@ mod tests {
         let b = 0xC000_1000;
         memory.write_u32(a, 7).unwrap();
         let read = || {
-            Memory::direct_ram_words(&memory, a, 1)
-                .map(|words| u32::from_be(words[0].load(std::sync::atomic::Ordering::Acquire)))
+            memory.with_direct_ram_words(a, 1, |words| {
+                u32::from_be(words[0].load(std::sync::atomic::Ordering::Acquire))
+            })
         };
         assert_eq!(read(), Some(7));
         alias.write_u32(b, 11).unwrap();
         assert_eq!(read(), Some(11));
-        assert!(Memory::direct_ram_words(&memory, a + 2, 1).is_none());
-        assert!(Memory::direct_ram_words(&memory, a + PAGE_SIZE - 4, 2).is_none());
-        assert!(Memory::direct_ram_words(&memory, GPU_REGISTERS_BASE, 1).is_none());
+        assert!(memory.with_direct_ram_words(a + 2, 1, |_| ()).is_none());
+        assert!(memory
+            .with_direct_ram_words(a + 4, usize::MAX / 4, |_| ())
+            .is_none());
+        assert!(memory
+            .with_direct_ram_words(a + PAGE_SIZE - 4, 2, |_| ())
+            .is_none());
+        assert!(memory
+            .with_direct_ram_words(GPU_REGISTERS_BASE, 1, |_| ())
+            .is_none());
         alias.watch_code(b).unwrap();
         assert_eq!(read(), None);
     }
@@ -2034,7 +2096,7 @@ mod audit_frey_memory {
         })));
         let guard = memory.observe_word(addr).unwrap();
         assert_eq!(memory.checked_word(addr), Some(7));
-        assert!(memory.direct_ram_words(addr, 1).is_none());
+        assert!(memory.with_direct_ram_words(addr, 1, |_| ()).is_none());
         assert!(cpu.observe_word(0xc000_3000).is_none());
         cpu.write_u32(0xc000_3000, 8).unwrap();
         cpu.write_u32(0xc000_3000, 7).unwrap();

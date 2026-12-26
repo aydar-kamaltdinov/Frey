@@ -6,6 +6,7 @@
 //! retirement moves resources to the spare lists for asynchronous reset and reuse.
 
 use ash::vk;
+use frey_gpu::renderer::Renderer;
 
 use super::{display::Readback, PassEnd, VulkanRenderer, Writeback};
 use crate::context::{Buffer, Context, Image};
@@ -182,6 +183,9 @@ impl VulkanRenderer {
         let next = self.spare_slots.pop().expect("prepared slot");
         self.spare_fences.pop();
         let number = self.submissions;
+        // No more fallible preparation or guest memory accesses before submit.
+        self.last_guest_write = self.work_recorded();
+        self.commit_dma_uploads(number, fence);
         self.in_flight.push_back(Flight {
             fence,
             slot: std::mem::replace(&mut self.slot, next),
@@ -199,6 +203,31 @@ impl VulkanRenderer {
         self.rec.submit(fence, number);
         self.begin();
         self.rec.error().map_or(Ok(()), Err)
+    }
+
+    fn commit_dma_uploads(&mut self, number: u64, fence: vk::Fence) {
+        if self.slot.dma_uploads.is_empty() {
+            return;
+        }
+        let wait = self
+            .rec
+            .dma_wait(self.context.device.clone(), number, fence);
+        for upload in self.slot.dma_uploads.drain(..) {
+            use frey_gpu::bus::DmaSource;
+            let direct = match upload.read.commit(wait.clone()) {
+                DmaSource::Snapshot(bytes) => {
+                    self.dma_snapshots += 1;
+                    self.slot.upload.write(upload.offset, &bytes);
+                    false
+                }
+                DmaSource::Direct(guard) => {
+                    self.dma_direct += 1;
+                    self.slot.dma_reads.push(guard);
+                    true
+                }
+            };
+            (upload.record)(&mut self.rec, direct);
+        }
     }
 
     /// An image no longer used: destroyed once the submissions recorded so far are done.
@@ -289,6 +318,7 @@ impl VulkanRenderer {
             .slot
             .pass_marks
             .collect(&self.context.device, &mut self.pass_totals);
+        flight.slot.dma_reads.clear();
         self.spare_fences.push(flight.fence);
         // Each offset belongs to this slot. Copy the completed bytes before its upload
         // buffer returns to the reusable pool.
@@ -415,6 +445,29 @@ impl VulkanRenderer {
         }
     }
 
+    /// How many submissions, from the first, the GPU is done with
+    pub(super) fn completed_submissions(&self) -> u64 {
+        self.in_flight
+            .front()
+            .map_or(self.submissions, |oldest| oldest.number)
+    }
+
+    /// Waits until the first `count` submissions are done, sending the last if needed
+    pub(super) fn finish_submissions(&mut self, count: u64) -> Result<(), String> {
+        let before = std::mem::replace(&mut self.wait_reason, "the stream's own writes");
+        let result = (|| {
+            if count > self.submissions {
+                self.flush()?;
+            }
+            while self.completed_submissions() < count {
+                self.retire_oldest()?;
+            }
+            Ok(())
+        })();
+        self.wait_reason = before;
+        result
+    }
+
     /// Submits and waits for everything: for reading GPU results on the CPU now.
     pub(super) fn finish(&mut self) -> Result<(), String> {
         self.finish_for("other")
@@ -442,7 +495,9 @@ impl VulkanRenderer {
             flight.slot.destroy(&self.context);
             flight.garbage.destroy(&self.context);
             for writeback in flight.writebacks {
-                self.context.destroy_buffer(&writeback.buffer);
+                if let Some(buffer) = writeback.staging {
+                    self.context.destroy_buffer(&buffer);
+                }
             }
             // SAFETY: the recorder and GPU are done with the submission.
             unsafe { self.context.vk().destroy_fence(flight.fence, None) };
@@ -457,7 +512,9 @@ impl VulkanRenderer {
             .drain(..)
             .chain(self.writebacks_ready.drain(..))
         {
-            self.context.destroy_buffer(&writeback.buffer);
+            if let Some(buffer) = writeback.staging {
+                self.context.destroy_buffer(&buffer);
+            }
         }
         for fence in std::mem::take(&mut self.spare_fences) {
             // SAFETY: fences are idle and no other thread accesses them.
@@ -469,6 +526,43 @@ impl VulkanRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an available headless Vulkan device"]
+    fn a_completed_ticket_has_its_exports_in_memory() {
+        let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+        let mut bus = super::super::memexport::tests::Bus::default();
+        let words = [
+            0x4000_0000 | (0x1000 >> 2),
+            0x4b00_0000,
+            0x4b00_0000 | (super::super::FORMAT_32_32_32_32_FLOAT_EXPORT << 8),
+            0,
+            1,
+            2,
+            3,
+            4,
+        ];
+        let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let offset = renderer.reserve(bytes.len() as u64).unwrap();
+        renderer.slot.upload.write(offset, &bytes);
+        let pending = super::super::memexport::Pending {
+            offset,
+            bytes: bytes.len(),
+            submission: renderer.submissions,
+        };
+        renderer.exports_pending.push(pending);
+
+        let ticket = renderer.work_recorded();
+        assert_eq!(ticket, renderer.submissions + 1);
+        assert!(renderer.complete_work(&mut bus) < ticket);
+        assert!(bus.writes.is_empty());
+        renderer.submit_work(ticket, false);
+        assert_eq!(renderer.submissions, ticket, "an idle GPU gets the work");
+        assert_eq!(renderer.work_recorded(), ticket);
+        renderer.finish_work(ticket);
+        assert!(renderer.complete_work(&mut bus) >= ticket);
+        assert_eq!(bus.writes.len(), 1);
+    }
 
     #[test]
     #[ignore = "requires an available headless Vulkan device"]

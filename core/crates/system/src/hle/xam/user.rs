@@ -69,24 +69,28 @@ pub fn xam_user_get_name(call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(ERROR_SUCCESS))
 }
 
-/// XamUserGetSigninInfo(user index, flags, XUSER_SIGNIN_INFO*)
+/// XamUserGetSigninInfo(user index, flags, XUSER_SIGNIN_INFO*) returns an HRESULT.
+/// A non-negative result identifies an active player even if the buffer is empty.
 pub fn xam_user_get_signin_info(call: &mut Call) -> Result<Outcome, Failure> {
     let index = call.argument_u32(0);
     let out = call.argument_u32(2);
     if index as usize >= profiles::MAX_USERS {
-        return Ok(Outcome::Return(ERROR_NO_SUCH_USER));
+        return Ok(Outcome::Return(hresult_from_win32(ERROR_NO_SUCH_USER)));
     }
     call.memory
         .write_bytes(out, &[0; SIGNIN_INFO_SIZE as usize])?;
-    let state = call.kernel.profiles.signin_state(index);
-    if let Some(profile) = call.kernel.profiles.user(index).cloned() {
-        call.memory.write_u64(out, profile.xuid)?;
-        call.memory.write_bytes(
-            out + SIGNIN_INFO_NAME,
-            &gamertag_bytes(&profile.gamertag, GAMERTAG_CAPACITY),
-        )?;
-    }
-    call.memory.write_u32(out + SIGNIN_INFO_STATE, state)?;
+    let Some(profile) = call.kernel.profiles.user(index) else {
+        return Ok(Outcome::Return(hresult_from_win32(ERROR_NOT_LOGGED_ON)));
+    };
+    call.memory.write_u64(out, profile.xuid)?;
+    call.memory.write_bytes(
+        out + SIGNIN_INFO_NAME,
+        &gamertag_bytes(&profile.gamertag, GAMERTAG_CAPACITY),
+    )?;
+    call.memory.write_u32(
+        out + SIGNIN_INFO_STATE,
+        call.kernel.profiles.signin_state(index),
+    )?;
     Ok(Outcome::Return(ERROR_SUCCESS))
 }
 

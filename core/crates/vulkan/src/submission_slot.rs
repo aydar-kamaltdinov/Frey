@@ -18,6 +18,8 @@ pub(crate) const SAMPLE_QUERIES: u32 = 4096;
 #[derive(Default)]
 pub(crate) struct Slot {
     pub(crate) upload: UploadBuffer,
+    pub(crate) dma_uploads: Vec<DmaUpload>,
+    pub(crate) dma_reads: Vec<Box<dyn Send>>,
     /// Its own command pool and command buffer, reset as a whole when the slot is reused:
     /// Adreno's driver keeps a pool's memory over vkResetCommandPool, while freeing, or
     /// resetting single command buffers, unmaps it (and vkCmdCopyImage maps it again)
@@ -176,4 +178,11 @@ fn query_prefix(
         *result = total;
     }
     Ok(prefix)
+}
+
+/// An early image upload whose source is chosen only at submission.
+pub(crate) struct DmaUpload {
+    pub read: Box<dyn frey_gpu::bus::PendingRead>,
+    pub offset: u64,
+    pub record: Box<dyn FnOnce(&mut crate::recorder::Recorder, bool) + Send>,
 }

@@ -379,7 +379,6 @@ impl Builder {
         use VectorResult::*;
         let opcode = alu.vector_opcode();
         let sources @ [a, b, _] = vector_sources(alu, |n| self.source(alu, n));
-        let vec4 = self.vec4;
         let float = self.float;
         let result = match opcode {
             0..=14 => Vector(self.component_wise(alu, mask, sources, true)),
@@ -400,7 +399,7 @@ impl Builder {
                     self.component(a, 2),
                     self.component(b, 3),
                 ];
-                Vector(self.compute(op::COMPOSITE_CONSTRUCT, vec4, &parts))
+                Vector(self.vector_from_channels(parts))
             }
             VECTOR_KILL_FIRST..=VECTOR_KILL_LAST => {
                 let compare = COMPARISONS[(opcode - VECTOR_KILL_FIRST) as usize];
@@ -428,7 +427,7 @@ impl Builder {
     /// same family): the vector comes in as src1 = (z, z, x, y) (src2 = (y, x, z, z) repeats
     /// it); the result is (tc, sc, 2 * major axis, face id 0..5 for +x -x +y -y +z -z).
     fn cube(&mut self, source: Id) -> Id {
-        let (float, boolean, vec4) = (self.float, self.boolean, self.vec4);
+        let (float, boolean) = (self.float, self.boolean);
         let (z, x, y) = (
             self.component(source, 0),
             self.component(source, 2),
@@ -472,7 +471,7 @@ impl Builder {
         );
         let face_xy = select(self, y_over_x, face_y, face_x);
         let face_id = select(self, z_major, face_z, face_xy);
-        self.compute(op::COMPOSITE_CONSTRUCT, vec4, &[tc, sc, ma, face_id])
+        self.vector_from_channels([tc, sc, ma, face_id])
     }
 
     fn saturate(&mut self, value: Id) -> Id {

@@ -304,7 +304,7 @@ pub struct Translation {
     /// Where the slow paths begin: the code from here on is installed apart from the main
     /// path (`Jit`), so the main paths of the blocks that run lie close together
     pub cold_start: usize,
-    /// The block's label branches (`arm64::Assembler::finish_with_branches`)
+    /// Branches crossing between main and slow paths, resolved at installation
     pub branches: Vec<(usize, usize, arm64::Branch)>,
     /// Where each guest instruction's main-path code begins (host instruction index), for
     /// the code map (`FREY_JIT_MAP`): profiler samples land on guest instructions
@@ -1086,7 +1086,7 @@ impl Emitter<'_> {
             .into_iter()
             .map(|(access, resume)| (access, self.asm.position(resume).expect("slow path bound")))
             .collect();
-        let (code, branches) = self.asm.finish_with_branches();
+        let (code, branches) = self.asm.finish_split(self.cold_start);
         Translation {
             code,
             branches,

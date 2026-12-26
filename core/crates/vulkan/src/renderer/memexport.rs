@@ -9,9 +9,9 @@ use frey_gpu::renderer::Draw;
 use frey_gpu::texture::FetchConstant;
 
 use crate::geometry_state::{primitive, reg, SOURCE_DMA, TESS_MODE_ADAPTIVE, TESS_MODE_MASK};
-use crate::shader;
 
-use super::{debug, memory_export_words, DrawStage, DrawStages, PassEnd, VulkanRenderer};
+use super::export_records::{Export, Exports, Run, RUN_BYTES};
+use super::{debug, DrawStage, DrawStages, PassEnd, VulkanRenderer};
 
 /// A readback region of memory-export records written by one submission.
 pub(super) struct Pending {
@@ -21,7 +21,7 @@ pub(super) struct Pending {
 }
 
 /// A sequence of adjacent exported elements, kept on the stack.
-const BATCH_BYTES: usize = 1024;
+const BATCH_BYTES: usize = RUN_BYTES;
 
 pub(super) struct Writes {
     data: [u8; BATCH_BYTES],
@@ -41,12 +41,7 @@ impl Writes {
     pub(super) fn push(&mut self, bus: &mut dyn GpuBus, address: u32, bytes: &[u8]) {
         debug_assert!(!bytes.is_empty() && bytes.len() <= BATCH_BYTES);
         // Keep the bus's existing per-record address translation at physical window bounds.
-        let canonical = address
-            .checked_add(bytes.len() as u32 - 1)
-            .is_some_and(|last| {
-                address == physical_address(address) && last == physical_address(last)
-            });
-        if !canonical {
+        if !is_canonical(address, bytes.len()) {
             self.flush(bus);
             bus.write_bytes(address, bytes);
             return;
@@ -164,13 +159,13 @@ impl VulkanRenderer {
                 .is_some_and(|(_, &last)| last >= start)
         };
         let r = bus.registers();
-        // Adaptive quad patches read their index data as edge tessellation factors: those
+        // Adaptive patches read their index data as edge tessellation factors: those
         // only choose how finely each patch is cut, so they come from the exports finished so
         // far (the last frame's while this frame's are still on the GPU) instead of a wait.
         // Fable II computes its terrain's factors with exports ~120 draws before the terrain;
         // waiting there cost 29.1 -> 22.8 fps on the phone (~24 ms a frame on the GPU).
         // Debugging (env FREY_EXPORT_WAIT_PATCHES): wait for this frame's factors
-        let factors_only = draw.primitive() == primitive::QUAD_PATCH
+        let factors_only = primitive::is_patch(draw.primitive())
             && r.get(reg::VGT_HOS_CNTL) & TESS_MODE_MASK == TESS_MODE_ADAPTIVE
             && env_once!("FREY_EXPORT_WAIT_PATCHES").is_none();
         if draw.source_select() == SOURCE_DMA && !factors_only {
@@ -211,7 +206,8 @@ impl VulkanRenderer {
                 }
                 let words: [u32; 6] = std::array::from_fn(|i| r.get(base + i as u32));
                 let fetch = FetchConstant::decode(&words);
-                let bytes = texture_memory_bytes(fetch.format, fetch.width, fetch.height);
+                let bytes =
+                    frey_gpu::texture::memory_bytes(fetch.format, fetch.width, fetch.height);
                 if touches(w1, bytes) || (w5 != 0 && touches(w5, bytes)) {
                     if env_once!("FREY_LOG_EXPORT_READERS").is_some() {
                         eprintln!(
@@ -269,7 +265,7 @@ impl VulkanRenderer {
         Ok(())
     }
 
-    fn apply_ready_exports(&mut self, bus: &mut dyn GpuBus) {
+    pub(super) fn apply_ready_exports(&mut self, bus: &mut dyn GpuBus) {
         if self.exports_ready.is_empty() {
             return;
         }
@@ -282,94 +278,109 @@ impl VulkanRenderer {
         writes.finish(bus);
     }
 
-    /// Writes memory-export records (`shader::MEMEXPORT_SLOT`) into memory. eA as a stream
-    /// constant (Fable II's C8): x the dword address (bits 0-29), y 2^23 + the element index (a float, the
-    /// index added to it), z 2^23 + bits: endian swap 0-1, format 8-13; w 2^23 + the count
-    /// (not used; the record holds n of eMn there). eMn's data is element index + n, in that
-    /// format.
+    /// Writes a region's memory-export records into memory.
     fn apply_memory_exports(&mut self, bus: &mut dyn GpuBus, region: &[u8], writes: &mut Writes) {
         // Debugging (env FREY_NO_MEMEXPORT): the records are dropped, memory left as it was.
         if debug().no_memexport {
             return;
         }
-        const TWO_23: f32 = 8_388_608.0;
         // Debugging (env FREY_LOG_MEMEXPORT_RANGES): the memory each batch of records wrote
-        let debug_ranges = debug().log_memexport_ranges;
-        let mut ranges: std::collections::BTreeMap<(u32, u32), (u32, u32, u32)> =
-            Default::default();
-        let word = |at: usize| u32::from_le_bytes(region[at..at + 4].try_into().unwrap());
-        let record_bytes = shader::MEMEXPORT_RECORD_WORDS as usize * 4;
-        for record in (0..region.len() / record_bytes).map(|r| r * record_bytes) {
-            let (ea_x, ea_y, ea_z) = (word(record), word(record + 4), word(record + 8));
-            // Debugging (env FREY_VS_CAPTURE): records of positions, printed
-            if ea_x == shader::VS_CAPTURE_MARKER {
-                let data: [f32; 4] =
-                    std::array::from_fn(|k| f32::from_bits(word(record + 16 + 4 * k)));
-                eprintln!(
-                    "vs capture draw {} vertex {} {data:?}",
-                    self.draws,
-                    f32::from_bits(ea_y)
-                );
-                continue;
-            }
-            if ea_x == 0 {
-                continue;
-            }
-            let data: [u32; 4] = std::array::from_fn(|k| word(record + 16 + 4 * k));
-            // eMn writes element n after eA's index (n in the record's fourth word: Gears of
-            // War 3 copies four 8-byte elements with eM0-eM3 after one eA; all at the index,
-            // three of every four were lost)
-            let index =
-                (f32::from_bits(ea_y) - TWO_23).round() as i64 + i64::from(word(record + 12));
-            let info = (f32::from_bits(ea_z) - TWO_23) as u32;
-            let (endian, format) = (info & 3, (info >> 8) & 0x3F);
-            let Some((packed, count)) = memory_export_words(data, format, info) else {
-                self.ignored_note(&format!("memory export format {format}"));
-                continue;
+        let mut ranges = debug().log_memexport_ranges.then(LoggedRanges::default);
+        let mut packed = [0; RUN_BYTES];
+        for export in Exports::new(region) {
+            let run = match export {
+                Export::Run(run) => run,
+                Export::Capture { vertex, position } => {
+                    let draw = self.draws;
+                    eprintln!("vs capture draw {draw} vertex {vertex} {position:?}");
+                    continue;
+                }
+                Export::UnknownFormat { format, records } => {
+                    for _ in 0..records {
+                        self.ignored_note(&format!("memory export format {format}"));
+                    }
+                    continue;
+                }
+                Export::NegativeAddress => {
+                    self.ignored_note("memory export record with a negative address skipped");
+                    continue;
+                }
             };
-            let words = &packed[..count];
-            let element = words.len() as i64 * 4;
-            // x: the base in dwords (bits 0-29) under 01 in the top bits (Fable II's
-            // 0x41450810; taken as a byte address it overwrote CPU data)
-            let base = (ea_x & 0x3FFF_FFFF) << 2;
-            let address = frey_gpu::bus::physical_address(base) as i64 + index * element;
-            if index < 0 || address < 0 {
-                self.ignored_note("memory export record with a negative address skipped");
-                continue;
+            let bytes = run.pack(&mut packed);
+            if is_canonical(run.address, bytes.len()) {
+                self.write_export(bus, writes, run.address, bytes);
+            } else {
+                // The bus translates each element's address at physical window bounds
+                for (element, bytes) in bytes.chunks_exact(run.element).enumerate() {
+                    let address = run.address.wrapping_add((element * run.element) as u32);
+                    self.write_export(bus, writes, address, bytes);
+                }
             }
-            let mut storage = [0u8; 16];
-            let bytes = &mut storage[..count * 4];
-            for (chunk, word) in bytes.chunks_exact_mut(4).zip(words) {
-                chunk.copy_from_slice(&word.to_le_bytes());
-            }
-            frey_gpu::compressed::swap_endian(bytes, endian);
-            writes.push(bus, address as u32, bytes);
-            let first = frey_gpu::bus::physical_address(address as u32);
-            let last = first + bytes.len() as u32 - 1;
-            add_export_range(&mut self.export_ranges, first, last);
-            self.export_bounds.0 = self.export_bounds.0.min(first);
-            self.export_bounds.1 = self.export_bounds.1.max(last);
-            // Debugging (env FREY_LOG_MEMEXPORT): every record written
+            // Debugging (env FREY_LOG_MEMEXPORT): every run written
             if debug().log_memexport {
                 eprintln!(
-                    "memexport frame {} {address:08X} format {format} index {index} data {:08X?}",
-                    self.frames, words
+                    "memexport frame {} {:08X} format {} index {} x{} data {bytes:02X?}",
+                    self.frames,
+                    run.address,
+                    run.format,
+                    run.first_index,
+                    run.len()
                 );
             }
-            if debug_ranges {
-                let range = ranges.entry((base, format)).or_insert((u32::MAX, 0, 0));
-                range.0 = range.0.min(address as u32);
-                range.1 = range.1.max(address as u32 + bytes.len() as u32);
-                range.2 += 1;
+            if let Some(ranges) = &mut ranges {
+                ranges.add(&run, bytes.len() as u32);
             }
         }
-        for ((base, format), (low, high, count)) in ranges {
+        if let Some(ranges) = ranges {
+            ranges.print(self.frames);
+        }
+    }
+
+    fn write_export(
+        &mut self,
+        bus: &mut dyn GpuBus,
+        writes: &mut Writes,
+        address: u32,
+        bytes: &[u8],
+    ) {
+        writes.push(bus, address, bytes);
+        let first = physical_address(address);
+        let last = first + bytes.len() as u32 - 1;
+        add_export_range(&mut self.export_ranges, first, last);
+        self.export_bounds.0 = self.export_bounds.0.min(first);
+        self.export_bounds.1 = self.export_bounds.1.max(last);
+    }
+}
+
+/// FREY_LOG_MEMEXPORT_RANGES: by base and format the lowest and highest address and the records
+#[derive(Default)]
+struct LoggedRanges(std::collections::BTreeMap<(u32, u32), (u32, u32, usize)>);
+
+impl LoggedRanges {
+    fn add(&mut self, run: &Run, bytes: u32) {
+        let range = self
+            .0
+            .entry((run.base, run.format))
+            .or_insert((u32::MAX, 0, 0));
+        range.0 = range.0.min(run.address);
+        range.1 = range.1.max(run.address.saturating_add(bytes));
+        range.2 += run.len();
+    }
+
+    fn print(self, frame: u64) {
+        for ((base, format), (low, high, count)) in self.0 {
             eprintln!(
-                "memexport frame {} base {base:08X} format {format}: {count} records {low:08X}..{high:08X}",
-                self.frames
+                "memexport frame {frame} base {base:08X} format {format}: {count} records {low:08X}..{high:08X}"
             );
         }
     }
+}
+
+/// Whether every byte's address is already a physical one
+fn is_canonical(address: u32, bytes: usize) -> bool {
+    address
+        .checked_add(bytes as u32 - 1)
+        .is_some_and(|last| address == physical_address(address) && last == physical_address(last))
 }
 
 /// Adds bytes `first..=last` to merged ranges (start → last byte), joining overlapping and
@@ -394,25 +405,6 @@ fn add_export_range(ranges: &mut std::collections::BTreeMap<u32, u32>, first: u3
         ranges.remove(&next);
     }
     ranges.insert(start, end);
-}
-
-/// Memory a 2D texture of fetch `format` takes, tiled (base level; over-counting only makes
-/// `reads_exported` wait more): 4×4 blocks of a compressed format, else its texel size
-fn texture_memory_bytes(format: u32, width: u32, height: u32) -> u32 {
-    if let Some(block) = frey_gpu::compressed::block_bytes(format) {
-        return frey_gpu::tiling::tiled_size(width.div_ceil(4), height.div_ceil(4), block);
-    }
-    // Xenos texture formats by size: 32:32:32:32 (float), 32:32:32 float, the 64-bit
-    // 16:16:16:16 and 32:32 kinds, the 16-bit and 8-bit ones; others 32-bit
-    let texel = match format {
-        35 | 38 => 16,
-        57 => 12,
-        26 | 29 | 32 | 34 | 37 => 8,
-        3 | 4 | 5 | 10 | 15 | 24 | 27 | 30 => 2,
-        2 | 8 | 9 => 1,
-        _ => 4,
-    };
-    frey_gpu::tiling::tiled_size(width, height, texel)
 }
 
 #[cfg(test)]

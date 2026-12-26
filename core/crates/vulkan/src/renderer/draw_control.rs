@@ -114,6 +114,8 @@ impl VulkanRenderer {
                 0
             };
             shader::PATCH_ON | debug().patch.unwrap_or(shader::PATCH_QUAD) | hardware
+        } else if draw.primitive() == primitive::TRIANGLE_PATCH {
+            shader::PATCH_ON | shader::PATCH_TRIANGLE
         } else {
             0
         };

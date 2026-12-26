@@ -85,6 +85,7 @@ pub struct Device {
     pub queue: Queue,
     pub queue_family: u32,
     pub memory_properties: vk::PhysicalDeviceMemoryProperties,
+    pub(crate) dma_buf_import: bool,
     /// The device's name, for logs.
     pub name: String,
     /// Which driver this is (driver-specific costs, e.g. `transfer_copy`)
@@ -183,7 +184,7 @@ fn load_entry() -> Result<ash::Entry, DeviceError> {
 }
 
 /// Whether `name` is among `available` extensions.
-fn has_extension(available: &[vk::ExtensionProperties], name: &CStr) -> bool {
+pub(crate) fn has_extension(available: &[vk::ExtensionProperties], name: &CStr) -> bool {
     available
         .iter()
         .any(|extension| extension.extension_name_as_c_str() == Ok(name))
@@ -709,6 +710,11 @@ impl Device {
             let mut executable_features =
                 vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default()
                     .pipeline_executable_info(true);
+            // Keep the optional import extensions last so failure can retry the
+            // original request with exactly the same features and queue selection.
+            let standard_extensions = device_extension_names.len();
+            let imports = crate::dma_buf::extensions(&instance, physical, &device_extensions);
+            device_extension_names.extend(imports.iter().map(|name| name.as_ptr()));
             let mut device_info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queues)
                 .enabled_extension_names(&device_extension_names)
@@ -749,7 +755,17 @@ impl Device {
             if transform_feedback {
                 device_info = device_info.push_next(&mut transform_feedback_features);
             }
-            let device = instance.create_device(physical, &device_info, None)?;
+            let created = instance.create_device(physical, &device_info, None);
+            let (device, dma_buf_import) = match created {
+                Ok(device) => (device, !imports.is_empty()),
+                Err(error) if !imports.is_empty() => {
+                    eprintln!("Vulkan device with DMA-BUF: {error:?}, retrying without import");
+                    device_info = device_info
+                        .enabled_extension_names(&device_extension_names[..standard_extensions]);
+                    (instance.create_device(physical, &device_info, None)?, false)
+                }
+                Err(error) => return Err(error.into()),
+            };
             let helper_count = std::env::var("FREY_PIPELINE_DEVICES")
                 .ok()
                 .and_then(|value| value.parse::<usize>().ok())
@@ -811,6 +827,7 @@ impl Device {
                 physical,
                 device,
                 queue: Queue::new(queue),
+                dma_buf_import,
                 queue_family,
                 memory_properties,
                 name,

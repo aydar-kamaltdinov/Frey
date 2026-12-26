@@ -117,13 +117,6 @@ impl Builder {
         self.export_point_size(point, zero);
     }
 
-    fn push_vector(&mut self, member: i32, ty: Id) -> Id {
-        let pointer = self.m.pointer(value::STORAGE_PUSH_CONSTANT, ty);
-        let member = self.m.int_constant(member);
-        let address = self.compute(op::ACCESS_CHAIN, pointer, &[self.push, member]);
-        self.compute(op::LOAD, ty, &[address])
-    }
-
     fn project_position(&mut self, raw: Id, zero: Id) -> [Id; 4] {
         let vec3 = self.m.vector(self.float, 3);
         let bvec3 = self.m.vector(self.boolean, 3);
@@ -159,12 +152,8 @@ impl Builder {
         // passes with different PA_SC_WINDOW_OFFSET (e.g. wy = 0 vs -256 / -512) land at
         // different float32 exponents in vk::Viewport and round 1/256 px apart, shifting
         // interpolated triangle depth past tight GEQUAL multipass biases (Gears of War armor).
-        let uint = self.uint;
-        let uvec4 = self.m.vector(uint, 4);
-        let prog = self.push_vector(4, uvec4);
         let vport = self.push_vector(5, vec4);
         let su_vtx = self.push_vector(6, vec4);
-        let round_mode = self.compute(op::COMPOSITE_EXTRACT, uint, &[prog, 2]);
         let vec2 = self.m.vector(float, 2);
         let bvec2 = self.m.vector(boolean, 2);
         let xy = self.compute(op::VECTOR_SHUFFLE, vec2, &[raw, raw, 0, 1]);
@@ -194,7 +183,7 @@ impl Builder {
         let snap = self.compute(op::LOGICAL_AND, boolean, &[projected, both]);
 
         let sub = self.compute(op::VECTOR_TIMES_SCALAR, vec2, &[window, quant]);
-        let q = self.round_subpixels(sub, round_mode);
+        let q = self.round_subpixels(sub, self.stage_interface.round_mode);
         let aligned = self.compute(op::VECTOR_TIMES_SCALAR, vec2, &[q, inv_quant]);
         let centered = self.compute(op::F_SUB, vec2, &[aligned, offset]);
         let normalized = self.compute(op::F_MUL, vec2, &[centered, inv_scale]);

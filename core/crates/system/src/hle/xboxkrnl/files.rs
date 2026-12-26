@@ -9,8 +9,9 @@
 use frey_cpu::memory::Memory;
 
 use super::super::{status, Call, Failure, Outcome};
-use super::strings;
+use super::{io_completion, strings};
 use crate::kernel::files::{FileSystem, Node, OpenFile, Resolved};
+use crate::kernel::io_completion::{Binding, Packet};
 
 /// OBJECT_ATTRIBUTES
 const ATTRIBUTES_ROOT: u32 = 0x0;
@@ -47,6 +48,7 @@ const FILE_END_OF_FILE_INFORMATION: u32 = 20;
 const FILE_DISPOSITION_INFORMATION: u32 = 13;
 /// The space set aside for a file (its end stays where it is)
 const FILE_ALLOCATION_INFORMATION: u32 = 19;
+const FILE_COMPLETION_INFORMATION: u32 = 30;
 const FILE_NETWORK_OPEN_INFORMATION: u32 = 34;
 const BASIC_SIZE: u32 = 0x28;
 const STANDARD_SIZE: u32 = 0x18;
@@ -199,6 +201,7 @@ fn open(
                     node,
                     position: 0,
                     asynchronous: options & FILE_SYNCHRONOUS_IO == 0,
+                    completion: None,
                     enumeration: 0,
                     enumeration_mask: None,
                     enumeration_entries: None,
@@ -300,8 +303,8 @@ pub struct PreparedRead {
     pub count: usize,
     pub target: FileBuffer,
     pub io_status: u32,
-    pub event: u32,
     pub pending: bool,
+    pub(crate) notify: Notification,
 }
 
 /// NtReadFile(handle, event, APC routine, APC context, io status, buffer, length,
@@ -381,7 +384,8 @@ pub fn prepare_read_file(
         return Ok(Err(Outcome::Return(status::INVALID_DEVICE_REQUEST as u64)));
     };
     let storage = storage.clone();
-    let pending = file.asynchronous && (event != 0 || routine != 0);
+    let binding = file.completion;
+    let pending = file.asynchronous && (event != 0 || routine != 0 || binding.is_some());
     let position = offset.unwrap_or(file.position);
     let available = storage.len().saturating_sub(position);
     let count = (length as u64).min(available) as usize;
@@ -409,8 +413,8 @@ pub fn prepare_read_file(
         count,
         target,
         io_status,
-        event,
         pending,
+        notify: Notification::new(call, binding),
     }))
 }
 
@@ -454,19 +458,67 @@ pub fn execute_prepared_read(
     Ok(())
 }
 
-/// Signals the optional completion event (under the kernel lock) and returns the NT status.
+pub(crate) struct Notification {
+    pub event: u32,
+    binding: Option<Binding>,
+    context: u32,
+}
+
+impl Notification {
+    fn new(call: &Call, binding: Option<Binding>) -> Self {
+        let event = call.argument_u32(1);
+        // OVERLAPPED.hEvent bit 0 requests the event without a port packet.
+        let event_only = binding.is_some() && event & 1 != 0;
+        Self {
+            event: if event_only { event & !1 } else { event },
+            binding: if event_only { None } else { binding },
+            context: call.argument_u32(3),
+        }
+    }
+
+    pub fn needed(&self) -> bool {
+        self.event != 0 || self.binding.is_some()
+    }
+
+    /// The caller has already written the data and the request's IO_STATUS_BLOCK.
+    fn publish(
+        &self,
+        memory: &mut crate::memory::GuestMemory,
+        kernel: &mut crate::kernel::Kernel,
+        status: u32,
+        information: u32,
+    ) -> Result<(), Failure> {
+        if let Some(binding) = self.binding {
+            let packet = Packet {
+                key: binding.key,
+                context: self.context,
+                status,
+                information,
+            };
+            kernel.scheduler.ports.post(memory, binding.port, packet)?;
+        }
+        if self.event == 0 {
+            return Ok(());
+        }
+        if let Some(object) = kernel.handles.object(self.event) {
+            let _held = kernel
+                .scheduler
+                .contended
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            crate::kernel::objects::set_signal_state(memory, object, 1)?;
+        }
+        Ok(())
+    }
+}
+
 pub fn finish_prepared_read(
     read: &PreparedRead,
     memory: &mut crate::memory::GuestMemory,
-    handles: &crate::kernel::handles::Handles,
-    contended: &crate::kernel::scheduler::Contended,
+    kernel: &mut crate::kernel::Kernel,
 ) -> Result<Outcome, Failure> {
-    if read.event != 0 {
-        if let Some(object) = handles.object(read.event) {
-            let _held = contended.lock().unwrap_or_else(|p| p.into_inner());
-            crate::kernel::objects::set_signal_state(memory, object, 1)?;
-        }
-    }
+    read.notify
+        .publish(memory, kernel, status::SUCCESS, read.count as u32)?;
     // An asynchronous read reports pending although done (event set, io status written):
     // titles count on it, Forza Horizon 2 reissues a read whose ReadFile returns TRUE without
     // moving on (82DFCFF0) and spun on one textures.zip block
@@ -482,12 +534,7 @@ fn read_file(call: &mut Call, target: FileBuffer) -> Result<Outcome, Failure> {
         Err(outcome) => return Ok(outcome),
     };
     execute_prepared_read(&prepared, call.memory)?;
-    finish_prepared_read(
-        &prepared,
-        call.memory,
-        &call.kernel.handles,
-        &call.kernel.scheduler.contended,
-    )
+    finish_prepared_read(&prepared, call.memory, call.kernel)
 }
 
 /// NtFlushBuffersFile(handle, io status): writes reach their package at once, nothing waits
@@ -498,6 +545,18 @@ pub fn nt_flush_buffers_file(call: &mut Call) -> Result<Outcome, Failure> {
     }
     call.write_io_status(io_status, status::SUCCESS, 0)?;
     Ok(Outcome::Return(status::SUCCESS as u64))
+}
+
+/// NtCancelIoFile(handle): cancels what the calling thread still has pending on the file. A
+/// request is finished before its call returns (`finish_prepared_read`), so nothing is. Halo:
+/// CE Anniversary's CancelIo (8311D5C8) sets only the handle: r4 holds a leftover there, never
+/// an IO_STATUS_BLOCK to write
+pub fn nt_cancel_io_file(call: &mut Call) -> Result<Outcome, Failure> {
+    let handle = call.argument_u32(0);
+    if open_file(call, handle).is_none() {
+        return Ok(Outcome::Return(status::INVALID_HANDLE.into()));
+    }
+    Ok(Outcome::Return(status::SUCCESS.into()))
 }
 
 /// NtWriteFile(handle, event, APC routine, APC context, io status, buffer, length,
@@ -520,7 +579,6 @@ pub fn nt_write_file_gather(call: &mut Call) -> Result<Outcome, Failure> {
 
 fn write_file(call: &mut Call, source: FileBuffer) -> Result<Outcome, Failure> {
     let handle = call.argument_u32(0);
-    let event = call.argument_u32(1);
     let routine = call.argument_u32(2);
     let io_status = call.argument_u32(4);
     let length = call.argument_u32(6);
@@ -547,6 +605,7 @@ fn write_file(call: &mut Call, source: FileBuffer) -> Result<Outcome, Failure> {
         return Ok(Outcome::Return(status::MEDIA_WRITE_PROTECTED as u64));
     };
     let position = offset.unwrap_or(file.position);
+    let binding = file.completion;
     let status = match writable.write_at(position, &bytes) {
         Ok(()) => {
             file.position = position + length as u64;
@@ -561,17 +620,9 @@ fn write_file(call: &mut Call, source: FileBuffer) -> Result<Outcome, Failure> {
             status::IO_DEVICE_ERROR
         }
     };
-    if event != 0 {
-        if let Some(object) = call.kernel.handles.object(event) {
-            let _held = call
-                .kernel
-                .scheduler
-                .contended
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            crate::kernel::objects::set_signal_state(call.memory, object, 1)?;
-        }
-    }
+    let notify = Notification::new(call, binding);
+    let written = if status == status::SUCCESS { length } else { 0 };
+    notify.publish(call.memory, call.kernel, status, written)?;
     Ok(Outcome::Return(status as u64))
 }
 
@@ -676,6 +727,32 @@ pub fn nt_query_information_file(call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(status::SUCCESS as u64))
 }
 
+/// FILE_COMPLETION_INFORMATION is a pair of 32-bit guest words (port handle and key).
+fn bind_completion_port(
+    call: &mut Call,
+    handle: u32,
+    buffer: u32,
+    io_status: u32,
+) -> Result<Outcome, Failure> {
+    if call.argument_u32(3) != 8 {
+        return Ok(Outcome::Return(status::INFO_LENGTH_MISMATCH.into()));
+    }
+    let port_handle = call.memory.read_u32(buffer)?;
+    let key = call.memory.read_u32(buffer + 4)?;
+    let Some(port) = io_completion::port(call, port_handle) else {
+        return Ok(Outcome::Return(status::INVALID_HANDLE.into()));
+    };
+    let Some(file) = open_file(call, handle) else {
+        return Ok(Outcome::Return(status::INVALID_HANDLE.into()));
+    };
+    if !file.asynchronous || file.completion.is_some() {
+        return Ok(Outcome::Return(status::INVALID_PARAMETER.into()));
+    }
+    file.completion = Some(Binding { port, key });
+    call.write_io_status(io_status, status::SUCCESS, 0)?;
+    Ok(Outcome::Return(status::SUCCESS.into()))
+}
+
 /// NtSetInformationFile(handle, io status, buffer, length, class): the position of any file;
 /// the size, times and removal of a package's
 pub fn nt_set_information_file(call: &mut Call) -> Result<Outcome, Failure> {
@@ -683,6 +760,9 @@ pub fn nt_set_information_file(call: &mut Call) -> Result<Outcome, Failure> {
     let io_status = call.argument_u32(1);
     let buffer = call.argument_u32(2);
     let class = call.argument_u32(4);
+    if class == FILE_COMPLETION_INFORMATION {
+        return bind_completion_port(call, handle, buffer, io_status);
+    }
     let value = call.memory.read_u64(buffer)?;
     let Some(file) = open_file(call, handle) else {
         return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
@@ -1069,6 +1149,7 @@ mod gather_tests {
                 node: Node::File(file.clone()),
                 position: 0,
                 asynchronous: false,
+                completion: None,
                 enumeration: 0,
                 enumeration_mask: None,
                 enumeration_entries: None,
@@ -1128,6 +1209,7 @@ mod gather_tests {
                     node: Node::File(file.clone()),
                     position: 0,
                     asynchronous: false,
+                    completion: None,
                     enumeration: 0,
                     enumeration_mask: None,
                     enumeration_entries: None,

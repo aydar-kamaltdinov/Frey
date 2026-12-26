@@ -5,18 +5,18 @@
 
 use super::*;
 
-use crate::constant_blocks::{Asked, BlockUse};
+use crate::constant_blocks::{Asked, BlockUse, ControlWords};
 
 /// Vertex blocks end with texture gains, pixel blocks start with the header
 /// and gains. Reserve the used prefix but keep the full descriptor in bounds.
-fn block_vectors(stage: Stage, read: u32, textures: u32) -> (u32, u32) {
+fn block_vectors(stage: Stage, read: u32, textures: u32, flags: bool) -> (u32, u32) {
     use shader::{
         PIXEL_STAGE_FIRST, PIXEL_TEXTURE_GAIN_FIRST, PIXEL_UNIFORM_VECTORS, TEXTURE_GAIN_FIRST,
         UNIFORM_VECTORS,
     };
     let gains = u32::BITS - textures.leading_zeros();
     match stage {
-        Stage::Vertex if gains == 0 => (read.max(1), UNIFORM_VECTORS),
+        Stage::Vertex if gains == 0 && !flags => (read.max(1), UNIFORM_VECTORS),
         Stage::Vertex => (TEXTURE_GAIN_FIRST + gains, UNIFORM_VECTORS),
         Stage::Pixel if read == 0 => (PIXEL_TEXTURE_GAIN_FIRST + gains, PIXEL_UNIFORM_VECTORS),
         Stage::Pixel => (PIXEL_STAGE_FIRST + read, PIXEL_UNIFORM_VECTORS),
@@ -32,10 +32,18 @@ impl VulkanRenderer {
         asked: &Asked<'_>,
         last: &mut LastConstants,
     ) -> Result<(), String> {
-        let (advance, capacity) = block_vectors(stage, read, asked.textures);
+        let (advance, capacity) = block_vectors(stage, read, asked.textures, asked.reads_flags());
         let offset = self.reserve_with_tail(u64::from(advance) * 16, u64::from(capacity) * 16)?;
         let at = |vector: u32| offset + u64::from(vector) * 16;
         let upload = &mut self.slot.upload;
+        if asked.reads_flags() {
+            let vector = match stage {
+                Stage::Vertex => shader::VERTEX_FLAGS_VECTOR,
+                Stage::Pixel => shader::PIXEL_FLAGS_VECTOR,
+            };
+            // The loop counts' vector follows the flags'
+            upload.write(at(vector), word_bytes(asked.flags.as_flattened()));
+        }
         let (block, constants_first, gains_first, index) = match stage {
             Stage::Vertex => (&mut last.vertex, 0, shader::TEXTURE_GAIN_FIRST, 0),
             Stage::Pixel => {
@@ -95,20 +103,22 @@ impl VulkanRenderer {
         alpha_function: u32,
     ) -> Result<(u64, u64), String> {
         let info = |key: u64| {
-            self.shaders[&key]
-                .as_ref()
-                .map_or((0, [0u64; 4], 0u32, 0u32), |shader| {
+            self.shaders[&key].as_ref().map_or(
+                (0, [0u64; 4], 0u32, 0u32, ControlWords::default()),
+                |shader| {
                     let interface = shader.interface();
                     (
                         interface.constants,
                         interface.constants_used,
                         interface.texture_mask,
                         interface.colors,
+                        [interface.flags, interface.loop_counts],
                     )
-                })
+                },
+            )
         };
-        let (vertex_read, vertex_used, vertex_tex_mask, _) = info(vertex);
-        let (pixel_read, pixel_used, pixel_tex_mask, pixel_colors) = info(pixel);
+        let (vertex_read, vertex_used, vertex_tex_mask, _, vertex_flags) = info(vertex);
+        let (pixel_read, pixel_used, pixel_tex_mask, pixel_colors, pixel_flags) = info(pixel);
         let reads_pixel_header = programs.is_some() || pixel_colors != 0;
         let registers = bus.registers();
         let shader_lod_bias = self.context.device.sampler_lod_bias_in_shader.is_some();
@@ -134,6 +144,8 @@ impl VulkanRenderer {
             constants: registers.range(reg::FLOAT_CONSTANTS, stage_words),
             vectors: &vertex_used,
             textures: vertex_tex_mask,
+            flags: self.control.stage_words(Stage::Vertex),
+            flags_read: vertex_flags,
         };
         let pixel_asked = Asked {
             submission: self.submissions,
@@ -141,6 +153,8 @@ impl VulkanRenderer {
             constants: registers.range(reg::FLOAT_CONSTANTS + stage_words, stage_words),
             vectors: &pixel_used,
             textures: pixel_tex_mask,
+            flags: self.control.stage_words(Stage::Pixel),
+            flags_read: pixel_flags,
         };
         // Depth-only draws that ignore the header can keep a previous colour block.
         if reads_pixel_header {

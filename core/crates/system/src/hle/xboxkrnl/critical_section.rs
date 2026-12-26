@@ -113,14 +113,19 @@ struct DirectSection<'a> {
     owning_thread: &'a AtomicU32,
 }
 
-impl<'a> DirectSection<'a> {
-    #[inline(always)]
-    fn from_memory(memory: &'a GuestMemory, section: u32) -> Option<Self> {
-        let words = memory.direct_ram_words(section + LOCK_COUNT, 3)?;
-        Some(Self {
-            lock_count: &words[0],
-            recursion_count: &words[1],
-            owning_thread: &words[2],
+impl DirectSection<'_> {
+    #[inline]
+    fn with(
+        memory: &GuestMemory,
+        section: u32,
+        access: impl FnOnce(DirectSection<'_>) -> bool,
+    ) -> Option<bool> {
+        memory.with_direct_ram_words(section + LOCK_COUNT, 3, |words| {
+            access(DirectSection {
+                lock_count: &words[0],
+                recursion_count: &words[1],
+                owning_thread: &words[2],
+            })
         })
     }
 
@@ -144,6 +149,55 @@ impl<'a> DirectSection<'a> {
         self.recursion_count.store(1u32.to_be(), Ordering::Relaxed);
         self.owning_thread.store(thread_be, Ordering::Release);
     }
+
+    fn try_enter(self, thread: u32) -> bool {
+        let thread_be = thread.to_be();
+        if self.owning_thread.load(Ordering::Relaxed) == thread_be {
+            self.add_lock_count(1);
+            let recursion = u32::from_be(self.recursion_count.load(Ordering::Relaxed));
+            self.recursion_count
+                .store(recursion.wrapping_add(1).to_be(), Ordering::Relaxed);
+            return true;
+        }
+        if self
+            .lock_count
+            .compare_exchange(FREE, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        self.take_ownership(thread_be);
+        true
+    }
+
+    fn leave_uncontended(self) -> bool {
+        let recursion = u32::from_be(self.recursion_count.load(Ordering::Relaxed));
+        if recursion > 1 {
+            self.recursion_count
+                .store((recursion - 1).to_be(), Ordering::Relaxed);
+            self.add_lock_count(FREE);
+            return true;
+        }
+        let count_be = self.lock_count.load(Ordering::Acquire);
+        if count_be == FREE {
+            return true;
+        }
+        if count_be != 0 {
+            return false;
+        }
+        let owner_be = self.owning_thread.load(Ordering::Relaxed);
+        self.recursion_count.store(0, Ordering::Relaxed);
+        self.owning_thread.store(0, Ordering::Relaxed);
+        if self
+            .lock_count
+            .compare_exchange(0, FREE, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return true;
+        }
+        self.take_ownership(owner_be);
+        false
+    }
 }
 
 /// Takes the section for `thread`; false when it is held for another thread or handed to a
@@ -154,25 +208,8 @@ pub fn try_enter_section(
     section: u32,
     thread: u32,
 ) -> Result<bool, MemoryFault> {
-    if let Some(direct) = DirectSection::from_memory(memory, section) {
-        let thread_be = thread.to_be();
-        if direct.owning_thread.load(Ordering::Relaxed) == thread_be {
-            direct.add_lock_count(1);
-            let recursion = u32::from_be(direct.recursion_count.load(Ordering::Relaxed));
-            direct
-                .recursion_count
-                .store(recursion.wrapping_add(1).to_be(), Ordering::Relaxed);
-            return Ok(true);
-        }
-        if direct
-            .lock_count
-            .compare_exchange(FREE, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Ok(false);
-        }
-        direct.take_ownership(thread_be);
-        return Ok(true);
+    if let Some(result) = DirectSection::with(memory, section, |direct| direct.try_enter(thread)) {
+        return Ok(result);
     }
     if memory.read_u32(section + OWNING_THREAD)? == thread {
         add_lock_count(memory, section, 1)?;
@@ -194,34 +231,9 @@ pub fn leave_section_uncontended(
     memory: &mut GuestMemory,
     section: u32,
 ) -> Result<bool, MemoryFault> {
-    if let Some(direct) = DirectSection::from_memory(memory, section) {
-        let recursion = u32::from_be(direct.recursion_count.load(Ordering::Relaxed));
-        if recursion > 1 {
-            direct
-                .recursion_count
-                .store((recursion - 1).to_be(), Ordering::Relaxed);
-            direct.add_lock_count(FREE);
-            return Ok(true);
-        }
-        let count_be = direct.lock_count.load(Ordering::Acquire);
-        if count_be == FREE {
-            return Ok(true);
-        }
-        if count_be != 0 {
-            return Ok(false);
-        }
-        let owner_be = direct.owning_thread.load(Ordering::Relaxed);
-        direct.recursion_count.store(0, Ordering::Relaxed);
-        direct.owning_thread.store(0, Ordering::Relaxed);
-        if direct
-            .lock_count
-            .compare_exchange(0, FREE, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return Ok(true);
-        }
-        direct.take_ownership(owner_be);
-        return Ok(false);
+    if let Some(result) = DirectSection::with(memory, section, |direct| direct.leave_uncontended())
+    {
+        return Ok(result);
     }
     let recursion = memory.read_u32(section + RECURSION_COUNT)?;
     if recursion > 1 {

@@ -78,7 +78,67 @@ impl DrawViewport {
             round_mode,
         }
     }
+
+    /// The pixels [left, top, right, bottom) of the image a rectangle with these corners is
+    /// certain to cover, none of it clipped away. An edge on a step of the subpixel grid stays
+    /// there; one through pixels' centres takes them in at the left and the top, as for every
+    /// draw. Any other edge may move by a step. None for a rectangle askew or in perspective
+    pub(super) fn covered_pixels(
+        &self,
+        corners: &[[f32; 4]; 3],
+        clip_disabled: bool,
+    ) -> Option<[u32; 4]> {
+        let [sx, ox, sy, oy, sz, oz, ..] = self.transform;
+        let within = |z: f32| clip_disabled || (0.0..=1.0).contains(&z);
+        if corners
+            .iter()
+            .any(|&[_, _, z, w]| w != 1.0 || !within(z) || !within(z * sz + oz))
+        {
+            return None;
+        }
+        // Three different corners of an upright rectangle: one shares its x with the second
+        // and its y with the third
+        let upright = (0..3).any(|at| {
+            let [here, a, b] = [0, 1, 2].map(|step| corners[(at + step) % 3]);
+            (here[0] == a[0] && here[1] == b[1]) || (here[1] == a[1] && here[0] == b[0])
+        });
+        if !upright {
+            return None;
+        }
+        let step = self.vport_snap[5].max(HOST_SUBPIXEL);
+        let settled = |edge: f32, inwards: f32| {
+            let nearest = (edge / step).round() * step;
+            if (edge - nearest).abs() <= POSITION_ERROR {
+                nearest
+            } else {
+                edge + inwards * step
+            }
+        };
+        let axis = |at: usize, scale: f32, offset: f32, origin: f32, extent: f32| {
+            let edge = |value: f32| {
+                let clip = (value * scale + offset).clamp(-1.0, 1.0);
+                origin + (clip + 1.0) * 0.5 * extent
+            };
+            let edges = corners.map(|corner| edge(corner[at]));
+            let low = edges.into_iter().fold(f32::INFINITY, f32::min);
+            let high = edges.into_iter().fold(f32::NEG_INFINITY, f32::max);
+            // Pixel n's centre is n + 0.5. A NaN comes out as an empty range
+            let first = (settled(low, 1.0) - 0.5).ceil().max(0.0) as u32;
+            let end = (settled(high, -1.0) - 0.5).ceil().max(0.0) as u32;
+            (first < end).then_some((first, end))
+        };
+        let view = self.viewport;
+        let (left, right) = axis(0, sx, ox, view.x, view.width)?;
+        let (top, bottom) = axis(1, sy, oy, view.y, view.height)?;
+        Some([left, top, right, bottom])
+    }
 }
+
+/// How far off the rasterizer may place an edge: Vulkan promises 4 bits of subpixel precision
+const HOST_SUBPIXEL: f32 = 1.0 / 16.0;
+/// Pixels a position on the subpixel grid can be off by from f32 arithmetic (coordinates of
+/// thousands of pixels keep 11 bits of fraction); the grid's rounding takes it back
+const POSITION_ERROR: f32 = 1.0 / 1024.0;
 
 /// Keep projected positions in the game's clip space within Vulkan's guaranteed limits.
 fn projected_viewport(
@@ -143,6 +203,63 @@ mod tests {
     fn negative_x_scale_keeps_positive_width_and_inverted_y_keeps_negative_height() {
         let v = projected_viewport(0xf, 0, -320.0, -180.0, 320.0, 180.0, 2.0).unwrap();
         assert_eq!((v.x, v.y, v.width, v.height), (0.0, 720.0, 1280.0, -720.0));
+    }
+
+    /// A 640x360 target at (0, 0), its viewport the whole of it
+    fn whole_view() -> DrawViewport {
+        DrawViewport {
+            transform: [1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            viewport: projected_viewport(0xf, 0, 320.0, -180.0, 320.0, 180.0, 1.0).unwrap(),
+            vport_snap: [0.0, 0.0, 0.0, 0.0, 16.0, 1.0 / 16.0, 0.0, 0.0],
+            round_mode: 0,
+        }
+    }
+
+    #[test]
+    fn a_rectangle_covers_the_pixels_it_is_certain_to() {
+        let view = whole_view();
+        let corners = |l: f32, t: f32, r: f32, b: f32, z: f32| {
+            [[l, t, z, 1.0], [r, t, z, 1.0], [r, b, z, 1.0]]
+        };
+        let whole = corners(-1.0, 1.0, 1.0, -1.0, 1.0);
+        assert_eq!(view.covered_pixels(&whole, false), Some([0, 0, 640, 360]));
+        // Larger than the view: no more than the view
+        let larger = corners(-3.0, 3.0, 3.0, -3.0, 0.0);
+        assert_eq!(view.covered_pixels(&larger, false), Some([0, 0, 640, 360]));
+        // Direct3D 9's half a pixel: edges through centres, of which the left ones count
+        let pixels = |x: f32| x / 320.0 - 1.0;
+        let half = corners(pixels(0.5), 1.0, pixels(600.5), -1.0, 0.0);
+        assert_eq!(view.covered_pixels(&half, false), Some([0, 0, 600, 360]));
+        // An edge off the grid next to a centre: that pixel may be missed
+        let off = corners(pixels(0.48), 1.0, pixels(600.52), -1.0, 0.0);
+        assert_eq!(view.covered_pixels(&off, false), Some([1, 0, 600, 360]));
+        // In front of the near plane: clipped, unless clipping is off
+        let behind = corners(-1.0, 1.0, 1.0, -1.0, -0.5);
+        assert_eq!(view.covered_pixels(&behind, false), None);
+        assert_eq!(view.covered_pixels(&behind, true), Some([0, 0, 640, 360]));
+    }
+
+    #[test]
+    fn a_rectangle_askew_or_in_perspective_covers_nothing_for_certain() {
+        let view = whole_view();
+        let askew = [
+            [0.0, -1.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 1.0],
+        ];
+        assert_eq!(view.covered_pixels(&askew, false), None);
+        let near = [
+            [-1.0, 1.0, 0.0, 1.0],
+            [1.0, 1.0, 0.0, 2.0],
+            [1.0, -1.0, 0.0, 1.0],
+        ];
+        assert_eq!(view.covered_pixels(&near, false), None);
+        let nan = [
+            [f32::NAN, 1.0, 0.0, 1.0],
+            [1.0, 1.0, 0.0, 1.0],
+            [1.0, -1.0, 0.0, 1.0],
+        ];
+        assert_eq!(view.covered_pixels(&nan, false), None);
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! Two variants may share a hash, so always compare their full specialization state.
 
 use super::{debug, interpreter_mode, shader, HashMap, InterpreterMode, Stage};
-use crate::shader_analysis::{ProgramInputs, TextureUse};
+use crate::shader_analysis::{idle_textures, ProgramInputs, RuntimeLoops, TextureUse};
 
 const PROBE_STEP: u64 = 0x9E37_79B9_7F4A_7C15;
 
@@ -18,6 +18,8 @@ pub(super) struct Variant {
     pub key: u64,
     pub collisions: usize,
     pub kinds: (u32, u32),
+    /// Texture constants this draw's flags lead no sample to
+    pub idle_textures: u32,
     /// On first use the module can take the same decode used to find the program inputs.
     pub decoded: Option<shader::DecodedShader>,
 }
@@ -99,18 +101,19 @@ impl ShaderIdentity {
     fn control_key(
         &mut self,
         control: &shader::ControlConstants,
-        bools: &[u32],
+        bools: impl Iterator<Item = u32>,
         loops: &[u32],
+        runtime_loops: RuntimeLoops,
     ) -> u64 {
         self.control.clear();
         let mut key = 0u64;
-        for &index in bools {
+        for index in bools {
             let value = control.bool(index) as u32;
             self.control.push(value);
             key = key.rotate_left(5) ^ (index as u64) << 1 ^ value as u64;
         }
         for &id in loops {
-            let value = control.loops[id as usize % 32];
+            let value = runtime_loops.baked_part(id, control.loop_constant(id));
             self.control.push(value);
             key = key.rotate_left(7) ^ (id as u64) << 32 ^ value as u64;
         }
@@ -223,8 +226,16 @@ impl ShaderVariants {
         state.words_hash = *program;
         state.variant = (stage == Stage::Pixel) as u64 | (interpolants as u64) << 1;
         state.kinds = (volumes, cubes);
-        let control_key = state.control_key(control, &inputs.bools, &inputs.loops)
-            ^ state.flags.key()
+        // Flags and loop counts the shader reads itself never make another module
+        let flags = inputs.flags.of_stage(stage);
+        let baked = inputs.bools.iter().copied().filter(|&b| !flags.has(b));
+        let idle_textures = idle_textures(&inputs.textures, flags, control);
+        let control_key = state.control_key(
+            control,
+            baked,
+            &inputs.loops,
+            inputs.runtime_loops.of_stage(stage),
+        ) ^ state.flags.key()
             ^ if skip { SKIP_ALPHA } else { 0 };
         let hash = state.words_hash
             ^ state.variant.wrapping_mul(0xD6E8_FEB8_6659_FD93)
@@ -254,6 +265,7 @@ impl ShaderVariants {
             key,
             collisions,
             kinds: (volumes, cubes),
+            idle_textures,
             decoded,
         }
     }

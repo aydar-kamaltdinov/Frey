@@ -330,6 +330,126 @@ mod tests {
         assert_eq!(delays, [0, 0]);
     }
 
+    /// A title's recursive lock over a kernel spin lock: lock word, count, owner. Threads of
+    /// different processors never overlap inside, and the count always returns to zero.
+    #[test]
+    #[ignore = "loads the worker states all tests share: run it alone"]
+    fn a_counted_spin_lock_keeps_processors_apart() {
+        use crate::enhancements::powerpc::{Block, Condition, CR0};
+        use crate::system::create_thread;
+
+        const PROCESSORS: [u32; 4] = [0, 3, 4, 5];
+        const ROUNDS: u32 = 200_000;
+        const CODE: u32 = 0x10000;
+        const LOCK: u32 = 0x20000;
+        const COUNT: i16 = 4;
+        const OWNER: i16 = 8;
+        const GUARDED: i16 = 0x40;
+        const BLR_AFTER_SC: u32 = 4;
+        const THUNKS: [(u32, &str); 4] = [
+            (0x11000, "KeRaiseIrqlToDpcLevel"),
+            (0x11010, "KeAcquireSpinLockAtRaisedIrql"),
+            (0x11020, "KeReleaseSpinLockFromRaisedIrql"),
+            (0x11030, "KfLowerIrql"),
+        ];
+        let [raise, acquire, release, lower] = THUNKS.map(|(address, _)| address);
+
+        let (mut system, _) = import_test_system();
+        system.memory.map(CODE, 0x2000).unwrap();
+        system.memory.map(LOCK, 0x1000).unwrap();
+        for (address, name) in THUNKS {
+            add_test_import(&mut system, name);
+            let import = system.imports.len() - 1;
+            system.import_by_site.insert(address, import);
+            system.memory.write_u32(address, SC).unwrap();
+            let mut end = Block::default();
+            end.blr();
+            let word = end.finish()[0];
+            system
+                .memory
+                .write_u32(address + BLR_AFTER_SC, word)
+                .unwrap();
+        }
+        let mut code = Block::default();
+        code.load_immediate(31, LOCK);
+        code.load_immediate(30, ROUNDS);
+        code.label("round");
+        code.call(raise);
+        code.mr(29, 3);
+        code.lwz(11, COUNT, 31);
+        code.cmpwi(CR0, 11, 0);
+        code.branch_if(Condition::Equal, CR0, "take");
+        code.lwz(10, OWNER, 31);
+        code.cmplw(CR0, 13, 10);
+        code.branch_if(Condition::Equal, CR0, "taken");
+        code.label("take");
+        code.mr(3, 31);
+        code.call(acquire);
+        code.lwz(11, COUNT, 31);
+        code.stw(13, OWNER, 31);
+        code.label("taken");
+        code.addi(11, 11, 1);
+        code.stw(11, COUNT, 31);
+        // Torn when two threads are inside at once
+        code.lwz(9, GUARDED, 31);
+        code.addi(9, 9, 1);
+        code.stw(9, GUARDED, 31);
+        code.lwz(10, COUNT, 31);
+        code.addi(11, 10, -1);
+        code.stw(11, COUNT, 31);
+        code.cmpwi(CR0, 11, 0);
+        code.branch_if(Condition::NotEqual, CR0, "leaked");
+        code.load_immediate(10, 0);
+        code.stw(10, OWNER, 31);
+        code.mr(3, 31);
+        code.call(release);
+        code.mr(3, 29);
+        code.call(lower);
+        code.addi(30, 30, -1);
+        code.cmpwi(CR0, 30, 0);
+        code.branch_if(Condition::NotEqual, CR0, "round");
+        code.label("done");
+        code.branch("done");
+        code.label("leaked");
+        code.branch("leaked");
+        for (index, word) in code.finish().into_iter().enumerate() {
+            let address = CODE + 4 * index as u32;
+            system.memory.write_u32(address, word).unwrap();
+        }
+        // The fixture's own thread takes no part
+        system.kernel.scheduler.threads[0].suspend_count = 1;
+        for processor in PROCESSORS {
+            let thread = create_thread(
+                &mut system.memory,
+                &mut system.data,
+                &mut system.kernel,
+                4096,
+                CODE,
+                &[],
+                false,
+            )
+            .unwrap();
+            system.kernel.scheduler.threads[thread].affinity = 1 << processor;
+        }
+        let expected = PROCESSORS.len() as u32 * ROUNDS;
+        let guarded = LOCK + GUARDED as u32;
+        let began = std::time::Instant::now();
+        while system.memory.read_u32(guarded).unwrap() != expected {
+            let words = [0, COUNT as u32, OWNER as u32, GUARDED as u32]
+                .map(|offset| system.memory.read_u32(LOCK + offset).unwrap());
+            let left: Vec<u64> = system.kernel.scheduler.threads[1..]
+                .iter()
+                .map(|thread| thread.state.gpr[30])
+                .collect();
+            assert!(
+                began.elapsed() < Duration::from_secs(20),
+                "stopped: lock, count, owner, guarded {words:08X?}; rounds left {left:?}"
+            );
+            let (stop, _) = system.run_workers(u64::MAX / 2, Duration::from_millis(200));
+            assert!(matches!(stop, Stop::StepLimit), "{stop:?}");
+        }
+    }
+
     #[test]
     fn pending_load_leaves_the_processor_available_and_retries_without_retiring() {
         use crate::gpu_thread::ReadbackQueue;

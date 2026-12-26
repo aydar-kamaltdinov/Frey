@@ -15,6 +15,9 @@
 //! Speed (decision F8): no allocation per packet (one reusable payload buffer), registers and
 //! constants in one flat array (SET_CONSTANT targets register space).
 
+mod completion;
+mod draw_reads;
+
 use std::collections::BTreeMap;
 
 use crate::bus::{GpuBus, PHYSICAL_MASK};
@@ -45,13 +48,14 @@ fn log_skipped() -> bool {
 }
 
 /// Whether registers `first..first + count` take a plain store run: no scratch register
-/// (mirrored to memory), no CP_INT_ACK (clears interrupt status), no display controller
-/// register (`Registers::plain_run`)
+/// (mirrored to memory), no CP_INT_ACK (clears interrupt status), no WAIT_UNTIL, no display
+/// controller register (`Registers::plain_run`)
 fn plain_register_run(first: u32, count: u32) -> bool {
     let end = first.saturating_add(count);
     let scratch_end = SCRATCH_REG0 + SCRATCH_REGISTER_COUNT;
     !(first < scratch_end && end > SCRATCH_REG0)
         && !(first <= CP_INT_ACK && end > CP_INT_ACK)
+        && !(first <= completion::WAIT_UNTIL && end > completion::WAIT_UNTIL)
         && Registers::plain_run(first, count)
 }
 
@@ -217,6 +221,8 @@ pub struct CommandProcessor {
     shader_names: crate::fast_hash::FastMap<Vec<u32>, u64>,
     /// CP interrupts raised since the last `take_interrupts`
     pub interrupts: Vec<u32>,
+    /// When fences, the processor's writes and its interrupts become visible
+    completion: completion::Completion,
     pub statistics: Statistics,
     /// Each warning once (reason text)
     /// Missing features and dropped work, by reason, with how often each happened
@@ -312,7 +318,7 @@ fn compare(function: u32, value: u32, reference: u32) -> bool {
     }
 }
 
-/// SET_CONSTANT2's register index field
+/// The register index field of SET_CONSTANT2 and SET_SHADER_CONSTANTS_INLINE
 const REGISTER_INDEX_MASK: u32 = 0xFFFF;
 
 /// "type-3 opcode … not implemented", made once per opcode (NFS MW sends 0x5A ~10 000 times a
@@ -394,9 +400,11 @@ impl CommandProcessor {
 
     /// The renderer still owes results the title may poll for (`Renderer::results_pending`)
     pub fn results_pending(&self) -> bool {
-        self.renderer
-            .as_ref()
-            .is_some_and(|renderer| renderer.results_pending())
+        self.effects_held()
+            || self
+                .renderer
+                .as_ref()
+                .is_some_and(|renderer| renderer.results_pending())
     }
 
     /// Materializes any GPU-resident resolve covering physical byte `physical` into guest RAM
@@ -430,6 +438,7 @@ impl CommandProcessor {
 
     pub fn process(&mut self, bus: &mut impl GpuBus) -> Progress {
         self.service_gpu_read_requests(bus);
+        self.deliver_held(bus);
         let progress = self.process_ring(bus);
         self.service_gpu_read_requests(bus);
         // The ring is empty, or a wait packet blocks it: the renderer delivers results the
@@ -442,6 +451,8 @@ impl CommandProcessor {
             if let Some(renderer) = self.renderer.as_mut() {
                 renderer.idle(bus);
             }
+            self.submit_held(progress == Progress::Waiting);
+            self.deliver_held(bus);
         }
         progress
     }
@@ -468,6 +479,7 @@ impl CommandProcessor {
         self.statistics.last_write_pointer = write_pointer;
         loop {
             self.service_gpu_read_requests(bus);
+            self.deliver_held(bus);
             let raw_tail = bus.registers().ring_write_pointer();
             let write_pointer = raw_tail % size;
             if self.read_pointer == write_pointer {
@@ -541,6 +553,7 @@ impl CommandProcessor {
             size,
             wrap: false,
         };
+        self.prepare_memory(bus, stream.address(index), size.saturating_sub(index) * 4);
         while index < size {
             self.service_gpu_read_requests(bus);
             let packet = Packet::decode(bus.read_physical(stream.address(index)));
@@ -723,7 +736,8 @@ impl CommandProcessor {
                         opcode,
                         DRAW_INDX | DRAW_INDX_2 | DRAW_INDX_BIN | DRAW_INDX_2_BIN
                     ) {
-                        let capturing = self.renderer.as_ref().is_some_and(|r| r.captures_extents());
+                        let capturing =
+                            self.renderer.as_ref().is_some_and(|r| r.captures_extents());
                         let captured = if capturing || dump {
                             extents_follow(
                                 bus,
@@ -812,7 +826,7 @@ impl CommandProcessor {
     }
 
     /// Writes a register run straight from the packet's bytes in guest memory, without
-    /// copying the payload: Type-0 runs and SET_CONSTANT / SET_CONSTANT2 that run (not left
+    /// copying the payload: Type-0 runs and the packets that set constants (not left
     /// out by the bin mask), when the bus lends memory and registers at once
     /// (`GpuBus::shared_registers`) and no register of the run needs more than the store.
     /// The caller already counted the packet. Count its register writes and type-3
@@ -829,7 +843,10 @@ impl CommandProcessor {
             Packet::Type0 { .. } => None,
             Packet::Type3 {
                 opcode, predicated, ..
-            } if ((matches!(opcode, SET_CONSTANT | SET_CONSTANT2) && words > 1)
+            } if ((matches!(
+                opcode,
+                SET_CONSTANT | SET_CONSTANT2 | SET_SHADER_CONSTANTS_INLINE
+            ) && words > 1)
                 || (opcode == SET_SHADER_CONSTANTS && words == 3))
                 && !(predicated && self.bin_mask.0 & self.bin_select.0 == 0) =>
             {
@@ -851,19 +868,26 @@ impl CommandProcessor {
                 base, one_register, ..
             } => (base, one_register, bytes),
             _ if opcode == Some(SET_SHADER_CONSTANTS) => {
-                let address = u32::from_be_bytes(bytes[0..4].try_into().expect("4 bytes")) & ADDRESS_MASK;
+                let address =
+                    u32::from_be_bytes(bytes[0..4].try_into().expect("4 bytes")) & ADDRESS_MASK;
                 let target = u32::from_be_bytes(bytes[4..8].try_into().expect("4 bytes"));
                 let count = u32::from_be_bytes(bytes[8..12].try_into().expect("4 bytes"));
-                let Some(base) = CONSTANT_BASES.get((target >> CONSTANT_TYPE_SHIFT) as usize) else {
+                let Some(base) = CONSTANT_BASES.get((target >> CONSTANT_TYPE_SHIFT) as usize)
+                else {
                     return false;
                 };
+                // Readback and held writes need a mutable bus. Let the copying path handle them.
+                let bytes = count.saturating_mul(4);
+                if bus.has_gpu_read(address, bytes) || self.holds_words_in(address, bytes) {
+                    return false;
+                }
                 let Some(values) = bus.physical_bytes(address, 4 * count as usize) else {
                     return false;
                 };
                 (base + (target & CONSTANT_OFFSET_MASK), false, values)
             }
             _ => {
-                // SET_CONSTANT(2): the first word names the first register, the values follow
+                // The first word names the first register, the values follow
                 let target = u32::from_be_bytes(bytes[..4].try_into().expect("4 bytes"));
                 let first = if opcode == Some(SET_CONSTANT) {
                     // An unknown constant type goes the copying path, which warns about it
@@ -933,7 +957,10 @@ impl CommandProcessor {
         self.statistics.register_writes += 1;
         bus.registers().set(register, value);
         if let Some(address) = bus.registers().scratch_mirror(register) {
-            bus.write_physical(address, value);
+            self.write_words(bus, address, &[value]);
+        }
+        if register == completion::WAIT_UNTIL {
+            self.wait_until(value);
         }
         if register == CP_INT_ACK {
             let status = bus.registers().get(CP_INT_STATUS);
@@ -941,10 +968,45 @@ impl CommandProcessor {
         }
     }
 
-    /// Reads a register or memory word for WAIT_REG_MEM / COND_WRITE.
-    fn poll(bus: &mut dyn GpuBus, info: u32, address: u32) -> u32 {
+    /// Before the processor reads or writes RAM: its own held writes there are made, and
+    /// resolves there are read back.
+    fn prepare_memory(&mut self, bus: &mut dyn GpuBus, address: u32, bytes: u32) {
+        self.settle_words(bus, address, bytes);
+        self.read_back(bus, address, bytes);
+    }
+
+    /// PM4 accesses RAM directly, bypassing guest CPU page traps. Read back only
+    /// overlapping resolves, including before partial writes that must survive a
+    /// later readback. A range can straddle two pages even when shorter than one.
+    fn read_back(&mut self, bus: &mut dyn GpuBus, address: u32, bytes: u32) {
+        let bytes = bytes.min(PHYSICAL_MASK + 1);
+        let contiguous = bytes.min(PHYSICAL_MASK + 1 - address);
+        if contiguous < bytes {
+            self.prepare_contiguous(bus, 0, bytes - contiguous);
+        }
+        self.prepare_contiguous(bus, address, contiguous);
+    }
+
+    fn prepare_contiguous(&mut self, bus: &mut dyn GpuBus, address: u32, bytes: u32) {
+        const PAGE: u32 = 4096;
+        if bytes == 0 || !bus.has_gpu_read(address, bytes) {
+            return;
+        }
+        let first = address & !(PAGE - 1);
+        let last = (address + bytes - 1) & !(PAGE - 1);
+        for page in (first..=last).step_by(PAGE as usize) {
+            if first == last || bus.has_gpu_read(page, PAGE) {
+                self.materialize_gpu_read(bus, page);
+            }
+        }
+    }
+
+    /// Reads a register or memory word for COND_WRITE.
+    fn poll(&mut self, bus: &mut dyn GpuBus, info: u32, address: u32) -> u32 {
         if info & WAIT_MEMORY_SPACE != 0 {
-            bus.read_physical(address & ADDRESS_MASK)
+            let address = address & ADDRESS_MASK;
+            self.prepare_memory(bus, address, 4);
+            bus.read_physical(address)
         } else {
             bus.registers().get(address)
         }
@@ -972,14 +1034,21 @@ impl CommandProcessor {
                     renderer.frame_end(bus, p(2, payload));
                 }
             }
-            // Nothing to do here: initialisation, state the registers already hold, waits the
+            // Nothing to do here: initialisation, state the registers already hold, a wait the
             // processor satisfies by running in order
-            ME_INIT | NOP | WAIT_FOR_IDLE | WAIT_UNTIL_READ => {}
+            ME_INIT | NOP | WAIT_UNTIL_READ => {}
+            WAIT_FOR_IDLE => self.wait_for_pipeline(),
             VIZ_QUERY if payload.len() == 1 => {
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.viz_query(payload[0]);
                 }
             }
+            // No instruction address/size shortcut to invalidate. IM_LOAD checks
+            // the actual bytes after readback and IM_LOAD_IMMEDIATE replaces them.
+            // Neither invalidates the program already bound for a draw.
+            INVALIDATE_STATE
+                if payload.len() == 1
+                    && payload[0] & !(INVALIDATE_VERTEX_SHADER | INVALIDATE_PIXEL_SHADER) == 0 => {}
             // Not emulated: named in the report (once a kind) so a missing effect shows up
             // (counted by number: a string per packet cost a format and a map search on every
             // one of millions of packets; `warning_list` names them)
@@ -996,16 +1065,24 @@ impl CommandProcessor {
             }
             WAIT_REG_MEM => {
                 let info = p(0, payload);
-                let value = Self::poll(bus, info, p(1, payload)) & p(3, payload);
-                proceed = compare(info & WAIT_FUNCTION_MASK, value, p(2, payload));
+                let (function, mask, reference) =
+                    (info & WAIT_FUNCTION_MASK, p(3, payload), p(2, payload));
+                let value;
+                (proceed, value) = if info & WAIT_MEMORY_SPACE != 0 {
+                    let address = p(1, payload) & ADDRESS_MASK;
+                    self.wait_for_word(bus, address, (mask, function, reference))
+                } else {
+                    let value = bus.registers().get(p(1, payload)) & mask;
+                    (compare(function, value, reference), value)
+                };
                 // A plain value (no text built on every poll: the processor polls each turn)
                 self.waiting_on = (!proceed).then(|| WaitState {
                     memory: info & WAIT_MEMORY_SPACE != 0,
                     address: p(1, payload),
-                    mask: p(3, payload),
+                    mask,
                     value,
-                    function: info & WAIT_FUNCTION_MASK,
-                    reference: p(2, payload),
+                    function,
+                    reference,
                 });
             }
             REG_RMW => {
@@ -1015,11 +1092,12 @@ impl CommandProcessor {
             }
             COND_WRITE => {
                 let info = p(0, payload);
-                let value = Self::poll(bus, info, p(1, payload)) & p(3, payload);
+                let value = self.poll(bus, info, p(1, payload)) & p(3, payload);
                 if compare(info & WAIT_FUNCTION_MASK, value, p(2, payload)) {
                     let (target, data) = (p(4, payload), p(5, payload));
                     if info & COND_WRITE_MEMORY != 0 {
-                        bus.write_physical(target & ADDRESS_MASK, data);
+                        let address = target & ADDRESS_MASK;
+                        self.write_words(bus, address, &[data]);
                     } else {
                         self.write_register(bus, target, data);
                     }
@@ -1027,31 +1105,21 @@ impl CommandProcessor {
             }
             MEM_WRITE => {
                 let address = p(0, payload) & ADDRESS_MASK;
-                let bytes = (payload.len().saturating_sub(1) as u32).saturating_mul(4);
-                if bytes > 0 && bus.has_gpu_read(address, bytes) {
-                    for offset in (0..bytes).step_by(4096) {
-                        self.materialize_gpu_read(bus, address + offset);
-                    }
-                }
-                for (offset, value) in payload.iter().skip(1).enumerate() {
-                    bus.write_physical(address + 4 * offset as u32, *value);
-                }
+                self.write_words(bus, address, payload.get(1..).unwrap_or(&[]));
             }
             REG_TO_MEM => {
                 let value = bus.registers().get(p(0, payload));
                 let address = p(1, payload) & ADDRESS_MASK;
-                if bus.has_gpu_read(address, 4) {
-                    self.materialize_gpu_read(bus, address);
-                }
-                bus.write_physical(address, value);
+                self.write_words(bus, address, &[value]);
             }
+            // These addressless flushes publish prior writes, without a fence.
+            // Render targets stay resident. Resolve barriers order GPU consumers,
+            // and page ownership forces readback at the first RAM consumer.
+            EVENT_WRITE if matches!(payload, [CACHE_FLUSH | TILE_FLUSH]) => {}
             EVENT_WRITE => count_at(&mut self.ignored_events, p(0, payload) as usize & 0x3F),
             EVENT_WRITE_SHD => {
                 let address = p(1, payload) & ADDRESS_MASK;
-                if bus.has_gpu_read(address, 4) {
-                    self.materialize_gpu_read(bus, address);
-                }
-                bus.write_fence(address, p(2, payload));
+                self.write_end_of_pipe(bus, address, p(2, payload));
             }
             EVENT_WRITE_EXT => {
                 // Screen extents of the draws before (D3D's predicated tiling turns them into
@@ -1063,6 +1131,7 @@ impl CommandProcessor {
                     self.warn("pm4: EVENT_WRITE_EXT reports whole-surface extents (approximation)");
                 }
                 let address = p(1, payload) & ADDRESS_MASK;
+                self.prepare_memory(bus, address, WHOLE_SURFACE_EXTENTS.len() as u32 * 2);
                 for (index, pair) in WHOLE_SURFACE_EXTENTS.chunks(2).enumerate() {
                     let word = (pair[0] as u32) << 16 | pair[1] as u32;
                     bus.write_physical(address + 4 * index as u32, word);
@@ -1086,6 +1155,7 @@ impl CommandProcessor {
                 // counter grows by SAMPLES_PER_DRAW a draw (an approximation), so a query is
                 // visible when anything was drawn between its begin and end.
                 let address = bus.registers().get(RB_SAMPLE_COUNT_ADDR) & ADDRESS_MASK;
+                self.prepare_memory(bus, address, SAMPLE_COUNT_ENTRIES * 8);
                 // Debugging (env FREY_SAMPLES_BY_DRAWS): the draw-count approximation even with a
                 // renderer, so every query that drew something reads as visible
                 static BY_DRAWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1126,13 +1196,13 @@ impl CommandProcessor {
                     None => self.warn(format!("pm4: SET_CONSTANT type {kind}")),
                 }
             }
-            SET_CONSTANT2 => {
+            SET_CONSTANT2 | SET_SHADER_CONSTANTS_INLINE => {
                 let first = p(0, payload) & REGISTER_INDEX_MASK;
                 if let Some(register) = trace_register() {
                     let count = payload.len().saturating_sub(1) as u32;
                     if register >= first && register < first + count {
                         eprintln!(
-                            "trace register {register:04X} = {:08X} (SET_CONSTANT2 x{count}) draws {}",
+                            "trace register {register:04X} = {:08X} (packet {opcode:#x} x{count}) draws {}",
                             payload[1 + (register - first) as usize],
                             self.statistics.draws
                         );
@@ -1142,15 +1212,13 @@ impl CommandProcessor {
             }
             LOAD_CONSTANT_CONTEXT => self.warn("pm4: LOAD_CONSTANT_CONTEXT not implemented"),
             SET_SHADER_CONSTANTS => {
-                let (address, target, count) = (
-                    p(0, payload) & ADDRESS_MASK,
-                    p(1, payload),
-                    p(2, payload),
-                );
+                let (address, target, count) =
+                    (p(0, payload) & ADDRESS_MASK, p(1, payload), p(2, payload));
                 let kind = (target >> CONSTANT_TYPE_SHIFT) as usize;
                 match CONSTANT_BASES.get(kind) {
                     Some(base) => {
                         let first = base + (target & CONSTANT_OFFSET_MASK);
+                        self.prepare_memory(bus, address, count.saturating_mul(4));
                         // In place from memory when the bus lends it with the registers
                         // (`write_registers_in_place`); the trace prints words, so it copies
                         let in_place = trace_register().is_none()
@@ -1206,6 +1274,7 @@ impl CommandProcessor {
                 let kind = p(0, payload) & SHADER_TYPE_MASK;
                 let address = p(0, payload) & ADDRESS_MASK;
                 let size = p(1, payload) & IMMEDIATE_SIZE_MASK;
+                self.prepare_memory(bus, address, size * 4);
                 self.load_shader_from_memory(bus, kind, address, size);
             }
             IM_LOAD_IMMEDIATE => {
@@ -1221,6 +1290,7 @@ impl CommandProcessor {
                     let line = self.describe_draw(bus, opcode, payload);
                     self.draw_log.push(line);
                 }
+                self.settle_for_draw(bus, opcode, payload);
                 self.render(bus, opcode, payload);
             }
             INTERRUPT | XE_INTERRUPT => {
@@ -1229,9 +1299,7 @@ impl CommandProcessor {
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.write_extents(bus);
                 }
-                let status = bus.registers().get(CP_INT_STATUS) | p(0, payload);
-                bus.registers().set(CP_INT_STATUS, status);
-                self.interrupts.push(p(0, payload));
+                self.raise_interrupt(bus, p(0, payload));
             }
             COND_EXEC => self.warn("pm4: COND_EXEC not implemented"),
             other => {
@@ -1283,7 +1351,14 @@ impl CommandProcessor {
             _ => renderer.draw(bus, &draw),
         };
         if let Err(reason) = result {
-            self.warn(format!("draw dropped: {reason}"));
+            let warning = format!("draw dropped: {reason}");
+            if !self.warnings.contains_key(warning.as_str()) {
+                eprintln!(
+                    "{warning}; the first: vs {:016x} ps {:016x} initiator {initiator:08X}",
+                    self.vertex_shader_hash, self.pixel_shader_hash
+                );
+            }
+            self.warn(warning);
         }
         self.renderer = Some(renderer);
     }
@@ -1498,11 +1573,17 @@ mod tests {
     use crate::registers::Registers;
 
     struct FakeBus {
+        pending_page: Option<u32>,
         memory: Vec<u32>,
         registers: Registers,
     }
 
     impl GpuBus for FakeBus {
+        fn has_gpu_read(&self, address: u32, length: u32) -> bool {
+            self.pending_page
+                .is_some_and(|page| address < page + 4096 && address + length > page)
+        }
+
         fn read_physical(&mut self, physical: u32) -> u32 {
             self.memory[(physical / 4) as usize]
         }
@@ -1561,6 +1642,7 @@ mod tests {
     fn bus_with(packets: &[u32]) -> (FakeBus, CommandProcessor) {
         let mut bus = FakeBus {
             memory: vec![0; 0x2000],
+            pending_page: None,
             registers: Registers::default(),
         };
         for (index, word) in packets.iter().enumerate() {
@@ -1751,19 +1833,66 @@ mod tests {
         assert_eq!(bus.registers.get(CP_INT_STATUS) & 0x20, 0x20);
     }
 
+    struct ReadbackProbe(std::sync::Arc<std::sync::Mutex<Vec<u32>>>);
+    impl crate::renderer::Renderer for ReadbackProbe {
+        fn draw(&mut self, _: &mut dyn GpuBus, _: &crate::renderer::Draw) -> Result<(), String> {
+            Ok(())
+        }
+        fn materialize_gpu_read(&mut self, bus: &mut dyn GpuBus, physical: u32) {
+            self.0.lock().unwrap().push(physical);
+            bus.write_physical(physical, 0xCAFE_BABE);
+        }
+    }
+    #[test]
+    fn memory_write_preserves_gpu_bytes_on_a_partial_last_page() {
+        let (mut bus, mut cp) = bus_with(&type3(MEM_WRITE, &[0x2ffc, 1, 2]));
+        bus.pending_page = Some(0x3000);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        cp.renderer = Some(Box::new(ReadbackProbe(seen.clone())));
+        cp.process(&mut bus);
+        assert_eq!(*seen.lock().unwrap(), [0x3000]);
+        assert_eq!(&bus.memory[0x2ffc / 4..0x3004 / 4], &[1, 2]);
+    }
+
+    #[test]
+    fn memory_wait_reads_the_resolve_before_comparing() {
+        let wait = type3(
+            WAIT_REG_MEM,
+            &[3 | WAIT_MEMORY_SPACE, 0x3000, 0xCAFE_BABE, u32::MAX, 0],
+        );
+        let (mut bus, mut cp) = bus_with(&wait);
+        bus.pending_page = Some(0x3000);
+        cp.renderer = Some(Box::new(ReadbackProbe(Default::default())));
+        assert_eq!(cp.process(&mut bus), Progress::Idle);
+    }
+
+    #[test]
+    fn only_known_invalidation_masks_and_addressless_flushes_are_handled() {
+        let mut ring = type3(INVALIDATE_STATE, &[0x300]);
+        ring.extend(type3(EVENT_WRITE, &[CACHE_FLUSH]));
+        ring.extend(type3(EVENT_WRITE, &[TILE_FLUSH]));
+        ring.extend(type3(INVALIDATE_STATE, &[0x400]));
+        ring.extend(type3(EVENT_WRITE, &[CACHE_FLUSH, 0x3000]));
+        ring.extend(type3(EVENT_WRITE, &[0x20]));
+        let (mut bus, mut cp) = bus_with(&ring);
+        cp.process(&mut bus);
+        assert_eq!(cp.warning_list().iter().map(|(_, n)| n).sum::<u64>(), 3);
+    }
+
+    #[test]
+    fn shader_load_observes_gpu_writes_before_reusing_bytecode() {
+        let mut ring = type3(INVALIDATE_STATE, &[0x100]);
+        ring.extend(type3(IM_LOAD, &[0x3000 | SHADER_VERTEX, 1]));
+        let (mut bus, mut cp) = bus_with(&ring);
+        cp.load_shader_from_memory(&mut bus, SHADER_VERTEX, 0x3000, 1);
+        bus.pending_page = Some(0x3000);
+        cp.renderer = Some(Box::new(ReadbackProbe(Default::default())));
+        cp.process(&mut bus);
+        assert_eq!(cp.vertex_shader.as_slice(), &[0xCAFE_BABE]);
+    }
+
     #[test]
     fn materialize_gpu_read_forwards_physical_address_to_renderer() {
-        struct ReadbackProbe(std::sync::Arc<std::sync::Mutex<Vec<u32>>>);
-        impl crate::renderer::Renderer for ReadbackProbe {
-            fn draw(&mut self, _: &mut dyn GpuBus, _: &crate::renderer::Draw) -> Result<(), String> {
-                Ok(())
-            }
-            fn materialize_gpu_read(&mut self, bus: &mut dyn GpuBus, physical: u32) {
-                self.0.lock().unwrap().push(physical);
-                bus.write_physical(physical, 0xCAFE_BABE);
-            }
-        }
-
         let (mut bus, mut cp) = bus_with(&[]);
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         cp.renderer = Some(Box::new(ReadbackProbe(seen.clone())));
@@ -2044,6 +2173,10 @@ mod tests {
         ring.extend(type0(0x2110 | TYPE0_ONE_REGISTER, &[7, 8]));
         ring.extend(type3(SET_CONSTANT, &[4, 10, 11, 12, 13]));
         ring.extend(type3(SET_CONSTANT2, &[0x4404, 20, 21]));
+        ring.extend(type3(
+            SET_SHADER_CONSTANTS_INLINE,
+            &[0x4408, 40, 41, 42, 43],
+        ));
         ring.extend(type3(SET_SHADER_CONSTANTS, &[CONSTANTS_IN_MEMORY, 0x10, 4]));
         // Mirrored to memory: never a plain run
         ring.extend(type0(SCRATCH_REG0, &[0x55]));
@@ -2106,6 +2239,7 @@ mod tests {
             [10, 13, 20, 21]
         );
         assert_eq!([at(0x4010), at(0x4013), at(0x4040)], [30, 33, 0]);
+        assert_eq!([0x4408, 0x4409, 0x440A, 0x440B].map(at), [40, 41, 42, 43]);
         assert_eq!(copied.1 .3, 1);
     }
 

@@ -2,17 +2,20 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #version 450
-// DXT1 / DXT2_3 / DXT4_5 blocks to RGBA8 on the GPU (`texture_decode.rs`), exactly as the CPU
+// DXT1 / DXT2_3 / DXT4_5 / DXN / CTX1 blocks to RGBA8 or SNORM16 on the GPU (`texture_decode.rs`), exactly as the CPU
 // path: endian swap (`frey_gpu::compressed::swap_endian`), tiling (`frey_gpu::tiling::tiled_offset`,
 // with the packed tail's corner), block decoding (`frey_gpu::compressed::decode_block`) and the
-// fetch swizzle (`VulkanRenderer::texture`). The texture's bytes as the guest holds them and the
-// texels both live in the upload buffer.
-
+// fetch swizzle. The source can be the upload slot or a guest RAM window.
 layout(local_size_x = 64) in;
 
-layout(std430, set = 0, binding = 0) buffer Upload {
-    uint words[];
-} upload;
+layout(std430, set = 0, binding = 0) writeonly buffer Upload { uint words[]; } upload;
+layout(std430, set = 0, binding = 1) readonly buffer Source { uint words[]; } src;
+
+// What to write (`texture_decode.rs`). Blocks and words keep the guest's bits, swapped and untiled
+const uint MODE_BLOCKS = 1u;
+const uint MODE_SNORM16 = 2u;  // RGBA16_SNORM, before filtering and mip generation
+const uint MODE_WORDS = 3u;
+const uint MODE_TILED_RGBA8 = 4u;  // from RGBA8 texels; any other mode decodes blocks to RGBA8
 
 layout(push_constant) uniform Push {
     uint source;    // first word of the texture's bytes (this face's)
@@ -21,16 +24,15 @@ layout(push_constant) uniform Push {
     uint blocks_y;
     uint width;
     uint height;
-    uint format;    // 18 DXT1, 19 DXT2_3, 20 DXT4_5
-    uint channels;  // mode 0: SWIZ_X..W, mode 2: SIGN_X..W (unsigned or biased)
+    uint format;    // 18 DXT1, 19 DXT2_3, 20 DXT4_5, 60 CTX1
+    uint channels;  // RGBA8: SWIZ_X..W, SNORM16: SIGN_X..W (unsigned or biased), words: log2 of an element's words
     uint tiled;     // 1: tiled layout
     uint tail_x;    // the packed mip tail's corner, in blocks
     uint tail_y;
     uint pitch;     // row pitch in blocks
     uint endian;    // 0 none, 1 8-in-16, 2 8-in-32, 3 16-in-32
     uint words;     // words of the texture's bytes from `source` (reads past them give zero)
-    uint mode;      // 0: decode to texels; 1: blocks only, swapped and untiled, in row order
-                    // 2: convert to RGBA16_SNORM before filtering and mip generation
+    uint mode;      // MODE_*
 } p;
 
 // `frey_gpu::tiling::tiled_offset`: element index of element (x, y), `width` elements wide,
@@ -53,11 +55,13 @@ uint swapped(uint w) {
 }
 
 uint read_word(uint word) {
-    return word < p.words ? swapped(upload.words[p.source + word]) : 0u;
+    return word < p.words ? swapped(src.words[p.source + word]) : 0u;
 }
 
 const uint FORMAT_DXT1 = 18u;
 const uint FORMAT_DXT2_3 = 19u;
+const uint FORMAT_DXN = 49u;
+const uint FORMAT_CTX1 = 60u;
 
 uvec3 rgb565(uint value) {
     uint r = (value >> 11) & 31u;
@@ -89,39 +93,16 @@ uint alpha_value(uint a0, uint a1, uint index) {
     return ((6u - index) * a0 + (index - 1u) * a1) / 5u;
 }
 
-uint select_component(uvec4 texel, uint which) {
-    if (which < 4u) return texel[which];
-    if (which == 4u) return 0u;
-    return 255u;
+uint bc4(uint w0, uint w1, uint i) {
+    return alpha_value(w0 & 0xFFu, (w0 >> 8) & 0xFFu, alpha_index(w0, w1, i));
 }
 
-void main() {
-    uint block = gl_GlobalInvocationID.x;
-    if (block >= p.blocks_x * p.blocks_y) {
-        return;
-    }
-    uint bx = block % p.blocks_x;
-    uint by = block / p.blocks_x;
-    bool dxt1 = p.format == FORMAT_DXT1;
-    uint index = p.tiled != 0u
-        ? tiled_offset(bx + p.tail_x, by + p.tail_y, p.pitch, dxt1 ? 3u : 4u)
-        : (by + p.tail_y) * p.pitch + bx + p.tail_x;
-    uint at = index * (dxt1 ? 2u : 4u);
-    uint color = dxt1 ? at : at + 2u;
-    if (p.mode == 1u) {
-        uint words_per_block = dxt1 ? 2u : 4u;
-        for (uint k = 0u; k < words_per_block; k++) {
-            upload.words[p.target + block * words_per_block + k] = read_word(at + k);
-        }
-        return;
-    }
-    uint ends = read_word(color);
-    uint indices = read_word(color + 1u);
+void color_palette(uint ends, bool dxt1, bool ctx1, out uvec4 palette[4]) {
     uint c0 = ends & 0xFFFFu;
     uint c1 = ends >> 16;
-    uvec3 a = rgb565(c0);
-    uvec3 b = rgb565(c1);
-    uvec4 palette[4];
+    // CTX1: 8:8 pairs, X the high byte (`frey_gpu::compressed::pair_block`)
+    uvec3 a = ctx1 ? uvec3(c0 >> 8, c0 & 0xFFu, 0u) : rgb565(c0);
+    uvec3 b = ctx1 ? uvec3(c1 >> 8, c1 & 0xFFu, 0u) : rgb565(c1);
     palette[0] = uvec4(a, 255u);
     palette[1] = uvec4(b, 255u);
     if (!dxt1 || c0 > c1) {
@@ -131,38 +112,98 @@ void main() {
         palette[2] = uvec4((a + b) / 2u, 255u);
         palette[3] = uvec4(0u);
     }
-    uint w0 = dxt1 ? 0u : read_word(at);
-    uint w1 = dxt1 ? 0u : read_word(at + 1u);
-    uint a0 = w0 & 0xFFu;
-    uint a1 = (w0 >> 8) & 0xFFu;
+}
+
+uint select_component(uvec4 texel, uint which) {
+    if (which < 4u) return texel[which];
+    if (which == 4u) return 0u;
+    return 255u;
+}
+
+uint swizzled(uvec4 texel) {
+    uvec4 out_texel = uvec4(
+        select_component(texel, p.channels & 7u),
+        select_component(texel, (p.channels >> 3) & 7u),
+        select_component(texel, (p.channels >> 6) & 7u),
+        select_component(texel, (p.channels >> 9) & 7u));
+    return out_texel.r | (out_texel.g << 8) | (out_texel.b << 16) | (out_texel.a << 24);
+}
+
+void main() {
+    uint block = gl_GlobalInvocationID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    if (block >= p.blocks_x * p.blocks_y) {
+        return;
+    }
+    uint bx = block % p.blocks_x;
+    uint by = block / p.blocks_x;
+    // Copy whole words, optionally untiling and changing byte order.
+    if (p.mode == MODE_TILED_RGBA8) {
+        uint at = tiled_offset(bx + p.tail_x, by + p.tail_y, p.pitch, 2u);
+        uint pixel = read_word(at);
+        upload.words[p.target + block] = swizzled((uvec4(pixel) >> uvec4(0,8,16,24)) & 255u);
+        return;
+    }
+    if (p.mode == MODE_WORDS) {
+        uint log_words = p.channels;
+        uint index = p.tiled != 0u ? tiled_offset(bx, by, p.pitch, 2u + log_words)
+                                   : by * p.pitch + bx;
+        for (uint i = 0u; i < (1u << log_words); ++i)
+            upload.words[p.target + (block << log_words) + i] = read_word((index << log_words) + i);
+        return;
+    }
+    bool dxt1 = p.format == FORMAT_DXT1;
+    bool ctx1 = p.format == FORMAT_CTX1;
+    bool small = dxt1 || ctx1;  // 8-byte blocks: colours only
+    uint index = p.tiled != 0u
+        ? tiled_offset(bx + p.tail_x, by + p.tail_y, p.pitch, small ? 3u : 4u)
+        : (by + p.tail_y) * p.pitch + bx + p.tail_x;
+    uint at = index * (small ? 2u : 4u);
+    uint color = small ? at : at + 2u;
+    if (p.mode == MODE_BLOCKS) {
+        uint words_per_block = small ? 2u : 4u;
+        for (uint k = 0u; k < words_per_block; k++) {
+            upload.words[p.target + block * words_per_block + k] = read_word(at + k);
+        }
+        return;
+    }
+    uint ends = read_word(color);
+    uint indices = read_word(color + 1u);
+    bool dxn = p.format == FORMAT_DXN;
+    uvec4 palette[4];
+    if (!dxn) {
+        color_palette(ends, dxt1, ctx1, palette);
+    }
+    uint w0 = small ? 0u : read_word(at);
+    uint w1 = small ? 0u : read_word(at + 1u);
     for (uint i = 0u; i < 16u; i++) {
         uint x = bx * 4u + (i & 3u);
         uint y = by * 4u + (i >> 2);
         if (x >= p.width || y >= p.height) {
             continue;
         }
-        uvec4 texel = palette[(indices >> (2u * i)) & 3u];
-        if (p.format == FORMAT_DXT2_3) {
-            uint nibble = ((i < 8u ? w0 : w1) >> (4u * (i & 7u))) & 15u;
-            texel.a = nibble * 17u;
-        } else if (!dxt1) {
-            texel.a = alpha_value(a0, a1, alpha_index(w0, w1, i));
+        uvec4 texel;
+        if (dxn) {
+            // DXN stores X and Y as consecutive BC4 blocks.
+            texel = uvec4(bc4(w0, w1, i), bc4(ends, indices, i), 0u, 255u);
+        } else {
+            texel = palette[(indices >> (2u * i)) & 3u];
+            if (p.format == FORMAT_DXT2_3) {
+                uint nibble = ((i < 8u ? w0 : w1) >> (4u * (i & 7u))) & 15u;
+                texel.a = nibble * 17u;
+            } else if (!small) {
+                texel.a = bc4(w0, w1, i);
+            }
         }
-        if (p.mode == 2u) {
+        if (p.mode == MODE_SNORM16) {
             // Round c or 2*c-1 to SNORM16. The denominator is odd: no ties.
             uvec4 bias = (uvec4(p.channels) >> uvec4(1, 3, 5, 7)) & 1u;
+            if (ctx1 || dxn) bias.zw = uvec2(0u);  // components it lacks: 0 and 1 whatever their sign
             uvec4 s = ((texel * (1u + bias) * 32767u + 127u) / 255u - bias * 32767u) & 65535u;
             uint dst = p.target + 2u * (y * p.width + x);
             upload.words[dst] = s.x | (s.y << 16);
             upload.words[dst + 1u] = s.z | (s.w << 16);
             continue;
         }
-        uvec4 out_texel = uvec4(
-            select_component(texel, p.channels & 7u),
-            select_component(texel, (p.channels >> 3) & 7u),
-            select_component(texel, (p.channels >> 6) & 7u),
-            select_component(texel, (p.channels >> 9) & 7u));
-        upload.words[p.target + y * p.width + x] =
-            out_texel.r | (out_texel.g << 8) | (out_texel.b << 16) | (out_texel.a << 24);
+        upload.words[p.target + y * p.width + x] = swizzled(texel);
     }
 }

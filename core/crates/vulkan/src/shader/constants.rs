@@ -152,6 +152,65 @@ impl Builder {
         })
     }
 
+    /// The iterations of loop constant `id` (int), from the stage's loop count vector
+    pub(super) fn loop_count(&mut self, id: u32) -> Id {
+        let vector = match self.stage {
+            Stage::Vertex => VERTEX_LOOPS_VECTOR,
+            Stage::Pixel => PIXEL_LOOPS_VECTOR,
+        };
+        let loaded = self.load_uniform(vector);
+        let uvec4 = self.m.vector(self.uint, VECTOR_WORDS as u32);
+        let own = id % STAGE_LOOPS;
+        let first_bit = own % LOOP_COUNTS_PER_WORD * u8::BITS;
+        let first_bit = self.m.int_constant(first_bit as i32);
+        let bits = self.m.int_constant(u8::BITS as i32);
+        self.in_entry(|b| {
+            let packed = b.compute(op::BITCAST, uvec4, &[loaded]);
+            let word = b.compute(
+                op::COMPOSITE_EXTRACT,
+                b.uint,
+                &[packed, own / LOOP_COUNTS_PER_WORD],
+            );
+            let count = b.compute(op::BIT_FIELD_U_EXTRACT, b.uint, &[word, first_bit, bits]);
+            b.compute(op::BITCAST, b.int, &[count])
+        })
+    }
+
+    /// Whether bool constant `index` equals `wanted`, from the stage's flag vector
+    pub(super) fn flag_condition(&mut self, index: u32, wanted: bool) -> Id {
+        let known = self.flag_values.iter().find(|&&(flag, _)| flag == index);
+        let value = match known {
+            Some(&(_, value)) => value,
+            None => {
+                let vector = match self.stage {
+                    Stage::Vertex => VERTEX_FLAGS_VECTOR,
+                    Stage::Pixel => PIXEL_FLAGS_VECTOR,
+                };
+                let loaded = self.load_uniform(vector);
+                let uvec4 = self.m.vector(self.uint, 4);
+                let bit = self.m.uint_constant(1 << (index % u32::BITS));
+                let zero = self.m.uint_constant(0);
+                let value = self.in_entry(|b| {
+                    let bits = b.compute(op::BITCAST, uvec4, &[loaded]);
+                    let word = b.compute(
+                        op::COMPOSITE_EXTRACT,
+                        b.uint,
+                        &[bits, index % STAGE_BOOLS / u32::BITS],
+                    );
+                    let masked = b.compute(op::BITWISE_AND, b.uint, &[word, bit]);
+                    b.compute(op::I_NOT_EQUAL, b.boolean, &[masked, zero])
+                });
+                self.flag_values.push((index, value));
+                value
+            }
+        };
+        if wanted {
+            value
+        } else {
+            self.compute(op::LOGICAL_NOT, self.boolean, &[value])
+        }
+    }
+
     /// Cache by guest register. Descriptor offsets only apply to the emitted load.
     fn stage_vector(&mut self, index: u32) -> Id {
         let slot = index as usize;

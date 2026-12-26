@@ -522,3 +522,190 @@ fn relative_writes_cover_only_reached_registers_and_report_the_first_overflow() 
         Err("relative destination r4 + aL -6".into())
     );
 }
+
+/// EXEC of 4 instructions twice, `guarded`, then EXEC_END exporting R2
+fn flagged_program(stage: Stage, guarded: u64) -> Vec<u32> {
+    let export = if stage == Stage::Vertex { 62 } else { 0 };
+    let row = |dest: u32| [dest | 0xF << 16 | SCALAR_NONE << 26, 0, 2 << 24 | 2 << 16 | 2 << 8];
+    let mut words = Vec::new();
+    let exec = 1u64 << 44 | 4 << 12 | 3;
+    words.extend_from_slice(&pack_cf_pair(exec, exec));
+    words.extend_from_slice(&pack_cf_pair(guarded, 12u64 << 44 | 1 << 41));
+    words.extend_from_slice(&pack_cf_pair(2u64 << 44 | 1 << 12 | 7, 0));
+    // The guarded R2 = C2 + C2 and the export of R2
+    let doubled = [2 | 0xF << 16 | SCALAR_NONE << 26, 0, 2 << 16 | 2 << 8];
+    let mut exported = row(export | 1 << 15);
+    exported[2] |= 1 << 31 | 1 << 30;
+    for slot in [row(1), row(2), row(3), row(4), exported, doubled] {
+        words.extend_from_slice(&slot);
+    }
+    words
+}
+
+fn with_bool(index: u32, value: bool) -> ControlConstants {
+    let mut control = ControlConstants::default();
+    control.bools[index as usize / 32] = u32::from(value) << (index % 32);
+    control
+}
+
+/// The translation under both values of bool `index`, checked against the inspection
+fn both_values(stage: Stage, words: &[u32], index: u32) -> [Translated; 2] {
+    [false, true].map(|value| {
+        let control = with_bool(index, value);
+        let translated = translate(words, stage, 0, 0, 0, &control).unwrap();
+        super::tests::validate(&translated.spirv);
+        let inspected = inspect_interface(&DecodedShader::new(words), stage, &control, 0, 0)
+            .unwrap()
+            .expect("no loops or memory exports");
+        assert_eq!(inspected.interface_difference(&translated), None);
+        translated
+    })
+}
+
+#[test]
+fn a_light_flag_is_read_by_one_shader_for_both_values() {
+    for (stage, index, other_half) in [(Stage::Vertex, 7, 135), (Stage::Pixel, 129, 1)] {
+        let guarded = |flag: u64| 3u64 << 44 | 1 << 42 | flag << 34 | 1 << 12 | 8;
+        let words = flagged_program(stage, guarded(index as u64));
+        let [off, on] = both_values(stage, &words, index);
+        assert!(off.spirv == on.spirv, "{stage:?}");
+        assert_eq!(on.flags, [1 << (index % 32), 0, 0, 0]);
+        // The block holds only the stage's own flags
+        let words = flagged_program(stage, guarded(other_half as u64));
+        let [off, on] = both_values(stage, &words, other_half);
+        assert!(off.spirv != on.spirv, "{stage:?}");
+        assert_eq!(on.flags, [0; 4]);
+    }
+}
+
+#[test]
+fn flags_of_heavy_clauses_exports_and_jumps_stay_baked() {
+    let heavy = 3u64 << 44 | 1 << 42 | 129 << 34 | 4 << 12 | 3;
+    let export = 3u64 << 44 | 1 << 42 | 129 << 34 | 1 << 12 | 7;
+    let jump = 11u64 << 44 | 1 << 42 | 129 << 34 | 4;
+    for guarded in [heavy, export, jump] {
+        let words = flagged_program(Stage::Pixel, guarded);
+        assert_eq!(DecodedShader::new(&words).flags(Stage::Pixel).words(), [0; 4]);
+    }
+}
+
+/// A loop over `body` instructions `R[1 + aL or not] = C1 + C2`, then the position export
+fn looped_program(id: u64, body: u64, relative: bool) -> Vec<u32> {
+    let loop_start = 7u64 << 44 | id << 16 | 3;
+    // A clause holds at most 7 instructions
+    let first = 1u64 << 44 | 4 << 12 | 3;
+    let second = 1u64 << 44 | (body - 4) << 12 | 7;
+    let loop_end = 8u64 << 44 | id << 16;
+    let position = 12u64 << 44 | 1 << 41;
+    let exec_end = 2u64 << 44 | 1 << 12 | (3 + body);
+    let add = [
+        1 | u32::from(relative) << 6 | 0xF << 16 | SCALAR_NONE << 26,
+        0,
+        1 << 16 | 2 << 8,
+    ];
+    let export = [
+        62 | 1 << 15 | 0xF << 16 | SCALAR_NONE << 26,
+        0,
+        2 << 24 | 1 << 31 | 1 << 30 | 1 << 16 | 1 << 8,
+    ];
+    let mut words = Vec::new();
+    words.extend(pack_cf_pair(loop_start, first));
+    words.extend(pack_cf_pair(second, loop_end));
+    words.extend(pack_cf_pair(position, exec_end));
+    for _ in 0..body {
+        words.extend(add);
+    }
+    words.extend(export);
+    words
+}
+
+fn with_loop(id: usize, count: u32) -> Translated {
+    let words = looped_program(id as u64, 8, false);
+    let mut control = ControlConstants::default();
+    control.loops[id] = count | 1 << 16;
+    let translated = translate(&words, Stage::Vertex, 0, 0, 0, &control).unwrap();
+    super::tests::validate(&translated.spirv);
+    let decoded = DecodedShader::new(&words);
+    let inspected = inspect_interface(&decoded, Stage::Vertex, &control, 0, 0)
+        .unwrap()
+        .expect("no jumps or memory exports");
+    assert_eq!(inspected.interface_difference(&translated), None);
+    translated
+}
+
+#[test]
+fn one_shader_serves_every_count_of_a_large_loop_but_none() {
+    let [once, few, most] = [1, 14, 255].map(|count| with_loop(5, count));
+    assert!(once.spirv == few.spirv && few.spirv == most.spirv);
+    assert_eq!(few.loop_counts, [0, 0xFF00, 0, 0]);
+    let never = with_loop(5, 0);
+    assert!(never.spirv != few.spirv);
+    assert_eq!(never.constants, 0, "a skipped loop reads nothing");
+    // The vertex block holds loop constants 0-15 only
+    let [few, more] = [4, 14].map(|count| with_loop(20, count));
+    assert!(few.spirv != more.spirv);
+    assert_eq!(few.loop_counts, [0; 4]);
+}
+
+#[test]
+fn only_relative_writes_keep_a_loops_count() {
+    let reads = |body, relative| {
+        let words = looped_program(5, body, relative);
+        DecodedShader::new(&words).loops(Stage::Vertex).has(5)
+    };
+    assert!(reads(8, false));
+    assert!(reads(5, false));
+    assert!(!reads(8, true));
+}
+
+#[test]
+fn nested_loops_share_one_shader_and_a_budget_of_one_copy() {
+    // Loop 5 around loop 6 around one clause of 4 additions
+    let start = |id: u64| 7u64 << 44 | id << 16 | 4;
+    let end = |id: u64| 8u64 << 44 | id << 16;
+    let mut words = Vec::new();
+    words.extend(pack_cf_pair(start(5), start(6)));
+    words.extend(pack_cf_pair(1u64 << 44 | 4 << 12 | 4, end(6)));
+    words.extend(pack_cf_pair(end(5), 12u64 << 44 | 1 << 41));
+    words.extend(pack_cf_pair(2u64 << 44 | 1 << 12 | 8, 0));
+    words.extend(&looped_program(5, 5, false)[9..9 + 4 * 3]);
+    words.extend(&looped_program(5, 5, false)[9 + 5 * 3..]);
+    let shader = |counts: [u32; 2]| {
+        let mut control = ControlConstants::default();
+        control.loops[5..7].copy_from_slice(&counts);
+        let translated = translate(&words, Stage::Vertex, 0, 0, 0, &control).unwrap();
+        super::tests::validate(&translated.spirv);
+        let decoded = DecodedShader::new(&words);
+        let inspected = inspect_interface(&decoded, Stage::Vertex, &control, 0, 0)
+            .unwrap()
+            .expect("no jumps or memory exports");
+        assert_eq!(inspected.interface_difference(&translated), None);
+        translated.spirv
+    };
+    // 255 * 255 * 4 instructions written out would be far past the limit
+    assert!(shader([2, 3]) == shader([255, 255]));
+    assert!(shader([2, 3]) != shader([2, 0]));
+}
+
+#[test]
+#[ignore = "requires headless Vulkan with vertex stores"]
+fn loop_counts_are_unpacked_from_their_byte() {
+    let programs = [6, 15].map(|id| {
+        let mut b = Builder::new(Stage::Vertex, 0, &ControlConstants::default());
+        let count = b.loop_count(id);
+        let value = b.compute(op::CONVERT_S_TO_F, b.float, &[count]);
+        let result = b.compute(op::COMPOSITE_CONSTRUCT, b.vec4, &[value; 4]);
+        let address = b.vconst([0.0; 4]);
+        b.memory_export(EXPORT_ADDRESS, 0xf, address).unwrap();
+        b.memory_export(EXPORT_DATA_FIRST, 0xf, result).unwrap();
+        b.finish()
+    });
+    let mut control = ControlConstants::default();
+    control.loops[6] = 0x0001_0011;
+    control.loops[15] = 0x0001_00C8;
+    let mut block = vec![0; VERTEX_LOOPS_VECTOR as usize * 4];
+    block.extend(control.stage_loop_counts(Stage::Vertex));
+    if let Some(result) = super::vertex_test::exports(programs, [block.as_slice()]) {
+        assert_eq!(result, vec![[[17.0_f32.to_bits(); 4], [200.0_f32.to_bits(); 4]]]);
+    }
+}

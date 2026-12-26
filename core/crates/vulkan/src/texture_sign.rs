@@ -141,8 +141,7 @@ pub(crate) fn component(raw: u32, bits: u32, sign: Sign, component: usize) -> f3
         // their sign field, came out curved)
         Sign::Gamma if bits > 8 => unsigned,
         // The sRGB curve, as the gamma images elsewhere decode it
-        Sign::Gamma if unsigned <= 0.04045 => unsigned / 12.92,
-        Sign::Gamma => ((unsigned + 0.055) / 1.055).powf(2.4),
+        Sign::Gamma => srgb_to_linear(unsigned),
     }
 }
 
@@ -209,6 +208,15 @@ pub(crate) fn push_texel(
         } else {
             out.extend_from_slice(&snorm(value));
         }
+    }
+}
+
+/// The linear value of an sRGB-encoded one
+pub(crate) fn srgb_to_linear(encoded: f32) -> f32 {
+    if encoded <= 0.04045 {
+        encoded / 12.92
+    } else {
+        ((encoded + 0.055) / 1.055).powf(2.4)
     }
 }
 

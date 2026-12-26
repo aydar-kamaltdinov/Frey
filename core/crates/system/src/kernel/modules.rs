@@ -17,6 +17,7 @@ pub struct Module {
     pub handle: u32,
     pub base: u32,
     pub exports: Exports,
+    pub resources: Vec<frey_formats::xex::resources::Resource>,
     pub references: u32,
 }
 

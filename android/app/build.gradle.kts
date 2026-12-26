@@ -150,6 +150,9 @@ val buildAdrenotools by tasks.registering(Exec::class) {
 val buildRustCore by tasks.registering(Exec::class) {
     description = "Builds libfrey.so from the Rust core for arm64-v8a"
     val cargoHome = "${System.getProperty("user.home")}/.cargo/bin"
+    val sharedRam = providers.gradleProperty("sharedRam").orNull.toBoolean()
+    inputs.property("sharedRam", sharedRam)
+    environment("FREY_TEST_SHARED_RAM", sharedRam.toString())
     inputs.dir(coreDirectory.resolve("crates"))
     inputs.file(coreDirectory.resolve("Cargo.toml"))
     outputs.dir(rustJniLibs)

@@ -309,6 +309,37 @@ fn other_topologies_keep_final_list_maximum_including_quad_truncation() {
 }
 
 #[test]
+fn narrow_dma_matches_paged_reads_without_staging_borrowed_words() {
+    let mut bus = IndexBus::new(None, 0);
+    bus.bytes = (1..=12).collect();
+    for swap in 0..4 {
+        for base in [0x1000, 0x1002] {
+            for count in 1..=5 {
+                let draw = Draw {
+                    opcode: 0,
+                    initiator: count << 16 | SOURCE_DMA << 6 | primitive::POINT_LIST,
+                    payload: &[base, swap << 30],
+                    vertex_shader: &[],
+                    pixel_shader: &[],
+                    vertex_hash: 0,
+                    pixel_hash: 0,
+                };
+                let mut scratch = Vec::new();
+                let mut output = Vec::new();
+                bus.lend = true;
+                crate::geometry::read_indices(&mut bus, &draw, &mut scratch, &mut output).unwrap();
+                assert!(scratch.is_empty());
+                bus.lend = false;
+                let mut staged = Vec::new();
+                crate::geometry::read_indices(&mut bus, &draw, &mut scratch, &mut staged).unwrap();
+                assert_eq!(output, staged);
+                assert_eq!(output.len(), count as usize);
+            }
+        }
+    }
+}
+
+#[test]
 fn wide_dma_decodes_into_the_reserved_output_without_touching_scratch() {
     for lend in [false, true] {
         let mut bus = IndexBus::new(None, 0);

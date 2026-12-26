@@ -15,6 +15,7 @@ pub mod files;
 pub mod graphics;
 pub mod handles;
 pub mod input;
+pub mod io_completion;
 pub mod layout;
 pub mod modules;
 pub mod notifications;

@@ -51,12 +51,11 @@ fn defined(call: &mut Call) -> Result<Arc<Vec<Achievement>>, Failure> {
         .image
         .resources
         .iter()
-        .find(|(resource, _, _)| resource.eq_ignore_ascii_case(&name))
-        .map(|&(_, address, size)| (address, size));
+        .find(|resource| resource.name.eq_ignore_ascii_case(&name));
     let mut list = Vec::new();
-    if let Some((address, size)) = resource {
-        let mut raw = vec![0; size as usize];
-        call.memory.read(address, &mut raw)?;
+    if let Some(resource) = resource {
+        let mut raw = vec![0; resource.size as usize];
+        call.memory.read(resource.address, &mut raw)?;
         let language = call.kernel.language.0;
         match Xdbf::parse(&raw).and_then(|database| database.achievements(language)) {
             Ok(found) => list = found,

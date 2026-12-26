@@ -39,6 +39,17 @@ class ThermalSensorsTest {
         zone(1, "gpu", "invalid")
         zone(2, "skin", "32000")
         val sensors = ThermalSensors(folder.root, folder.root.resolve("missing"))
-        assertEquals("CPU —  GPU —", sensors.read().label())
+        assertEquals("CPU —  GPU —  BAT —", sensors.read().label())
+        assertEquals("CPU —  GPU —  BAT 36°C", sensors.read(batteryCelsius(356)).label())
+    }
+
+    @Test
+    fun batteryUsesTenthsAndRejectsMissingValues() {
+        assertEquals(34, batteryCelsius(342))
+        assertEquals(0, batteryCelsius(0))
+        assertEquals(-4, batteryCelsius(-40))
+        assertEquals(null, batteryCelsius(null))
+        assertEquals(null, batteryCelsius(Int.MIN_VALUE))
+        assertEquals(null, batteryCelsius(34000))
     }
 }

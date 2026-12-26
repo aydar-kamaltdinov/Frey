@@ -13,8 +13,8 @@ use frey_gpu::bus::GpuBus;
 use frey_gpu::renderer::Draw;
 
 use crate::geometry_state::{
-    primitive, reg, MAX_PATCH_SEGMENTS, MULTI_PRIM_IB_ENABLE, QUAD_PATCH_EDGES, SOURCE_AUTO,
-    SOURCE_DMA, SOURCE_IMMEDIATE, TESS_MODE_ADAPTIVE, TESS_MODE_MASK,
+    primitive, reg, MAX_PATCH_SEGMENTS, MULTI_PRIM_IB_ENABLE, SOURCE_AUTO, SOURCE_DMA,
+    SOURCE_IMMEDIATE, TESS_MODE_ADAPTIVE, TESS_MODE_MASK,
 };
 use crate::guest_data::{float_to_half, half_to_f32, read_swapped_words_into};
 use crate::shader;
@@ -53,6 +53,31 @@ pub(crate) fn indices(
     indices_from_source(bus, draw, words, source, dbg, count)
 }
 
+/// The fetch starts at an index boundary, but endian conversion reads whole
+/// words. The cache must watch the same bytes as the decoder, including padding.
+pub(crate) struct DmaIndices {
+    pub base: u32,
+    pub swap: u32,
+    pub start: u32,
+    pub bytes: u32,
+}
+
+impl DmaIndices {
+    pub fn from_draw(draw: &Draw) -> Self {
+        let size = if draw.index_32() { 4 } else { 2 };
+        let base = draw.payload.first().copied().unwrap_or(0) & !(size - 1);
+        let swap = draw.payload.get(1).copied().unwrap_or(0) >> 30;
+        let start = base & !3;
+        let bytes = (base - start + draw.count() * size).next_multiple_of(4);
+        Self {
+            base,
+            swap,
+            start,
+            bytes,
+        }
+    }
+}
+
 /// The draw's raw indices into `source` (`words`: scratch): 0..count, the packet's or the
 /// guest buffer's with its endian swap
 pub(crate) fn read_indices(
@@ -82,39 +107,58 @@ pub(crate) fn read_indices(
             }
         }
         SOURCE_DMA => {
-            // A byte address: 16-bit index buffers may start at a 2-byte boundary (NFS MW's
-            // car parts), so only the bits below the index size are dropped
-            let size = if draw.index_32() { 4 } else { 2 };
-            let base = draw.payload.first().copied().unwrap_or(0) & !(size - 1);
-            let swap = draw.payload.get(1).copied().unwrap_or(0) >> 30;
+            let DmaIndices {
+                base,
+                swap,
+                start,
+                bytes,
+            } = DmaIndices::from_draw(draw);
             // Whole words read from the word boundary, the endian swap applied to each as
             // for vertex buffers (a byte address XOR, R600 ISA "ENDIAN_SWAP"), then the
             // indices from `base`, little-endian: 8-in-32 on 16-bit indices also exchanges
             // the two indices of a word
-            let skip = (base & 3) as usize;
-            let length = (count * size) as usize;
-            if size == 4 {
-                read_swapped_words_into(bus, base, count as usize, swap, source);
+            if draw.index_32() {
+                read_swapped_words_into(bus, start, count as usize, swap, source);
             } else {
-                read_swapped_words_into(bus, base & !3, (skip + length).div_ceil(4), swap, words);
-                // Two indices per word, the lower address in the low half: on the
-                // little-endian host the words are the indices as u16 in order
-                // SAFETY: u32 words viewed as twice as many u16 (no padding, aligned)
-                let halves = unsafe {
-                    std::slice::from_raw_parts(words.as_ptr().cast::<u16>(), words.len() * 2)
-                };
-                let first = skip / 2;
+                let first = ((base - start) / 2) as usize;
+                let range = first..first + count as usize;
                 source.clear();
-                source.extend(
-                    halves[first..first + count as usize]
-                        .iter()
-                        .map(|&index| index as u32),
-                );
+                if let Some(data) = bus.read_physical_bytes(start, bytes as usize) {
+                    let decoded = data.as_chunks::<4>().0.iter().map(|&bytes| {
+                        crate::guest_data::swap_word(u32::from_le_bytes(bytes), swap)
+                    });
+                    unpack_indices(decoded, range, source);
+                } else {
+                    read_swapped_words_into(bus, start, (bytes / 4) as usize, swap, words);
+                    unpack_indices(words.iter().copied(), range, source);
+                }
             }
         }
         other => return Err(format!("index source {other}")),
     }
     Ok(())
+}
+
+/// The first index can be the second half of a word (`range` starts at 0 or 1). Discard padding
+/// only after swapping so modes that exchange the two halves stay correct.
+fn unpack_indices(
+    mut words: impl Iterator<Item = u32>,
+    range: std::ops::Range<usize>,
+    out: &mut Vec<u32>,
+) {
+    out.resize(range.len(), 0);
+    let (odd, rest) = out.split_at_mut(range.start.min(range.len()));
+    if let [first] = odd {
+        *first = words.next().map_or(0, |word| word >> 16);
+    }
+    // Written by pairs into sized storage, so that the loop can vectorize
+    let (pairs, last) = rest.as_chunks_mut::<2>();
+    for (pair, word) in pairs.iter_mut().zip(&mut words) {
+        *pair = [word & 0xffff, word >> 16];
+    }
+    if let ([last], Some(word)) = (last, words.next()) {
+        *last = word & 0xffff;
+    }
 }
 
 /// The triangles of a strip
@@ -270,11 +314,11 @@ fn indices_from_source(
         std::mem::swap(words, source);
         return Ok((topology, source.iter().copied().max()));
     }
-    let adaptive_quad_patch = draw.primitive() == QUAD_PATCH
+    let adaptive_patch = is_patch(draw.primitive())
         && bus.registers().get(reg::VGT_HOS_CNTL) & TESS_MODE_MASK == TESS_MODE_ADAPTIVE;
-    // Adaptive QUAD_PATCH buffers hold IEEE-754 f32 edge tessellation factors, not vertex
+    // Adaptive patches' buffers hold IEEE-754 f32 edge tessellation factors, not vertex
     // indices — adding VGT_INDX_OFFSET would corrupt their float bits.
-    if offset != 0 && !adaptive_quad_patch {
+    if offset != 0 && !adaptive_patch {
         for index in source.iter_mut() {
             *index = index.wrapping_add(offset);
         }
@@ -306,9 +350,14 @@ fn indices_from_source(
             if let Some(mode) = dbg.log_patches {
                 log_patch_draw(bus, draw, source, mode);
             }
-            let patches = patch_cells(bus, source);
+            let patches = patch_cells(bus, source, QUAD_PATCH);
             let quad = dbg.patch.unwrap_or(shader::PATCH_QUAD) & shader::PATCH_QUAD != 0;
             patch_grid(&patches, quad, source);
+            vk::PrimitiveTopology::TRIANGLE_LIST
+        }
+        TRIANGLE_PATCH => {
+            let patches = patch_cells(bus, source, TRIANGLE_PATCH);
+            triangle_patch_grid(&patches, source);
             vk::PrimitiveTopology::TRIANGLE_LIST
         }
         other => {
@@ -461,7 +510,7 @@ pub(crate) fn expand_rectangles(
     Ok(out)
 }
 
-/// Each quad patch of a draw as (its number, segments a side), from the raw indices (with
+/// Each patch of a draw as (its number, segments a side), from the raw indices (with
 /// VGT_INDX_OFFSET added, except adaptive draws': their values are edge factors).
 /// Adaptive mode reads a factor per edge: the largest of a patch's edges, clamped to
 /// VGT_HOS_MIN/MAX_TESS_LEVEL, sets its segments (R6xx reference; one level a patch, the
@@ -470,7 +519,7 @@ pub(crate) fn expand_rectangles(
 /// VGT_GRP_INDEX_32, "with index offset and clamp": Fable II's colour terrain sets
 /// VGT_GROUP_VECT_0_FMT_CNTL so, a patch a draw, the offset choosing the quarter of the cell;
 /// rebuilt from 0, every draw took the first quarter). Adaptive draws' patches count from 0
-pub(crate) fn patch_cells(bus: &mut dyn GpuBus, source: &[u32]) -> Vec<(u32, u32)> {
+pub(crate) fn patch_cells(bus: &mut dyn GpuBus, source: &[u32], primitive: u32) -> Vec<(u32, u32)> {
     let r = bus.registers();
     let adaptive = r.get(reg::VGT_HOS_CNTL) & TESS_MODE_MASK == TESS_MODE_ADAPTIVE;
     let (min_level, max_level) = (
@@ -479,7 +528,7 @@ pub(crate) fn patch_cells(bus: &mut dyn GpuBus, source: &[u32]) -> Vec<(u32, u32
     );
     if adaptive {
         source
-            .chunks_exact(QUAD_PATCH_EDGES as usize)
+            .chunks_exact(primitive::patch_edges(primitive))
             .enumerate()
             .map(|(p, edges)| {
                 let level = edges
@@ -546,9 +595,72 @@ pub(crate) fn patch_grid(patches: &[(u32, u32)], quad: bool, source: &mut Vec<u3
     }
 }
 
+/// The index list of triangle patches `patches` into `source`: the grid cells of a quad patch
+/// below its diagonal i + j = S, cut along that direction (`shader::PATCH_TRIANGLE`)
+pub(crate) fn triangle_patch_grid(patches: &[(u32, u32)], source: &mut Vec<u32>) {
+    source.clear();
+    for &(p, segments) in patches {
+        let vertex = |j, i| shader::quad_patch_vertex(p, segments, j, i);
+        for j in 0..segments {
+            for i in 0..segments - j {
+                let (right, up) = (vertex(j, i + 1), vertex(j + 1, i));
+                source.extend_from_slice(&[vertex(j, i), right, up]);
+                if i + j + 1 < segments {
+                    source.extend_from_slice(&[right, vertex(j + 1, i + 1), up]);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_triangle_patch_is_cut_into_segments_squared_triangles_of_one_winding() {
+        let mut list = Vec::new();
+        for segments in 1..=MAX_PATCH_SEGMENTS {
+            triangle_patch_grid(&[(5, segments)], &mut list);
+            assert_eq!(list.len() as u32, segments * segments * 3);
+            for triangle in list.chunks_exact(3) {
+                let [a, b, c] = [0, 1, 2].map(|k| {
+                    let at = triangle[k] - shader::quad_patch_vertex(5, segments, 0, 0);
+                    let (i, j) = ((at & 63) as i32, (at >> 6) as i32);
+                    assert!(i + j <= segments as i32);
+                    (i, j)
+                });
+                assert_eq!((b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn dma_indices_watch_both_words_when_starting_at_the_second_halfword() {
+        let mut bus = frey_gpu::replay::ReplayBus::default();
+        bus.write_bytes(0x1000, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        let mut draw = Draw {
+            opcode: 0,
+            initiator: (2 << 16) | (SOURCE_DMA << 6),
+            payload: &[0x1003, 2 << 30],
+            vertex_shader: &[],
+            pixel_shader: &[],
+            vertex_hash: 0,
+            pixel_hash: 0,
+        };
+        let dma = DmaIndices::from_draw(&draw);
+        assert_eq!((dma.base, dma.start, dma.bytes), (0x1002, 0x1000, 8));
+        let mut source = Vec::new();
+        let mut words = Vec::new();
+        read_indices(&mut bus, &draw, &mut words, &mut source).unwrap();
+        assert_eq!(source, [0x0102, 0x0708]);
+
+        draw.initiator |= 1 << 11;
+        let dma = DmaIndices::from_draw(&draw);
+        assert_eq!((dma.base, dma.start, dma.bytes), (0x1000, 0x1000, 8));
+        read_indices(&mut bus, &draw, &mut words, &mut source).unwrap();
+        assert_eq!(source, [0x01020304, 0x05060708]);
+    }
 
     #[test]
     fn quad_grid_template_preserves_the_ordered_packed_indices() {

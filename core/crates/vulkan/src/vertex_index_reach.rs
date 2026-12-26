@@ -29,6 +29,9 @@
 //! division within 2.5 ULP) every interval is widened by [`RELATIVE_ERROR`] of its operands'
 //! magnitude, and [`ELEMENT_MARGIN`] covers an element's edge after the floor.
 
+mod field_ranges;
+
+pub use field_ranges::FieldRanges;
 use frey_gpu::fast_hash::FastMap;
 
 use crate::shader::ComputedFetch;
@@ -418,89 +421,12 @@ pub struct IndexSources<'a, I> {
     pub constants: FastMap<Id, u32>,
     /// The value register 0 starts with when it is (vertex index, 0, 0, 0)
     pub index_register: Option<Id>,
+    /// Scalar R0.x on non-patch vertex draws, independent of any vector read.
+    pub index_scalar: Option<Id>,
     /// The GLSL.std.450 import's id
     pub glsl: Option<Id>,
     /// Values that are a field fetched with the vertex's own index
     pub fetched: FetchedFields,
-}
-
-/// Field ranges remembered before they are all dropped (one per skinned mesh and field)
-const FIELD_RANGES_KEPT: usize = 8192;
-
-/// The lowest and highest value of fetched fields over the vertices of draws, remembered
-/// while the vertices' memory is not written (meshes are drawn again every frame)
-#[derive(Default)]
-pub struct FieldRanges {
-    /// (buffer address, endian, field, lowest and highest index) → the memory's version
-    /// when read (`GpuBus::range_version`) and the range
-    known: FastMap<(u32, u32, FetchedField, u32, u32), (u32, (f32, f32))>,
-    /// Ranges read from memory, and those answered from `known`
-    pub read: u64,
-    pub remembered: u64,
-}
-
-impl FieldRanges {
-    /// The range of `field` over elements `lowest..=highest` of the buffer at `address`
-    /// (`total` words, read with `endian`); None when the buffer does not hold them
-    #[allow(clippy::too_many_arguments)]
-    pub fn range(
-        &mut self,
-        bus: &mut dyn frey_gpu::bus::GpuBus,
-        address: u32,
-        endian: u32,
-        total: u32,
-        field: FetchedField,
-        lowest: u32,
-        highest: u32,
-    ) -> Option<(f32, f32)> {
-        let first = lowest.checked_mul(field.stride)?.checked_add(field.word)?;
-        let last = highest.checked_mul(field.stride)?.checked_add(field.word)?;
-        if lowest > highest || last >= total {
-            return None;
-        }
-        let start = address.checked_add(first.checked_mul(4)?)?;
-        let bytes = (last - first + 1).checked_mul(4)?;
-        let key = (address, endian, field, lowest, highest);
-        let version = bus.range_version(start, bytes);
-        if let (Some(version), Some(&(at, range))) = (version, self.known.get(&key)) {
-            if at == version {
-                self.remembered += 1;
-                return Some(range);
-            }
-        }
-        // The version, then the watch, then the read: a store between the watch and a
-        // version read after it would be in the version kept and stop the watch for good
-        let version = bus.range_version(start, bytes);
-        bus.watch_as(frey_gpu::bus::Watched::Vertices, start, bytes);
-        let scan = |memory: &[u8]| {
-            let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
-            for element in memory.chunks(field.stride.max(1) as usize * 4) {
-                let mut word = [0u32];
-                crate::guest_data::copy_swapped_words(&element[..4], &mut word, endian);
-                let value = field.decoded(word[0]);
-                low = low.min(value);
-                high = high.max(value);
-            }
-            (low, high)
-        };
-        let (low, high) = match bus.read_physical_bytes(start, bytes as usize) {
-            Some(memory) => scan(memory),
-            // A bus that lends no memory (a replay) copies it out
-            None => {
-                let mut memory = vec![0u8; bytes as usize];
-                bus.read_bytes(start, &mut memory);
-                scan(&memory)
-            }
-        };
-        self.read += 1;
-        if let Some(version) = version {
-            if self.known.len() >= FIELD_RANGES_KEPT {
-                self.known.clear();
-            }
-            self.known.insert(key, (version, (low, high)));
-        }
-        Some((low, high))
-    }
 }
 
 impl<I: InstructionLookup> IndexSources<'_, I> {
@@ -513,6 +439,9 @@ impl<I: InstructionLookup> IndexSources<'_, I> {
 
     fn scalar_within(&self, id: Id, left: &mut u32) -> Option<Expr> {
         *left = left.checked_sub(1)?;
+        if self.index_scalar == Some(id) {
+            return Some(Expr::Index);
+        }
         if let Some(&value) = self.literals.get(&id) {
             return Some(Expr::Literal(value));
         }

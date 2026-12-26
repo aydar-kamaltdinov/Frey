@@ -123,21 +123,8 @@ impl Builder {
         }
         let (uint, boolean) = (self.uint, self.boolean);
         let (in_cache, base) = self.in_entry(|b| {
-            let pointer = b.m.pointer(value::STORAGE_PUSH_CONSTANT, uint);
-            let (member, row, column) = (
-                b.m.int_constant(2),
-                b.m.int_constant(slot as i32 / 4),
-                b.m.int_constant(slot as i32 % 4),
-            );
-            let push = b.push;
-            let base_pointer = b.compute(op::ACCESS_CHAIN, pointer, &[push, member, row, column]);
-            let base = b.compute(op::LOAD, uint, &[base_pointer]);
-            let (member, component) = (
-                b.m.int_constant(VERTEX_FLAGS_MEMBER),
-                b.m.int_constant(VERTEX_FLAGS_COMPONENT),
-            );
-            let flags_pointer = b.compute(op::ACCESS_CHAIN, pointer, &[push, member, component]);
-            let flags = b.compute(op::LOAD, uint, &[flags_pointer]);
+            let base = b.push_slot(slot);
+            let flags = b.stage_interface.vertex_flags;
             let cache_bit = b.m.uint_constant(1 << (SLOTS_IN_CACHE_SHIFT + slot as u32));
             let flag = b.compute(op::BITWISE_AND, uint, &[flags, cache_bit]);
             let zero_word = b.m.uint_constant(0);
@@ -443,6 +430,7 @@ impl Builder {
     ) -> IndexDefinitions<'a> {
         IndexSources {
             index_register: self.initial[0],
+            index_scalar: self.initial_channels[0][0],
             glsl: self.m.glsl_import(),
             fetched,
             instructions: function,

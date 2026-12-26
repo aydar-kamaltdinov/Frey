@@ -14,6 +14,7 @@ mod dpc;
 mod errors;
 pub(crate) mod executable;
 pub(crate) mod files;
+mod io_completion;
 mod irql;
 mod lzx;
 mod memory;
@@ -102,6 +103,8 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ),
     ("XexUnloadImage", executable::xex_unload_image),
     ("XeKeysObscureKey", crypt::xe_keys_obscure_key),
+    ("XeCryptAesKey", crypt::xe_crypt_aes_key),
+    ("XeCryptAesCbc", crypt::xe_crypt_aes_cbc),
     ("XeKeysAesCbcUsingKey", crypt::xe_keys_aes_cbc_using_key),
     ("XeCryptSha", crypt::xe_crypt_sha),
     ("KeBugCheck", debug::ke_bug_check),
@@ -163,6 +166,7 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ),
     ("NtQueryDirectoryFile", files::nt_query_directory_file),
     ("NtFlushBuffersFile", files::nt_flush_buffers_file),
+    ("NtCancelIoFile", files::nt_cancel_io_file),
     ("NtReadFileScatter", files::nt_read_file_scatter),
     ("RtlRaiseException", process::rtl_raise_exception),
     ("LDICreateDecompression", lzx::ldi_create_decompression),
@@ -248,6 +252,10 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
         "NtSignalAndWaitForSingleObjectEx",
         sync::nt_signal_and_wait_for_single_object_ex,
     ),
+    ("NtCreateIoCompletion", io_completion::create),
+    ("NtRemoveIoCompletion", io_completion::remove),
+    ("NtSetIoCompletion", io_completion::set),
+    ("NtQueryIoCompletion", io_completion::query),
     ("NtCreateEvent", sync::nt_create_event),
     ("NtSetEvent", sync::nt_set_event),
     ("NtClearEvent", sync::nt_clear_event),

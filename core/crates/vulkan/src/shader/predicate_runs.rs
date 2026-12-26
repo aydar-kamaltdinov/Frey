@@ -23,13 +23,21 @@ struct ClauseInfo {
 }
 
 /// Exports and writes to the clause predicate must keep their original boundary.
-fn alu_clause(cf: Cf, slots: &[Slot], control: &ControlConstants) -> Option<ClauseInfo> {
+fn alu_clause(
+    cf: Cf,
+    slots: &[Slot],
+    control: &ControlConstants,
+    flags: RuntimeFlags,
+) -> Option<ClauseInfo> {
     let opcode = cf.opcode();
     if !opcode.is_exec() || opcode.is_end() || cf.exec_count() == 0 {
         return None;
     }
     let code = slots.get(clause_slots(cf))?;
-    let condition = Condition::exec(cf, control);
+    let condition = Condition::exec(cf, control, flags);
+    if matches!(condition, Condition::Flag(..)) {
+        return None;
+    }
     let predicated = matches!(condition, Condition::Predicate(_));
     let mut info = ClauseInfo::default();
     for (i, &slot) in code.iter().enumerate() {
@@ -67,7 +75,7 @@ pub(super) fn emit(
         if count > 0 && builder.is_jump_target(start + count) {
             break;
         }
-        let Some(info) = alu_clause(cf, slots, control) else {
+        let Some(info) = alu_clause(cf, slots, control, builder.usage.flags) else {
             break;
         };
         count += 1;
@@ -82,8 +90,9 @@ pub(super) fn emit(
     let mut instructions = Vec::with_capacity(capacity.min(MAX_EMITTED_INSTRUCTIONS as usize));
     for &cf in &cfs[start..start + count] {
         questions::control_flow(cf, |q| note_once(&mut builder.usage.notes, q));
-        let predicate = match Condition::exec(cf, control) {
-            Condition::Never => continue,
+        let predicate = match Condition::exec(cf, control, builder.usage.flags) {
+            // `alu_clause` ends a run before a clause with a runtime flag
+            Condition::Never | Condition::Flag(..) => continue,
             Condition::Always => None,
             Condition::Predicate(wanted) => Some(wanted),
         };
@@ -182,9 +191,9 @@ mod tests {
         let ctrl = ControlConstants::default();
         let set = Slot::from_words([27 << 26, 0, 2 << 24]);
         let block = [copy(0, 1, 0), set, copy(1, 2, 3)];
-        assert!(alu_clause(clause(5, 0, 3, true), &block, &ctrl).is_none());
-        assert!(alu_clause(clause(1, 0, 3, true), &block, &ctrl).is_some());
-        assert!(alu_clause(clause(5, 2, 2, true), &block, &ctrl).is_none());
+        assert!(alu_clause(clause(5, 0, 3, true), &block, &ctrl, RuntimeFlags::default()).is_none());
+        assert!(alu_clause(clause(1, 0, 3, true), &block, &ctrl, RuntimeFlags::default()).is_some());
+        assert!(alu_clause(clause(5, 2, 2, true), &block, &ctrl, RuntimeFlags::default()).is_none());
     }
 
     fn program(combined: bool) -> Translated {

@@ -27,13 +27,15 @@ const uint SLOTS_IN_CACHE_SHIFT = 24u;
 #ifdef PIXEL_STAGE
 const uint ALPHA_TEST_VECTOR = 0u;
 const uint COLOR_BIAS_VECTOR = 1u;
-const uint TEXTURE_GAIN_FIRST = 2u;
+// 2, 3: bool constants and loop counts of translated shaders (`PIXEL_FLAGS_VECTOR`,
+// `PIXEL_LOOPS_VECTOR`); programs have theirs resolved
+const uint TEXTURE_GAIN_FIRST = 4u;
 const uint STAGE_CONSTANT_FIRST = TEXTURE_GAIN_FIRST + TEXTURE_CONSTANTS;
 const uint UNIFORM_VECTORS = STAGE_CONSTANT_FIRST + STAGE_CONSTANTS;
 layout(set = 0, binding = 5) uniform Constants { vec4 c[UNIFORM_VECTORS]; } constants;
 #else
 const uint STAGE_CONSTANT_FIRST = 0u;
-const uint TEXTURE_GAIN_FIRST = 2u * STAGE_CONSTANTS + 1u;
+const uint TEXTURE_GAIN_FIRST = 2u * STAGE_CONSTANTS + 2u;
 const uint UNIFORM_VECTORS = TEXTURE_GAIN_FIRST + TEXTURE_CONSTANTS;
 layout(set = 0, binding = 0) uniform Constants { vec4 c[UNIFORM_VECTORS]; } constants;
 #endif

@@ -963,7 +963,7 @@ fn compare_zero(t: Reg, wide: bool, nonzero: bool, offset: i32) -> u32 {
     sf(wide) | 0x3400_0000 | ((nonzero as u32) << 24) | (((offset as u32) & 0x7ffff) << 5) | t
 }
 
-/// A label branch's kind (`Assembler::finish_with_branches`)
+/// A label branch's kind (`Assembler::finish_split`)
 #[derive(Clone, Copy, Debug)]
 pub enum Branch {
     /// B: ±128 MiB
@@ -1474,15 +1474,19 @@ impl Assembler {
         }
     }
 
-    /// The code with every branch resolved, and those branches: (instruction, target, kind),
-    /// for moving parts of the code apart (`Jit` installs a block's slow paths elsewhere)
-    pub fn finish_with_branches(&mut self) -> (Vec<u32>, Vec<(usize, usize, Branch)>) {
-        for (at, target, branch) in &mut self.sites {
+    /// Encode local branches now. Only branches crossing the split need the final
+    /// addresses of both paths, so keep just those relocations (site, target, kind).
+    pub fn finish_split(&mut self, split: usize) -> (Vec<u32>, Vec<(usize, usize, Branch)>) {
+        self.sites.retain_mut(|(at, target, branch)| {
             *target = self.labels[*target].expect("branch to an unbound label");
+            if (*at < split) != (*target < split) {
+                return true;
+            }
             self.code[*at] = branch
                 .encode(*target as i64 - *at as i64)
                 .expect("branch to a local label out of range");
-        }
+            false
+        });
         // The installed block owns its code and relocations. Keep label and
         // forwarding storage, but never carry their contents into the next block.
         let result = (
@@ -1495,7 +1499,7 @@ impl Assembler {
 
     /// The code with every branch resolved.
     pub fn finish(mut self) -> Vec<u32> {
-        self.finish_with_branches().0
+        self.finish_split(0).0
     }
 }
 
@@ -1534,14 +1538,14 @@ mod tests {
         asm.bind(label);
         asm.emit(load);
         asm.emit(load);
-        let (code, sites) = asm.finish_with_branches();
+        let (code, sites) = asm.finish_split(0);
 
         assert_eq!(asm.label(), Label(0));
         asm.emit(load);
         asm.emit(load);
         assert_eq!(asm.finish(), [load, load]);
         assert_eq!(code, [b(1), load]);
-        assert!(matches!(sites.as_slice(), [(0, 1, Branch::Always)]));
+        assert!(sites.is_empty());
     }
 
     #[test]
@@ -1565,16 +1569,18 @@ mod tests {
         asm.compare_zero_to(3, true, true, end);
         asm.b_to(start);
         asm.bind(end);
-        let (words, branches) = asm.finish_with_branches();
-        assert_eq!(
-            words,
-            [b_cond(cond::EQ, 3), compare_zero(3, true, true, 2), b(-2)]
-        );
-        assert_eq!(branches.len(), 3);
-        for ((at, target, branch), expected) in branches.into_iter().zip([3, 3, 0]) {
-            assert_eq!(target, expected);
-            assert_eq!(branch.encode(target as i64 - at as i64), Some(words[at]));
-        }
+        asm.b_to(start);
+        asm.b_to(end);
+        let (words, branches) = asm.finish_split(3);
+        assert_eq!(words, [0, 0, b(-2), 0, b(-1)]);
+        assert!(matches!(
+            branches.as_slice(),
+            [
+                (0, 3, Branch::Condition(cond::EQ)),
+                (1, 3, Branch::CompareZero(3, true, true)),
+                (3, 0, Branch::Always),
+            ]
+        ));
     }
 
     #[test]

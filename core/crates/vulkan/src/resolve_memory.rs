@@ -44,6 +44,7 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
+
     /// Rows the layout keeps in one block of memory
     pub fn block_rows(&self) -> u32 {
         TILE * (ROW_BLOCK_MIN_BYTES / self.texel_bytes.clamp(1, ROW_BLOCK_MIN_BYTES))
@@ -455,6 +456,7 @@ mod tests {
             Some(overlapping.line())
         );
     }
+
 
     #[test]
     fn tiled_watch_ends_on_the_last_page_with_a_copied_texel() {

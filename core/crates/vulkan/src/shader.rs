@@ -40,6 +40,8 @@ use crate::shader_analysis::FETCH_GET_WEIGHTS;
 pub use crate::shader_analysis::{
     control_constants_used, texture_constants_used, ControlConstants, TEXTURE_CONSTANTS,
 };
+use crate::constant_blocks::VECTOR_WORDS;
+use crate::shader_analysis::{RuntimeFlags, RuntimeLoops, LOOP_COUNTS_PER_WORD, STAGE_BOOLS, STAGE_LOOPS};
 use crate::spirv::{glsl, op, value, Id, Instructions, Module};
 use interface::StageInterface;
 use optimize::{BlockValues, Function};
@@ -65,11 +67,14 @@ mod optimize;
 mod predicate_runs;
 mod prologue;
 mod reciprocals;
+mod rectangle;
+pub(crate) use rectangle::rectangle_corners;
 mod registers;
 mod vertex;
 pub(crate) use vertex::vertex_binding;
 
 pub(crate) use inspect::inspect_interface;
+pub(crate) use loops::loop_count_can_vary;
 #[cfg(test)]
 mod predication_tests;
 #[cfg(test)]
@@ -111,12 +116,13 @@ pub const STAGE_CONSTANTS: u32 = 256;
 pub const CONSTANT_VECTORS: u32 = 2 * STAGE_CONSTANTS;
 /// RB_COLORCONTROL ALPHA_FUNC when the test is disabled or always passes.
 pub(crate) const ALPHA_FUNCTION_ALWAYS: u32 = 7;
-/// After the constants: the alpha test (x = RB_COLORCONTROL ALPHA_FUNC, 7 when disabled;
-/// y = RB_ALPHA_REF), set by the renderer per draw
-pub const ALPHA_TEST_VECTOR: u32 = CONSTANT_VECTORS;
-/// Texture fetch constants shared by both stages. The runtime gains follow alpha-test state:
+/// After the constants: the vertex stage's bool constants (0-127), a bit each (`RuntimeFlags`)
+pub const VERTEX_FLAGS_VECTOR: u32 = CONSTANT_VECTORS;
+/// The vertex stage's loop counts (loop constants 0-15), a byte each (`RuntimeLoops`)
+pub const VERTEX_LOOPS_VECTOR: u32 = VERTEX_FLAGS_VECTOR + 1;
+/// Texture fetch constants shared by both stages. The runtime gains follow the loop counts:
 /// each sampled component is multiplied by 2^EXP_ADJUST, except descriptor-swizzled 0/1.
-pub const TEXTURE_GAIN_FIRST: u32 = ALPHA_TEST_VECTOR + 1;
+pub const TEXTURE_GAIN_FIRST: u32 = VERTEX_LOOPS_VECTOR + 1;
 /// Vectors of the vertex / interpreter uniform block (set 0, binding 0)
 pub const UNIFORM_VECTORS: u32 = TEXTURE_GAIN_FIRST + TEXTURE_CONSTANTS;
 /// Set 0, binding 5: pixel stage uniform block (alpha test, texture gains, pixel float constants)
@@ -129,7 +135,11 @@ pub const POSITION_CAPTURE_STRIDE: u32 = 16;
 pub const PIXEL_ALPHA_TEST_VECTOR: u32 = 0;
 /// Per-target `RB_COLOR_INFO.COLOR_EXP_BIAS` write scales (`2^bias` for targets 0..3)
 pub const PIXEL_COLOR_BIAS_VECTOR: u32 = 1;
-pub const PIXEL_TEXTURE_GAIN_FIRST: u32 = 2;
+/// The pixel stage's bool constants (128-255), a bit each (`RuntimeFlags`)
+pub const PIXEL_FLAGS_VECTOR: u32 = 2;
+/// The pixel stage's loop counts (loop constants 16-31), a byte each (`RuntimeLoops`)
+pub const PIXEL_LOOPS_VECTOR: u32 = PIXEL_FLAGS_VECTOR + 1;
+pub const PIXEL_TEXTURE_GAIN_FIRST: u32 = PIXEL_LOOPS_VECTOR + 1;
 pub const PIXEL_STAGE_FIRST: u32 = PIXEL_TEXTURE_GAIN_FIRST + TEXTURE_CONSTANTS;
 pub const PIXEL_UNIFORM_VECTORS: u32 = PIXEL_STAGE_FIRST + STAGE_CONSTANTS;
 /// Minimal no-op Xenos pixel shader (`EXECEND ADDR(0) CNT(0); NOP`) used when a depth-only draw
@@ -159,15 +169,17 @@ pub const MEMEXPORT_RECORD_WORDS: u32 = 8;
 pub const MEMEXPORT_DATA: u32 = 5;
 /// eM writes one shader may make (in program order, after unrolling)
 pub const MEMEXPORT_RECORDS_MAX: u32 = 64;
-const EXPORT_ADDRESS: u32 = 32;
-const EXPORT_DATA_FIRST: u32 = 33;
+pub(crate) const EXPORT_ADDRESS: u32 = 32;
+pub(crate) const EXPORT_DATA_FIRST: u32 = 33;
+pub(crate) const EXPORT_DATA_LAST: u32 = EXPORT_DATA_FIRST + MEMEXPORT_DATA - 1;
 pub const PUSH_BYTES: u32 = 80;
 /// Byte offset of the vertex flags (member 4's last word): the top bits name the vertex
 /// slots read from the vertex cache (`SLOTS_IN_CACHE_SHIFT`).
 pub const VERTEX_FLAGS_PUSH_OFFSET: usize = PUSH_BYTES as usize + 12;
 /// Member and component of the vertex flags in the push constant block
 const VERTEX_FLAGS_MEMBER: i32 = 4;
-const VERTEX_FLAGS_COMPONENT: i32 = 3;
+const ROUND_MODE_COMPONENT: u32 = 2;
+const VERTEX_FLAGS_COMPONENT: u32 = 3;
 /// Byte offset in push constants of the unshifted Xenos viewport (`vport`, member 5) and
 /// `PA_SU_VTX_CNTL` subpixel quantization parameters (`su_vtx`, member 6).
 pub const VPORT_PUSH_OFFSET: usize = 96;
@@ -180,7 +192,7 @@ const REGISTERS: u32 = 64;
 pub const INTERPOLANTS: u32 = 16;
 pub const COLOR_TARGETS: u32 = 4;
 
-const EXPORT_POSITION: u32 = 62;
+pub(crate) const EXPORT_POSITION: u32 = 62;
 const EXPORT_POINT_SIZE: u32 = 63;
 /// Pixel shader export of the fragment's depth (its X; the vertex shader's 62 and 63 are
 /// position and point size). Gears of War writes it in ~250k draws a minute.
@@ -315,6 +327,12 @@ pub(super) fn is_vector_kill(opcode: u32) -> bool {
 pub(super) fn is_scalar_kill(opcode: u32) -> bool {
     (SCALAR_KILL_FIRST..=SCALAR_KILL_LAST).contains(&opcode)
 }
+
+/// Whether either unit of `alu` can discard the pixel
+pub(crate) fn discards(alu: Alu) -> bool {
+    (VECTOR_KILL_FIRST..=VECTOR_KILL_LAST).contains(&alu.vector_opcode())
+        || is_scalar_kill(alu.scalar_opcode())
+}
 thread_local! {
     /// Whether the shader being translated is the one FREY_PS_SHOW_HASH names (set by the
     /// renderer around `translate`)
@@ -387,6 +405,10 @@ pub struct Translated {
     /// What the translation leaves out or approximates (instructions, instruction fields), for
     /// the renderer's report
     pub notes: Vec<&'static str>,
+    /// Bool constants the shader reads from its constant block (its stage's 128, a bit each)
+    pub flags: [u32; 4],
+    /// Bytes of the stage's loop count vector it reads (`RuntimeLoops`)
+    pub loop_counts: [u32; VECTOR_WORDS],
 }
 
 impl Translated {
@@ -448,6 +470,8 @@ impl Translated {
             ),
             ("tessellated", self.tessellated == other.tessellated),
             ("notes", self.notes == other.notes),
+            ("flags", self.flags == other.flags),
+            ("loop counts", self.loop_counts == other.loop_counts),
         ];
         fields
             .into_iter()
@@ -502,6 +526,15 @@ pub const PATCH_QUAD: u32 = 8;
 /// cell (number << 5 | segments - 1, a per-patch input at location 0) and the tessellation
 /// coordinate; no point size, no vertex index (memory exports are not tessellated so)
 pub const PATCH_HARDWARE: u32 = 1 << 8;
+/// Triangle patches, tessellated: the half of a quad patch's grid with i + j <= S, the same
+/// vertex index (`quad_patch_vertex`). R0.xyz = the barycentric coordinates and R1.x = the
+/// patch number, as Halo: Reach's terrain shader reads them. It also permutes R0.xyz by a code
+/// in R1.y; the coordinates here are given in one order, so the code stays 0, for which that
+/// shader takes the first corner's weight from R0.z, the second's from R0.y, the third's from R0.x
+pub const PATCH_TRIANGLE: u32 = 1 << 9;
+/// Not a patch: a rectangle list whose vertex shader reads no vertex buffer; the shader
+/// completes the fourth corner itself (`shader::rectangle`)
+pub const PATCH_RECTANGLE: u32 = 1 << 10;
 /// Bits of the grid column, row and S - 1 in a quad patch vertex index (S at most 32)
 const PATCH_GRID_BITS: u32 = 6;
 const PATCH_SEGMENT_BITS: u32 = 5;
@@ -522,7 +555,8 @@ const PATCH_ORDERS: [[usize; 3]; 6] = [
     [2, 1, 0],
 ];
 
-/// Loops are unrolled up to this many iterations
+/// Loops are unrolled up to this many iterations. More (the count has 8 bits; Halo: Reach has
+/// 150) need a SPIR-V loop, whose body is emitted once
 pub(crate) const MAX_UNROLLED_ITERATIONS: u32 = 64;
 
 #[derive(Clone, Copy)]
@@ -659,6 +693,7 @@ pub(crate) fn translate_decoded(
         slots,
         clauses: cfs,
         jumps,
+        ..
     } = decoded;
     let mut reciprocal_operands = reciprocals::ReciprocalOperands::of_shader(cfs, slots);
     mode.with_fallback(|sampler_mode| {
@@ -666,6 +701,8 @@ pub(crate) fn translate_decoded(
         builder.volumes = volumes;
         builder.cubes = cubes;
         builder.reciprocal_operands = std::mem::take(&mut reciprocal_operands);
+        builder.usage.flags = decoded.flags(stage);
+        builder.usage.loops = decoded.loops(stage);
         builder.jumps = *jumps != Jumps::None;
         if builder.jumps {
             builder.jump_targets.push(0);
@@ -699,6 +736,8 @@ struct ShaderUsage {
     bindings: Vec<TextureBinding>,
     bindings_full: bool,
     notes: Vec<&'static str>,
+    flags: RuntimeFlags,
+    loops: RuntimeLoops,
 }
 
 impl ShaderUsage {
@@ -715,6 +754,8 @@ impl ShaderUsage {
             bindings: Vec::new(),
             bindings_full: false,
             notes: sampler_mode.notes(),
+            flags: RuntimeFlags::default(),
+            loops: RuntimeLoops::default(),
         }
     }
 
@@ -750,6 +791,8 @@ impl ShaderUsage {
             constants_used: self.constants.used,
             constant_runs: self.constants.runs(),
             notes: self.notes,
+            flags: self.flags.words(),
+            loop_counts: self.loops.count_masks(),
         }
     }
 }
@@ -812,6 +855,8 @@ struct Builder {
     active: Option<Id>,
     /// `ControlConstants::patch`
     patch: u32,
+    /// The entry point calling the guest shader (`PATCH_RECTANGLE`), else empty
+    rectangle_entry: Instructions,
     /// `ControlConstants::param_gen`
     param_gen: u32,
     /// `ControlConstants::capture_position` (vertex shaders)
@@ -874,8 +919,11 @@ struct Builder {
     initial_channels: [[Option<Id>; 4]; REGISTERS as usize],
     /// Active lane-mask condition factors currently nested in `when_active`
     active_factors: Vec<Id>,
+    /// Bool constants read so far, as entry block values (`flag_condition`)
+    flag_values: Vec<(u32, Id)>,
     /// Instructions after the prologue, before the body: initial register and constant loads
     entry: Instructions,
+    emitting_entry: bool,
     /// The function's first block, and the block being emitted (phis name their predecessors)
     entry_label: Id,
     block: Id,
@@ -967,6 +1015,7 @@ impl Builder {
             texture_sizes: FastMap::default(),
             active: None,
             patch: control.patch,
+            rectangle_entry: Instructions::default(),
             param_gen: control.param_gen,
             capture_position: control.capture_position && stage == Stage::Vertex,
             predicate,
@@ -1006,7 +1055,9 @@ impl Builder {
             reciprocal_operands: Default::default(),
             initial_channels: [[None; 4]; REGISTERS as usize],
             active_factors: Vec::new(),
+            flag_values: Vec::new(),
             entry: Instructions::default(),
+            emitting_entry: false,
             entry_label,
             block: entry_label,
             loop_depth: 0,
@@ -1027,22 +1078,22 @@ impl Builder {
         self.body.push(opcode, operands);
     }
 
-    /// Entry loads dominate the body. Keep entry empty during emission so compute()
-    /// cannot reuse an ID defined later in the body.
+    /// Entry loads dominate the body and cannot refer to values defined there.
     fn in_entry<T>(&mut self, emit: impl FnOnce(&mut Self) -> T) -> T {
-        let body = std::mem::replace(&mut self.body, std::mem::take(&mut self.entry));
+        debug_assert!(!self.emitting_entry);
+        self.emitting_entry = true;
+        std::mem::swap(&mut self.body, &mut self.entry);
         let result = emit(self);
-        self.entry = std::mem::replace(&mut self.body, body);
+        std::mem::swap(&mut self.body, &mut self.entry);
+        self.emitting_entry = false;
         result
     }
 
     fn compute(&mut self, opcode: u16, result_type: Id, operands: &[u32]) -> Id {
-        // A value cached in the body would not dominate code emitted into the prologue.
-        // The prologue buffer is temporarily taken out of `entry` while writing to it.
         self.block_values.emit_result(
             &mut self.m,
             &mut self.body,
-            !self.entry.is_empty(),
+            !self.emitting_entry,
             opcode,
             result_type,
             operands,
@@ -1413,6 +1464,7 @@ impl Builder {
             self.m
                 .define_uint_constant(self.memexport_per_invocation, self.memexport_records);
         }
+        self.block_values.clear();
         self.prologue(zero, one);
         let prologue = std::mem::take(&mut self.body);
         [prologue, std::mem::take(&mut self.entry), body, epilogue]
@@ -1472,11 +1524,19 @@ impl Builder {
         let bool_ptr = self.m.pointer(value::STORAGE_FUNCTION, self.boolean);
         self.declare_entry_point();
         let function = self.function_sections();
+        // With an entry point of its own around it, the guest shader is a plain function.
+        let guest = if self.completes_rectangles() {
+            let guest = self.m.id();
+            self.rectangle_entry = self.rectangle_entry(guest, function_type);
+            guest
+        } else {
+            self.main
+        };
         self.m.code(
             op::FUNCTION,
             &[
                 self.void,
-                self.main,
+                guest,
                 value::FUNCTION_CONTROL_NONE,
                 function_type,
             ],
@@ -1491,7 +1551,7 @@ impl Builder {
         let function = Function::new(&sections, self.m.id_bound());
         let vertex_computed = self.computed_indices(&function);
         let m = &mut self.m;
-        let body = function.remove_unused(|id| {
+        let mut body = function.remove_unused(|id| {
             if self
                 .no_contraction
                 .get_mut(id as usize)
@@ -1500,6 +1560,7 @@ impl Builder {
                 m.decorate(id, value::DECORATION_NO_CONTRACTION, &[]);
             }
         });
+        self.rectangle_entry.collect_runs(&mut body, |_| true);
         let spirv = self.m.finish_with_body(&body);
         self.usage
             .finish(spirv, vertex_computed, self.memexport_records)
@@ -1882,12 +1943,30 @@ pub(crate) mod tests {
         let mut b = Builder::new(Stage::Pixel, 0, &ControlConstants::default());
         let zero = b.fconst(0.0);
         let add = |b: &mut Builder| b.compute(op::F_ADD, b.float, &[zero, zero]);
-        b.in_entry(|b| b.compute(op::F_NEGATE, b.float, &[zero]));
         let body = add(&mut b);
+        assert_eq!(add(&mut b), body);
         let entry = b.in_entry(add);
         assert_ne!(entry, body);
         assert_eq!(add(&mut b), body);
         assert_eq!(b.entry.iter().last().unwrap().1[1], entry);
+    }
+
+    #[test]
+    fn scalar_vertex_index_does_not_require_a_vector_load() {
+        let mut b = Builder::new(Stage::Vertex, 0, &ControlConstants::default());
+        let index = b.initial_channel(0, 0);
+        let zero = b.fconst(0.0);
+        for lane in 1..4 {
+            assert_eq!(b.initial_channel(0, lane), zero);
+        }
+        assert_eq!(b.initial[0], None);
+        let vector = b.initial_register(0);
+        let one = b.fconst(1.0);
+        b.prologue(zero, one);
+        assert!(b.body.iter().any(|(op, args)| op == op::CONVERT_S_TO_F && args[1] == index));
+        assert!(b.body.iter().any(|(op, args)| {
+            op == op::COMPOSITE_CONSTRUCT && args == [b.vec4, vector, index, zero, zero, zero]
+        }));
     }
 
     #[test]
@@ -2746,7 +2825,7 @@ pub(crate) mod tests {
         let mut control = ControlConstants::default();
         control.loops[0] = 2;
         let plan = |end, emitted, skip| {
-            loops::LoopPlan::new(&clauses, &[], 0..end, &control, skip, emitted, false)
+            loops::LoopPlan::new(&clauses, &[], 0..end, &control, skip, emitted, false, RuntimeLoops::default())
         };
         // Two copies of (two inner instructions + one outer instruction).
         let remaining = MAX_EMITTED_INSTRUCTIONS - 6;
@@ -2758,13 +2837,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_loop_too_long_to_unroll_is_kept_as_a_spirv_loop() {
+        let mut clauses = [
+            Cf(cf_loop(7, 0, 0)),
+            Cf(cf_exec(1, 0, 1)),
+            Cf(cf_loop(8, 0, 0)),
+        ];
+        let mut control = ControlConstants::default();
+        control.loops[0] = 150;
+        let plan = |clauses: &[Cf]| {
+            loops::LoopPlan::new(clauses, &[], 0..3, &control, None, 0, false, RuntimeLoops::default())
+                .map(|plan| (plan.structured, plan.count, plan.instructions))
+        };
+        assert_eq!(plan(&clauses), Ok((true, 150, 1)));
+        // The program's end inside the body: no SPIR-V loop, and 150 copies are too many
+        clauses[1] = Cf(cf_exec(2, 0, 1));
+        assert!(matches!(plan(&clauses), Err(e) if e.contains("loop of 150")));
+    }
+
+    #[test]
     fn excessive_nested_loop_cost_cannot_wrap_under_the_budget() {
         let mut clauses = vec![Cf(cf_loop(7, 0, 0)); 12];
         clauses.push(Cf(cf_exec(1, 0, 1)));
         clauses.extend([Cf(cf_loop(8, 0, 0)); 12]);
         let mut control = ControlConstants::default();
         control.loops[0] = MAX_UNROLLED_ITERATIONS;
-        let plan = loops::LoopPlan::new(&clauses, &[], 0..clauses.len(), &control, None, 0, false);
+        let plan = loops::LoopPlan::new(&clauses, &[], 0..clauses.len(), &control, None, 0, false, RuntimeLoops::default());
         assert!(matches!(plan, Err(e) if e.contains("unrolled loops past")));
     }
 

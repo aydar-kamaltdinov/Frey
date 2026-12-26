@@ -124,14 +124,15 @@ impl VulkanRenderer {
             )
         };
         stages + &position_cull + &format!(
-            "vulkan ({}): {} draws, {} resolves, {} submissions (by line {:?}), {} shaders, {} pipelines",
+            "vulkan ({}): {} draws, {} resolves, {} submissions (by line {:?}), {} shaders, {} pipelines, {} zero-pitch draws without writes",
             self.context.device.name,
             self.draws,
             self.resolves,
             self.submissions,
             self.flush_sites,
             self.shaders.len(),
-            self.pipelines.len()
+            self.pipelines.len(),
+            self.zero_pitch_draws
         ) + &self.rec.report() + &self.frame_costs.report() + &format!(
             "{interpreter}\n  interpreter: {} draws, {} pipelines, programs {} KiB; draws it could not run, by reason: {}\n  pipelines by what tells them apart: {} keys, {} without cull / topology / depth (dynamic state), {} shader pairs, {} fixed states without the shaders (with cull / topology / depth: {})\n  slowest pipelines (ms, vertex / pixel SPIR-V words, shader keys): {}",
             self.interpreter_draws,
@@ -275,7 +276,7 @@ impl VulkanRenderer {
                     .collect::<Vec<_>>()
                     .join(", ")
             }
-        ) + &self.gpu_timing.report(&self.context.device, self.in_flight.len(), self.frames) + &self.pass_totals.report(self.frames) + &format!(
+        ) + &self.draw_copies.report() + &self.gpu_timing.report(&self.context.device, self.in_flight.len(), self.frames) + &self.pass_totals.report(self.frames) + &format!(
             "\n  draws with the previous constants: {} ({} by equal values after writes); constant blocks written: {}, {} words (after compared writes, stages changed vertex/pixel/both {:?}, words vertex/pixel {:?}); resolve outputs made: {} colour, {} depth, {} dropped (memory written by the CPU); draws prepared again: {}",
             self.constants_reused, self.constants_reused_by_values, self.constant_blocks, self.constant_words, &self.constant_stage_changes[1..], self.constant_stage_words, self.outputs_made[0], self.outputs_made[1], self.overwritten_outputs, self.draws_restarted
         ) + &format!(
@@ -298,7 +299,7 @@ impl VulkanRenderer {
             self.texture_phases[3] as f64 / 1e6,
             self.texture_rgba_bytes >> 20,
             self.native_textures
-        ) + &{
+        ) + &self.dma_report() + &self.cpu_reads.report() + &{
             let mut formats: Vec<_> = self.texture_formats.iter().collect();
             formats.sort_by_key(|(_, v)| std::cmp::Reverse(v[4]));
             let list: Vec<String> = formats.iter().map(|(f, v)| format!("{f}: {} ({} with mips), {} KiB read, {} KiB RGBA, {:.1} ms", v[0], v[1], v[2] >> 10, v[3] >> 10, v[4] as f64 / 1e6)).collect();
@@ -325,7 +326,7 @@ impl VulkanRenderer {
                 .filter(|(_, &count)| count > 0)
                 .map(|(format, count)| {
                     format!(
-                        "\n  render target format {format}: {count} draws (1 is treated as 0)"
+                        "\n  render target format {format}: {count} draws (0 includes its gamma form 1)"
                     )
                 })
                 .collect::<String>()
@@ -412,8 +413,8 @@ impl VulkanRenderer {
             once,
             top.join(", ")
         ) + &format!(
-            "\n  fields of vertices that fetch indices are made from: {} ranges read from memory, {} remembered",
-            self.vertex_ranges.fields.read, self.vertex_ranges.fields.remembered
+            "\n  fields of vertices that fetch indices are made from: {} ranges read from memory, {} remembered, {} version checks",
+            self.vertex_ranges.fields.read, self.vertex_ranges.fields.remembered, self.vertex_ranges.fields.version_checks
         ) + &self
             .vertex_journal
             .iter()
@@ -482,5 +483,21 @@ impl VulkanRenderer {
                 summary.join(" ")
             );
         }
+    }
+}
+
+impl VulkanRenderer {
+    fn dma_report(&self) -> String {
+        if self.guest_ram.is_none() {
+            return String::new();
+        }
+        format!(
+            "\n  shared RAM uploads: {} direct, {} saved before submission{}",
+            self.dma_direct,
+            self.dma_snapshots,
+            self.guest_stores
+                .as_ref()
+                .map_or_else(String::new, |stores| stores.report())
+        )
     }
 }

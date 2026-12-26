@@ -112,12 +112,27 @@ pub(crate) mod primitive {
     /// Quad patches (tessellation, `shader::PATCH_QUAD`; Fable II's terrain shader turns
     /// R0.x into a grid cell and mirrors R0.yz by the corner in R1.x)
     pub const QUAD_PATCH: u32 = 18;
+    /// Triangle patches (`shader::PATCH_TRIANGLE`; Halo: Reach's terrain)
+    pub const TRIANGLE_PATCH: u32 = 17;
+
+    /// Whether the draw is tessellated: its indices are patch numbers or edge factors
+    pub const fn is_patch(primitive: u32) -> bool {
+        matches!(primitive, TRIANGLE_PATCH | QUAD_PATCH)
+    }
+
+    /// Edges of a patch: the factors adaptive tessellation reads for each
+    pub const fn patch_edges(primitive: u32) -> usize {
+        if primitive == TRIANGLE_PATCH {
+            3
+        } else {
+            4
+        }
+    }
 }
 
 pub(crate) const TESS_MODE_MASK: u32 = 3;
-/// Adaptive tessellation: the index data are per-edge factors (four a quad patch)
+/// Adaptive tessellation: the index data are per-edge factors (`primitive::patch_edges`)
 pub(crate) const TESS_MODE_ADAPTIVE: u32 = 2;
-pub(crate) const QUAD_PATCH_EDGES: u32 = 4;
 
 /// Segments a side at most: level 15.0 (the largest the R6xx reference allows outside
 /// discrete mode) is 16, as Fable II's terrain masks hold 16 texels a patch

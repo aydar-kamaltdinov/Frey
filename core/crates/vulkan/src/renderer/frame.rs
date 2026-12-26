@@ -202,11 +202,15 @@ impl Renderer for VulkanRenderer {
     }
 
     fn materialize_gpu_read(&mut self, bus: &mut dyn GpuBus, physical: u32) {
-        self.materialize_gpu_range(bus, physical & !0xFFF, 4096, true, true);
+        self.cpu_reads.asked(physical & !0xFFF);
+        self.materialize_gpu_range(bus, physical & !0xFFF, 4096, true);
+        self.cpu_reads.answered(bus);
     }
 
     fn request_gpu_read(&mut self, bus: &mut dyn GpuBus, physical: u32) {
-        self.materialize_gpu_range(bus, physical & !0xFFF, 4096, true, false);
+        self.cpu_reads.asked(physical & !0xFFF);
+        self.materialize_gpu_range(bus, physical & !0xFFF, 4096, false);
+        self.cpu_reads.answered(bus);
     }
 
     fn idle(&mut self, bus: &mut dyn GpuBus) {
@@ -229,7 +233,7 @@ impl Renderer for VulkanRenderer {
                 self.log.push(format!("idle results flush: {error}"));
             }
         }
-        // Only requested copies may block. Poll speculative transfers and
+        // Only requested copies may block. Poll other transfers and
         // occlusion results while still accepting new packets.
         self.wait_pending_writebacks();
         if !self.sample_writes.is_empty()
@@ -244,7 +248,7 @@ impl Renderer for VulkanRenderer {
         if self.rec.failed() {
             return false;
         }
-        // Memory exports and adaptive resolve write-backs sent ahead are read out when their
+        // Memory exports and resolve write-backs sent ahead are read out when their
         // submission retires: the thread keeps looking (`poll`) while one is on the GPU, or a
         // CPU trap / draw reading them waits for it later. With previous occlusion results
         // nothing else kept it looking, and Fable II's export readers waited 10 s in a run
@@ -269,6 +273,50 @@ impl Renderer for VulkanRenderer {
                 .in_flight
                 .iter()
                 .any(|flight| !flight.slot.sample_events.is_empty())
+    }
+
+    fn work_recorded(&self) -> u64 {
+        // Private images stay ordered on the queue. CPU reads of GPU-owned resolves
+        // trap, and DMA inputs are snapshotted or pinned until safe to overwrite.
+        // Only results published to guest RAM must delay a guest fence or interrupt.
+        let exporting = self
+            .exports_pending
+            .last()
+            .is_some_and(|export| export.submission == self.submissions);
+        if exporting || !self.slot.sample_events.is_empty() || !self.writebacks_recorded.is_empty() {
+            self.submissions + 1
+        } else {
+            self.last_guest_write
+        }
+    }
+
+    fn complete_work(&mut self, bus: &mut dyn GpuBus) -> u64 {
+        if self.rec.failed() {
+            // Nothing will complete any more: the title must not wait for it forever
+            return u64::MAX;
+        }
+        self.poll();
+        self.apply_ready_exports(bus);
+        if !self.sample_writes.is_empty() || !self.writebacks_ready.is_empty() {
+            self.write_back(bus);
+        }
+        self.completed_submissions()
+    }
+
+    fn submit_work(&mut self, ticket: u64, now: bool) {
+        if ticket <= self.submissions || !(now || self.gpu_idle()) {
+            return;
+        }
+        if let Err(error) = self.flush() {
+            self.log.push(format!("submission for a fence: {error}"));
+        }
+    }
+
+    fn finish_work(&mut self, ticket: u64) {
+        if let Err(error) = self.finish_submissions(ticket) {
+            self.log
+                .push(format!("wait for the stream's own writes: {error}"));
+        }
     }
 
     fn sample_count(&mut self, bus: &mut dyn GpuBus, address: u32) -> bool {
@@ -524,7 +572,9 @@ impl Renderer for VulkanRenderer {
         if self.visibility.references > 0 {
             report.push_str(&format!(
                 "\n  visibility: {} references, {} conditional draws, {} batches, enabled {}\n",
-                self.visibility.references, self.visibility.draws, self.visibility.batches,
+                self.visibility.references,
+                self.visibility.draws,
+                self.visibility.batches,
                 self.context.device.conditional_rendering.is_some()
             ));
         }

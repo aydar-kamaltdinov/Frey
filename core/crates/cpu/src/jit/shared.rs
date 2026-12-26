@@ -191,13 +191,41 @@ struct CompileQueue {
     urgent: VecDeque<u32>,
     /// Low-priority PCs seeded for background AOT precompilation (e.g. XEX `.pdata`).
     background: VecDeque<u32>,
-    /// A worker observed a newer `code_epoch` and needs a fresh arena.
-    epoch_dirty: bool,
-    /// A worker observed hot fastmem faults waiting to be patched.
-    hot_dirty: bool,
+    /// Wake an idle compiler to check the code epoch and pending fastmem patches.
+    check_arena: bool,
     /// A worker retired an arena (`SharedInner::retired`) that may be ready to release
     release_pending: bool,
     shutdown: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CompilerWork {
+    ReleaseRetired,
+    CheckArena,
+    Compile { pc: u32, background: bool },
+}
+
+impl CompileQueue {
+    fn pop(&mut self) -> Option<CompilerWork> {
+        if std::mem::take(&mut self.release_pending) {
+            return Some(CompilerWork::ReleaseRetired);
+        }
+        // Every compilation checks the arena before looking up its block.
+        let check = std::mem::take(&mut self.check_arena);
+        if let Some(pc) = self.urgent.pop_front() {
+            return Some(CompilerWork::Compile {
+                pc,
+                background: false,
+            });
+        }
+        if let Some(pc) = self.background.pop_front() {
+            return Some(CompilerWork::Compile {
+                pc,
+                background: true,
+            });
+        }
+        check.then_some(CompilerWork::CheckArena)
+    }
 }
 
 struct SharedInner<M: Memory + Send + 'static> {
@@ -236,43 +264,43 @@ impl<M: Memory + Send + 'static> SharedInner<M> {
     /// compiler is woken if it waits for that (`ring::wait_for_workers`). One load otherwise
     fn worker_moved(&self) {
         if self.leave_waiting.load(Ordering::SeqCst) {
-            let _queue = self
-                .queue
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let _queue = self.lock_queue();
             self.left.notify_all();
         }
     }
 
-    fn enqueue_urgent(&self, pc: u32) {
-        let mut q = self
-            .queue
+    fn lock_queue(&self) -> std::sync::MutexGuard<'_, CompileQueue> {
+        self.queue
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn enqueue_urgent(&self, pc: u32) {
+        let mut q = self.lock_queue();
         q.urgent.push_back(pc);
         self.wake.notify_one();
     }
 
-    fn notify_epoch_dirty(&self) {
-        let mut q = self
-            .queue
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if !q.epoch_dirty {
-            q.epoch_dirty = true;
+    fn request_arena_check(&self) {
+        let mut q = self.lock_queue();
+        if !q.check_arena {
+            q.check_arena = true;
             self.wake.notify_one();
         }
     }
 
-    fn notify_hot_dirty(&self) {
-        let mut q = self
-            .queue
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if !q.hot_dirty {
-            q.hot_dirty = true;
-            self.wake.notify_one();
+    fn wait_for_work(&self) -> Option<CompilerWork> {
+        let mut q = self.lock_queue();
+        while !q.shutdown {
+            if let Some(work) = q.pop() {
+                return Some(work);
+            }
+            q = self
+                .wake
+                .wait(q)
+                .unwrap_or_else(|poison| poison.into_inner());
         }
+        None
     }
 
     /// A worker's old arena: kept here until no worker holds it, then released off the
@@ -295,10 +323,7 @@ impl<M: Memory + Send + 'static> SharedInner<M> {
         }
         // A duplicate hand-off can remove the last worker reference too, so every
         // hand-off must request another scan, including when the arena was already listed.
-        let mut q = self
-            .queue
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut q = self.lock_queue();
         q.release_pending = true;
         self.wake.notify_one();
     }
@@ -435,11 +460,7 @@ impl<M: Memory + Send + 'static> SharedCodeCache<M> {
         if !self.enabled() || pcs.is_empty() {
             return;
         }
-        let mut q = self
-            .inner
-            .queue
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut q = self.inner.lock_queue();
         q.background.extend(pcs.iter().copied());
         self.inner.wake.notify_one();
     }
@@ -448,11 +469,7 @@ impl<M: Memory + Send + 'static> SharedCodeCache<M> {
 impl<M: Memory + Send + 'static> Drop for SharedCodeCache<M> {
     fn drop(&mut self) {
         {
-            let mut q = self
-                .inner
-                .queue
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let mut q = self.inner.lock_queue();
             q.shutdown = true;
             self.inner.wake.notify_all();
         }
@@ -478,67 +495,31 @@ fn compiler_loop<M: Memory + Send + 'static>(
         .and_then(|path| BlockMap::create(&path));
     let helpers = translate::Helpers::for_memory::<M>();
 
-    loop {
-        let (pc, background, check_epoch, check_hot) = {
-            let mut q = cache
-                .queue
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            loop {
-                if q.shutdown {
-                    return;
-                }
-                if std::mem::take(&mut q.release_pending) {
-                    drop(q);
-                    cache.release_retired();
-                    q = cache
-                        .queue
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner());
-                    continue;
-                }
-                if q.epoch_dirty || q.hot_dirty || !q.urgent.is_empty() || !q.background.is_empty()
-                {
-                    let epoch_dirty = std::mem::take(&mut q.epoch_dirty);
-                    let hot_dirty = std::mem::take(&mut q.hot_dirty);
-                    let urgent = q.urgent.pop_front();
-                    let background = urgent.is_none();
-                    let pc = urgent.or_else(|| q.background.pop_front());
-                    break (pc, background, epoch_dirty, hot_dirty);
-                }
-                q = cache
-                    .wake
-                    .wait(q)
-                    .unwrap_or_else(|poison| poison.into_inner());
-            }
-        };
-
-        let live_epoch = memory.code_epoch();
-        if check_epoch || live_epoch != arena.epoch {
-            if live_epoch != arena.epoch {
-                // Clear old requests before publishing. A worker can claim and enqueue a
-                // slot as soon as it sees the new arena, and that request must survive.
-                cache
-                    .queue
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner())
-                    .urgent
-                    .clear();
-                if let Some(fresh) = rollover_arena(
-                    &cache,
-                    &arena,
-                    live_epoch,
-                    "guest code changed",
-                    &mut ring,
-                    &mut map,
-                ) {
-                    arena = fresh;
-                }
-                continue;
-            }
+    while let Some(work) = cache.wait_for_work() {
+        if work == CompilerWork::ReleaseRetired {
+            cache.release_retired();
+            continue;
         }
 
-        if check_hot || arena.fault_sites.has_hot() {
+        let live_epoch = memory.code_epoch();
+        if live_epoch != arena.epoch {
+            // Clear old requests before publishing. A worker can claim and enqueue a
+            // slot as soon as it sees the new arena, and that request must survive.
+            cache.lock_queue().urgent.clear();
+            if let Some(fresh) = rollover_arena(
+                &cache,
+                &arena,
+                live_epoch,
+                "guest code changed",
+                &mut ring,
+                &mut map,
+            ) {
+                arena = fresh;
+            }
+            continue;
+        }
+
+        if arena.fault_sites.has_hot() {
             let hot = arena.fault_sites.take_hot();
             if !hot.is_empty() {
                 // SAFETY: compiler thread is the sole writer to `arena.code`, and `B` is
@@ -557,7 +538,7 @@ fn compiler_loop<M: Memory + Send + 'static>(
             }
         }
 
-        let Some(pc) = pc else {
+        let CompilerWork::Compile { pc, background } = work else {
             continue;
         };
 
@@ -670,13 +651,7 @@ fn compiler_loop<M: Memory + Send + 'static>(
             }
             if !ring.advance(&cache, &arena, !background) {
                 if background {
-                    let left = std::mem::take(
-                        &mut cache
-                            .queue
-                            .lock()
-                            .unwrap_or_else(|poison| poison.into_inner())
-                            .background,
-                    );
+                    let left = std::mem::take(&mut cache.lock_queue().background);
                     eprintln!(
                         "warning: jit: background compiling stopped, the code ring is full: {} functions left to compile on demand",
                         left.len() + 1
@@ -770,12 +745,7 @@ fn rollover_arena<M: Memory + Send + 'static>(
 ) -> Option<Arc<CodeArena<M>>> {
     // Every compiled block is dropped: the workers interpret and request them again
     {
-        let background = cache
-            .queue
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .background
-            .len();
+        let background = cache.lock_queue().background.len();
         let flushes = cache
             .stats
             .lock()
@@ -881,7 +851,7 @@ impl<M: Memory + Send + 'static> SharedJitWorker<M> {
             return false;
         };
         if arena.epoch != epoch {
-            self.cache.notify_epoch_dirty();
+            self.cache.request_arena_check();
             return false;
         }
         true
@@ -1123,7 +1093,7 @@ impl<M: Memory + Send + 'static> SharedJitWorker<M> {
             if fastmem {
                 if let Some(arena) = &self.arena {
                     if arena.fault_sites.has_hot() {
-                        self.cache.notify_hot_dirty();
+                        self.cache.request_arena_check();
                     }
                 }
             }
@@ -1139,6 +1109,35 @@ mod tests {
     use super::*;
     use crate::memory::MemoryFault;
     use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn maintenance_survives_release_and_can_share_a_compile_request() {
+        use CompilerWork::*;
+        let mut queue = CompileQueue::default();
+        queue.check_arena = true;
+        queue.release_pending = true;
+        assert_eq!(queue.pop(), Some(ReleaseRetired));
+        assert_eq!(queue.pop(), Some(CheckArena));
+        queue.check_arena = true;
+        queue.background.push_back(4);
+        queue.urgent.push_back(8);
+        assert_eq!(
+            queue.pop(),
+            Some(Compile {
+                pc: 8,
+                background: false
+            })
+        );
+        assert!(!queue.check_arena);
+        assert_eq!(
+            queue.pop(),
+            Some(Compile {
+                pc: 4,
+                background: true
+            })
+        );
+        assert_eq!(queue.pop(), None);
+    }
 
     /// Minimal thread-safe guest memory for testing `SharedCodeCache` across multiple threads.
     #[derive(Clone)]

@@ -14,6 +14,7 @@ import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.file.Files
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -38,6 +39,50 @@ class SaveTransferTest {
         // Another game's saves must not travel
         write(profiles, "$alice/content/4D5307D5/00000001/other/files/y.dat", "other game")
         return profiles
+    }
+
+    @Test
+    fun clearOnlyRemovesTheSelectedGameForTheCurrentPlayerAndOwnerlessSaves() {
+        val profiles = profilesWithSaves()
+        write(profiles, "$alice/achievements/$title", "earned")
+        write(profiles, "$alice/gamertag", "Alice")
+        write(profiles, "signed-in", alice)
+        write(profiles, "$bob/content/$title/00000001/profile/files/save", "Bob")
+        write(profiles, "$bob/achievements/$title", "earned")
+        write(profiles, "$alice/achievements/4D5307D5", "other")
+        val data = GameData(profiles, alice, title.lowercase())
+        data.clear()
+        data.clear()
+        assertFalse(data.content.exists())
+        assertFalse(data.shared.exists())
+        assertFalse(data.settings.exists())
+        assertFalse(File(profiles, "$alice/achievements/$title").exists())
+        assertEquals("Alice", File(profiles, "$alice/gamertag").readText())
+        assertEquals(alice, File(profiles, "signed-in").readText())
+        assertEquals("Bob", File(profiles, "$bob/content/$title/00000001/profile/files/save").readText())
+        assertTrue(File(profiles, "$bob/achievements/$title").exists())
+        assertTrue(File(profiles, "$alice/achievements/4D5307D5").exists())
+        assertTrue(File(profiles, "$alice/content/4D5307D5/00000001/other/files/y.dat").exists())
+    }
+
+    @Test
+    fun clearRejectsInvalidIdentifiers() {
+        val profiles = profilesWithSaves()
+        for (invalid in listOf("", "..", "00000000", "../$title", "1234567G")) {
+            assertTrue(runCatching { GameData(profiles, alice, invalid).clear() }.exceptionOrNull() is IllegalArgumentException)
+        }
+        assertTrue(runCatching { GameData(profiles, "../$alice", title).clear() }.exceptionOrNull() is IllegalArgumentException)
+        assertTrue(GameData(profiles, alice, title).content.exists())
+    }
+
+    @Test
+    fun clearDoesNotFollowLinksToAnotherGame() {
+        val profiles = profilesWithSaves()
+        val data = GameData(profiles, alice, title)
+        val other = GameData(profiles, alice, "4D5307D5")
+        Files.createSymbolicLink(data.content.resolve("link").toPath(), other.content.toPath())
+        data.clear()
+        assertTrue(other.content.resolve("00000001/other/files/y.dat").isFile)
     }
 
     private fun exported(profiles: File, xuid: String = alice): ByteArray =

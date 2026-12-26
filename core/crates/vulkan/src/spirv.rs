@@ -345,10 +345,6 @@ pub(crate) struct Instructions {
 }
 
 impl Instructions {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.words.is_empty()
-    }
-
     pub(crate) fn push(&mut self, opcode: u16, operands: &[u32]) {
         instruction(&mut self.words, opcode, operands);
     }
@@ -932,12 +928,12 @@ mod tests {
     #[test]
     fn buffered_instructions_preserve_result_ids_and_empty_operands() {
         let mut code = Instructions::default();
-        assert!(code.is_empty());
+        assert!(code.words.is_empty());
         code.push(op::LABEL, &[3]);
         code.result(op::F_ADD, 4, 5, &[6, 7]);
         code.push(op::RETURN, &[]);
         let mut iter = code.iter();
-        assert!(!code.is_empty());
+        assert!(!code.words.is_empty());
         assert_eq!(iter.next(), Some((op::LABEL, &[3][..])));
         assert_eq!(iter.next(), Some((op::F_ADD, &[4, 5, 6, 7][..])));
         assert_eq!(iter.next(), Some((op::RETURN, &[][..])));

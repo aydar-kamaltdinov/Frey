@@ -1,0 +1,123 @@
+// Copyright (C) 2026 Aydar Kamaltdinov
+// SPDX-License-Identifier: GPL-3.0-only
+
+#version 450
+// Stores a resolved rectangle in guest memory as the console's copy does: packed into the
+// destination format, tiled, endian-swapped (`resolve_store.rs`). One invocation makes one guest
+// word: the texels sharing it, or one word of a wider texel.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Source {
+    uint words[];
+} source;
+
+layout(std430, set = 0, binding = 1) buffer Memory {
+    uint words[];
+} memory;
+
+layout(push_constant) uniform Push {
+    uint source;        // first word of the rectangle's texels, rows without gaps
+    uint target;        // first word of the surface in `memory`
+    uint x;             // the rectangle in the surface
+    uint y;
+    uint width;
+    uint height;
+    uint pitch;         // texels of a surface row
+    uint image_bytes;   // bytes of a texel in the image
+    uint log_bytes;     // log2 of the bytes of a texel in guest memory
+    uint format;        // the guest format, for 16-bit texels of an 8:8:8:8 image
+    uint endian;        // 0 none, 1 8-in-16, 2 8-in-32, 3 16-in-32
+    uint tiled;
+    uint swap;          // red and blue exchanged
+} p;
+
+const uint FORMAT_5_6_5 = 4u;
+const uint FORMAT_4_4_4_4 = 15u;
+const uint WORD_BYTES = 4u;
+const uint LOG_WORD_BYTES = 2u;
+
+// `frey_gpu::tiling::tiled_offset`
+uint tiled_offset(uint x, uint y, uint width, uint log_bytes) {
+    uint aligned_width = (width + 31u) & ~31u;
+    uint macro_tile = ((x >> 5) + (y >> 5) * (aligned_width >> 5)) << (log_bytes + 7u);
+    uint micro = ((x & 7u) + ((y & 6u) << 2)) << log_bytes;
+    uint offset = macro_tile + ((micro & ~15u) << 1) + (micro & 15u) + ((y & 8u) << (3u + log_bytes)) + ((y & 1u) << 4);
+    return (((offset & ~511u) << 3) + ((offset & 448u) << 2) + (offset & 63u) + ((y & 16u) << 7)
+        + (((((y & 8u) >> 2) + (x >> 3)) & 3u) << 6)) >> log_bytes;
+}
+
+// `frey_gpu::compressed::swap_endian` on one little-endian word
+uint swapped(uint w) {
+    if (p.endian == 1u) return ((w & 0x00FF00FFu) << 8) | ((w >> 8) & 0x00FF00FFu);
+    if (p.endian == 2u) return (w << 24) | ((w & 0xFF00u) << 8) | ((w >> 8) & 0xFF00u) | (w >> 24);
+    if (p.endian == 3u) return (w << 16) | (w >> 16);
+    return w;
+}
+
+// The word holding byte `byte` of an image texel, that byte lowest
+uint image_word(uint texel, uint byte) {
+    uint at = texel * p.image_bytes + byte;
+    return source.words[p.source + at / WORD_BYTES] >> (8u * (at % WORD_BYTES));
+}
+
+uint exchanged(uint rgba) {
+    return (rgba & 0xFF00FF00u) | ((rgba & 0xFFu) << 16) | ((rgba >> 16) & 0xFFu);
+}
+
+uint unorm(uint rgba, uint channel, uint most) {
+    return (((rgba >> (8u * channel)) & 0xFFu) * most + 127u) / 255u;
+}
+
+// `pack_written_back_texel` for two bytes of an 8:8:8:8 image
+uint packed_16(uint rgba) {
+    if (p.format == FORMAT_5_6_5) {
+        if (p.swap != 0u) rgba = exchanged(rgba);
+        return unorm(rgba, 0u, 31u) | unorm(rgba, 1u, 63u) << 5 | unorm(rgba, 2u, 31u) << 11;
+    }
+    if (p.format == FORMAT_4_4_4_4) {
+        if (p.swap != 0u) rgba = exchanged(rgba);
+        return unorm(rgba, 0u, 15u) | unorm(rgba, 1u, 15u) << 4 | unorm(rgba, 2u, 15u) << 8
+            | unorm(rgba, 3u, 15u) << 12;
+    }
+    return unorm(rgba, 0u, 31u) | unorm(rgba, 1u, 31u) << 5 | unorm(rgba, 2u, 31u) << 10
+        | (rgba >> 31) << 15;
+}
+
+void main() {
+    // Texels sharing a word, or words of a texel
+    uint log_texels = LOG_WORD_BYTES - min(p.log_bytes, LOG_WORD_BYTES);
+    uint log_words = max(p.log_bytes, LOG_WORD_BYTES) - LOG_WORD_BYTES;
+    uint y = gl_GlobalInvocationID.y;
+    uint column = gl_GlobalInvocationID.x >> log_words;
+    uint word = gl_GlobalInvocationID.x & ((1u << log_words) - 1u);
+    uint first = ((p.x >> log_texels) + column) << log_texels;
+    if (y >= p.height || first >= p.x + p.width) return;
+
+    uint value = 0u;
+    uint mask = 0u;
+    uint bits = 8u << p.log_bytes;
+    for (uint i = 0u; i < 1u << log_texels; i++) {
+        uint x = first + i;
+        if (x < p.x || x >= p.x + p.width) continue;
+        uint texel = y * p.width + x - p.x;
+        uint data = image_word(texel, word * WORD_BYTES);
+        uint covered = ~0u;
+        if (bits < 32u) {
+            if (bits == 16u && p.image_bytes == WORD_BYTES) data = packed_16(data);
+            covered = (1u << bits) - 1u;
+        } else if (bits == 32u && p.swap != 0u) {
+            data = exchanged(data);
+        }
+        value |= (data & covered) << (i * bits);
+        mask |= covered << (i * bits);
+    }
+
+    uint row = p.y + y;
+    uint element = p.tiled != 0u ? tiled_offset(first, row, p.pitch, p.log_bytes) : row * p.pitch + first;
+    uint at = p.target + ((element << p.log_bytes) >> LOG_WORD_BYTES) + word;
+    value = swapped(value);
+    mask = swapped(mask);
+    if (mask != ~0u) value |= memory.words[at] & ~mask;
+    memory.words[at] = value;
+}

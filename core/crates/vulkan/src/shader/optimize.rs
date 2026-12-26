@@ -296,9 +296,11 @@ mod tests {
             composites: Default::default(),
             constants: Default::default(),
             index_register: Some(3),
+            index_scalar: Some(2),
             glsl: None,
             fetched: Default::default(),
         };
+        assert_eq!(sources.scalar(2), Some(Expr::Index));
         assert_eq!(sources.scalar(4), Some(Expr::Index));
         assert_eq!(sources.scalar(u32::MAX), None);
         let runs = function.remove_unused(|_| {});

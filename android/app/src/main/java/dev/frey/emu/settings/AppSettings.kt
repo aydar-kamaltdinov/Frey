@@ -14,10 +14,16 @@ class AppSettings(context: Context) {
         get() = AppLanguage.fromTag(prefs.getString(LANGUAGE, null) ?: java.util.Locale.getDefault().language)
         set(value) = prefs.edit { putString(LANGUAGE, value.tag) }
 
-    /** The frame rate over the game. */
-    var showFps: Boolean
-        get() = prefs.getBoolean(SHOW_FPS, true)
-        set(value) = prefs.edit { putBoolean(SHOW_FPS, value) }
+    var displayMode: DisplayMode
+        get() = DisplayMode.fromPreference(prefs.getString(DISPLAY_MODE, null))
+        set(value) = prefs.edit { putString(DISPLAY_MODE, value.name) }
+
+    internal var monitoring: MonitoringMode
+        get() = MonitoringMode.fromPreference(
+            prefs.getString(MONITORING, null),
+            prefs.getBoolean(SHOW_FPS, true),
+        )
+        set(value) = prefs.edit { putString(MONITORING, value.name) }
 
     /** The core's report (frames, CPU rate, missing features) over the game. */
     var showReport: Boolean
@@ -48,6 +54,8 @@ class AppSettings(context: Context) {
         private const val PREFERENCES = "settings"
         private const val TU_DEBUG = "tu_debug"
         private const val VULKAN_DRIVER = "vulkan_driver"
+        private const val DISPLAY_MODE = "display_mode"
+        private const val MONITORING = "monitoring"
         private const val SHOW_FPS = "show_fps"
         private const val SHOW_REPORT = "show_report"
     }

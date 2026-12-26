@@ -46,6 +46,11 @@ impl Planes {
         self.0 as u32
     }
 
+    /// The planes of `bits` (as `bits` gives them)
+    pub fn from_bits(bits: u32) -> Planes {
+        Planes((bits & 3) as u8)
+    }
+
     pub fn contains(self, other: Planes) -> bool {
         self.0 & other.0 == other.0
     }
@@ -112,6 +117,16 @@ impl Access {
         Access {
             planes: Planes::WORD,
             written: if write { Planes::WORD } else { Planes::NONE },
+            apart: false,
+        }
+    }
+
+    /// Whole words, of which a draw changes only the bits of `written` (a colour image whose
+    /// other channels are masked off): who holds the rest of the word keeps it current
+    pub fn word_changing(written: Planes) -> Access {
+        Access {
+            planes: Planes::WORD,
+            written,
             apart: false,
         }
     }
@@ -1381,6 +1396,44 @@ mod tests {
         assert_eq!(
             back.loads,
             [image_load(DEPTH_A, vec![0, 1], Planes::LOW8, DEPTH_B)]
+        );
+    }
+
+    #[test]
+    fn colour_changing_the_low_byte_leaves_the_depth_plane_current() {
+        let mut tiles = Tiles::new();
+        let both = Access::planes(Planes::WORD, Planes::WORD);
+        claim(&mut tiles, DEPTH_A, 0..2, both);
+        let taken = claim(
+            &mut tiles,
+            COLOUR_A,
+            0..2,
+            Access::word_changing(Planes::LOW8),
+        );
+        assert_eq!(
+            taken.loads,
+            [image_load(COLOUR_A, vec![0, 1], Planes::WORD, DEPTH_A)]
+        );
+        // The depth never goes through a word: only the stencil comes back
+        let depth = Access::planes(Planes::HIGH24, Planes::NONE);
+        assert!(claim(&mut tiles, DEPTH_A, 0..2, depth).is_empty());
+        let back = claim(&mut tiles, DEPTH_A, 0..1, both);
+        assert_eq!(
+            back.loads,
+            [image_load(DEPTH_A, vec![0], Planes::LOW8, COLOUR_A)]
+        );
+        // Another colour image takes both planes from the one that has the whole word
+        let other = claim(&mut tiles, COLOUR_B, 1..2, read());
+        assert_eq!(
+            other.loads,
+            [image_load(COLOUR_B, vec![1], Planes::WORD, COLOUR_A)]
+        );
+        // Depth written where only colour has the stencil takes the stencil too
+        let write_depth = Access::planes(Planes::HIGH24, Planes::HIGH24);
+        let taken = claim(&mut tiles, DEPTH_A, 1..2, write_depth);
+        assert_eq!(
+            taken.loads,
+            [image_load(DEPTH_A, vec![1], Planes::LOW8, COLOUR_A)]
         );
     }
 

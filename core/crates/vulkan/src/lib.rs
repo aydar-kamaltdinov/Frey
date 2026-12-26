@@ -9,12 +9,14 @@
 //! - `driver`: a Vulkan driver the user chose (Android: a HAL library loaded directly)
 //! - `renderdoc`: RenderDoc captures of a guest frame
 
-mod constant_blocks;
 mod buffer_compute;
+mod constant_blocks;
 pub mod context;
 pub mod copy;
 pub mod depth_color;
 pub mod device;
+#[cfg_attr(not(target_os = "android"), path = "dma_buf/host_memory.rs")]
+pub mod dma_buf;
 #[cfg(target_os = "android")]
 pub mod driver;
 mod dynamic_state;
@@ -25,11 +27,12 @@ pub mod gamma;
 mod geometry;
 mod geometry_state;
 mod gpu_timing;
-mod helper_compile;
 mod guest_data;
+mod helper_compile;
 mod host_allocator;
 mod index_cache;
 mod interpreter;
+mod memory_copy;
 mod mip_check;
 mod pass_timing;
 pub mod pipeline_cache;
@@ -43,6 +46,7 @@ pub mod renderdoc;
 pub mod renderer;
 mod resolve_memory;
 mod resolve_rect;
+mod resolve_store;
 mod sampler_cache;
 pub mod shader;
 mod shader_analysis;

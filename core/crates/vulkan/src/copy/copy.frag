@@ -10,7 +10,8 @@
 // (1) or -1..1 (2), as a resolve into a fixed-point format stores it, (3) RGB as 7e3 bits, or
 // (4) clamped to the 7e3 range (RGB 0..31.875, alpha 0..1), as a 7e3 surface holds it, or (5)
 // as the unsigned 16-bit integers a resolve stores (0..65535, rounded), over 65535: the
-// fraction a 16-bit image reads
+// fraction a 16-bit image reads, or (6, 7) the 8:8:8:8 word read as 2:10:10:10, (7) with red
+// and blue swapped in memory. Bits 12-15 select biased RGBA channels.
 #version 450
 
 layout(set = 0, binding = 0) uniform sampler2D source;
@@ -74,7 +75,11 @@ void main() {
     // keeps its bits; read as that texture, a shader decodes them itself), 4 clamps to the 7e3
     // range (blending into a 7e3 surface saturates there)
     uint range = (push.gather >> 9) & 7u;
-    if (range == 1u) {
+    uint biased = push.gather >> 12;
+    if (biased != 0u) {
+        bvec4 selected = notEqual(uvec4(biased) & uvec4(1, 2, 4, 8), uvec4(0));
+        color = mix(texel, 2.0 * texel - 1.0, selected);
+    } else if (range == 1u) {
         color = clamp(color, 0.0, 1.0);
     } else if (range == 2u) {
         color = clamp(color, -1.0, 1.0);
@@ -85,5 +90,14 @@ void main() {
         color = clamp(color, vec4(0.0), vec4(31.875, 31.875, 31.875, 1.0));
     } else if (range == 5u) {
         color = round(clamp(color, 0.0, 65535.0)) / 65535.0;
+    } else if (range >= 6u) {
+        uvec4 bytes = uvec4(round(clamp(texel, 0.0, 1.0) * 255.0));
+        if (range == 7u) {
+            bytes = bytes.bgra;
+        }
+        uint word = bytes.r | (bytes.g << 8) | (bytes.b << 16) | (bytes.a << 24);
+        uvec4 fields = uvec4(word, word >> 10, word >> 20, word >> 30)
+            & uvec4(1023u, 1023u, 1023u, 3u);
+        color = vec4(fields) / vec4(1023.0, 1023.0, 1023.0, 3.0);
     }
 }

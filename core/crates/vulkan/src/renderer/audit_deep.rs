@@ -82,9 +82,17 @@ fn padded_shaders_share_only_unreferenced_slots_and_matching_state() {
     assert_ne!(key(&words, Stage::Pixel, (0, 0)), used);
 }
 
+/// Two loops writing r[aL]: such a loop's count stays a part of its shader (`RuntimeLoops`)
+fn loops_with_baked_counts() -> Vec<u32> {
+    let mut words = synthetic_loops(2, true);
+    let addition = words.len() - 2 * 3;
+    words[addition] |= 1 << 6;
+    words
+}
+
 #[test]
 fn colliding_shader_variants_keep_distinct_stable_keys() {
-    let words = synthetic_loops(2, true);
+    let words = loops_with_baked_counts();
     let mut variants = shader_variants::ShaderVariants::default();
     let mut key = |first, second| {
         let mut control = shader::ControlConstants::default();
@@ -110,7 +118,7 @@ fn colliding_shader_variants_keep_distinct_stable_keys() {
 #[test]
 #[ignore = "requires an available headless Vulkan device"]
 fn audit_deep_shader_control_key_collision() {
-    let words = synthetic_loops(2, true);
+    let words = loops_with_baked_counts();
     assert_eq!(shader::control_constants_used(&words).1, [0, 1]);
     let mut a = shader::ControlConstants::default();
     a.loops[0] = 0x10001;

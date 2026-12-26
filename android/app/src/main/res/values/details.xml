@@ -30,6 +30,11 @@
     <string name="detail_open">Could not open the file.</string>
     <string name="detail_export_ok">Files exported: %1$d.</string>
     <string name="detail_export_failed">Could not export the saves.</string>
+    <string name="detail_clear">Clear game data</string>
+    <string name="detail_clear_title">Clear data for %1$s?</string>
+    <string name="detail_clear_warning">This will delete the current player’s saves, in-game profile, game settings and achievements.</string>
+    <string name="detail_clear_ok">Game data deleted.</string>
+    <string name="detail_clear_failed">Could not delete all game data.</string>
     <string name="detail_import_ok">Files imported: %1$d. Previous saves are in save-backups.</string>
     <string name="detail_import_failed">Could not import the saves.</string>
     <string name="detail_unexpected">Unexpected file in the archive: %1$s</string>

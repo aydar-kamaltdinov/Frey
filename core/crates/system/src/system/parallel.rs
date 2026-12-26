@@ -306,9 +306,9 @@ struct Readied {
 
 /// The KTHREAD the calling host thread runs as a worker (0: not a worker, or between threads)
 pub(crate) fn current_kthread() -> u32 {
-    WORKER_ID
-        .get()
-        .map_or(0, |worker| WORKER_STATES[worker].kthread.load(Ordering::Relaxed))
+    WORKER_ID.get().map_or(0, |worker| {
+        WORKER_STATES[worker].kthread.load(Ordering::Relaxed)
+    })
 }
 
 const DOING_NAMES: [&str; 6] = [
@@ -1025,7 +1025,9 @@ fn run_quantum(
         // guest code and no way back into it through the run loop for each
         let (ran, exit) = if observer.observing() {
             observer.run_step(state, view, |observer, state, view, site| {
-                call_at_sc(run, ring, counts, index, kthread, state, view, site, observer)
+                call_at_sc(
+                    run, ring, counts, index, kthread, state, view, site, observer,
+                )
             })
         } else if CALLS_AT_SC.with(|on| *on) {
             let mut hook = |state: &mut ThreadState, view: &mut GuestMemory, site: u32| {
@@ -1306,15 +1308,14 @@ fn handle_exit(
                 {
                     return to_stop(failure, None);
                 }
-                if prepared.event != 0 {
+                if prepared.notify.needed() {
                     let mut guard = run.lock();
                     let system = &mut *guard.system;
-                    let event = system.kernel.handles.object(prepared.event);
+                    let event = system.kernel.handles.object(prepared.notify.event);
                     match crate::hle::xboxkrnl::files::finish_prepared_read(
                         &prepared,
                         &mut system.memory,
-                        &system.kernel.handles,
-                        &system.kernel.scheduler.contended,
+                        &mut system.kernel,
                     ) {
                         Ok(crate::hle::Outcome::Return(value)) => {
                             state.gpr[3] = value;
@@ -1390,7 +1391,10 @@ fn handle_exit(
         };
         use crate::kernel::scheduler::WakeCheck;
         // Only a handoff yields. Recursive and uncontended releases return normally.
-        let check = if matches!((import, &after), (Some("RtlLeaveCriticalSection"), AfterExit::End)) {
+        let check = if matches!(
+            (import, &after),
+            (Some("RtlLeaveCriticalSection"), AfterExit::End)
+        ) {
             WakeCheck::SectionReleased {
                 thread,
                 caller,
@@ -1570,11 +1574,6 @@ fn finish<'s, 'a>(
                 "quantum ended holding it: thread {id} index {index}, waiting {waiting}, irql {irql}, pc {pc:08X}, lr {:08X}, {steps} instructions in {:.1} ms, yielded {yielded}",
                 thread.state.lr as u32,
                 nanos as f64 / 1e6
-            );
-            // At once too: a holder off its processor is what makes others spin
-            eprintln!(
-                "spin trace: {:.4} {kthread:08X} {line}",
-                frey_gpu::freeze_journal::seconds()
             );
             super::spin_trace::note(lock, kthread, || line);
         }

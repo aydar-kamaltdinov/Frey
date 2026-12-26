@@ -52,6 +52,8 @@ impl fmt::Display for Completion {
             write!(f, "{address:08X} (index {})", self.result)?;
         } else if self.result == status::TIMEOUT {
             write!(f, "deadline expired")?;
+        } else if matches!(self.kind, WaitKind::IoCompletion(_)) {
+            write!(f, "I/O completion, status {:08X}", self.result)?;
         } else if self.kind == WaitKind::Delay {
             write!(f, "delay elapsed")?;
         } else {

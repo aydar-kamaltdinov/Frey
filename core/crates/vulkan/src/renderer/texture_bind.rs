@@ -15,62 +15,6 @@ pub(super) fn texture_layout(fetch: &FetchConstant, address: u32) -> Layout {
 }
 
 impl VulkanRenderer {
-    /// Whether the cached texture `key` was written since its copy: by its memory's write
-    /// count when the bus keeps one (no lock), else `take_dirty`.
-    pub(super) fn texture_dirty(
-        &mut self,
-        bus: &mut dyn GpuBus,
-        key: &crate::texture_cache_log::Key,
-        address: u32,
-        bytes: u32,
-    ) -> bool {
-        let dirty = |bus: &mut dyn GpuBus, address: u32, bytes: u32, known: Option<u32>| {
-            if bus.has_gpu_read(address, bytes) {
-                return true;
-            }
-            match bus.range_version(address, bytes) {
-                Some(version) => known != Some(version),
-                None => bus.take_dirty(address, bytes),
-            }
-        };
-        let submission = self.submissions;
-        let frame = self.frames;
-        let mut scratch = std::mem::take(&mut self.source_scratch);
-        let is_dirty = {
-            let texture = self.textures.get_mut(key).expect("cached texture");
-            let base_dirty = if let Some(sparse) = texture.sparse_base.as_mut() {
-                sparse.is_dirty(bus, submission, &mut scratch)
-            } else if texture.volatility.is_polled(frame) {
-                texture.volatility.is_dirty(bus, address, bytes, submission)
-            } else {
-                let changed = dirty(bus, address, bytes, texture.version);
-                if changed
-                    && texture.mips.is_none()
-                    && texture.sparse_mips.is_none()
-                    && bus.range_version(address, bytes).is_some()
-                    && bus.physical_bytes(address, bytes as usize).is_some()
-                {
-                    texture.volatility.note_write(frame);
-                }
-                changed
-            };
-            let full_mips_dirty = !base_dirty
-                && texture
-                    .mips
-                    .is_some_and(|(mip_address, mip_bytes, version)| {
-                        dirty(bus, mip_address, mip_bytes, version)
-                    });
-            let sparse_mips_dirty = !base_dirty
-                && !full_mips_dirty
-                && texture
-                    .sparse_mips
-                    .as_mut()
-                    .is_some_and(|sparse| sparse.is_dirty(bus, submission, &mut scratch));
-            base_dirty || full_mips_dirty || sparse_mips_dirty
-        };
-        self.source_scratch = scratch;
-        is_dirty
-    }
     /// The order every copy of guest memory is made in: its version is read, then its pages
     /// are watched, then its bytes are read. A store counts only on a watched page and stops
     /// the watch: with the version read after the watch, a store landing between the two
@@ -80,7 +24,11 @@ impl VulkanRenderer {
     /// and the level was dark and blurred from then on (two phone runs of three).
     /// With the version read first, such a store makes the copy look written at its next
     /// use: copied once more than needed, never kept when stale.
-    pub(super) fn version_then_watch(bus: &mut dyn GpuBus, address: u32, bytes: u32) -> Option<u32> {
+    pub(super) fn version_then_watch(
+        bus: &mut dyn GpuBus,
+        address: u32,
+        bytes: u32,
+    ) -> Option<u32> {
         let version = bus.range_version(address, bytes);
         bus.watch_for_textures(address, bytes);
         version
@@ -102,7 +50,7 @@ impl VulkanRenderer {
         };
     }
 
-    /// Takes the hash of a polled texture's memory, unless `texture_dirty` just did; false for
+    /// Takes the hash of a polled texture's memory, unless `Texture::is_dirty` just did; false for
     /// a texture that is not polled or whose memory the bus does not lend.
     fn hash_polled_texture(
         &mut self,
@@ -120,7 +68,10 @@ impl VulkanRenderer {
         let Some(volatility) = polled else {
             return false;
         };
-        if volatility.changed.is_some_and(|taken| taken.submission == submission) {
+        if volatility
+            .changed
+            .is_some_and(|taken| taken.submission == submission)
+        {
             return true;
         }
         let Some(memory) = bus.physical_bytes(address, bytes as usize) else {
@@ -153,7 +104,7 @@ impl VulkanRenderer {
         )
     }
     /// `cropped_texture`, its texels converted on the way (`crate::copy::Clamp`): 7e3 bits
-    /// go into a 2:10:10:10 image of their own
+    /// and 8:8:8:8 words read as 2:10:10:10 go into a 2:10:10:10 image of their own
     pub(super) fn cropped_texture_with(
         &mut self,
         address: u32,
@@ -169,10 +120,13 @@ impl VulkanRenderer {
                 source => renderer.source(source),
             }
         }
-        let format = if convert == crate::copy::Clamp::Float7e3Bits {
-            vk::Format::A2B10G10R10_UNORM_PACK32
-        } else {
-            output(self, parts[0].source, packed).image.format
+        use crate::copy::Clamp;
+        let format = match convert {
+            Clamp::Biased(_) => vk::Format::R16G16B16A16_SFLOAT,
+            Clamp::Float7e3Bits | Clamp::Word8888As2101010 | Clamp::SwappedWord8888As2101010 => {
+                vk::Format::A2B10G10R10_UNORM_PACK32
+            }
+            _ => output(self, parts[0].source, packed).image.format,
         };
         let wanted: Vec<(Part, u64)> = parts
             .iter()
@@ -181,9 +135,16 @@ impl VulkanRenderer {
         // By format too: an output whose format changes within a frame (Fable II's 0EC73000,
         // 8:8:8:8 then 16:16:16:16 float) kept one image and made it again each time; every
         // image destroyed makes the slots forget their descriptor sets (189 made a frame)
-        let key = (address, width, height, packed, format.as_raw());
+        let key = CropKey {
+            address,
+            width,
+            height,
+            packed,
+            format,
+            convert,
+        };
         if let Some(cropped) = self.cropped.get(&key) {
-            if cropped.copied == wanted && cropped.image.format == format {
+            if cropped.copied == wanted {
                 return Ok(Views::of(&cropped.image));
             }
         }
@@ -301,20 +262,21 @@ impl VulkanRenderer {
         match source {
             Source::Live(address) => self.resolved.get_mut(&address).expect("live output"),
             Source::Parked(key) => self.parked.get_mut(&key).expect("parked output"),
-            Source::Packed(address) => self
-                .packed_depth
-                .get_mut(&address)
-                .expect("packed depth"),
+            Source::Packed(address) => self.packed_depth.get_mut(&address).expect("packed depth"),
         }
     }
     /// After `area` of the output at `address` was written: those rows of memory are its own
     /// now and stale in every other output over them, parked ones too (`Resolved::stale`,
     /// `resolve_memory::stale_after`). Whole rows: the columns a resolve leaves are the
     /// pitch's padding past its width.
-    pub(super) fn mark_written(&mut self, address: u32, area: vk::Rect2D) {
-        let Some(owner) = self.resolved.get_mut(&address) else {
-            return;
-        };
+    /// Advance the version here too. Crops, cubes and packed depth all depend on it.
+    pub(super) fn mark_written(&mut self, address: u32, area: vk::Rect2D) -> u64 {
+        let owner = self
+            .resolved
+            .get_mut(&address)
+            .expect("resolve destination");
+        self.resolved_writes += 1;
+        owner.version = self.resolved_writes;
         let y = area.offset.y.max(0) as u32;
         let writer = owner.memory;
         let writer_end = owner.write_end;
@@ -332,6 +294,7 @@ impl VulkanRenderer {
                 other.stale_version += 1;
             }
         }
+        self.resolved_writes
     }
     pub(super) fn record_cached_texture_range(&mut self, address: u32, bytes: u32) {
         if bytes > 0 {
@@ -373,9 +336,9 @@ impl VulkanRenderer {
             .get(&address)
             .filter(|output| same(output))
             .or_else(|| {
-                self.parked.iter().find_map(|(key, output)| {
-                    (key.0 == address && same(output)).then_some(output)
-                })
+                self.parked
+                    .iter()
+                    .find_map(|(key, output)| (key.0 == address && same(output)).then_some(output))
             })
     }
     /// Packed depth images on this texture's rows. Each carries the stale mask of its numeric
@@ -596,8 +559,7 @@ impl VulkanRenderer {
             self.record_note_scratch();
         }
         // In the app's log, first cases: the rows missing and the outputs over them
-        static SEEN_FULL: std::sync::atomic::AtomicBool =
-            std::sync::atomic::AtomicBool::new(false);
+        static SEEN_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         static SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
         if !SEEN_FULL.load(std::sync::atomic::Ordering::Relaxed) {
             let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
@@ -660,7 +622,8 @@ impl VulkanRenderer {
         cells: &[(u32, [u32; 2])],
     ) -> Result<(), String> {
         let first = &self.resolved[&cells[0].0];
-        let (format, swapped, cell_writeback) = (first.image.format, first.swapped, first.writeback);
+        let (format, swapped, cell_writeback) =
+            (first.image.format, first.swapped, first.writeback);
         let memory = Layout {
             base: address,
             height: fetch.height,
@@ -797,13 +760,21 @@ impl VulkanRenderer {
                 .iter()
                 .min_by_key(|(_, parked)| parked.version)
                 .map(|(key, _)| *key);
-            let Some(old) = oldest.and_then(|key| self.parked.remove(&key)) else {
+            let Some(old) = oldest.and_then(|key| self.remove_parked(key)) else {
                 break;
             };
             self.resolve_ranges_dirty = true;
             self.discard_image(old.image);
         }
     }
+    /// Takes a parked output out; its depth and stencil bits go with it
+    fn remove_parked(&mut self, key: (u32, vk::Format, u32, u32)) -> Option<Resolved> {
+        if let Some(bits) = self.parked_depth.remove(&key) {
+            self.discard_image(bits.image);
+        }
+        self.parked.remove(&key)
+    }
+
     /// After a resolve into `address`, watch through the last guest page written by the
     /// copy. Earlier bands of the same image stay watched.
     pub(super) fn note_resolve_memory(
@@ -851,7 +822,6 @@ impl VulkanRenderer {
             return false;
         }
         self.resolve_memory.remove(&address);
-        self.cpu_read_targets.remove(&address);
         self.resolve_ranges_dirty = true;
         // A resolve output appeared or went (`resolved_generation`)
         self.resolved_generation += 1;
@@ -868,7 +838,7 @@ impl VulkanRenderer {
             .copied()
             .collect();
         for key in parked {
-            if let Some(old) = self.parked.remove(&key) {
+            if let Some(old) = self.remove_parked(key) {
                 self.discard_image(old.image);
             }
         }
@@ -880,13 +850,29 @@ impl VulkanRenderer {
     }
     /// Puts back the parked output at `address` of `format` if it has this size (the current
     /// one there is parked in its place); false if there is none to reuse.
-    pub(super) fn unpark(&mut self, address: u32, format: vk::Format, width: u32, height: u32) -> bool {
-        let Some(mut output) = self.parked.remove(&(address, format, width, height)) else {
+    pub(super) fn unpark(
+        &mut self,
+        address: u32,
+        format: vk::Format,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        let key = (address, format, width, height);
+        let Some(mut output) = self.parked.remove(&key) else {
             return false;
         };
         self.park(address);
         self.resolved_writes += 1;
-        output.version = self.resolved_writes;
+        let version = std::mem::replace(&mut output.version, self.resolved_writes);
+        if let Some(bits) = self.parked_depth.remove(&key) {
+            self.set_packed_depth(address, bits);
+        }
+        // Its bits, back or never replaced
+        if let Some(bits) = self.packed_depth.get_mut(&address) {
+            if bits.version == version {
+                bits.version = output.version;
+            }
+        }
         // A resolve output appeared or went (`resolved_generation`)
         self.resolved_generation += 1;
         self.resolved.insert(address, output);
@@ -901,8 +887,7 @@ impl VulkanRenderer {
         stage: &str,
     ) -> Result<DrawTexture, String> {
         let constant = texture.constant;
-        let mut image = words;
-        image[3] = texture.sampler.image_word(words[3]);
+        let image = sampled_image_words(words, texture.sampler);
         let classified = self.texture_words_classified(bus, image).inspect_err(|reason| {
             if debug().log_dropped_draws {
                 static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -914,7 +899,7 @@ impl VulkanRenderer {
                 }
             }
         })?;
-        let mut sampler = words;
+        let mut sampler = image;
         sampler[3] = self.samplers.compatible_filter_word(
             &self.context.device,
             classified.view.format,

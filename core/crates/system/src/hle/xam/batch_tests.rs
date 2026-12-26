@@ -426,3 +426,20 @@ fn an_achievement_is_listed_earned_and_listed_again() {
     assert_eq!(session.memory.read_u32(buffer + 0x20).unwrap(), 0);
     assert_eq!(session.memory.read_u32(second + 0x20).unwrap(), EARNED);
 }
+
+#[test]
+fn signin_info_does_not_report_empty_slots_as_players() {
+    let mut session = Session::new();
+    let profile = crate::kernel::profiles::Profile::local("Frey");
+    let xuid = profile.xuid;
+    session.kernel.profiles.signed_in[0] = Some(profile);
+    let out = session.place(0x28);
+    let info = super::user::xam_user_get_signin_info;
+    assert_eq!(session.call(info, &[0, 0, out.into()]), 0);
+    assert_eq!(session.memory.read_u64(out).unwrap(), xuid);
+    for user in 1..4 {
+        let result = session.call(info, &[user, 0, out.into()]);
+        assert_ne!(result & 0x8000_0000, 0);
+        assert_eq!(session.memory.read_u64(out).unwrap(), 0);
+    }
+}

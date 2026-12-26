@@ -41,6 +41,9 @@ pub const DRAW_INDX_2_BIN: u8 = 0x35;
 pub const DRAW_INDX_2: u8 = 0x36;
 pub const INDIRECT_BUFFER_PFD: u8 = 0x37;
 pub const INVALIDATE_STATE: u8 = 0x3B;
+/// Shader instruction address/size masks (KGSL a2xx context restore).
+pub const INVALIDATE_VERTEX_SHADER: u32 = 0x100;
+pub const INVALIDATE_PIXEL_SHADER: u32 = 0x200;
 pub const WAIT_REG_MEM: u8 = 0x3C;
 pub const MEM_WRITE: u8 = 0x3D;
 pub const REG_TO_MEM: u8 = 0x3E;
@@ -49,6 +52,9 @@ pub const INTERRUPT: u8 = 0x40;
 pub const COND_EXEC: u8 = 0x44;
 pub const COND_WRITE: u8 = 0x45;
 pub const EVENT_WRITE: u8 = 0x46;
+/// Addressless EVENT_WRITE selectors (Yamato VGT_EVENT_TYPE).
+pub const CACHE_FLUSH: u32 = 0x06;
+pub const TILE_FLUSH: u32 = 0x0F;
 pub const ME_INIT: u8 = 0x48;
 pub const SET_SHADER_BASES: u8 = 0x4A;
 pub const SET_BIN_MASK: u8 = 0x50;
@@ -63,6 +69,10 @@ pub const SET_BIN_SELECT_HI: u8 = 0x63;
 /// (freedreno's a2xx list names 0x55 CP_SET_CONSTANT2; Forza Horizon 2 sets its tile windows
 /// (0x2080: window offset and scissor) and resolve destinations (0x2319) with it)
 pub const SET_CONSTANT2: u8 = 0x55;
+/// Shader constants from an absolute register index, then the values, as SET_CONSTANT2. Halo: CE
+/// Anniversary sets float constants (0x4000 + 4 * index; its bone matrices) and texture fetch
+/// constants (0x4800 + 6 * slot) with it
+pub const SET_SHADER_CONSTANTS_INLINE: u8 = 0x56;
 pub const WAIT_REG_EQ: u8 = 0x52;
 pub const WAIT_REG_GTE: u8 = 0x53;
 pub const EVENT_WRITE_SHD: u8 = 0x58;

@@ -22,6 +22,7 @@ fn fetch_words(r: &Registers, binding: TextureBinding) -> &[u32; 6] {
 
 pub(super) struct LastTextures {
     shaders: (u64, u64),
+    idle: [u32; 2],
     stamp: DrawTextureStamp,
     memory_only: bool,
     fetches: [TextureFetch; DRAW_TEXTURE_WORDS],
@@ -45,9 +46,15 @@ impl DrawTextureStamp {
 }
 
 impl LastTextures {
-    fn matches(&self, shaders: (u64, u64), stamp: DrawTextureStamp, r: &Registers) -> bool {
+    fn matches(
+        &self,
+        (shaders, idle): ((u64, u64), [u32; 2]),
+        stamp: DrawTextureStamp,
+        r: &Registers,
+    ) -> bool {
         stamp.has_epoch()
             && self.shaders == shaders
+            && self.idle == idle
             && (self.stamp == stamp || (self.memory_only && self.stamp.matches_for_memory(&stamp)))
             && self.fetches[..self.count]
                 .iter()
@@ -61,6 +68,8 @@ impl VulkanRenderer {
         bus: &mut dyn GpuBus,
         draw: &Draw,
         key: &PipelineKey,
+        // Pixel and vertex texture constants the draw does not sample: they may name no texture
+        idle: [u32; 2],
         target_key: TargetKey,
         empty_scissor: bool,
         exporting: bool,
@@ -86,7 +95,7 @@ impl VulkanRenderer {
         }
 
         let cached = self.previous_draw_textures.as_ref().filter(|last| {
-            DRAW_TEXTURE_MEMO.with(|on| *on) && last.matches(shaders, stamp, registers)
+            DRAW_TEXTURE_MEMO.with(|on| *on) && last.matches((shaders, idle), stamp, registers)
         });
         if let Some(last) = cached {
             self.draw_textures_reused += 1;
@@ -109,7 +118,7 @@ impl VulkanRenderer {
             };
         }
         let inputs = fetches[..count].split_at(pixel.len());
-        let (views, memory_only) = self.lookup_texture_slots(bus, draw, stamp, inputs)?;
+        let (views, memory_only) = self.lookup_texture_slots(bus, draw, stamp, inputs, idle)?;
         // Empty scissors left for exports or debugging must still perform texture lookups.
         if empty_scissor {
             self.note_empty_scissor(bus.registers(), draw, exporting);
@@ -122,6 +131,7 @@ impl VulkanRenderer {
             .all(|f| self.texture_memoizable(&f.words));
         self.previous_draw_textures = plain.then(|| LastTextures {
             shaders,
+            idle,
             stamp,
             memory_only,
             fetches,
@@ -161,6 +171,7 @@ impl VulkanRenderer {
         draw: &Draw,
         texture_stamp: DrawTextureStamp,
         (pixel, vertex): (&[TextureFetch], &[TextureFetch]),
+        [idle_pixel, idle_vertex]: [u32; 2],
     ) -> Result<(TextureViews, bool), String> {
         let mut views = [(self.blank.view, self.sampler); TEXTURE_SLOTS as usize];
         let mut all_memory_only = true;
@@ -168,13 +179,16 @@ impl VulkanRenderer {
             .retain_slots(&texture_stamp, &mut self.slot_textures);
 
         // Pixel and vertex slots are disjoint, so each slot is visited once.
-        let ps = pixel.iter().enumerate().map(|(i, t)| (i, t, "PS"));
+        let ps = pixel.iter().enumerate().map(|(i, t)| (i, t, "PS", idle_pixel));
         let vs = vertex
             .iter()
             .enumerate()
-            .map(|(i, t)| (shader::VERTEX_TEXTURE_FIRST as usize + i, t, "VS"));
-        for (slot, &fetch, stage) in ps.chain(vs) {
+            .map(|(i, t)| (shader::VERTEX_TEXTURE_FIRST as usize + i, t, "VS", idle_vertex));
+        for (slot, &fetch, stage, idle) in ps.chain(vs) {
             let TextureFetch { binding, words } = fetch;
+            if idle & 1 << binding.constant != 0 {
+                continue;
+            }
             let sampler = binding.sampler;
             let cached = self.slot_textures[slot]
                 .filter(|kept| kept.sampler == sampler && kept.words == words);
@@ -260,6 +274,7 @@ mod tests {
     fn previous() -> LastTextures {
         LastTextures {
             shaders: (1, 2),
+            idle: [0; 2],
             stamp: DrawTextureStamp {
                 stamp: TextureStamp {
                     epoch: Some(7),
@@ -299,18 +314,18 @@ mod tests {
         let mut last = previous();
         last.fetches[1].binding.constant = 7;
         let mut r = Registers::default();
-        assert!(last.matches((1, 2), last.stamp, &r));
-        assert!(!last.matches((2, 1), last.stamp, &r));
+        assert!(last.matches(((1, 2), [0; 2]), last.stamp, &r));
+        assert!(!last.matches(((2, 1), [0; 2]), last.stamp, &r));
         let mut stamp = last.stamp;
         stamp.submission += 1;
-        assert!(!last.matches((1, 2), stamp, &r));
+        assert!(!last.matches(((1, 2), [0; 2]), stamp, &r));
         stamp = last.stamp;
         stamp.stamp.epoch = None;
-        assert!(!last.matches((1, 2), stamp, &r));
+        assert!(!last.matches(((1, 2), [0; 2]), stamp, &r));
         r.set(reg::FETCH_CONSTANTS + 6 * 6 + 5, 1);
-        assert!(last.matches((1, 2), last.stamp, &r));
+        assert!(last.matches(((1, 2), [0; 2]), last.stamp, &r));
         r.set(reg::FETCH_CONSTANTS + 6 * 7 + 5, 1);
-        assert!(!last.matches((1, 2), last.stamp, &r));
+        assert!(!last.matches(((1, 2), [0; 2]), last.stamp, &r));
     }
 
     #[test]
@@ -319,11 +334,11 @@ mod tests {
         let mut stamp = last.stamp;
         stamp.stamp.resolved_writes += 1;
         let r = Registers::default();
-        assert!(!last.matches((1, 2), stamp, &r));
+        assert!(!last.matches(((1, 2), [0; 2]), stamp, &r));
         last.memory_only = true;
-        assert!(last.matches((1, 2), stamp, &r));
+        assert!(last.matches(((1, 2), [0; 2]), stamp, &r));
         stamp.stamp.resolve_coverage_generation += 1;
-        assert!(!last.matches((1, 2), stamp, &r));
+        assert!(!last.matches(((1, 2), [0; 2]), stamp, &r));
     }
 
     #[test]

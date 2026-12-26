@@ -4,11 +4,11 @@
 //! Loading a title: map and copy the decoded XEX image, then bind its imports.
 //!
 //! Imports (XEX import libraries): each function import has a 16-byte thunk in the image whose
-//! record word says `1 << 24 | library << 16 | ordinal`. We overwrite the thunk with `sc; blr`
+//! record word says `1 << 24 | library << 16 | ordinal`. For HLE imports we overwrite the thunk with `sc; blr`
 //! and remember its address; when the CPU stops on that `sc`, the HLE kernel runs the function
 //! and `blr` returns to the caller with r3 set. Variable imports (a record without a thunk) get
 //! the address of a zeroed block in system data, which the HLE kernel fills when it knows the
-//! variable.
+//! variable. Imports from loaded guest DLLs bind directly to their exported code or data.
 //!
 //! The title also gets its loader entry (`module_entry`).
 
@@ -24,6 +24,7 @@ use frey_formats::xex::imports::{self, ImportKind};
 use frey_formats::xex::Xex;
 
 use crate::hle::names;
+use crate::kernel::modules::Modules;
 use crate::kernel::tls::TlsLayout;
 use crate::memory::map::PAGE_SIZE;
 use crate::memory::GuestMemory;
@@ -67,7 +68,7 @@ pub struct LoadedImage {
     /// Variable imports → the block allocated for them
     pub variables: Vec<(Import, u32)>,
     /// Named resources of the image (XexGetModuleSection): name, address, size
-    pub resources: Vec<(String, u32, u32)>,
+    pub resources: Vec<frey_formats::xex::resources::Resource>,
     /// Title id from the execution info header (0 without one)
     pub title_id: u32,
     /// The execution info header as stored (XEX_EXECUTION_ID, XamGetExecutionId), if any
@@ -115,12 +116,7 @@ pub fn load(
         stack_size: xex.stack_size().unwrap_or(DEFAULT_STACK_SIZE),
         system_flags: xex.header.value(KEY_SYSTEM_FLAGS).unwrap_or(0),
         tls: tls_layout(xex)?,
-        resources: xex
-            .resources()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|r| (r.name, r.address, r.size))
-            .collect(),
+        resources: xex.resources().unwrap_or_default(),
         title_id: xex
             .execution_info()
             .ok()
@@ -137,19 +133,18 @@ pub fn load(
             .unwrap_or_default(),
         ..LoadedImage::default()
     };
-    bind_imports(xex, &image, memory, data, &[], &mut loaded)?;
+    bind_imports(xex, &image, memory, data, None, &mut loaded)?;
     Ok(loaded)
 }
 
-/// A module (DLL) the title loads at run time (XexLoadImage): mapped at its own base like the
-/// title; variable imports the title (or an earlier module) already has share their block
-/// (`shared`), so values the kernel keeps there reach every module. `variables` lists only
-/// the new blocks.
+/// Map a DLL at its own base. Previously imported HLE variables share their storage
+/// across images. Only new blocks appear in the DLL's `variables`.
 pub fn load_module(
     xex: &Xex,
     memory: &mut GuestMemory,
     data: &mut SystemData,
-    shared: &[(Import, u32)],
+    title: &LoadedImage,
+    modules: &Modules,
 ) -> Result<(LoadedImage, frey_formats::xex::exports::Exports), LoadError> {
     let (image, base, size) = map_image(xex, memory)?;
     let mut loaded = LoadedImage {
@@ -157,10 +152,12 @@ pub fn load_module(
         size,
         entry_point: xex.entry_point().unwrap_or(0),
         tls: tls_layout(xex)?,
+        resources: xex.resources().unwrap_or_default(),
         ..LoadedImage::default()
     };
     let exports = xex.exports(&image)?;
-    bind_imports(xex, &image, memory, data, shared, &mut loaded)?;
+    let dependencies = Dependencies { title, modules };
+    bind_imports(xex, &image, memory, data, Some(dependencies), &mut loaded)?;
     Ok((loaded, exports))
 }
 
@@ -174,14 +171,28 @@ fn map_image(xex: &Xex, memory: &mut GuestMemory) -> Result<(Vec<u8>, u32, u32),
     Ok((image, base, size))
 }
 
-/// Patches the function thunks of `image` and gives its variable imports a block (the one in
-/// `shared` for the same import, else a new one)
+struct Dependencies<'a> {
+    title: &'a LoadedImage,
+    modules: &'a Modules,
+}
+
+impl Dependencies<'_> {
+    fn variable(&self, import: &Import) -> Option<u32> {
+        self.title
+            .variables
+            .iter()
+            .chain(&self.modules.variables)
+            .find(|(other, _)| other.library == import.library && other.ordinal == import.ordinal)
+            .map(|&(_, address)| address)
+    }
+}
+
 fn bind_imports(
     xex: &Xex,
     image: &[u8],
     memory: &mut GuestMemory,
     data: &mut SystemData,
-    shared: &[(Import, u32)],
+    dependencies: Option<Dependencies<'_>>,
     loaded: &mut LoadedImage,
 ) -> Result<(), LoadError> {
     let base = loaded.base;
@@ -192,7 +203,13 @@ fn bind_imports(
             .filter(|record| record.kind == ImportKind::Thunk)
             .map(|record| record.ordinal)
             .collect();
+        let module = dependencies
+            .as_ref()
+            .and_then(|deps| deps.modules.by_name(&library.name));
         for record in records {
+            if bind_export(memory, module.map(|m| &m.exports), record)? {
+                continue;
+            }
             let import = Import {
                 library: library.name.clone(),
                 ordinal: record.ordinal,
@@ -206,10 +223,10 @@ fn bind_imports(
                 // The data record that pairs with a function's thunk needs nothing
                 ImportKind::Variable if functions.contains(&record.ordinal) => {}
                 ImportKind::Variable => {
-                    let same = |(other, _): &&(Import, u32)| {
-                        other.library == import.library && other.ordinal == import.ordinal
-                    };
-                    if let Some(&(_, block)) = shared.iter().find(same) {
+                    if let Some(block) = dependencies
+                        .as_ref()
+                        .and_then(|deps| deps.variable(&import))
+                    {
                         memory.write_u32(record.address, block)?;
                         continue;
                     }
@@ -223,6 +240,22 @@ fn bind_imports(
     Ok(())
 }
 
+/// A function may have both a pointer slot and a callable thunk.
+fn bind_export(
+    memory: &mut GuestMemory,
+    exports: Option<&frey_formats::xex::exports::Exports>,
+    record: imports::Import,
+) -> Result<bool, MemoryFault> {
+    let Some(target) = exports.and_then(|table| table.address(record.ordinal.into())) else {
+        return Ok(false);
+    };
+    match record.kind {
+        ImportKind::Thunk => write_guest_thunk(memory, record.address, target)?,
+        ImportKind::Variable => memory.write_u32(record.address, target)?,
+    }
+    Ok(true)
+}
+
 /// Bytes of a function thunk
 pub const THUNK_SIZE: u32 = 16;
 
@@ -230,6 +263,28 @@ pub const THUNK_SIZE: u32 = 16;
 pub fn write_thunk(memory: &mut GuestMemory, address: u32) -> Result<(), MemoryFault> {
     memory.write_u32(address, SC)?;
     memory.write_u32(address + 4, BLR)
+}
+
+/// The register the thunk jumps through, as the console's thunks
+const THUNK_TARGET: u32 = 11;
+/// bctr: jump to CTR (the target's upper word, set by `lis`, is not part of the address)
+const BCTR: u32 = 0x4E80_0420;
+
+/// Tail jump through CTR, preserving the caller's LR and argument registers.
+pub(crate) fn write_guest_thunk(
+    memory: &mut GuestMemory,
+    thunk: u32,
+    target: u32,
+) -> Result<(), MemoryFault> {
+    use crate::enhancements::powerpc::Block;
+    let mut jump = Block::default();
+    jump.load_immediate(THUNK_TARGET, target);
+    jump.mtctr(THUNK_TARGET);
+    jump.word(BCTR);
+    for (offset, word) in jump.finish().into_iter().enumerate() {
+        memory.write_u32(thunk + 4 * offset as u32, word)?;
+    }
+    Ok(())
 }
 
 /// XEX_TLS_DATA (key 0x20104): slot count, raw data address, raw size, data size
@@ -249,4 +304,52 @@ fn tls_layout(xex: &Xex) -> Result<TlsLayout, LoadError> {
         raw_data_size: field(2)?,
         data_size: field(3)?,
     })
+}
+
+#[test]
+fn guest_export_binds_pointer_and_tail_jump() {
+    use frey_cpu::interpreter::Interpreter;
+    use frey_cpu::state::ThreadState;
+    use frey_formats::xex::exports::Exports;
+
+    let mut memory = GuestMemory::new();
+    memory.map(0, PAGE_SIZE).unwrap();
+    let target = 0x8A01_8000;
+    let exports = Exports {
+        first_ordinal: 5,
+        addresses: vec![target, 0],
+    };
+    let slot = imports::Import {
+        address: 0,
+        ordinal: 5,
+        kind: ImportKind::Variable,
+    };
+    let thunk = imports::Import {
+        address: 16,
+        kind: ImportKind::Thunk,
+        ..slot
+    };
+    assert!(bind_export(&mut memory, Some(&exports), slot).unwrap());
+    assert!(bind_export(&mut memory, Some(&exports), thunk).unwrap());
+    assert!(!bind_export(
+        &mut memory,
+        Some(&exports),
+        imports::Import { ordinal: 6, ..slot }
+    )
+    .unwrap());
+    assert_eq!(memory.read_u32(0).unwrap(), target);
+
+    let mut state = ThreadState {
+        pc: thunk.address,
+        lr: 0x8200_4000,
+        ..Default::default()
+    };
+    state.gpr[3] = 123;
+    let mut cpu = Interpreter::new();
+    for _ in 0..THUNK_SIZE / 4 {
+        assert!(cpu.step(&mut state, &mut memory).is_none());
+    }
+    assert_eq!(state.pc, target);
+    assert_eq!(state.lr, 0x8200_4000);
+    assert_eq!(state.gpr[3], 123);
 }

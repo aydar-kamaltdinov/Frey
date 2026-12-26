@@ -3,7 +3,7 @@
 
 use super::{
     native_compressed_format, packed_base_offset, packed_tail_unknown, swizzle_mapping,
-    texture_key_word0, texture_memo_key, texture_mip_key, PACKED_MIPS, TEXTURE_STACKED,
+    texture_key_word0, texture_memo_key, TextureMips, PACKED_MIPS, TEXTURE_STACKED,
 };
 
 #[test]
@@ -165,9 +165,9 @@ fn mip_key_separates_fable2_single_level_and_mip_chain_fetches() {
         0x0BEC_9A18,
     ];
 
-    let k_none = texture_mip_key(&no_mips, 1024, 1024, true, true);
-    let k_six = texture_mip_key(&six_mips, 1024, 1024, true, true);
-    let k_ten = texture_mip_key(&ten_mips, 1024, 1024, true, true);
+    let k_none = TextureMips::native(&no_mips, 1024, 1024).key();
+    let k_six = TextureMips::native(&six_mips, 1024, 1024).key();
+    let k_ten = TextureMips::native(&ten_mips, 1024, 1024).key();
 
     // Single-level fetch and mip-chained fetch must not collide in the cache
     assert_ne!(k_none, k_six);
@@ -187,7 +187,7 @@ fn mip_key_separates_fable2_single_level_and_mip_chain_fetches() {
     ];
     assert_ne!(
         k_six,
-        texture_mip_key(&other_mip_addr, 1024, 1024, true, true)
+        TextureMips::native(&other_mip_addr, 1024, 1024).key()
     );
 
     // Base-only mip filter (word 3 bits 23..=24 == 2) ignores mip_address
@@ -199,7 +199,7 @@ fn mip_key_separates_fable2_single_level_and_mip_chain_fetches() {
         0x0000_0183,
         0x0BEC_9A18,
     ];
-    assert_eq!(texture_mip_key(&base_only, 1024, 1024, true, true), 1 << 4);
+    assert_eq!(TextureMips::native(&base_only, 1024, 1024).key(), 1 << 4);
 
     // Packed mip tail base (8x8 tiled with PACKED_MIPS) stays distinct from the same base
     // without PACKED_MIPS (read at the tile's corner)
@@ -220,22 +220,22 @@ fn mip_key_separates_fable2_single_level_and_mip_chain_fetches() {
         0x0000_0200,
     ];
     assert_ne!(
-        texture_mip_key(&in_tail, 8, 8, true, true),
-        texture_mip_key(&not_tail, 8, 8, true, true)
+        TextureMips::native(&in_tail, 8, 8).key(),
+        TextureMips::native(&not_tail, 8, 8).key()
     );
 
     // Non-native 2D path generates mips on GPU (ignores mip_address) but distinguishes levels
     assert_eq!(
-        texture_mip_key(&six_mips, 1024, 1024, false, true),
-        texture_mip_key(&other_mip_addr, 1024, 1024, false, true)
+        TextureMips::generated(&six_mips, 1024, 1024).key(),
+        TextureMips::generated(&other_mip_addr, 1024, 1024).key()
     );
     assert_ne!(
-        texture_mip_key(&no_mips, 1024, 1024, false, true),
-        texture_mip_key(&six_mips, 1024, 1024, false, true)
+        TextureMips::generated(&no_mips, 1024, 1024).key(),
+        TextureMips::generated(&six_mips, 1024, 1024).key()
     );
 
-    // Textures without mips (cube, 3D, single-channel) normalize to 1 level
-    assert_eq!(texture_mip_key(&six_mips, 1024, 1024, false, false), 1 << 4);
+    // Textures without mips (cube or direct typed uploads) normalize to 1 level
+    assert_eq!(TextureMips::BASE.key(), 1 << 4);
 }
 
 #[test]
@@ -351,6 +351,95 @@ fn linear_cube_faces_lie_thirty_two_rows_apart() {
     assert!(!linear.tiled);
     assert_eq!(texture_source_face_stride(&linear, 1, 4), 8192);
     // A face 32 rows high or more keeps its own rows (4 KB aligned)
-    let tall = frey_gpu::texture::FetchConstant { height: 64, width: 64, ..linear };
+    let tall = frey_gpu::texture::FetchConstant {
+        height: 64,
+        width: 64,
+        ..linear
+    };
     assert_eq!(texture_source_face_stride(&tall, 1, 4), 64 * 64 * 4);
+}
+
+// Tiled 512x512 CTX1 while the base streams in, with levels 1..=9 stored.
+const STREAMING_CTX1: [u32; 6] = [
+    0x8400_02AA,
+    0x1485_107C,
+    0x003F_E1FF,
+    0x06A8_0D10,
+    0x003F_0A47,
+    0x1485_1A18,
+];
+
+#[test]
+fn instruction_mip_filter_selects_the_stored_level_before_upload() {
+    use crate::sampler_cache::SamplerOverride;
+    use frey_gpu::shader::ucode::{Fetch, Slot};
+
+    let filter = |mip: u128| SamplerOverride::from_fetch(Fetch(Slot((0xf | mip << 4) << 44)));
+    let mut base_only = STREAMING_CTX1;
+    base_only[3] = (base_only[3] & !(3 << 23)) | (2 << 23);
+    assert_eq!(
+        super::sampled_image_words(base_only, filter(1)),
+        super::stored_base_words(&STREAMING_CTX1).unwrap()
+    );
+    assert_eq!(super::sampled_image_words(base_only, filter(3)), base_only);
+    assert_eq!(
+        super::sampled_image_words(STREAMING_CTX1, filter(2)),
+        STREAMING_CTX1
+    );
+}
+
+#[test]
+fn a_mip_chain_cannot_wrap_to_the_start_of_memory() {
+    let mut words = STREAMING_CTX1;
+    words[5] = 0xffff_fa18;
+    assert_eq!(super::stored_base_words(&words), None);
+    words[4] = 0x003f_0a4b;
+    assert_eq!(super::stored_base_words(&words), None);
+}
+
+#[test]
+fn a_forbidden_base_level_moves_decoded_textures_to_the_first_stored_level() {
+    let words = STREAMING_CTX1;
+    // Level 1: 256x256, pitch 256 (8 x 32), at the chain's start, 8 levels after it
+    let first = [
+        0x8200_02AA,
+        0x1485_107C,
+        0x001F_E0FF,
+        0x06A8_0D10,
+        0x003F_0A03,
+        0x1485_9A18,
+    ];
+    assert_eq!(super::stored_base_words(&words), Some(first));
+    assert_eq!(super::stored_base_words(&first), None);
+    // Level 2 follows level 1's 64x64 blocks of 8 bytes; pitch 128
+    let mut second = words;
+    second[4] = 0x003F_0A4B;
+    let moved = super::stored_base_words(&second).unwrap();
+    assert_eq!(
+        (moved[0], moved[1], moved[2], moved[4]),
+        (0x8100_02AA, 0x1485_907C, 0x000F_E07F, 0x003F_09C3)
+    );
+    // Native BC images read the stored chain themselves (DXT1)
+    let mut native = words;
+    native[0] = 0x8400_0002;
+    native[1] = 0x1485_1052;
+    assert_eq!(super::stored_base_words(&native), None);
+    // A 64x64 8:8:8:8 cube map (dimension 3): 32x32 faces at the chain's start, pitch 32
+    let cube = [
+        0x8100_0002,
+        0x1485_1086,
+        0x0007_E03F,
+        0x00A8_0D10,
+        0x0000_0184,
+        0x1485_1E00,
+    ];
+    let moved = super::stored_base_words(&cube).unwrap();
+    assert_eq!(
+        (moved[0], moved[1], moved[2], moved[4]),
+        (0x8040_0002, 0x1485_1086, 0x0003_E01F, 0x0000_0140)
+    );
+    // Level 5 (16x16) lies in the packed tail
+    let mut tail = words;
+    tail[4] = 0x003F_0A57;
+    assert_eq!(super::stored_base_words(&tail), None);
 }

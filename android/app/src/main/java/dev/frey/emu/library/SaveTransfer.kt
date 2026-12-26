@@ -43,23 +43,16 @@ object SaveTransfer {
 
     data class Manifest(val titleId: String, val xuid: String, val gamertag: String, val appVersion: String)
 
-    /** The game's save places of profile [xuid]: content directory and settings file */
-    private class Places(profiles: File, xuid: String, titleId: String) {
-        val content = File(profiles, "$xuid/$CONTENT/$titleId")
-        val settings = File(profiles, "$xuid/$SETTINGS/$titleId.bin")
-        val shared = File(profiles, "$NO_PROFILE_XUID/$CONTENT/$titleId")
-    }
-
     /** Whether the game has saves (or settings) to export for profile [xuid] */
     fun hasSaves(profiles: File, xuid: String, titleId: String): Boolean {
-        val places = Places(profiles, xuid, titleId.uppercase(Locale.ROOT))
+        val places = GameData(profiles, xuid, titleId)
         return hasFiles(places.content) || places.settings.isFile || hasFiles(places.shared)
     }
 
     /** Writes the game's saves of profile [xuid] as a zip to [out]; the number of files written */
     fun export(profiles: File, xuid: String, gamertag: String, titleId: String, appVersion: String, out: OutputStream): Int {
         val title = titleId.uppercase(Locale.ROOT)
-        val places = Places(profiles, xuid, title)
+        val places = GameData(profiles, xuid, title)
         var files = 0
         ZipOutputStream(out).use { zip ->
             val manifest = JSONObject()
@@ -106,7 +99,7 @@ object SaveTransfer {
     fun import(profiles: File, xuid: String, gamertag: String, titleId: String, appVersion: String, open: () -> InputStream): Int {
         val title = titleId.uppercase(Locale.ROOT)
         val entries = open().use { checkedEntries(it, title) }
-        val places = Places(profiles, xuid, title)
+        val places = GameData(profiles, xuid, title)
         backUp(profiles, xuid, gamertag, title, appVersion)
         // The packages the zip brings replace whole ones: a file the new save lacks must not stay
         for (target in entries.map { packageDirectory(places, it) }.distinct()) target?.deleteRecursively()
@@ -155,7 +148,7 @@ object SaveTransfer {
     }
 
     /** Where a checked entry goes in the profile directory */
-    private fun targetFile(places: Places, name: String): File? {
+    private fun targetFile(places: GameData, name: String): File? {
         val parts = name.split('/')
         return when {
             name.endsWith("/$SETTINGS/${places.settings.name}") && name.startsWith(PROFILE_PREFIX) -> places.settings
@@ -166,7 +159,7 @@ object SaveTransfer {
     }
 
     /** The save package directory a content entry belongs to (`<type>/<name>`); null for settings */
-    private fun packageDirectory(places: Places, name: String): File? {
+    private fun packageDirectory(places: GameData, name: String): File? {
         val parts = name.split('/')
         if (parts.size < 6) return null
         val root = if (name.startsWith(PROFILE_PREFIX)) places.content else places.shared

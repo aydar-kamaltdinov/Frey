@@ -534,9 +534,11 @@ fn thread_index(system: &System, id: u32) -> usize {
         .unwrap_or(0)
 }
 
+type Renderer = frey_vulkan::renderer::VulkanRenderer;
+
 /// Everything a loaded title needs before it runs: the log of its image, the live view, the
 /// renderer (and recording), draw logging and the GPU thread, as the environment asks
-fn prepare(system: &mut System) {
+fn prepare(system: &mut System, prepared: Option<Renderer>) {
     println!(
         "image {:08X}+{:#x}, entry {:08X}, {} import thunks, {} variables",
         system.image.base,
@@ -579,7 +581,7 @@ fn prepare(system: &mut System) {
         system.kernel.graphics.vblank_ticks = 10_000_000 / hz.max(1);
     }
     if std::env::var("FREY_RENDER").is_ok_and(|value| value == "1") {
-        match frey_vulkan::renderer::VulkanRenderer::new() {
+        match prepared.map_or_else(Renderer::new, Ok) {
             Ok(renderer) => {
                 println!("renderer: vulkan on {}", renderer.device_name());
                 // FREY_RECORD=<file>,<seconds | f<frame> | file:<trigger>>[,<frames>]: record
@@ -613,6 +615,19 @@ fn prepare(system: &mut System) {
     }
 }
 
+/// Keep the usual startup order unless the Android shared RAM experiment is requested.
+fn initial_memory() -> (frey_system::memory::GuestMemory, Option<Renderer>) {
+    use frey_system::memory::GuestMemory;
+    if frey_vulkan::dma_buf::requested() && std::env::var("FREY_RENDER").as_deref() == Ok("1") {
+        if let Ok(mut renderer) = Renderer::new() {
+            let (memory, backing) = renderer.guest_memory();
+            eprintln!("guest RAM: {backing}");
+            return (memory, Some(renderer));
+        }
+    }
+    (GuestMemory::new(), None)
+}
+
 fn run(arguments: &[String]) -> Result<()> {
     let path = arguments
         .first()
@@ -625,9 +640,10 @@ fn run(arguments: &[String]) -> Result<()> {
     // The freeze journal's clock starts with the title
     frey_gpu::freeze_journal::seconds();
     frey_gpu::freeze_journal::start_host_probe();
-    let mut system =
-        System::load(&xex, disc).map_err(|error| Error::malformed(format!("load: {error:?}")))?;
-    prepare(&mut system);
+    let (memory, renderer) = initial_memory();
+    let mut system = System::load_into(&xex, disc, memory)
+        .map_err(|error| Error::malformed(format!("load: {error:?}")))?;
+    prepare(&mut system, renderer);
     let started = Instant::now();
     let mut stop = run_limited(&mut system, steps);
     // A title that starts another executable in its place (XamLoaderLaunchTitle) goes on
@@ -651,9 +667,10 @@ fn run(arguments: &[String]) -> Result<()> {
         );
         print_outgoing_title(&system);
         drop(system);
-        system = System::load_launch(launch)
+        let (memory, renderer) = initial_memory();
+        system = System::load_launch(launch, memory)
             .map_err(|error| Error::malformed(format!("load: {error:?}")))?;
-        prepare(&mut system);
+        prepare(&mut system, renderer);
         stop = run_limited(&mut system, steps);
     }
     let elapsed = started.elapsed();
@@ -955,6 +972,7 @@ fn run(arguments: &[String]) -> Result<()> {
             println!("  {line}");
         }
     }
+    println!("  {}", processor.completion_report());
     let wait_at = processor.waiting_on.as_ref().and(processor.waiting_at);
     for (opcode, count) in statistics
         .type3

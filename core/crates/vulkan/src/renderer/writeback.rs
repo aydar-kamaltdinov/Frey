@@ -1,9 +1,10 @@
 // Copyright (C) 2026 Aydar Kamaltdinov
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! On-demand and adaptive readback of GPU resolve outputs into guest RAM.
+//! Readback of GPU resolve outputs into guest RAM when somebody reads them.
 
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use ash::vk;
 use frey_gpu::bus::GpuBus;
@@ -13,7 +14,47 @@ use crate::context::{layers, texel_bytes, Buffer};
 use crate::resolve_memory::Ranges;
 use crate::xenos_formats::{pack_written_back_texel, RESOLVE_SWAP_RED_BLUE};
 
-/// Colour resolve parameters needed to materialize a `Resolved` output back into guest RAM.
+/// Resolve outputs the title's own threads read (end of run report)
+#[derive(Default)]
+pub(super) struct CpuReads {
+    /// Pages threads wait for, and since when
+    waiting: Vec<(u32, Instant)>,
+    reads: u64,
+    waited: Duration,
+    longest: Duration,
+}
+
+impl CpuReads {
+    pub(super) fn asked(&mut self, page: u32) {
+        if !self.waiting.iter().any(|&(waiting, _)| waiting == page) {
+            self.waiting.push((page, Instant::now()));
+        }
+    }
+
+    pub(super) fn answered(&mut self, bus: &dyn GpuBus) {
+        self.waiting.retain(|&(page, since)| {
+            if bus.has_gpu_read(page, PAGE_SIZE) {
+                return true;
+            }
+            let waited = since.elapsed();
+            self.reads += 1;
+            self.waited += waited;
+            self.longest = self.longest.max(waited);
+            false
+        });
+    }
+
+    pub(super) fn report(&self) -> String {
+        let average = self.waited.as_secs_f64() * 1e3 / self.reads.max(1) as f64;
+        format!(
+            "\n  resolve pages the title read: {}, each waited for {average:.2} ms on average, {:.1} ms at most",
+            self.reads,
+            self.longest.as_secs_f64() * 1e3
+        )
+    }
+}
+
+/// Resolve parameters needed to materialize a `Resolved` output back into guest RAM.
 #[derive(Clone, Copy)]
 pub(super) struct ResolveWriteback {
     pub(super) width: u32,
@@ -29,9 +70,10 @@ pub(super) enum ReadbackSource {
     Parked((u32, vk::Format, u32, u32)),
 }
 
-/// A resolve output being copied from GPU image to host staging buffer for guest RAM write-back.
+/// A requested copy owns its guest ranges until the submission retires.
 pub(super) struct Writeback {
-    pub(super) buffer: Buffer,
+    /// Absent when the compute pass writes directly to guest RAM.
+    pub(super) staging: Option<Buffer>,
     pub(super) address: u32,
     pub(super) width: u32,
     pub(super) height: u32,
@@ -101,10 +143,10 @@ impl Writeback {
     }
 }
 
-const PAGE_SIZE: u32 = 4096;
+pub(super) const PAGE_SIZE: u32 = 4096;
 const PAGE_MASK: u32 = PAGE_SIZE - 1;
 
-fn page_span(start: u32, length: u32) -> (u32, u32) {
+pub(super) fn page_span(start: u32, length: u32) -> (u32, u32) {
     let page_start = start & !PAGE_MASK;
     let page_end =
         (start.saturating_add(length).saturating_sub(1) & !PAGE_MASK).saturating_add(PAGE_SIZE);
@@ -191,7 +233,7 @@ impl VulkanRenderer {
     /// then process new packets, and `results_pending` keeps it checking the rest.
     pub(super) fn wait_pending_writebacks(&mut self) {
         // Publish the oldest requested result first. Blocking on the last
-        // speculative copy would keep unrelated CPU pages protected.
+        // copy would keep unrelated CPU pages protected.
         match self
             .in_flight
             .iter()
@@ -217,12 +259,7 @@ impl VulkanRenderer {
         let outputs = self
             .unmaterialized_outputs()
             .flat_map(|(_, _, r)| r.pending_readback.iter());
-        let writebacks = self
-            .writebacks_recorded
-            .iter()
-            .chain(&self.writebacks_ready)
-            .chain(self.in_flight.iter().flat_map(|f| &f.writebacks))
-            .flat_map(|w| w.ranges.iter());
+        let writebacks = self.outstanding_writebacks().flat_map(|w| w.ranges.iter());
 
         let mut clear = Ranges::default();
         clear.add((start, end));
@@ -240,7 +277,20 @@ impl VulkanRenderer {
         }
     }
 
-    /// Copies a resolve output into a host staging buffer for later RAM write-back.
+    fn outstanding_writebacks(&self) -> impl Iterator<Item = &Writeback> {
+        self.writebacks_recorded
+            .iter()
+            .chain(&self.writebacks_ready)
+            .chain(self.in_flight.iter().flat_map(|f| &f.writebacks))
+    }
+
+    // A staged copy commits on the CPU after the fence. A later direct store
+    // must not overtake that commit, even in the same submission.
+    pub(super) fn staged_overlap(&self, start: u32, end: u32) -> bool {
+        self.outstanding_writebacks()
+            .any(|w| w.staging.is_some() && w.ranges.intersects((start, end)))
+    }
+
     pub(super) fn record_writeback_source(
         &mut self,
         source: ReadbackSource,
@@ -255,18 +305,69 @@ impl VulkanRenderer {
             };
             texel_bytes(resolved.image.format)
         };
-        // May be invoked mid-frame from a CPU read-trap while a render pass is open.
+        let direct = match source {
+            ReadbackSource::Live(_) => self.store_resolve(address, wb).unwrap_or_else(|error| {
+                self.log
+                    .push(format!("direct resolve unavailable: {error}"));
+                false
+            }),
+            ReadbackSource::Parked(_) => false,
+        };
+        let staging = if direct {
+            None
+        } else {
+            Some(self.stage_resolve(source, address, width, height, texel_bytes)?)
+        };
+        let resolved = match source {
+            ReadbackSource::Live(addr) => self.resolved.get_mut(&addr).expect("resolved"),
+            ReadbackSource::Parked(key) => self.parked.get_mut(&key).expect("parked"),
+        };
+        self.writebacks_recorded.push(Writeback {
+            staging,
+            address,
+            width,
+            height,
+            ranges: std::mem::take(&mut resolved.pending_readback),
+            endian: info & 3,
+            tiled: info & (1 << 3) == 0,
+            texel_bytes,
+            guest_bytes,
+            swap: info & RESOLVE_SWAP_RED_BLUE != 0,
+            format: (info >> 7) & 0x3F,
+        });
+        Ok(())
+    }
+
+    fn stage_resolve(
+        &mut self,
+        source: ReadbackSource,
+        address: u32,
+        width: u32,
+        height: u32,
+        texel_bytes: u32,
+    ) -> Result<Buffer, String> {
         self.end_pass(PassEnd::Resolve);
         let buffer = self.pooled_buffer((width * height * texel_bytes) as u64)?;
         let resolved = match source {
             ReadbackSource::Live(addr) => self.resolved.get_mut(&addr).expect("resolved"),
             ReadbackSource::Parked(key) => self.parked.get_mut(&key).expect("parked"),
         };
-        let (image, aspect, target) = (resolved.image.image, resolved.image.aspect, buffer.buffer);
+        // The numeric depth image is for sampling. Guest RAM holds the original
+        // packed 24:8 word. A later colour resolve can reuse the same address.
+        let replaced = match source {
+            ReadbackSource::Live(_) => None,
+            ReadbackSource::Parked(key) => self.parked_depth.get_mut(&key),
+        };
+        let pixels = replaced
+            .into_iter()
+            .chain(self.packed_depth.get_mut(&address))
+            .find(|packed| packed.version == resolved.version)
+            .unwrap_or(resolved);
+        let (image, aspect, target) = (pixels.image.image, pixels.image.aspect, buffer.buffer);
         self.rec.barrier(
             image,
             aspect,
-            resolved.layout,
+            pixels.layout,
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
         );
         self.resolved_states += 1;
@@ -293,24 +394,9 @@ impl VulkanRenderer {
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         );
-        resolved.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        pixels.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
 
-        // A later resolve may reuse this image before the fence retires.
-        // Transfer ownership of only the bands covered by this copy.
-        self.writebacks_recorded.push(Writeback {
-            buffer,
-            address,
-            width,
-            height,
-            ranges: std::mem::take(&mut resolved.pending_readback),
-            endian: info & 3,
-            tiled: info & (1 << 3) == 0,
-            texel_bytes,
-            guest_bytes,
-            swap: info & RESOLVE_SWAP_RED_BLUE != 0,
-            format: (info >> 7) & 0x3F,
-        });
-        Ok(())
+        Ok(buffer)
     }
 
     /// Retires and commits any recorded or in-flight resolve write-backs overlapping the guest
@@ -345,8 +431,7 @@ impl VulkanRenderer {
     }
 
     /// Materializes every GPU-resident resolve output overlapping `[start, start + length)` into
-    /// guest RAM and lifts `PAGE_GPU_READ`. When `learn_cpu_target` is true (CPU read/write trap),
-    /// the next whole resolve to each live output can start its readback ahead of the CPU.
+    /// guest RAM and lifts `PAGE_GPU_READ`.
     /// When `wait` is false, newly recorded copies are flushed asynchronously without stalling the
     /// GPU thread on in-flight fences; completion polling lifts `PAGE_GPU_READ` once retired.
     pub(super) fn materialize_gpu_range(
@@ -354,7 +439,6 @@ impl VulkanRenderer {
         bus: &mut dyn GpuBus,
         start: u32,
         length: u32,
-        learn_cpu_target: bool,
         wait: bool,
     ) {
         if length == 0 || self.rec.failed() {
@@ -385,9 +469,6 @@ impl VulkanRenderer {
         sources.sort_by_key(|&(version, _, _, _)| version);
 
         for (_, base, source, wb) in sources {
-            if learn_cpu_target && matches!(source, ReadbackSource::Live(_)) {
-                self.cpu_read_targets.insert(base);
-            }
             if let Err(error) = self.record_writeback_source(source, base, wb) {
                 self.log.push(format!("resolve readback record: {error}"));
             }
@@ -451,6 +532,11 @@ impl VulkanRenderer {
         } else {
             bus.write_bytes(start, data);
         }
+        self.keep_clean(bus, clean);
+    }
+
+    /// Outputs up to date before a store of our own still are after it
+    pub(super) fn keep_clean(&mut self, bus: &mut dyn GpuBus, clean: Vec<u32>) {
         for addr in clean {
             if let Some((bytes, version)) = self.resolve_memory.get_mut(&addr) {
                 *version = bus.range_version(addr, *bytes);
@@ -466,9 +552,20 @@ impl VulkanRenderer {
             return;
         }
         let mut written_ranges = Vec::with_capacity(ready.len());
-        for writeback in ready {
-            let Some(mapped) = writeback.buffer.mapped else {
-                self.context.destroy_buffer(&writeback.buffer);
+        for mut writeback in ready {
+            let Some(buffer) = writeback.staging.take() else {
+                for (start, end) in writeback.ranges.iter() {
+                    let bytes = end - start;
+                    let clean = clean_overlapping_resolves(&self.resolve_memory, bus, start, bytes);
+                    let textures = self.cached_texture_ranges.intersects((start, end));
+                    bus.gpu_store_done(start, bytes, textures);
+                    self.keep_clean(bus, clean);
+                    written_ranges.push((start, bytes));
+                }
+                continue;
+            };
+            let Some(mapped) = buffer.mapped else {
+                self.context.destroy_buffer(&buffer);
                 continue;
             };
             let (width, height) = (writeback.width, writeback.height);
@@ -488,12 +585,13 @@ impl VulkanRenderer {
                 written_ranges.push((start, limit - start));
             }
             self.source_scratch = memory;
-            self.garbage.buffers.push(writeback.buffer);
+            self.garbage.buffers.push(buffer);
         }
         // Order written-back texels before lifting `PAGE_GPU_READ` on weakly ordered hosts.
         std::sync::atomic::fence(Ordering::Release);
         for (address, bytes) in written_ranges {
             self.unprotect_if_clear(bus, address, bytes);
         }
+        self.cpu_reads.answered(bus);
     }
 }

@@ -147,37 +147,33 @@ impl PaddingStats {
 pub(super) struct VertexRanges {
     pub(super) fields: crate::vertex_index_reach::FieldRanges,
     pub(super) padding: PaddingStats,
-    bounds: Vec<(crate::vertex_index_reach::FetchedField, (f32, f32))>,
 }
 
 impl VertexRanges {
-    fn read_fields(&mut self, bus: &mut dyn GpuBus, shader: &Shader, (low, high): (u32, u32)) {
-        self.bounds.clear();
+    fn read_fields(&mut self, bus: &mut dyn GpuBus, shader: &Shader, indices: (u32, u32)) {
+        self.fields.begin_draw();
         let plan = &shader.vertex_plan;
         let slots = &plan.slots[..plan.count];
-        let fields = shader
+        let groups = shader
             .interface()
             .vertex_computed
             .iter()
             .take(plan.count)
             .flatten()
-            .flat_map(|fetch| &fetch.fields);
-        for &field in fields {
-            let Some(&constant) = slots.get(field.slot) else {
+            .flat_map(|fetch| fetch.fields.chunk_by(|a, b| a.slot == b.slot));
+        for fields in groups {
+            let Some(&constant) = slots.get(fields[0].slot) else {
                 continue;
             };
             let binding = VertexBinding::read(bus.registers(), constant);
-            if let Some(range) = self.fields.range(
+            self.fields.read_slot(
                 bus,
                 binding.address(),
                 binding.endian(),
                 binding.words(),
-                field,
-                low,
-                high,
-            ) {
-                self.bounds.push((field, range));
-            }
+                indices,
+                fields,
+            );
         }
     }
 
@@ -192,12 +188,6 @@ impl VertexRanges {
     ) -> Reach {
         self.read_fields(bus, shader, indices);
         let plan = &shader.vertex_plan;
-        let fetched = |asked: &crate::vertex_index_reach::FetchedField| {
-            self.bounds
-                .iter()
-                .find(|(field, _)| field == asked)
-                .map(|&(_, range)| range)
-        };
         let registers = bus.registers();
         let constant = |vector: u32, component: u32| {
             f32::from_bits(registers.get(reg::FLOAT_CONSTANTS + vector * 4 + component))
@@ -212,7 +202,7 @@ impl VertexRanges {
                 Some(indices),
                 false,
                 &constant,
-                &fetched,
+                &|field| self.fields.get(field),
             );
             let (_, needed) = *reach;
             if !plan.field_indexed[slot] || needed == shader::WHOLE_BUFFER {
@@ -288,6 +278,74 @@ fn check_vertex_size(count: u32) -> Result<(), String> {
 }
 
 impl VulkanRenderer {
+    /// Notes (in the report) a draw whose first vertices' float positions are not finite or
+    /// beyond 1e6 in magnitude
+    fn check_positions(
+        &mut self,
+        bus: &mut dyn GpuBus,
+        draw: &Draw,
+        positions: PositionStream,
+    ) -> Result<(), String> {
+        let PositionStream {
+            constant,
+            stride,
+            offset,
+            format,
+            vertices,
+        } = positions;
+        const CHECKED_VERTICES: u32 = 64;
+        const FAR: f32 = 1.0e6;
+        let components = match format {
+            shader::format::K_32_FLOAT => 1,
+            shader::format::K_32_32_FLOAT => 2,
+            shader::format::K_32_32_32_FLOAT => 3,
+            shader::format::K_32_32_32_32_FLOAT => 4,
+            _ => return Ok(()),
+        };
+        let count = vertices.min(CHECKED_VERTICES);
+        let stride = stride.max(offset + components);
+        let words = Self::vertex_words(bus, constant, count * stride, false)?;
+        for vertex in 0..count {
+            let at = (vertex * stride + offset) as usize;
+            let Some(values) = words.get(at..at + components as usize) else {
+                break;
+            };
+            let floats = values.iter().copied().map(f32::from_bits);
+            if floats.clone().any(|v| !v.is_finite() || v.abs() > FAR) {
+                let floats: Vec<_> = floats.collect();
+                let note = format!(
+                    "suspicious vertex positions: vs {:08x} format {format} stride {stride} vertex {vertex} {floats:?}",
+                    draw.vertex_hash >> 32
+                );
+                self.ignored_note(&note);
+                // Debugging (env FREY_LOG_SUSPICIOUS_VERTICES=1): where the buffer is and the
+                // words of the vertices around the first bad one (stderr)
+                if env_once!("FREY_LOG_SUSPICIOUS_VERTICES").is_some() {
+                    let base = reg::FETCH_CONSTANTS + 2 * constant;
+                    let (first, second) =
+                        (bus.registers().get(base), bus.registers().get(base + 1));
+                    eprintln!(
+                        "{note}: buffer {:08X}, {} words, fetch words {first:08X} {second:08X}",
+                        first & !3,
+                        (second >> 2) & 0xFF_FFFF
+                    );
+                    for near in vertex.saturating_sub(2)..(vertex + 3).min(count) {
+                        let at = (near * stride) as usize;
+                        let row: Vec<String> = words
+                            .get(at..at + stride as usize)
+                            .unwrap_or(&[])
+                            .iter()
+                            .map(|w| format!("{w:08X}"))
+                            .collect();
+                        eprintln!("  vertex {near}: {}", row.join(" "));
+                    }
+                }
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Return the slot base in the vertex cache or the submission's upload buffer.
     /// Transient copies may omit the first `unread` words and adjust the base.
     pub(super) fn upload_vertex_words(
@@ -572,17 +630,18 @@ impl VulkanRenderer {
         &mut self,
         bus: &mut dyn GpuBus,
         draw: &Draw,
-        inputs: VertexUploadInputs<'a>,
+        setup: &DrawSetup<'a>,
+        raster: &DrawRasterPlan,
     ) -> Result<PreparedVertices<'a>, String> {
-        let VertexUploadInputs {
-            indices,
-            cached_indices,
-            shaders,
-            maximum_index,
-            lowest_index,
-            rectangles,
-            scissor,
-        } = inputs;
+        let shaders = &setup.shaders;
+        let indices = setup.indices;
+        let PreparedList {
+            maximum: maximum_index,
+            lowest: lowest_index,
+            range: cached_indices,
+            ..
+        } = setup.list;
+        let DrawRasterPlan { rectangles, scissor, .. } = *raster;
         let vertex = shaders.vertex.key;
         let shader = self.shaders[&vertex].as_ref().expect("ok");
         let translated = shader.interface();
@@ -592,7 +651,7 @@ impl VulkanRenderer {
         let position_signed = translated.position_signed;
         let position_index_computed = translated.position_index_computed;
         let vertices = vertex_upload_count(maximum_index);
-        let patch_draw = shaders.vertex.tessellated || draw.primitive() == primitive::QUAD_PATCH;
+        let patch_draw = shaders.vertex.tessellated || primitive::is_patch(draw.primitive());
         let index_range = maximum_index.map(|highest| (lowest_index.min(highest), highest));
         let slot_reach = match index_range {
             Some(indices) if plan.computed && !patch_draw => self.vertex_ranges.computed_reach(
@@ -654,8 +713,10 @@ impl VulkanRenderer {
                     words: &data,
                 },
             );
-            if rectangles {
-                indices = std::borrow::Cow::Owned(Self::expand_rectangles(
+            if self.control.patch & shader::PATCH_RECTANGLE != 0 {
+                indices = std::borrow::Cow::Owned(shader::rectangle_corners(&indices)?);
+            } else if rectangles {
+                indices = std::borrow::Cow::Owned(crate::geometry::expand_rectangles(
                     &indices,
                     &mut data,
                     strides,

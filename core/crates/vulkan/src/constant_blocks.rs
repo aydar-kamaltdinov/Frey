@@ -17,11 +17,16 @@
 
 use crate::shader;
 
-const VECTOR_WORDS: usize = 4;
+pub(crate) const VECTOR_WORDS: usize = 4;
+/// The bool constants' vector and the loop counts' one
+const CONTROL_VECTORS: usize = 2;
 const STAGE_WORDS: usize = shader::STAGE_CONSTANTS as usize * VECTOR_WORDS;
 const TEXTURES: usize = shader::TEXTURE_CONSTANTS as usize;
 /// Words of a mask of a stage's constant vectors (`Translated::constants_used`)
 const MASK_WORDS: usize = 4;
+
+/// A stage's bool constants, a bit each, then its loop counts, a byte each
+pub(crate) type ControlWords = [[u32; VECTOR_WORDS]; CONTROL_VECTORS];
 
 /// What a draw asks of its stage's block
 pub(crate) struct Asked<'a> {
@@ -35,9 +40,16 @@ pub(crate) struct Asked<'a> {
     /// The vectors and the texture gains the draw's shader reads
     pub vectors: &'a [u64; MASK_WORDS],
     pub textures: u32,
+    /// The stage's control constants, and the bits the draw's shader reads
+    pub flags: ControlWords,
+    pub flags_read: ControlWords,
 }
 
 impl Asked<'_> {
+    pub(crate) fn reads_flags(&self) -> bool {
+        self.flags_read != ControlWords::default()
+    }
+
     /// Check and upload gains for exactly the same active texture constants.
     pub(crate) fn texture_slots(&self) -> impl Iterator<Item = usize> {
         let mut mask = self.textures;
@@ -72,6 +84,8 @@ pub(crate) struct StageBlock {
     /// The texture gains the block holds, and their values (the current ones of the
     /// textures the last asking draw reads)
     textures_held: u32,
+    /// The stage's control constants in the block, all of them or none
+    flags_held: Option<ControlWords>,
     pub texture_gains: [[u32; VECTOR_WORDS]; TEXTURES],
 }
 
@@ -83,6 +97,7 @@ impl StageBlock {
             held: [0; MASK_WORDS],
             data: [0; STAGE_WORDS],
             textures_held: 0,
+            flags_held: None,
             texture_gains: [[0; VECTOR_WORDS]; TEXTURES],
         }
     }
@@ -94,6 +109,9 @@ impl StageBlock {
         gain: impl Fn(usize) -> [u32; VECTOR_WORDS],
     ) -> BlockUse {
         let mut answer = self.check_vectors(asked);
+        if !self.holds_flags(asked) {
+            answer = BlockUse::Upload;
+        }
         for texture in asked.texture_slots() {
             let current = gain(texture);
             if (self.textures_held >> texture) & 1 == 0 || self.texture_gains[texture] != current {
@@ -107,6 +125,19 @@ impl StageBlock {
             self.invalidate();
         }
         answer
+    }
+
+    fn holds_flags(&self, asked: &Asked) -> bool {
+        if !asked.reads_flags() {
+            return true;
+        }
+        let read = asked.flags_read.as_flattened();
+        self.flags_held.is_some_and(|held| {
+            let pairs = held.as_flattened().iter().zip(asked.flags.as_flattened());
+            pairs
+                .zip(read)
+                .all(|((held, now), read)| (held ^ now) & read == 0)
+        })
     }
 
     /// Stop at the first required vector that forces an upload. Changes to
@@ -146,6 +177,7 @@ impl StageBlock {
         self.submission = asked.submission;
         self.held = *asked.vectors;
         self.textures_held = asked.textures;
+        self.flags_held = asked.reads_flags().then_some(asked.flags);
     }
 
     /// Drops all held state in place without reallocating `data` when an out-of-band header
@@ -154,6 +186,7 @@ impl StageBlock {
         self.submission = u64::MAX;
         self.held = [0; MASK_WORDS];
         self.textures_held = 0;
+        self.flags_held = None;
     }
 }
 
@@ -178,6 +211,8 @@ mod tests {
             constants,
             vectors,
             textures: 0,
+            flags: ControlWords::default(),
+            flags_read: ControlWords::default(),
         }
     }
 
@@ -308,5 +343,33 @@ mod tests {
             block.check(&empty, no_gain) == BlockUse::Upload,
             "header invalidation must force a new block even when no float vectors are read"
         );
+    }
+
+    #[test]
+    fn a_block_serves_only_draws_whose_flags_it_holds() {
+        let none = [0; MASK_WORDS];
+        let gain = |_| [0; VECTOR_WORDS];
+        let draw = |flags: u32, read: u32| Asked {
+            flags: [[flags, 0, 0, 0], [0; 4]],
+            flags_read: [[read, 0, 0, 0], [0; 4]],
+            ..asked(1, &none, &[0; 8], &none)
+        };
+        let mut block = StageBlock::new();
+        // Written for a shader without flags: the vector was never filled in
+        block.wrote(&draw(0, 0), 0);
+        assert_eq!(block.check(&draw(0, 1), gain), BlockUse::Upload);
+        block.wrote(&draw(1, 1), 0);
+        assert_eq!(block.check(&draw(3, 1), gain), BlockUse::Reuse);
+        assert_eq!(block.check(&draw(3, 2), gain), BlockUse::Upload);
+
+        // Loop counts lie in the second vector and are compared by the byte
+        let looped = |count: u32| Asked {
+            flags: [[0; 4], [0, 0, 0, count << 24 | 9]],
+            flags_read: [[0; 4], [0, 0, 0, 0xFF00_0000]],
+            ..asked(1, &none, &[0; 8], &none)
+        };
+        block.wrote(&looped(14), 0);
+        assert_eq!(block.check(&looped(14), gain), BlockUse::Reuse);
+        assert_eq!(block.check(&looped(8), gain), BlockUse::Upload);
     }
 }

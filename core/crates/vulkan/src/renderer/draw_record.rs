@@ -7,8 +7,32 @@
 use super::*;
 
 impl VulkanRenderer {
-    /// Ends the open pass and begins this draw's, with the clears that belong inside it.
-    /// A draw that already matches the open pass leaves it as it is.
+    #[cold]
+    fn log_tall_pass(&self, bus: &mut dyn GpuBus, pass: &DrawPass, viewport: vk::Viewport) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static LOGGED: AtomicU32 = AtomicU32::new(0);
+        let Some(limit) = env_once!("FREY_TALL_PASS_LOG").and_then(|v| v.parse::<u32>().ok())
+        else {
+            return;
+        };
+        if LOGGED.fetch_add(1, Ordering::Relaxed) >= limit {
+            return;
+        }
+        let r = bus.registers();
+        eprintln!(
+            "tall pass: frame {} draw {} area {}x{} bottom {} targets {:?} depth base {} | window scissor TL {:08X} BR {:08X} offset {:08X} | screen scissor TL {:08X} BR {:08X} | viewport y {} h {} | VTE {:08X} clip {:08X} surface {:08X}",
+            self.frames, self.draws, pass.area_width, pass.area_height, pass.bottom,
+            pass.bound.iter().flatten().map(|t| (t.base, t.pitch, t.format)).collect::<Vec<_>>(),
+            pass.pass_key.1,
+            r.get(reg::PA_SC_WINDOW_SCISSOR_TL), r.get(reg::PA_SC_WINDOW_SCISSOR_BR),
+            r.get(reg::PA_SC_WINDOW_OFFSET),
+            r.get(reg::PA_SC_SCREEN_SCISSOR_TL), r.get(reg::PA_SC_SCREEN_SCISSOR_BR),
+            viewport.y, viewport.height,
+            r.get(reg::PA_CL_VTE_CNTL), r.get(reg::PA_CL_CLIP_CNTL), r.get(reg::RB_SURFACE_INFO),
+        );
+    }
+
+    /// Preparation has already ended any incompatible pass and closed its query.
     fn open_draw_pass(
         &mut self,
         bus: &mut dyn GpuBus,
@@ -16,9 +40,17 @@ impl VulkanRenderer {
         viewport: vk::Viewport,
         tessellated: bool,
     ) {
+        if self.pass.is_some() {
+            debug_assert!(self.open_pass_is(pass.pass_key, pass.depth_key, pass.gamma));
+            return;
+        }
+        if pass.area_height > TALL_PASS_ROWS {
+            self.log_tall_pass(bus, pass, viewport);
+        }
         let DrawPass {
             pass_key,
             depth_key,
+            gamma,
             area_width,
             area_height,
             bottom,
@@ -26,158 +58,104 @@ impl VulkanRenderer {
             depth_view,
             color_views,
             attachment_count,
-            push: _,
+            ..
         } = *pass;
-        if !self.open_pass_is(pass_key, depth_key) {
-            if self.pass.take().is_some() {
-                self.passes_ended[PassEnd::OtherTargets as usize] += 1;
-                // SAFETY: the pass begun before on this command buffer
-                self.rec.preserve_graphics(|device, command| unsafe {
-                    device.cmd_end_rendering(command)
-                });
-                self.mark(|| format!("{} after OtherTargets", crate::pass_timing::BETWEEN_PASSES));
-            }
-            // Debugging (env FREY_TALL_PASS_LOG=<count>): the first passes taller than 1440 rows
-            // with what bounded them (scissors, viewport), to see why a pass covers the whole
-            // 2048-row target
-            if area_height > TALL_PASS_ROWS {
-                if let Some(limit) =
-                    env_once!("FREY_TALL_PASS_LOG").and_then(|v| v.parse::<u32>().ok())
-                {
-                    static LOGGED: std::sync::atomic::AtomicU32 =
-                        std::sync::atomic::AtomicU32::new(0);
-                    if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < limit {
-                        let r = bus.registers();
-                        eprintln!(
-                            "tall pass: frame {} draw {} area {}x{} bottom {} targets {:?} depth base {} | window scissor TL {:08X} BR {:08X} offset {:08X} | screen scissor TL {:08X} BR {:08X} | viewport y {} h {} | VTE {:08X} clip {:08X} surface {:08X}",
-                            self.frames, self.draws, area_width, area_height, bottom,
-                            bound.iter().flatten().map(|t| (t.base, t.pitch, t.format)).collect::<Vec<_>>(),
-                            pass_key.1,
-                            r.get(reg::PA_SC_WINDOW_SCISSOR_TL), r.get(reg::PA_SC_WINDOW_SCISSOR_BR),
-                            r.get(reg::PA_SC_WINDOW_OFFSET),
-                            r.get(reg::PA_SC_SCREEN_SCISSOR_TL), r.get(reg::PA_SC_SCREEN_SCISSOR_BR),
-                            viewport.y, viewport.height,
-                            r.get(reg::PA_CL_VTE_CNTL), r.get(reg::PA_CL_CLIP_CNTL), r.get(reg::RB_SURFACE_INFO),
-                        );
-                    }
-                }
-            }
-            // Within every attachment: a second target of half the pitch (Fable II, 640
-            // beside 1280) made the area larger than it
-            let area = vk::Rect2D {
-                offset: vk::Offset2D::default(),
-                extent: vk::Extent2D {
-                    width: area_width,
-                    height: area_height,
+        // Within every attachment: a second target of half the pitch (Fable II, 640
+        // beside 1280) made the area larger than it
+        let area = vk::Rect2D {
+            offset: vk::Offset2D::default(),
+            extent: vk::Extent2D {
+                width: area_width,
+                height: area_height,
+            },
+        };
+        let mut dependencies = [None; MAX_TARGETS + 1];
+        let mut clears = Vec::new();
+        let mut color_clears = [None; MAX_TARGETS];
+        for (slot, target) in bound.iter().flatten().enumerate() {
+            color_clears[slot] = attachment_clear::take_load_clear(
+                &mut self.pending_clears,
+                area,
+                &mut clears,
+                |c| {
+                    (c.key == *target)
+                        .then(|| (c.rect, c.attachment(slot as u32, gamma.contains(slot))))
                 },
-            };
-            // Clears waiting for this pass go inside it (their rectangles within its area,
-            // checked above)
-            let mut clears = Vec::new();
-            let mut color_clears = [None; MAX_TARGETS];
-            let mut depth_clear = None;
-            for (attachment, target) in bound.iter().flatten().enumerate() {
-                self.pending_clears.retain(|clear| {
-                    let mine = clear.key == *target && clear.inside((area_width, area_height));
-                    if mine {
-                        if clear.covers(area) {
-                            clears.retain(|(c, _): &(vk::ClearAttachment, vk::ClearRect)| {
-                                c.aspect_mask != vk::ImageAspectFlags::COLOR
-                                    || c.color_attachment != attachment as u32
-                            });
-                            color_clears[attachment] =
-                                Some(clear.attachment(attachment as u32).clear_value);
-                        } else {
-                            clears.push((clear.attachment(attachment as u32), clear.area()));
-                        }
-                    }
-                    !mine
-                });
-            }
-            self.pending_depth_clears.retain(|clear| {
-                let mine = clear.key == depth_key && clear.inside((area_width, area_height));
-                if mine {
-                    if clear.covers(area) && clear.aspects == DEPTH_STENCIL {
-                        clears.retain(|(c, _): &(vk::ClearAttachment, vk::ClearRect)| {
-                            c.aspect_mask.intersects(vk::ImageAspectFlags::COLOR)
-                        });
-                        depth_clear = Some(clear.attachment().clear_value);
-                    } else {
-                        clears.push((clear.attachment(), clear.area()));
-                    }
-                }
-                !mine
-            });
-            // All slots with unused attachments (null views past the targets), so every
-            // pipeline fits every pass (`Eds3Caps::color_slots`)
-            let (colors, count) = (
-                color_views,
-                self.context
-                    .device
-                    .eds3
-                    .color_slots(attachment_count as u32),
             );
-            let mut dependencies = [None; MAX_TARGETS + 1];
-            for (index, target) in bound.iter().flatten().enumerate() {
-                let target = self.targets.get_mut(target).expect("bound");
-                dependencies[index] = target.rendering_access(color_clears[index].is_none());
-            }
-            if depth_view != vk::ImageView::null() {
-                dependencies[MAX_TARGETS] = self
-                    .depth_targets
-                    .get_mut(&depth_key)
-                    .expect("bound")
-                    .rendering_access(depth_clear.is_none());
-            }
-            self.mark(|| {
-                format!(
-                    "draw pass {}x{} targets {:?} depth {}",
-                    area.extent.width,
-                    area.extent.height,
-                    bound
-                        .iter()
-                        .flatten()
-                        .map(|t| (t.pitch, t.format))
-                        .collect::<Vec<_>>(),
-                    if depth_view == vk::ImageView::null() {
-                        "-".to_string()
-                    } else {
-                        format!("{}", pass_key.1)
-                    }
-                )
-            });
-            self.rec.clear_in_pass(move |device, command| {
-                attachment_sync::record(device, command, &dependencies);
-                begin_target_pass(
-                    device,
-                    command,
-                    area,
-                    &colors[..count],
-                    &color_clears[..count],
-                    depth_view,
-                    depth_clear,
-                );
-                for (attachment, rectangle) in clears {
-                    // SAFETY: inside the pass just begun, the rectangle within its area
-                    unsafe { device.cmd_clear_attachments(command, &[attachment], &[rectangle]) };
-                }
-            });
-            self.passes_reopened += (self.last_pass == Some(pass_key)) as u64;
-            self.last_pass = Some(pass_key);
-            if let Some((key, reason)) = self.last_pass_end.take() {
-                if key == pass_key {
-                    self.passes_resumed[reason as usize] += 1;
-                }
-            }
-            self.pass = Some(pass_key);
-            self.pass_depth = depth_key;
-            self.pass_tessellated = tessellated;
-            self.pass_height = area_height;
-            self.pass_target_drawn = [None; MAX_TARGETS];
-            self.pass_seed = Some((bus.registers().get(reg::PA_SC_WINDOW_OFFSET), bottom));
-            *self.area_heights.entry(area_height).or_default() += 1;
-            self.passes_begun[0] += 1;
+            let image = self.targets.get_mut(target).expect("bound");
+            dependencies[slot] = image.rendering_access(color_clears[slot].is_none());
         }
+        let depth_clear = attachment_clear::take_load_clear(
+            &mut self.pending_depth_clears,
+            area,
+            &mut clears,
+            |c| (c.key == depth_key).then(|| (c.rect, c.attachment())),
+        );
+        // All slots with unused attachments (null views past the targets), so every
+        // pipeline fits every pass (`Eds3Caps::color_slots`)
+        let (colors, count) = (
+            color_views,
+            self.context
+                .device
+                .eds3
+                .color_slots(attachment_count as u32),
+        );
+        if depth_view != vk::ImageView::null() {
+            dependencies[MAX_TARGETS] = self
+                .depth_targets
+                .get_mut(&depth_key)
+                .expect("bound")
+                .rendering_access(depth_clear.is_none());
+        }
+        self.mark(|| {
+            format!(
+                "draw pass {}x{} targets {:?} depth {}",
+                area.extent.width,
+                area.extent.height,
+                bound
+                    .iter()
+                    .flatten()
+                    .map(|t| (t.pitch, t.format))
+                    .collect::<Vec<_>>(),
+                if depth_view == vk::ImageView::null() {
+                    "-".to_string()
+                } else {
+                    format!("{}", pass_key.1)
+                }
+            )
+        });
+        self.rec.clear_in_pass(move |device, command| {
+            attachment_sync::record(device, command, &dependencies);
+            begin_target_pass(
+                device,
+                command,
+                area,
+                &colors[..count],
+                &color_clears[..count],
+                depth_view,
+                depth_clear,
+            );
+            for (attachment, rectangle) in clears {
+                // SAFETY: inside the pass just begun, the rectangle within its area
+                unsafe { device.cmd_clear_attachments(command, &[attachment], &[rectangle]) };
+            }
+        });
+        self.passes_reopened += (self.last_pass == Some(pass_key)) as u64;
+        self.last_pass = Some(pass_key);
+        if let Some((key, reason)) = self.last_pass_end.take() {
+            if key == pass_key {
+                self.passes_resumed[reason as usize] += 1;
+            }
+        }
+        self.pass = Some(pass_key);
+        self.pass_depth = depth_key;
+        self.pass_gamma = gamma;
+        self.pass_tessellated = tessellated;
+        self.pass_height = area_height;
+        self.pass_target_drawn = [None; MAX_TARGETS];
+        self.pass_seed = Some((bus.registers().get(reg::PA_SC_WINDOW_OFFSET), bottom));
+        *self.area_heights.entry(area_height).or_default() += 1;
+        self.passes_begun[0] += 1;
     }
 
     /// Positions an `EVENT_WRITE_EXT` will read back. A tessellated draw covers the whole
@@ -265,53 +243,55 @@ impl VulkanRenderer {
         &mut self,
         bus: &mut dyn GpuBus,
         draw: &Draw,
+        setup: &DrawSetup<'_>,
+        plan: &DrawRasterPlan,
         record: ColorDrawRecord<'_>,
     ) -> Result<bool, String> {
-        let ColorDrawRecord {
-            pass,
-            vertices,
-            binding,
-            state,
-            tessellated,
-            sample_scale,
-            position_cull_late,
-            scale,
+        let DrawControl {
             target_key,
-        } = record;
-        let ColorDrawState {
-            pipeline,
+            scale,
+            sample_scale,
+            depth_bias_slope,
+            alpha_to_coverage,
+            ..
+        } = setup.control;
+        let tessellated = setup.shaders.vertex.tessellated;
+        let viewport = plan.projection.viewport;
+        let RasterPipeline {
             key,
             raster,
-            scissor,
-            depth_bias_slope,
             blend_state,
             eds3,
-            alpha_to_coverage,
             depth_clamp_draw,
-        } = state;
-        let RecordedVertices {
+            ..
+        } = plan.pipeline;
+        let scissor = plan.scissor;
+        let ColorDrawRecord {
+            pass,
+            pipeline,
+            vertices,
+            stencil,
+            set,
+            buffer_set,
+            vertex_constants_offset,
+            pixel_constants_offset,
+        } = record;
+        let PreparedVertices {
             indices,
             index_buffer,
             index_type,
             draw_indices,
             index_count,
             memexport_region,
+            ..
         } = vertices;
-        let DrawBinding {
-            viewport,
-            stencil,
-            set,
-            buffer_set,
-            vertex_constants_offset,
-            pixel_constants_offset,
-        } = binding;
         // Recorded on the recording thread, with resources that live until the submission ends
         self.open_draw_pass(bus, &pass, viewport, tessellated);
         self.note_drawn_rows(bus, pass.bottom, &pass.bound);
         if self.counting_samples || self.visibility.measuring() {
             self.begin_sample_query(sample_scale);
         }
-        if let Some(blocked) = position_cull_late {
+        if let Some(blocked) = plan.position_cull_late {
             self.position_culled[1][0] += 1;
             self.position_culled[1][1] += u64::from(draw.count());
             blocked.count(&mut self.position_early_blocked);

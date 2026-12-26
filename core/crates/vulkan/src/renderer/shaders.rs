@@ -14,7 +14,11 @@ pub(super) struct SelectedShader {
     pub(super) export_records: u32,
     pub(super) colors: u32,
     pub(super) tessellated: bool,
+    /// The vertex shader fetches from vertex buffers
+    fetches: bool,
     interpolants: u32,
+    /// Texture constants it names but does not sample in this draw (`idle_textures`)
+    pub idle_textures: u32,
 }
 
 impl Shader {
@@ -55,6 +59,7 @@ impl VulkanRenderer {
             self.frames,
         );
         let key = variant.key;
+        let idle_textures = variant.idle_textures;
         for _ in 0..variant.collisions {
             self.ignored_note("shader cache key collision (resolved by probing)");
         }
@@ -66,7 +71,9 @@ impl VulkanRenderer {
                     export_records: interface.memexport_records,
                     colors: interface.colors,
                     tessellated: interface.tessellated,
+                    fetches: !interface.vertex_slots.is_empty(),
                     interpolants: interface.interpolants,
+                    idle_textures,
                 })
             }
             Err(reason) => Err(format!("{stage:?} shader: {reason}")),
@@ -369,6 +376,14 @@ impl VulkanRenderer {
         // Patch evaluation has no vertex index for a memory export. Use the CPU grid.
         if vertex.tessellated && vertex.export_records != 0 {
             self.control.patch &= !shader::PATCH_HARDWARE;
+            vertex = select_vertex(self)?;
+        }
+        // No positions to complete the fourth corner from: the shader does it.
+        if draw.primitive() == primitive::RECTANGLE_LIST
+            && !vertex.fetches
+            && vertex.export_records == 0
+        {
+            self.control.patch |= shader::PATCH_RECTANGLE;
             vertex = select_vertex(self)?;
         }
         stages.mark(DrawStage::Exporting);

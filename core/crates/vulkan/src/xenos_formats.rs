@@ -46,6 +46,8 @@ pub(crate) const FORMAT_16_16_16_16_FLOAT: u32 = 32;
 pub(crate) const FORMAT_2_10_10_10: u32 = 7;
 pub(crate) const FORMAT_2_10_10_10_AS_16_16_16_16: u32 = 54;
 pub(crate) const FORMAT_16_16: u32 = 25;
+/// RB_COLOR_INFO 8:8:8:8 whose RGB is encoded as it is written (a2xx_colorformatx)
+pub(crate) const COLOR_8_8_8_8_GAMMA: u32 = 1;
 /// RB_COLOR_INFO EDRAM 32-bit 2:10:10:10 UNORM and 7e3 float formats (a2xx_colorformatx)
 pub(crate) const COLOR_2_10_10_10: u32 = 2;
 pub(crate) const COLOR_2_10_10_10_FLOAT: u32 = 3;
@@ -104,6 +106,8 @@ pub(crate) const FORMAT_32_32: u32 = 34;
 pub(crate) const FORMAT_32_32_32_32: u32 = 35;
 /// FMT_32_32_32_FLOAT: three floats a texel (fd2_util.c), sampled with W 1
 pub(crate) const FORMAT_32_32_32_FLOAT: u32 = 57;
+/// Bytes of a 32:32:32 float texel in memory
+pub(crate) const THREE_FLOAT_BYTES: u32 = 12;
 /// FMT_24_8 (a2xx_sq_surfaceformat): depth 24, stencil 8
 pub(crate) const FORMAT_24_8: u32 = 22;
 /// Texture format 24_8 float: 24-bit float depth (E4M20, `depth_color::clear_depth`) over 8-bit
@@ -212,23 +216,33 @@ pub(crate) fn color_format(format: u32) -> Option<vk::Format> {
 /// Whether a render target format takes 64 bits a sample in EDRAM (16:16:16:16, its float form
 /// and 32:32 float: 40 samples across a tile instead of 80)
 pub(crate) fn is_64bit_color_format(format: u32) -> bool {
-    frey_gpu::edram::format::ColorFormat::from_field(format).is_some_and(|format| {
-        format.sample_size() == frey_gpu::edram::SampleSize::Bits64
-    })
+    frey_gpu::edram::format::ColorFormat::from_field(format)
+        .is_some_and(|format| format.sample_size() == frey_gpu::edram::SampleSize::Bits64)
 }
 
 /// One image for the formats that are views of the same EDRAM data: 2:10:10:10 (2), its float
 /// form (3), and the views 10 and 12. Gears of War draws its scene as 3 and resolves the same
 /// place as 10 and 12; Fable II draws its title background as 2, the letters over it as 10 and
 /// resolves 2. Apart, the resolves read never-drawn images. Likewise 8:8:8:8 (0) and its gamma
-/// variant (1, kept as the same image format): Forza Horizon 2 draws its intro movie as 1 and
-/// resolves the place as 0.
+/// variant (1: the same bytes, encoded as they are written, `is_gamma_color_format`): Forza
+/// Horizon 2 draws its intro movie as 1 and resolves the place as 0.
 pub(crate) fn format_class(format: u32) -> u32 {
     match format {
         1 => 0,
         2 | 10 | 12 => 3,
         other => other,
     }
+}
+
+/// The render target format of a RB_COLOR_INFO value
+pub(crate) fn color_info_format(info: u32) -> u32 {
+    (info >> 16) & 0xF
+}
+
+/// Whether a render target format encodes RGB as it is written (8:8:8:8 gamma): shaders export
+/// linear colours, blending decodes and encodes again, the bytes in EDRAM are the encoded ones
+pub(crate) fn is_gamma_color_format(format: u32) -> bool {
+    format == COLOR_8_8_8_8_GAMMA
 }
 
 /// Decodes a 10-bit unsigned 7e3 float (3-bit exponent with bias 3, 7-bit mantissa; range

@@ -38,9 +38,12 @@ pub(crate) fn inspect_interface(
         return Ok(None);
     }
     SamplerMode::Instruction.with_fallback(|sampler_mode| {
+        let mut usage = ShaderUsage::new(stage, control.patch, sampler_mode);
+        usage.flags = decoded.flags(stage);
+        usage.loops = decoded.loops(stage);
         let mut inspector = Inspector {
             stage,
-            usage: ShaderUsage::new(stage, control.patch, sampler_mode),
+            usage,
             volumes,
             cubes,
             jumps: decoded.jumps != Jumps::None,
@@ -134,6 +137,7 @@ impl Inspector {
             self.jumps.then_some(self.skip_known),
             self.emitted_instructions,
             false,
+            self.usage.loops,
         )?;
         if plan.count == 0 {
             return Ok(plan.close);
@@ -172,7 +176,7 @@ impl Inspector {
         control: &ControlConstants,
         reach: Reach,
     ) -> Result<(), String> {
-        let condition = Condition::exec(clause, control);
+        let condition = Condition::exec(clause, control, self.usage.flags);
         if condition != Condition::Never {
             // Only pixel fetches with implicit LOD need lane-mask diagnostics.
             let masked = self.stage == Stage::Pixel

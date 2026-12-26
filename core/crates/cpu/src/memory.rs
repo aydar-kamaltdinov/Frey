@@ -94,13 +94,17 @@ pub trait Memory {
         None
     }
 
-    /// An opt-in, side-effect-free view of plain RAM within one guest page.
-    /// Native atomic loads return the bytes in host order. Never retain across requests.
-    fn direct_ram_words(
+    /// Access plain RAM within one page. Atomic words are in host byte order.
+    /// Keep the operation local: it may hold a page guard until it returns.
+    fn with_direct_ram_words<T>(
         &self,
         _address: u32,
         _count: usize,
-    ) -> Option<&[std::sync::atomic::AtomicU32]> {
+        _access: impl FnOnce(&[std::sync::atomic::AtomicU32]) -> T,
+    ) -> Option<T>
+    where
+        Self: Sized,
+    {
         None
     }
 

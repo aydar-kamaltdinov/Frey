@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::{ControlConstants, Stage, REGISTERS};
-use crate::shader_analysis::{control_flow, ProgramInputs};
+use crate::shader_analysis::{control_flow, ProgramInputs, RuntimeFlags, RuntimeLoops};
 use frey_gpu::shader::disasm::slots;
 use frey_gpu::shader::ucode::{Cf, CfOpcode, Slot};
 
@@ -12,6 +12,8 @@ pub(crate) struct DecodedShader {
     pub(super) slots: Vec<Slot>,
     pub(super) clauses: Vec<Cf>,
     pub(super) jumps: Jumps,
+    flags: RuntimeFlags,
+    loops: RuntimeLoops,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,15 +37,33 @@ impl DecodedShader {
                 jumps = Jumps::Forward;
             }
         }
+        let flags = RuntimeFlags::of(&slots, &clauses);
+        let loops = RuntimeLoops::of(&slots, &clauses);
         Self {
             slots,
             clauses,
             jumps,
+            flags,
+            loops,
         }
     }
 
+    /// Bool constants this shader tests while it runs
+    pub(super) fn flags(&self, stage: Stage) -> RuntimeFlags {
+        self.flags.of_stage(stage)
+    }
+
+    /// Loops whose iteration count this shader reads while it runs
+    pub(super) fn loops(&self, stage: Stage) -> RuntimeLoops {
+        self.loops.of_stage(stage)
+    }
+
     pub(crate) fn program_inputs(&self) -> ProgramInputs {
-        ProgramInputs::analyze(&self.slots, &self.clauses)
+        ProgramInputs {
+            flags: self.flags,
+            runtime_loops: self.loops,
+            ..ProgramInputs::references(&self.slots, &self.clauses)
+        }
     }
 
     pub(super) fn validate(&self, stage: Stage, control: &ControlConstants) -> Result<(), String> {

@@ -151,12 +151,14 @@ fn color_resolve_format(
     // R16_UNORM cannot represent negative values. Keep unsupported modes explicit.
     if dest_format == FORMAT_16 {
         let number = (info >> RESOLVE_NUMBER_SHIFT) & RESOLVE_NUMBER_MASK;
-        if !matches!(number, RESOLVE_NUMBER_UNSIGNED | RESOLVE_NUMBER_UNSIGNED_INTEGER) {
+        if !matches!(
+            number,
+            RESOLVE_NUMBER_UNSIGNED | RESOLVE_NUMBER_UNSIGNED_INTEGER
+        ) {
             return None;
         }
     }
-    let float10_alias =
-        dest_format == FORMAT_2_10_10_10 && resolve_bias(info) == 0 && has_float10;
+    let float10_alias = dest_format == FORMAT_2_10_10_10 && resolve_bias(info) == 0 && has_float10;
     let format = if float10_alias {
         vk::Format::R16G16B16A16_SFLOAT
     } else {
@@ -248,9 +250,6 @@ impl VulkanRenderer {
             });
         if fits || self.unpark(address, output_format, width, height) {
             return Ok(());
-        }
-        if !is_depth {
-            self.cpu_read_targets.remove(&address);
         }
         self.park(address);
         let image = if is_depth {
@@ -415,40 +414,27 @@ impl VulkanRenderer {
         }
     }
 
-    /// Protect every write, even when no readback is scheduled. A CPU trap predicts just
-    /// the next whole output at this address. A band belongs to an older output and is
-    /// never read back on its own.
-    pub(super) fn publish_color_resolve(
+    /// Keep the image resident until a consumer actually needs guest bytes.
+    pub(super) fn publish_resolve(
         &mut self,
         bus: &mut dyn GpuBus,
         address: u32,
         info: u32,
         (start, end): (u32, u32),
-        own_image: bool,
-    ) -> Result<(), String> {
+    ) {
         self.note_resolve_memory(bus, address, end);
-        let wb = {
-            let resolved = self.resolved.get_mut(&address).expect("resolved");
-            let wb = ResolveWriteback {
-                width: resolved.image.width,
-                height: resolved.image.height,
-                info,
-                guest_bytes: resolved.memory.texel_bytes,
-            };
-            resolved.writeback = Some(wb);
-            let end = end.min(address + resolved.watched_bytes);
-            if start < end {
-                resolved.pending_readback.add((start, end));
-                bus.protect_gpu_read(start, end - start);
-            }
-            wb
-        };
-        if own_image && self.cpu_read_targets.remove(&address) {
-            self.mark(|| "resolve: memory write-back".to_string());
-            self.record_writeback_source(ReadbackSource::Live(address), address, wb)?;
-            self.flush()?;
+        let resolved = self.resolved.get_mut(&address).expect("resolved");
+        resolved.writeback = Some(ResolveWriteback {
+            width: resolved.image.width,
+            height: resolved.image.height,
+            info,
+            guest_bytes: resolved.memory.texel_bytes,
+        });
+        let end = end.min(address + resolved.watched_bytes);
+        if start < end {
+            resolved.pending_readback.add((start, end));
+            bus.protect_gpu_read(start, end - start);
         }
-        Ok(())
     }
 
     /// An output this address falls inside, of the same pitch and texel size, when the resolve
@@ -574,10 +560,7 @@ impl VulkanRenderer {
             ));
         }
         if will_copy_color {
-            let has_float10 = self
-                .targets
-                .get(&target_key)
-                .is_some_and(|t| t.has_float10);
+            let has_float10 = self.targets.get(&target_key).is_some_and(|t| t.has_float10);
             let Some((output_format, float10_alias)) =
                 color_resolve_format(dest_format, info, has_float10)
             else {
@@ -756,13 +739,7 @@ impl VulkanRenderer {
                 [area.extent.width, area.extent.height],
                 info & (1 << 3) == 0,
             );
-            self.publish_color_resolve(
-                bus,
-                address,
-                info,
-                (written.base, copied_end),
-                band.is_none(),
-            )?;
+            self.publish_resolve(bus, address, info, (written.base, copied_end));
         }
         self.mark(|| "resolve: done, until the next pass".to_string());
         // Copy and clear rasterize the same rectangle. In particular a copy clipped away
@@ -945,12 +922,8 @@ mod tests {
     #[test]
     fn cube_faces_drawn_side_by_side_land_a_whole_face_apart() {
         for face in 0..6 {
-            let (address, crop) = destination_past_edge(
-                0x12FC_5000 + 0x2000 * face,
-                [64, 64],
-                [64 * face, 0],
-                4,
-            );
+            let (address, crop) =
+                destination_past_edge(0x12FC_5000 + 0x2000 * face, [64, 64], [64 * face, 0], 4);
             assert_eq!(address, 0x12FC_5000 + 0x4000 * face);
             assert_eq!(crop, [0, 0]);
         }

@@ -259,23 +259,22 @@ pub fn ke_enable_fpu_exceptions(call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(0))
 }
 
-/// MmCreateKernelStack(size, flags) → the stack's top (its highest address; the stack runs
-/// down to top - size), from system data like thread stacks; 0 for size 0. Forza Horizon 2's
-/// CreateFiber asks for one (831D5E88)
+/// MmCreateKernelStack(size, flags) returns the high end of a downward-growing stack.
 pub fn mm_create_kernel_stack(call: &mut Call) -> Result<Outcome, Failure> {
-    const PAGE: u32 = 0x1000;
-    let size = call.argument_u32(0).next_multiple_of(PAGE);
-    if size == 0 {
-        return Ok(Outcome::Return(0));
-    }
-    let limit = call.data.allocate(call.memory, size)?;
-    Ok(Outcome::Return((limit + size) as u64))
+    let size = call.argument_u32(0);
+    let top = call
+        .kernel
+        .virtual_memory
+        .create_fiber_stack(call.memory, size);
+    Ok(Outcome::Return(top.unwrap_or(0).into()))
 }
 
-/// MmDeleteKernelStack(top, limit): system data is never given back, so the stack stays
+/// MmDeleteKernelStack(top, limit). Only release stacks created by MmCreateKernelStack.
 pub fn mm_delete_kernel_stack(call: &mut Call) -> Result<Outcome, Failure> {
+    let top = call.argument_u32(0);
     call.kernel
-        .note_once("MmDeleteKernelStack: stack kept (system data is not freed)");
+        .virtual_memory
+        .delete_fiber_stack(call.memory, top);
     Ok(Outcome::Return(0))
 }
 

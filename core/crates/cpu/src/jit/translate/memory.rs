@@ -75,16 +75,13 @@ impl Emitter<'_> {
         self.emit(arm64::load_store_register(
             1, true, tmp_flag, CODE_PAGES, dst, false,
         ));
-        if !store {
-            self.emit(arm64::ubfx(
-                false,
-                tmp_flag,
-                tmp_flag,
-                crate::memory::PAGE_GPU_READ_BIT,
-                1,
-            ));
+        // Writes respect all page protections. Reads only need pending GPU data.
+        if store {
+            self.asm.compare_zero_to(tmp_flag, false, true, entry);
+        } else {
+            self.asm
+                .branch_on_bit(tmp_flag, crate::memory::PAGE_GPU_READ_BIT, true, entry);
         }
-        self.asm.compare_zero_to(tmp_flag, false, true, entry);
         self.emit(arm64::add_reg(true, dst, tmp_off, dst, PAGE_SHIFT));
     }
 
@@ -127,21 +124,25 @@ impl Emitter<'_> {
     }
 
     fn access_ordering(&mut self, access: Access, base: usize, index: usize) -> Ordering {
-        // Only word and doubleword integer stores publish pointers or release
-        // locks. A later ordered store also orders earlier narrow and FP writes.
-        if access.store && !access.float && access.bytes >= 4 {
-            // Stack spills are ordered by the next shared store.
-            if super::super::ordered_stores() && base != STACK_REGISTER {
-                if self.fastmem {
-                    return Ordering::Release;
-                }
-                self.emit(arm64::DMB_ISHST);
-            }
+        if access.float {
+            return Ordering::Plain;
         }
-        if !access.store && !access.float && self.acquire_loads.get(index) == Some(&true) {
-            return Ordering::Acquire;
+        if !access.store {
+            return match self.acquire_loads.get(index) {
+                Some(true) => Ordering::Acquire,
+                _ => Ordering::Plain,
+            };
         }
-        Ordering::Plain
+
+        // A shared word or doubleword store also orders prior narrow writes and stack spills.
+        if access.bytes < 4 || base == STACK_REGISTER || !super::super::ordered_stores() {
+            Ordering::Plain
+        } else if self.fastmem {
+            Ordering::Release
+        } else {
+            self.emit(arm64::DMB_ISHST);
+            Ordering::Plain
+        }
     }
 
     fn access_register(&mut self, access: Access, register: usize) -> Reg {

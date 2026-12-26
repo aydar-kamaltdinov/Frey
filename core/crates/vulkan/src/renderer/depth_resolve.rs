@@ -18,8 +18,8 @@ use crate::xenos_formats::{scissor_point, window_offset, DEPTH_STENCIL, RESOLVE_
 impl VulkanRenderer {
     /// A depth resolve (RB_COPY_CONTROL source 4): the depth target's scissored region goes to
     /// an R32 float image at the destination, sampled as the 24_8 texture there (NFS MW's
-    /// 1600×1600 shadow map). The depth is copied through a buffer (depth and color images
-    /// cannot be copied into each other); the bits in memory are not written.
+    /// 1600×1600 shadow map). The companion RGBA8 image holds the packed
+    /// depth and stencil for byte fetches and CPU reads.
     pub(super) fn resolve_depth(
         &mut self,
         bus: &mut dyn GpuBus,
@@ -132,22 +132,15 @@ impl VulkanRenderer {
             band.is_some(),
             true,
         )?;
-        let tiled = bus.registers().get(reg::RB_COPY_DEST_INFO) & (1 << 3) == 0;
+        let info = bus.registers().get(reg::RB_COPY_DEST_INFO);
+        let tiled = info & (1 << 3) == 0;
         let copied_end = written.copied_watch_end(crop, [width, height], tiled);
-        self.note_resolve_memory(bus, address, copied_end);
-        self.mark_written(address, area);
-        let watched_bytes = self.resolved[&address].watched_bytes;
-        if watched_bytes > 0 && bus.has_gpu_read(address, watched_bytes) {
-            self.unprotect_if_clear(bus, address, watched_bytes);
-        }
-        self.resolved_writes += 1;
-        let output_version = self.resolved_writes;
-        self.resolved.get_mut(&address).expect("inserted").version = output_version;
+        let output_version = self.mark_written(address, area);
         let floating = bus.registers().get(reg::RB_DEPTH_INFO) & DEPTH_FLOAT != 0;
         // An RGBA8 fetch of the same memory needs the stored depth/stencil bits, rather than
         // (z,0,0,1) from the numeric R32 view. Preserve them now, before EDRAM is reused.
         self.ensure_packed_depth(address, output_version)?;
-        let swapped = bus.registers().get(reg::RB_COPY_DEST_INFO) & RESOLVE_SWAP_RED_BLUE != 0;
+        let swapped = info & RESOLVE_SWAP_RED_BLUE != 0;
         self.packed_depth.get_mut(&address).expect("made").swapped = swapped;
         if samples > 1 {
             let dst = self
@@ -228,6 +221,7 @@ impl VulkanRenderer {
         self.last_binding = None;
         self.last_textures = None;
         self.resolves += 1;
+        self.publish_resolve(bus, address, info, (written.base, copied_end));
         Ok(())
     }
 
@@ -280,12 +274,29 @@ impl VulkanRenderer {
             memory,
         );
         output.stale = Ranges::default();
-        if let Some(old) = self.packed_depth.insert(address, output) {
-            if let Some((unused, _)) = self.spare_packed_depth.replace((old.image, old.layout)) {
-                self.discard_image(unused);
-            }
-        }
+        self.set_packed_depth(address, output);
         Ok(())
+    }
+
+    /// The bits it replaces stay with their output while that one is parked
+    pub(super) fn set_packed_depth(&mut self, address: u32, bits: Resolved) {
+        let Some(old) = self.packed_depth.insert(address, bits) else {
+            return;
+        };
+        let owner = self
+            .parked
+            .iter()
+            .find(|(key, output)| key.0 == address && output.version == old.version);
+        let unused = match owner {
+            Some((&key, _)) => self.parked_depth.insert(key, old).map(|bits| bits.image),
+            None => self
+                .spare_packed_depth
+                .replace((old.image, old.layout))
+                .map(|(image, _)| image),
+        };
+        if let Some(image) = unused {
+            self.discard_image(image);
+        }
     }
 }
 
@@ -296,7 +307,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires an available headless Vulkan device"]
-    fn packed_depth_preserves_bands_but_clears_a_reused_size() {
+    fn packed_depth_stays_with_its_output_across_sizes() {
         const BASE: u32 = 0x4000;
         const SIDE: u32 = 32;
         let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
@@ -323,7 +334,8 @@ mod tests {
         let ensure = |r: &mut VulkanRenderer, width| {
             r.ensure_resolve_output(BASE, width, SIDE, vk::Format::R32_SFLOAT, 4, false, true)
                 .unwrap();
-            r.ensure_packed_depth(BASE, r.resolved[&BASE].version).unwrap();
+            r.ensure_packed_depth(BASE, r.resolved[&BASE].version)
+                .unwrap();
             r.packed_depth[&BASE].image.image
         };
         let read = |r: &mut VulkanRenderer| {
@@ -336,7 +348,8 @@ mod tests {
         assert_eq!(read(&mut renderer), [0xA5u8, 0, 0, 0xE0].repeat(pixels));
 
         assert_ne!(ensure(&mut renderer, 2 * SIDE), original);
+        assert_eq!(read(&mut renderer), vec![0; 2 * pixels * 4]);
         assert_eq!(ensure(&mut renderer, SIDE), original);
-        assert_eq!(read(&mut renderer), vec![0; pixels * 4]);
+        assert_eq!(read(&mut renderer), [0xA5u8, 0, 0, 0xE0].repeat(pixels));
     }
 }

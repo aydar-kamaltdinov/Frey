@@ -182,6 +182,14 @@ impl Cf {
     pub fn exec_vertex_cache(self) -> u32 {
         self.bits(28, 6)
     }
+    /// An EXEC run only when its bool constant has the clause's condition
+    pub fn tests_bool(self) -> bool {
+        use CfOpcode::*;
+        matches!(
+            self.opcode(),
+            CondExec | CondExecEnd | CondExecPredClean | CondExecPredCleanEnd
+        )
+    }
     pub fn bool_address(self) -> u32 {
         self.bits(34, 8)
     }

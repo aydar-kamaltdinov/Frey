@@ -31,7 +31,55 @@ pub enum Watched {
     Indices,
 }
 
+/// Identity of one allocation imported by both Fastmem and the renderer.
+pub type RamId = std::sync::Arc<()>;
+
+/// Keeps the host allocation alive until Vulkan releases the import.
+pub type HostBacking = std::sync::Arc<dyn Send + Sync>;
+
+/// The host can supply the same backing to guest RAM and Vulkan at startup.
+///
+/// # Safety
+/// A returned host pointer must cover BYTES of stable, writable memory
+/// for as long as any copy of its backing is held.
+pub unsafe trait GuestRam: Default {
+    const BYTES: u64;
+
+    /// # Safety
+    /// The descriptor must own BYTES of fresh, zeroed, coherent memory. The
+    /// renderer must use this allocation's identity to guard subsequent reads.
+    unsafe fn from_dma_buf(fd: std::fs::File, id: RamId) -> Option<Self>;
+
+    /// The start of its BYTES of host memory, for a renderer that imports them in place
+    fn host_memory(&mut self) -> Option<(*mut u8, HostBacking)> {
+        None
+    }
+}
+
+/// Waits only for the submission that consumes this range.
+pub type WaitForRead = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+pub trait PendingRead: Send {
+    /// Resolve immediately before submitting. Retain the direct guard until completion.
+    fn commit(self: Box<Self>, wait: WaitForRead) -> DmaSource;
+}
+
+pub enum DmaSource {
+    Snapshot(Vec<u8>),
+    Direct(Box<dyn Send>),
+}
+
 pub trait GpuBus {
+    /// Borrow only from the same imported allocation. Recording buses need a snapshot.
+    fn try_dma_read(
+        &self,
+        _ram: &RamId,
+        _address: u32,
+        _length: u32,
+    ) -> Option<Box<dyn PendingRead>> {
+        None
+    }
+
     fn read_physical(&mut self, physical: u32) -> u32;
     fn write_physical(&mut self, physical: u32, value: u32);
     /// Publish an EVENT_WRITE_SHD fence. Threaded buses can wake CPU pollers before
@@ -64,6 +112,12 @@ pub trait GpuBus {
                 .to_be_bytes();
             chunk.copy_from_slice(&word[..chunk.len()]);
         }
+    }
+
+    /// Move physical bytes with memmove semantics and publish the destination as a write.
+    /// False leaves memory untouched. Recording and paged buses need the read/write path.
+    fn try_copy_bytes(&mut self, _source: u32, _destination: u32, _bytes: u32) -> bool {
+        false
     }
 
     /// `length` bytes of physical memory in place, when the bus can lend them (whole guest
@@ -106,8 +160,10 @@ pub trait GpuBus {
     /// those bytes into guest RAM (or dropped the resolve).
     fn unprotect_gpu_read(&mut self, _physical: u32, _length: u32) {}
 
-    /// Whether any guest page in `[physical, physical + length)` currently holds unmaterialized
-    /// GPU resolve data.
+    /// Publish bytes written directly into protected RAM before releasing the pages.
+    fn gpu_store_done(&mut self, _physical: u32, _length: u32, _textures: bool) {}
+
+    /// Whether a page in the range still holds unmaterialized GPU resolve data.
     fn has_gpu_read(&self, _physical: u32, _length: u32) -> bool {
         false
     }

@@ -218,17 +218,41 @@ pub fn xe_keys_obscure_key(call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(0))
 }
 
+type AesKey = [u8; KEY_BYTES as usize];
+
+/// The first AES-128 round key is the input key. Keep it in guest memory so
+/// copying the opaque state works. RustCrypto expands it on use.
+pub fn xe_crypt_aes_key(call: &mut Call) -> Result<Outcome, Failure> {
+    let (state, input) = (call.argument_u32(0), call.argument_u32(1));
+    let mut key = AesKey::default();
+    call.memory.read(input, &mut key)?;
+    call.memory.write_bytes(state, &key)?;
+    Ok(Outcome::Return(0))
+}
+
+pub fn xe_crypt_aes_cbc(call: &mut Call) -> Result<Outcome, Failure> {
+    let mut key = AesKey::default();
+    call.memory.read(call.argument_u32(0), &mut key)?;
+    aes_cbc(call, key)
+}
+
 /// XeKeysAesCbcUsingKey(obscured key, input, length, output, feed, encrypt): AES-128-CBC with
 /// the key XeKeysObscureKey hid; `feed` holds the IV and gets the last ciphertext block
 /// (argument order from Forza Horizon 2's save code, 82DED9CC: in place, length a multiple
 /// of 16)
 pub fn xe_keys_aes_cbc_using_key(call: &mut Call) -> Result<Outcome, Failure> {
+    let key_at = call.argument_u32(0);
+    let mut key = [0u8; KEY_BYTES as usize];
+    call.memory.read(key_at, &mut key)?;
+    for (byte, mask) in key.iter_mut().zip(CONSOLE_KEY) {
+        *byte ^= mask;
+    }
+    aes_cbc(call, key)
+}
+
+fn aes_cbc(call: &mut Call, key: AesKey) -> Result<Outcome, Failure> {
     use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
-    let (key_at, input, length) = (
-        call.argument_u32(0),
-        call.argument_u32(1),
-        call.argument_u32(2),
-    );
+    let (input, length) = (call.argument_u32(1), call.argument_u32(2));
     let (output, feed, encrypt) = (
         call.argument_u32(3),
         call.argument_u32(4),
@@ -236,11 +260,6 @@ pub fn xe_keys_aes_cbc_using_key(call: &mut Call) -> Result<Outcome, Failure> {
     );
     if length % KEY_BYTES != 0 {
         return Err(Failure::Unsupported(format!("AES-CBC of {length} bytes")));
-    }
-    let mut key = [0u8; KEY_BYTES as usize];
-    call.memory.read(key_at, &mut key)?;
-    for (byte, mask) in key.iter_mut().zip(CONSOLE_KEY) {
-        *byte ^= mask;
     }
     let cipher = aes::Aes128::new(&key.into());
     let mut chain = [0u8; KEY_BYTES as usize];

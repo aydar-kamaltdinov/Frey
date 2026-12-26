@@ -68,12 +68,18 @@ impl Builder {
             (self.tessellation_coordinates(zero), Some(zero))
         } else if self.patch & PATCH_QUAD != 0 {
             (self.quad_coordinates(index, zero, one), Some(zero))
+        } else if self.patch & PATCH_TRIANGLE != 0 {
+            let [patch, u, v, _] = self.quad_coordinates(index, zero, one);
+            let rest = self.compute(op::F_SUB, self.float, &[one, u]);
+            let rest = self.compute(op::F_SUB, self.float, &[rest, v]);
+            ([v, u, rest, zero], Some(patch))
         } else if self.patch & PATCH_ON != 0 {
             let (coords, corner) = self.triangle_coordinates(index, zero, one);
             (coords, Some(corner))
         } else {
-            let index = self.compute(op::CONVERT_S_TO_F, self.float, &[index]);
-            ([index, zero, zero, zero], None)
+            let vertex = self.initial_channels[0][0].expect("vertex input declared");
+            self.body.result(op::CONVERT_S_TO_F, self.float, vertex, &[index]);
+            ([vertex, zero, zero, zero], None)
         };
         self.define_input(0, op::COMPOSITE_CONSTRUCT, &r0, needs_array);
         if let Some(x) = r1x {

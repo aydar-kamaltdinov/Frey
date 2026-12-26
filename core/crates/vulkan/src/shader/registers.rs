@@ -614,8 +614,15 @@ impl Builder {
         self.compute(op::VECTOR_SHUFFLE, self.vec4, &[old, value, x, y, z, w])
     }
 
+    pub(super) fn push_vector(&mut self, member: i32, ty: Id) -> Id {
+        let pointer = self.m.pointer(value::STORAGE_PUSH_CONSTANT, ty);
+        let member = self.m.int_constant(member);
+        let address = self.compute(op::ACCESS_CHAIN, pointer, &[self.push, member]);
+        self.compute(op::LOAD, ty, &[address])
+    }
+
     /// The word the renderer puts in push-constant `slot`.
-    fn push_slot(&mut self, slot: usize) -> Id {
+    pub(super) fn push_slot(&mut self, slot: usize) -> Id {
         let uint = self.uint;
         let pointer = self.m.pointer(value::STORAGE_PUSH_CONSTANT, uint);
         let member = self.m.int_constant(2);

@@ -132,7 +132,12 @@ impl VulkanRenderer {
             key.samples,
         )
     }
-    pub(super) fn depth_target_image(&self, pitch: u32, samples: u32, rows: u32) -> Result<Image, String> {
+    pub(super) fn depth_target_image(
+        &self,
+        pitch: u32,
+        samples: u32,
+        rows: u32,
+    ) -> Result<Image, String> {
         self.attachment_image(
             pitch,
             rows,
@@ -443,7 +448,11 @@ impl VulkanRenderer {
         }
         target.image.view
     }
-    pub(super) fn transition(&mut self, key: TargetKey, layout: vk::ImageLayout) -> Result<(), String> {
+    pub(super) fn transition(
+        &mut self,
+        key: TargetKey,
+        layout: vk::ImageLayout,
+    ) -> Result<(), String> {
         self.transition_rows(key, 1, layout)
     }
     pub(super) fn transition_rows(
@@ -656,9 +665,13 @@ impl VulkanRenderer {
         self.color_target_at(bus, 0)
     }
     /// Render target `index` (0-3)
-    pub(super) fn color_target_at(&self, bus: &mut dyn GpuBus, index: usize) -> Result<TargetKey, String> {
+    pub(super) fn color_target_at(
+        &self,
+        bus: &mut dyn GpuBus,
+        index: usize,
+    ) -> Result<TargetKey, String> {
         let info = bus.registers().get(reg::COLOR_INFO_REGISTERS[index]);
-        let format = (info >> 16) & 0xF;
+        let format = color_info_format(info);
         if color_format(format).is_none() {
             return Err(format!("render target format {format}"));
         }

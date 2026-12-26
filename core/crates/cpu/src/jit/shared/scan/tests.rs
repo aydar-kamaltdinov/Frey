@@ -49,7 +49,12 @@ impl Memory for TestRam {
             .then_some(self.ram_version.load(Ordering::Relaxed))
     }
 
-    fn direct_ram_words(&self, address: u32, count: usize) -> Option<&[AtomicU32]> {
+    fn with_direct_ram_words<T>(
+        &self,
+        address: u32,
+        count: usize,
+        access: impl FnOnce(&[AtomicU32]) -> T,
+    ) -> Option<T> {
         let start = address as usize / 4;
         if !self.direct || address % 4 != 0 {
             return None;
@@ -57,7 +62,7 @@ impl Memory for TestRam {
         if self.changes_during_read {
             self.ram_version.fetch_add(1, Ordering::Relaxed);
         }
-        self.words.get(start..start + count)
+        self.words.get(start..start + count).map(access)
     }
 }
 

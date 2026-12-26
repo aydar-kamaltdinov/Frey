@@ -40,6 +40,37 @@ fn rect_covers(rect: vk::Rect2D, area: vk::Rect2D) -> bool {
             >= area.offset.y as i64 + area.extent.height as i64
 }
 
+/// Consume one attachment's clears in order. A full clear replaces only this
+/// attachment's earlier rectangles. Depth and stencil share a single load op.
+pub(super) fn take_load_clear<T>(
+    pending: &mut Vec<T>,
+    area: vk::Rect2D,
+    rectangles: &mut Vec<(vk::ClearAttachment, vk::ClearRect)>,
+    select: impl Fn(&T) -> Option<(vk::Rect2D, vk::ClearAttachment)>,
+) -> Option<vk::ClearValue> {
+    let first = rectangles.len();
+    let mut load = None;
+    pending.retain(|clear| {
+        let Some((rect, attachment)) = select(clear) else {
+            return true;
+        };
+        if !rect_inside(rect, (area.extent.width, area.extent.height)) {
+            return true;
+        }
+        let aspects = attachment.aspect_mask;
+        if (aspects == vk::ImageAspectFlags::COLOR || aspects == DEPTH_STENCIL)
+            && rect_covers(rect, area)
+        {
+            rectangles.truncate(first);
+            load = Some(attachment.clear_value);
+        } else {
+            rectangles.push((attachment, clear_rect_area(rect)));
+        }
+        false
+    });
+    load
+}
+
 fn rect_covers_image(rect: vk::Rect2D, width: u32, height: u32) -> bool {
     rect.offset.x == 0
         && rect.offset.y == 0
@@ -92,14 +123,21 @@ pub(super) struct PendingClear {
 }
 
 impl PendingClear {
-    pub(super) fn attachment(&self, color_attachment: u32) -> vk::ClearAttachment {
+    /// The clear of `color_attachment`, bound through its sRGB view when `gamma`: the view
+    /// encodes the value, so that the image holds `color` either way
+    pub(super) fn attachment(&self, color_attachment: u32, gamma: bool) -> vk::ClearAttachment {
+        let mut color = self.color;
+        if gamma {
+            let [rgb @ .., _alpha] = &mut color;
+            for channel in rgb {
+                *channel = crate::texture_sign::srgb_to_linear(*channel);
+            }
+        }
         vk::ClearAttachment {
             aspect_mask: vk::ImageAspectFlags::COLOR,
             color_attachment,
             clear_value: vk::ClearValue {
-                color: vk::ClearColorValue {
-                    float32: self.color,
-                },
+                color: vk::ClearColorValue { float32: color },
             },
         }
     }
@@ -174,10 +212,6 @@ impl PendingDepthClear {
     /// Whether the rectangle lies within a pass of `area` (width, height)
     pub(super) fn inside(&self, area: (u32, u32)) -> bool {
         rect_inside(self.rect, area)
-    }
-
-    pub(super) fn covers(&self, area: vk::Rect2D) -> bool {
-        rect_covers(self.rect, area)
     }
 
     /// A band below the render area cannot affect any pixel of this pass
@@ -396,7 +430,7 @@ impl VulkanRenderer {
             whole,
             dependency,
             clear.rect,
-            clear.attachment(0),
+            clear.attachment(0, false),
             clear.area(),
         );
         Ok(())
@@ -495,7 +529,10 @@ impl VulkanRenderer {
                     clear.recorded_on(image);
                 }
                 self.pass_target_drawn[attachment] = None;
-                clears.push((clear.attachment(attachment as u32), clear.area()));
+                clears.push((
+                    clear.attachment(attachment as u32, self.pass_gamma.contains(attachment)),
+                    clear.area(),
+                ));
             }
         }
         self.pending_depth_clears.retain(|clear| {

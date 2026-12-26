@@ -5,7 +5,7 @@
 
 use frey_gpu::shader::disasm::Stage;
 
-use crate::spirv::{value, Id};
+use crate::spirv::{op, value, Id};
 
 use super::{
     Builder, ShaderUsage, BINDING_VERTEX_CACHE, BINDING_VERTICES, COLOR_TARGETS, EXPORT_ADDRESS,
@@ -76,10 +76,17 @@ pub(super) struct StageInterface {
     pub(super) position: Id,
     pub(super) point_size: Id,
     pub(super) vertex_index: Id,
+    /// Input vertex index of a rectangle's entry point (`shader::rectangle`), which sets
+    /// `vertex_index` for each corner
+    pub(super) rectangle_index: Id,
+    pub(super) vertex_flags: Id,
+    pub(super) round_mode: Id,
     /// Hardware tessellation inputs: a vec3 coordinate and a per-patch uint.
     pub(super) tess_coord: Id,
     pub(super) patch_cell: Id,
     pub(super) clip_distance: Option<Id>,
+    /// Type of `clip_distance`: array types are not made once
+    pub(super) clip_distances: Id,
     pub(super) frag_depth: Option<Id>,
     /// gl_FragCoord, declared when first needed (one variable a built-in).
     frag_coord: Option<Id>,
@@ -111,6 +118,15 @@ impl Builder {
         let block = self.declare_vertex_words();
         self.declare_vertex_cache(block);
         self.declare_push();
+        // One push vector supplies every vertex slot and subpixel rounding.
+        self.in_entry(|b| {
+            let ty = b.m.vector(b.uint, 4);
+            let controls = b.push_vector(super::VERTEX_FLAGS_MEMBER, ty);
+            b.stage_interface.vertex_flags =
+                b.compute(op::COMPOSITE_EXTRACT, b.uint, &[controls, super::VERTEX_FLAGS_COMPONENT]);
+            b.stage_interface.round_mode =
+                b.compute(op::COMPOSITE_EXTRACT, b.uint, &[controls, super::ROUND_MODE_COMPONENT]);
+        });
     }
 
     /// The buffer and push constants a memory export writes through. A vertex shader always
@@ -213,6 +229,12 @@ impl Builder {
         let patch =
             self.usage.tessellated || self.patch & (super::PATCH_QUAD | super::PATCH_ON) != 0;
         self.stage_interface.input_registers = if patch { 0b11 } else { 0b01 };
+        if !patch {
+            // Ordinary R0 is (VertexIndex as float, 0, 0, 0). Reserve the scalar
+            // for the prologue so scalar reads never need to materialize R0.
+            let zero = self.fconst(0.0);
+            self.initial_channels[0] = [Some(self.m.id()), Some(zero), Some(zero), Some(zero)];
+        }
         self.declare_position();
         if clip_unbiased_depth {
             self.m.enable_clip_distance();
@@ -220,6 +242,7 @@ impl Builder {
             let distances =
                 self.built_in(value::STORAGE_OUTPUT, array, value::BUILT_IN_CLIP_DISTANCE);
             self.stage_interface.clip_distance = Some(distances);
+            self.stage_interface.clip_distances = array;
         }
         if self.usage.tessellated {
             self.declare_patch_interface();
@@ -229,8 +252,14 @@ impl Builder {
                 self.float,
                 value::BUILT_IN_POINT_SIZE,
             );
-            self.stage_interface.vertex_index =
-                self.built_in(value::STORAGE_INPUT, self.int, value::BUILT_IN_VERTEX_INDEX);
+            let index = self.built_in(value::STORAGE_INPUT, self.int, value::BUILT_IN_VERTEX_INDEX);
+            self.stage_interface.vertex_index = if self.completes_rectangles() {
+                self.stage_interface.rectangle_index = index;
+                let private = self.m.pointer(value::STORAGE_PRIVATE, self.int);
+                self.m.global(private, value::STORAGE_PRIVATE)
+            } else {
+                index
+            };
         }
         self.declare_vertex_buffers_and_push();
     }

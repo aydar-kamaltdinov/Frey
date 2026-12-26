@@ -70,6 +70,7 @@ impl DecodedShader {
                         builder.jumps.then_some(builder.skip_known),
                         builder.emitted_instructions,
                         builder.trace.is_some(),
+                        builder.usage.loops,
                     )?;
                     plan.emit(builder, self, control)?;
                     index = plan.close + 1;
@@ -166,7 +167,8 @@ impl Builder {
         };
         self.unless_skipped(index, reach, false, |b| match condition {
             Condition::Always => jump(b),
-            Condition::Never => Ok(()),
+            // Flags that steer jumps are always baked (`RuntimeFlags::of`)
+            Condition::Never | Condition::Flag(..) => Ok(()),
             Condition::Predicate(wanted) => b.when_predicate(wanted, false, jump),
         })
     }
@@ -179,7 +181,7 @@ impl Builder {
         let reached = self.compute(op::LOGICAL_AND, self.boolean, &[reached, running]);
         let again = match condition {
             Condition::Always => reached,
-            Condition::Never => self.m.bool_constant(false),
+            Condition::Never | Condition::Flag(..) => self.m.bool_constant(false),
             Condition::Predicate(wanted) => {
                 let predicate = self.predicate_condition(wanted);
                 self.compute(op::LOGICAL_AND, self.boolean, &[reached, predicate])

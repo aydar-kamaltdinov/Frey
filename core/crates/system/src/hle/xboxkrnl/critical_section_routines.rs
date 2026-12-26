@@ -32,8 +32,6 @@ const PCR: u32 = 13;
 const COUNT_ADDRESS: u32 = 10;
 const THREAD: u32 = 11;
 const VALUE: u32 = 12;
-/// The register the thunk jumps through, as the console's thunks
-const THUNK_TARGET: u32 = 11;
 
 /// The imports with a routine, in the order of `Routines`
 const NAMES: [&str; 3] = [
@@ -91,19 +89,10 @@ impl Routines {
         let Some(index) = name.and_then(|name| Self::index(library, name)) else {
             return Ok(None);
         };
-        let mut jump = Block::default();
-        jump.load_immediate(THUNK_TARGET, self.entries[index]);
-        jump.mtctr(THUNK_TARGET);
-        jump.word(BCTR);
-        for (offset, word) in jump.finish().into_iter().enumerate() {
-            memory.write_u32(thunk + 4 * offset as u32, word)?;
-        }
+        crate::loader::write_guest_thunk(memory, thunk, self.entries[index])?;
         Ok(Some(self.calls[index]))
     }
 }
-
-/// bctr: jump to CTR (the target's upper word, set by `lis`, is not part of the address)
-const BCTR: u32 = 0x4E80_0420;
 
 /// RtlEnterCriticalSection (`try_only`: RtlTryEnterCriticalSection), and the index of its
 /// `sc`. Own section: one more lock count and recursion. Free (lock count -1): 0 stored by

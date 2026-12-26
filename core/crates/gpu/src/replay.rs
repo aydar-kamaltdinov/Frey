@@ -459,6 +459,10 @@ impl GpuBus for RecordingBus<'_> {
         self.inner.has_gpu_read(physical, length)
     }
 
+    fn gpu_store_done(&mut self, physical: u32, length: u32, textures: bool) {
+        self.inner.gpu_store_done(physical, length, textures);
+    }
+
     fn texture_epoch(&self) -> Option<u64> {
         self.inner.texture_epoch()
     }
@@ -582,6 +586,22 @@ impl Renderer for RecordingRenderer {
 
     fn results_pending(&self) -> bool {
         self.inner.results_pending()
+    }
+
+    fn work_recorded(&self) -> u64 {
+        self.inner.work_recorded()
+    }
+
+    fn complete_work(&mut self, bus: &mut dyn GpuBus) -> u64 {
+        self.inner.complete_work(bus)
+    }
+
+    fn submit_work(&mut self, ticket: u64, now: bool) {
+        self.inner.submit_work(ticket, now)
+    }
+
+    fn finish_work(&mut self, ticket: u64) {
+        self.inner.finish_work(ticket)
     }
 
     fn captures_extents(&self) -> bool {

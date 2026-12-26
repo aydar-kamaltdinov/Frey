@@ -4,21 +4,38 @@
 //! One colour or depth draw, as the sequence of stages that prepare and record it.
 //!
 //! `draw_color` retires finished GPU work and retries the draw when the upload buffer fills.
-//! `draw_color_with` is the sequence. Each stage decides something the later stages use, and a
-//! stage that drops the draw returns before anything is recorded.
+//! Each attempt keeps the same control state, shaders and index list through recording.
+//! Late culling may still open a pass to apply clears and begin a query.
 
 use super::*;
 
 impl VulkanRenderer {
     pub(super) fn draw_color(&mut self, bus: &mut dyn GpuBus, draw: &Draw) -> Result<(), String> {
-        // Between passes, with draws recorded since the last submission and the GPU done with
-        // everything sent: the commands go now. The GPU works through the frame as it is
-        // recorded instead of idling until the frame's end, and a title waiting for a result
-        // in the same frame (Fable II's render thread spins on occlusion results) waits for
-        // less. A busy GPU gets nothing early: submissions follow the GPU's own pace
-        // Between passes (or immediately when a guest CPU thread is blocked on a GPU readback),
-        // retire finished submissions without waiting when exports, resolve write-backs, or
-        // occlusion queries are pending. `poll` and `write_back` do not record Vulkan commands.
+        self.retire_draw_results(bus);
+        self.submit_if_idle()?;
+        // Index lists reused from draw to draw (no allocation per draw)
+        let (mut indices, mut words) = (
+            std::mem::take(&mut self.index_list),
+            std::mem::take(&mut self.index_words),
+        );
+        // Prepared again from the start when its uploads went to the GPU midway: the next try
+        // begins in an empty buffer
+        let mut result = Ok(());
+        for _ in 0..DRAW_ATTEMPTS {
+            self.preparing_draw = true;
+            result = self.draw_color_with(bus, draw, &mut indices, &mut words);
+            self.preparing_draw = false;
+            if !std::mem::take(&mut self.restart_draw) {
+                break;
+            }
+            self.draws_restarted += 1;
+        }
+        (self.index_list, self.index_words) = (indices, words);
+        result
+    }
+
+    /// Retire pending results between passes or when a guest CPU read is blocked.
+    fn retire_draw_results(&mut self, bus: &mut dyn GpuBus) {
         let pending_results = !self.writebacks_ready.is_empty()
             || !self.sample_writes.is_empty()
             || self
@@ -41,6 +58,10 @@ impl VulkanRenderer {
                 self.write_back(bus);
             }
         }
+    }
+
+    /// Keep an idle GPU working between passes without flushing a busy one.
+    fn submit_if_idle(&mut self) -> Result<(), String> {
         if EARLY_SUBMISSIONS.with(|on| *on)
             && self.pass.is_none()
             && self.draws.saturating_sub(self.draws_at_submit) >= EARLY_SUBMIT_DRAWS
@@ -49,26 +70,9 @@ impl VulkanRenderer {
             self.early_submissions += 1;
             self.flush()?;
         }
-        // Index lists reused from draw to draw (no allocation per draw)
-        let (mut indices, mut words) = (
-            std::mem::take(&mut self.index_list),
-            std::mem::take(&mut self.index_words),
-        );
-        // Prepared again from the start when its uploads went to the GPU midway: the next try
-        // begins in an empty buffer
-        let mut result = Ok(());
-        for _ in 0..DRAW_ATTEMPTS {
-            self.preparing_draw = true;
-            result = self.draw_color_with(bus, draw, &mut indices, &mut words);
-            self.preparing_draw = false;
-            if !std::mem::take(&mut self.restart_draw) {
-                break;
-            }
-            self.draws_restarted += 1;
-        }
-        (self.index_list, self.index_words) = (indices, words);
-        result
+        Ok(())
     }
+
     /// Asks for the draw to be prepared again when `submission` went to the GPU meanwhile:
     /// its constants, vertices and export records lie in that submission's upload buffer.
     /// A texture over a resolve's output submits to bring that output into memory.
@@ -80,14 +84,7 @@ impl VulkanRenderer {
         Err(RESTART_DRAW.into())
     }
 
-    pub(super) fn draw_color_with(
-        &mut self,
-        bus: &mut dyn GpuBus,
-        draw: &Draw,
-        index_list: &mut Vec<u32>,
-        index_words: &mut Vec<u32>,
-    ) -> Result<(), String> {
-        let mut stages = DrawStages::start();
+    fn skip_debug_draw(&self, bus: &mut dyn GpuBus, draw: &Draw) -> bool {
         if !self.skip_shaders.is_empty() {
             let (vertex, pixel) = (
                 format!("{:016x}", draw.vertex_hash),
@@ -98,17 +95,18 @@ impl VulkanRenderer {
                 .iter()
                 .any(|prefix| vertex.starts_with(prefix) || pixel.starts_with(prefix))
             {
-                return Ok(());
+                return true;
             }
         }
         // Debugging (env FREY_SKIP_T0_WIDTH=<w>): skip draws whose texture 0 has this width
-        if let Some(width) = &debug().skip_t0_width {
-            let words: [u32; 6] =
+        debug().skip_t0_width.as_ref().is_some_and(|width| {
+            let words =
                 std::array::from_fn(|i| bus.registers().get(reg::FETCH_CONSTANTS + i as u32));
-            if FetchConstant::decode(&words).width.to_string() == *width {
-                return Ok(());
-            }
-        }
+            FetchConstant::decode(&words).width.to_string() == *width
+        })
+    }
+
+    fn ensure_draw_capacity(&mut self) -> Result<(), String> {
         // A draw's uploads must land in one submission (their offsets are recorded); so must
         // the query its pass may open
         if self.slot.upload.used() > UPLOAD_BYTES / 2
@@ -118,117 +116,79 @@ impl VulkanRenderer {
         {
             self.flush()?;
         }
+        Ok(())
+    }
+
+    fn draw_color_with(
+        &mut self,
+        bus: &mut dyn GpuBus,
+        draw: &Draw,
+        index_list: &mut Vec<u32>,
+        index_words: &mut Vec<u32>,
+    ) -> Result<(), String> {
+        let mut stages = DrawStages::start();
+        if self.skip_debug_draw(bus, draw) {
+            return Ok(());
+        }
+        if self.copy_instead_of_draw(bus, draw)? {
+            return Ok(());
+        }
+        self.ensure_draw_capacity()?;
         let control = self.prepare_draw_control(bus, draw)?;
-        let DrawControl {
-            target_key,
-            scale,
-            sample_scale,
-            depth_offset,
-            depth_bias_slope,
-            clip_disabled,
-            alpha_to_coverage,
-            alpha_function,
-            ..
-        } = control;
         stages.mark(DrawStage::TargetsAndControl);
-        let shaders =
-            self.prepare_draw_shaders(bus, draw, &mut stages, clip_disabled, alpha_to_coverage)?;
+        let shaders = self.prepare_draw_shaders(
+            bus,
+            draw,
+            &mut stages,
+            control.clip_disabled,
+            control.alpha_to_coverage,
+        )?;
         let (vertex, pixel) = (shaders.vertex.key, shaders.pixel.key);
-        let tessellated = shaders.vertex.tessellated;
-        let exporting = shaders.vertex.export_records != 0 || shaders.pixel.export_records != 0;
+        let exporting = shaders.exporting();
         self.synchronize_draw_exports(bus, draw, (vertex, pixel), exporting, &mut stages)?;
         let uploads_begin = self.submissions;
         self.note_draw_shaders(bus, draw, pixel);
         stages.mark(DrawStage::BeforeIndices);
-        let PreparedList {
-            topology,
-            maximum: maximum_index,
-            lowest: lowest_index,
-            range: cached_indices,
-        } = self.prepared_indices(bus, draw, exporting, tessellated, index_words, index_list)?;
-        stages.mark(DrawStage::Indices);
-        let indices: &Vec<u32> = index_list;
-        let Some(DrawRasterPlan {
-            projection:
-                DrawViewport {
-                    transform,
-                    viewport,
-                    vport_snap,
-                    round_mode,
-                },
-            rectangles,
-            topology,
-            key,
-            raster,
-            blend_state,
-            depth_clamp_draw,
-            eds3,
-            scissor,
-            empty_scissor,
-            position_cull_late,
-            keys,
-            color_mask,
-            log_pixel_key,
-            log_draw_index,
-        }) = self.prepare_draw_raster(
+        let list = self.prepared_indices(
             bus,
             draw,
-            indices,
-            cached_indices,
-            DrawKeyInputs {
-                topology,
-                control,
-                vertex,
-                pixel,
-                tessellated,
-                exporting,
-            },
-        )?
-        else {
+            exporting,
+            shaders.vertex.tessellated,
+            index_words,
+            index_list,
+        )?;
+        stages.mark(DrawStage::Indices);
+
+        let setup = DrawSetup {
+            control,
+            shaders,
+            list,
+            indices: index_list,
+        };
+        let Some(plan) = self.prepare_draw_raster(bus, draw, &setup)? else {
             return Ok(());
         };
         stages.mark(DrawStage::PipelineKey);
-        let (pipeline, programs) = self.lookup_draw_pipeline(
-            bus,
-            draw,
-            PipelineLookupInputs {
-                key,
-                topology,
-                null_pixel: shaders.null_pixel,
-                raster_depth: raster.depth,
-                log_pixel_key,
-                log_draw_index,
-            },
-        )?;
+        let (pipeline, programs) =
+            self.lookup_draw_pipeline(bus, draw, &plan, setup.shaders.null_pixel)?;
         stages.mark(DrawStage::PipelineLookup);
         let (vertex_constants_offset, pixel_constants_offset) =
-            self.bind_draw_constants(bus, vertex, pixel, programs, alpha_function)?;
+            self.bind_draw_constants(bus, vertex, pixel, programs, setup.control.alpha_function)?;
         stages.mark(DrawStage::Constants);
-        let PreparedVertices {
-            indices,
-            slots,
-            slots_in_cache,
-            index_buffer,
-            index_type,
-            draw_indices,
-            index_count,
-            memexport_region,
-        } = self.prepare_draw_vertices(
+        let vertices = self.prepare_draw_vertices(bus, draw, &setup, &plan)?;
+        stages.mark(DrawStage::VertexBuffers);
+        let Some(set) = self.bind_draw_textures(
             bus,
             draw,
-            VertexUploadInputs {
-                indices,
-                cached_indices,
-                shaders: &shaders,
-                maximum_index,
-                lowest_index,
-                rectangles,
-                scissor,
-            },
-        )?;
-        stages.mark(DrawStage::VertexBuffers);
-        let Some(set) =
-            self.bind_draw_textures(bus, draw, &key, target_key, empty_scissor, exporting)?
+            &plan.pipeline.key,
+            [
+                setup.shaders.pixel.idle_textures,
+                setup.shaders.vertex.idle_textures,
+            ],
+            setup.control.target_key,
+            plan.empty_scissor,
+            exporting,
+        )?
         else {
             return Ok(());
         };
@@ -238,72 +198,32 @@ impl VulkanRenderer {
         let stencil = [reg::RB_STENCILREFMASK, reg::RB_STENCILREFMASK_BF]
             .map(|register| bus.registers().get(register));
         stages.mark(DrawStage::Viewport);
-        let Some(pass) = self.prepare_draw_pass(
-            bus,
-            draw,
-            DrawPassInputs {
-                keys,
-                tessellated,
-                target_key,
-                scissor,
-                scale,
-                exported_colors: shaders.pixel.colors,
-                color_mask,
-                transform: &transform,
-                slots: &slots,
-                depth_offset,
-                vport_snap: &vport_snap,
-                slots_in_cache,
-                programs,
-                round_mode,
-            },
-        )?
+        let Some(pass) = self.prepare_draw_pass(bus, draw, &setup, &plan, &vertices, programs)?
         else {
             return Ok(());
         };
         stages.mark(DrawStage::PassAndTargets);
-        if self.record_color_draw(
-            bus,
-            draw,
-            ColorDrawRecord {
-                pass,
-                vertices: RecordedVertices {
-                    indices: &indices,
-                    index_buffer,
-                    index_type,
-                    draw_indices,
-                    index_count,
-                    memexport_region,
-                },
-                binding: DrawBinding {
-                    viewport,
-                    stencil,
-                    set,
-                    buffer_set,
-                    vertex_constants_offset,
-                    pixel_constants_offset,
-                },
-                state: ColorDrawState {
-                    pipeline,
-                    key,
-                    raster,
-                    scissor,
-                    depth_bias_slope,
-                    blend_state,
-                    eds3,
-                    alpha_to_coverage,
-                    depth_clamp_draw,
-                },
-                tessellated,
-                sample_scale,
-                position_cull_late,
-                scale,
-                target_key,
-            },
-        )? {
+
+        let record = ColorDrawRecord {
+            pass,
+            pipeline,
+            vertices,
+            stencil,
+            set,
+            buffer_set,
+            vertex_constants_offset,
+            pixel_constants_offset,
+        };
+        if self.record_color_draw(bus, draw, &setup, &plan, record)? {
             stages.mark(DrawStage::Recording);
             stages.add_to(&mut self.draw_stage_nanos, &mut self.draws_staged);
         }
         Ok(())
+    }
+}
+
+impl DrawShaders {
+    pub(super) fn exporting(&self) -> bool {
+        self.vertex.export_records != 0 || self.pixel.export_records != 0
     }
 }

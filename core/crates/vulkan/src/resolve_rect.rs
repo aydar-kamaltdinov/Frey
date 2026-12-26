@@ -59,11 +59,16 @@ struct PositionBuffer {
 }
 
 impl PositionBuffer {
+    /// Of positions already in screen space
     fn new(bus: &mut dyn GpuBus, fetch: Fetch) -> Result<Self, String> {
-        let r = bus.registers();
-        if r.get(reg::PA_CL_VTE_CNTL) & XY_SCREEN_SPACE == 0 {
+        if bus.registers().get(reg::PA_CL_VTE_CNTL) & XY_SCREEN_SPACE == 0 {
             return Err("rectangles: viewport-transformed positions are unsupported".into());
         }
+        Self::in_any_space(bus, fetch)
+    }
+
+    fn in_any_space(bus: &mut dyn GpuBus, fetch: Fetch) -> Result<Self, String> {
+        let r = bus.registers();
         let base = reg::FETCH_CONSTANTS + 2 * fetch.vertex_constant();
         let (first, second) = (r.get(base), r.get(base + 1));
         if first & 3 != 3 {
@@ -129,7 +134,7 @@ impl PositionBuffer {
 /// follow it). Fable II marks the borders of its 280×180 and 560×360 passes with two such
 /// rectangles in one depth-only draw (`VulkanRenderer::depth_as_color`).
 pub(crate) fn rectangles(bus: &mut dyn GpuBus, draw: &Draw<'_>) -> Result<Vec<[i32; 4]>, String> {
-    let fetch = rectangle_fetch(draw, XY)?;
+    let (fetch, _) = screen_rectangle_fetch(draw, XY)?;
     let positions = PositionBuffer::new(bus, fetch)?;
     (0..draw.count())
         .step_by(3)
@@ -142,14 +147,13 @@ pub(crate) fn rectangles(bus: &mut dyn GpuBus, draw: &Draw<'_>) -> Result<Vec<[i
 /// already requires disabled clipping. Apply the same Z offset as DrawViewport before
 /// clamping, so a constant-depth clear can be shared across MSAA layouts.
 pub(crate) fn rectangles_depth(bus: &mut dyn GpuBus, draw: &Draw<'_>) -> Result<f32, String> {
-    let fetch = rectangle_fetch(draw, XYZW)?;
+    let (fetch, [_, _, z, w]) = screen_rectangle_fetch(draw, XYZW)?;
     let r = bus.registers();
     let transform = r.get(reg::PA_CL_VTE_CNTL);
     if transform & XY_SCREEN_SPACE == 0 || transform & Z_SCALE_ENABLE != 0 {
         return Err("rectangles: viewport-transformed positions are unsupported".into());
     }
     let offset = f32::from_bits(r.get(reg::PA_CL_VPORT_XSCALE + 5));
-    let [_, _, z, w] = fetch.dest_channels();
     if w != SWIZZLE_ONE {
         return Err("rectangles: w is not one".into());
     }
@@ -179,9 +183,44 @@ pub(crate) fn rectangles_depth(bus: &mut dyn GpuBus, draw: &Draw<'_>) -> Result<
     Ok(depth.clamp(0.0, 1.0))
 }
 
-/// The vertex fetch whose register the shader exports unchanged as the position: the
-/// components `mask` (XY or XYZW) of a float2 or float3 vertex in the same ones of the register
-fn rectangle_fetch(draw: &Draw<'_>, mask: u32) -> Result<Fetch, String> {
+/// The positions (x, y, z, w) a RECTLIST draw's vertex shader exports, three a rectangle, before
+/// the viewport transform: each component a fetched one or a constant
+pub(crate) fn rectangle_positions(
+    bus: &mut dyn GpuBus,
+    draw: &Draw<'_>,
+) -> Result<Vec<[[f32; 4]; 3]>, String> {
+    let (fetch, components) = position_source(draw, XYZW)?;
+    let buffer = PositionBuffer::in_any_space(bus, fetch)?;
+    let mut rectangles = Vec::with_capacity(draw.count() as usize / 3);
+    for first in (0..draw.count()).step_by(3) {
+        let mut corners = [[0.0; 4]; 3];
+        for (vertex, corner) in (first..).zip(&mut corners) {
+            for (value, &component) in corner.iter_mut().zip(&components) {
+                *value = match component {
+                    SWIZZLE_ZERO => 0.0,
+                    SWIZZLE_ONE => 1.0,
+                    fetched => f32::from_le_bytes(buffer.read::<4>(bus, vertex, fetched)?),
+                };
+            }
+        }
+        rectangles.push(corners);
+    }
+    Ok(rectangles)
+}
+
+/// `position_source` of a shader that exports the fetched x and y as the position's own
+fn screen_rectangle_fetch(draw: &Draw<'_>, mask: u32) -> Result<(Fetch, [u32; 4]), String> {
+    let (fetch, components) = position_source(draw, mask)?;
+    if !matches!(components, [0, 1, ..]) {
+        return Err("rectangles: position fetch is not a plain float2/float3".into());
+    }
+    Ok((fetch, components))
+}
+
+/// The vertex fetch a RECTLIST draw's shader exports as the position with nothing computed,
+/// and what each component of `mask` (XY or XYZW) is: a component of the fetched float2 or
+/// float3, `SWIZZLE_ZERO` or `SWIZZLE_ONE`
+fn position_source(draw: &Draw<'_>, mask: u32) -> Result<(Fetch, [u32; 4]), String> {
     if draw.primitive() != RECTANGLE_LIST
         || draw.count() == 0
         || !draw.count().is_multiple_of(3)
@@ -190,71 +229,90 @@ fn rectangle_fetch(draw: &Draw<'_>, mask: u32) -> Result<Fetch, String> {
         return Err("rectangles: expected auto-indexed RECTLIST vertices".into());
     }
     let instructions = straight_line_shader(draw.vertex_shader)?;
-    // The position export: MAX of one temporary with itself, unchanged
-    let register = instructions
+    let is_position_export = |alu: &Alu| alu.export() && alu.vector_dest() == EXPORT_POSITION;
+    // The position export: MAX of one temporary with itself, its channels in any order
+    let (register, channels) = instructions
         .iter()
         .filter(|(fetch, _)| !fetch)
         .map(|&(_, slot)| Alu(slot))
-        .find(|alu| alu.export() && alu.vector_dest() == EXPORT_POSITION)
+        .find(is_position_export)
         .ok_or("rectangles: no position export")
         .and_then(|alu| {
             let (a, b) = (alu.source(1), alu.source(2));
-            let unchanged = |o: &frey_gpu::shader::ucode::AluSource| {
-                o.temporary && o.channels() == [0, 1, 2, 3] && !o.negate && !o.absolute
-            };
+            let plain =
+                |o: &frey_gpu::shader::ucode::AluSource| o.temporary && !o.negate && !o.absolute;
             if alu.vector_opcode() == VECTOR_MAX
                 && alu.vector_write_mask() & mask == mask
                 && !alu.vector_clamp()
                 && !alu.vector_dest_relative()
-                && unchanged(&a)
-                && unchanged(&b)
+                && alu.predicate().is_none()
+                && plain(&a)
+                && plain(&b)
                 && a.index == b.index
+                && a.channels() == b.channels()
             {
-                Ok(a.index)
+                Ok((a.index, a.channels().map(u32::from)))
             } else {
                 Err("rectangles: position export transforms its register")
             }
         })?;
-    // Its fetch, before any ALU instruction writes that register
+    let wanted = |component: usize| mask & (1 << component) != 0;
+    // The register's channels the position is made of
+    let used = (0..4)
+        .filter(|&component| wanted(component))
+        .fold(0, |used, component| used | 1 << channels[component]);
+    // The register's last fetch before the export, with nothing written over it
     let mut found = None;
+    let mut index_kept = true;
     for &(is_fetch, slot) in &instructions {
         if is_fetch {
             let fetch = Fetch(slot);
-            if fetch.opcode() == 0 && fetch.dest_register() == register {
-                found = Some(fetch);
+            if fetch.dest_register() == register {
+                found = (fetch.opcode() == 0 && index_kept).then_some(fetch);
             }
+            index_kept &= fetch.dest_register() != 0;
         } else {
             let alu = Alu(slot);
-            if alu.vector_dest() == EXPORT_POSITION && alu.export() {
+            if is_position_export(&alu) {
                 break;
             }
-            if !alu.export() && alu.vector_dest() == register && alu.vector_write_mask() & mask != 0
-            {
-                return Err("rectangles: the position register is computed".into());
+            if alu.export() {
+                continue;
             }
-            // The scalar result has its own destination; x and y alone keep to what the
-            // rectangles' bounds have always accepted
-            if mask != XY
-                && !alu.export()
-                && alu.scalar_dest() == register
-                && alu.scalar_write_mask() & mask != 0
-            {
-                return Err("rectangles: the position register is computed".into());
+            for (dest, written) in [
+                (alu.vector_dest(), alu.vector_write_mask()),
+                (alu.scalar_dest(), alu.scalar_write_mask()),
+            ] {
+                if dest == register && written & used != 0 {
+                    found = None;
+                }
+                index_kept &= dest != 0 || written == 0;
             }
         }
     }
-    let fetch = found.ok_or("rectangles: no vertex fetch into the position register")?;
+    let fetch = found.ok_or("rectangles: the position is not a vertex fetch's")?;
     if !matches!(fetch.vertex_format(), FLOAT2 | FLOAT3)
         || fetch.source_register() != 0
         || fetch.vertex_source_swizzle() != 0
         || fetch.vertex_exponent_adjust() != 0
         || fetch.vertex_stride() < 2
         || fetch.predicate_select()
-        || !matches!(fetch.dest_channels(), [0, 1, ..])
     {
         return Err("rectangles: position fetch is not a plain float2/float3".into());
     }
-    Ok(fetch)
+    let fetched = if fetch.vertex_format() == FLOAT3 {
+        3
+    } else {
+        2
+    };
+    let swizzle = fetch.dest_channels();
+    let components = channels.map(|channel| u32::from(swizzle[channel as usize]));
+    let known =
+        |component: u32| component < fetched || matches!(component, SWIZZLE_ZERO | SWIZZLE_ONE);
+    if (0..4).any(|component| wanted(component) && !known(components[component])) {
+        return Err("rectangles: a position component is neither fetched nor constant".into());
+    }
+    Ok((fetch, components))
 }
 
 /// Resolve and clear have different export restrictions but both need a complete,

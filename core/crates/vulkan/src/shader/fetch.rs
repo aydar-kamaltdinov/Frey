@@ -254,8 +254,8 @@ impl Builder {
                 mask |= 1 << channel;
             }
         }
+        let dest = fetch.dest_register();
         if self.ssa_registers() {
-            let dest = fetch.dest_register();
             for channel in 0..4 {
                 if mask & (1 << channel) != 0 {
                     self.write_channel(dest, channel, values[channel as usize]);
@@ -263,8 +263,11 @@ impl Builder {
             }
             return Ok(());
         }
+        if mask.is_power_of_two() {
+            return self.write_scalar(dest, mask, false, values[mask.trailing_zeros() as usize]);
+        }
         let vector = self.vector_from_channels(values);
-        self.write(fetch.dest_register(), mask, false, vector)
+        self.write(dest, mask, false, vector)
     }
 
     /// TEX_GET_GRADIENTS: the screen-space derivatives of the source's first two components,

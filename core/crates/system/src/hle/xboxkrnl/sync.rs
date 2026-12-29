@@ -11,14 +11,14 @@ use frey_cpu::memory::Memory;
 
 use super::super::{status, Call, Failure, Outcome};
 use crate::kernel::objects::{
-    self, ObjectType, EVENT_SIZE, MUTANT_OWNER, MUTANT_SIZE, SEMAPHORE_LIMIT, SEMAPHORE_SIZE,
+    self, ObjectType, EVENT_SIZE, MUTANT_SIZE, SEMAPHORE_LIMIT, SEMAPHORE_SIZE,
 };
 use crate::kernel::scheduler::{self, Wait, WaitKind};
 
 /// KeWaitForMultipleObjects / NtWaitForMultipleObjectsEx wait type
-const WAIT_ALL: u32 = 0;
+pub(crate) const WAIT_ALL: u32 = 0;
 /// Most objects one wait may name (MAXIMUM_WAIT_OBJECTS)
-const MAXIMUM_WAIT_OBJECTS: u32 = 64;
+pub(crate) const MAXIMUM_WAIT_OBJECTS: u32 = 64;
 
 /// Starts a wait with an NT timeout (PLARGE_INTEGER, 0 for none): completes at once when
 /// possible, else parks the thread.
@@ -28,9 +28,11 @@ pub(super) fn wait(
     kind: WaitKind,
     timeout: u32,
 ) -> Result<Outcome, Failure> {
-    let now = call.kernel.clock.system_time();
+    // One fresh sample for both conversion and evaluation. The cached
+    // scheduler clock can predate an entire guest quantum.
+    let now = call.kernel.clock.deadline_time();
     let deadline = scheduler::deadline(call.memory, timeout, now)?;
-    wait_until(call, objects, kind, deadline)
+    wait_until(call, objects, kind, deadline, now)
 }
 
 /// Starts a wait that ends by `deadline` (system time; None: never)
@@ -39,8 +41,8 @@ pub(crate) fn wait_until(
     objects: Vec<u32>,
     kind: WaitKind,
     deadline: Option<u64>,
+    now: u64,
 ) -> Result<Outcome, Failure> {
-    let now = call.kernel.clock.system_time();
     let thread = call.current_thread();
     let wait = Wait {
         objects,
@@ -113,14 +115,34 @@ pub fn ke_wait_for_multiple_objects(call: &mut Call) -> Result<Outcome, Failure>
 /// NtWaitForSingleObjectEx(handle, mode, alertable, timeout)
 pub fn nt_wait_for_single_object_ex(call: &mut Call) -> Result<Outcome, Failure> {
     if let Some(outcome) = deliver_apc(call, call.argument_u32(2))? {
+        call.kernel.scheduler.sync_stats.nt[5] += 1;
         return Ok(outcome);
     }
     let handle = call.argument_u32(0);
     let timeout = call.argument_u32(3);
     let Some(object) = object(call, handle) else {
+        call.kernel.scheduler.sync_stats.nt[4] += 1;
         return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
     };
-    wait(call, vec![object], WaitKind::Any, timeout)
+    let value = (timeout != 0)
+        .then(|| call.memory.read_u64(timeout))
+        .transpose()?;
+    let now = call.kernel.clock.deadline_time();
+    let deadline = value.map(|v| scheduler::deadline_value(v as i64, now));
+    let outcome = wait_until(call, vec![object], WaitKind::Any, deadline, now)?;
+    let stats = &mut call.kernel.scheduler.sync_stats;
+    match &outcome {
+        Outcome::Return(result) => stats.immediate(
+            *result,
+            value == Some(0),
+            call.state.lr as u32,
+            handle,
+            None,
+        ),
+        Outcome::Wait(_) => stats.nt[3] += 1,
+        _ => unreachable!(),
+    }
+    Ok(outcome)
 }
 
 /// NtWaitForMultipleObjectsEx(count, handles[], type, mode, alertable, timeout)
@@ -161,7 +183,7 @@ pub fn nt_signal_and_wait_for_single_object_ex(call: &mut Call) -> Result<Outcom
             }
         }
         ObjectType::Mutant => {
-            if release_mutant(call, signal)?.is_none() {
+            if release_mutant(call, signal, false)?.is_none() {
                 return Ok(Outcome::Return(status::MUTANT_NOT_OWNED as u64));
             }
         }
@@ -176,31 +198,40 @@ pub fn nt_signal_and_wait_for_single_object_ex(call: &mut Call) -> Result<Outcom
 /// KeDelayExecutionThread(mode, alertable, PLARGE_INTEGER interval)
 pub fn ke_delay_execution_thread(call: &mut Call) -> Result<Outcome, Failure> {
     if let Some(outcome) = deliver_apc(call, call.argument_u32(1))? {
+        call.kernel.scheduler.sync_stats.delay_apc += 1;
         return Ok(outcome);
     }
     let interval = call.argument_u32(2);
-    if interval == 0 {
+    let value = (interval != 0)
+        .then(|| call.memory.read_u64(interval))
+        .transpose()?
+        .map(|v| v as i64);
+    let now = call.kernel.clock.deadline_time();
+    call.kernel.scheduler.sync_stats.delay(value, now);
+    // Keep Frey's null-pointer compatibility case distinct in the report.
+    let Some(value) = value.filter(|v| *v != 0) else {
+        return Ok(Outcome::YieldZero);
+    };
+    static LOG_LONG_DELAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *LOG_LONG_DELAYS.get_or_init(|| std::env::var_os("FREY_LOG_LONG_DELAYS").is_some())
+        && (value < -500_000 || value > 0)
+    {
+        eprintln!(
+            "long delay {value} ({:.1} ms relative) lr {:08X}",
+            -(value as f64) / 10_000.0,
+            call.state.lr as u32
+        );
+    }
+    let deadline = scheduler::deadline_value(value, now);
+    // A delay has no object to acquire or mark in Contended.
+    if deadline <= now {
         return Ok(Outcome::Yield(status::SUCCESS as u64));
     }
-    static LOG_LONG_DELAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *LOG_LONG_DELAYS.get_or_init(|| std::env::var_os("FREY_LOG_LONG_DELAYS").is_some()) {
-        // Debugging: delays over 50 ms (relative: negative 100 ns units)
-        let value = call.memory.read_u64(interval)? as i64;
-        if value < -500_000 || value > 0 {
-            eprintln!(
-                "long delay {value} ({:.1} ms relative) lr {:08X}",
-                -value as f64 / 10_000.0,
-                call.state.lr as u32
-            );
-        }
-    }
-    // A delay that is already over (Sleep(0): the interval's value is 0) gives up the rest of
-    // the quantum, as on the console; returning at once let NFS MW's main thread spin whole
-    // quanta of Sleep(0) (390 million calls per 100 s) while movie decoders waited their turn
-    match wait(call, Vec::new(), WaitKind::Delay, interval)? {
-        Outcome::Return(result) => Ok(Outcome::Yield(result)),
-        other => Ok(other),
-    }
+    Ok(Outcome::Wait(Wait {
+        objects: Vec::new(),
+        kind: WaitKind::Delay,
+        deadline: Some(deadline),
+    }))
 }
 
 // Creating objects through handles
@@ -250,16 +281,18 @@ pub fn nt_create_semaphore(call: &mut Call) -> Result<Outcome, Failure> {
 pub fn nt_create_mutant(call: &mut Call) -> Result<Outcome, Failure> {
     let handle_out = call.argument_u32(0);
     let owned = call.argument_u32(2) != 0;
-    let (object, handle) = create(
-        call,
-        MUTANT_SIZE,
-        ObjectType::Mutant,
-        if owned { 0 } else { 1 },
-    )?;
+    let object = call.data.allocate(call.memory, MUTANT_SIZE)?;
+    objects::initialize(call.memory, object, ObjectType::Mutant, 1)?;
     if owned {
         let thread = call.current_thread();
-        call.memory.write_u32(object + MUTANT_OWNER, thread)?;
+        call.kernel
+            .scheduler
+            .contended
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .acquire(call.memory, object, thread)?;
     }
+    let handle = call.kernel.handles.insert(object);
     call.memory.write_u32(handle_out, handle)?;
     Ok(Outcome::Return(status::SUCCESS as u64))
 }
@@ -334,13 +367,52 @@ pub fn nt_pulse_event(call: &mut Call) -> Result<Outcome, Failure> {
         return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
     };
     let previous = set_event_state(call, event, 1)?;
-    let now = call.kernel.clock.system_time();
+    let now = call.kernel.clock.deadline_time();
     call.kernel.scheduler.wake(call.memory, now)?;
     set_event_state(call, event, 0)?;
     if out != 0 {
         call.memory.write_u32(out, previous as u32)?;
     }
     Ok(Outcome::Return(status::SUCCESS as u64))
+}
+
+// Exclusive ERWLOCK operations (xkelib kernelext.h, exports 17 and 7).
+// Halo 4 passes the same opaque storage to initialize, acquire and release.
+// Use a synchronization event as a single permit: a successful wait consumes
+// it, even when the scheduler completes the wait later. This private layout
+// only covers exclusive access. Shared acquisition would need a reader count.
+pub fn ex_initialize_read_write_lock(call: &mut Call) -> Result<Outcome, Failure> {
+    let lock = call.argument_u32(0);
+    objects::initialize(call.memory, lock, ObjectType::SynchronizationEvent, 1)?;
+    Ok(Outcome::Return(0))
+}
+
+pub fn ex_acquire_read_write_lock_exclusive(call: &mut Call) -> Result<Outcome, Failure> {
+    let lock = call.argument_u32(0);
+    wait_until(
+        call,
+        vec![lock],
+        WaitKind::Any,
+        None,
+        call.kernel.clock.system_time(),
+    )
+}
+
+pub fn ex_release_read_write_lock(call: &mut Call) -> Result<Outcome, Failure> {
+    let lock = call.argument_u32(0);
+    let dispatcher = call
+        .kernel
+        .scheduler
+        .contended
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    objects::set_signal_state(call.memory, lock, 1)?;
+    // Let a parked waiter consume the permit before this thread can reacquire.
+    Ok(if dispatcher.waiters.contains(&lock) {
+        Outcome::Yield(0)
+    } else {
+        Outcome::Return(0)
+    })
 }
 
 // Semaphores
@@ -410,19 +482,15 @@ pub fn nt_release_semaphore(call: &mut Call) -> Result<Outcome, Failure> {
 // Mutants
 
 /// Releases one level of ownership; the previous signal state, or None when not the owner.
-fn release_mutant(call: &mut Call, mutant: u32) -> Result<Option<i32>, Failure> {
+fn release_mutant(call: &mut Call, mutant: u32, abandon: bool) -> Result<Option<i32>, Failure> {
     let thread = call.current_thread();
-    let contended = call.kernel.scheduler.contended.clone();
-    let _held = contended.lock().unwrap_or_else(|p| p.into_inner());
-    if call.memory.read_u32(mutant + MUTANT_OWNER)? != thread {
-        return Ok(None);
-    }
-    let previous = objects::signal_state(call.memory, mutant)?;
-    objects::set_signal_state(call.memory, mutant, previous + 1)?;
-    if previous + 1 > 0 {
-        call.memory.write_u32(mutant + MUTANT_OWNER, 0)?;
-    }
-    Ok(Some(previous))
+    let mut dispatcher = call
+        .kernel
+        .scheduler
+        .contended
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    Ok(dispatcher.release_mutant(call.memory, mutant, thread, abandon)?)
 }
 
 /// NtReleaseMutant(handle, PLONG previous)
@@ -432,7 +500,10 @@ pub fn nt_release_mutant(call: &mut Call) -> Result<Outcome, Failure> {
     let Some(mutant) = object(call, handle) else {
         return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
     };
-    let Some(previous) = release_mutant(call, mutant)? else {
+    if objects::object_type(call.memory, mutant)? != ObjectType::Mutant {
+        return Ok(Outcome::Return(status::OBJECT_TYPE_MISMATCH as u64));
+    }
+    let Some(previous) = release_mutant(call, mutant, false)? else {
         return Ok(Outcome::Return(status::MUTANT_NOT_OWNED as u64));
     };
     if previous_out != 0 {
@@ -444,7 +515,7 @@ pub fn nt_release_mutant(call: &mut Call) -> Result<Outcome, Failure> {
 /// KeReleaseMutant(PKMUTANT, increment, abandoned, wait) → previous state
 pub fn ke_release_mutant(call: &mut Call) -> Result<Outcome, Failure> {
     let mutant = call.argument_u32(0);
-    match release_mutant(call, mutant)? {
+    match release_mutant(call, mutant, call.argument_u32(2) != 0)? {
         Some(previous) => Ok(Outcome::Return(previous as u64)),
         None => Err(Failure::Unsupported(
             "KeReleaseMutant by a thread that does not own it".into(),
@@ -468,6 +539,7 @@ pub fn nt_close(call: &mut Call) -> Result<Outcome, Failure> {
     }
     if let Some(object) = object.filter(|&o| !call.kernel.handles.has_object(o)) {
         call.kernel.scheduler.ports.close(object);
+        call.kernel.notifications.remove_listener(object);
         call.kernel.files.open.remove(&object);
         call.kernel.thread_objects.last_handle_closed(object);
     }

@@ -10,7 +10,9 @@ use super::{GpuView, PageState, PAGE_GPU_READ};
 use crate::memory::map::{PAGE_SHIFT, PHYSICAL_PAGE_COUNT, PHYSICAL_SIZE};
 use frey_gpu::bus::{DmaSource, PendingRead, RamId, WaitForRead};
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
+use std::time::Instant;
 
 pub(super) const PAGE_DMA: u8 = 1 << 7;
 type Slot = RwLock<Option<Arc<Source>>>;
@@ -18,6 +20,7 @@ type Slot = RwLock<Option<Arc<Source>>>;
 pub(super) struct Reads {
     id: RamId,
     pages: Box<[Slot]>,
+    costs: Box<Costs>,
 }
 
 impl Reads {
@@ -25,11 +28,94 @@ impl Reads {
         Self {
             id,
             pages: (0..PHYSICAL_PAGE_COUNT).map(|_| Slot::default()).collect(),
+            costs: Box::default(),
         }
     }
 
     fn slots(&self, bytes: Range<usize>) -> &[Slot] {
         &self.pages[bytes.start >> PAGE_SHIFT..=(bytes.end - 1) >> PAGE_SHIFT]
+    }
+}
+
+// Per imported allocation. Only a pin, its commit/cancellation and a conflicting
+// writer update these counters. Ordinary stores never sample the clock.
+#[derive(Default)]
+struct Costs {
+    direct: Transfers,
+    snapshots: Transfers,
+    cancelled: Transfers,
+    busy: Transfers,
+    occupied: Transfers,
+    readback: Transfers,
+    wrong_ram: Transfers,
+    invalid: Transfers,
+    cpu_waits: Waits,
+    gpu_waits: Waits,
+}
+
+#[derive(Default)]
+struct Transfers {
+    count: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl Transfers {
+    fn record(&self, bytes: usize) {
+        self.count.fetch_add(1, Relaxed);
+        self.bytes.fetch_add(bytes as u64, Relaxed);
+    }
+}
+
+impl std::fmt::Display for Transfers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} / {}",
+            self.count.load(Relaxed),
+            self.bytes.load(Relaxed)
+        )
+    }
+}
+
+#[derive(Default)]
+struct Waits {
+    count: AtomicU64,
+    nanos: AtomicU64,
+    longest: AtomicU64,
+}
+
+impl Waits {
+    fn record(&self, nanos: u64) {
+        self.count.fetch_add(1, Relaxed);
+        self.nanos.fetch_add(nanos, Relaxed);
+        self.longest.fetch_max(nanos, Relaxed);
+    }
+}
+
+impl std::fmt::Display for Waits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} ({:.3} ms total, {:.3} ms longest)",
+            self.count.load(Relaxed),
+            self.nanos.load(Relaxed) as f64 / 1e6,
+            self.longest.load(Relaxed) as f64 / 1e6,
+        )
+    }
+}
+
+impl crate::memory::GuestMemory {
+    /// Pin requests that reached the imported allocation. A refused request
+    /// counts its full requested length, regardless of the caller's fallback.
+    pub fn dma_report(&self) -> Option<String> {
+        let c = &self.pages_state.dma_reads.as_ref()?.costs;
+        Some(format!(
+            "DMA reads (count / bytes): direct {}, snapshots {}, cancelled {}\n  \
+             DMA pin refusals (count / requested bytes): busy lock {}, page already pinned {}, pending GPU readback {}, wrong RAM {}, invalid range {}\n  \
+             DMA writer waits after commit: CPU {}, GPU thread {}",
+            c.direct, c.snapshots, c.cancelled, c.busy, c.occupied, c.readback,
+            c.wrong_ram, c.invalid, c.cpu_waits, c.gpu_waits,
+        ))
     }
 }
 
@@ -42,7 +128,10 @@ enum State {
     Pending,
     Saved(Vec<u8>),
     Direct(WaitForRead),
+    /// A direct read finished, possibly while another writer waited for the mutex.
     Done,
+    /// No GPU wait was needed (a snapshot or cancellation).
+    Skipped,
 }
 
 impl Source {
@@ -54,13 +143,32 @@ impl Source {
         }
     }
 
-    fn wait(&self, pages: &PageState) {
-        // The same mutex prevents retirement from recycling the fence during a wait.
-        let mut state = self.state.lock().unwrap();
-        if let State::Direct(wait) = &*state {
-            wait();
-            self.release_flags(pages);
-            *state = State::Done;
+    #[cold]
+    fn wait(&self, pages: &PageState, costs: &Costs) {
+        let began = Instant::now();
+        {
+            // Retirement must not recycle the fence while a writer waits.
+            let mut state = self.state.lock().unwrap();
+            match &*state {
+                State::Direct(wait) => {
+                    wait();
+                    self.release_flags(pages);
+                    *state = State::Done;
+                }
+                State::Done => {} // Include a writer queued behind another waiter or retirement.
+                State::Pending | State::Saved(_) | State::Skipped => return,
+            }
+        }
+        let nanos = began.elapsed().as_nanos() as u64;
+        if pages
+            .gpu_wait()
+            .thread
+            .as_ref()
+            .is_some_and(|t| t.id() == std::thread::current().id())
+        {
+            costs.gpu_waits.record(nanos);
+        } else {
+            costs.cpu_waits.record(nanos);
         }
     }
 }
@@ -92,7 +200,7 @@ fn lock_writer<'a>(
                 source.release_flags(pages);
             }
             State::Direct(_) => return Err(source.clone()),
-            State::Saved(_) | State::Done => {}
+            State::Saved(_) | State::Done | State::Skipped => {}
         }
     }
     Ok(guard)
@@ -101,6 +209,14 @@ fn lock_writer<'a>(
 impl PageState {
     pub(in crate::memory) fn enable_dma_reads(&mut self, id: RamId) {
         self.dma_reads = Some(Reads::new(id));
+    }
+
+    /// Best-effort classification of a trapped store. Never wait for a pin or
+    /// retirement, which can hold the slot while acquiring the views lock.
+    pub(super) fn dma_overlaps(&self, page: usize, write: Range<usize>) -> Option<bool> {
+        let slot = self.dma_reads.as_ref()?.pages[page].try_read().ok()?;
+        let source = slot.as_ref()?;
+        Some(write.start < source.bytes.end && source.bytes.start < write.end)
     }
 
     /// A pin may have started since the caller checked the page flags.
@@ -121,6 +237,20 @@ impl PageState {
     /// Keep a write inside its page locks, never across wakeups or renderer calls.
     #[inline]
     pub(in crate::memory) fn writing<T>(
+        &self,
+        base: *const u8,
+        start: usize,
+        len: usize,
+        write: impl FnOnce() -> T,
+    ) -> T {
+        self.dma_writing(base, start, len, || match &self.reservations {
+            Some(reservations) => reservations.writing(start, len, write),
+            None => write(),
+        })
+    }
+
+    #[inline]
+    pub(in crate::memory) fn dma_writing<T>(
         &self,
         base: *const u8,
         start: usize,
@@ -151,7 +281,7 @@ impl PageState {
                     Err(read) => read,
                 }
             };
-            conflict.wait(self);
+            conflict.wait(self, &reads.costs);
         }
     }
 }
@@ -173,21 +303,32 @@ impl GpuView {
         length: u32,
     ) -> Option<Box<dyn PendingRead>> {
         let reads = self.pages.dma_reads.as_ref()?;
+        let costs = &reads.costs;
+        let length = length as usize;
         if !Arc::ptr_eq(&reads.id, ram) {
+            costs.wrong_ram.record(length);
             return None;
         }
         let start = address as usize;
-        let end = start.checked_add(length as usize)?;
-        if end <= start || end > PHYSICAL_SIZE {
+        let Some(end) = start
+            .checked_add(length)
+            .filter(|&end| end > start && end <= PHYSICAL_SIZE)
+        else {
+            costs.invalid.record(length);
             return None;
-        }
+        };
         let bytes = start..end;
-        let mut slots: Vec<_> = reads
+        let Some(mut slots) = reads
             .slots(bytes.clone())
             .iter()
             .map(|slot| slot.try_write().ok())
-            .collect::<Option<_>>()?;
+            .collect::<Option<Vec<_>>>()
+        else {
+            costs.busy.record(length);
+            return None;
+        };
         if slots.iter().any(|slot| slot.is_some()) {
+            costs.occupied.record(length);
             return None;
         }
         let pages: Vec<_> = (start >> PAGE_SHIFT..=(end - 1) >> PAGE_SHIFT).collect();
@@ -195,7 +336,18 @@ impl GpuView {
             .iter()
             .any(|&p| self.pages.flags(p) & PAGE_GPU_READ != 0)
         {
+            costs.readback.record(length);
             return None;
+        }
+        // A paged JIT store might already have passed its private mask.
+        // Use the caller's immediate copy instead of waiting with slots held.
+        if let Some(reservations) = &self.pages.reservations {
+            if pages.iter().any(|&page| {
+                self.pages.flags(page) & super::PAGE_STORE_TRAP != 0 && !reservations.can_pin(page)
+            }) {
+                costs.busy.record(length);
+                return None;
+            }
         }
         let source = Arc::new(Source {
             bytes,
@@ -214,22 +366,41 @@ impl GpuView {
 
 impl PendingRead for DmaRead {
     fn commit(self: Box<Self>, wait: WaitForRead) -> DmaSource {
-        let mut state = self.source.state.lock().unwrap();
-        if let State::Saved(data) = std::mem::replace(&mut *state, State::Done) {
-            return DmaSource::Snapshot(data);
+        let costs = &self.pages.dma_reads.as_ref().unwrap().costs;
+        let snapshot = {
+            let mut state = self.source.state.lock().unwrap();
+            if let State::Saved(data) = std::mem::replace(&mut *state, State::Skipped) {
+                Some(data)
+            } else {
+                *state = State::Direct(wait);
+                None
+            }
+        };
+        if let Some(data) = snapshot {
+            costs.snapshots.record(data.len());
+            DmaSource::Snapshot(data)
+        } else {
+            costs.direct.record(self.source.bytes.len());
+            DmaSource::Direct(self)
         }
-        *state = State::Direct(wait);
-        drop(state);
-        DmaSource::Direct(self)
     }
 }
 
 impl Drop for DmaRead {
     fn drop(&mut self) {
-        // Finish any concurrent fence wait before the owner can reuse the fence.
-        *self.source.state.lock().unwrap() = State::Done;
-
         let reads = self.pages.dma_reads.as_ref().unwrap();
+        // Finish any concurrent fence wait before the owner can reuse the fence.
+        {
+            let mut state = self.source.state.lock().unwrap();
+            match *state {
+                State::Pending | State::Saved(_) => {
+                    *state = State::Skipped;
+                    reads.costs.cancelled.record(self.source.bytes.len());
+                }
+                State::Direct(_) => *state = State::Done,
+                State::Done | State::Skipped => {}
+            }
+        }
         let first = self.source.bytes.start >> PAGE_SHIFT;
         for (i, slot) in reads.slots(self.source.bytes.clone()).iter().enumerate() {
             let mut slot = slot.write().unwrap();
@@ -256,6 +427,81 @@ mod tests {
         let mut pages = PageState::default();
         pages.enable_dma_reads(id.clone());
         (GuestMemory::with_pages(pages), id)
+    }
+
+    #[test]
+    fn report_counts_whole_reads_at_commit_and_separates_cancelled_reads() {
+        let (mut memory, id) = memory();
+        let gpu = memory.gpu_view();
+        let start = PAGE_SIZE - 4;
+        let read = gpu.try_dma_read(&id, start, 16).unwrap();
+        assert_eq!(gpu.pages.dma_overlaps(0, 0..start as usize), Some(false));
+        assert_eq!(
+            gpu.pages
+                .dma_overlaps(1, PAGE_SIZE as usize..PAGE_SIZE as usize + 1),
+            Some(true)
+        );
+        memory.write_u32(PHYSICAL_64K_BASE + PAGE_SIZE, 1).unwrap();
+        memory.write_u32(PHYSICAL_64K_BASE + start, 2).unwrap();
+        assert!(matches!(read.commit(no_wait()), DmaSource::Snapshot(_)));
+        let cancelled = gpu.try_dma_read(&id, start, 8).unwrap();
+        memory.write_u32(PHYSICAL_64K_BASE + start, 3).unwrap();
+        drop(cancelled);
+        assert_eq!(gpu.pages.dma_overlaps(0, 0..1), None);
+        let direct = gpu.try_dma_read(&id, start, 12).unwrap().commit(no_wait());
+        drop(direct);
+        let report = memory.dma_report().unwrap();
+        assert!(report.contains("direct 1 / 12, snapshots 1 / 16, cancelled 1 / 8"));
+        assert!(report.contains("DMA writer waits after commit: CPU 0"));
+    }
+
+    #[test]
+    fn report_distinguishes_pin_refusals_and_counts_requested_bytes() {
+        let (mut memory, id) = memory();
+        let gpu = memory.gpu_view();
+        assert!(gpu.try_dma_read(&RamId::default(), 0, 3).is_none());
+        assert!(gpu.try_dma_read(&id, PHYSICAL_SIZE as u32 - 1, 5).is_none());
+        let held = gpu.try_dma_read(&id, PAGE_SIZE, 4).unwrap();
+        assert!(gpu.try_dma_read(&id, PAGE_SIZE - 1, 7).is_none());
+        drop(held);
+        memory
+            .with_direct_ram_words(PHYSICAL_64K_BASE, 1, |_| {
+                assert!(gpu.try_dma_read(&id, 0, 9).is_none());
+            })
+            .unwrap();
+        gpu.pages.protect_gpu_read(0, 4);
+        assert!(gpu.try_dma_read(&id, 0, 11).is_none());
+        gpu.pages.unprotect_gpu_read(0, 4);
+        let report = memory.dma_report().unwrap();
+        assert!(report.contains("busy lock 1 / 9, page already pinned 1 / 7"));
+        assert!(
+            report.contains("pending GPU readback 1 / 11, wrong RAM 1 / 3, invalid range 1 / 5")
+        );
+    }
+
+    #[test]
+    fn report_attributes_waits_only_to_writers_of_committed_sources() {
+        let (mut memory, id) = memory();
+        let mut gpu = memory.gpu_view();
+        let _worker = gpu.register_worker();
+        let cpu_read = gpu.try_dma_read(&id, 0, 4).unwrap().commit(Arc::new(|| {}));
+        let gpu_read = gpu
+            .try_dma_read(&id, PAGE_SIZE, 4)
+            .unwrap()
+            .commit(Arc::new(|| {}));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                memory.write_u32(PHYSICAL_64K_BASE, 1).unwrap();
+                memory.write_u32(PHYSICAL_64K_BASE, 2).unwrap();
+            });
+        });
+        gpu.write_physical(PAGE_SIZE, 3);
+        drop((cpu_read, gpu_read));
+        let costs = &gpu.pages.dma_reads.as_ref().unwrap().costs;
+        for waits in [&costs.cpu_waits, &costs.gpu_waits] {
+            assert_eq!(waits.count.load(Relaxed), 1);
+            assert_eq!(waits.nanos.load(Relaxed), waits.longest.load(Relaxed));
+        }
     }
 
     #[test]

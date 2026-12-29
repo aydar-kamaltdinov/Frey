@@ -27,7 +27,7 @@ Commands:
         frey-run (frey-target/cargo/release) with frame-timed presses (FREY_PRESS) and shots
         (FREY_SHOTS); frey-run exits after the last shot.
     refshots.py reference <scenario> <out dir> [--device SERIAL] [--time-scale K]
-                          [--game-title TEXT]
+                          [--game-title TEXT] [--tile X,Y]
         Opens the reference emulator, taps the game whose title contains TEXT in its game
         list (found in the screen's accessibility tree, uiautomator dump), waits until the
         game screen is up (EmulatorHostActivity on top), then plays the scenario with
@@ -35,7 +35,7 @@ Commands:
         the shots are the reference for later Frey runs. The emulator is closed (force-stop)
         after the last shot, also when the run fails.
     refshots.py record <app: reference|frey> <out.mp4> [--seconds N] [--device SERIAL]
-                       [--game-title TEXT]
+                       [--game-title TEXT] [--tile X,Y]
         Starts the game in the app on the device, records its screen (screenrecord) for N
         seconds without input (the intro and attract movies), pulls the video and closes the
         app: reference footage to compare movie playback with.
@@ -81,9 +81,7 @@ SCROLL_SWIPE = ("960", "800", "960", "350", "300")
 # from an intent)
 FREY_LAUNCH_BUTTON = ("1166", "758")
 GAME_TIMEOUT = 60
-# How long the game list takes to show before a --tile tap
-TILE_WAIT_SECONDS = 15
-# How often the reference run checks for the game screen while waiting
+# Poll at most twice a second between Android UI probes.
 POLL_SECONDS = 0.5
 COMPARE_HEIGHT = 540
 
@@ -180,12 +178,15 @@ def reference_on_top(device):
     return any(REFERENCE_PACKAGE in line and REFERENCE_GAME_ACTIVITY in line for line in resumed)
 
 
-def find_text(device, text):
-    """Center of the first on-screen element whose text contains `text`, if any."""
+def dump_ui(device):
     # A failed dump leaves no file (not an older screen's)
     adb_output(device, "shell", "rm", "-f", UI_DUMP)
     adb_output(device, "shell", "uiautomator", "dump", UI_DUMP)
-    xml = adb_output(device, "shell", "cat", UI_DUMP).decode(errors="replace")
+    return adb_output(device, "shell", "cat", UI_DUMP).decode(errors="replace")
+
+
+def find_text(xml, text):
+    """Center of the first on-screen element whose text contains the title."""
     for match in re.finditer(r'text="([^"]*)"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', xml):
         if text.lower() in match.group(1).lower():
             x0, y0, x1, y1 = map(int, match.groups()[1:])
@@ -193,9 +194,8 @@ def find_text(device, text):
     return None
 
 
-def find_exact(device, text):
+def find_exact(xml, text):
     """Center of an element whose text is exactly `text`, if any."""
-    xml = adb_output(device, "shell", "cat", UI_DUMP).decode(errors="replace")
     for match in re.finditer(r'text="([^"]*)"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', xml):
         if match.group(1) == text:
             x0, y0, x1, y1 = map(int, match.groups()[1:])
@@ -209,23 +209,72 @@ def wait_until(condition, timeout):
         result = condition()
         if result:
             return result
-        time.sleep(POLL_SECONDS)
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(POLL_SECONDS, remaining))
     return None
 
 
+def launcher_focused(device, launcher):
+    """Match both the short and fully qualified Android component names."""
+    package, activity = launcher.split("/")
+    if activity.startswith("."):
+        activity = package + activity
+    windows = adb_output(device, "shell", "dumpsys", "window").decode(errors="replace")
+    focused = re.search(r"mCurrentFocus=Window\{[^\n}]*\s([^\s}]+/[^\s}]+)", windows)
+    return focused is not None and focused.group(1) in (launcher, f"{package}/{activity}")
+
+
+def wait_for_tile(device, launcher, place):
+    """Use a clickable target at the supplied position, or a stable screen if no tree exists."""
+    x, y = place
+    package = launcher.split("/")[0]
+    previous = None
+
+    def ready():
+        nonlocal previous
+        if not launcher_focused(device, launcher):
+            previous = None
+            return False
+        xml = dump_ui(device)
+        if "<node " in xml:
+            previous = None
+            for node in re.findall(r"<node [^>]+>", xml):
+                if f'package="{package}"' not in node:
+                    continue
+                if 'clickable="true"' not in node or 'enabled="true"' not in node:
+                    continue
+                bounds = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', node)
+                if bounds:
+                    left, top, right, bottom = map(int, bounds.groups())
+                    if left <= x < right and top <= y < bottom:
+                        return True
+            return False
+        # Some Android sessions never return an accessibility root. Require
+        # two identical captures while the launcher retains focus.
+        screen = adb_output(device, "exec-out", "screencap", "-p")
+        # Reject empty or truncated ADB output using the PNG signature and IEND chunk.
+        complete = screen.startswith(b"\x89PNG\r\n\x1a\n") and screen.endswith(b"IEND\xaeB\x60\x82")
+        stable = complete and screen == previous
+        previous = screen
+        return stable
+
+    return wait_until(ready, LIST_TIMEOUT) and launcher_focused(device, launcher)
+
+
 def start_reference_game(args, launcher=REFERENCE_LAUNCHER, launch_fallback=None):
-    adb(args.device, "shell", "am", "start", "-n", launcher)
+    adb(args.device, "shell", "am", "start", "-W", "-n", launcher)
 
     def game_tile():
-        place = find_text(args.device, args.game_title)
+        xml = dump_ui(args.device)
+        place = find_text(xml, args.game_title)
         # A failed dump (uiautomator's "null root node" while the app starts) says nothing
         # about the screen: try again rather than scroll
-        dumped = adb_output(args.device, "shell", "ls", UI_DUMP).strip().endswith(b".xml")
-        if place is None and dumped:
+        if place is None and "<node " in xml:
             # A dialog over the list hides it from the tree: close it
             dialog = False
             for button in DIALOG_BUTTONS:
-                spot = find_exact(args.device, button)
+                spot = find_exact(xml, button)
                 if spot:
                     adb(args.device, "shell", "input", "tap", str(spot[0]), str(spot[1]))
                     print(f"closed a dialog ({button})")
@@ -238,7 +287,8 @@ def start_reference_game(args, launcher=REFERENCE_LAUNCHER, launch_fallback=None
     # uiautomator may fail to read the screen for a whole session: --tile gives the spot
     place = getattr(args, "tile", None)
     if place:
-        time.sleep(TILE_WAIT_SECONDS)
+        if not wait_for_tile(args.device, launcher, place):
+            sys.exit(f"could not confirm a ready game tile at {place} in {launcher}")
     else:
         place = wait_until(game_tile, LIST_TIMEOUT)
     if place is None:
@@ -247,10 +297,12 @@ def start_reference_game(args, launcher=REFERENCE_LAUNCHER, launch_fallback=None
     print(f"tapped '{args.game_title}' at {place}")
 
     def launch_button():
-        adb_output(args.device, "shell", "uiautomator", "dump", UI_DUMP)
-        return next((spot for b in LAUNCH_BUTTONS if (spot := find_exact(args.device, b))), None)
+        xml = dump_ui(args.device)
+        return next((spot for b in LAUNCH_BUTTONS if (spot := find_exact(xml, b))), None)
 
-    spot = wait_until(launch_button, LAUNCH_BUTTON_TIMEOUT) or launch_fallback
+    spot = wait_until(launch_button, LAUNCH_BUTTON_TIMEOUT)
+    if not spot and launch_fallback and launcher_focused(args.device, launcher):
+        spot = launch_fallback
     if spot:
         adb(args.device, "shell", "input", "tap", str(spot[0]), str(spot[1]))
         print(f"tapped the launch button at {spot}")
@@ -279,7 +331,9 @@ def play_reference(args):
     recordings = []
     for step in steps:
         due = started + step.seconds * args.time_scale
-        time.sleep(max(0.0, due - time.monotonic()))
+        remaining = due - time.monotonic()
+        if remaining > 0:
+            time.sleep(remaining)
         late = time.monotonic() - due
         if step.action == "press":
             button = step.args[0].upper()
@@ -355,6 +409,12 @@ def compare(args):
     print("\n".join(lines) or "no shots in common")
 
 
+def tile_coordinates(text):
+    if not re.fullmatch(r"\d+,\d+", text):
+        raise argparse.ArgumentTypeError("expected nonnegative tile coordinates X,Y")
+    return tuple(map(int, text.split(",")))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -369,16 +429,16 @@ def main():
     reference.add_argument("--device", default=DEFAULT_DEVICE)
     reference.add_argument("--time-scale", type=float, default=1.0)
     reference.add_argument("--game-title", default=DEFAULT_GAME_TITLE)
-    reference.add_argument("--tile", type=lambda text: tuple(map(int, text.split(","))),
-                           help="X,Y of the game's tile, tapped after a few seconds instead of finding it")
+    reference.add_argument("--tile", type=tile_coordinates,
+                           help="X,Y of a game tile, tapped once the launcher is ready")
     footage = commands.add_parser("record")
     footage.add_argument("app", choices=["reference", "frey"])
     footage.add_argument("out")
     footage.add_argument("--seconds", type=int, default=90)
     footage.add_argument("--device", default=DEFAULT_DEVICE)
     footage.add_argument("--game-title", default=DEFAULT_GAME_TITLE)
-    footage.add_argument("--tile", type=lambda text: tuple(map(int, text.split(","))),
-                         help="X,Y of the game's tile, tapped after a few seconds instead of finding it")
+    footage.add_argument("--tile", type=tile_coordinates,
+                         help="X,Y of a game tile, tapped once the launcher is ready")
     both = commands.add_parser("compare")
     both.add_argument("reference")
     both.add_argument("frey")

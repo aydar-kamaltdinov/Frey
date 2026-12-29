@@ -4,6 +4,8 @@
 //! Capture named frames and measure intervals between frame markers.
 //! Saving a PNG pauses guest execution while the video clock keeps advancing.
 //! Use FREY_SHOTS=@f30,@f210 to measure without image or memory captures.
+//! Unnamed markers also report CLOCK_MONOTONIC for joining device power
+//! readings and simpleperf samples from the same boot.
 
 use super::{save_front_buffer, System};
 use std::time::Instant;
@@ -73,15 +75,38 @@ impl BudgetPoint {
             .iter()
             .map(|(&thread, &(_, instructions, nanos))| (thread, (nanos, instructions)))
             .collect();
+        let mut counters = system.repeat_profile();
         let graphics = &system.kernel.graphics;
         let (frame, renderer) = {
             let processor = graphics.processor();
+            if let Some(rows) = counters.as_mut() {
+                let stats = &processor.statistics;
+                rows.extend([
+                    ("gpu.draws".to_owned(), stats.draws),
+                    ("gpu.packets".to_owned(), stats.packets),
+                    ("gpu.process".to_owned(), stats.process_calls),
+                    ("gpu.no_packet".to_owned(), stats.no_packet_polls),
+                    ("gpu.wait".to_owned(), stats.wait_checks),
+                    ("gpu.blocked".to_owned(), stats.wait_blocked),
+                    ("gpu.retry".to_owned(), stats.wait_retries),
+                    ("gpu.same_wait".to_owned(), stats.wait_retries_unchanged),
+                ]);
+            }
             let work = processor
                 .renderer
                 .as_ref()
                 .and_then(|renderer| renderer.completed_work());
             (processor.frames, work)
         };
+        if let Some(mut rows) = counters {
+            use std::fmt::Write;
+            rows.sort_unstable();
+            let mut output = String::new();
+            for (key, n) in rows {
+                writeln!(output, "repeat\t{frame}\t{key}\t{n}").unwrap();
+            }
+            print!("{output}");
+        }
         Self {
             frame,
             at: Instant::now(),
@@ -131,11 +156,15 @@ impl Shots {
         while self.pending.first().is_some_and(|(_, at)| *at <= frame) {
             let (name, at) = self.pending.remove(0);
             if name.is_empty() {
+                let stamp = monotonic_nanos();
                 println!(
                     "mark at frame {frame} (asked {at}) after {:.6} s (cpu {:.6} s)",
                     self.started.elapsed().as_secs_f64(),
                     process_cpu_seconds()
                 );
+                if let Some(ns) = stamp {
+                    println!("frame clock {frame} monotonic_ns {ns}");
+                }
                 self.budget(system);
                 continue;
             }
@@ -247,6 +276,24 @@ impl Shots {
         }
         self.last = Some(now);
     }
+}
+
+fn monotonic_nanos() -> Option<u128> {
+    let mut time = std::mem::MaybeUninit::uninit();
+    // SAFETY: clock_gettime initializes the timespec on success.
+    let time = unsafe {
+        if libc::clock_gettime(libc::CLOCK_MONOTONIC, time.as_mut_ptr()) != 0 {
+            return None;
+        }
+        time.assume_init()
+    };
+    Some(std::time::Duration::new(time.tv_sec as u64, time.tv_nsec as u32).as_nanos())
+}
+
+#[test]
+fn frame_markers_use_the_device_monotonic_clock() {
+    let first = monotonic_nanos().unwrap();
+    assert!(monotonic_nanos().unwrap() >= first);
 }
 
 /// User and system CPU time of the process so far: speed comparisons that other programs

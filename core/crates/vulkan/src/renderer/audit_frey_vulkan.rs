@@ -909,6 +909,104 @@ fn colour_band_leaves_packed_depth_rows_for_an_8888_fetch() {
     );
 }
 
+/// A 2:10:10:10 fetch spans swapped RGBA bytes, a separately resolved 2:10:10:10
+/// band and unwritten rows. Only the missing rows may fall back to the cleared base.
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn mixed_resolve_bands_preserve_each_word_for_a_2101010_fetch() {
+    const WIDTH: u32 = 32;
+    const ROWS: u32 = 32;
+    const BASE: u32 = 0x4000;
+    const MIDDLE: u32 = BASE + WIDTH * ROWS * 4;
+    const RGBA: vk::Format = vk::Format::R8G8B8A8_UNORM;
+    const PACKED: vk::Format = vk::Format::A2B10G10R10_UNORM_PACK32;
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    let mut bus = frey_gpu::replay::ReplayBus::default();
+    bus.registers().set(reg::RB_SURFACE_INFO, WIDTH);
+    let target = renderer.color_target(&mut bus).unwrap();
+    let band = vk::Rect2D {
+        offset: vk::Offset2D::default(),
+        extent: vk::Extent2D {
+            width: WIDTH,
+            height: ROWS,
+        },
+    };
+    renderer
+        .ensure_resolve_output(BASE, WIDTH, 3 * ROWS, RGBA, 4, false, false)
+        .unwrap();
+    renderer.resolved.get_mut(&BASE).unwrap().swapped = true;
+    renderer
+        .ensure_resolve_output(MIDDLE, WIDTH, ROWS, PACKED, 4, false, false)
+        .unwrap();
+
+    // Warm the cache with just the top band, resolve opaque red into the separate
+    // image, then overwrite those rows in the base. The last band stays untouched.
+    for (address, y, clear, middle) in [
+        (BASE, 0, 0xA65C_3412, 0u32),
+        (MIDDLE, 0, 0xFF00_00FF, 0xC000_03FF),
+        (BASE, ROWS as i32, 0x628B_CDEF, 0x62EF_CD8B),
+    ] {
+        bus.registers().set(reg::RB_COLOR_CLEAR, clear);
+        renderer
+            .clear_rect(&mut bus, target, band, true, false)
+            .unwrap();
+        renderer.target_rows(target, ROWS).unwrap();
+        renderer.claim_colour_read(target, band).unwrap();
+        renderer
+            .transition_rows(target, ROWS, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .unwrap();
+        renderer
+            .copy_by_drawing(DrawnCopy {
+                source: renderer.targets[&target].image.view,
+                address,
+                layer: None,
+                area: vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y },
+                    ..band
+                },
+                delta: [0, -y],
+                scale: 1.0,
+                gather: crate::copy::Gather::Texel,
+                clamp: crate::copy::Clamp::None,
+            })
+            .unwrap();
+
+        for format in [FORMAT_2_10_10_10, FORMAT_2_10_10_10_AS_16_16_16_16] {
+            let words = [
+                1 << 31 | 1 << 22 | FETCH_TYPE_TEXTURE,
+                BASE | format,
+                (WIDTH - 1) | ((3 * ROWS - 1) << 13),
+                (1 << 3 | 2 << 6 | 3 << 9) << 1,
+                0,
+                TEXTURE_DIMENSION_2D << 9,
+            ];
+            let view = renderer.texture_words(&mut bus, words).unwrap();
+            renderer.finish().unwrap();
+            let crop = renderer
+                .cropped
+                .values()
+                .find(|crop| crop.image.image == view.image)
+                .expect("assembled 2:10:10:10 texture");
+            assert_eq!(crop.image.format, PACKED);
+            let bytes = renderer
+                .context
+                .read_image(&crop.image, crop.layout)
+                .unwrap();
+            let stride = (WIDTH * ROWS * 4) as usize;
+            assert_eq!(bytes.len(), 3 * stride);
+            for (index, expected) in [0xA612_345C, middle, 0].into_iter().enumerate() {
+                for pixel in bytes[index * stride..(index + 1) * stride].chunks_exact(4) {
+                    assert_eq!(
+                        pixel,
+                        expected.to_le_bytes(),
+                        "fetch {format}, band {index} after clear {clear:08X}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Predicated tiling side by side: two depth tiles of a narrow EDRAM surface resolved into
 /// one destination twice as wide, the second a tile on (Far Cry 3's 1280-wide depth from an
 /// 880-wide surface). Both land in one output, the second at its columns.
@@ -1047,12 +1145,12 @@ fn depth_only_draw_stays_in_the_open_pass_on_its_depth() {
     renderer.end_pass(PassEnd::Debugging);
     renderer.draw(&mut bus, &draw).unwrap();
     assert!(renderer.pass == Some(([None; MAX_TARGETS], DEPTH_BASE)));
-    assert_eq!(renderer.pass_depth, (DEPTH_BASE, 32, 1, 0));
+    assert_eq!(renderer.pass_depth, DepthKey::new(DEPTH_BASE, 32, 1, 0));
     bus.registers.set(reg::RB_SURFACE_INFO, 64);
     renderer.draw(&mut bus, &draw).unwrap();
-    assert_eq!(renderer.pass_depth, (DEPTH_BASE, 64, 1, 0));
+    assert_eq!(renderer.pass_depth, DepthKey::new(DEPTH_BASE, 64, 1, 0));
     assert_eq!(renderer.passes_begun[0], begun + 2);
-    assert!(renderer.depth_targets.contains_key(&(DEPTH_BASE, 64, 1, 0)));
+    assert!(renderer.depth_targets.contains_key(&renderer.pass_depth));
 
     renderer.finish().unwrap();
 }
@@ -1242,6 +1340,43 @@ fn continuous_quad_patches_are_tessellated_by_the_level() {
         [v(0, 0), v(0, 1), v(1, 1), v(0, 0), v(1, 1), v(1, 0)]
     );
     assert_eq!(*source.iter().max().unwrap(), v(16, 16));
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn adaptive_triangle_cache_tracks_subdivision_changes() {
+    const BASE: u32 = 0x4000;
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    let mut bus = frey_gpu::replay::ReplayBus::default();
+    let r = bus.registers();
+    r.set(reg::VGT_HOS_CNTL, TESS_MODE_ADAPTIVE);
+    r.set(reg::VGT_HOS_MAX_TESS_LEVEL, 15f32.to_bits());
+    r.set(reg::VGT_INDX_OFFSET, 7); // Does not apply to edge factors.
+    let draw = Draw {
+        opcode: 0,
+        initiator: (6 << 16) | (1 << 11) | primitive::TRIANGLE_PATCH,
+        payload: &[BASE, 0], // Two triples of little-endian f32 factors.
+        vertex_shader: &[],
+        pixel_shader: &[],
+        vertex_hash: 0,
+        pixel_hash: 0,
+    };
+    let (mut scratch, mut source) = (vec![u32::MAX; 32], Vec::new());
+    // The second patch stays at one segment. Reuse both scratch buffers across draws.
+    let mut prepare = |edge: f32| {
+        bus.write_bytes(BASE, &edge.to_le_bytes());
+        let list = renderer
+            .prepared_indices(&mut bus, &draw, false, false, &mut scratch, &mut source)
+            .unwrap();
+        let range = list.range.expect("cached grid");
+        (range.first_index, range.count)
+    };
+    let original = prepare(0.25);
+    assert_eq!(original.1, 3 * (2 * 2 + 1));
+    assert_eq!(prepare(1.0), original);
+    assert_eq!(prepare(1.25).1, 3 * (3 * 3 + 1));
+    assert_eq!(prepare(0.5), original);
+    assert_eq!(renderer.index_cache.reused, 2);
 }
 
 /// Adaptive input supplies four edge factors per quad, not patch numbers.
@@ -1681,6 +1816,64 @@ fn copies_after_a_refused_one(polled: bool) -> u64 {
 fn a_texture_whose_copy_was_refused_is_copied_by_the_second_try() {
     assert_eq!(copies_after_a_refused_one(false), 2, "watched");
     assert_eq!(copies_after_a_refused_one(true), 2, "polled");
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn a_refused_volume_copy_cannot_reuse_a_hash_from_an_expired_polling_window() {
+    const ADDRESS: u32 = 0x1000;
+    const ORIGINAL: u8 = 0xAA;
+    // 16 x 8 x 2 texels, with both row and slice padding.
+    let words = [
+        FETCH_TYPE_TEXTURE | (1 << 22),
+        ADDRESS | FORMAT_8_8_8_8,
+        15 | (7 << 11) | (1 << 22),
+        0,
+        0,
+        TEXTURE_DIMENSION_3D << 9,
+    ];
+    let fetch = FetchConstant::decode(&words);
+    let mut bus = CountedMemory {
+        registers: Default::default(),
+        bytes: vec![0; 0x4000],
+        version: 1,
+    };
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    let upload = |renderer: &mut VulkanRenderer, bus: &mut CountedMemory| {
+        renderer.texture_volume(bus, ADDRESS, &words, &fetch)
+    };
+    upload(&mut renderer, &mut bus).unwrap();
+    for value in [1, 2, 3, ORIGINAL] {
+        renderer.frames += 1;
+        bus.rewrite(value);
+        upload(&mut renderer, &mut bus).unwrap();
+        renderer.flush().unwrap();
+    }
+    let history = renderer.textures.values().next().unwrap().volatility;
+    assert!(history.is_polled(renderer.frames));
+    renderer.frames = history.volatile_until;
+    // Regular versioned uploads replace the image while polling is inactive.
+    for value in [4, 5, 6] {
+        bus.rewrite(value);
+        upload(&mut renderer, &mut bus).unwrap();
+        renderer.flush().unwrap();
+        renderer.frames += 1;
+    }
+    // Polling resumes with the old bytes, but the upload cannot fit in this slot.
+    bus.rewrite(ORIGINAL);
+    renderer.reserve(UPLOAD_BYTES).unwrap();
+    renderer.preparing_draw = true;
+    let refused = upload(&mut renderer, &mut bus);
+    assert!(refused.is_err() && renderer.restart_draw);
+    renderer.preparing_draw = false;
+    upload(&mut renderer, &mut bus).unwrap();
+    renderer.finish().unwrap();
+    let image = &renderer.textures.values().next().unwrap().image;
+    let first_slice = renderer
+        .context
+        .read_image(image, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .unwrap();
+    assert_eq!(first_slice[0], ORIGINAL);
 }
 
 /// A palette can be rebound shorter than the copy already in the vertex cache.

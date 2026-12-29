@@ -46,7 +46,7 @@ fn hresult_from_win32(error: u64) -> u64 {
 pub fn xam_user_get_xuid(call: &mut Call) -> Result<Outcome, Failure> {
     let index = call.argument_u32(0);
     let out = call.argument_u32(2);
-    let Some(profile) = call.kernel.profiles.user(index).cloned() else {
+    let Some(profile) = call.kernel.profiles.user(index) else {
         return Ok(Outcome::Return(hresult_from_win32(ERROR_NOT_LOGGED_ON)));
     };
     call.memory.write_u64(out, profile.xuid)?;
@@ -111,11 +111,26 @@ pub fn xam_user_get_device_context(call: &mut Call) -> Result<Outcome, Failure> 
 pub fn xam_user_check_privilege(call: &mut Call) -> Result<Outcome, Failure> {
     let index = call.argument_u32(0);
     let out = call.argument_u32(2);
-    if call.kernel.profiles.user(index).is_none() {
-        return Ok(Outcome::Return(ERROR_NOT_LOGGED_ON));
+    let state = call.kernel.profiles.signin_state(index);
+    Ok(Outcome::Return(check_local_privilege(
+        call.memory,
+        state,
+        out,
+    )?))
+}
+
+/// Both the kernel and workers return the same local-only privilege result.
+/// Signing out invalidates the cached state. The output address is per call.
+pub(crate) fn check_local_privilege(
+    memory: &mut crate::memory::GuestMemory,
+    state: u32,
+    out: u32,
+) -> Result<u64, frey_cpu::memory::MemoryFault> {
+    if state == profiles::NOT_SIGNED_IN {
+        return Ok(ERROR_NOT_LOGGED_ON);
     }
-    call.memory.write_u32(out, 0)?;
-    Ok(Outcome::Return(ERROR_SUCCESS))
+    memory.write_u32(out, 0)?;
+    Ok(ERROR_SUCCESS)
 }
 
 // Profile settings (layouts: XDK/GFWL public documentation of xonline.h)
@@ -200,13 +215,14 @@ pub fn xam_user_read_profile_settings(call: &mut Call) -> Result<Outcome, Failur
         } else {
             call.memory.read_u64(xuids + 8 * profile)?
         };
-        let owner = reading_xuid(call, xuid, user);
+        let settings =
+            reading_xuid(call, xuid, user).map(|owner| call.kernel.profile_settings(owner, title));
         for index in 0..count {
             let id = call.memory.read_u32(ids + 4 * index)?;
             // A value stored with another type than its id's (written before the id decided
             // the type) is not this setting's: it reads as never written
-            let stored = owner
-                .and_then(|owner| call.kernel.profile_settings(owner, title).get(&id).cloned())
+            let stored = settings
+                .and_then(|settings| settings.get(&id).cloned())
                 .filter(|value| value.data_type == (id >> SETTING_TYPE_SHIFT) as u8);
             asked.push((xuid, id, stored));
         }
@@ -319,13 +335,15 @@ pub fn xam_user_write_profile_settings(call: &mut Call) -> Result<Outcome, Failu
             crate::kernel::user_storage::SettingValue { data_type, bytes },
         ));
     }
-    call.kernel.profile_settings(xuid, title).extend(written);
-    call.kernel.store_profile_settings(xuid, title);
+    let result = call
+        .kernel
+        .store_profile_settings(xuid, title, written)
+        .map_or_else(super::content::save_error, |()| ERROR_SUCCESS);
     if overlapped != 0 {
-        complete_overlapped(call, overlapped, ERROR_SUCCESS as u32, 0)?;
+        complete_overlapped(call, overlapped, result as u32, 0)?;
         return Ok(Outcome::Return(ERROR_IO_PENDING));
     }
-    Ok(Outcome::Return(ERROR_SUCCESS))
+    Ok(Outcome::Return(result))
 }
 
 /// XamUserGetOnlineCountryFromXUID(XUID) → country byte: the console's XConfig country (no

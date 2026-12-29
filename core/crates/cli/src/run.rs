@@ -25,7 +25,9 @@ use frey_formats::xex::Xex;
 use frey_formats::{Error, Result};
 use frey_system::{Stop, System};
 
+mod pacing;
 mod shots;
+use pacing::Pacing;
 use shots::Shots;
 
 const DEFAULT_STEPS: u64 = 100_000_000;
@@ -154,15 +156,9 @@ fn dump_ring(system: &mut System, path: &str) -> std::io::Result<()> {
     std::fs::write(path, text)
 }
 
-/// Instructions per slice when the CPU use is limited
-const SLICE_STEPS: u64 = 2_000_000;
-
-/// Runs `steps` instructions; with `FREY_CPU_LIMIT=<percent>` it sleeps after each slice so the
-/// process uses about that share of one core (the user works on the same machine).
 /// Runs in slices and saves the front buffer as PNG after each slice that presented a new frame
 /// (env `FREY_FRAMES_DIR`; at most `FREY_FRAMES_MAX`, default 16).
 fn run_with_frames(system: &mut System, steps: u64, directory: &str) -> Stop {
-    const FRAME_SLICE: u64 = 200_000_000;
     let max: u64 = std::env::var("FREY_FRAMES_MAX")
         .ok()
         .and_then(|text| text.parse().ok())
@@ -183,18 +179,15 @@ fn run_with_frames(system: &mut System, steps: u64, directory: &str) -> Stop {
             started,
         })
     });
-    let slice = if script.is_some() {
-        SCRIPT_SLICE
-    } else {
-        FRAME_SLICE
-    };
     let mut remaining = steps;
     loop {
         if let Some(script) = &script {
             script.apply(system);
         }
         let before = system.retired_instructions;
-        let stop = system.run(remaining.min(slice));
+        // run_slice already returns on the host deadline. Only the user's
+        // total step budget should cut a capture interval short.
+        let stop = system.run_slice(remaining);
         remaining -= (system.retired_instructions - before).min(remaining);
         let swaps = system.kernel.graphics.swaps_requested;
         if swaps / every != last_swaps / every && saved < max {
@@ -334,9 +327,6 @@ impl PressScript {
     }
 }
 
-/// Instructions per slice between scripted input updates
-const SCRIPT_SLICE: u64 = 20_000_000;
-
 /// The registers of every live thread when frames stopped (`FREY_STALL_DUMP`)
 fn print_stall(system: &System, frame: u64, seconds: f64) {
     println!("stall: no frame after {frame} for {seconds} s");
@@ -377,7 +367,7 @@ fn print_stall(system: &System, frame: u64, seconds: f64) {
     }
 }
 
-fn run_limited(system: &mut System, steps: u64) -> Stop {
+fn run_session(system: &mut System, steps: u64, pacing: &Pacing) -> Stop {
     if let Ok(directory) = std::env::var("FREY_FRAMES_DIR") {
         return run_with_frames(system, steps, &directory);
     }
@@ -401,7 +391,7 @@ fn run_limited(system: &mut System, steps: u64) -> Stop {
         let mut remaining = steps;
         let mut seconds = SecondLines::new(system);
         loop {
-            seconds.tick(system);
+            seconds.tick(system, pacing);
             if let Some(limit) = stall_limit {
                 let frame = system.kernel.graphics.frames();
                 if frame != last_frame.0 {
@@ -413,7 +403,9 @@ fn run_limited(system: &mut System, steps: u64) -> Stop {
             }
             script.apply(system);
             let before = system.retired_instructions;
-            let stop = system.run(remaining.min(SCRIPT_SLICE));
+            // Presses use frames or real time. An instruction threshold
+            // would stop all workers more often on a faster host.
+            let stop = system.run_slice(remaining);
             remaining -= (system.retired_instructions - before).min(remaining);
             let shots_done = shots.as_mut().is_some_and(|shots| shots.take(system));
             if !matches!(stop, Stop::StepLimit)
@@ -425,26 +417,7 @@ fn run_limited(system: &mut System, steps: u64) -> Stop {
             }
         }
     }
-    let limit = std::env::var("FREY_CPU_LIMIT")
-        .ok()
-        .and_then(|text| text.parse::<u32>().ok())
-        .filter(|percent| (1..100).contains(percent));
-    let Some(percent) = limit else {
-        return system.run(steps);
-    };
-    let mut remaining = steps;
-    loop {
-        let slice = remaining.min(SLICE_STEPS);
-        let before = system.retired_instructions;
-        let started = Instant::now();
-        let stop = system.run(slice);
-        let busy = started.elapsed();
-        std::thread::sleep(busy * (100 - percent) / percent);
-        remaining -= (system.retired_instructions - before).min(remaining);
-        if !matches!(stop, Stop::StepLimit) || remaining == 0 {
-            return stop;
-        }
-    }
+    system.run(steps)
 }
 
 /// Saves the front buffer of the last VdSwap as PNG (env `FREY_SCREENSHOT` = file). Only
@@ -536,9 +509,34 @@ fn thread_index(system: &System, id: u32) -> usize {
 
 type Renderer = frey_vulkan::renderer::VulkanRenderer;
 
+/// FREY_GUEST_SYMBOLS=<file> exports the loaded image for offline profile lookup.
+/// The loader provides .pdata entry points only. Keep thunks at their exact PCs
+/// even when an entry point and a named import share an address.
+fn write_guest_symbols(
+    image: &frey_system::loader::LoadedImage,
+    mut out: impl std::io::Write,
+) -> std::io::Result<()> {
+    writeln!(out, "kind\tpc\tname")?;
+    for pc in &image.pdata_functions {
+        writeln!(out, "function\t{pc:08X}\tsub_{pc:08X}")?;
+    }
+    for (pc, import) in &image.thunks {
+        let name = import.display_name().replace(['\t', '\r', '\n'], " ");
+        writeln!(out, "import\t{pc:08X}\t{name}")?;
+    }
+    out.flush()
+}
+
 /// Everything a loaded title needs before it runs: the log of its image, the live view, the
 /// renderer (and recording), draw logging and the GPU thread, as the environment asks
-fn prepare(system: &mut System, prepared: Option<Renderer>) {
+fn prepare(system: &mut System, prepared: Option<Renderer>) -> Pacing {
+    if let Some(path) = std::env::var_os("FREY_GUEST_SYMBOLS") {
+        if let Err(error) = std::fs::File::create(&path)
+            .and_then(|file| write_guest_symbols(&system.image, std::io::BufWriter::new(file)))
+        {
+            eprintln!("warning: cannot write guest symbols to {path:?}: {error}");
+        }
+    }
     println!(
         "image {:08X}+{:#x}, entry {:08X}, {} import thunks, {} variables",
         system.image.base,
@@ -586,15 +584,13 @@ fn prepare(system: &mut System, prepared: Option<Renderer>) {
                 println!("renderer: vulkan on {}", renderer.device_name());
                 // FREY_RECORD=<file>,<seconds | f<frame> | file:<trigger>>[,<frames>]: record
                 // the renderer's inputs for frey-replay
-                system.kernel.graphics.attach_renderer(
-                    match frey_gpu::replay::RecordingSpec::from_env() {
-                        Some(spec) => Box::new(frey_gpu::replay::RecordingRenderer::from_spec(
-                            Box::new(renderer),
-                            spec,
-                        )),
-                        None => Box::new(renderer),
-                    },
-                );
+                system.attach_renderer(match frey_gpu::replay::RecordingSpec::from_env() {
+                    Some(spec) => Box::new(frey_gpu::replay::RecordingRenderer::from_spec(
+                        Box::new(renderer),
+                        spec,
+                    )),
+                    None => Box::new(renderer),
+                });
             }
             Err(reason) => println!("renderer: none ({reason})"),
         }
@@ -609,10 +605,12 @@ fn prepare(system: &mut System, prepared: Option<Renderer>) {
             system.kernel.graphics.processor().draw_log_from = frame;
         }
     }
+    let pacing = Pacing::attach(&mut system.kernel.graphics.processor());
     if frey_system::gpu_thread::wanted() {
         system.start_gpu_thread();
         println!("gpu: on its own thread");
     }
+    pacing
 }
 
 /// Keep the usual startup order unless the Android shared RAM experiment is requested.
@@ -638,14 +636,13 @@ fn run(arguments: &[String]) -> Result<()> {
         .unwrap_or(DEFAULT_STEPS);
     let (xex, disc) = load(Path::new(path))?;
     // The freeze journal's clock starts with the title
-    frey_gpu::freeze_journal::seconds();
-    frey_gpu::freeze_journal::start_host_probe();
+    let _journal = frey_gpu::freeze_journal::begin_session();
     let (memory, renderer) = initial_memory();
     let mut system = System::load_into(&xex, disc, memory)
         .map_err(|error| Error::malformed(format!("load: {error:?}")))?;
-    prepare(&mut system, renderer);
+    let mut pacing = prepare(&mut system, renderer);
     let started = Instant::now();
-    let mut stop = run_limited(&mut system, steps);
+    let mut stop = run_session(&mut system, steps, &pacing);
     // A title that starts another executable in its place (XamLoaderLaunchTitle) goes on
     // with it, from the same disc and with its launch data. Frame-timed presses and shots
     // count from the new executable's first frame.
@@ -656,6 +653,10 @@ fn run(arguments: &[String]) -> Result<()> {
         let launch = match launch {
             Ok(launch) => launch,
             Err(error) => {
+                // Opening the requested XEX can fail before the package handoff.
+                if let Err(save_error) = system.flush_saves() {
+                    eprintln!("saving game data on exit failed: {save_error}");
+                }
                 print_outgoing_title(&system);
                 return Err(Error::malformed(format!("launch: {error}")));
             }
@@ -670,10 +671,12 @@ fn run(arguments: &[String]) -> Result<()> {
         let (memory, renderer) = initial_memory();
         system = System::load_launch(launch, memory)
             .map_err(|error| Error::malformed(format!("load: {error:?}")))?;
-        prepare(&mut system, renderer);
-        stop = run_limited(&mut system, steps);
+        pacing = prepare(&mut system, renderer);
+        stop = run_session(&mut system, steps, &pacing);
     }
     let elapsed = started.elapsed();
+    // Preserve the full diagnostic report even when saving fails.
+    let final_save = system.flush_saves();
     let retired = system.retired_instructions;
     println!(
         "ran {retired} instructions in {:.2} s ({:.1} M/s)",
@@ -761,6 +764,9 @@ fn run(arguments: &[String]) -> Result<()> {
             jit.hot_accesses,
             frey_cpu::fastmem::faults_by_region()
         );
+        if let Some(report) = system.jit_patch_report() {
+            println!("{report}");
+        }
         let sixty_four_bit = frey_cpu::jit::interpreted_in_64_bit_mode();
         if sixty_four_bit > 0 {
             println!(
@@ -972,6 +978,9 @@ fn run(arguments: &[String]) -> Result<()> {
             println!("  {line}");
         }
     }
+    if let Some(report) = system.memory.dma_report() {
+        println!("  {report}");
+    }
     println!("  {}", processor.completion_report());
     let wait_at = processor.waiting_on.as_ref().and(processor.waiting_at);
     for (opcode, count) in statistics
@@ -1061,6 +1070,9 @@ fn run(arguments: &[String]) -> Result<()> {
             println!("{line}");
         }
     }
+    for line in system.sync_report() {
+        println!("{line}");
+    }
     if !system.kernel.audio.render_clients.is_empty() {
         let audio = &system.kernel.audio;
         println!(
@@ -1078,9 +1090,9 @@ fn run(arguments: &[String]) -> Result<()> {
             counts.packets, xma.errors
         );
         println!(
-            "xma streams: {} begun ({} ask for loops: not applied; {} start inside a packet; {} without a decoder), most contexts at once {}; {} frames decoded, the largest {} samples; cut by reset or release with samples left: {} ({} samples), of them after their input ended {} ({} samples) and with nothing delivered {}; contexts enabled that the decoder left alone (disabled again or locked): {}; output rings filled: {}",
+            "xma streams: {} begun ({} ask for loops: not applied; {} start inside a packet; {} without a decoder), most contexts at once {}; {} frames decoded, the largest {} samples; cut by reset or release with samples left: {} ({} samples), of them after their input ended {} ({} samples) and with nothing delivered {}; contexts enabled that the decoder left alone (disabled again or locked): {}, decoded as their driver took them back: {}; output rings filled: {}",
             counts.streams, counts.looping_streams, counts.mid_packet_starts, counts.decoder_failures, counts.most_active, counts.frames, counts.largest_frame,
-            counts.cut_streams, counts.cut_samples, counts.cut_after_input_end, counts.cut_after_input_end_samples, counts.cut_unheard, counts.left_alone, counts.rings_filled
+            counts.cut_streams, counts.cut_samples, counts.cut_after_input_end, counts.cut_after_input_end_samples, counts.cut_unheard, counts.left_alone, counts.read_back_early, counts.rings_filled
         );
         drop(xma);
     }
@@ -1198,27 +1210,7 @@ fn run(arguments: &[String]) -> Result<()> {
             if *ran { "drawn" } else { "skipped" }
         );
     }
-    if std::env::var("FREY_PACING").is_ok() {
-        // Per second: frames presented, longest interval, intervals over 50 ms
-        let times = &system.kernel.graphics.present_times;
-        let mut second = 0u64;
-        let (mut count, mut longest, mut long) = (0u32, 0u64, 0u32);
-        println!("pacing (second: frames, longest interval ms, intervals > 50 ms):");
-        for pair in times.windows(2) {
-            let at = pair[1] / 1_000_000_000;
-            if at != second {
-                println!(
-                    "  {second:>4}: {count:>3} {:>6.1} {long:>3}",
-                    longest as f64 / 1e6
-                );
-                (second, count, longest, long) = (at, 0, 0, 0);
-            }
-            let interval = pair[1] - pair[0];
-            count += 1;
-            longest = longest.max(interval);
-            long += (interval > 50_000_000) as u32;
-        }
-    }
+    pacing.report();
     let mut turns: Vec<_> = system.thread_time.iter().collect();
     turns.sort_by_key(|(_, (_, _, nanos))| std::cmp::Reverse(*nanos));
     println!("host time by thread (turns, instructions, instructions per turn, seconds):");
@@ -1286,17 +1278,16 @@ fn run(arguments: &[String]) -> Result<()> {
     for (name, count) in calls.iter() {
         println!("  {count:>8}  {name}");
     }
-    Ok(())
+    final_save.map_err(Error::from)
 }
 
-/// One stderr line a second while a scripted run goes: presented frames per second, the
-/// GPU thread's busy share and the device heat (`frey_system::device_heat`). The same numbers
-/// as the app report's history, so headless phone runs can be compared with app runs.
+/// One stderr line a second during scripted runs with the PM4 frame rate,
+/// GPU thread busy share and device heat.
 struct SecondLines {
     heat: frey_system::device_heat::DeviceHeat,
     started: Instant,
-    /// Time, presented frames and GPU thread busy nanoseconds at the previous line
-    last: (Instant, u64, u64),
+    /// Time and GPU thread busy nanoseconds at the previous line
+    last: (Instant, u64),
 }
 
 impl SecondLines {
@@ -1305,38 +1296,35 @@ impl SecondLines {
         Self {
             heat: frey_system::device_heat::DeviceHeat::find(),
             started: now,
-            last: (
-                now,
-                system.kernel.graphics.frames(),
-                system.graphics_busy_nanos(),
-            ),
+            last: (now, system.graphics_busy_nanos()),
         }
     }
 
-    fn tick(&mut self, system: &System) {
-        let window = self.last.0.elapsed().as_secs_f64();
+    fn tick(&mut self, system: &System, pacing: &Pacing) {
+        let now = Instant::now();
+        let window = now.duration_since(self.last.0).as_secs_f64();
         if window < 1.0 {
             return;
         }
-        let (frames, busy) = (
-            system.kernel.graphics.frames(),
-            system.graphics_busy_nanos(),
-        );
-        let (paced, longest, late) = frey_gpu::command_processor::frame_gaps::take();
-        let frame_count = (frames - self.last.1).max(1) as f64;
+        let busy = system.graphics_busy_nanos();
+        let sample = pacing.take_window();
+        let frame_count = sample.frames.max(1) as f64;
         eprintln!(
             "second {:>6.1} s: {:>5.1} frames/s; longest frame {:.1} ms, {} of {} over {} ms; GPU thread {:.1} ms a frame ({:.0}%); {}",
-            self.started.elapsed().as_secs_f64(),
-            (frames - self.last.1) as f64 / window,
-            longest,
-            late,
-            paced,
-            frey_gpu::command_processor::frame_gaps::LATE_GAP_MS,
-            busy.saturating_sub(self.last.2) as f64 / 1e6 / frame_count,
-            busy.saturating_sub(self.last.2) as f64 / 1e9 / window * 100.0,
+            now.duration_since(self.started).as_secs_f64(),
+            sample.frames as f64 / window,
+            sample.longest.as_secs_f64() * 1e3,
+            sample.late,
+            sample.intervals,
+            pacing::LATE_GAP_MS,
+            busy.saturating_sub(self.last.1) as f64 / 1e6 / frame_count,
+            busy.saturating_sub(self.last.1) as f64 / 1e9 / window * 100.0,
             self.heat.sample()
         );
-        self.last = (Instant::now(), frames, busy);
+        if let Some(sample) = system.poll_sample() {
+            eprintln!("{sample}");
+        }
+        self.last = (now, busy);
     }
 }
 
@@ -1352,5 +1340,44 @@ fn print_outgoing_title(system: &System) {
     }
     for line in log.saves.iter().take(FILE_LOG_SHOWN) {
         println!("  save: {line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_guest_symbols;
+    use frey_system::loader::{Import, LoadedImage};
+
+    #[test]
+    fn guest_symbols_keep_entry_points_and_exact_import_sites() {
+        let mut image = LoadedImage::default();
+        let mut out = Vec::new();
+        write_guest_symbols(&image, &mut out).unwrap();
+        assert_eq!(out, b"kind\tpc\tname\n");
+
+        let import = Import {
+            library: "test".into(),
+            ordinal: 7,
+            name: Some("Example"),
+        };
+        image.pdata_functions = vec![0xABC, 0x8100_000C];
+        image.thunks.insert(0x8100_000C, import.clone());
+        image.thunks.insert(
+            0x8100_001C,
+            Import {
+                name: None,
+                ..import
+            },
+        );
+        out.clear();
+        write_guest_symbols(&image, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "kind\tpc\tname\n\
+             function\t00000ABC\tsub_00000ABC\n\
+             function\t8100000C\tsub_8100000C\n\
+             import\t8100000C\tExample\n\
+             import\t8100001C\ttest#0x007\n"
+        );
     }
 }

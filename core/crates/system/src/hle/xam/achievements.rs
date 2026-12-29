@@ -207,6 +207,7 @@ pub fn write(call: &mut Call, buffer: u32) -> Result<u32, Failure> {
     let list = defined(call)?;
     let now = call.kernel.clock.system_time();
     let mut result = ERROR_SUCCESS;
+    let mut owners = std::collections::BTreeSet::new();
     for index in 0..count {
         let user = call.memory.read_u32(records + index * RECORD_SIZE)?;
         let id = call.memory.read_u32(records + index * RECORD_SIZE + 4)?;
@@ -221,21 +222,22 @@ pub fn write(call: &mut Call, buffer: u32) -> Result<u32, Failure> {
             continue;
         };
         let kernel = &mut *call.kernel;
-        let storage = kernel.user_storage.as_ref();
-        let earned = kernel.achievements.earned(storage, xuid, title);
-        if earned.contains_key(&id) {
-            continue;
-        }
-        earned.insert(id, now);
-        let stored = storage.map_or(Ok(()), |s| s.save_achievements(xuid, title, earned));
-        kernel.log.push(format!(
-            "achievement {id} earned: {:?} ({} G)",
-            one.label, one.gamerscore
-        ));
-        if let Err(error) = stored {
+        if owners.insert(xuid) {
             kernel
-                .log
-                .push(format!("achievements of {xuid:016X} not stored: {error}"));
+                .achievements
+                .earned(kernel.user_storage.as_ref(), xuid, title);
+        }
+        if kernel.achievements.earn(xuid, title, id, now) {
+            kernel.log.push(format!(
+                "achievement {id} earned: {:?} ({} G)",
+                one.label, one.gamerscore
+            ));
+        }
+    }
+    // Write once per user, including a retry of any previously failed batch.
+    for xuid in owners {
+        if let Err(error) = call.kernel.store_achievements(xuid, title) {
+            result = super::content::save_error(error) as u32;
         }
     }
     Ok(result)

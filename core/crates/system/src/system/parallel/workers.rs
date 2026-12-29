@@ -3,17 +3,18 @@
 
 //! Persistent host workers and the state each carries from one run to the next.
 
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use frey_cpu::jit::{SharedCodeCache, SharedJitWorker};
 
-use super::{enabled, now, run_worker, Locked, Run, Wake, WorkerTime, WORKERS};
+use super::{enabled, guest_profile, now, run_worker, Locked, Run, Wake, WorkerTime, WORKERS};
 use crate::loader::LoadedImage;
-use crate::memory::GuestMemory;
+use crate::memory::{GuestMemory, WorkerReservations};
 use crate::system::fast_calls::FastCalls;
 use crate::system::journal::Ring;
+use crate::system::poll::Observer;
 use crate::system::worker_pool::WorkerPool;
 use crate::system::{Stop, System};
 
@@ -28,18 +29,28 @@ pub(in crate::system) struct Workers {
 
 struct Session {
     pool: WorkerPool,
+    profile: Option<guest_profile::Profile>,
     fast: FastCalls,
     states: [WorkerState; WORKERS],
 }
 
 /// One state per host thread, kept at the same index in every run.
 struct WorkerState {
+    reservations: WorkerReservations,
     cpu: SharedJitWorker<GuestMemory>,
+    /// Kept between runs (16 ms each): its interpreter builds a table of all instructions,
+    /// about 0.1 ms of work
+    observer: Observer,
     ring: Ring,
     counts: Vec<u64>,
+    sync_stats: crate::kernel::sync_stats::SyncStats,
 }
 
 impl Workers {
+    pub(in crate::system) fn register_gpu_host(&self) {
+        let _ = self.wake.host.set(std::thread::current());
+    }
+
     pub(in crate::system) fn for_image(memory: &GuestMemory, image: &LoadedImage) -> Self {
         let cache = enabled().then(|| {
             let cache = SharedCodeCache::new(memory.view(), true);
@@ -74,12 +85,16 @@ impl Workers {
                     .cache
                     .get_or_insert_with(|| SharedCodeCache::new(system.memory.view(), true));
                 let states = std::array::from_fn(|worker| WorkerState {
+                    reservations: WorkerReservations::default(),
                     cpu: cache.worker(),
+                    observer: Observer::default(),
                     ring: Ring::new(worker),
                     counts: Vec::new(),
+                    sync_stats: Default::default(),
                 });
                 slot.insert(Box::new(Session {
                     pool: WorkerPool::new(WORKERS),
+                    profile: guest_profile::Profile::start(),
                     fast,
                     states,
                 }))
@@ -89,12 +104,35 @@ impl Workers {
 }
 
 impl System {
+    /// A terminal error can arrive without a pending page read or interrupt.
+    /// Publish it first, then wake both kinds of scheduler, including a worker
+    /// that has picked idle but has yet to register with its condition variable.
+    pub(in crate::system) fn renderer_failure_handler(&self) -> frey_gpu::renderer::FailureHandler {
+        let fail = self.memory.gpu_failure_handler();
+        let wake = self.workers.wake.clone();
+        Box::new(move |reason| {
+            fail(reason);
+            if let Some(host) = wake.host.get() {
+                host.unpark();
+            }
+            wake.notify_all();
+        })
+    }
+
     /// Compilation counters from the cache used by the guest workers.
     pub fn jit_statistics(&self) -> frey_cpu::jit::JitStatistics {
         self.workers
             .cache
             .as_ref()
             .map_or_else(|| self.cpu().statistics(), SharedCodeCache::statistics)
+    }
+
+    /// Only the JIT cache serving this session owns the patch history.
+    pub fn jit_patch_report(&self) -> Option<String> {
+        self.workers
+            .cache
+            .as_ref()
+            .map_or_else(|| self.cpu().patch_report(), SharedCodeCache::patch_report)
     }
 
     /// Runs all workers until the instruction budget, time limit or a guest stop is reached.
@@ -105,12 +143,17 @@ impl System {
         self.memory
             .set_poll_waker(Some(Arc::new(move || observed.notify_observed())));
         let notified = wake.clone();
-        let interrupt_worker = self.kernel.graphics.interrupt_processor as usize % WORKERS;
-        self.set_gpu_waker(Some(Arc::new(move |interrupt_raised| {
+        // Check the published word before signalling a parked host thread.
+        // This view only reads shared RAM and the publication sequence.
+        let publications = self.memory.view();
+        // The guest stub can migrate several times during this run. A
+        // stale hint is harmless: housekeeping checks the actual affinity.
+        let interrupt_worker = self.kernel.graphics.interrupt_worker.clone();
+        self.set_gpu_waker(Some(Box::new(move |interrupt_raised| {
             if interrupt_raised {
-                notified.notify_gpu_interrupt(interrupt_worker);
+                notified.notify_gpu_interrupt(interrupt_worker.load(Ordering::Relaxed) as usize);
             } else {
-                notified.notify_backoff(None);
+                notified.notify_backoff(Some(&publications));
             }
         })));
         let time = std::mem::take(&mut self.worker_time);
@@ -119,10 +162,7 @@ impl System {
         // Jobs borrow disjoint worker states while the kernel lock contains the rest of System.
         let mut workers = std::mem::take(&mut self.workers);
         let session = workers.prepare(self);
-        let shared = Mutex::new(Locked {
-            system: &mut *self,
-            stop: None,
-        });
+        let shared = Mutex::new(Locked::new(self));
         let steps = AtomicU64::new(0);
         let over_at = AtomicU64::new(0);
         let run = Run {
@@ -136,23 +176,28 @@ impl System {
             started: now(),
             over_at: &over_at,
         };
+        let profile = session.profile.as_ref();
         let jobs = views
             .into_iter()
             .zip(&mut session.states)
             .zip(&worker_times)
             .enumerate()
             .map(
-                |(worker, ((view, state), time))| -> Box<dyn FnOnce() + Send + '_> {
+                |(worker, ((mut view, state), time))| -> Box<dyn FnOnce() + Send + '_> {
+                    state.reservations.bind(&mut view);
                     let worker_run = Run { time, ..run };
                     Box::new(move || {
+                        let _profiled = profile.map(|profile| profile.register(worker));
                         run_worker(
                             worker,
                             view,
                             &mut state.cpu,
+                            &mut state.observer,
                             &mut state.ring,
                             &mut state.counts,
                             &worker_run,
                         );
+                        crate::kernel::sync_stats::drain_fast(&mut state.sync_stats);
                     })
                 },
             )
@@ -163,8 +208,26 @@ impl System {
             .unwrap_or_else(|poison| poison.into_inner())
             .stop;
 
+        // A worker blocked in an HLE memory access may have returned a generic
+        // memory fault. Keep the original renderer diagnostic in the stop report.
+        let stop = self
+            .memory
+            .gpu_failure()
+            .map(|reason| Stop::RendererFailed(reason.into()))
+            .or(stop);
         self.kernel.audio.frames_submitted += self.kernel.audio.output.take_fast_frames_submitted();
-        for (state, worker_time) in session.states.iter().zip(&worker_times) {
+        for (state, worker_time) in session.states.iter_mut().zip(&worker_times) {
+            self.kernel
+                .scheduler
+                .sync_stats
+                .merge_fast(&mut state.sync_stats);
+            if crate::system::profile_hints() {
+                self.kernel
+                    .scheduler
+                    .sync_stats
+                    .stores
+                    .add(state.cpu.take_store_profile());
+            }
             session.fast.book(&state.counts, self);
             time.merge(worker_time);
         }
@@ -176,17 +239,21 @@ impl System {
         self.set_gpu_waker(None);
         self.memory.set_poll_waker(None);
         for thread in &mut self.kernel.scheduler.threads {
+            thread.state.poll_load = [0; 2];
             thread.cancel_tick_wait();
         }
         (stop.unwrap_or(Stop::StepLimit), steps.into_inner())
     }
 
-    fn set_gpu_waker(&self, waker: Option<crate::gpu_thread::Waker>) {
+    fn set_gpu_waker(&self, waker: Option<crate::gpu_thread::WorkerWaker>) {
         if let Some(gpu) = &self.kernel.graphics.gpu_thread {
-            gpu.set_waker(waker);
+            gpu.set_worker_waker(waker);
         }
     }
 }
+
+#[cfg(test)]
+mod interrupt_tests;
 
 #[cfg(test)]
 mod tests {
@@ -195,6 +262,113 @@ mod tests {
     use super::*;
     use crate::loader::SC;
     use crate::system::audit_deep::{add_test_import, import_test_system};
+
+    #[test]
+    fn worker_delay_accounting_survives_slices_and_real_wait_has_no_spin_penalty() {
+        let (mut system, _) = import_test_system();
+        let site = add_test_import(&mut system, "KeDelayExecutionThread");
+        system.memory.map(site, 0x2000).unwrap();
+        system.memory.write_u32(site, SC).unwrap();
+        let limit = Duration::from_secs(2);
+        for (i, value) in [0, -10_000_000i64].into_iter().enumerate() {
+            system.memory.write_u64(0x2000, value as u64).unwrap();
+            let t = &mut system.kernel.scheduler.threads[0];
+            t.state.pc = site;
+            t.state.lr = 0x82340000;
+            t.state.gpr[3..6].copy_from_slice(&[0, 0, 0x2000]);
+            let (stop, _) = system.run_workers(1, limit);
+            assert!(matches!(stop, Stop::StepLimit), "{stop:?}");
+            let t = &system.kernel.scheduler.threads[0];
+            assert_eq!(t.backoff_until > 0, i == 0);
+            assert_eq!(
+                matches!(t.status, crate::kernel::scheduler::ThreadStatus::Waiting(_)),
+                i == 1
+            );
+        }
+        system.run_workers(0, limit);
+        assert_eq!(
+            system.kernel.scheduler.sync_stats.delay,
+            [0, 1, 0, 0, 0, 0, 1, 0, 0]
+        );
+        assert!(system
+            .sync_report()
+            .iter()
+            .any(|line| line.contains("LR 82340000: 2")));
+    }
+
+    #[test]
+    fn fast_wait_counts_a_hit_and_a_zero_miss_once_each() {
+        use crate::kernel::objects::{self, ObjectType};
+        let (mut system, _) = import_test_system();
+        let site = add_test_import(&mut system, "NtWaitForSingleObjectEx");
+        let end = add_test_import(&mut system, "EndOfWaitTest");
+        system.memory.map(site, 0x2000).unwrap();
+        system.memory.write_u32(site, SC).unwrap();
+        system.memory.write_u32(end, SC).unwrap();
+        system.memory.write_u64(0x2000, 0).unwrap();
+        let event = system
+            .data
+            .allocate(&mut system.memory, objects::EVENT_SIZE)
+            .unwrap();
+        objects::initialize(
+            &mut system.memory,
+            event,
+            ObjectType::SynchronizationEvent,
+            1,
+        )
+        .unwrap();
+        let handle = system.kernel.handles.insert(event);
+        for expected in [0, crate::hle::status::TIMEOUT] {
+            let state = &mut system.kernel.scheduler.threads[0].state;
+            state.pc = site;
+            state.gpr[3..7].copy_from_slice(&[handle as u64, 0, 0, 0x2000]);
+            let (stop, _) = system.run_workers(100, Duration::from_secs(2));
+            assert!(matches!(stop, Stop::UnimplementedImport { .. }), "{stop:?}");
+            assert_eq!(
+                system.kernel.scheduler.threads[0].state.gpr[3],
+                expected as u64
+            );
+        }
+        assert_eq!(system.kernel.scheduler.sync_stats.nt, [1, 1, 0, 0, 0, 0]);
+        assert_eq!(system.imports[0].calls, 2);
+    }
+
+    #[test]
+    fn input_pacing_retains_the_original_sc_between_worker_runs() {
+        for name in ["XamInputGetState", "XamInputSetState"] {
+            let (mut system, _) = import_test_system();
+            let rule = crate::system::input_tests::bind(&mut system, 0x1000, name);
+            system.memory.map(0x1000, 0x2000).unwrap();
+            system.memory.write_u32(0x1000, SC).unwrap();
+            system.memory.write_u32(0x1004, 0x4800_0000).unwrap(); // b .
+            let now = system.kernel.clock.live_system_time().unwrap();
+            let thread = &mut system.kernel.scheduler.threads[0];
+            thread.state.gpr[3..6].copy_from_slice(&[0, 7, 0x2000]);
+            // Preload a future deadline to avoid depending on JIT compilation time.
+            thread.input_polls.admit(rule, 0, now + 10_000_000);
+            let (stop, _) = system.run_workers(1, Duration::from_secs(2));
+            assert!(matches!(stop, Stop::StepLimit), "{stop:?}");
+            if !crate::kernel::input_poll::InputPoll::enabled() {
+                assert_eq!(system.imports[0].calls, 1);
+                assert_eq!(system.imports[0].paced_calls, 0);
+                continue;
+            }
+            assert_eq!(system.imports[0].calls, 0);
+            assert_eq!(system.imports[0].paced_calls, 1);
+            let thread = &mut system.kernel.scheduler.threads[0];
+            assert_eq!(thread.state.pc, 0x1000);
+            assert_eq!(&thread.state.gpr[3..6], &[0, 7, 0x2000]);
+            assert!(thread.poll_until > now);
+            // Expire the deadline without making the test sleep for a second.
+            thread.poll_until = now;
+            thread.input_polls = Default::default();
+            let (stop, _) = system.run_workers(1, Duration::from_secs(2));
+            assert!(matches!(stop, Stop::StepLimit), "{stop:?}");
+            assert_eq!(system.imports[0].calls, 1);
+            assert_eq!(system.imports[0].paced_calls, 1);
+            assert_eq!(system.kernel.scheduler.threads[0].state.pc, 0x1004);
+        }
+    }
 
     fn parked() -> System {
         let (mut system, _) = import_test_system();
@@ -213,6 +387,71 @@ mod tests {
         let t = &system.kernel.scheduler.threads[0];
         assert!(t.tick_wait.is_none());
         assert_eq!(t.backoff_until, 0);
+    }
+
+    #[test]
+    fn idle_workers_restart_and_service_a_guest_timeout() {
+        use crate::kernel::scheduler::Wait;
+
+        let (mut system, _) = import_test_system();
+        system.kernel.scheduler.threads[0].suspend_count = 1;
+        let (stop, steps) = system.run_workers(1, Duration::from_millis(10));
+        assert!(matches!(stop, Stop::StepLimit));
+        assert_eq!(steps, 0);
+
+        system.memory.map(0x1000, 4096).unwrap();
+        system.memory.write_u32(0x1000, 0x4800_0000).unwrap(); // b .
+        system.kernel.clock.refresh();
+        let deadline =
+            system.kernel.clock.system_time() + 2_000 * super::super::TICKS_PER_MICROSECOND;
+        let thread = &mut system.kernel.scheduler.threads[0];
+        thread.affinity = 1 << (WORKERS - 1);
+        thread.suspend_count = 0;
+        system.kernel.scheduler.park(0, Wait::delay(deadline));
+        let (stop, steps) = system.run_workers(1, Duration::from_secs(2));
+        assert!(matches!(stop, Stop::StepLimit));
+        assert!(system.kernel.clock.system_time() >= deadline);
+        assert!(steps > 0);
+    }
+
+    #[test]
+    fn failure_before_sleep_changes_every_workers_wake_sequence() {
+        let (system, _) = import_test_system();
+        let wake = &system.workers.wake;
+        let seen = std::array::from_fn::<_, WORKERS, _>(|worker| wake.seen(worker));
+        system.renderer_failure_handler()("device lost".into());
+        assert_eq!(system.memory.gpu_failure(), Some("device lost"));
+        for (worker, before) in seen.into_iter().enumerate() {
+            assert_ne!(before, wake.seen(worker));
+        }
+    }
+
+    #[test]
+    fn renderer_failure_during_idle_stops_every_worker() {
+        let (mut system, _) = import_test_system();
+        system.kernel.scheduler.threads[0].suspend_count = 1;
+        let wake = system.workers.wake.clone();
+        let fail = system.renderer_failure_handler();
+        let trigger = std::thread::spawn(move || {
+            wake.wait_until_all_idle();
+            fail("device lost".into());
+        });
+        let (stop, steps) = system.run_workers(1, Duration::from_secs(5));
+        trigger.join().unwrap();
+        assert!(matches!(stop, Stop::RendererFailed(message) if message == "device lost"));
+        assert_eq!(steps, 0);
+    }
+
+    #[test]
+    fn renderer_failure_stops_both_schedulers() {
+        let mut system = parked();
+        system.renderer_failure_handler()("device lost".into());
+        let (stop, steps) = system.run_workers(100, Duration::from_secs(1));
+        assert!(matches!(stop, Stop::RendererFailed(message) if message == "device lost"));
+        assert_eq!(steps, 0);
+        assert!(
+            matches!(system.run(100), Stop::RendererFailed(message) if message == "device lost")
+        );
     }
 
     #[test]
@@ -253,6 +492,115 @@ mod tests {
     }
 
     #[test]
+    fn a_hint_inside_a_block_observes_the_load_before_exhausting_the_quantum() {
+        use frey_cpu::state::YIELD_HINT;
+
+        let (mut system, _) = import_test_system();
+        let code = [
+            0x6000_0000, // nop outside the loop
+            0x2c27_0000, // cmpdi r7,0
+            YIELD_HINT,
+            0xe8e4_0000, // ld r7,0(r4)
+            0x2c27_0000, // cmpdi r7,0
+            0x4082_fff4, // bne to hint
+            0x90e4_0008, // stw r7,8(r4)
+            0,           // undefined instruction ends the second run
+        ];
+        let base = 0x1000;
+        let data = 0xa000_3000;
+        system.memory.map(base, 4096).unwrap();
+        for (i, word) in code.into_iter().enumerate() {
+            system.memory.write_u32(base + i as u32 * 4, word).unwrap();
+        }
+        let value = 1u64 << 32;
+        system.memory.write_u64(data, value).unwrap();
+        system.memory.write_u32(data + 8, 1).unwrap();
+        let cache = SharedCodeCache::new(system.memory.view(), true);
+        if cache.enabled() {
+            cache.precompile(&[base]);
+            let start = std::time::Instant::now();
+            while cache.statistics().blocks == 0 {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+        }
+        system.workers.cache = Some(cache);
+        let state = &mut system.kernel.scheduler.threads[0].state;
+        state.gpr[4] = data.into();
+        state.gpr[7] = value;
+        // A step limit of one stops at the first worker handoff.
+        let (stop, steps) = system.run_workers(1, Duration::from_secs(2));
+        assert!(matches!(stop, Stop::StepLimit));
+        assert_eq!(steps, 7);
+        assert_eq!(system.kernel.scheduler.sync_stats.spin_hints, 2);
+        assert_eq!(system.kernel.scheduler.threads[0].state.pc, base + 12);
+        assert_eq!(system.memory.read_u32(data + 8).unwrap(), 1);
+        system.memory.write_u64(data, 0).unwrap();
+        let (stop, _) = system.run_workers(100, Duration::from_secs(2));
+        assert!(matches!(stop, Stop::Cpu { pc, .. } if pc == base + 28));
+        assert_eq!(system.memory.read_u32(data + 8).unwrap(), 0);
+    }
+
+    const COUNTER_TIMEOUT: Duration = Duration::from_secs(5);
+    const COUNTER_PHYSICAL: u32 = 0x3000;
+
+    fn compiled_counter_loop(code: &[u32]) -> Option<(System, u32)> {
+        use crate::memory::map::{physical_to_window, PHYSICAL_4K_BASE};
+        use frey_gpu::bus::GpuBus;
+        let (mut system, initial) = import_test_system();
+        let base = initial.pc;
+        system.memory.map(base, 4096).unwrap();
+        for (i, &word) in code.iter().enumerate() {
+            system.memory.write_u32(base + i as u32 * 4, word).unwrap();
+        }
+        system.memory.gpu_view().write_fence(COUNTER_PHYSICAL, 3);
+        let cache = SharedCodeCache::new(system.memory.view(), true);
+        if !cache.enabled() || std::env::var_os("FREY_JIT_NO_SIDE_EXITS").is_some() {
+            return None;
+        }
+        cache.precompile(&[base]);
+        let start = std::time::Instant::now();
+        while cache.statistics().blocks == 0 {
+            assert!(start.elapsed() < COUNTER_TIMEOUT);
+            std::thread::yield_now();
+        }
+        system.workers.cache = Some(cache);
+        let state = &mut system.kernel.scheduler.threads[0].state;
+        state.gpr[5] = physical_to_window(COUNTER_PHYSICAL, PHYSICAL_4K_BASE).into();
+        state.gpr[8] = 15;
+        state.gpr[9] = 4;
+        Some((system, base))
+    }
+
+    #[test]
+    fn a_published_counter_stops_after_a_stable_retry_then_runs_when_changed() {
+        use frey_gpu::bus::GpuBus;
+        let code = [
+            frey_cpu::state::YIELD_HINT,
+            0x80c5_0000, // lwz r6,0(r5)
+            0x7ce6_4050, // subf r7,r6,r8
+            0x7d09_3840, // cmplw cr2,r9,r7
+            0x4188_fff0, // blt cr2,base
+            0,           // undefined instruction on completion
+        ];
+        let Some((mut system, base)) = compiled_counter_loop(&code) else {
+            return;
+        };
+        let (stop, steps) = system.run_workers(1, COUNTER_TIMEOUT);
+        assert!(matches!(stop, Stop::StepLimit), "{stop:?}");
+        assert_eq!(steps, 10);
+        assert_eq!(system.kernel.scheduler.threads[0].state.pc, base);
+        assert_eq!(system.kernel.scheduler.sync_stats.spin_hints, 2);
+        system.memory.gpu_view().write_fence(COUNTER_PHYSICAL, 11);
+        let (stop, _) = system.run_workers(super::super::WORKER_QUANTUM, COUNTER_TIMEOUT);
+        assert!(
+            matches!(stop, Stop::Cpu { pc, .. } if pc == base + 20),
+            "{stop:?}"
+        );
+        assert_eq!(system.kernel.scheduler.threads[0].state.gpr[6], 11);
+    }
+
+    #[test]
     fn a_probe_inside_a_counted_delay_does_not_sleep_again() {
         let (mut system, _) = import_test_system();
         system.memory.map(0x1000, 4096).unwrap();
@@ -272,16 +620,53 @@ mod tests {
         }
         system.workers.cache = Some(cache);
         let thread = &mut system.kernel.scheduler.threads[0];
-        thread.state.ctr = 128;
+        // Two instructions per iteration. A probe cannot finish this loop.
+        const ITERATIONS: u64 = super::super::QUANTUM;
+        thread.state.ctr = ITERATIONS;
         // The earlier observation must expire even if this turn is all hints.
         thread.state.poll_load = [0xc000_3000, 7];
         thread.backoff_until = 1; // Expired, so the first turn is a short probe.
         let (stop, _) = system.run_workers(1, Duration::from_secs(2));
         assert!(matches!(stop, Stop::StepLimit), "{stop:?}");
         let thread = &system.kernel.scheduler.threads[0];
-        assert!((1..128).contains(&thread.state.ctr));
+        assert_eq!(thread.state.ctr, ITERATIONS - super::super::QUANTUM / 2);
+        assert_eq!(
+            system.kernel.scheduler.sync_stats.spin_hints,
+            ITERATIONS - thread.state.ctr
+        );
         assert_eq!(thread.state.poll_load, [0; 2]);
         assert_eq!(thread.backoff_until, 0);
+    }
+
+    #[test]
+    fn a_changing_operand_keeps_running_against_an_unchanged_gpu_counter() {
+        let code = [
+            frey_cpu::state::YIELD_HINT,
+            0x3908_ffff, // addi r8,r8,-1
+            0x80c5_0000, // lwz r6,0(r5)
+            0x7ce6_4050, // subf r7,r6,r8
+            0x7d09_3840, // cmplw cr2,r9,r7
+            0x4188_ffec, // blt cr2,base
+            0,           // undefined instruction on completion
+        ];
+        let Some((mut system, base)) = compiled_counter_loop(&code) else {
+            return;
+        };
+        // The first handoff must be the fault. Only r8 changes the comparison:
+        // from 15 it takes eight decrements to reach the fence (3) plus r9 (4).
+        let (stop, _) = system.run_workers(1, COUNTER_TIMEOUT);
+        assert!(
+            matches!(stop, Stop::Cpu { pc, .. } if pc == base + 24),
+            "{stop:?}"
+        );
+        let scheduler = &system.kernel.scheduler;
+        let thread = &scheduler.threads[0];
+        assert_eq!(thread.quanta, 1);
+        assert_eq!(thread.state.gpr[6], 3);
+        assert_eq!(thread.state.gpr[8], 7);
+        assert_eq!(thread.state.retired_instructions, 8 * 6);
+        assert_eq!(scheduler.sync_stats.spin_hints, 8);
+        assert_eq!(scheduler.sync_stats.observed_turns, 0);
     }
 
     #[test]
@@ -450,8 +835,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn pending_load_leaves_the_processor_available_and_retries_without_retiring() {
+    fn system_with_pending_load() -> (System, usize, u32, Arc<crate::gpu_thread::ReadbackRequests>)
+    {
         use crate::gpu_thread::ReadbackQueue;
         use crate::system::create_thread;
         use frey_gpu::bus::GpuBus;
@@ -483,6 +868,102 @@ mod tests {
         let limit = Duration::from_secs(2);
         let (stop, _) = system.run_workers(1, limit);
         assert!(matches!(stop, Stop::StepLimit), "{stop:?}");
+        (system, other, pa, requests)
+    }
+
+    fn peer_steps_after_load(priority: i32, affinity: u32, irql: u8) -> u64 {
+        use super::super::{run_quantum, Observer};
+        use frey_gpu::bus::GpuBus;
+
+        let (mut system, peer, pa, requests) = system_with_pending_load();
+        let mut pages = Vec::new();
+        requests.drain_into(&mut pages);
+        assert_eq!(pages, [pa]);
+        // Run one turn in isolation. Housekeeping on a different worker
+        // must not be needed to discover a read that has just finished.
+        let mut view = system.memory.worker_view();
+        let mut workers = std::mem::take(&mut system.workers);
+        let wake = workers.wake.clone();
+        let session = workers.prepare(&mut system);
+        let scheduler = &mut system.kernel.scheduler;
+        let mut cursor = 0;
+        let (index, sliced) = scheduler.pick_for(0, 0, WORKERS, &mut cursor).unwrap();
+        assert_eq!((index, sliced), (peer, true));
+        wake.dispatched(0);
+        // The waiting thread can have moved or changed priority since it faulted.
+        scheduler.threads[0].priority = priority;
+        scheduler.threads[0].affinity = affinity;
+        let thread = &mut scheduler.threads[index];
+        view.write_u8(
+            thread.block.pcr + crate::kernel::layout::pcr::CURRENT_IRQL,
+            irql,
+        )
+        .unwrap();
+        thread.start_on_worker();
+        let kthread = thread.block.kthread;
+        let mut state = std::mem::take(&mut thread.state);
+        let run = Run {
+            shared: &Mutex::new(Locked::new(&mut system)),
+            time: &WorkerTime::default(),
+            fast: &session.fast,
+            wake: &wake,
+            steps: &AtomicU64::new(0),
+            max_steps: u64::MAX,
+            limit: Duration::from_secs(2),
+            started: now(),
+            over_at: &AtomicU64::new(0),
+        };
+        // Completion between dispatch and the first preemption check.
+        let before = wake.sequence(1);
+        view.unprotect_gpu_read(pa, 16);
+        {
+            let held = run.lock();
+            assert!(held.system.kernel.scheduler.threads[0].runnable());
+            assert!(!run.higher_priority_ready(0, sliced));
+            assert!(
+                wake.load_ready(),
+                "contending check must leave the signal set"
+            );
+        }
+        let worker = &mut session.states[0];
+        let quantum = run_quantum(
+            &run,
+            0,
+            &mut worker.cpu,
+            &mut view,
+            &mut worker.ring,
+            &mut worker.counts,
+            index,
+            kthread,
+            &mut state,
+            &mut Observer::default(),
+            sliced,
+            false,
+        );
+        assert!(!wake.load_ready());
+        assert_eq!(wake.sequence(1) != before, affinity == 2);
+        quantum.steps
+    }
+
+    #[test]
+    fn completed_gpu_load_preempts_a_lower_priority_peer_at_the_next_slice() {
+        use super::super::{DISPATCH_LEVEL, PREEMPTION_SLICE, RAISED_IRQL_LIMIT, WORKER_QUANTUM};
+        assert_eq!(peer_steps_after_load(5, 1, 0), PREEMPTION_SLICE);
+        assert_eq!(peer_steps_after_load(0, 1, 0), WORKER_QUANTUM);
+        assert_eq!(peer_steps_after_load(5, 2, 0), WORKER_QUANTUM);
+        assert_eq!(
+            peer_steps_after_load(5, 1, DISPATCH_LEVEL),
+            RAISED_IRQL_LIMIT
+        );
+    }
+
+    #[test]
+    fn pending_load_leaves_the_processor_available_and_retries_without_retiring() {
+        use frey_gpu::bus::GpuBus;
+
+        let (mut system, other, pa, requests) = system_with_pending_load();
+        let address = 0xc000_0000 + pa;
+        let limit = Duration::from_secs(2);
         let t = &system.kernel.scheduler.threads[0];
         assert!(!t.runnable());
         assert_eq!(
@@ -634,6 +1115,194 @@ mod tests {
                         assert_eq!(state.reservation.value, state.gpr[4]);
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_fault_reporting_a_semaphore_release_never_repeats_the_release() {
+        use super::super::{run_quantum, FastExit, Observer};
+        use crate::kernel::objects::{self, ObjectType};
+        use frey_cpu::{interpreter::Exit, memory::MemoryFault, state::msr};
+
+        const SEMAPHORE: u32 = 0x4000;
+        const UNMAPPED: u32 = 0x8000;
+        // MSR[SF] uses the interpreter without a call hook. A poll probe steps
+        // the interpreter with a hook even on a host without a native JIT.
+        for (mode, observing) in [(0, false), (msr::SF, false), (0, true)] {
+            let (mut system, mut state) = import_test_system();
+            let site = add_test_import(&mut system, "NtReleaseSemaphore");
+            system.memory.map(site, 4).unwrap();
+            system.memory.write_u32(site, SC).unwrap();
+            system.memory.map(SEMAPHORE, 4096).unwrap();
+            objects::initialize(&mut system.memory, SEMAPHORE, ObjectType::Semaphore, 0).unwrap();
+            system
+                .memory
+                .write_u32(SEMAPHORE + objects::SEMAPHORE_LIMIT, 2)
+                .unwrap();
+            let handle = system.kernel.handles.insert(SEMAPHORE);
+            let block = system.kernel.scheduler.threads[0].block;
+            state.gpr[3..6].copy_from_slice(&[handle.into(), 1, UNMAPPED.into()]);
+            state.msr = mode;
+            let fast = FastCalls::new(&system);
+            let mut view = system.memory.worker_view();
+            let mut observer = Observer::default();
+            if observing {
+                observer.reset([block.stack_limit, block.stack_base], Some(0x6000));
+                for _ in 0..2 {
+                    let acquired = FastExit::Acquired { timeout: 0x5000 };
+                    observer.call(acquired, handle, &state, &view, &fast);
+                    observer.call(FastExit::Released, handle, &state, &view, &fast);
+                }
+                assert!(observer.observing());
+            }
+            let cache = SharedCodeCache::new(system.memory.view(), true);
+            let run = Run {
+                shared: &Mutex::new(Locked::new(&mut system)),
+                time: &WorkerTime::default(),
+                fast: &fast,
+                wake: &Arc::default(),
+                steps: &AtomicU64::new(0),
+                max_steps: 100,
+                limit: Duration::from_secs(5),
+                started: now(),
+                over_at: &AtomicU64::new(0),
+            };
+            let mut counts = [0];
+            let quantum = run_quantum(
+                &run,
+                0,
+                &mut cache.worker(),
+                &mut view,
+                &mut Ring::new(0),
+                &mut counts,
+                0,
+                block.kthread,
+                &mut state,
+                &mut observer,
+                false,
+                false,
+            );
+            assert_eq!(objects::signal_state(&mut view, SEMAPHORE).unwrap(), 1);
+            assert_eq!(counts, [1]);
+            assert_eq!(quantum.steps, 1);
+            assert!(!observer.observing());
+            assert!(
+                matches!(
+                    quantum.stop,
+                    Some(Stop::Cpu {
+                        pc, thread,
+                        exit: Exit::MemoryFault(MemoryFault { address: UNMAPPED, write: true })
+                    }) if pc == site && thread == block.id
+                ),
+                "{:?}",
+                quantum.stop
+            );
+        }
+    }
+
+    #[test]
+    fn pending_io_poll_retries_the_real_call_after_completion() {
+        use crate::hle::xam::overlapped::ERROR_IO_PENDING;
+        let (mut system, _) = import_test_system();
+        let site = add_test_import(&mut system, "XamGetOverlappedResult");
+        system.imports[0] = crate::system::ImportSlot::bind(crate::loader::Import {
+            library: "xam.xex".into(),
+            name: Some("XamGetOverlappedResult"),
+            ordinal: 0,
+        });
+        const IO: u32 = 0x3000;
+        system.memory.map(site, 4096).unwrap();
+        system.memory.map(IO, 4096).unwrap();
+        // sc, li r3,IO, b -8
+        for (i, word) in [SC, 0x3860_0000 | IO, 0x4bff_fff8].into_iter().enumerate() {
+            system.memory.write_u32(site + i as u32 * 4, word).unwrap();
+        }
+        system
+            .memory
+            .write_u32(IO, ERROR_IO_PENDING as u32)
+            .unwrap();
+        system.kernel.scheduler.threads[0].state.gpr[3..6].copy_from_slice(&[
+            IO.into(),
+            (IO + 32).into(),
+            0,
+        ]);
+        let (stop, _) = system.run_workers(1, Duration::from_secs(2));
+        assert!(matches!(stop, Stop::StepLimit), "{stop:?}");
+        assert_eq!(
+            system.imports[0].calls, 2,
+            "one actual poll and a closed guest path"
+        );
+        system.memory.write_u32(IO + 4, 99).unwrap();
+        system.memory.write_u32(IO, 0).unwrap();
+        let (stop, _) = system.run_workers(1, Duration::from_secs(2));
+        assert!(matches!(stop, Stop::StepLimit), "{stop:?}");
+        assert_eq!(system.memory.read_u32(IO + 32).unwrap(), 99);
+    }
+
+    #[test]
+    fn xma_block_resumes_after_dispatch_without_a_clock_tick() {
+        for parallel in [false, true] {
+            let (mut system, _) = import_test_system();
+            let site = add_test_import(&mut system, "XMAEnableContext");
+            let block = add_test_import(&mut system, "XMABlockWhileInUse");
+            let end = add_test_import(&mut system, "EndXmaTest");
+            system.import_by_site.remove(&block);
+            system.import_by_site.insert(end, 1);
+            system.import_by_site.insert(end + 4, 2);
+            system.memory.map(site, 4096).unwrap();
+            // Enable, restore context from r4, wait, sentinel.
+            for (i, word) in [SC, 0x7c83_2378, SC, SC].into_iter().enumerate() {
+                system.memory.write_u32(site + i as u32 * 4, word).unwrap();
+            }
+            let context = crate::memory::map::PHYSICAL_64K_BASE | system.memory.xma_context_array();
+            assert_eq!(system.memory.xma().take_free(), Some(0));
+            system.kernel.scheduler.threads[0].state.gpr[3..5].fill(context.into());
+            system.kernel.clock.pause();
+            let stop = if parallel {
+                system.run_workers(256, Duration::from_secs(2)).0
+            } else {
+                system.run(256)
+            };
+            assert!(matches!(stop, Stop::UnimplementedImport { .. }), "{stop:?}");
+            assert_eq!(system.imports[1].calls, 1);
+            assert!(!system.memory.xma().in_use(0));
+            assert_eq!(system.kernel.scheduler.threads[0].state.gpr[3], 0);
+        }
+    }
+
+    #[test]
+    fn controller_calls_allow_progress_without_advancing_guest_time() {
+        for name in ["XamInputGetState", "XamInputSetState"] {
+            for parallel in [false, true] {
+                let (mut system, _) = import_test_system();
+                let site = add_test_import(&mut system, name);
+                system.imports[0].import.library = "xam.xex".into();
+                system.imports[0] =
+                    crate::system::ImportSlot::bind(system.imports[0].import.clone());
+                let end = add_test_import(&mut system, "EndControllerTest");
+                system.import_by_site.remove(&end);
+                system.import_by_site.insert(site + 12, 1);
+                system.memory.map(site, 4096).unwrap();
+                // sc, addi r6,r6,1, bdnz -8, sentinel sc. Success in r3 selects pad zero again.
+                for (i, word) in [SC, 0x38c6_0001, 0x4200_fff8, SC].into_iter().enumerate() {
+                    system.memory.write_u32(site + i as u32 * 4, word).unwrap();
+                }
+                system.kernel.clock.pause();
+                let now = system.kernel.clock.system_time();
+                let thread = &mut system.kernel.scheduler.threads[0];
+                let out = thread.block.stack_base - 64;
+                thread.state.gpr[3..7].copy_from_slice(&[0, 0, out.into(), 0]);
+                thread.state.ctr = 64;
+                let stop = if parallel {
+                    system.run_workers(256, Duration::from_secs(2)).0
+                } else {
+                    system.run_thread(0, 256).1.unwrap()
+                };
+                assert!(matches!(stop, Stop::UnimplementedImport { .. }), "{stop:?}");
+                assert_eq!(system.kernel.clock.system_time(), now);
+                assert_eq!(system.imports[0].calls, 64);
+                assert_eq!(system.kernel.scheduler.threads[0].state.gpr[6], 64);
             }
         }
     }

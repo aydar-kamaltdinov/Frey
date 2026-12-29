@@ -7,10 +7,15 @@ import org.json.JSONObject
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.file.Files
+import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.zip.CRC32
+import java.util.zip.CheckedInputStream
 import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
@@ -40,6 +45,9 @@ object SaveTransfer {
     const val NO_PROFILE_XUID = "0000000000000000"
     private const val BACKUPS = "save-backups"
     private const val BUFFER_SIZE = 64 * 1024
+    private const val MANIFEST_LIMIT = 64 * 1024
+    private val titlePattern = Regex("[0-9A-F]{8}")
+    private val xuidPattern = Regex("[0-9A-F]{16}")
 
     data class Manifest(val titleId: String, val xuid: String, val gamertag: String, val appVersion: String)
 
@@ -78,92 +86,101 @@ object SaveTransfer {
     fun readManifest(input: InputStream): Manifest? = runCatching {
         ZipInputStream(input).use { zip ->
             generateSequence { zip.nextEntry }.firstOrNull { it.name == MANIFEST } ?: return@use null
-            val json = JSONObject(zip.readBytes().toString(Charsets.UTF_8))
-            if (json.optInt("format") != MANIFEST_FORMAT) return@use null
-            Manifest(
-                titleId = json.getString("titleId").uppercase(Locale.ROOT),
-                xuid = json.getString("xuid").uppercase(Locale.ROOT),
-                gamertag = json.optString("gamertag"),
-                appVersion = json.optString("appVersion"),
-            )
+            parseManifest(zip)
         }
     }.getOrNull()
 
-    /**
-     * Puts the saves of a zip for game [titleId] into profile [xuid]: each save package in the zip
-     * replaces the one of the same name, the settings file is replaced when the zip has one, other
-     * saves stay. The game's saves as they were are kept first in `save-backups` next to the
-     * profiles (a zip of the same kind). [open] is called twice: the zip is checked whole before
-     * anything is written. The number of files written.
-     */
-    fun import(profiles: File, xuid: String, gamertag: String, titleId: String, appVersion: String, open: () -> InputStream): Int {
-        val title = titleId.uppercase(Locale.ROOT)
-        val entries = open().use { checkedEntries(it, title) }
-        val places = GameData(profiles, xuid, title)
-        backUp(profiles, xuid, gamertag, title, appVersion)
-        // The packages the zip brings replace whole ones: a file the new save lacks must not stay
-        for (target in entries.map { packageDirectory(places, it) }.distinct()) target?.deleteRecursively()
-        var files = 0
-        open().use { input ->
-            ZipInputStream(input).use { zip ->
-                for (entry in generateSequence { zip.nextEntry }) {
-                    if (entry.isDirectory || entry.name == MANIFEST) continue
-                    val target = targetFile(places, entry.name) ?: continue
-                    target.parentFile?.mkdirs()
-                    target.outputStream().use { zip.copyTo(it, BUFFER_SIZE) }
-                    files++
-                }
-            }
+    private fun parseManifest(input: InputStream): Manifest {
+        val bytes = ByteArray(MANIFEST_LIMIT + 1)
+        var size = 0
+        while (size <= MANIFEST_LIMIT) {
+            val count = input.read(bytes, size, bytes.size - size)
+            if (count == -1) break
+            size += count
         }
-        return files
+        require(size <= MANIFEST_LIMIT)
+        val json = JSONObject(String(bytes, 0, size, Charsets.UTF_8))
+        require(json.optInt("format") == MANIFEST_FORMAT)
+        val title = json.getString("titleId").uppercase(Locale.ROOT)
+        val owner = json.getString("xuid").uppercase(Locale.ROOT)
+        require(title.matches(titlePattern) && owner.matches(xuidPattern))
+        return Manifest(title, owner, json.optString("gamertag"), json.optString("appVersion"))
+    }
+
+    /**
+     * Snapshot the source once. ZipFile requires the central directory, so a truncated
+     * document ending between entries cannot be mistaken for a complete set of saves.
+     * Only packages present in the archive and its optional settings file are replaced.
+     */
+    @Synchronized
+    fun import(
+        profiles: File,
+        xuid: String,
+        gamertag: String,
+        titleId: String,
+        appVersion: String,
+        expected: Manifest? = null,
+        open: () -> InputStream,
+    ): Int {
+        val title = titleId.uppercase(Locale.ROOT)
+        require(title.matches(titlePattern) && xuid.matches(xuidPattern))
+        return StagedSaves(profiles).use { staged ->
+            open().use { Files.copy(it, staged.archive.toPath()) }
+            val files = extract(staged, xuid, title, expected)
+            backUp(profiles, xuid, gamertag, title, appVersion)
+            staged.publish()
+            files
+        }
     }
 
     class UnexpectedFile(val entry: String) : IllegalArgumentException("Unexpected file: $entry")
     class EmptyArchive : IllegalArgumentException("No saves in the archive")
 
-    /** The entries of a save zip for [title], all checked: only the game's save places, no way out */
-    private fun checkedEntries(input: InputStream, title: String): List<String> {
-        val names = mutableListOf<String>()
-        ZipInputStream(input).use { zip ->
-            for (entry in generateSequence { zip.nextEntry }) {
-                if (entry.isDirectory || entry.name == MANIFEST) continue
-                if (!isSavePath(entry.name, title)) throw UnexpectedFile(entry.name)
-                names += entry.name
+    private fun extract(staged: StagedSaves, xuid: String, title: String, expected: Manifest?): Int {
+        val places = GameData(staged.incoming, xuid, title)
+        var foundManifest = false
+        var files = 0
+        ZipFile(staged.archive).use { zip ->
+            for (entry in zip.entries()) {
+                if (entry.isDirectory) continue
+                CheckedInputStream(zip.getInputStream(entry), CRC32()).use { stream ->
+                    if (entry.name == MANIFEST) {
+                        require(!foundManifest)
+                        val manifest = parseManifest(stream)
+                        require(manifest.titleId == title && (expected == null || manifest == expected))
+                        foundManifest = true
+                    } else {
+                        val (target, replacement) = destination(places, title, entry.name)
+                        Files.createDirectories(target.toPath().parent)
+                        val count = Files.newOutputStream(target.toPath(), CREATE_NEW).use { stream.copyTo(it, BUFFER_SIZE) }
+                        require(count == entry.size)
+                        staged.include(replacement)
+                        files++
+                    }
+                    require(stream.checksum.value == entry.crc)
+                }
             }
         }
-        if (names.isEmpty()) throw EmptyArchive()
-        return names
+        require(foundManifest)
+        if (files == 0) throw EmptyArchive()
+        return files
     }
 
-    private fun isSavePath(name: String, title: String): Boolean {
-        val parts = name.split('/')
-        if (parts.any { it.isEmpty() || it == "." || it == ".." || it.contains('\\') }) return false
-        return when {
-            name == "$PROFILE_PREFIX$SETTINGS/$title.bin" -> true
-            name.startsWith("$PROFILE_PREFIX$CONTENT/$title/") || name.startsWith("$SHARED_PREFIX$CONTENT/$title/") ->
-                // <prefix>/content/<title>/<type>/<name>/<file...>
-                parts.size >= 6
-            else -> false
+    /** A file in the staging tree and the whole unit replaced by its import. */
+    private fun destination(places: GameData, title: String, name: String): Pair<File, File> {
+        if (name == "$PROFILE_PREFIX$SETTINGS/$title.bin") return places.settings to places.settings
+        val root = when {
+            name.startsWith("$PROFILE_PREFIX$CONTENT/$title/") -> places.content
+            name.startsWith("$SHARED_PREFIX$CONTENT/$title/") -> places.shared
+            else -> throw UnexpectedFile(name)
         }
-    }
-
-    /** Where a checked entry goes in the profile directory */
-    private fun targetFile(places: GameData, name: String): File? {
+        // <prefix>/content/<title>/<type>/<package>/<file...>
         val parts = name.split('/')
-        return when {
-            name.endsWith("/$SETTINGS/${places.settings.name}") && name.startsWith(PROFILE_PREFIX) -> places.settings
-            name.startsWith(PROFILE_PREFIX) -> File(places.content, parts.drop(3).joinToString("/"))
-            name.startsWith(SHARED_PREFIX) -> File(places.shared, parts.drop(3).joinToString("/"))
-            else -> null
+        if (parts.size < 6 || parts.any { it.isEmpty() || it == "." || it == ".." || it.contains('\\') }) {
+            throw UnexpectedFile(name)
         }
-    }
-
-    /** The save package directory a content entry belongs to (`<type>/<name>`); null for settings */
-    private fun packageDirectory(places: GameData, name: String): File? {
-        val parts = name.split('/')
-        if (parts.size < 6) return null
-        val root = if (name.startsWith(PROFILE_PREFIX)) places.content else places.shared
-        return File(root, "${parts[3]}/${parts[4]}")
+        val directory = root.resolve("${parts[3]}/${parts[4]}")
+        return directory.resolve(parts.drop(5).joinToString("/")) to directory
     }
 
     /** Keeps the game's present saves of profile [xuid] in `save-backups` (when there are any) */
@@ -171,15 +188,26 @@ object SaveTransfer {
         if (!hasSaves(profiles, xuid, title)) return
         val directory = File(profiles.parentFile, BACKUPS).apply { mkdirs() }
         val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(Date())
-        File(directory, "$title-$xuid-$stamp.zip").outputStream().use { export(profiles, xuid, gamertag, title, appVersion, it) }
+        val partial = Files.createTempFile(directory.toPath(), "$title-$xuid-$stamp-", ".partial")
+        try {
+            Files.newOutputStream(partial).use { export(profiles, xuid, gamertag, title, appVersion, it) }
+            Files.move(partial, partial.resolveSibling(partial.toFile().nameWithoutExtension + ".zip"))
+        } finally {
+            Files.deleteIfExists(partial)
+        }
     }
 
-    private fun hasFiles(directory: File): Boolean = directory.walkTopDown().any { it.isFile }
+    private fun saveFiles(directory: File) = directory.walkTopDown()
+        .onEnter { !Files.isSymbolicLink(it.toPath()) }
+        .onFail { _, error -> throw error }
+        .filter { it.isFile && !Files.isSymbolicLink(it.toPath()) }
+
+    private fun hasFiles(directory: File): Boolean = saveFiles(directory).any()
 
     private fun addTree(zip: ZipOutputStream, root: File, prefix: String): Int {
         if (!root.isDirectory) return 0
         var files = 0
-        for (file in root.walkTopDown().filter { it.isFile }.sortedBy { it.path }) {
+        for (file in saveFiles(root).sortedBy { it.path }) {
             files += addFile(zip, file, "$prefix/${file.relativeTo(root).invariantSeparatorsPath}")
         }
         return files

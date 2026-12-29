@@ -61,10 +61,15 @@ fn timestamp_intervals_complete_after_existing_fences_and_slot_reuse() {
         renderer
             .clear_rect(&mut bus, target, rect, true, false)
             .unwrap();
-        if index % 2 == 0 {
+        // Reverse the pattern on reuse, so an old query cannot pass for a
+        // timestamp written by the current submission.
+        let early = (index + index / SUBMISSION_SLOTS) % 2 == 0;
+        if early {
             renderer.rec.early_commands(|_, _| {});
+            renderer.rec.hand_over();
         }
         renderer.flush().unwrap();
+        assert_eq!(renderer.in_flight.back().unwrap().has_early_commands, early);
     }
     assert_eq!(slots.len(), SUBMISSION_SLOTS);
     assert!(

@@ -21,8 +21,9 @@ pub(crate) fn r8_texels<'a>(
     }
     let (width, pitch) = (width as usize, pitch as usize);
     packed.clear();
-    packed.reserve(source.len() / pitch * width);
-    for row in source.chunks_exact(pitch) {
+    packed.reserve(source.len().div_ceil(pitch) * width);
+    // The slice may start partway into row zero, leaving a short final row.
+    for row in source.chunks(pitch) {
         packed.extend_from_slice(&row[..width]);
     }
     packed
@@ -74,15 +75,16 @@ fn three_float_texels(
     source: &[u8],
     (width, height, pitch): (u32, u32, u32),
     tiled: bool,
+    (left, top): (u32, u32),
 ) -> Vec<u8> {
     let texel = THREE_FLOAT_BYTES as usize;
     let mut texels = Vec::with_capacity((width * height * 16) as usize);
     for y in 0..height {
         for x in 0..width {
             let index = if tiled {
-                tiling::tiled_offset(x, y, pitch, THREE_FLOAT_BYTES)
+                tiling::tiled_offset(x + left, y + top, pitch, THREE_FLOAT_BYTES)
             } else {
-                y * pitch + x
+                (y + top) * pitch + x + left
             } as usize;
             texels.extend_from_slice(&source[index * texel..(index + 1) * texel]);
             texels.extend_from_slice(&1.0f32.to_le_bytes());
@@ -99,16 +101,29 @@ pub(crate) fn typed_face_texels(
     tiled: bool,
     unit: u32,
     format: u32,
+    tail: (u32, u32),
 ) -> Cow<'_, [u8]> {
     if format == FORMAT_32_32_32_FLOAT {
-        return Cow::Owned(three_float_texels(source, (width, height, pitch), tiled));
+        return Cow::Owned(three_float_texels(
+            source,
+            (width, height, pitch),
+            tiled,
+            tail,
+        ));
     }
-    if !tiled && width == pitch && format != FORMAT_24_8_FLOAT {
+    if !tiled && width == pitch && tail == (0, 0) && format != FORMAT_24_8_FLOAT {
         let bytes = width as usize * height as usize * unit as usize;
         return Cow::Borrowed(&source[..bytes]);
     }
     let mut texels = vec![0; width as usize * height as usize * unit as usize];
-    gather_linear_texels(source, (width, height, pitch), tiled, unit, &mut texels);
+    gather_linear_texels(
+        source,
+        (width, height, pitch),
+        tiled,
+        unit,
+        tail,
+        &mut texels,
+    );
     if format == FORMAT_24_8_FLOAT {
         for word in texels.as_chunks_mut::<4>().0 {
             *word = crate::depth_color::clear_depth(u32::from_le_bytes(*word), true).to_le_bytes();
@@ -124,13 +139,14 @@ pub(crate) fn typed_cube_16(
     size: (u32, u32, u32),
     tiled: bool,
     stride: u32,
+    tail: (u32, u32),
 ) -> Vec<u8> {
     let (width, height, _) = size;
     let faces = source.chunks(stride as usize);
     let face_bytes = width as usize * height as usize * 2;
     let mut packed = vec![0; faces.len() * face_bytes];
     for (face, dst) in faces.zip(packed.chunks_exact_mut(face_bytes)) {
-        gather_linear_texels(face, size, tiled, 2, dst);
+        gather_linear_texels(face, size, tiled, 2, tail, dst);
     }
     packed
 }
@@ -141,23 +157,25 @@ fn gather_linear_texels(
     (width, height, pitch): (u32, u32, u32),
     tiled: bool,
     texel_bytes: u32,
+    (left, top): (u32, u32),
     texels: &mut [u8],
 ) {
     let bytes = texel_bytes as usize;
     let row = width as usize * bytes;
-    if !tiled && width == pitch {
+    if !tiled && width == pitch && (left, top) == (0, 0) {
         texels.copy_from_slice(&source[..texels.len()]);
     } else if !tiled {
         for (y, dst) in texels.chunks_exact_mut(row).enumerate() {
-            let at = y * pitch as usize * bytes;
+            let at = ((y + top as usize) * pitch as usize + left as usize) * bytes;
             dst.copy_from_slice(&source[at..at + row]);
         }
     } else if bytes == 4 {
-        tiling::unpack_tiled_32_rows(source, texels, width, width, pitch, (0, 0), 0..height);
+        tiling::unpack_tiled_32_rows(source, texels, width, width, pitch, (left, top), 0..height);
     } else {
         for y in 0..height {
             for x in 0..width {
-                let at = tiling::tiled_offset(x, y, pitch, texel_bytes) as usize * bytes;
+                let at =
+                    tiling::tiled_offset(x + left, y + top, pitch, texel_bytes) as usize * bytes;
                 let dst = y as usize * row + x as usize * bytes;
                 texels[dst..dst + bytes].copy_from_slice(&source[at..at + bytes]);
             }
@@ -166,12 +184,20 @@ fn gather_linear_texels(
 }
 
 /// Writes a tiled 32-bit volume as linear texels, x then y then z.
-pub(crate) fn untile_volume(source: &[u8], width: u32, height: u32, depth: u32, dst: &mut [u8]) {
+pub(crate) fn untile_volume(
+    source: &[u8],
+    width: u32,
+    height: u32,
+    depth: u32,
+    (left, top): (u32, u32),
+    dst: &mut [u8],
+) {
     let mut out = 0;
     for z in 0..depth {
         for y in 0..height {
             for x in 0..width {
-                let at = frey_gpu::tiling::tiled_volume_offset_32(x, y, z) as usize * 4;
+                let at =
+                    frey_gpu::tiling::tiled_volume_offset_32(x + left, y + top, z) as usize * 4;
                 dst[out..out + 4].copy_from_slice(&source[at..at + 4]);
                 out += 4;
             }
@@ -192,6 +218,8 @@ mod tests {
         assert_eq!(tight.as_ptr(), source.as_ptr());
         assert_eq!(tight, &source);
         assert_eq!(r8_texels(&source, 3, 4, &mut scratch), &[1, 2, 3, 4, 5, 6]);
+        // A left offset shortens the last row without losing a texel.
+        assert_eq!(r8_texels(&source[1..], 2, 4, &mut scratch), &[2, 3, 5, 6]);
     }
 
     #[test]
@@ -246,14 +274,28 @@ mod tests {
     #[test]
     fn tight_float_rows_borrow_only_the_visible_texels() {
         let source = [7; 80];
-        let texels = typed_face_texels(&source, (2, 2, 2), false, 16, FORMAT_32_32_32_32_FLOAT);
+        let texels = typed_face_texels(
+            &source,
+            (2, 2, 2),
+            false,
+            16,
+            FORMAT_32_32_32_32_FLOAT,
+            (0, 0),
+        );
         assert_eq!(texels.as_ptr(), source.as_ptr());
         assert_eq!(&*texels, &source[..64]);
     }
 
     #[test]
     fn tight_rgb_rows_still_need_a_fourth_component() {
-        let rgb = typed_face_texels(&[0; 12], (1, 1, 1), false, 12, FORMAT_32_32_32_FLOAT);
+        let rgb = typed_face_texels(
+            &[0; 12],
+            (1, 1, 1),
+            false,
+            12,
+            FORMAT_32_32_32_FLOAT,
+            (0, 0),
+        );
         assert_eq!(&rgb[12..], &1.0f32.to_le_bytes());
     }
 
@@ -263,7 +305,7 @@ mod tests {
         let words = [0xE000_00A5u32, 0xD000_005A, 0xFFFF_FFFF];
         let source: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         for pitch in [2, 3] {
-            let face = |format| typed_face_texels(&source, (2, 1, pitch), false, 4, format);
+            let face = |format| typed_face_texels(&source, (2, 1, pitch), false, 4, format, (0, 0));
             let texels = face(FORMAT_24_8_FLOAT);
             let depths: Vec<f32> = texels
                 .chunks_exact(4)
@@ -279,7 +321,7 @@ mod tests {
         // Pitch of 4 texels, width 2, two bytes each. The row's last two texels are padding.
         let source = [1, 2, 3, 4, 9, 9, 9, 9, 5, 6, 7, 8, 9, 9, 9, 9];
         let mut texels = [0; 8];
-        gather_linear_texels(&source, (2, 2, 4), false, 2, &mut texels);
+        gather_linear_texels(&source, (2, 2, 4), false, 2, (0, 0), &mut texels);
         assert_eq!(texels, [1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
@@ -297,10 +339,30 @@ mod tests {
                     tiled,
                     2,
                     crate::xenos_formats::FORMAT_16,
+                    (0, 0),
                 ));
             }
             assert_eq!(expected.len(), 6 * 5 * 5 * 2);
-            assert_eq!(typed_cube_16(&source, size, tiled, stride as u32), expected);
+            assert_eq!(
+                typed_cube_16(&source, size, tiled, stride as u32, (0, 0)),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn each_typed_cube_face_has_its_own_packed_corner() {
+        const STRIDE: usize = 4096;
+        let mut source = vec![0; 5 * STRIDE + 8 * 32 * 2];
+        for (i, face) in source.chunks_mut(STRIDE).enumerate() {
+            for row in face.chunks_exact_mut(32 * 2).take(8) {
+                row[16 * 2..24 * 2].fill(i as u8 + 1);
+            }
+        }
+        let texels = typed_cube_16(&source, (8, 8, 32), false, STRIDE as u32, (16, 0));
+        assert_eq!(texels.len(), 6 * 8 * 8 * 2);
+        for (i, face) in texels.chunks_exact(8 * 8 * 2).enumerate() {
+            assert!(face.iter().all(|&v| v == i as u8 + 1));
         }
     }
 
@@ -312,7 +374,7 @@ mod tests {
             source[i * 4..i * 4 + 4].copy_from_slice(&(i as u32).to_le_bytes());
         }
         let mut dst = vec![0u8; 8 * 4];
-        untile_volume(&source, width, height, depth, &mut dst);
+        untile_volume(&source, width, height, depth, (0, 0), &mut dst);
         // (0, 0, 0) is the first linear texel. (0, 1, 0) is tiled at bit y0, four texels in.
         assert_eq!(&dst[0..4], &source[0..4]);
         assert_eq!(&dst[8..12], &source[16..20]);

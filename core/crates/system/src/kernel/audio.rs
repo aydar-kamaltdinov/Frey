@@ -135,6 +135,16 @@ impl AudioOutput {
         self.clients.store(clients, Ordering::Relaxed);
     }
 
+    /// Called between executables, with guest workers stopped. The host stream
+    /// stays open, but the new executable may reuse the same driver handles.
+    pub fn reset_for_launch(&self) {
+        let mut mixer = self.mixer.lock().unwrap_or_else(|p| p.into_inner());
+        mixer.sum.clear();
+        mixer.contributed.clear();
+        self.set_clients(0);
+        self.lock().clear();
+    }
+
     /// Guest side: render client `driver`'s frame (stereo, -1..1). The period's mix goes out
     /// once every registered client has sent its frame, or when one sends its next period's
     /// first (a client that skips a period adds silence to it)
@@ -383,6 +393,27 @@ pub struct Audio {
 #[cfg(test)]
 mod mixer_tests {
     use super::*;
+
+    #[test]
+    fn launching_another_executable_discards_queued_audio_and_an_unfinished_mix() {
+        let output = AudioOutput::default();
+        output.set_wanted(true);
+        output.set_clients(2);
+        let quarter = [0.25; FRAME_STEREO_SAMPLES];
+        output.mix_frame(1, &quarter);
+        output.mix_frame(2, &quarter);
+        output.mix_frame(1, &quarter);
+        assert_eq!(output.stats().produced, FRAME_STEREO_SAMPLES as u64);
+
+        output.reset_for_launch();
+        assert!(output.wanted());
+        assert_eq!(output.clients.load(Ordering::Relaxed), 0);
+        output.set_clients(1);
+        output.mix_frame(1, &[0.0; FRAME_STEREO_SAMPLES]);
+        let mut samples = [-1; FRAME_STEREO_SAMPLES * 2];
+        assert_eq!(output.pull(&mut samples), FRAME_STEREO_SAMPLES);
+        assert!(samples.iter().all(|&sample| sample == 0));
+    }
 
     #[test]
     fn frames_of_several_clients_are_summed_into_one_period() {

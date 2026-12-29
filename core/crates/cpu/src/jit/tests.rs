@@ -8,7 +8,9 @@
 use super::Jit;
 use crate::interpreter::{Exit, Interpreter};
 use crate::memory::{FastTables, Memory, MemoryFault};
-use crate::state::{ThreadState, Xer};
+use crate::state::{ThreadState, Xer, YIELD_HINT};
+
+mod compare_branch;
 
 const PAGE: u32 = 0x1000;
 /// Mapped guest range [0, MAPPED): code at CODE, data at DATA; everything above faults
@@ -59,6 +61,7 @@ struct PagedMemory {
     epoch: u64,
     fast: bool,
     fastmem: Option<crate::fastmem::Fastmem>,
+    last_store_fault: Option<u32>,
 }
 
 impl PagedMemory {
@@ -92,6 +95,7 @@ impl PagedMemory {
             epoch,
             fast,
             fastmem,
+            last_store_fault: None,
         }
     }
 
@@ -121,14 +125,42 @@ impl PagedMemory {
         }
     }
 
-    fn data(&self) -> Vec<u8> {
-        (DATA..MAPPED)
-            .map(|address| self.physical[self.translate(address, false).unwrap()])
-            .collect()
+    /// Compare the complete data region in guest order. Physical pages are shuffled.
+    fn data_pages(&self) -> impl Iterator<Item = &[u8]> {
+        (DATA..MAPPED).step_by(PAGE as usize).map(|address| {
+            let start = self.translate(address, false).unwrap();
+            &self.physical[start..start + PAGE as usize]
+        })
     }
 }
 
+#[test]
+fn data_pages_cover_every_byte_in_guest_order() {
+    let mut memory = PagedMemory::new(false);
+    let mut random = Random(0xDA7A);
+    let data: Vec<_> = (DATA..MAPPED).map(|_| random.next() as u8).collect();
+    memory.fill(DATA, &data);
+    assert!(memory.data_pages().flatten().eq(&data));
+    memory.write(MAPPED - 1, &[!data[data.len() - 1]]).unwrap();
+    assert!(!memory.data_pages().flatten().eq(&data));
+}
+
 impl Memory for PagedMemory {
+    fn store_faulted(&mut self, address: u32, _: u64) -> bool {
+        self.last_store_fault = Some(address);
+        false
+    }
+
+    // Exercise native LR/SC in the differential tests on LSE hosts.
+    fn tracks_reservations(&self) -> bool {
+        false
+    }
+
+    fn reservation_address(&self, address: u32) -> u32 {
+        self.translate(address, false)
+            .map_or(address, |offset| offset as u32)
+    }
+
     fn read(&mut self, address: u32, buffer: &mut [u8]) -> Result<(), MemoryFault> {
         for (index, byte) in buffer.iter_mut().enumerate() {
             *byte = self.physical[self.translate(address.wrapping_add(index as u32), false)?];
@@ -429,7 +461,7 @@ fn compare_budget(
     assert_eq!(jit_steps, steps, "{case}: steps differ");
     assert_states_match(&case, &jit_state, &interpreter_state);
     assert!(
-        jit_memory.data() == interpreter_memory.data(),
+        jit_memory.data_pages().eq(interpreter_memory.data_pages()),
         "{case}: data memory differs"
     );
     // Every case ends: in sc, a fault, or code that is not code (a branch out of the page)
@@ -665,6 +697,62 @@ fn unsigned_zero_compares_preserve_so_and_branch_flags() {
 }
 
 #[test]
+fn integer_comparisons_follow_xer_across_hooks_and_handlers() {
+    use super::CallAnswer;
+    use crate::state::cr;
+
+    for fast in [false, true] {
+        let Some(mut pair) = Pair::new() else { return };
+        let mut memory = PagedMemory::new(fast);
+        let program = [
+            d_form(11, 0, 3, 0), // cmpwi cr0,r3,0
+            SC,
+            d_form(10, 6 << 2, 3, 0),                   // cmplwi cr6,r3,0
+            x_form(4, 0, 0, 467, false) | spr_field(1), // mtxer r4
+            d_form(11, 7 << 2, 3, 0),                   // cmpwi cr7,r3,0
+            SC,
+        ];
+        for (i, word) in program.into_iter().enumerate() {
+            memory.write_u32(CODE + 4 * i as u32, word).unwrap();
+        }
+        for initial in [false, true] {
+            for (value, signed, unsigned) in [
+                (u64::MAX, cr::LT, cr::GT),
+                (0, cr::EQ, cr::EQ),
+                (1, cr::GT, cr::GT),
+            ] {
+                let mut state = ThreadState {
+                    pc: CODE,
+                    ..Default::default()
+                };
+                state.xer.so = initial;
+                state.gpr[3] = value;
+                state.gpr[4] = state.xer.to_bits();
+                let mut hook = |s: &mut ThreadState, _: &mut PagedMemory, site| {
+                    if site == CODE + 4 {
+                        s.xer.so = !initial;
+                        CallAnswer::Continue
+                    } else {
+                        CallAnswer::EndSlice
+                    }
+                };
+                let count = program.len() as u64;
+                assert_eq!(
+                    pair.jit
+                        .run_with_calls(&mut state, &mut memory, count, Some(&mut hook)),
+                    (count, None)
+                );
+                let so = if initial { cr::SO } else { 0 };
+                assert_eq!(state.cr_field(0), signed | so);
+                assert_eq!(state.cr_field(6), unsigned | (so ^ cr::SO));
+                assert_eq!(state.cr_field(7), signed | so);
+                assert_eq!(state.xer.so, initial);
+            }
+        }
+    }
+}
+
+#[test]
 fn branches_on_each_cr_bit_match_the_interpreter() {
     let Some(mut pair) = Pair::new() else { return };
     let mut random = Random(0xBC32);
@@ -816,8 +904,35 @@ fn fastmem_is_available_on_four_kilobyte_hosts() {
 }
 
 #[test]
-fn counted_hint_before_mode_change_keeps_its_budget_charge() {
-    use crate::state::{msr, YIELD_HINT, YIELD_HINT_COST};
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+))]
+fn fastmem_fault_address_belongs_to_the_executing_memory() {
+    let _engines = crate::test_engines::shared();
+    let mut first = PagedMemory::new(true);
+    let second = PagedMemory::new(true);
+    let mut jit = Jit::<PagedMemory>::new();
+    if !jit.enabled() || first.fastmem.is_none() || second.fastmem.is_none() {
+        return;
+    }
+    // A protected code page sends this store through the real signal handler.
+    first.write_u32(CODE, d_form(36, 4, 3, 16)).unwrap(); // stw r4,16(r3)
+    first.write_u32(CODE + 4, SC).unwrap();
+    let mut state = ThreadState {
+        pc: CODE,
+        ..Default::default()
+    };
+    state.gpr[3] = u64::from(CODE);
+    state.gpr[4] = 42;
+    jit.run(&mut state, &mut first, 10);
+    assert_eq!(first.read_u32(CODE + 16).unwrap(), 42);
+    assert_eq!(first.last_store_fault, Some(CODE + 16));
+}
+
+#[test]
+fn counted_hint_before_mode_change_retires_once() {
+    use crate::state::msr;
     let Some(mut pair) = Pair::new() else { return };
     pair.jit.count_yield_hints(true);
     let mut memory = PagedMemory::new(true);
@@ -836,7 +951,7 @@ fn counted_hint_before_mode_change_keeps_its_budget_charge() {
     };
     state.gpr[3] = msr::SF;
     // The remaining instruction after mtmsrd is isync. The system call must wait.
-    let result = pair.jit.run(&mut state, &mut memory, YIELD_HINT_COST + 3);
+    let result = pair.jit.run(&mut state, &mut memory, 3);
     assert_eq!(result, (3, None));
     assert!(state.sixty_four_bit());
     assert_eq!(state.pc, CODE + 12);
@@ -846,19 +961,18 @@ fn counted_hint_before_mode_change_keeps_its_budget_charge() {
 
 #[test]
 fn counted_hint_loops_match_interpreter_at_budget_edges() {
-    use crate::state::YIELD_HINT_COST;
     for ctr in [false, true] {
         let Some(mut pair) = Pair::new() else { return };
         pair.jit.count_yield_hints(true);
         let mut memory = PagedMemory::new(true);
         let mut code = vec![0x7c21_0b78]; // or r1,r1,r1
-        code.extend([0x7fff_fb78; 8]);
+        code.extend([YIELD_HINT; 8]);
         if ctr {
             code.push(0x4200_ffe0); // bdnz -32
         } else {
             code.extend([d_form(13, 11, 11, 0xffff), 0x4082_ffdc]); // addic. and bne
         }
-        let turn = code.len() as u64 - 1 + 8 * YIELD_HINT_COST;
+        let turn = code.len() as u64 - 1; // Exclude the one-time preheader.
         code.extend([0x7c42_1378, SC]);
         for (i, word) in code.into_iter().enumerate() {
             memory.write_u32(CODE + 4 * i as u32, word).unwrap();
@@ -866,6 +980,8 @@ fn counted_hint_loops_match_interpreter_at_budget_edges() {
         for initial in [3, 4, 5] {
             for budget in [
                 turn,
+                1 + turn,
+                2 + turn,
                 1 + 2 * turn,
                 3 * turn,
                 1 + 3 * turn,
@@ -885,8 +1001,10 @@ fn counted_hint_loops_match_interpreter_at_budget_edges() {
                 let mut actual = expected.clone();
                 let (ran, exit) = pair.jit.run(&mut actual, &mut memory, budget);
                 if budget <= 1 + (initial - 1) * turn {
+                    let iterations = (budget - 1).div_ceil(turn);
+                    assert_eq!(ran, 1 + iterations * turn);
                     assert_eq!(actual.pc, CODE + 4);
-                    assert_eq!(actual.yield_hints, 9 + 8 * (budget - 1).div_ceil(turn));
+                    assert_eq!(actual.yield_hints, 9 + 8 * iterations);
                 }
                 assert!(ran > 0);
                 let mut last = None;
@@ -906,11 +1024,10 @@ fn counted_hint_loops_match_interpreter_at_budget_edges() {
 
 #[test]
 fn counted_hints_preserve_loop_entries_and_budget() {
-    const HINT: u32 = 0x7FFF_FB78;
     let mut memory = PagedMemory::new(true);
     // Two hints once, then eight per iteration. The back edge enters the run.
     for i in 0..10 {
-        memory.write_u32(CODE + 4 * i, HINT).unwrap();
+        memory.write_u32(CODE + 4 * i, YIELD_HINT).unwrap();
     }
     memory.write_u32(CODE + 40, 0x4200_FFE0).unwrap(); // bdnz -32
     memory.write_u32(CODE + 44, SC).unwrap();
@@ -925,26 +1042,29 @@ fn counted_hints_preserve_loop_entries_and_budget() {
         ..Default::default()
     };
     state.gpr[31] = u64::MAX;
-    let (ran, exit) = jit.run(&mut state, &mut memory, 10 * crate::state::YIELD_HINT_COST);
+    // The branch ends the first block one instruction past the budget.
+    let (ran, exit) = jit.run(&mut state, &mut memory, 10);
     assert_eq!(exit, None);
     assert_eq!((ran, state.pc, state.yield_hints), (11, CODE + 8, 10));
-    let (ran, exit) = jit.run(&mut state, &mut memory, 100_000);
-    assert!(matches!(exit, Some(crate::interpreter::Exit::SystemCall { .. })));
+    let (ran, exit) = jit.run(&mut state, &mut memory, 19);
+    assert!(matches!(
+        exit,
+        Some(crate::interpreter::Exit::SystemCall { .. })
+    ));
     assert_eq!((ran, state.ctr, state.yield_hints), (19, 0, 26));
     assert_eq!(state.gpr[31], u64::MAX);
 }
 
 #[test]
-fn counted_yield_hints_use_up_the_budget_like_reported_ones() {
-    use crate::state::YIELD_HINT_COST;
-    const YIELD_HINT: u32 = 0x7FFF_FB78;
+fn counted_and_reported_yield_hints_retire_one_instruction_each() {
     // loop: addi r3,r3,1 ; or r31,r31,r31 ; b loop — a spin that never leaves
     let mut memory = PagedMemory::new(true);
     memory.write_u32(CODE, d_form(14, 3, 3, 1)).unwrap();
     memory.write_u32(CODE + 4, YIELD_HINT).unwrap();
     memory.write_u32(CODE + 8, 0x4BFF_FFF8).unwrap();
-    let budget = 100 * (YIELD_HINT_COST + 3);
-    // Reported: each hint ends the run; the caller charges it and goes on
+    let iterations = 100;
+    let budget = iterations * 3;
+    // Each reported hint ends the run, then the caller resumes at the branch.
     let mut reported = Jit::<PagedMemory>::new();
     if !reported.enabled() {
         return;
@@ -956,12 +1076,15 @@ fn counted_yield_hints_use_up_the_budget_like_reported_ones() {
     let (mut steps, mut hints) = (0, 0);
     while steps < budget {
         let (ran, exit) = reported.run(&mut state, &mut memory, budget - steps);
+        assert!(ran > 0);
         steps += ran;
         if exit == Some(crate::interpreter::Exit::Yield) {
-            steps += YIELD_HINT_COST;
             hints += 1;
+        } else {
+            assert_eq!(exit, None);
         }
     }
+    assert_eq!((steps, hints), (budget, iterations));
     // Counted: one run, the hints in the state
     let mut counted = Jit::<PagedMemory>::new();
     counted.count_yield_hints(true);
@@ -971,20 +1094,92 @@ fn counted_yield_hints_use_up_the_budget_like_reported_ones() {
     };
     let (ran, exit) = counted.run(&mut other, &mut memory, budget);
     assert_eq!(exit, None);
-    assert!(other.yield_hints > 0 && other.gpr[3] > 0);
-    // The run ends at a block end, within one block of the budget the reported way used
-    let used = ran + other.yield_hints * YIELD_HINT_COST;
-    assert!(
-        used >= budget && used < budget + 2 * (YIELD_HINT_COST + 3),
-        "used {used} of {budget}"
-    );
-    assert!(
-        other.yield_hints.abs_diff(hints) <= 2,
-        "{} counted, {hints} reported",
-        other.yield_hints
-    );
+    assert_eq!((ran, other.yield_hints), (budget, hints));
+    assert_eq!((other.retired_instructions, other.pc), (budget, CODE));
+    assert_states_match("counted and reported hints", &other, &state);
     assert_eq!(other.gpr[3], other.yield_hints, "one addi a hint");
     assert_eq!(other.gpr[31], 0, "the hint changes no register");
+}
+
+#[test]
+fn cached_indirect_target_requires_budget_after_the_entire_block() {
+    let _engines = crate::test_engines::shared();
+    let mut jit = Jit::<Linear>::new();
+    if !jit.enabled() {
+        return;
+    }
+    let mut memory = Linear::new();
+    let target = CODE + 8;
+    memory.write_u32(CODE, 0x3863_0001).unwrap(); // addi r3,r3,1
+    memory.write_u32(CODE + 4, 0x4e80_0020).unwrap(); // blr
+    memory.write_u32(target, SC).unwrap();
+    // Warm both slots, then hit the target with zero, negative and
+    // positive remaining budget. The SC makes an extra dispatch visible.
+    for budget in [3, 2, 1, 3] {
+        let mut state = ThreadState {
+            pc: CODE,
+            lr: u64::from(target) | 3,
+            retired_instructions: 100,
+            ..Default::default()
+        };
+        let result = jit.run(&mut state, &mut memory, budget);
+        assert_eq!(state.gpr[3], 1);
+        if budget > 2 {
+            assert_eq!(result, (3, Some(Exit::SystemCall { level: 0 })));
+        } else {
+            assert_eq!(result, (2, None));
+            assert_eq!(state.pc, target);
+        }
+        assert_eq!(state.retired_instructions, 100 + result.0);
+    }
+}
+
+#[test]
+fn fastmem_budget_stops_on_zero_or_borrow_and_survives_helper_returns() {
+    let _engines = crate::test_engines::shared();
+    let mut jit = Jit::<Linear>::new();
+    if !jit.enabled() {
+        return;
+    }
+    let mut memory = Linear::new();
+    // A one-instruction prefix, an increment with a counted loop, then
+    // a system call and another increment reached by a direct link.
+    let code = [
+        0x3860_0000,
+        0x3863_0001,
+        0x4200_FFFC,
+        0x4800_0004, // Start the syscall in its own block for an exact count.
+        SC,
+        0x3863_0001,
+        0x4800_0004,
+        SC,
+    ];
+    for (i, word) in code.into_iter().enumerate() {
+        memory.write_u32(CODE + 4 * i as u32, word).unwrap();
+    }
+    for (budget, steps, iterations) in [(1, 3, 1), (3, 3, 1), (4, 5, 2), (5, 5, 2)] {
+        let mut state = ThreadState {
+            pc: CODE,
+            ctr: 3,
+            retired_instructions: 100,
+            ..Default::default()
+        };
+        assert_eq!(jit.run(&mut state, &mut memory, budget), (steps, None));
+        assert_eq!(state.retired_instructions, 100 + steps);
+        assert_eq!((state.pc, state.gpr[3]), (CODE + 4, iterations));
+        let mut calls = Vec::new();
+        let mut hook = |s: &mut ThreadState, _: &mut Linear, site| {
+            calls.push((site, s.retired_instructions));
+            super::CallAnswer::Continue
+        };
+        // The helper sees the absolute count. The linked target passes
+        // the budget by one and must return before the final system call.
+        let result = jit.run_with_calls(&mut state, &mut memory, 10 - steps, Some(&mut hook));
+        assert_eq!(result, (11 - steps, None));
+        assert_eq!(calls, [(CODE + 16, 108)]);
+        assert_eq!((state.pc, state.gpr[3]), (CODE + 28, 4));
+        assert_eq!(state.retired_instructions, 111);
+    }
 }
 
 #[test]
@@ -1432,6 +1627,85 @@ fn cached_gprs_stay_current_across_chained_blocks() {
 }
 
 #[test]
+fn pinned_gprs_cross_syscalls_in_both_directions() {
+    use super::CallAnswer;
+    let _engines = crate::test_engines::shared();
+    check(PagedMemory::new(false));
+    check(PagedMemory::new(true));
+    // Exercise native fastmem links on hosts with larger pages too.
+    check(Linear::new());
+
+    fn check<M: Memory>(mut memory: M) {
+        let mut jit = Jit::<M>::new();
+        if !jit.enabled() {
+            return;
+        }
+        let program = [
+            d_form(14, 1, 1, 4),
+            d_form(14, 31, 31, 8),
+            d_form(14, 11, 11, 6),
+            d_form(14, 3, 3, 7),
+            d_form(14, 10, 10, 9),
+            d_form(14, 9, 9, 10),
+            0x4800_0005, // bl +4
+            SC,
+            d_form(14, 1, 1, 1),
+            d_form(14, 31, 31, 2),
+            d_form(14, 11, 11, 3),
+            d_form(14, 3, 3, 4),
+            d_form(14, 10, 10, 5),
+            d_form(14, 9, 9, 6),
+            x_form(6, 0, 0, 339, false) | spr_field(8), // mflr r6
+            SC,
+        ];
+        let first_call = CODE + 4 * program.iter().position(|&word| word == SC).unwrap() as u32;
+        for (i, word) in program.into_iter().enumerate() {
+            memory.write_u32(CODE + 4 * i as u32, word).unwrap();
+        }
+        for _ in 0..2 {
+            let mut state = ThreadState {
+                pc: CODE,
+                ..Default::default()
+            };
+            let mut seen = Vec::new();
+            let mut hook = |s: &mut ThreadState, _: &mut M, site| {
+                seen.push((
+                    s.gpr[1], s.gpr[31], s.gpr[11], s.gpr[3], s.gpr[10], s.gpr[9], s.lr,
+                ));
+                s.gpr[3] = 400;
+                s.gpr[10] = 500;
+                s.gpr[9] = (1 << 32) + 600;
+                s.gpr[1] = 100;
+                s.gpr[31] = 200;
+                s.gpr[11] = 300;
+                s.lr = s.lr.wrapping_add(1 << 32);
+                if site == first_call {
+                    CallAnswer::Continue
+                } else {
+                    CallAnswer::EndSlice
+                }
+            };
+            let result = jit.run_with_calls(&mut state, &mut memory, 20, Some(&mut hook));
+            assert_eq!(result, (program.len() as u64, None));
+            let link = u64::from(first_call);
+            assert_eq!(
+                seen,
+                [
+                    (4, 8, 6, 7, 9, 10, link),
+                    (101, 202, 303, 404, 505, (1 << 32) + 606, link + (1 << 32))
+                ]
+            );
+            assert_eq!((state.gpr[3], state.gpr[10]), (400, 500));
+            assert_eq!(state.gpr[11], 300);
+            assert_eq!(state.gpr[9], (1 << 32) + 600);
+            assert_eq!(state.gpr[6], link + (1 << 32));
+            assert_eq!(state.lr, link + (2 << 32));
+            assert_eq!((state.gpr[1], state.gpr[31]), (100, 200));
+        }
+    }
+}
+
+#[test]
 fn cached_gprs_reload_after_interpreter_handlers_change_them() {
     let Some(mut pair) = Pair::new() else { return };
     let program = [
@@ -1514,6 +1788,363 @@ fn copied_gpr_survives_source_overwrite_and_slow_access() {
         }
     }
     super::set_ordered_stores(false);
+}
+
+/// Exercise fastmem on hosts without the 4 GiB mapping too. Only use
+/// programs whose accesses stay inside this buffer.
+struct Linear {
+    memory: crate::memory::FlatMemory,
+    pages: Vec<u32>,
+    clock: std::sync::Arc<crate::state::ReservationClock>,
+}
+
+impl Linear {
+    fn new() -> Self {
+        Self {
+            memory: crate::memory::FlatMemory::new(0, MAPPED as usize),
+            pages: (1..=MAPPED / PAGE).collect(),
+            clock: Default::default(),
+        }
+    }
+}
+
+impl Memory for Linear {
+    fn read(&mut self, address: u32, out: &mut [u8]) -> Result<(), MemoryFault> {
+        self.memory.read(address, out)
+    }
+    fn write(&mut self, address: u32, data: &[u8]) -> Result<(), MemoryFault> {
+        self.memory.write(address, data)
+    }
+    fn code_epoch(&self) -> u64 {
+        0
+    }
+    fn tracks_reservations(&self) -> bool {
+        false
+    }
+    fn reservation_clock(&self) -> &std::sync::Arc<crate::state::ReservationClock> {
+        &self.clock
+    }
+    fn fast_tables(&mut self) -> Option<FastTables> {
+        Some(FastTables {
+            fastmem: self.memory.bytes.as_mut_ptr(),
+            physical: std::ptr::null_mut(),
+            pages: self.pages.as_ptr(),
+            code_pages: std::ptr::null(),
+        })
+    }
+}
+
+#[test]
+fn resuming_native_code_after_a_nested_guest_loses_the_reservation() {
+    let Some(mut pair) = Pair::exclusive() else {
+        return;
+    };
+    let mut memory = PagedMemory::new(true);
+    let load = x_form(3, 0, 4, 20, false); // lwarx r3,0,r4
+    let store = x_form(3, 0, 4, 150, true); // stwcx. r3,0,r4
+    for (i, word) in [load, SC, store, SC].into_iter().enumerate() {
+        memory.write_u32(CODE + 4 * i as u32, word).unwrap();
+    }
+    let mut state = ThreadState {
+        pc: CODE,
+        ..Default::default()
+    };
+    state.gpr[4] = DATA as u64;
+    let result = pair.jit.run_with_calls(
+        &mut state,
+        &mut memory,
+        20,
+        Some(&mut |outer, memory, pc| {
+            if pc != CODE + 4 {
+                return super::CallAnswer::NotHandled;
+            }
+            assert_eq!(outer.reservation.size, 4);
+            let mut inner = ThreadState {
+                pc: CODE + 12,
+                ..Default::default()
+            };
+            pair.interpreter.step(&mut inner, memory);
+            super::CallAnswer::Continue
+        }),
+    );
+    assert_eq!(result, (4, Some(Exit::SystemCall { level: 0 })));
+    assert_eq!(state.cr_field(0) & crate::state::cr::EQ, 0);
+}
+
+#[test]
+fn fastmem_context_follows_nested_native_calls_and_exits() {
+    use crate::fastmem::active_sites;
+    let _engines = crate::test_engines::shared();
+    let mut outer = Jit::<Linear>::new();
+    let mut inner = Jit::<Linear>::new();
+    if !outer.enabled() || !inner.enabled() {
+        return;
+    }
+    let mut memory = Linear::new();
+    memory.write_u32(CODE, SC).unwrap();
+    let mut state = ThreadState {
+        pc: CODE,
+        ..Default::default()
+    };
+    let mut before = std::ptr::null();
+    let mut after = std::ptr::null();
+    let result = outer.run_with_calls(
+        &mut state,
+        &mut memory,
+        10,
+        Some(&mut |_, memory, _| {
+            before = active_sites();
+            let mut nested = ThreadState {
+                pc: CODE,
+                ..Default::default()
+            };
+            inner.run(&mut nested, memory, 10);
+            after = active_sites();
+            super::CallAnswer::EndSlice
+        }),
+    );
+    assert_eq!(result, (1, None));
+    assert_eq!(before, std::ptr::from_ref(&*outer.fault_sites));
+    assert_eq!(after, before);
+    assert!(active_sites().is_null());
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+#[ignore = "run with FREY_SC_PC=1008 to select the conditional store"]
+fn native_store_counts_separate_odd_versions_from_lost_claims() {
+    use super::StoreCounts;
+    let _engines = crate::test_engines::shared();
+    if !std::arch::is_aarch64_feature_detected!("lse") {
+        return;
+    }
+    assert_eq!(*super::store_profile::SELECTED, Some(CODE + 8));
+    for (load, store) in [(20, 150), (84, 214)] {
+        let mut jit = Jit::<Linear>::new();
+        assert!(jit.enabled());
+        let mut memory = Linear::new();
+        let program = [
+            x_form(3, 0, 4, load, false),
+            0x4800_0004, // split LR and SC so we can stage a competing claim
+            x_form(3, 0, 4, store, true),
+            x_form(3, 0, 4, store, true), // reservation already consumed
+            SC,
+        ];
+        for (i, word) in program.into_iter().enumerate() {
+            memory.write_u32(CODE + 4 * i as u32, word).unwrap();
+        }
+        let clock = memory.clock.clone();
+        let mut state = ThreadState::default();
+        state.gpr[4] = DATA.into();
+        state.pc = CODE;
+        assert_eq!(jit.run(&mut state, &mut memory, 2), (2, None));
+        let other = clock.claim(&state.reservation).unwrap();
+        // Another writer got the even version first.
+        assert_eq!(jit.run(&mut state, &mut memory, 3).0, 3);
+        assert_eq!(jit.stores.selected.changed, 1);
+        // Keep the claim through another LR.
+        state.pc = CODE;
+        assert_eq!(jit.run(&mut state, &mut memory, 5).0, 5);
+        assert_eq!(jit.stores.selected.busy, 1);
+        assert_eq!(jit.stores.selected.same_busy, 0);
+        state.pc = CODE;
+        assert_eq!(jit.run(&mut state, &mut memory, 5).0, 5);
+        assert_eq!(jit.stores.selected.same_busy, 1);
+        drop(other);
+        state.pc = CODE;
+        assert_eq!(jit.run(&mut state, &mut memory, 5).0, 5);
+        let counts = jit.stores.selected;
+        assert_eq!(
+            (
+                counts.attempts,
+                counts.success,
+                counts.busy,
+                counts.changed,
+                counts.same_busy
+            ),
+            (4, 1, 2, 1, 1)
+        );
+        assert_eq!(
+            jit.stores.other,
+            StoreCounts {
+                attempts: 4,
+                ..Default::default()
+            }
+        );
+        assert_eq!(clock.version(DATA), 2);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn patched_fastmem_conditional_releases_the_claim_before_retrying() {
+    let _engines = crate::test_engines::shared();
+    if !std::arch::is_aarch64_feature_detected!("lse") {
+        return;
+    }
+    for (load, store) in [(20, 150), (84, 214)] {
+        // lwarx/stwcx. and ldarx/stdcx.
+        let mut jit = Jit::<Linear>::new();
+        if !jit.enabled() {
+            return;
+        }
+        let mut memory = Linear::new();
+        let program = [
+            x_form(3, 0, 4, load, false),
+            x_form(3, 0, 4, store, true),
+            SC,
+        ];
+        for (i, word) in program.into_iter().enumerate() {
+            memory.write_u32(CODE + 4 * i as u32, word).unwrap();
+        }
+        let mut state = ThreadState::default();
+        state.gpr[4] = DATA.into();
+        for round in 1..=3 {
+            state.pc = CODE;
+            jit.run(&mut state, &mut memory, 10);
+            assert_ne!(state.cr_field(0) & crate::state::cr::EQ, 0);
+            assert_eq!(memory.clock.version(DATA), round * 2);
+            if round == 1 {
+                let start = jit.lookup(CODE).unwrap().get();
+                let store_site = (0..jit.statistics().main_words as usize)
+                    .filter_map(|i| jit.fault_sites.resume(start + i * 4))
+                    .nth(1)
+                    .expect("native load and conditional store")
+                    .1;
+                for _ in 0..8 {
+                    jit.fault_sites.record_persistent_fault(store_site);
+                }
+                jit.patch_hot_accesses();
+                assert_eq!(jit.statistics().hot_accesses, 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn reservations_preserve_dirty_fastmem_registers() {
+    let _engines = crate::test_engines::shared();
+    const LIVE: std::ops::RangeInclusive<u32> = 14..=21;
+    for (load, store, wide) in [(20, 150, false), (84, 214, true)] {
+        for source in LIVE {
+            let mut jit = Jit::<Linear>::new();
+            if !jit.enabled() {
+                return;
+            }
+            let mut memory = Linear::new();
+            // Fill every block cache slot before lwarx/stwcx. or ldarx/stdcx.
+            // Both the conditional store source and unrelated GPRs stay live.
+            let mut program: Vec<_> = LIVE.map(|r| d_form(14, r, 0, r)).collect();
+            program.extend([
+                x_form(11, 0, 4, load, false),
+                x_form(source, 0, 4, store, true),
+                SC,
+            ]);
+            for (i, &word) in program.iter().enumerate() {
+                memory.write_u32(CODE + 4 * i as u32, word).unwrap();
+            }
+            let mut state = ThreadState {
+                pc: CODE,
+                ..Default::default()
+            };
+            state.gpr[4] = DATA.into();
+            jit.run(&mut state, &mut memory, program.len() as u64);
+            assert_ne!(state.cr_field(0) & crate::state::cr::EQ, 0);
+            for r in LIVE {
+                assert_eq!(state.gpr[r as usize], u64::from(r), "r{r}");
+            }
+            if !wide {
+                assert_eq!(memory.read_u32(DATA).unwrap(), source);
+            } else {
+                assert_eq!(memory.read_u64(DATA).unwrap(), u64::from(source));
+            }
+        }
+    }
+}
+
+#[test]
+fn fastmem_index_survives_a_patched_load_and_store() {
+    let _engines = crate::test_engines::shared();
+    for base in [4, 1, 3, 9, 10, 11, 31] {
+        check_patched_index(base);
+    }
+}
+
+fn check_patched_index(base: u32) {
+    let mut jit = Jit::<Linear>::new();
+    if !jit.enabled() {
+        return;
+    }
+    let mut memory = Linear::new();
+    let program = [
+        d_form(14, base, base, 8),        // addi: dirty cached or pinned base
+        d_form(62, 5, base, 0),           // std r5,0(base)
+        x_form(base, 0, base, 21, false), // ldx: destination aliases the index
+        SC,
+    ];
+    for (i, word) in program.into_iter().enumerate() {
+        memory.write_u32(CODE + 4 * i as u32, word).unwrap();
+    }
+    for (address, patched) in [(DATA, 0), (DATA + 16, 1)] {
+        let mut state = ThreadState {
+            pc: CODE,
+            ..Default::default()
+        };
+        state.gpr[base as usize] = 0x1234_5678_0000_0000 | u64::from(address);
+        state.gpr[5] = 0xAABB_CCDD_0000_0000 | u64::from(address);
+        super::take_slow_work();
+        assert_eq!(
+            jit.run(&mut state, &mut memory, 10),
+            (4, Some(Exit::SystemCall { level: 0 }))
+        );
+        let slow = super::take_slow_work();
+        assert_eq!((slow.slow_reads, slow.slow_writes), (patched, patched));
+        assert_eq!(state.gpr[base as usize], state.gpr[5]);
+        assert_eq!(memory.read_u64(address + 8).unwrap(), state.gpr[5]);
+        if patched == 0 {
+            let start = jit.lookup(CODE).unwrap().get();
+            for i in 0..jit.statistics().main_words as usize {
+                if let Some((_, site)) = jit.fault_sites.resume(start + i * 4) {
+                    for _ in 0..8 {
+                        jit.fault_sites.record_persistent_fault(site);
+                    }
+                }
+            }
+            jit.patch_hot_accesses();
+            assert_eq!(jit.statistics().hot_accesses, 2);
+        }
+    }
+}
+
+#[test]
+fn link_register_survives_shared_memory_stubs_and_faults() {
+    let Some(mut pair) = Pair::new() else { return };
+    let program = [
+        x_form(3, 0, 0, 467, false) | spr_field(8), // mtlr r3
+        d_form(36, 3, 4, 0),
+        d_form(36, 3, 5, 0),
+        d_form(32, 6, 4, 0),
+        d_form(32, 7, 8, 0),
+        x_form(9, 0, 0, 339, false) | spr_field(8), // mflr r9
+    ];
+    for fast in [false, true] {
+        for fault in [false, true] {
+            let mut state = ThreadState {
+                pc: CODE,
+                ..Default::default()
+            };
+            state.gpr[3] = 0x1234_5678_89AB_CDEF;
+            // Cross page boundaries to exercise both shared access stubs.
+            state.gpr[4] = u64::from(DATA + PAGE - 2);
+            state.gpr[5] = u64::from(DATA + 2 * PAGE - 2);
+            state.gpr[8] = if fault {
+                u64::from(MAPPED - 2)
+            } else {
+                state.gpr[5]
+            };
+            compare(&mut pair, &program, state, 0x1A11_CAFE, fast);
+        }
+    }
 }
 
 #[test]
@@ -2817,7 +3448,9 @@ fn audit_frey_cache_rollover_rebuilds_direct_links() {
     assert!(jit.enabled(), "this regression requires native AArch64 JIT");
     // Match the run loop: associate the arena with the current epoch before compilation.
     jit.epoch = memory.code_epoch();
-    assert!(jit.compile(CODE, &mut memory, false, false).is_some());
+    assert!(jit
+        .compile(CODE, &mut memory, super::MemoryMode::Calls)
+        .is_some());
     jit.code.as_mut().unwrap().audit_exhaust();
     let mut state = ThreadState {
         pc: caller,
@@ -2980,17 +3613,155 @@ fn lwarx_and_stwcx_match_the_interpreter() {
 }
 
 #[test]
-fn lwarx_and_stwcx_are_native_with_lse() {
-    if !std::arch::is_aarch64_feature_detected!("lse") {
+fn nested_paged_runs_keep_the_outer_sequence_and_masks_alive() {
+    use super::PagedExecution;
+    use crate::memory::PagedView;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+
+    assert!(PagedExecution::masks(None).is_null());
+    let empty = PagedExecution::enter(Arc::default());
+    assert!(PagedExecution::masks(Some(&empty)).is_null());
+
+    let view = Arc::new(PagedView {
+        masks: Box::new([AtomicU32::new(1)]),
+        ..Default::default()
+    });
+    {
+        let _outer = PagedExecution::enter(view.clone());
+        {
+            let _inner = PagedExecution::enter(view.clone());
+            assert_eq!(view.sequence.load(Ordering::SeqCst), 1);
+        }
+        assert_eq!(view.sequence.load(Ordering::SeqCst), 1);
+    }
+    assert_eq!(view.sequence.load(Ordering::SeqCst), 2);
+
+    // The caller can drop its reference while a call hook runs.
+    let masks = view.masks.as_ptr().cast::<u32>();
+    let weak = Arc::downgrade(&view);
+    {
+        let run = PagedExecution::enter(view);
+        assert_eq!(weak.upgrade().unwrap().sequence.load(Ordering::SeqCst), 3);
+        assert_eq!(PagedExecution::masks(Some(&run)), masks);
+    }
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn jit_preserves_memory_reservations_across_blocks() {
+    use crate::memory::{load_with_generation, store_with_generation, LoadError, PagedView};
+    use crate::state::{cr, Reservation};
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    struct Switchable {
+        memory: PagedMemory,
+        view: Arc<PagedView>,
+        tracked: bool,
+        slow_stores: usize,
+    }
+
+    impl Memory for Switchable {
+        fn read(&mut self, address: u32, out: &mut [u8]) -> Result<(), MemoryFault> {
+            self.memory.read(address, out)
+        }
+        fn write(&mut self, address: u32, data: &[u8]) -> Result<(), MemoryFault> {
+            self.memory.write(address, data)
+        }
+        fn code_epoch(&self) -> u64 {
+            self.memory.code_epoch()
+        }
+        fn fast_tables(&mut self) -> Option<FastTables> {
+            self.memory.fast_tables()
+        }
+        fn tracks_reservations(&self) -> bool {
+            self.tracked
+        }
+        fn paged_execution(&mut self) -> Option<Arc<PagedView>> {
+            Some(self.view.clone())
+        }
+        fn load_reserved(&mut self, address: u32, size: usize) -> Result<Reservation, LoadError> {
+            if !self.tracked {
+                return load_with_generation(self, address, size);
+            }
+            Ok(Reservation {
+                address,
+                size: size as u32,
+                physical: address - DATA,
+                version: self.view.sequence.load(Ordering::SeqCst),
+                value: if size == 4 { 42 } else { 1 << 40 },
+                ..Default::default()
+            })
+        }
+        fn store_conditional(
+            &mut self,
+            address: u32,
+            size: usize,
+            reservation: Reservation,
+            new: u64,
+        ) -> Result<bool, MemoryFault> {
+            self.slow_stores += 1;
+            if !self.tracked {
+                return store_with_generation(self, address, size, reservation, new);
+            }
+            Ok(reservation.physical == address
+                && reservation.version == u64::from(self.memory.fastmem.is_none())
+                && new == if size == 4 { 42 } else { 1 << 40 })
+        }
+    }
+
+    let _engines = crate::test_engines::exclusive();
+    let mut jit = Jit::new();
+    if !jit.enabled() {
         return;
     }
-    let casal = |word: &u32| *word & 0xFFE0_FC00 == 0x88E0_FC00;
-    let ldar = |word: &u32| *word & 0xFFFF_FC00 == 0xC8DF_FC00;
     for fastmem in [false, true] {
-        let store = shifted_store_code(&[x_form(3, 0, 4, 150, true)], fastmem);
-        let load = shifted_store_code(&[x_form(3, 0, 4, 20, false)], fastmem);
-        assert!(store.iter().any(casal), "stwcx. fastmem {fastmem}");
-        assert!(load.iter().any(ldar), "lwarx fastmem {fastmem}");
+        // lwarx / stwcx. and ldarx / stdcx.
+        for (load, store) in [(20, 150), (84, 214)] {
+            let mut memory = Switchable {
+                memory: PagedMemory::new(fastmem),
+                view: Arc::default(),
+                tracked: false,
+                slow_stores: 0,
+            };
+            memory.memory.fast = true; // Force page tables when fastmem is off.
+            let words = [
+                x_form(3, 0, 4, load, false),
+                0x4800_0004,
+                x_form(3, 0, 5, store, true),
+                SC,
+            ];
+            let code: Vec<u8> = words.iter().flat_map(|word| word.to_be_bytes()).collect();
+            memory.memory.fill(CODE, &code);
+            // Same PC and code epoch: switching policies must invalidate native links.
+            // Offset 9 forces the native pair through both unaligned fallbacks.
+            for (tracked, offset) in [(false, 8), (true, 8), (false, 8), (false, 9)] {
+                memory.tracked = tracked;
+                memory.slow_stores = 0;
+                let mut state = ThreadState {
+                    pc: CODE,
+                    ..Default::default()
+                };
+                state.gpr[4] = u64::from(DATA + offset);
+                state.gpr[5] = if tracked { 8 } else { state.gpr[4] }; // A physical alias.
+                state.xer.so = true;
+                assert_eq!(
+                    jit.run(&mut state, &mut memory, 10),
+                    (4, Some(Exit::SystemCall { level: 0 }))
+                );
+                assert_eq!(state.cr_field(0), cr::EQ | cr::SO);
+                assert_eq!(state.reservation, Reservation::default());
+                let slow =
+                    tracked || offset == 9 || !std::arch::is_aarch64_feature_detected!("lse");
+                assert_eq!(memory.slow_stores, usize::from(slow));
+                let paged = tracked && memory.memory.fastmem.is_none();
+                assert_eq!(
+                    memory.view.sequence.swap(0, Ordering::SeqCst),
+                    2 * u64::from(paged)
+                );
+            }
+        }
     }
 }
 
@@ -3739,9 +4510,9 @@ fn benchmark_far_cry_job_loop() {
 }
 
 #[test]
-fn split_reservation_includes_only_crossing_conditional_veneers() {
-    use super::arm64::Branch::{Always, Condition};
+fn split_paths_branch_to_each_other_directly() {
     use super::arm64::b;
+    use super::arm64::Branch::{Always, Condition};
     let mut translation = super::translate::Translation {
         code: vec![0; 8],
         instructions: 4,
@@ -3761,17 +4532,15 @@ fn split_reservation_includes_only_crossing_conditional_veneers() {
         ],
     };
     let sizes = super::split_bytes(&translation);
-    assert_eq!(sizes, (24, 16));
+    assert_eq!(sizes, (20, 12));
     let buffer = translation.code.as_ptr();
-    let block = super::place_split(&mut translation, 0x1000, 0x30_0000);
+    let block = super::place_split(&mut translation, 0x1000, 0x8_0000);
     assert_eq!(block.hot.as_ptr(), buffer);
-    let distance = (0x30_0000 - 0x1000) / 4;
-    assert_eq!(block.hot[0], Condition(0).encode(5).unwrap());
-    assert_eq!(block.hot[2], b(distance - 2));
-    assert_eq!(block.hot[5], b(distance + 1 - 5));
-    assert_eq!(block.cold[0], Condition(1).encode(3).unwrap());
-    assert_eq!(block.cold[1], b(-distance - 1));
-    assert_eq!(block.cold[3], b(-distance - 3));
+    let distance = (0x8_0000 - 0x1000) / 4;
+    assert_eq!(block.hot[0], Condition(0).encode(distance + 1).unwrap());
+    assert_eq!(block.hot[2], b(distance as i32 - 2));
+    assert_eq!(block.cold[0], Condition(1).encode(-distance).unwrap());
+    assert_eq!(block.cold[1], b(-distance as i32 - 1));
     assert_eq!(sizes, (block.hot.len() * 4, block.cold.len() * 4));
 }
 
@@ -3808,6 +4577,63 @@ fn vector_dot_products_round_once_and_match_the_interpreter() {
                 state.vr[a as usize] = vector_words(x.map(f32::to_bits));
                 state.vr[b as usize] = vector_words(y.map(f32::to_bits));
                 compare(&mut pair, &[word], state, random.next(), true);
+            }
+        }
+    }
+}
+
+#[test]
+fn vector_dot_guard_preserves_rounding_overflow_and_cr() {
+    let Some(mut pair) = Pair::new() else { return };
+    let decoder = crate::isa::decode::Decoder::new();
+    let mut random = Random(0x0D07_0002);
+    let limit = 2.0f32.powi(125);
+    let below = f32::from_bits(limit.to_bits() - 1);
+    let above = f32::from_bits(limit.to_bits() + 1);
+    let small = 2.0f32.powi(98);
+    let snan = f32::from_bits(0xFF80_0123);
+    let cases = [
+        ([below; 4], [1.0; 4]),
+        // The small term is lost in f32. Even on the slow path a finite
+        // stepwise sum must return to the double-precision calculation.
+        ([below, small, -below, 0.0], [1.0; 4]),
+        ([limit, small, -limit, 0.0], [1.0; 4]),
+        ([-above, small, above, 0.0], [1.0; 4]),
+        // An intermediate f32 overflow must survive later cancellation.
+        ([f32::MAX, f32::MAX, -f32::MAX, 0.0], [1.0; 4]),
+        ([-f32::MAX, -f32::MAX, f32::MAX, 0.0], [1.0; 4]),
+        ([f32::MAX, 1.0, 0.0, 0.0], [2.0, 1.0, 1.0, 1.0]),
+        ([snan, 1.0, f32::NAN, 1.0], [f32::NAN; 4]),
+        ([f32::INFINITY, 0.0, 0.0, 0.0], [1.0; 4]),
+        // Lane 3 can trigger the guard but cannot contribute to dot3.
+        ([1.0, 2.0, 3.0, snan], [1.0; 4]),
+        ([f32::from_bits(1), 0.0, 0.0, 0.0], [limit; 4]),
+        ([-f32::MIN_POSITIVE, 0.0, 0.0, 0.0], [0.5; 4]),
+    ];
+    for mnemonic in ["vmsum3fp128", "vmsum4fp128"] {
+        let seed = vector_instances(&decoder, mnemonic, &mut random, 1)[0];
+        // Mix in scalar arithmetic to exercise software flushing as well
+        // as VMX hardware flushing. Overwrite either cached source in turn.
+        for (prefix, dst) in [(0x6000_0000, 32), (0xFC85_302A, 33)] {
+            let program = [
+                prefix,              // nop or fadd f4,f5,f6
+                d_form(11, 0, 3, 0), // cmpwi cr0,r3,0
+                vector_float_registers(seed, mnemonic, dst, 32, 33),
+                0x4182_0008, // beq cr0,+8 must use the guest comparison
+                d_form(14, 4, 0, 1),
+            ];
+            for (x, y) in cases {
+                for nj in [0, 1 << 16] {
+                    let mut state = random_state(&mut random);
+                    state.vscr = nj | 1;
+                    state.fpscr = crate::interpreter::float::fpscr::RN_POSITIVE;
+                    state.fpr[5] = 1.0;
+                    state.fpr[6] = f64::EPSILON / 2.0;
+                    state.gpr[3] = u64::from(nj != 0);
+                    state.vr[32] = vector_words(x.map(f32::to_bits));
+                    state.vr[33] = vector_words(y.map(f32::to_bits));
+                    compare(&mut pair, &program, state, random.next(), true);
+                }
             }
         }
     }
@@ -3864,9 +4690,47 @@ fn vector_float_chains_flush_like_the_interpreter() {
     }
 }
 
-/// Scalar float instructions in a thread rounding other than to nearest (Far Cry 3 runs whole
-/// threads rounding toward zero) stay translated: those that round check FPSCR[RN] and go to
-/// the interpreter's handler in the other modes, also when the mode changes inside the block.
+#[test]
+fn directed_rounding_matches_native_at_exponent_limits() {
+    let Some(mut pair) = Pair::new() else { return };
+    let program = [
+        0xfc61_00b2, // fmul f3, f1, f2
+        0xfc81_1024, // fdiv f4, f1, f2
+        0xfcc1_28ba, // fmadd f6, f1, f2, f5
+        0xfce0_082c, // fsqrt f7, f1
+        SC,
+    ];
+    let tiny = f64::from_bits(1);
+    // The product rounds to a normal number but its low bit is 2^-1075.
+    let small = (0.75 * f64::MIN_POSITIVE / f64::EPSILON).next_up();
+    let factor = 1.5f64.next_up();
+    for (a, c, b) in [
+        (tiny, 0.5, 0.0),
+        (tiny, 2.0, -tiny),
+        (tiny, 3.0, 1.0),
+        (tiny, tiny, -0.0),
+        (f64::MIN_POSITIVE, 0.5f64.next_up(), -f64::MIN_POSITIVE),
+        (small, factor, -(small * factor)),
+        (f64::MAX, factor, -f64::MAX),
+    ] {
+        for sign in [1.0, -1.0] {
+            for mode in 0..4 {
+                let mut state = ThreadState {
+                    pc: CODE,
+                    fpscr: mode,
+                    ..Default::default()
+                };
+                state.fpr[1] = sign * a;
+                state.fpr[2] = c;
+                state.fpr[5] = sign * b;
+                compare(&mut pair, &program, state, mode.into(), true);
+            }
+        }
+    }
+}
+
+/// Scalar blocks follow FPSCR[RN] in all four modes, including a change
+/// made by the interpreter's mtfsfi handler inside the block.
 #[test]
 fn scalar_floats_round_by_fpscr_in_translated_blocks() {
     const FLOAT: u32 = 63;
@@ -3992,9 +4856,8 @@ fn scalar_fpcr_rounding_emits_no_slow_stubs_and_chains_with_vmx() {
         |_| false,
     )
     .expect("pure scalar float block must translate");
-    assert_eq!(
-        translated.cold_start,
-        translated.code.len(),
+    assert!(
+        !translated.cold_calls_helper(),
         "pure scalar float block must not emit slow-path handler stubs for RN != 0"
     );
 
@@ -4025,6 +4888,66 @@ fn scalar_fpcr_rounding_emits_no_slow_stubs_and_chains_with_vmx() {
         state.vr[20] = vector_words([1.0f32.to_bits(); 4]);
         state.vr[21] = vector_words([f32::from_bits(0x3380_0000).to_bits(); 4]);
         compare_budget_open(&mut pair, &program, state, random.next(), true, 100);
+    }
+}
+
+#[test]
+fn scalar_fpcr_follows_mixed_mtfsf_hooks_and_interpreted_writes() {
+    use super::CallAnswer;
+    use crate::interpreter::float::fpscr::{RN_NEAREST, RN_POSITIVE};
+
+    let decoder = crate::isa::decode::Decoder::new();
+    let vadd = vector_instances(&decoder, "vaddfp128", &mut Random(0xF3_0003), 1)[0];
+    let program = [
+        0xFC02_158E, // mtfsf 0x01,f2 changes scalar rounding, leaving VMX at nearest
+        vector_float_registers(vadd, "vaddfp128", 30, 20, 21),
+        0x4800_0004, // branch to a pure scalar block
+        0xFC85_302A, // fadd f4,f5,f6
+        SC,
+        0xFCE5_302A,                                               // fadd f7,f5,f6
+        (63 << 26) | (7 << 23) | (RN_POSITIVE << 12) | (134 << 1), // mtfsfi 7,2
+        0xFD05_302A,                                               // fadd f8,f5,f6
+        SC,
+    ];
+    for fast in [false, true] {
+        let Some(mut pair) = Pair::new() else { return };
+        let mut memory = PagedMemory::new(fast);
+        for (i, word) in program.into_iter().enumerate() {
+            memory.write_u32(CODE + 4 * i as u32, word).unwrap();
+        }
+        // Repeat with the blocks linked. A dispatch through Rust would
+        // initialize a fresh context and hide a stale mode in the chain.
+        for _ in 0..2 {
+            let mut state = ThreadState {
+                pc: CODE,
+                fpscr: RN_NEAREST,
+                ..Default::default()
+            };
+            state.fpr[2] = f64::from_bits(u64::from(RN_POSITIVE));
+            state.fpr[5] = 1.0;
+            state.fpr[6] = f64::EPSILON / 2.0;
+            state.vr[20] = vector_words([1.0f32.to_bits(); 4]);
+            state.vr[21] = vector_words([(f32::EPSILON / 2.0).to_bits(); 4]);
+            let mut hook = |s: &mut ThreadState, _: &mut PagedMemory, site| {
+                if site == CODE + 4 * 4 {
+                    s.fpscr = RN_NEAREST;
+                    CallAnswer::Continue
+                } else {
+                    CallAnswer::EndSlice
+                }
+            };
+            let count = program.len() as u64;
+            assert_eq!(
+                pair.jit
+                    .run_with_calls(&mut state, &mut memory, count, Some(&mut hook)),
+                (count, None)
+            );
+            assert_eq!(state.vr[30], state.vr[20]);
+            assert_eq!(state.fpr[4], 1.0 + f64::EPSILON, "mixed mtfsf");
+            assert_eq!(state.fpr[7], 1.0, "system call");
+            assert_eq!(state.fpr[8], 1.0 + f64::EPSILON, "interpreted mtfsfi");
+            assert_eq!(state.fpscr, RN_POSITIVE);
+        }
     }
 }
 
@@ -4417,8 +5340,7 @@ fn vupkd3d128_float16_agrees_with_the_interpreter() {
     }
 }
 
-/// Integer instructions Far Cry 3 ran through the interpreter's handler, translated now:
-/// twi / tdi (trapping or not), addme, rlwnm and an ldarx / stdcx. pair, with the game's words,
+/// Far Cry 3's twi / tdi (trapping or not), addme, rlwnm and an ldarx / stdcx. pair
 /// agree with the interpreter.
 #[test]
 fn far_cry_integer_instructions_agree_with_the_interpreter() {
@@ -4585,8 +5507,8 @@ fn carry_results_branch_on_the_wrapped_low_word() {
             state.gpr[4] = 0x1234_5678_0000_0000 | u64::from(low);
             let program = [
                 0x3484_0000 | imm as u16 as u32, // addic. r4,r4,imm
-                0x4180_0008 | (bit << 16),      // bc 12,bit,+8
-                0x38A5_0001,                    // addi r5,r5,1
+                0x4180_0008 | (bit << 16),       // bc 12,bit,+8
+                0x38A5_0001,                     // addi r5,r5,1
                 SC,
             ];
             compare(&mut pair, &program, state, random.next(), true);
@@ -4771,7 +5693,7 @@ fn loads_deciding_a_branch_are_ordered_before_later_loads() {
     const INDEX: [u32; 3] = [0x8143_0128, 0x7F0B_5040, 0x409A_0044]; // lwz, cmpl cr6, bne cr6
     const FLAG: [u32; 3] = [0x8943_0038, 0x2B0A_0000, 0x419A_0018]; // lbz, cmpli cr6, beq cr6
     const BIT: [u32; 3] = [0x8143_0000, 0x554A_07FF, 0x4182_0010]; // lwz, rlwinm. r10, beq
-    // lwz r10, rlwinm. r11 of r10, lhz r11 (read after the test), beq
+                                                                   // lwz r10, rlwinm. r11 of r10, lhz r11 (read after the test), beq
     const REUSED: [u32; 4] = [0x8143_0000, 0x554B_07FF, 0xA163_0008, 0x4182_0010];
     const STACK: [u32; 3] = [0x8141_0008, 0x2B0A_0000, 0x419A_0018]; // lwz r10,8(r1)
     const OTHER_FIELD: [u32; 3] = [0x8143_0000, 0x2B0A_0000, 0x4182_0010]; // cr6 set, cr0 read
@@ -4783,7 +5705,11 @@ fn loads_deciding_a_branch_are_ordered_before_later_loads() {
     let plain = [count(&STACK, 4), count(&OTHER_FIELD, 4)];
     super::set_ordered_stores(false);
     assert_eq!(ordered, [1, 1, 1]);
-    assert_eq!(reused, [1, 0], "the tested word, not what its register got later");
+    assert_eq!(
+        reused,
+        [1, 0],
+        "the tested word, not what its register got later"
+    );
     assert_eq!(plain, [0, 0]);
     assert_eq!(count(&INDEX, 4), 0, "one host thread needs no order");
 }
@@ -5310,13 +6236,61 @@ fn single_loads_and_stores_keep_signaling_nans() {
         assert_states_match("single accesses", &state, &interpreter_state);
         assert_eq!(state.fpr[1].to_bits(), 0x7FF0_0000_2000_0000, "fast {fast}");
         for (memory, engine) in [(&jit_memory, "jit"), (&interpreter_memory, "interpreter")] {
-            let bytes = memory.data();
+            let bytes = memory.data_pages().next().unwrap();
             let words: Vec<u32> = bytes[..36]
                 .chunks(4)
                 .map(|chunk| u32::from_be_bytes(chunk.try_into().unwrap()))
                 .collect();
             assert_eq!(words, expected, "{engine} fast {fast}");
         }
+    }
+}
+
+#[test]
+fn fastmem_counter_poll_uses_the_zero_offset_load_address() {
+    if std::env::var_os("FREY_JIT_NO_SIDE_EXITS").is_some() {
+        return;
+    }
+    let _engines = crate::test_engines::shared();
+    // The first load leaves DATA + 4 in ADDRESS. The poll must record
+    // the second address even when lwz overwrites its own base register.
+    for base in [10, 6] {
+        let mut jit = Jit::<Linear>::new();
+        if !jit.enabled() {
+            return;
+        }
+        jit.count_yield_hints(true);
+        let mut memory = Linear::new();
+        let program = [
+            d_form(32, base, 5, 4), // lwz base,4(r5)
+            d_form(32, 6, base, 0), // lwz r6,0(base)
+            0x7ce6_4050,            // subf r7,r6,r8
+            0x7d09_3840,            // cmplw cr2,r9,r7
+            0x4188_fff0,            // blt cr2,-16
+            SC,
+        ];
+        for (i, word) in program.into_iter().enumerate() {
+            memory.write_u32(CODE + 4 * i as u32, word).unwrap();
+        }
+        let mut state = ThreadState {
+            pc: CODE,
+            ..Default::default()
+        };
+        state.gpr[5] = DATA.into();
+        state.gpr[8] = 15;
+        state.gpr[9] = 4;
+        let counter = DATA + 16;
+        memory.write_u32(DATA + 4, counter).unwrap();
+        memory.write_u32(counter, 3).unwrap();
+        assert_eq!(jit.run(&mut state, &mut memory, 5), (5, None));
+        assert_eq!(state.pc, CODE);
+        assert_eq!(state.poll_load, [counter, 3]);
+
+        memory.write_u32(counter, 11).unwrap();
+        jit.run(&mut state, &mut memory, 5);
+        assert_eq!(state.gpr[6], 11);
+        assert_ne!(state.pc, CODE);
+        assert_eq!(state.poll_load[0], 0);
     }
 }
 

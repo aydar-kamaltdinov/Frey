@@ -12,24 +12,11 @@
 
 use frey_gpu::bus::GpuBus;
 use frey_gpu::compressed;
+use frey_gpu::texture::{bc, stored_levels};
 use frey_gpu::tiling;
 
 /// One level checked: level, width, height, mean absolute difference per channel (0-255)
 pub(crate) type LevelCheck = (u32, u32, u32, f64);
-
-/// Width or height in blocks of a level's place: aligned to 32 blocks, a power of two
-pub(crate) fn place_blocks(texels: u32) -> u32 {
-    texels
-        .div_ceil(4)
-        .max(1)
-        .next_multiple_of(32)
-        .next_power_of_two()
-}
-
-/// Bytes a level's place takes (`place_blocks` squared by the element, 4 KiB aligned)
-pub(crate) fn level_bytes(width: u32, height: u32, element: u32) -> u32 {
-    (place_blocks(width) * place_blocks(height) * element).next_multiple_of(4096)
-}
 
 /// Checks levels 1.. of a DXT texture whose base level `base` (RGBA, `width`×`height`) was
 /// decoded; stops before the packed tail (levels of 16 texels and less) when PACKED_MIPS is set
@@ -47,25 +34,19 @@ pub(crate) fn check(
         return Vec::new();
     };
     let mip_address = frey_gpu::bus::physical_address(words[5] & !0xFFF);
-    let stored = (words[4] >> 6) & 0xF;
-    let packed = words[5] & (1 << 11) != 0;
+    let levels = bc::level_count(words, width, height, stored_levels(words, width, height));
     // SQ_TEX_3 MIP_FILTER 2: base map only, the levels are never read (their address may be
     // anything: Forza's ground texture at 06736000 points at other data)
     let base_only = (words[3] >> 23) & 3 == 2;
-    if mip_address == 0 || stored == 0 || base_only {
+    if mip_address == 0 || levels == 1 || base_only {
         return Vec::new();
     }
     let mut results = Vec::new();
     let (mut previous, mut pw, mut ph) = (base.to_vec(), width, height);
     let mut offset = 0u32;
-    for level in 1..=stored {
-        let (lw, lh) = ((width >> level).max(1), (height >> level).max(1));
-        if packed && lw.min(lh) <= 16 {
-            break;
-        }
-        let pitch = place_blocks(lw);
-        let rows = place_blocks(lh);
-        let mut bytes = vec![0u8; (pitch * rows * element) as usize];
+    for (level, (lw, lh)) in (1..).zip(bc::sizes(width, height, levels)) {
+        let pitch = bc::place_blocks(lw);
+        let mut bytes = vec![0u8; bc::level_bytes(lw, lh, element) as usize];
         bus.read_bytes(mip_address + offset, &mut bytes);
         compressed::swap_endian(&mut bytes, endian);
         let (bx_count, by_count) = (lw.div_ceil(4), lh.div_ceil(4));
@@ -128,8 +109,18 @@ pub(crate) fn check(
             }
         }
         results.push((level, lw, lh, total as f64 / (lw * lh * 4) as f64));
-        offset += level_bytes(lw, lh, element);
+        offset += bytes.len() as u32;
         (previous, pw, ph) = (texels, lw, lh);
     }
     results
+}
+
+#[test]
+fn bc_diagnostics_stop_at_the_one_texel_mip() {
+    let mut bus = frey_gpu::replay::ReplayBus::default();
+    let format = compressed::FORMAT_DXT1;
+    let words = [2, format, 1, 0, 15 << 6, 0x1000 | (1 << 9)];
+    let checks = check(&mut bus, &words, format, 0, false, &[0; 8], 2, 1);
+    assert_eq!(checks.len(), 1);
+    assert_eq!((checks[0].1, checks[0].2), (1, 1));
 }

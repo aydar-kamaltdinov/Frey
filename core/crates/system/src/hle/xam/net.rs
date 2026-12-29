@@ -56,14 +56,15 @@ pub fn wsa_wait_for_multiple_events(call: &mut Call) -> Result<Outcome, Failure>
             }
         }
     }
+    let now = call.kernel.clock.deadline_time();
     let deadline = (milliseconds != WSA_INFINITE)
-        .then(|| call.kernel.clock.system_time() + u64::from(milliseconds) * TICKS_PER_MILLISECOND);
+        .then(|| now + u64::from(milliseconds) * TICKS_PER_MILLISECOND);
     let kind = if wait_all {
         WaitKind::All
     } else {
         WaitKind::Any
     };
-    sync::wait_until(call, objects, kind, deadline)
+    sync::wait_until(call, objects, kind, deadline, now)
 }
 
 /// WSASetEvent(handle) → TRUE with the event signaled; FALSE for a bad handle, with
@@ -103,7 +104,7 @@ const DEFAULT_XNET_STARTUP_PARAMS: [u8; XNET_STARTUP_PARAMS_SIZE] =
 /// XNET_GET_XNADDR_NONE: no address (no network)
 const XNADDR_NONE: u32 = 1;
 /// XNADDR: addresses and ids, all zero without a network
-const XNADDR_SIZE: u32 = 0x24;
+pub(crate) const XNADDR_SIZE: u32 = 0x24;
 
 /// NetDll_XNetStartup(caller, XNetStartupParams*) → 0. Non-zero fields override the defaults
 /// so XNetGetOpt(XNET_OPTID_STARTUP_PARAMS) reports back what the title configured (Red Dead
@@ -197,11 +198,17 @@ pub fn wsa_startup(call: &mut Call) -> Result<Outcome, Failure> {
 /// debug address exists
 pub fn xnet_get_title_xn_addr(call: &mut Call) -> Result<Outcome, Failure> {
     let address = call.argument_u32(1);
+    Ok(Outcome::Return(offline_address(call.memory, address)?))
+}
+
+pub(crate) fn offline_address(
+    memory: &mut crate::memory::GuestMemory,
+    address: u32,
+) -> Result<u64, frey_cpu::memory::MemoryFault> {
     if address != 0 {
-        call.memory
-            .write_bytes(address, &[0; XNADDR_SIZE as usize])?;
+        memory.write_bytes(address, &[0; XNADDR_SIZE as usize])?;
     }
-    Ok(Outcome::Return(XNADDR_NONE as u64))
+    Ok(XNADDR_NONE as u64)
 }
 
 /// NetDll_WSAGetLastError() → the last error set (none at first)
@@ -286,9 +293,59 @@ pub fn closesocket(call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(0))
 }
 
-/// NetDll_select(caller, count, read, write, except, timeout) → 0: nothing is ready
-pub fn select(_call: &mut Call) -> Result<Outcome, Failure> {
-    Ok(Outcome::Return(0))
+/// Winsock select (Microsoft Learn, nf-winsock2-select). No offline
+/// socket becomes ready. Only the calling guest waits, in guest time.
+pub fn select(call: &mut Call) -> Result<Outcome, Failure> {
+    use crate::kernel::scheduler::Wait;
+    let sets = [
+        call.argument_u32(2),
+        call.argument_u32(3),
+        call.argument_u32(4),
+    ];
+    let timeout = call.argument_u32(5);
+    let mut any = false;
+    for set in sets.into_iter().filter(|&set| set != 0) {
+        let count = call.memory.read_u32(set)?;
+        if count > 64 {
+            call.kernel.network_error = WSAEINVAL as u32;
+            return Ok(Outcome::Return(SOCKET_ERROR));
+        }
+        for i in 1..=count {
+            let socket = call.memory.read_u32(set.wrapping_add(i * 4))?;
+            if !call.kernel.sockets.contains(&socket) {
+                call.kernel.network_error = WSAENOTSOCK;
+                return Ok(Outcome::Return(SOCKET_ERROR));
+            }
+            any = true;
+        }
+    }
+    if !any {
+        call.kernel.network_error = WSAEINVAL as u32;
+        return Ok(Outcome::Return(SOCKET_ERROR));
+    }
+    let deadline = if timeout == 0 {
+        None
+    } else {
+        let seconds = call.memory.read_u32(timeout)? as i32;
+        let micros = call.memory.read_u32(timeout.wrapping_add(4))?;
+        if seconds < 0 || micros >= 1_000_000 {
+            call.kernel.network_error = WSAEINVAL as u32;
+            return Ok(Outcome::Return(SOCKET_ERROR));
+        }
+        let ticks = (seconds as u64 * 1_000_000 + micros as u64) * 10;
+        if ticks == 0 {
+            for set in sets.into_iter().filter(|&set| set != 0) {
+                call.memory.write_u32(set, 0)?;
+            }
+            return Ok(Outcome::Return(0));
+        }
+        Some(call.kernel.clock.deadline_time().saturating_add(ticks))
+    };
+    Ok(Outcome::Wait(Wait {
+        objects: Vec::new(),
+        kind: WaitKind::Select(sets),
+        deadline,
+    }))
 }
 
 /// Socket traffic (connect, accept, send, recv, and the WSA forms with overlapped
@@ -338,7 +395,7 @@ pub fn xnet_random(call: &mut Call) -> Result<Outcome, Failure> {
 // "network down" one and is noted once as an approximation.
 
 /// XNET_CONNECT_STATUS_LOST (XNetGetConnectStatus): the connection is gone
-const XNET_CONNECT_STATUS_LOST: u64 = 3;
+pub(crate) const XNET_CONNECT_STATUS_LOST: u64 = 3;
 /// INADDR_NONE (inet_addr of no address)
 const INADDR_NONE: u64 = 0xFFFF_FFFF;
 
@@ -471,14 +528,22 @@ pub fn xam_session_ref_obj_by_handle(call: &mut Call) -> Result<Outcome, Failure
 /// NetDll_XnpLogonGetStatus(caller, status_out, flags): NHL Legacy passes a 16-byte buffer in
 /// r4 (830DABE8 <- 830D9AA8) and reads a 32-bit status at +4 and 64-bit id at +8; zeroed
 /// without an Xbox Live connection
-const XNP_LOGON_STATUS_BYTES: usize = 0x10;
+pub(crate) const XNP_LOGON_STATUS_BYTES: usize = 0x10;
 
 pub fn xnp_logon_get_status(call: &mut Call) -> Result<Outcome, Failure> {
     let out = call.argument_u32(1);
-    if out != 0 {
-        call.memory.write_bytes(out, &[0; XNP_LOGON_STATUS_BYTES])?;
-    }
+    clear_logon_status(call.memory, out)?;
     no_network(call, "NetDll_XnpLogonGetStatus", 0)
+}
+
+pub(crate) fn clear_logon_status(
+    memory: &mut crate::memory::GuestMemory,
+    out: u32,
+) -> Result<(), frey_cpu::memory::MemoryFault> {
+    if out != 0 {
+        memory.write_bytes(out, &[0; XNP_LOGON_STATUS_BYTES])?;
+    }
+    Ok(())
 }
 
 // XHttp (xhttp.h, the NetDll_ forms take the caller first) with no network: the library does
@@ -618,6 +683,49 @@ mod tests {
     }
 
     #[test]
+    fn select_obeys_guest_timeval_and_validates_sockets() {
+        let mut setup = setup();
+        setup.kernel.sockets.insert(FIRST_SOCKET);
+        let mut state = ThreadState::default();
+        let (mut data, image) = (Default::default(), Default::default());
+        let mut call = Call {
+            state: &mut state,
+            memory: &mut setup.memory,
+            data: &mut data,
+            kernel: &mut setup.kernel,
+            image: &image,
+        };
+        call.state.gpr[5] = LIST.into();
+        call.memory.write_u32(LIST, 1).unwrap();
+        call.memory.write_u32(LIST + 4, FIRST_SOCKET).unwrap();
+        assert!(matches!(select(&mut call),Ok(Outcome::Wait(w)) if w.deadline.is_none()));
+        call.state.gpr[8] = (LIST + 8).into();
+        call.memory.write_u32(LIST + 8, 1).unwrap();
+        call.memory.write_u32(LIST + 12, 23).unwrap();
+        call.kernel.clock.pause();
+        let now = call.kernel.clock.system_time();
+        assert!(
+            matches!(select(&mut call),Ok(Outcome::Wait(w)) if w.deadline==Some(now+10_000_230))
+        );
+        assert_eq!(call.memory.read_u32(LIST).unwrap(), 1);
+        call.memory.write_u32(LIST + 12, 1_000_000).unwrap();
+        assert!(matches!(
+            select(&mut call),
+            Ok(Outcome::Return(SOCKET_ERROR))
+        ));
+        call.memory.write_u64(LIST + 8, 0).unwrap();
+        assert!(matches!(select(&mut call), Ok(Outcome::Return(0))));
+        assert_eq!(call.memory.read_u32(LIST).unwrap(), 0);
+        call.memory.write_u32(LIST, 1).unwrap();
+        call.kernel.sockets.clear();
+        assert!(matches!(
+            select(&mut call),
+            Ok(Outcome::Return(SOCKET_ERROR))
+        ));
+        assert_eq!(call.kernel.network_error, WSAENOTSOCK);
+    }
+
+    #[test]
     fn setting_an_event_ends_the_wait_for_it_and_a_bad_handle_fails() {
         let mut setup = setup();
         let handle = setup.handles[1];
@@ -638,15 +746,13 @@ mod tests {
             Outcome::Return(code) if code == status::TIMEOUT as u64
         ));
         // Five milliseconds: parked until then
-        let now = setup.kernel.clock.system_time();
+        let before = setup.kernel.clock.deadline_time();
         match wait(&mut setup, 2, 1, 5) {
             Outcome::Wait(wait) => {
                 assert!(matches!(wait.kind, WaitKind::All));
                 let deadline = wait.deadline.unwrap();
-                assert!(
-                    (now + 5 * TICKS_PER_MILLISECOND..now + 6 * TICKS_PER_MILLISECOND)
-                        .contains(&deadline)
-                );
+                let after = setup.kernel.clock.deadline_time();
+                assert!((before..=after).contains(&(deadline - 5 * TICKS_PER_MILLISECOND)));
             }
             _ => panic!("not a wait"),
         }

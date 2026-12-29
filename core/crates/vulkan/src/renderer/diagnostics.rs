@@ -262,17 +262,24 @@ impl VulkanRenderer {
             self.sets_forgotten[2],
             self.sets_forgotten[3],
             self.slot_pools_added,
-            self.retire_wait_micros.0 as f64 / 1e3,
-            self.retire_wait_micros.1 as f64 / 1e3,
+            self.retire_wait_nanos.0 as f64 / 1e6,
+            self.retire_wait_nanos.1 as f64 / 1e6,
             self.fence_wait_nanos as f64 / 1e6,
             self.export_waits,
             self.export_waits_skipped,
             {
                 let mut reasons: Vec<_> = self.wait_by_reason.iter().collect();
-                reasons.sort_by_key(|(_, micros)| std::cmp::Reverse(**micros));
+                reasons.sort_by_key(|(_, wait)| std::cmp::Reverse(wait.retire_ns()));
                 reasons
                     .iter()
-                    .map(|(reason, micros)| format!("{reason} {:.1} ms", **micros as f64 / 1e3))
+                    .map(|(reason, wait)| format!(
+                        "{reason} {:.1} ms (submit {:.1}, fence {:.1}), {} recorder barriers {:.1} ms",
+                        wait.retire_ns() as f64 / 1e6,
+                        wait.submit_ns as f64 / 1e6,
+                        wait.fence_ns as f64 / 1e6,
+                        wait.syncs,
+                        wait.sync_ns as f64 / 1e6
+                    ))
                     .collect::<Vec<_>>()
                     .join(", ")
             }

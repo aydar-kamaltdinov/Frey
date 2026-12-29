@@ -1,12 +1,12 @@
 // Copyright (C) 2026 Aydar Kamaltdinov
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Tests of the kernel calls added for Fable II's missing imports, through real `Call`s.
+//! Tests of kernel imports through real `Call`s.
 
 use frey_cpu::memory::Memory;
 use frey_cpu::state::ThreadState;
 
-use super::super::{Call, Failure, Outcome};
+use super::super::{find, Call, Failure, Outcome};
 use crate::memory::GuestMemory;
 
 const MEMORY: u32 = 0x4000_0000;
@@ -43,6 +43,186 @@ fn returned(outcome: Result<Outcome, Failure>) -> u64 {
         Ok(Outcome::Return(value)) => value,
         other => panic!("not a return: {:?}", other.err()),
     }
+}
+
+#[test]
+fn delay_yields_when_due_and_otherwise_parks_without_objects() {
+    use crate::kernel::scheduler::WaitKind;
+
+    let (result, _) = run(
+        |call| {
+            call.kernel.clock.pause();
+            let now = call.kernel.clock.system_time();
+            for (interval, expected) in [
+                (0, None),
+                (now - 1, None),
+                (now + 3, Some(now + 3)),
+                ((-7i64) as u64, Some(now + 7)),
+            ] {
+                call.memory.write_u64(MEMORY, interval)?;
+                let outcome = super::sync::ke_delay_execution_thread(call)?;
+                match (expected, outcome) {
+                    (None, Outcome::YieldZero) if interval == 0 => {}
+                    (None, Outcome::Yield(0)) if interval != 0 => {}
+                    (Some(deadline), Outcome::Wait(wait)) => {
+                        assert!(wait.objects.is_empty());
+                        assert_eq!(wait.kind, WaitKind::Delay);
+                        assert_eq!(wait.deadline, Some(deadline));
+                    }
+                    (_, other) => panic!("unexpected delay result: {other:?}"),
+                }
+            }
+            Ok(Outcome::Return(0))
+        },
+        &[0, 0, u64::from(MEMORY)],
+        |_| {},
+    );
+    assert_eq!(returned(result), 0);
+}
+
+#[test]
+fn random_bytes_respect_the_guest_buffer_and_reject_wraparound() {
+    let fill = find("xboxkrnl.exe", "XeCryptRandom").unwrap();
+    assert_eq!(returned(run(fill, &[0, 0], |_| {}).0), 0);
+    let start = MEMORY + 0xFFF;
+    let count = 1056;
+    let (result, mut memory) = run(fill, &[start.into(), count.into()], |memory| {
+        memory.write_u8(start - 1, 0xAB).unwrap();
+        memory.write_u8(start + count, 0xCD).unwrap();
+    });
+    assert_eq!(returned(result), 0);
+    assert_eq!(memory.read_u8(start - 1).unwrap(), 0xAB);
+    assert_eq!(memory.read_u8(start + count).unwrap(), 0xCD);
+    // The exact bytes are unpredictable. Check that the final partial chunk
+    // reaches memory by placing it beyond the end of the mapping.
+    let end = MEMORY + 0x10000;
+    let (fault, _) = run(fill, &[(end - 1024).into(), count.into()], |_| {});
+    assert!(matches!(fault, Err(Failure::Memory(_))));
+    let (wrap, _) = run(fill, &[u32::MAX.into(), 2], |_| {});
+    assert!(matches!(wrap, Err(Failure::Unsupported(_))));
+}
+
+#[test]
+fn changing_another_threads_affinity_keeps_its_live_processor_until_handoff() {
+    use crate::{kernel::layout::pcr, system::create_thread};
+
+    let (result, _) = run(
+        |call| {
+            let set = find("xboxkrnl.exe", "KeSetAffinityThread").unwrap();
+            let spawn =
+                |c: &mut Call| create_thread(c.memory, c.data, c.kernel, 0, MEMORY, &[], false);
+            let target = spawn(call)?;
+            let caller = spawn(call)?;
+            let waiting = spawn(call)?;
+            let scheduler = &mut call.kernel.scheduler;
+            let pcr = scheduler.threads[target].block.pcr;
+            call.state.gpr[13] = scheduler.threads[caller].block.pcr.into();
+            call.state.gpr[3] = scheduler.threads[target].block.kthread.into();
+            call.state.gpr[4] = 1 << 1;
+            call.state.gpr[5] = MEMORY.into();
+            scheduler.threads[caller].set_affinity(call.memory, 1 << 1)?;
+            scheduler.threads[caller].start_on_worker();
+            scheduler.threads[target].start_on_worker();
+            scheduler.threads[waiting].priority = 1;
+            assert_eq!(returned(set(call)), 0);
+            assert_eq!(call.memory.read_u32(MEMORY)?, 0);
+            assert_eq!(call.memory.read_u8(pcr + pcr::PROCESSOR_NUMBER)?, 0);
+            let scheduler = &mut call.kernel.scheduler;
+            assert_eq!(scheduler.threads[target].processor(), 0);
+            assert_eq!(scheduler.worker_masks::<2>(0, |_, _, _| false), (0, 1));
+
+            // Another change before the return updates the requested mask only.
+            call.state.gpr[4] = 1 << 2;
+            assert_eq!(returned(set(call)), 0);
+            assert_eq!(call.memory.read_u32(MEMORY)?, 1 << 1);
+            let thread = &mut call.kernel.scheduler.threads[target];
+            assert_eq!(thread.active_affinity(), 0);
+            assert!(thread.return_from_worker(call.memory)?);
+            assert_eq!(thread.processor(), 2);
+            assert_eq!(call.memory.read_u8(pcr + pcr::PROCESSOR_NUMBER)?, 2);
+            assert!(thread.runs_on(2, 3));
+
+            // Resetting our own mask also yields, then moves the PCR back to CPU 0.
+            thread.start_on_worker();
+            call.state.gpr[13] = pcr.into();
+            call.state.gpr[4] = 0;
+            assert!(matches!(set(call)?, Outcome::Yield(0)));
+            assert_eq!(call.memory.read_u32(MEMORY)?, 1 << 2);
+            assert_eq!(call.memory.read_u8(pcr + pcr::PROCESSOR_NUMBER)?, 2);
+            let thread = &mut call.kernel.scheduler.threads[target];
+            assert!(thread.return_from_worker(call.memory)?);
+            assert_eq!(thread.processor(), 0);
+            assert_eq!(call.memory.read_u8(pcr + pcr::PROCESSOR_NUMBER)?, 0);
+            Ok(Outcome::Return(0))
+        },
+        &[],
+        |_| {},
+    );
+    assert_eq!(returned(result), 0);
+}
+
+#[test]
+fn exclusive_read_write_locks_wake_one_waiter_per_release() {
+    use crate::system::create_thread;
+    const OTHER: u32 = MEMORY + 0x100;
+
+    let (result, _) = run(
+        |call| {
+            let initialize = find("xboxkrnl.exe", "ExInitializeReadWriteLock").unwrap();
+            let acquire = find("xboxkrnl.exe", "ExAcquireReadWriteLockExclusive").unwrap();
+            let release = find("xboxkrnl.exe", "ExReleaseReadWriteLock").unwrap();
+            let spawn =
+                |c: &mut Call| create_thread(c.memory, c.data, c.kernel, 0, MEMORY, &[], false);
+            let owner = spawn(call)?;
+            call.state.gpr[13] = call.kernel.scheduler.threads[owner].block.pcr.into();
+            for lock in [MEMORY, OTHER] {
+                call.state.gpr[3] = lock.into();
+                assert_eq!(returned(initialize(call)), 0);
+                assert_eq!(returned(acquire(call)), 0);
+            }
+            let mut waiters = Vec::new();
+            for _ in 0..2 {
+                let id = spawn(call)?;
+                call.state.gpr[13] = call.kernel.scheduler.threads[id].block.pcr.into();
+                call.state.gpr[3] = MEMORY.into();
+                let Outcome::Wait(wait) = acquire(call)? else {
+                    panic!("exclusive lock already held")
+                };
+                assert_eq!(wait.deadline, None);
+                call.kernel.scheduler.park(id, wait);
+                call.kernel.scheduler.threads[id].start_on_worker();
+                waiters.push(id);
+            }
+            call.state.gpr[13] = call.kernel.scheduler.threads[owner].block.pcr.into();
+            call.state.gpr[3] = OTHER.into();
+            assert_eq!(returned(release(call)), 0);
+            call.kernel.scheduler.wake(call.memory, 0)?;
+            assert_eq!(call.kernel.scheduler.runnable_count(), 1);
+
+            call.state.gpr[3] = MEMORY.into();
+            while !waiters.is_empty() {
+                assert!(matches!(release(call)?, Outcome::Yield(0)));
+                let scheduler = &mut call.kernel.scheduler;
+                // The first release arrives before the workers return the guest registers.
+                scheduler.wake(call.memory, 1)?;
+                scheduler.wake(call.memory, 2)?;
+                for &id in &waiters {
+                    let thread = &mut scheduler.threads[id];
+                    thread.running_affinity = None;
+                    thread.take_satisfied_wait();
+                }
+                let ready = |&id: &usize| scheduler.threads[id].runnable();
+                let next = waiters.remove(waiters.iter().position(ready).unwrap());
+                assert!(!waiters.iter().any(ready));
+                call.state.gpr[13] = scheduler.threads[next].block.pcr.into();
+            }
+            assert_eq!(returned(release(call)), 0);
+            acquire(call)
+        },
+        &[],
+        |_| {},
+    );
+    assert_eq!(returned(result), 0);
 }
 
 fn write_wide(memory: &mut GuestMemory, at: u32, text: &str) {
@@ -171,6 +351,119 @@ fn xe_crypt_sha_hashes_its_inputs_together() {
     }
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(hex, "a9993e364706816aba3e25717850c26c9cd0d89d");
+}
+
+#[test]
+fn xe_crypt_swaps_32_qwords_in_place_without_reordering_them() {
+    let address = MEMORY + 4; // The guest only aligns this buffer to four bytes.
+    let input: [u8; 256] = std::array::from_fn(|i| i as u8);
+    let (outcome, mut memory) = run(
+        find("xboxkrnl.exe", "XeCryptBnQw_SwapDwQwLeBe").unwrap(),
+        &[address as u64, address as u64, 32],
+        |m| {
+            m.write_bytes(address, &input).unwrap();
+            m.write_u64(address + 256, 42).unwrap();
+        },
+    );
+    returned(outcome);
+    let mut output = [0; 256];
+    memory.read(address, &mut output).unwrap();
+    assert_eq!(output, std::array::from_fn(|i| input[i ^ 7]));
+    assert_eq!(memory.read_u64(address + 256).unwrap(), 42);
+}
+
+#[test]
+fn xe_crypt_verifies_an_openssl_rsa_sha1_signature() {
+    const KEY: u32 = MEMORY;
+    const SIGNATURE: u32 = MEMORY + 0x200;
+    const BLOCK: u32 = MEMORY + 0x300;
+    const HASH: u32 = MEMORY + 0x400;
+
+    fn invoke(call: &mut Call, name: &str, args: [u32; 3]) -> u64 {
+        call.state.gpr[3..6].copy_from_slice(&args.map(u64::from));
+        returned(find("xboxkrnl.exe", name).unwrap()(call))
+    }
+
+    fn verify(call: &mut Call, bytes: u32) -> u64 {
+        invoke(call, "XeCryptBnDwLePkcs1Verify", [HASH, BLOCK, bytes])
+    }
+
+    let (result, _) = run(
+        |call| {
+            let args = [SIGNATURE, BLOCK, KEY];
+            let rsa = "XeCryptBnQwNeRsaPubCrypt";
+            assert_eq!(invoke(call, rsa, [KEY + 16, BLOCK, KEY]), 0);
+            assert_eq!(invoke(call, rsa, args), 1);
+            // First and last QWORD of the OpenSSL recovered message, in guest order.
+            assert_eq!(call.memory.read_u64(BLOCK)?, 0x7850_c26c_9cd0_d89d);
+            assert_eq!(call.memory.read_u64(BLOCK + 248)?, 0x0001_ffff_ffff_ffff);
+            invoke(call, "XeCryptBnQw_SwapDwQwLeBe", [BLOCK, BLOCK, 32]);
+            assert_eq!(verify(call, 256), 1);
+            assert_eq!(verify(call, 255), 0);
+            assert_eq!(verify(call, u32::MAX), 0);
+            for address in [HASH, BLOCK + 128] {
+                let original = call.memory.read_u8(address)?;
+                call.memory.write_u8(address, original ^ 1)?;
+                assert_eq!(verify(call, 256), 0);
+                call.memory.write_u8(address, original)?;
+            }
+            call.memory.write_u32(KEY, 0)?;
+            assert_eq!(invoke(call, rsa, args), 0);
+            Ok(Outcome::Return(0))
+        },
+        &[],
+        |m| {
+            // OpenSSL dgst -sha1 -sign on the three bytes "abc". Modulus and
+            // signature are in guest order, least significant 64-bit word first.
+            m.write_u32(KEY, 32).unwrap();
+            m.write_u32(KEY + 4, 65537).unwrap();
+            let mut write_hex = |address, hex: &str| {
+                let bytes: Vec<_> = (0..hex.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                    .collect();
+                m.write_bytes(address, &bytes).unwrap();
+            };
+            write_hex(HASH, "a9993e364706816aba3e25717850c26c9cd0d89d");
+            write_hex(
+                KEY + 16,
+                "000c54f3b2543459c51a53e787f99c1b30a593ee8e2672acded0cc03f83be9f3\
+                 f4ef04af0678cb6bf28703de14ebfd39b61a2d6920ee071036d8eacb7b837aad\
+                 770981d7e306e65c99211edc673f9c1385297665e49993d34cb1cbc23627a954\
+                 d47414edccf239046d6a2514a7002d97ef04e21e2a07965fc71ecfcc3575978a\
+                 2e922dcc2f84d456514937178d1afb8f267e23f1a6ae8866648876ab03bbdd52\
+                 f06e5d7620426c0f51869e72d3f90fb6d3077eb9ab764a7b39d796e0b8b9ee31\
+                 e306b053a72a5e533b5326d802c89c8605f288fda9e191d8e98aa9016654f91c\
+                 c578af284914f215ba4967c4c236988c4812803f12daa9889f29de2573cff524",
+            );
+            write_hex(
+                SIGNATURE,
+                "70e991cc1537393f84eab1f0e6908d5ff97b8c49dbe4d5acced9620b2a01a9da\
+                 70f0052ea8d8d95bb65bc0936d17d48fc2e7f44d9faf56977a128dec519c06b8\
+                 f7e8f3a7b165901f77610b4daedb9e068de9d615283dfae1424b8e2c334a54c1\
+                 96da555d5a0d5cdcbb9a99ee03946eaaca84ce1640bc098b2ad740b1b5391f50\
+                 baa5118d0247ddc6ca1e6e6fcb03a7f373c17c28136d15de01ea2be8982c5aeb\
+                 f6ea6c61c66c52377e702ab6b278f7b6255a140e3b5e33018864fffebe9d35a0\
+                 663b6f28f91011cf3d4f86b5c2ad7fa0fef1038c690b61dee833781e78094bd9\
+                 41e78cf25cf7c1f18249a4b45348ad88baf2214a97b0f78a83c9c7e310dc42c1",
+            );
+        },
+    );
+    returned(result);
+}
+
+#[test]
+fn xe_crypt_public_key_calls_propagate_guest_memory_faults() {
+    let start = u64::from(MEMORY);
+    let end = start + 0x10000;
+    for (name, args) in [
+        ("XeCryptBnQw_SwapDwQwLeBe", [start, end, 1]),
+        ("XeCryptBnQwNeRsaPubCrypt", [start, start, end]),
+        ("XeCryptBnDwLePkcs1Verify", [start, end - 255, 256]),
+    ] {
+        let (result, _) = run(find("xboxkrnl.exe", name).unwrap(), &args, |_| {});
+        assert!(matches!(result, Err(Failure::Memory(_))), "{name}");
+    }
 }
 
 #[test]
@@ -351,7 +644,7 @@ fn audio_clients_share_code_without_invalidating_live_stubs() {
 }
 
 #[test]
-fn graphics_interrupt_registration_reuses_watched_code() {
+fn graphics_interrupt_registration_reuses_the_dispatcher_and_watched_code() {
     use super::video::vd_set_graphics_interrupt_callback as register;
     let mut call = Call {
         state: &mut ThreadState::default(),
@@ -365,6 +658,7 @@ fn graphics_interrupt_registration_reuses_watched_code() {
     call.state.gpr[3] = 0x8200_0000;
     assert_eq!(returned(register(&mut call)), 0);
     let stub = call.kernel.scheduler.threads[0].state.pc;
+    let event = call.kernel.graphics.interrupt_event;
     call.memory.watch_code(stub).unwrap();
     let epoch = call.memory.code_epoch();
     for callback in [0, 0x8200_0100] {
@@ -372,7 +666,9 @@ fn graphics_interrupt_registration_reuses_watched_code() {
         assert_eq!(returned(register(&mut call)), 0);
     }
     assert_eq!(call.memory.code_epoch(), epoch);
-    assert_eq!(call.kernel.scheduler.threads.last().unwrap().state.pc, stub);
+    assert_eq!(call.kernel.scheduler.threads.len(), 1);
+    assert_eq!(call.kernel.scheduler.threads[0].state.pc, stub);
+    assert_eq!(call.kernel.graphics.interrupt_event, event);
     assert_eq!(
         call.kernel.graphics.interrupt_callback,
         Some((0x8200_0100, 0))
@@ -419,10 +715,10 @@ fn the_graphics_interrupt_thread_outranks_a_spinning_title_thread() {
             );
         }
         // Running, the title's thread is put out for it
-        scheduler.threads[title].running = true;
+        scheduler.threads[title].start_on_worker();
         assert!(scheduler.outranked(title, WORKERS));
-        assert_eq!(scheduler.worker_masks::<WORKERS>(0).1, 1);
-        scheduler.threads[title].running = false;
+        assert_eq!(scheduler.worker_masks::<WORKERS>(0, |_, _, _| false).1, 1);
+        scheduler.threads[title].running_affinity = None;
     }
 }
 

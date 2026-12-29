@@ -243,12 +243,34 @@ impl VulkanRenderer {
             output.image.format,
             output.float10_alias && !self.float10_restoring,
         );
-        let channels = reading.channels((words[3] >> 1) & 0xFFF, output.swapped);
-        let convert = reading.conversion(output.swapped, words[0] >> 2);
+        let swizzle = (words[3] >> 1) & 0xFFF;
+        // A tiled 2:10:10:10 fetch may span both native and byte-packed rows.
+        // For these crops every band enters the image in memory channel order.
+        let mixed = parts.len() > 1
+            && texture_bind::word_2101010(
+                fetch.format,
+                output.image.format,
+                output.memory.texel_bytes,
+            )
+            && parts[1..].iter().any(|part| {
+                let other = self.source(part.source);
+                other.image.format != output.image.format || other.swapped != output.swapped
+            });
+        let (convert, channels) = if mixed {
+            (
+                CropConversion::Words2101010,
+                Some(output_channels(swizzle, false)),
+            )
+        } else {
+            (
+                CropConversion::Uniform(reading.conversion(output.swapped, words[0] >> 2)),
+                reading.channels(swizzle, output.swapped),
+            )
+        };
 
         // A texture smaller than the output (its pitch padded: Gears of War's 322-wide bloom in
         // a 352-wide output) or made of rows of outputs is copied together at its size
-        let whole = convert == Clamp::None
+        let whole = convert == CropConversion::Uniform(Clamp::None)
             && parts.len() == 1
             && parts[0].source == Source::Live(address)
             && (fetch.width, fetch.height) == (output.image.width, output.image.height);
@@ -264,7 +286,8 @@ impl VulkanRenderer {
         // Gamma channels (sign 3 on X, Y and Z) decode to linear as with textures in memory:
         // Gears of War 3's menu draws a picture into an 8:8:8:8 surface in gamma space and
         // reads its output so (read undecoded the menu came out white)
-        let gamma = convert == Clamp::None && ((words[0] >> 2) & GAMMA_RGB_MASK) == GAMMA_RGB;
+        let gamma = convert == CropConversion::Uniform(Clamp::None)
+            && ((words[0] >> 2) & GAMMA_RGB_MASK) == GAMMA_RGB;
         let mut view = self.gamma_view(views, gamma);
         if let Some(channels) = channels {
             view = self.channel_view(view, channels)?;
@@ -298,7 +321,7 @@ fn biased_channels(field: u32, swapped: bool) -> Clamp {
 enum OutputReading {
     /// The image as it is, with its own channels
     Image,
-    /// 8-bit channels in memory's order, picked by the fetch's swizzle
+    /// Normalized channels picked by the fetch's swizzle after per-channel bias
     Channels { has_alpha: bool },
     /// The bits of 7e3 values. A 7e3 surface resolved as 2:10:10:10 is kept as its values
     /// (`float10_alias`), but Gears of War 3's final pass decodes the scene's exponent and
@@ -320,6 +343,12 @@ impl OutputReading {
                 Self::Float7e3Bits
             }
             FORMAT_2_10_10_10 | FORMAT_2_10_10_10_AS_16_16_16_16 if bytes => Self::Word2101010,
+            // Halo 4 reconstructs normals from biased XY in a native 2:10:10:10 resolve.
+            FORMAT_2_10_10_10 | FORMAT_2_10_10_10_AS_16_16_16_16
+                if output == vk::Format::A2B10G10R10_UNORM_PACK32 =>
+            {
+                Self::Channels { has_alpha: true }
+            }
             FORMAT_8_8_8_8 | FORMAT_4_4_4_4 if bytes => Self::Channels { has_alpha: true },
             FORMAT_5_6_5 if bytes => Self::Channels { has_alpha: false },
             _ => Self::Image,
@@ -388,6 +417,7 @@ mod tests {
     #[test]
     fn the_fetch_format_decides_how_an_outputs_words_are_read() {
         const BYTES: vk::Format = vk::Format::R8G8B8A8_UNORM;
+        const PACKED: vk::Format = vk::Format::A2B10G10R10_UNORM_PACK32;
         const HALF: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
         const XYZW: u32 = 0o3210;
         let opaque = OutputReading::Channels { has_alpha: false };
@@ -397,6 +427,8 @@ mod tests {
             (FORMAT_4_4_4_4, BYTES, true, full),
             (FORMAT_5_6_5, BYTES, false, opaque),
             (FORMAT_8_8_8_8, HALF, false, OutputReading::Image),
+            (FORMAT_2_10_10_10, PACKED, false, full),
+            (FORMAT_2_10_10_10_AS_16_16_16_16, PACKED, false, full),
             (FORMAT_2_10_10_10, HALF, false, OutputReading::Image),
             (FORMAT_2_10_10_10, HALF, true, OutputReading::Float7e3Bits),
             (FORMAT_2_10_10_10, BYTES, true, OutputReading::Float7e3Bits),

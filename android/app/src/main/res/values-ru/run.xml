@@ -11,6 +11,7 @@
     <string name="run_record">Записать кадры</string>
     <string name="run_resume">Продолжить</string>
     <string name="run_close">Закрыть игру</string>
+    <string name="run_save_error">Не удалось сохранить все изменения. Часть прогресса может быть потеряна.</string>
     <string name="run_load_error">Не удалось загрузить игру. %1$s</string>
     <string name="run_recording">Запись кадров (%1$d) в %2$s</string>
 </resources>

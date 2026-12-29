@@ -171,6 +171,7 @@ pub mod value {
     pub const EXECUTION_MODEL_FRAGMENT: u32 = 4;
     pub const EXECUTION_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
     pub const EXECUTION_MODE_DEPTH_REPLACING: u32 = 12;
+    pub const EXECUTION_MODE_DEPTH_LESS: u32 = 15;
     pub const STORAGE_UNIFORM_CONSTANT: u32 = 0;
     pub const STORAGE_INPUT: u32 = 1;
     pub const STORAGE_UNIFORM: u32 = 2;

@@ -23,10 +23,10 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use frey_gpu::bus::GpuBus;
-use frey_gpu::command_processor::{CommandProcessor, Progress};
+use frey_gpu::command_processor::{CommandProcessor, Progress, WaitState};
 use frey_gpu::renderer::FrameInfo;
 
 use crate::memory::GpuView;
@@ -34,11 +34,11 @@ use crate::memory::GpuView;
 mod thread_cpu_time;
 use thread_cpu_time::ThreadCpuTime;
 
-/// A wait packet whose wake-up source is not known (none expected): looked at again after this
-const UNKNOWN_WAIT_POLL: Duration = Duration::from_millis(1);
-/// How soon the thread looks again for GPU results the title may poll for (sample counts)
-/// while it has nothing else to do: the renderer delivers them without blocking the thread
-const RESULT_POLL: Duration = Duration::from_micros(200);
+/// One guest TickCount period for a renderer without completion notification
+/// or a packet without a known wake source. Any kick interrupts the wait.
+const UNOBSERVED_WAIT: Duration = Duration::from_nanos(
+    crate::kernel::timers::TICKS_PER_MILLISECOND * crate::kernel::time::NANOS_PER_TICK,
+);
 
 /// Whether runs should use the GPU thread: env `FREY_GPU_THREAD` 1 / 0, else on in the
 /// Android app (speed) and off on the desktop (repeatable runs for debugging)
@@ -76,7 +76,7 @@ struct Shared {
     cpu_time_available: AtomicBool,
     /// Called with the system thread's wake-up (argument: `true` when GPU interrupts were
     /// raised, `false` when only ring progress moved)
-    waker: Mutex<Option<Waker>>,
+    waker: Mutex<Option<WorkerWaker>>,
     /// Guest physical page addresses that trapped on `PAGE_GPU_READ` and need on-demand
     /// materialization on the GPU thread.
     readbacks: Arc<ReadbackRequests>,
@@ -86,13 +86,25 @@ struct Shared {
 #[derive(Default)]
 pub(crate) struct ReadbackRequests {
     pending: AtomicBool,
-    pages: Mutex<frey_gpu::fast_hash::FastSet<u32>>,
+    queue: Mutex<ReadbackBatch>,
+}
+
+/// Timestamp the first request for each page. A second CPU waiting on
+/// the same page shares the request and must not move its start time.
+#[derive(Default)]
+struct ReadbackBatch {
+    pages: frey_gpu::fast_hash::FastMap<u32, Instant>,
+    dequeued: u64,
+    batches: u64,
+    elapsed: Duration,
+    longest: Duration,
 }
 
 impl ReadbackRequests {
     pub(crate) fn push(&self, physical: u32) {
-        let mut pages = self.pages.lock().unwrap_or_else(|e| e.into_inner());
-        if pages.insert(physical) {
+        let mut batch = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if let std::collections::hash_map::Entry::Vacant(slot) = batch.pages.entry(physical) {
+            slot.insert(Instant::now());
             self.pending.store(true, Ordering::Release);
         }
     }
@@ -103,9 +115,34 @@ impl ReadbackRequests {
     }
 
     pub(crate) fn drain_into(&self, out: &mut Vec<u32>) {
-        let mut pages = self.pages.lock().unwrap_or_else(|e| e.into_inner());
+        let mut batch = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         self.pending.store(false, Ordering::Release);
-        out.extend(pages.drain());
+        let now = Instant::now();
+        batch.batches += u64::from(!batch.pages.is_empty());
+        batch.dequeued += batch.pages.len() as u64;
+        let ReadbackBatch {
+            pages,
+            elapsed,
+            longest,
+            ..
+        } = &mut *batch;
+        out.extend(pages.drain().map(|(address, since)| {
+            let time = now.duration_since(since);
+            *elapsed += time;
+            *longest = (*longest).max(time);
+            address
+        }));
+    }
+
+    fn report(&self) -> String {
+        let batch = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        format!(
+            "  GPU readback queue: {} pages in {} batches, {:.3} ms mean, {:.2} ms longest before dequeue",
+            batch.dequeued,
+            batch.batches,
+            batch.elapsed.as_secs_f64() * 1e3 / batch.dequeued.max(1) as f64,
+            batch.longest.as_secs_f64() * 1e3,
+        )
     }
 }
 
@@ -138,6 +175,10 @@ impl ReadbackQueue {
 
 /// A wake-up callback for threads waiting on GPU progress (`true`: interrupt raised)
 pub type Waker = Arc<dyn Fn(bool) + Send + Sync>;
+
+/// The GPU owns the callback through Shared::waker. Its mutex serializes
+/// calls and replacement, so a private memory view need only be Send.
+pub(crate) type WorkerWaker = Box<dyn Fn(bool) + Send>;
 
 fn wake_cpu(shared: &Shared, cpu: &std::thread::Thread, interrupt_raised: bool) {
     cpu.unpark();
@@ -173,9 +214,28 @@ pub struct GpuThread {
     handle: Option<JoinHandle<()>>,
 }
 
+/// Compare against the same masked word as WAIT_REG_MEM. The packet decoder
+/// already normalized the physical address and GpuBus reads guest-endian words.
+/// A pending GPU effect may shadow RAM, so leave that case to the result poll.
+fn wait_changed(view: &mut GpuView, wait: WaitState, results_pending: bool) -> bool {
+    let word = if wait.memory {
+        if results_pending {
+            return false;
+        }
+        view.read_physical(wait.address)
+    } else {
+        view.registers().get(wait.address)
+    };
+    word & wait.mask != wait.value
+}
+
 impl GpuThread {
     /// Sets (or clears) the callback the thread calls along with waking the system thread
     pub fn set_waker(&self, waker: Option<Waker>) {
+        self.set_worker_waker(waker.map(|wake| Box::new(move |irq| wake(irq)) as WorkerWaker));
+    }
+
+    pub(crate) fn set_worker_waker(&self, waker: Option<WorkerWaker>) {
         *self.shared.waker.lock().unwrap_or_else(|e| e.into_inner()) = waker;
     }
 
@@ -184,10 +244,24 @@ impl GpuThread {
     pub fn start(processor: Arc<Mutex<CommandProcessor>>, mut view: GpuView) -> Self {
         let shared = Arc::new(Shared::default());
         let cpu = std::thread::current();
-        // Notify pollers after the fence store even if later packets keep this round
-        // busy. Interrupts and the end-of-round notification still follow publication.
+        // Notify the CPU at each effect's completion point. The next draw may keep
+        // this round busy long after the CPU can observe the fence or CP_INT_STATUS.
         let fences = shared.clone();
         view.set_fence_waker(move || wake_workers(&fences, false));
+        let irq = shared.clone();
+        let host = cpu.clone();
+        view.set_interrupt_waker(move |mask, frames| {
+            irq.frames.store(frames, Ordering::Release);
+            let first = {
+                let mut queue = irq.interrupts.lock().unwrap_or_else(|e| e.into_inner());
+                queue.push(mask);
+                irq.has_interrupts.store(true, Ordering::Release);
+                queue.len() == 1
+            };
+            if first {
+                wake_cpu(&irq, &host, true);
+            }
+        });
         let published = shared.clone();
         let handle = std::thread::Builder::new()
             .name("frey-gpu".into())
@@ -197,22 +271,25 @@ impl GpuThread {
                     .ok()
                     .and_then(|v| v.parse().ok());
                 let mut cpu_time = ThreadCpuTime::new();
-                // CPU writes to the page a wait packet watches wake this thread
-                view.wake_this_thread();
+                let mut worker = view.register_worker();
                 view.set_readback_requests(published.readbacks.clone());
-                let mut armed: Option<u32> = None;
+                // Hand off any masks left by earlier single-threaded processing first.
+                {
+                    let mut processor = processor.lock().unwrap_or_else(|e| e.into_inner());
+                    for mask in processor.take_interrupts() {
+                        view.publish_interrupt(mask, processor.frames);
+                    }
+                }
                 let mut consumed = 0u64;
                 let mut copied_frame = 0;
                 while !published.stop.load(Ordering::Acquire) {
                     let began = std::time::Instant::now();
                     let mut reset_cpu_time = false;
-                    let (progress, waiting_on, results_pending) = {
+                    let (progress, waiting_on, results_pending, result_wake) = {
                         let mut processor = processor.lock().unwrap_or_else(|e| e.into_inner());
                         let progress = processor.process(&mut view);
                         let results_pending = processor.results_pending();
-                        let waiting_on =
-                            processor.waiting_on.map(|wait| (wait.memory, wait.address));
-                        let raised = processor.take_interrupts();
+                        let waiting_on = processor.waiting_on;
                         // A completed query or memory export may reach the CPU on a later idle
                         // poll, after its packets and interrupts were already consumed.
                         let mut should_wake = view.take_data_written();
@@ -238,18 +315,8 @@ impl GpuThread {
                                 .clear();
                             reset_cpu_time = true;
                         }
-                        let interrupt_raised = !raised.is_empty();
-                        if interrupt_raised {
-                            published
-                                .interrupts
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .extend(raised);
-                            published.has_interrupts.store(true, Ordering::Release);
-                            should_wake = true;
-                        }
                         if should_wake {
-                            wake_cpu(&published, &cpu, interrupt_raised);
+                            wake_cpu(&published, &cpu, false);
                         }
                         if processor.frames > copied_frame
                             && published.want_frame.swap(false, Ordering::AcqRel)
@@ -282,7 +349,12 @@ impl GpuThread {
                                 }
                             }
                         }
-                        (progress, waiting_on, results_pending)
+                        let result_wake = results_pending
+                            && processor
+                                .renderer
+                                .as_mut()
+                                .is_some_and(|renderer| renderer.arm_result_wake());
+                        (progress, waiting_on, results_pending, result_wake)
                     };
                     published
                         .busy_nanos
@@ -294,38 +366,44 @@ impl GpuThread {
                         }
                         None => published.cpu_time_available.store(false, Ordering::Release),
                     }
+                    let wait_key = waiting_on.map(|wait| (wait.memory, wait.address));
                     // Sleep until an event, not a period: new packets, a register write
-                    // (MMIO wakes), a CPU write to the page a wait packet watches
+                    // (MMIO wakes), a CPU write to the word a wait packet watches
                     // (PAGE_WAKE), a frame asked for, the end
-                    let watched = match (progress, waiting_on) {
+                    let watched = match (progress, wait_key) {
                         (Progress::Waiting, Some((true, address))) => Some(address),
                         _ => None,
                     };
-                    if watched != armed {
-                        if let Some(old) = armed {
-                            view.wake_on_write(old, false);
-                        }
-                        if let Some(address) = watched {
-                            view.wake_on_write(address, true);
-                        }
-                        armed = watched;
-                        if watched.is_some() {
-                            // A write between the check and the mark woke nobody: look again
-                            continue;
-                        }
+                    // A store before registration woke nobody. Only a pending
+                    // renderer effect can hide the value from the RAM recheck
+                    // below and require processing the packet a second time.
+                    if worker.watch(watched) && results_pending {
+                        continue;
                     }
-                    if published.readbacks.has_pending() {
+                    // A blocking renderer call can consume the shutdown unpark token.
+                    if published.stop.load(Ordering::Acquire) || published.readbacks.has_pending() {
+                        continue;
+                    }
+                    // Recheck both new and existing watches. Renderer work after the
+                    // packet read can consume a store's unpark token, and the
+                    // processor can publish a register without a CPU MMIO kick.
+                    if progress == Progress::Waiting
+                        && waiting_on
+                            .is_some_and(|wait| wait_changed(&mut view, wait, results_pending))
+                    {
                         continue;
                     }
                     let slept = std::time::Instant::now();
-                    match (progress, waiting_on) {
-                        _ if results_pending => std::thread::park_timeout(RESULT_POLL),
+                    match (progress, wait_key) {
+                        _ if results_pending && !result_wake => {
+                            std::thread::park_timeout(UNOBSERVED_WAIT)
+                        }
                         (Progress::Idle, _) | (Progress::Waiting, Some(_)) => std::thread::park(),
                         // A wait without a known source (none expected): looked at again soon
-                        (Progress::Waiting, None) => std::thread::park_timeout(UNKNOWN_WAIT_POLL),
+                        (Progress::Waiting, None) => std::thread::park_timeout(UNOBSERVED_WAIT),
                     }
                     let slept = slept.elapsed().as_nanos() as u64;
-                    match (progress, waiting_on) {
+                    match (progress, wait_key) {
                         (Progress::Waiting, Some(key)) => {
                             let mut waits =
                                 published.waits.lock().unwrap_or_else(|e| e.into_inner());
@@ -409,6 +487,7 @@ impl GpuThread {
         });
         lines.push(format!("  {}", crate::host_priority::report()));
         lines.push(format!("  {}", crate::memory::watch_costs_report()));
+        lines.push(self.shared.readbacks.report());
         let mut waits: Vec<_> = self
             .shared
             .waits
@@ -468,6 +547,22 @@ mod time_report_tests {
     use super::*;
 
     #[test]
+    fn readback_queue_counts_one_wait_per_page_in_each_batch() {
+        let queue = ReadbackRequests::default();
+        let mut ready = Vec::new();
+        for _ in 0..2 {
+            queue.push(0x1000);
+            queue.push(0x1000);
+            assert!(queue.has_pending());
+            queue.drain_into(&mut ready);
+            assert!(!queue.has_pending());
+        }
+        assert_eq!(ready, [0x1000, 0x1000]);
+        let batch = queue.queue.lock().unwrap();
+        assert_eq!((batch.dequeued, batch.batches), (2, 2));
+    }
+
+    #[test]
     fn cpu_time_is_optional_and_separate_from_round_wall_time() {
         let thread = GpuThread {
             shared: Arc::new(Shared::default()),
@@ -504,6 +599,39 @@ mod result_wake_tests {
     use super::*;
     use frey_gpu::renderer::{Draw, Renderer};
     use std::sync::mpsc;
+
+    #[test]
+    fn shutdown_survives_a_renderer_consuming_the_unpark_token() {
+        struct BlockingIdle(mpsc::Sender<std::thread::Thread>);
+        impl Renderer for BlockingIdle {
+            fn draw(&mut self, _: &mut dyn GpuBus, _: &Draw) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn idle(&mut self, _: &mut dyn GpuBus) {
+                self.0.send(std::thread::current()).unwrap();
+                std::thread::park();
+            }
+        }
+        let timeout = Duration::from_secs(2);
+        let (entered, waiting) = mpsc::channel();
+        let mut memory = crate::memory::GuestMemory::new();
+        let mut processor = CommandProcessor::default();
+        processor.renderer = Some(Box::new(BlockingIdle(entered)));
+        let gpu = GpuThread::start(Arc::new(Mutex::new(processor)), memory.gpu_view());
+        let worker = waiting.recv_timeout(timeout).unwrap();
+        let (finished, stopped) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                drop(gpu);
+                let _ = finished.send(());
+            });
+            if stopped.recv_timeout(timeout).is_err() {
+                worker.unpark(); // Let the join complete even on regression.
+                panic!("GPU worker parked again after shutdown");
+            }
+        });
+    }
 
     #[test]
     fn fence_wakes_pollers_after_the_store_and_before_the_next_packet() {
@@ -554,6 +682,198 @@ mod result_wake_tests {
             }
             self.polled.send(()).unwrap();
         }
+    }
+
+    fn wait_for_guest_store(packet_address: u32, writeback: u32) {
+        use frey_gpu::pm4::opcodes::{MEM_WRITE, WAIT_REG_MEM};
+
+        let mut memory = crate::memory::GuestMemory::new();
+        let packets = [
+            0xc004_0000 | (u32::from(WAIT_REG_MEM) << 8),
+            0x13, // equality in memory
+            packet_address,
+            1,
+            u32::MAX,
+            0,
+            0xc001_0000 | (u32::from(MEM_WRITE) << 8),
+            0x4000,
+            7,
+        ];
+        for (i, &word) in packets.iter().enumerate() {
+            memory.write_physical(0x1000 + 4 * i as u32, word);
+        }
+        memory.write_physical(writeback, u32::MAX);
+        memory
+            .registers()
+            .publish_ring_pointer(packets.len() as u32);
+        let mut cp = CommandProcessor::default();
+        cp.set_ring(0x1000, 64);
+        cp.read_pointer_writeback = Some(writeback);
+        let (polled, polls) = mpsc::channel();
+        cp.renderer = Some(Box::new(DeferredResult {
+            ready: Arc::default(),
+            polled,
+        }));
+        let gpu = GpuThread::start(Arc::new(Mutex::new(cp)), memory.gpu_view());
+        let timeout = Duration::from_secs(2);
+        // The worker verifies RAM after installing PAGE_WAKE, without
+        // requiring a second idle call to close the registration race.
+        polls.recv_timeout(timeout).unwrap();
+        assert_eq!(memory.read_physical(writeback), 0);
+        // Allow spurious wakes, but a write-back must not keep the worker running.
+        let mut extra = 0;
+        while polls.recv_timeout(Duration::from_millis(10)).is_ok() {
+            extra += 1;
+            assert!(extra < 8, "the GPU keeps waking itself");
+        }
+        memory.write_physical(0x2000, 1);
+        polls
+            .recv_timeout(timeout)
+            .expect("the watched word must wake the GPU");
+        drop(gpu);
+        assert_eq!(memory.read_physical(0x4000), 7);
+        assert_eq!(memory.read_physical(writeback), packets.len() as u32);
+    }
+
+    #[test]
+    fn ring_pointer_on_wait_page_does_not_wake_the_gpu_repeatedly() {
+        wait_for_guest_store(0x2002, 0x2004);
+    }
+
+    #[test]
+    fn wait_watches_the_same_physical_word_it_tests() {
+        wait_for_guest_store(0xe000_2002, 0x5000);
+    }
+
+    #[test]
+    fn a_watched_word_is_rechecked_after_the_renderer_consumes_its_wake() {
+        publish_during_idle(2);
+    }
+
+    #[test]
+    fn a_store_before_the_first_watch_is_seen_without_a_kick() {
+        publish_during_idle(1);
+    }
+
+    fn publish_during_idle(publish_on: usize) {
+        use frey_gpu::pm4::opcodes::{MEM_WRITE, WAIT_REG_MEM};
+
+        struct PublishOnRetry {
+            publish_on: usize,
+            rounds: usize,
+            completed: mpsc::Sender<()>,
+        }
+
+        impl Renderer for PublishOnRetry {
+            fn draw(&mut self, _: &mut dyn GpuBus, _: &Draw) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn idle(&mut self, bus: &mut dyn GpuBus) {
+                self.rounds += 1;
+                if self.rounds < self.publish_on {
+                    // Request another round after the first watch is installed.
+                    std::thread::current().unpark();
+                } else if self.rounds == self.publish_on {
+                    bus.write_physical(0x2000, 0x1234_5678);
+                    // Coalesce any store notification and consume the token
+                    // here, as a blocking renderer can do before returning.
+                    std::thread::current().unpark();
+                    std::thread::park();
+                } else if bus.read_physical(0x4000) == 7 {
+                    let _ = self.completed.send(());
+                }
+            }
+        }
+
+        let mut memory = crate::memory::GuestMemory::new();
+        let packets = [
+            0xc004_0000 | (u32::from(WAIT_REG_MEM) << 8),
+            0x13, // memory equality, masked second byte
+            0xe000_2002,
+            0x0034_0000,
+            0x00ff_0000,
+            0,
+            0xc001_0000 | (u32::from(MEM_WRITE) << 8),
+            0x4000,
+            7,
+        ];
+        for (i, &word) in packets.iter().enumerate() {
+            memory.write_physical(0x1000 + 4 * i as u32, word);
+        }
+        memory
+            .registers()
+            .publish_ring_pointer(packets.len() as u32);
+        let mut cp = CommandProcessor::default();
+        cp.set_ring(0x1000, 64);
+        let (completed, result) = mpsc::channel();
+        cp.renderer = Some(Box::new(PublishOnRetry {
+            publish_on,
+            rounds: 0,
+            completed,
+        }));
+        let gpu = GpuThread::start(Arc::new(Mutex::new(cp)), memory.gpu_view());
+        result
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the next packet must run without an external kick");
+        drop(gpu);
+    }
+
+    #[test]
+    fn unmasked_bits_and_held_effects_do_not_trigger_memory_retries() {
+        let mut memory = crate::memory::GuestMemory::new();
+        let mut view = memory.gpu_view();
+        let wait = WaitState {
+            memory: true,
+            address: 0x2000,
+            mask: 0x00ff_0000,
+            value: 0x0034_0000,
+            function: 3,
+            reference: 0,
+        };
+        memory.write_physical(wait.address, 0x1234_5678);
+        assert!(!wait_changed(&mut view, wait, false));
+        memory.write_physical(wait.address, 0x1200_5678);
+        assert!(wait_changed(&mut view, wait, false));
+        assert!(!wait_changed(&mut view, wait, true));
+    }
+
+    #[test]
+    fn a_register_updated_after_the_wait_check_needs_no_external_kick() {
+        use frey_gpu::pm4::opcodes::WAIT_REG_MEM;
+        use frey_gpu::registers::CP_RB_RPTR;
+
+        // A new ring starts at zero. The first blocked round publishes its
+        // pointer after testing the old register, without a CPU MMIO write.
+        let mut memory = crate::memory::GuestMemory::new();
+        let mut cp = CommandProcessor::default();
+        cp.set_ring(0x1000, 64);
+        memory.registers().set(CP_RB_RPTR, u32::MAX);
+        let wait = [
+            0xc004_0000 | (u32::from(WAIT_REG_MEM) << 8),
+            3,
+            CP_RB_RPTR,
+            0,
+            u32::MAX,
+            0,
+        ];
+        for (i, &word) in wait.iter().enumerate() {
+            memory.write_physical(0x1000 + 4 * i as u32, word);
+        }
+        memory.registers().publish_ring_pointer(wait.len() as u32);
+        let (polled, polls) = mpsc::channel();
+        cp.renderer = Some(Box::new(DeferredResult {
+            ready: Arc::default(),
+            polled,
+        }));
+        let gpu = GpuThread::start(Arc::new(Mutex::new(cp)), memory.gpu_view());
+        let timeout = Duration::from_secs(2);
+        polls.recv_timeout(timeout).unwrap();
+        polls
+            .recv_timeout(timeout)
+            .expect("register publication must resume the ring");
+        drop(gpu);
+        assert_eq!(memory.registers().get(CP_RB_RPTR), wait.len() as u32);
     }
 
     #[test]

@@ -183,13 +183,7 @@ impl VulkanRenderer {
         bus: &mut dyn GpuBus,
         surface: TargetKey,
     ) -> DrawColorTargets {
-        let depth_base = bus.registers().get(reg::RB_DEPTH_INFO) & 0xFFF;
-        let depth_key = (
-            depth_base,
-            surface.pitch,
-            surface.samples.max(1),
-            surface.msaa,
-        );
+        let depth_key = DepthKey::for_surface(bus.registers().get(reg::RB_DEPTH_INFO), surface);
         let open = self
             .pass
             .filter(|&open| self.open_pass_is(open, depth_key, self.pass_gamma))
@@ -293,13 +287,7 @@ impl VulkanRenderer {
             ..
         } = setup.control;
         let tessellated = setup.shaders.vertex.tessellated;
-        let depth_base = r.get(reg::RB_DEPTH_INFO) & 0xFFF;
-        let depth_key = (
-            depth_base,
-            target_key.pitch,
-            target_key.samples.max(1),
-            target_key.msaa,
-        );
+        let depth_key = DepthKey::for_surface(r.get(reg::RB_DEPTH_INFO), target_key);
         let write_mask = r.get(reg::RB_COLOR_MASK);
         let color_encoding = !self.depth_only
             && keys.iter().enumerate().any(|(i, target)| {
@@ -322,7 +310,7 @@ impl VulkanRenderer {
                 &self.pending_clears,
                 &self.pending_depth_clears,
             ),
-            pass: !self.open_pass_is((*keys, depth_base), depth_key, gamma)
+            pass: !self.open_pass_is((*keys, depth_key.base), depth_key, gamma)
                 || (self.pass_tessellated != tessellated && env_once!("FREY_TESS_PASS").is_some()),
             height: scissor.offset.y as u32 + scissor.extent.height > self.pass_height,
             query: self.counting_samples && self.slot.open_query_scale != Some(sample_scale),

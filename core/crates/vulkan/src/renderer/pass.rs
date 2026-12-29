@@ -36,8 +36,8 @@ impl VulkanRenderer {
     /// Counts the samples of the draw just recorded that fail its depth test, for the
     /// console's depth-fail and all-samples counters (`write_sample_counters`): Fable II
     /// divides one by the other (8220BE44) and treats a partly hidden object (10-90 %) apart
-    /// (822166C8). Only for draws that write nothing (no colour, depth or stencil writes), so
-    /// drawing them again changes no picture: the same draw with the opposite depth function
+    /// (822166C8). Only repeat draws without colour, depth, stencil or memory writes.
+    /// Record the same draw with the opposite depth function
     /// (Xenos and Vulkan number them alike, 7 - f is the opposite) into a query of its own.
     /// Two occlusion queries cannot be active at once (Vulkan), so the counting query is
     /// closed before the fail draw and restarted at the next counted draw.
@@ -102,9 +102,11 @@ impl VulkanRenderer {
                 .preserve_graphics(|device, command| unsafe { device.cmd_end_rendering(command) });
             // The work after it until the next pass, by why the pass ended (FREY_PASS_TIMING)
             self.mark(|| format!("{} after {reason:?}", crate::pass_timing::BETWEEN_PASSES));
-            // A pass recorded whole goes to the recording thread (`recorder`: batches end at
-            // passes and submissions)
-            self.rec.hand_over();
+            if matches!(reason, PassEnd::Resolve) {
+                self.rec.end_resolve_pass();
+            } else {
+                self.rec.hand_over();
+            }
         }
     }
     /// A device timestamp between passes labelled `label` (FREY_PASS_TIMING; nothing otherwise)
@@ -312,7 +314,8 @@ impl VulkanRenderer {
         } = *plan;
         let mut bound = plan.keys;
         let mut gamma = plan.gamma;
-        let mut pass_key = (bound, bus.registers().get(reg::RB_DEPTH_INFO) & 0xFFF);
+        let depth_key = DepthKey::for_surface(bus.registers().get(reg::RB_DEPTH_INFO), target_key);
+        let mut pass_key = (bound, depth_key.base);
         // Before the unused-attachment merge, so a patch pass keeps this draw's own targets
         // (`PassEnd::Tessellation`)
         if self.pass.is_some()
@@ -327,7 +330,7 @@ impl VulkanRenderer {
         if self.context.device.eds3.unused_attachments {
             if let Some(open) = self
                 .pass
-                .filter(|open| open.1 == pass_key.1 && open.0 != bound)
+                .filter(|open| self.pass_depth == depth_key && open.0 != bound)
             {
                 let mut theirs = open.0.iter().flatten();
                 let mut mine_count = 0usize;
@@ -350,12 +353,6 @@ impl VulkanRenderer {
                 }
             }
         }
-        let depth_key = (
-            pass_key.1,
-            target_key.pitch,
-            target_key.samples.max(1),
-            target_key.msaa,
-        );
         let bottom = Self::rectangle_pass_bottom(
             bus,
             draw,
@@ -434,9 +431,7 @@ impl VulkanRenderer {
             } else {
                 Self::colour_overwrite(bus, draw, setup, plan)
             };
-            self.claim_pass(
-                bus, &bound, depth_key, edram_need, overwrite, colours, same_pass,
-            )?;
+            self.claim_pass(&bound, depth_key, edram_need, overwrite, colours, same_pass)?;
             let pass_stays_open =
                 self.open_pass_is(pass_key, depth_key, gamma) && area_height <= self.pass_height;
             if pass_stays_open {

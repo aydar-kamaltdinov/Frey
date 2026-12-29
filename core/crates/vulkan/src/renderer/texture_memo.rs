@@ -67,6 +67,7 @@ pub(super) struct TextureFootprint {
 /// Classification returned by `texture_uncached` so `texture_words` stamps the memo narrowly.
 #[derive(Clone, Copy)]
 pub(super) enum TextureMemoKind {
+    Unwatched,
     Memory {
         polled: bool,
         footprint: TextureFootprint,
@@ -283,8 +284,9 @@ impl VulkanRenderer {
         &self,
         kind: TextureMemoKind,
         stamp: TextureStamp,
-    ) -> TextureMemoStamp {
-        match kind {
+    ) -> Option<TextureMemoStamp> {
+        Some(match kind {
+            TextureMemoKind::Unwatched => return None,
             TextureMemoKind::Memory { polled, footprint } => TextureMemoStamp::Memory {
                 footprint,
                 texture_generation: stamp.texture_generation,
@@ -323,7 +325,7 @@ impl VulkanRenderer {
                 let mut stamped = [(0u32, 0u64, 0u64); MAX_MEMO_RESOLVE_PARTS];
                 for (slot, &addr) in stamped.iter_mut().zip(&sources[..usize::from(count)]) {
                     let Some(r) = self.resolved.get(&addr) else {
-                        return TextureMemoStamp::Full(stamp, None);
+                        return Some(TextureMemoStamp::Full(stamp, None));
                     };
                     *slot = (addr, r.version, r.stale_version);
                 }
@@ -337,7 +339,7 @@ impl VulkanRenderer {
             TextureMemoKind::Full { polled } => {
                 TextureMemoStamp::Full(stamp, polled.then_some(self.submissions))
             }
-        }
+        })
     }
 
     pub(super) fn texture_words_classified(
@@ -353,21 +355,26 @@ impl VulkanRenderer {
             if epoch.is_some() {
                 self.texture_memo_misses[0] += 1;
             }
-            let (view, _) = self.timed_texture_uncached(bus, words)?;
+            let (view, kind) = self.timed_texture_uncached(bus, words)?;
             return Ok(ClassifiedView {
                 view,
-                memory_only: false,
+                reuse: kind.reuse(false),
             });
         };
         let memo_key = texture_memo_key(words);
-        if let Some(&entry) = self.texture_memo.get(&memo_key) {
+        let previous = self.texture_memo.get(&memo_key).copied();
+        if let Some(entry) = previous {
             if entry.epoch != epoch {
                 self.texture_memo_misses[2] += 1;
             } else if self.texture_memo_current(&memo_key, entry.stamp, epoch) {
                 self.texture_memo_hits += 1;
                 return Ok(ClassifiedView {
                     view: entry.view,
-                    memory_only: matches!(entry.stamp, TextureMemoStamp::Memory { .. }),
+                    reuse: if matches!(entry.stamp, TextureMemoStamp::Memory { .. }) {
+                        TextureReuse::MemoryOnly
+                    } else {
+                        TextureReuse::FullStamp
+                    },
                 });
             } else {
                 self.texture_memo_misses[3] += 1;
@@ -378,17 +385,22 @@ impl VulkanRenderer {
         let stamp = self.texture_stamp_with_epoch(Some(epoch));
         let (view, kind) = self.timed_texture_uncached(bus, words)?;
         let memoizable = self.texture_memoizable(&words);
-        let memory_only = memoizable && matches!(kind, TextureMemoKind::Memory { .. });
         // Stored with the stamp from before the call: a write during it leaves it stale
         if memoizable {
-            if self.texture_memo.len() >= TEXTURE_MEMO_ENTRIES {
-                self.texture_memo.clear();
+            if let Some(stamp) = self.remembered_texture_stamp(kind, stamp) {
+                if self.texture_memo.len() >= TEXTURE_MEMO_ENTRIES {
+                    self.texture_memo.clear();
+                }
+                self.texture_memo
+                    .insert(memo_key, TextureMemoEntry { epoch, stamp, view });
+            } else if previous.is_some() {
+                self.texture_memo.remove(&memo_key);
             }
-            let stamp = self.remembered_texture_stamp(kind, stamp);
-            self.texture_memo
-                .insert(memo_key, TextureMemoEntry { epoch, stamp, view });
         }
-        Ok(ClassifiedView { view, memory_only })
+        Ok(ClassifiedView {
+            view,
+            reuse: kind.reuse(memoizable),
+        })
     }
 
     pub(super) fn texture_memory_result(
@@ -400,6 +412,16 @@ impl VulkanRenderer {
         self.refresh_resolve_ranges();
         let kind = self.textures[key].memo_kind(words, key.0, self.frames, &self.resolve_ranges);
         (view, kind)
+    }
+}
+
+impl TextureMemoKind {
+    fn reuse(self, memoizable: bool) -> TextureReuse {
+        match self {
+            Self::Unwatched => TextureReuse::Unwatched,
+            Self::Memory { .. } if memoizable => TextureReuse::MemoryOnly,
+            _ => TextureReuse::FullStamp,
+        }
     }
 }
 
@@ -417,6 +439,11 @@ impl Texture {
         frame: u64,
         resolves: &Ranges,
     ) -> TextureMemoKind {
+        // The epoch cannot validate a hash-only snapshot. Neither this
+        // memo nor the slot or draw cache may hide the next comparison.
+        if (self.volatility.is_polled(frame) && self.version.is_none()) || self.sparse_polled() {
+            return TextureMemoKind::Unwatched;
+        }
         let footprint = TextureFootprint::new(words, address, self.bytes, self.mip_span());
         let polled = self.is_polled(frame);
         if footprint.overlaps(resolves) {

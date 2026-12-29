@@ -84,6 +84,9 @@ impl VulkanRenderer {
         let reuse = current.is_some();
         self.end_pass(PassEnd::CroppedTexture);
         if !reuse {
+            let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+            #[cfg(test)]
+            let usage = usage | vk::ImageUsageFlags::TRANSFER_SRC;
             let image = self
                 .context
                 .image_3d(
@@ -91,12 +94,10 @@ impl VulkanRenderer {
                     height,
                     depth,
                     format,
-                    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                    usage,
                     vk::ComponentMapping::default(),
                 )
                 .map_err(|e| e.to_string())?;
-            // Zeros where no slice is copied; leaves the image ready to be copied to
-            self.clear_new_image(image.image);
             let made = StackedTexture {
                 image,
                 dims,
@@ -107,22 +108,21 @@ impl VulkanRenderer {
             }
         }
         let stacked = self.stacked.get_mut(&address).expect("made");
-        let held = std::mem::replace(&mut stacked.slices, wanted.clone());
+        let held = std::mem::replace(&mut stacked.slices, wanted);
         let (target, target_aspect) = (stacked.image.image, stacked.image.aspect);
-        if reuse {
-            self.rec.barrier(
-                target,
-                target_aspect,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            );
-        }
-        if wanted.contains(&None) {
-            self.ignored_note("stacked texture: a slice without a resolve output keeps zeros");
-        }
+        // Clearing a 3D image affects every slice. If a source disappeared,
+        // restore even the unchanged slices after clearing its old pixels.
+        let missing = stacked.slices.contains(&None);
+        let clear = missing
+            && (!reuse
+                || stacked
+                    .slices
+                    .iter()
+                    .zip(&held)
+                    .any(|(new, old)| new.is_none() && old.is_some()));
         let mut copies: Vec<(u32, Vec<vk::ImageCopy>)> = Vec::new();
-        for (slice, (source, held)) in (0..).zip(wanted.iter().zip(&held)) {
-            let Some(source) = source.filter(|_| source != held) else {
+        for (slice, (source, held)) in (0..).zip(stacked.slices.iter().zip(&held)) {
+            let Some(source) = source.filter(|_| clear || source != held) else {
                 continue;
             };
             let region = slice_copy(width, height, source.row, slice);
@@ -131,6 +131,25 @@ impl VulkanRenderer {
                 _ => copies.push((source.output, vec![region])),
             }
         }
+        if missing {
+            self.ignored_note("stacked texture: a slice without a resolve output keeps zeros");
+        }
+        let mut layout = if reuse {
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        } else {
+            vk::ImageLayout::UNDEFINED
+        };
+        if clear {
+            self.clear_color_image(target, layout);
+            // Order the clear before writes to the populated slices.
+            layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        }
+        self.rec.barrier(
+            target,
+            target_aspect,
+            layout,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        );
         for (output, regions) in copies {
             self.copy_output_slices(output, target, regions);
         }
@@ -235,6 +254,7 @@ impl VulkanRenderer {
 #[cfg(test)]
 mod tests {
     use super::{slice_copy, slice_stride, SliceSource};
+    use crate::context::{barrier, layers, range};
     use crate::renderer::{Layout, Resolved, VulkanRenderer, TEXTURE_STACKED};
     use ash::vk;
     use frey_gpu::texture::FetchConstant;
@@ -257,8 +277,45 @@ mod tests {
         assert_eq!(slice_stride(32, 16, 4), 4096);
     }
 
-    /// Three of four slices resolved each to its own address: they are found there, the
-    /// fourth stays zeros, and a slice resolved again is taken at its new version
+    /// Read the first R32 pixel of each of the four slices after a finished submission.
+    fn slice_values(renderer: &VulkanRenderer, address: u32) -> [f32; 4] {
+        let image = &renderer.stacked[&address].image;
+        let ctx = &renderer.context;
+        let buffer = ctx
+            .buffer(16, vk::BufferUsageFlags::TRANSFER_DST, true)
+            .unwrap();
+        ctx.submit_and_wait(|device, command| {
+            let sampled = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+            let src = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+            barrier(device, command, image, sampled, src);
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(layers(image.aspect))
+                .image_extent(vk::Extent3D {
+                    width: 1,
+                    height: 1,
+                    depth: 4,
+                });
+            // SAFETY: the four R32 pixels fit the buffer and the image is in TRANSFER_SRC.
+            unsafe {
+                device.cmd_copy_image_to_buffer(
+                    command,
+                    image.image,
+                    src,
+                    buffer.buffer,
+                    &[region],
+                );
+            }
+            barrier(device, command, image, src, sampled);
+        })
+        .unwrap();
+        // SAFETY: submission finished and all sixteen bytes are mapped.
+        let values = unsafe { buffer.mapped.unwrap().cast::<[f32; 4]>().read_unaligned() };
+        ctx.destroy_buffer(&buffer);
+        values
+    }
+
+    /// Three of four slices are resolved independently. Missing slices must read
+    /// as zero, including a slice whose output disappears after the initial copy.
     #[test]
     #[ignore = "requires an available headless Vulkan device"]
     fn slices_resolved_one_by_one_make_a_stacked_texture() {
@@ -280,7 +337,24 @@ mod tests {
                     vk::ImageAspectFlags::COLOR,
                 )
                 .unwrap();
-            renderer.clear_new_image(image.image);
+            renderer.rec.barrier(
+                image.image,
+                image.aspect,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            );
+            // SAFETY: the new color image is ready for a transfer write.
+            renderer.rec.commands(move |device, command| unsafe {
+                device.cmd_clear_color_image(
+                    command,
+                    image.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &vk::ClearColorValue {
+                        float32: [slice as f32 + 1.0; 4],
+                    },
+                    &[range(image.aspect)],
+                )
+            });
             let memory = Layout {
                 base: BASE + slice * STRIDE,
                 pitch: SIZE,
@@ -319,5 +393,19 @@ mod tests {
         );
         assert_eq!(renderer.stacked[&BASE].slices[1], source(1, 9));
         renderer.finish().unwrap();
+        assert_eq!(slice_values(&renderer, BASE), [1.0, 2.0, 3.0, 0.0]);
+
+        let removed = renderer.resolved.remove(&second).unwrap();
+        assert_eq!(
+            renderer.texture_stacked(BASE, &words, &fetch).unwrap(),
+            view
+        );
+        renderer.finish().unwrap();
+        assert_eq!(slice_values(&renderer, BASE), [1.0, 0.0, 3.0, 0.0]);
+
+        renderer.resolved.insert(second, removed);
+        renderer.texture_stacked(BASE, &words, &fetch).unwrap();
+        renderer.finish().unwrap();
+        assert_eq!(slice_values(&renderer, BASE), [1.0, 2.0, 3.0, 0.0]);
     }
 }

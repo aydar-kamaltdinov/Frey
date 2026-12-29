@@ -9,8 +9,8 @@
 //! workers every `LOOK_EVERY`; a quantum running past `SAMPLE_AFTER` gets a signal, and the
 //! handler copies the host pc, link register and frame-pointer chain of the worker. When the
 //! quantum ends, the worker turns the copies into `module+offset` frames for the journal
-//! (`llvm-symbolizer --obj=<unstripped library> <offset>` names them offline). Frames outside
-//! every module are generated guest code.
+//! (`llvm-symbolizer --obj=<unstripped library> <offset>` names them offline). Only addresses
+//! in the worker's JIT mapping are labelled as generated guest code.
 //!
 //! The handler only reads registers, the worker's own stack (checked against the stack's
 //! bounds: from the interrupted sp to the top noted at `register`) and stores atomics: it is
@@ -20,6 +20,7 @@
 //! A diagnostic, off unless `FREY_STALL_STACKS=1`: the watcher wakes every `LOOK_EVERY` for
 //! the whole run, which a normal run should not pay for.
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
@@ -176,7 +177,7 @@ impl Registration {
         slot.began.store(now().max(1), Ordering::Release);
     }
 
-    pub(super) fn quantum_ended(&self) -> Option<String> {
+    pub(super) fn quantum_ended(&self, jit: Range<u64>) -> Option<String> {
         let slot = &SLOTS[self.worker];
         let began = slot.began.swap(0, Ordering::AcqRel);
         let taken = slot.taken.load(Ordering::Acquire).min(SAMPLES);
@@ -192,37 +193,67 @@ impl Registration {
                 .get(slot.doing[sample].load(Ordering::Relaxed) as usize)
                 .unwrap_or(&"?");
             let depth = slot.depth[sample].load(Ordering::Relaxed).min(FRAMES);
-            let frames: Vec<String> = (0..depth)
-                .map(|frame| describe(slot.frames[sample][frame].load(Ordering::Relaxed)))
-                .collect();
+            let frames = describe_stack(&slot.frames[sample][..depth], &jit);
             text.push_str(&format!(
                 "\n      at +{:.1} ms ({doing}): {}",
                 at as f64 / 1e6,
-                frames.join(" < ")
+                frames
             ));
         }
         Some(text)
     }
 }
 
-/// `module+0xoffset` of a host address, or `generated` outside every module
-pub(super) fn describe(address: u64) -> String {
+/// Only the frame-pointer chain supplies definite callers. Inside generated
+/// code x30 normally holds the guest link register. It can also be scratch
+/// or a return address in a helper stub, so keep it outside the chain.
+fn describe_stack(frames: &[AtomicU64], jit: &Range<u64>) -> String {
+    let mut addresses = frames.iter().map(|value| value.load(Ordering::Relaxed));
+    let Some(pc) = addresses.next() else {
+        return String::new();
+    };
+    let mut text = describe(pc, jit);
+    if let Some(lr) = addresses.next() {
+        let value = if jit.contains(&pc) {
+            format!("{lr:#x}")
+        } else {
+            describe(lr, jit)
+        };
+        text.push_str(&format!(" [x30={value}]"));
+    }
+    for caller in addresses {
+        text.push_str(" < ");
+        text.push_str(&describe(caller, jit));
+    }
+    text
+}
+
+fn describe(address: u64, jit: &Range<u64>) -> String {
+    if jit.contains(&address) {
+        return format!("generated {address:#x}");
+    }
+    native_frame(address).unwrap_or_else(|| format!("unknown {address:#x}"))
+}
+
+/// Module and offset for a host address. A stack can end in an unresolved
+/// return address even when no guest code ran on the thread.
+pub(super) fn native_frame(address: u64) -> Option<String> {
     if address == 0 {
-        return "0".into();
+        return Some("0".into());
     }
     // SAFETY: dladdr only reads the loader's tables; `info` is ours
     let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
     let found = unsafe { libc::dladdr(address as *const libc::c_void, &mut info) } != 0;
     if !found || info.dli_fname.is_null() {
-        return format!("generated {address:#x}");
+        return None;
     }
     // SAFETY: a NUL-terminated path from the loader
     let path = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) }.to_string_lossy();
     let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-    format!(
+    Some(format!(
         "{name}+{:#x}",
         address.saturating_sub(info.dli_fbase as u64)
-    )
+    ))
 }
 
 /// The signal that asks a worker for a sample (ignored by default, unused by the runtime)
@@ -375,6 +406,24 @@ mod tests {
         spins
     }
 
+    #[test]
+    fn guest_lr_is_not_a_host_stack_frame() {
+        let frames = [0x1000, 0x1234, 0x1010].map(AtomicU64::new);
+        assert_eq!(
+            describe_stack(&frames, &(0x1000..0x2000)),
+            "generated 0x1000 [x30=0x1234] < generated 0x1010"
+        );
+    }
+
+    #[test]
+    fn only_the_workers_code_mapping_identifies_generated_frames() {
+        let jit = 0x1000..0x2000;
+        assert_eq!(describe(0, &jit), "0");
+        assert_eq!(describe(jit.start, &jit), "generated 0x1000");
+        assert_eq!(describe(jit.end, &jit), "unknown 0x2000");
+        assert_eq!(describe(jit.start, &(0..0)), "unknown 0x1000");
+    }
+
     /// Scheduling may delay a signal; verify the sampled frames when it arrives.
     #[test]
     fn a_long_quantum_gets_host_stacks() {
@@ -392,7 +441,7 @@ mod tests {
             {
                 busy_for(1_000_000);
             }
-            let result = registration.quantum_ended();
+            let result = registration.quantum_ended(0..0);
             drop(registration);
             assert!(register(worker).is_some());
             result
@@ -403,7 +452,7 @@ mod tests {
             .expect("no samples before the deadline");
         eprintln!("{text}");
         assert!(text.contains("at +"), "{text}");
-        assert!(text.contains('+') && text.contains("0x"), "{text}");
+        assert!(text.contains("+0x"), "{text}");
         assert!(!text.contains("generated"), "{text}");
     }
 }

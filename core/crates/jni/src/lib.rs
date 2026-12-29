@@ -7,8 +7,8 @@
 //! descriptor per candidate; we take ownership of it, read the metadata and close it.
 //!
 //! A game runs as a session (`session::Session`) behind a `jlong` handle: opened, run, reported
-//! on and closed from the app's one emulation thread; only `setSurface` comes from the UI
-//! thread, and it touches the display slot alone, never the running system.
+//! on, paused and closed from the app's emulation thread. The UI accesses the shared
+//! fields of Handle, never the running System.
 
 mod frame_recording;
 mod log_lines;
@@ -26,6 +26,7 @@ use std::time::Duration;
 use frey_formats::game::{self, DumpFormat};
 use frey_formats::storage::{FileStorage, ReadAt};
 use frey_formats::volume::gdfx::GdfxVolume;
+use frey_formats::volume::zarchive::ZArchiveVolume;
 use frey_formats::volume::Volume;
 use frey_formats::xcontent::{self, VolumeDescriptor, XContentHeader};
 use frey_formats::Result;
@@ -37,6 +38,7 @@ use jni::JNIEnv;
 const KIND_EXECUTABLE: jint = 0;
 const KIND_DISC_IMAGE: jint = 1;
 const KIND_PACKAGE: jint = 2;
+const KIND_ZARCHIVE: jint = 3;
 
 fn read(fd: jint, kind: jint) -> Result<Vec<u8>> {
     // SAFETY: the app detached this descriptor for us; nothing else closes it
@@ -47,11 +49,18 @@ fn read(fd: jint, kind: jint) -> Result<Vec<u8>> {
             let metadata = game::executable_metadata(storage.as_ref())?;
             Ok(record::game(&metadata, DumpFormat::Folder.label()))
         }
-        KIND_DISC_IMAGE => {
-            let volume = GdfxVolume::open(storage)?;
+        KIND_DISC_IMAGE | KIND_ZARCHIVE => {
+            let (volume, format): (Box<dyn Volume>, _) = if kind == KIND_ZARCHIVE {
+                (
+                    Box::new(ZArchiveVolume::open(storage)?),
+                    DumpFormat::ZArchive,
+                )
+            } else {
+                (Box::new(GdfxVolume::open(storage)?), DumpFormat::DiscImage)
+            };
             let executable = volume.open(game::EXECUTABLE)?;
             let metadata = game::executable_metadata(executable.as_ref())?;
-            Ok(record::game(&metadata, DumpFormat::DiscImage.label()))
+            Ok(record::game(&metadata, format.label()))
         }
         KIND_PACKAGE => {
             if xcontent::signature(&storage.read_vec(0, 4)?).is_none() {
@@ -104,14 +113,15 @@ struct Handle {
     presented: Arc<std::sync::atomic::AtomicU64>,
     capture: Arc<std::sync::atomic::AtomicBool>,
     record: Arc<std::sync::atomic::AtomicU32>,
-    controls: Arc<Mutex<frey_system::kernel::input::Controls>>,
+    controls: Arc<frey_system::kernel::input::HostControls>,
     signin: Arc<Mutex<frey_system::kernel::profiles::SigninExchange>>,
 }
 
 /// # Safety
 /// `handle` is a live value from `openSession`, used from the emulation thread.
-unsafe fn handle<'a>(handle: jlong) -> &'a mut Handle {
-    &mut *(handle as *mut Handle)
+/// Borrow only the session field. UI calls can concurrently borrow sibling fields.
+unsafe fn session_mut<'a>(handle: jlong) -> &'a mut session::Session {
+    &mut (*(handle as *mut Handle)).session
 }
 
 /// The Vulkan driver library the next session renders with (null: the system driver), from
@@ -549,6 +559,17 @@ pub extern "system" fn Java_dev_frey_emu_core_NativeCore_openSession(
     }
 }
 
+/// Pause between runs. The next run resumes the same session.
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_pauseSession(
+    _env: JNIEnv,
+    _class: JClass,
+    session: jlong,
+) {
+    // SAFETY: see `session_mut`
+    unsafe { session_mut(session) }.pause();
+}
+
 /// Runs the game for `millis` milliseconds; false once it has stopped.
 #[no_mangle]
 pub extern "system" fn Java_dev_frey_emu_core_NativeCore_runSession(
@@ -557,10 +578,8 @@ pub extern "system" fn Java_dev_frey_emu_core_NativeCore_runSession(
     session: jlong,
     millis: jlong,
 ) -> jboolean {
-    // SAFETY: see `handle`
-    let running = unsafe { handle(session) }
-        .session
-        .run(Duration::from_millis(millis.max(0) as u64));
+    // SAFETY: see `session_mut`
+    let running = unsafe { session_mut(session) }.run(Duration::from_millis(millis.max(0) as u64));
     if running {
         JNI_TRUE
     } else {
@@ -587,7 +606,7 @@ pub extern "system" fn Java_dev_frey_emu_core_NativeCore_setSurface(
     };
     // The renderer presents into it through a swapchain when it can (the surface takes its
     // own reference); the display copies frames into it otherwise
-    frey_vulkan::present::set_window(window.as_ref().map(window::Window::raw));
+    frey_vulkan::present::set_window(window.as_ref().map(window::Window::reference));
     let display = window.map(window::Display::start);
     // The old display (and its window) goes away outside the lock
     let old = std::mem::replace(
@@ -617,13 +636,12 @@ pub extern "system" fn Java_dev_frey_emu_core_NativeCore_setInput(
     let slot = unsafe { &(*(session as *const Handle)).controls };
     let axis = |value: jint| value.clamp(i16::MIN as jint, i16::MAX as jint) as i16;
     let trigger = |value: jint| value.clamp(0, u8::MAX as jint) as u8;
-    *slot.lock().unwrap_or_else(|poison| poison.into_inner()) =
-        frey_system::kernel::input::Controls {
-            buttons: buttons as u16,
-            left_trigger: trigger(left_trigger),
-            right_trigger: trigger(right_trigger),
-            thumbs: [axis(left_x), axis(left_y), axis(right_x), axis(right_y)],
-        };
+    slot.publish(frey_system::kernel::input::Controls {
+        buttons: buttons as u16,
+        left_trigger: trigger(left_trigger),
+        right_trigger: trigger(right_trigger),
+        thumbs: [axis(left_x), axis(left_y), axis(right_x), axis(right_y)],
+    });
 }
 
 /// Frames the game presented so far. Any thread.
@@ -639,13 +657,23 @@ pub extern "system" fn Java_dev_frey_emu_core_NativeCore_framesPresented(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_flushSessionSaves(
+    _env: JNIEnv,
+    _class: JClass,
+    session: jlong,
+) -> jboolean {
+    // SAFETY: see `session_mut`
+    unsafe { session_mut(session) }.flush_saves().into()
+}
+
+#[no_mangle]
 pub extern "system" fn Java_dev_frey_emu_core_NativeCore_sessionReport(
     env: JNIEnv,
     _class: JClass,
     session: jlong,
 ) -> jstring {
-    // SAFETY: see `handle`
-    let report = unsafe { handle(session) }.session.report();
+    // SAFETY: see `session_mut`
+    let report = unsafe { session_mut(session) }.report();
     env.new_string(report)
         .map(|text| text.into_raw())
         .unwrap_or(std::ptr::null_mut())

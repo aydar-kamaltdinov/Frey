@@ -31,13 +31,12 @@ impl VulkanRenderer {
         let (dest_width, dest_height) = (pitch_register & 0x3FFF, (pitch_register >> 16) & 0x3FFF);
         let pitch = bus.registers().get(reg::RB_SURFACE_INFO) & 0x3FFF;
         let samples = self.surface_samples(bus);
-        let base = bus.registers().get(reg::RB_DEPTH_INFO) & 0xFFF;
-        let msaa = (bus.registers().get(reg::RB_SURFACE_INFO) >> 16) & 3;
-        let depth_key = (base, pitch, samples, msaa);
+        let depth_key = Self::depth_key_now(bus, pitch, samples);
+        let base = depth_key.base;
         if dest_base == 0 || dest_width == 0 || dest_height == 0 {
             return Ok(());
         }
-        if !self.depth_targets.contains_key(&depth_key) {
+        if !self.has_depth_image(depth_key) {
             self.ignored_note("depth resolve of a depth target never drawn skipped");
             return Ok(());
         }
@@ -81,7 +80,7 @@ impl VulkanRenderer {
             self.depth_rows(depth_key, source_y.saturating_add(height))?;
             // What another image holds of the depth's tiles comes into it first
             self.claim_depth_read(depth_key, resolve_rect)?;
-            self.depth_target(bus, pitch, samples, source_layout)?;
+            self.depth_target(depth_key, source_layout)?;
         }
         // A band of a larger depth output (`Layout::place`), as colour bands are
         let written = Layout {
@@ -118,6 +117,10 @@ impl VulkanRenderer {
             return Err("depth resolve rectangle outside its output image".into());
         };
         let (width, height) = (area.extent.width, area.extent.height);
+        let info = bus.registers().get(reg::RB_COPY_DEST_INFO);
+        let tiled = info & (1 << 3) == 0;
+        let copied_end = written.copied_watch_end(crop, [width, height], tiled);
+        self.settle_exports_in(bus, (written.base, copied_end))?;
         self.drain_overlapping_writebacks(
             bus,
             address,
@@ -132,9 +135,7 @@ impl VulkanRenderer {
             band.is_some(),
             true,
         )?;
-        let info = bus.registers().get(reg::RB_COPY_DEST_INFO);
-        let tiled = info & (1 << 3) == 0;
-        let copied_end = written.copied_watch_end(crop, [width, height], tiled);
+        self.prepare_resolve_write(bus, address, info, true)?;
         let output_version = self.mark_written(address, area);
         let floating = bus.registers().get(reg::RB_DEPTH_INFO) & DEPTH_FLOAT != 0;
         // An RGBA8 fetch of the same memory needs the stored depth/stencil bits, rather than
@@ -158,12 +159,7 @@ impl VulkanRenderer {
                 );
             }
         } else {
-            self.depth_target(
-                bus,
-                pitch,
-                samples,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            )?;
+            self.depth_target(depth_key, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
         }
         let [depth, stencil] = self.depth_views(depth_key)?;
         let set = self.slot.descriptors.image_set(
@@ -199,7 +195,9 @@ impl VulkanRenderer {
         self.packed_depth_uses.entry(address).or_default()[0] += 1;
         // One drawing writes the numeric depth and its packed depth-stencil bits
         self.rec.commands(move |device, command| {
-            pipeline.record_resolve(device, command, set, view, numeric, area, floating, delta);
+            pipeline.record_resolve(
+                device, command, set, view, numeric, area, floating, samples, delta,
+            );
         });
         self.rec.barrier(
             packed.image.image,
@@ -221,7 +219,8 @@ impl VulkanRenderer {
         self.last_binding = None;
         self.last_textures = None;
         self.resolves += 1;
-        self.publish_resolve(bus, address, info, (written.base, copied_end));
+        let ranges = written.copied_ranges(crop, [width, height], tiled, info & 3);
+        self.publish_resolve_rect(bus, address, info, area, ranges);
         Ok(())
     }
 
@@ -304,6 +303,100 @@ impl VulkanRenderer {
 mod tests {
     use super::super::coverage_tests::rectangle_bus;
     use super::*;
+
+    #[test]
+    fn depth_format_alias_loads_both_planes_only_for_single_sample_images() {
+        use super::super::edram_claims::Holder;
+        use frey_gpu::edram::tiles::{Access, Planes, Tiles};
+
+        let mut bus = rectangle_bus(80, 16);
+        for samples in [1, 4] {
+            bus.registers.set(reg::RB_DEPTH_INFO, 1);
+            let a = Holder::Depth(VulkanRenderer::depth_key_now(&mut bus, 80, samples));
+            bus.registers.set(reg::RB_DEPTH_INFO, 1 | DEPTH_FLOAT);
+            let b = Holder::Depth(VulkanRenderer::depth_key_now(&mut bus, 80, samples));
+            let mut tiles = Tiles::new();
+            tiles.claim(
+                a,
+                [1],
+                Access::planes(Planes::WORD, Planes::WORD),
+                &[1],
+                Planes::WORD,
+            );
+            let read = tiles.claim(
+                b,
+                [1],
+                Access::planes(Planes::WORD, Planes::NONE),
+                &[],
+                Planes::NONE,
+            );
+            if samples == 1 {
+                assert_eq!(read.loads.len(), 1);
+                assert_eq!(read.loads[0].image, Some(a));
+                assert_eq!(read.loads[0].image_planes, Planes::WORD);
+            } else {
+                assert_eq!(a, b);
+                assert!(read.loads.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an available headless Vulkan device"]
+    fn switching_depth_format_reinterprets_the_same_edram_words() {
+        use frey_gpu::edram::format::DepthFormat;
+
+        const DEST: u32 = 0x4000;
+        const SIDE: u32 = 32; // Partial tile, so the clear lives in the image.
+        const ORIGINAL: u32 = 0xE000_00A5;
+        const PATCH: u32 = 0xD000_005A;
+        let area = vk::Rect2D::default().extent(vk::Extent2D {
+            width: SIDE,
+            height: SIDE,
+        });
+        for initial in [0, DEPTH_FLOAT] {
+            let mut renderer = VulkanRenderer::new().unwrap();
+            let mut bus = rectangle_bus(SIDE, SIDE);
+            bus.registers.set(reg::RB_COPY_DEST_BASE, DEST);
+            bus.registers
+                .set(reg::RB_COPY_DEST_PITCH, SIDE | (SIDE << 16));
+            let target = renderer.color_target(&mut bus).unwrap();
+            for (width, clear, format) in [
+                (SIDE, ORIGINAL, initial),
+                (SIDE / 2, PATCH, initial ^ DEPTH_FLOAT),
+            ] {
+                let mut rect = area;
+                rect.extent.width = width;
+                bus.registers.set(reg::RB_DEPTH_INFO, 1 | format);
+                bus.registers.set(reg::RB_DEPTH_CLEAR, clear);
+                renderer
+                    .clear_rect(&mut bus, target, rect, false, true)
+                    .unwrap();
+
+                // Same base, pitch and samples, now interpreted in the other format.
+                let other = format ^ DEPTH_FLOAT;
+                bus.registers.set(reg::RB_DEPTH_INFO, 1 | other);
+                renderer.resolve_depth(&mut bus, area, [0, 0]).unwrap();
+                renderer.finish().unwrap();
+                let read = |image: &Resolved| {
+                    renderer
+                        .context
+                        .read_image(&image.image, image.layout)
+                        .unwrap()
+                };
+                let packed = read(&renderer.packed_depth[&DEST]);
+                let numeric = read(&renderer.resolved[&DEST]);
+                for x in [0, SIDE - 1] {
+                    let expected = if x < width { clear } else { ORIGINAL };
+                    let at = x as usize * 4;
+                    assert_eq!(&packed[at..at + 4], &expected.to_le_bytes());
+                    let actual = f32::from_le_bytes(numeric[at..at + 4].try_into().unwrap());
+                    let (z, _) = DepthFormat::from_field(other >> 16).decode(expected);
+                    assert!((actual - z).abs() <= f32::EPSILON, "{actual} vs {z}");
+                }
+            }
+        }
+    }
 
     #[test]
     #[ignore = "requires an available headless Vulkan device"]

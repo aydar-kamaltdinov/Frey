@@ -10,12 +10,12 @@
 //! `mprotect` watches to trap continuously and force pointless texture re-uploads even
 //! though zero actual texel blocks changed.
 //!
-//! For any sparse level, we track the exact extent of its used blocks and hash only those
-//! blocks. The range starts under a normal `mprotect` watch (zero overhead when no hole
-//! sharing occurs). If a page write triggers with an identical block hash, false sharing is
-//! proven: the range stops re-arming `mprotect` and verifies its block hash at most once
-//! per submission, reverting to a normal watch if the texels ever genuinely change.
+//! A page write can leave every consumed block unchanged. Compare just
+//! these blocks after each flush of the texture cache (`texture_flushes`)
+//! until the next upload installs a fresh watch. Do not arm pages again merely because a draw reused the image:
+//! a writer sharing the gaps would keep faulting on unrelated stores.
 
+use crate::texture_flushes::{FlushMoment, TextureFlushes};
 use frey_gpu::bus::GpuBus;
 use frey_gpu::tiling;
 
@@ -94,7 +94,9 @@ pub(crate) fn level_used_end(level: &SparseLevel) -> u32 {
 
 #[inline(always)]
 fn mix_u64(hash: u64, word: u64) -> u64 {
-    (hash ^ word).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(27)
+    (hash ^ word)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .rotate_left(27)
 }
 
 /// Computes sorted, merged contiguous `(start, end)` byte spans covering all used blocks
@@ -123,17 +125,23 @@ fn level_spans(levels: &[SparseLevel]) -> Vec<(u32, u32)> {
 
 /// Hashes precomputed `(start, end)` byte spans from `bytes`.
 fn hash_spans_from_slice(bytes: &[u8], spans: &[(u32, u32)]) -> u64 {
+    use crate::xenos_formats::{bytes_hash, HASH_BLOCK_BYTES};
     let mut hash = 0xCBF2_9CE4_8422_2325u64;
     for &(start, end) in spans {
         let Some(slice) = bytes.get(start as usize..end as usize) else {
             continue;
         };
-        let mut chunks = slice.chunks_exact(8);
-        for chunk in &mut chunks {
-            let word = u64::from_ne_bytes(chunk.try_into().unwrap());
-            hash = mix_u64(hash, word);
+        // Use all four hash lanes within a span. Feed short mip rows and
+        // trailing words directly into the accumulator without reading padding.
+        let (blocks, tail) = slice.as_chunks::<HASH_BLOCK_BYTES>();
+        if !blocks.is_empty() {
+            hash = mix_u64(hash, bytes_hash(blocks.as_flattened()));
         }
-        for &byte in chunks.remainder() {
+        let (words, tail) = tail.as_chunks();
+        for &word in words {
+            hash = mix_u64(hash, u64::from_ne_bytes(word));
+        }
+        for &byte in tail {
             hash = mix_u64(hash, u64::from(byte));
         }
     }
@@ -159,9 +167,8 @@ fn hash_spans(
 pub(crate) enum SparseWatch {
     /// Normal page-level `mprotect` watch (`GpuBus::range_version`).
     Watched(Option<u32>),
-    /// Proven false sharing: unwatched, verified by block content hash at most once per
-    /// submission.
-    Polled { checked_submission: u64 },
+    /// No reliable watch. The next lookup must check the actual blocks.
+    Polled,
 }
 
 /// A contiguous guest memory span holding one or more sparse compressed levels.
@@ -172,6 +179,10 @@ pub(crate) struct SparseRange {
     spans: Vec<(u32, u32)>,
     pub hash: u64,
     pub watch: SparseWatch,
+    /// When the bytes were last found equal to `hash`
+    checked: Option<FlushMoment>,
+    /// Independent CPU register writes do not pass through the PM4 parser.
+    checked_mmio: u64,
 }
 
 impl SparseRange {
@@ -190,57 +201,54 @@ impl SparseRange {
             spans,
             hash,
             watch,
+            checked: None,
+            checked_mmio: 0,
         }
     }
 
     pub(crate) fn is_polled(&self) -> bool {
-        matches!(self.watch, SparseWatch::Polled { .. })
+        matches!(self.watch, SparseWatch::Polled)
     }
 
-    /// Returns whether any actual used block bytes in this range changed.
-    /// Transitions a `Watched` range to `Polled` when a page write leaves all block bytes
-    /// unchanged (false sharing).
+    /// A polled range is checked again once the title has emptied the texture cache of it.
+    /// No page version can prove that unwatched bytes are stable.
     pub(crate) fn is_dirty(
         &mut self,
         bus: &mut dyn GpuBus,
-        submission: u64,
+        flushes: &TextureFlushes,
         scratch: &mut Vec<u8>,
     ) -> bool {
         if bus.has_gpu_read(self.address, self.bytes) {
+            self.checked = None;
             return true;
         }
-        match self.watch {
-            SparseWatch::Watched(known) => {
-                let page_changed = match bus.range_version(self.address, self.bytes) {
-                    Some(version) => known != Some(version),
-                    None => bus.take_dirty(self.address, self.bytes),
-                };
-                if !page_changed {
-                    return false;
-                }
-                let new_hash = hash_spans(bus, self.address, self.bytes, &self.spans, scratch);
-                if new_hash != self.hash {
-                    return true;
-                }
-                self.watch = SparseWatch::Polled {
-                    checked_submission: submission,
-                };
-                false
+        if let SparseWatch::Watched(known) = self.watch {
+            let changed = match bus.range_version(self.address, self.bytes) {
+                Some(version) => known != Some(version),
+                None => bus.take_dirty(self.address, self.bytes),
+            };
+            if !changed {
+                return false;
             }
-            SparseWatch::Polled { checked_submission } => {
-                if checked_submission == submission {
-                    return false;
-                }
-                let new_hash = hash_spans(bus, self.address, self.bytes, &self.spans, scratch);
-                if new_hash != self.hash {
-                    return true;
-                }
-                self.watch = SparseWatch::Polled {
-                    checked_submission: submission,
-                };
-                false
-            }
+            // Only a successful upload can commit another watched snapshot.
+            self.watch = SparseWatch::Polled;
         }
+        // A concurrent MMIO invalidation during the hash must be visible
+        // next time. Read the epoch before any bytes used for this check.
+        let mmio = bus.registers().texture_mmio_epoch();
+        let reusable = self.checked_mmio == mmio
+            && self
+                .checked
+                .is_some_and(|checked| flushes.still_holds(checked, self.address, self.bytes));
+        if reusable && !flushes.verify {
+            flushes.observe(true, false, false);
+            return false;
+        }
+        let same = hash_spans(bus, self.address, self.bytes, &self.spans, scratch) == self.hash;
+        flushes.observe(reusable, reusable, !same);
+        self.checked = same.then(|| flushes.moment());
+        self.checked_mmio = mmio;
+        !same
     }
 }
 
@@ -248,6 +256,38 @@ impl SparseRange {
 mod tests {
     use super::*;
     use frey_gpu::registers::Registers;
+
+    #[test]
+    fn sparse_hash_reads_every_used_byte_and_skips_padding() {
+        let word = size_of::<u64>() as u32;
+        let block = crate::xenos_formats::HASH_BLOCK_BYTES as u32;
+        for width in [word, block - word, block, block + word, 2 * block + 1] {
+            let stride = width + word;
+            let spans = [(0, width), (stride, stride + width)];
+            let mut bytes = vec![0; 2 * stride as usize];
+            let hash = hash_spans_from_slice(&bytes, &spans);
+            for offset in 0..2 * stride {
+                bytes[offset as usize] = 1;
+                assert_eq!(
+                    hash_spans_from_slice(&bytes, &spans) != hash,
+                    offset % stride < width,
+                    "width {width}, offset {offset}"
+                );
+                bytes[offset as usize] = 0;
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_hash_distinguishes_swapped_spans() {
+        let block = crate::xenos_formats::HASH_BLOCK_BYTES;
+        let spans = [(0, block as u32), (2 * block as u32, 3 * block as u32)];
+        let mut bytes = vec![0; 3 * block];
+        bytes[..block].fill(1);
+        let hash = hash_spans_from_slice(&bytes, &spans);
+        bytes.rotate_left(block);
+        assert_ne!(hash_spans_from_slice(&bytes, &spans), hash);
+    }
 
     struct FakeBus {
         regs: Registers,
@@ -344,23 +384,108 @@ mod tests {
         let mut scratch = Vec::new();
 
         // Unchanged version -> clean and still Watched
-        assert!(!range.is_dirty(&mut bus, 1, &mut scratch));
+        assert!(!range.is_dirty(&mut bus, &TextureFlushes::default(), &mut scratch));
         assert!(!range.is_polled());
 
         // CPU writes to unused hole at 0x780..0x800 (Dunia heap!) and bumps page version
         bus.ram[0x780..0x800].fill(0xFE);
         bus.version = 2;
-        assert!(!range.is_dirty(&mut bus, 1, &mut scratch));
+        assert!(!range.is_dirty(&mut bus, &TextureFlushes::default(), &mut scratch));
         assert!(range.is_polled());
 
         // Subsequent submission with more hole writes -> still clean
         bus.ram[0x780..0x800].fill(0xAB);
-        assert!(!range.is_dirty(&mut bus, 2, &mut scratch));
+        assert!(!range.is_dirty(&mut bus, &TextureFlushes::default(), &mut scratch));
 
         // Genuine write to an actual texel block -> detected on next submission!
         let block_off = tiling::tiled_offset(5, 7, 32, 16) as usize * 16;
         bus.ram[block_off] ^= 0x01;
-        assert!(range.is_dirty(&mut bus, 3, &mut scratch));
+        assert!(range.is_dirty(&mut bus, &TextureFlushes::default(), &mut scratch));
+    }
+
+    #[test]
+    fn a_checked_block_is_read_again_only_after_a_flush() {
+        let level = SparseLevel {
+            offset: 0,
+            blocks_x: 16,
+            blocks_y: 16,
+            pitch_blocks: 32,
+            tail_x: 0,
+            tail_y: 0,
+            element: 8,
+            tiled: true,
+        };
+        let bytes = level_used_end(&level);
+        let mut bus = FakeBus::new(bytes as usize);
+        let mut range = SparseRange::new(0, bytes, &[level], &bus.ram, SparseWatch::Polled);
+        let mut flushes = TextureFlushes::default();
+        let mut scratch = Vec::new();
+        // A separate audit must actually re-read even a reusable range.
+        let mut audit = TextureFlushes::new(true);
+        audit.flush_all();
+        let mut probe = SparseRange::new(0, bytes, &[level], &bus.ram, SparseWatch::Polled);
+        assert!(!probe.is_dirty(&mut bus, &audit, &mut scratch));
+        bus.ram[0] = 1;
+        assert!(probe.is_dirty(&mut bus, &audit, &mut scratch));
+        assert_eq!(
+            audit.report(),
+            "sparse lookups 2, reusable 1, verified 1, missed changes 1"
+        );
+        bus.ram[0] = 0;
+
+        flushes.flush_all();
+        assert!(!range.is_dirty(&mut bus, &flushes, &mut scratch));
+        bus.ram[0] = 1;
+        assert!(!range.is_dirty(&mut bus, &flushes, &mut scratch));
+        flushes.flush_range(0x10_0000, 0x1000);
+        assert!(!range.is_dirty(&mut bus, &flushes, &mut scratch));
+        flushes.flush_range(0, 0x1000);
+        assert!(range.is_dirty(&mut bus, &flushes, &mut scratch));
+        bus.ram[0] = 0;
+        assert!(!range.is_dirty(&mut bus, &flushes, &mut scratch));
+        bus.ram[0] = 1;
+        bus.regs.write_guest(
+            frey_gpu::registers::TC_CNTL_STATUS,
+            frey_gpu::registers::TC_L2_INVALIDATE,
+        );
+        assert!(range.is_dirty(&mut bus, &flushes, &mut scratch));
+        // Still different: a failed upload must not make it look clean.
+        assert!(range.is_dirty(&mut bus, &flushes, &mut scratch));
+    }
+
+    #[test]
+    fn a_hole_write_does_not_hide_a_bc1_block_write_in_the_same_submission() {
+        let level = SparseLevel {
+            offset: 0,
+            blocks_x: 16,
+            blocks_y: 16,
+            pitch_blocks: 32,
+            tail_x: 0,
+            tail_y: 0,
+            element: 8,
+            tiled: true,
+        };
+        let bytes = level_used_end(&level);
+        let mut bus = FakeBus::new(bytes as usize);
+        let mut range = SparseRange::new(
+            0,
+            bytes,
+            &[level],
+            &bus.ram,
+            SparseWatch::Watched(Some(bus.version)),
+        );
+        let mut scratch = Vec::new();
+        let mut flushes = TextureFlushes::default();
+        // At 64x64 the first 128 bytes are blocks, then 128 bytes of padding.
+        bus.ram[128] = 1;
+        bus.version += 1;
+        assert!(!range.is_dirty(&mut bus, &flushes, &mut scratch));
+        // A flush elsewhere must not make an older check trustworthy.
+        flushes.flush_range(0x10_0000, 0x1000);
+        // Even a bus that reports both stores must not return the old image.
+        bus.ram[0] = 2;
+        bus.version += 1;
+        assert!(range.is_dirty(&mut bus, &flushes, &mut scratch));
     }
 
     #[test]
@@ -411,7 +536,10 @@ mod tests {
                 let spans = level_spans(&levels);
                 assert!(spans.iter().all(|&(start, end)| start < end));
                 assert!(spans.windows(2).all(|pair| pair[0].1 < pair[1].0));
-                assert!(spans.iter().flat_map(|&(start, end)| start..end).eq(expected));
+                assert!(spans
+                    .iter()
+                    .flat_map(|&(start, end)| start..end)
+                    .eq(expected));
             }
         }
     }

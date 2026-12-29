@@ -130,6 +130,7 @@ struct StageFlags {
     capture_position: bool,
     clip_unbiased_depth: bool,
     depth_export: bool,
+    depth_output: shader::DepthOutput,
 }
 
 impl StageFlags {
@@ -144,6 +145,7 @@ impl StageFlags {
             Stage::Pixel => Self {
                 param_gen: draw.param_gen,
                 depth_export: draw.depth_export,
+                depth_output: draw.depth_output,
                 ..Self::default()
             },
         }
@@ -152,6 +154,7 @@ impl StageFlags {
     fn key(self) -> u64 {
         (self.param_gen as u64) << 20
             ^ (self.patch as u64) << 40
+            ^ (self.depth_output as u64) << 58
             ^ (self.clip_unbiased_depth as u64) << 60
             ^ (self.depth_export as u64) << 61
             ^ (self.capture_position as u64) << 62
@@ -169,6 +172,7 @@ impl Variant {
             capture_position: self.flags.capture_position,
             clip_unbiased_depth: self.flags.clip_unbiased_depth,
             depth_export: self.flags.depth_export,
+            depth_output: self.flags.depth_output,
             skip_fixed_alpha_test: self.skip_alpha,
             float10_targets: 0,
             unorm_targets: 0,
@@ -295,6 +299,7 @@ mod tests {
             clip_unbiased_depth: true,
             param_gen: 12,
             depth_export: true,
+            depth_output: shader::DepthOutput::Float24,
             skip_fixed_alpha_test: true,
             float10_targets: 1,
             unorm_targets: 2,
@@ -324,6 +329,7 @@ mod tests {
             shader::ControlConstants {
                 param_gen: 12,
                 depth_export: true,
+                depth_output: shader::DepthOutput::Float24,
                 skip_fixed_alpha_test: true,
                 ..shared
             }

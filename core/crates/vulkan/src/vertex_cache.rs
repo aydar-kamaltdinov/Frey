@@ -45,8 +45,8 @@ struct PageRewrite {
 /// to different byte offsets inside the same physical pages every frame never trips a
 /// key-level rewrite counter, causing repeated `mprotect` + SIGSEGV storms. Tracking
 /// page-version changes per physical page catches dynamic ring-buffer pages regardless of
-/// sub-page offset or draw key, while an L1-cached bitset keeps clean-page hit checks
-/// branch-free and allocation-free.
+/// sub-page offset or draw key. Once expired flags are cleared, the bitset alone
+/// answers range queries without probing the per-page history.
 pub(crate) struct PageVolatility {
     volatile_bits: Box<[u64; VOLATILE_WORDS]>,
     volatile_count: u32,
@@ -87,26 +87,19 @@ impl PageVolatility {
     }
 
     #[inline(always)]
-    fn bit_is_set(&self, page: u32) -> bool {
-        let p = page as usize;
-        (self.volatile_bits[p >> 6] >> (p & 63)) & 1 != 0
-    }
-
-    #[inline(always)]
-    fn set_bit(&mut self, page: u32) {
+    fn set_bit(&mut self, page: u32, until: u64) {
         let p = page as usize;
         let mask = 1u64 << (p & 63);
         if self.volatile_bits[p >> 6] & mask == 0 {
             self.volatile_bits[p >> 6] |= mask;
             self.volatile_count += 1;
         }
+        self.next_expiry = self.next_expiry.min(until);
     }
 
     /// Clears expired volatile page flags once `frame` reaches `next_expiry`.
-    pub(crate) fn expire(&mut self, frame: u64) {
-        if self.volatile_count == 0 || frame < self.next_expiry {
-            return;
-        }
+    #[cold]
+    fn expire(&mut self, frame: u64) {
         let mut next = u64::MAX;
         for (&page, state) in &mut self.pages {
             if state.volatile_until == 0 {
@@ -129,24 +122,28 @@ impl PageVolatility {
 
     /// Whether any physical page overlapping `[address, address + bytes)` is currently volatile.
     #[inline]
-    pub(crate) fn is_volatile(&self, address: u32, bytes: u32, frame: u64) -> bool {
+    pub(crate) fn is_volatile(&mut self, address: u32, bytes: u32, frame: u64) -> bool {
+        if frame >= self.next_expiry {
+            self.expire(frame);
+        }
         if self.volatile_count == 0 {
             return false;
         }
         let Some((first, last)) = Self::page_bounds(address, bytes) else {
             return false;
         };
-        for page in first..=last {
-            if self.bit_is_set(page)
-                && self
-                    .pages
-                    .get(&page)
-                    .is_some_and(|s| frame < s.volatile_until)
-            {
-                return true;
-            }
+        // Both endpoints are inclusive. Only the edge words need masks.
+        let first_mask = u64::MAX << (first & 63);
+        let last_mask = u64::MAX >> (63 - (last & 63));
+        let start = (first >> 6) as usize;
+        let end = (last >> 6) as usize;
+        let bits = &self.volatile_bits;
+        if start == end {
+            return bits[start] & first_mask & last_mask != 0;
         }
-        false
+        bits[start] & first_mask != 0
+            || bits[end] & last_mask != 0
+            || bits[start + 1..end].iter().any(|&word| word != 0)
     }
 
     /// Resets rewrite streaks and backoff on pages whose cached entry survived into a later frame.
@@ -176,7 +173,6 @@ impl PageVolatility {
         frame: u64,
         mut page_version: impl FnMut(u32) -> Option<u32>,
     ) -> bool {
-        self.expire(frame);
         if self.is_volatile(address, bytes, frame) {
             return true;
         }
@@ -201,8 +197,9 @@ impl PageVolatility {
                         };
                         state.last_write_frame = frame;
                         if state.streak >= Self::REWRITES {
+                            // Never wrap to zero, the sentinel for an unmarked page.
                             state.volatile_until =
-                                frame + (Self::RETRY_AFTER_FRAMES << state.retry_shift);
+                                frame.saturating_add(Self::RETRY_AFTER_FRAMES << state.retry_shift);
                             state.retry_shift = (state.retry_shift + 1).min(Self::MAX_RETRY_SHIFT);
                             state.streak = 0;
                             Some(state.volatile_until)
@@ -231,8 +228,7 @@ impl PageVolatility {
                 }
             };
             if let Some(until) = became_volatile {
-                self.set_bit(page);
-                self.next_expiry = self.next_expiry.min(until);
+                self.set_bit(page, until);
                 any_volatile = true;
             }
         }
@@ -700,6 +696,62 @@ mod tests {
         assert_eq!(cache.get((1, 0)).map(|e| e.last_used), Some(6));
     }
 
+    fn rewrite_page(vol: &mut PageVolatility, page: u32, start_frame: u64) {
+        for version in 0..=PageVolatility::REWRITES {
+            let frame = start_frame + u64::from(version);
+            let marked = vol.observe_before_watch(page << 12, 1, frame, |_| Some(version.into()));
+            assert_eq!(marked, version == PageVolatility::REWRITES);
+        }
+    }
+
+    #[test]
+    fn bitmap_matches_page_overlap_across_single_and_multiple_words() {
+        for page in [0, 1, 63, 64, 65, 127, 128, 191] {
+            let mut vol = PageVolatility::new();
+            rewrite_page(&mut vol, page, 0);
+            for first in 0..192 {
+                for last in first..192 {
+                    let address = (first << 12) + 4095;
+                    let bytes = ((last - first) << 12) + 1;
+                    assert_eq!(
+                        vol.is_volatile(address, bytes, 5),
+                        (first..=last).contains(&page),
+                        "page {page}, range {first}..={last}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bitmap_wraps_the_window_address_but_clips_lengths_at_the_end_of_ram() {
+        let mut vol = PageVolatility::new();
+        rewrite_page(&mut vol, 0, 0);
+        let end = frey_gpu::bus::PHYSICAL_MASK;
+        assert!(!vol.is_volatile(0, 0, 5));
+        assert!(vol.is_volatile(u32::MAX, 1, 5)); // 4 KiB window aliases page zero.
+        assert!(!vol.is_volatile(end, 2, 5));
+        assert!(!vol.is_volatile(end, u32::MAX, 5));
+        rewrite_page(&mut vol, end >> 12, 6);
+        assert!(vol.is_volatile(end, 1, 11));
+        assert!(vol.is_volatile(4096, u32::MAX, 11));
+    }
+
+    #[test]
+    fn bitmap_expires_only_the_pages_due_even_across_a_word_boundary() {
+        let mut vol = PageVolatility::new();
+        rewrite_page(&mut vol, 63, 0);
+        rewrite_page(&mut vol, 64, 10);
+        let first = u64::from(PageVolatility::REWRITES) + PageVolatility::RETRY_AFTER_FRAMES;
+        assert!(vol.is_volatile(63 << 12, 1, first - 1));
+        assert!(!vol.is_volatile(63 << 12, 1, first));
+        assert!(vol.is_volatile((64 << 12) - 1, 2, first));
+        assert!(!vol.is_volatile((64 << 12) - 1, 2, first + 10));
+        rewrite_page(&mut vol, 65, u64::MAX - 10);
+        assert!(vol.is_volatile(65 << 12, 1, u64::MAX - 1));
+        assert!(!vol.is_volatile(65 << 12, 1, u64::MAX));
+    }
+
     #[test]
     fn page_volatility_catches_ring_buffer_rewrites_across_different_offsets_and_expires() {
         let mut vol = PageVolatility::new();
@@ -718,9 +770,7 @@ mod tests {
         assert!(vol.is_volatile(0x0700_C5A0, 128, 15));
         assert!(!vol.is_volatile(0x0700_D000, 128, 15));
         // Still volatile before expiry, expires at 13 + 300 = 313
-        vol.expire(312);
         assert!(vol.is_volatile(0x0700_C000, 128, 312));
-        vol.expire(313);
         assert!(!vol.is_volatile(0x0700_C000, 128, 313));
         // Re-entering volatility backs off to 600 frames (317 + 600 = 917).
         for step in 1..=4u32 {
@@ -731,9 +781,7 @@ mod tests {
                 step == 4
             );
         }
-        vol.expire(916);
         assert!(vol.is_volatile(0x0700_C000, 128, 916));
-        vol.expire(917);
         assert!(!vol.is_volatile(0x0700_C000, 128, 917));
         // Clean reuse on a later frame resets backoff to the base 300-frame window.
         vol.record_clean_hit(0x0700_C000, 256, 918);
@@ -745,9 +793,7 @@ mod tests {
                 step == 4
             );
         }
-        vol.expire(1221);
         assert!(vol.is_volatile(0x0700_C000, 128, 1221));
-        vol.expire(1222);
         assert!(!vol.is_volatile(0x0700_C000, 128, 1222));
     }
 }

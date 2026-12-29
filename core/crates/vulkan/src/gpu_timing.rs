@@ -96,10 +96,6 @@ impl Submission {
         }
     }
 
-    pub(crate) fn has_queries(&self) -> bool {
-        self.pool.is_some()
-    }
-
     /// The slot's main command buffer just began recording and its last use retired.
     pub(crate) unsafe fn begin_main(&self, device: &ash::Device, command: vk::CommandBuffer) {
         // SAFETY: the caller guarantees recording and exclusive reuse of this slot.

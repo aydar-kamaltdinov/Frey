@@ -29,7 +29,7 @@ pub(crate) use vector::scan_result;
 #[cfg(test)]
 mod tests;
 
-use crate::isa::Decoder;
+use crate::isa::{decode::Instruction, Decoder};
 use crate::memory::{LoadError, Memory, MemoryFault};
 use crate::state::ThreadState;
 
@@ -64,8 +64,8 @@ pub enum Exit {
         number: u16,
         write: bool,
     },
-    /// A spin-wait hint (`or r31,r31,r31`). The caller charges the scheduling
-    /// budget. No guest register changes and `pc` already points past the hint.
+    /// A retired spin-wait hint (`or r31,r31,r31`). No guest register changes
+    /// and `pc` already points past the hint.
     Yield,
     /// `sc` the run's call hook made (`jit::CallAnswer`) and that ends the thread's quantum:
     /// `poll` when it waits for the display (a poll), else a plain end. `pc` is where the hook
@@ -218,7 +218,7 @@ impl<M: Memory> Interpreter<M> {
             let mut pc = state.pc;
             if let Some(page) = self.cache.page(pc) {
                 let mut index = (pc >> 2) as usize & (cache::SLOTS - 1);
-                while let (Some(handler), word) = page[index] {
+                while let (Some(handler), word, _) = page[index] {
                     match handler(state, memory, pc, word, &mut exit) {
                         Some(Flow::Next) => {
                             steps += 1;
@@ -266,7 +266,7 @@ impl<M: Memory> Interpreter<M> {
             }
             // Not decoded yet: one instruction through the decoding path
             let before = state.pc;
-            match self.execute(state, memory, |_, _, _| {}) {
+            match self.execute(state, memory, |_, _, _, _| {}) {
                 Ok(flow) => {
                     steps += 1;
                     if SINGLE_BLOCK
@@ -302,6 +302,38 @@ impl<M: Memory> Interpreter<M> {
         memory: &mut M,
         observe: impl FnOnce(&ThreadState, &Decoder, u32),
     ) -> Option<Exit> {
+        self.step_with_row(state, memory, |s, decoder, word, _| {
+            observe(s, decoder, word)
+        })
+    }
+
+    /// Like [`Self::step_observed`], including the opcode selected for the
+    /// actual handler. Poll observers can inspect it without decoding again.
+    pub fn step_decoded(
+        &mut self,
+        state: &mut ThreadState,
+        memory: &mut M,
+        observe: impl FnOnce(&ThreadState, Instruction),
+    ) -> Option<Exit> {
+        self.step_with_row(state, memory, |s, decoder, word, index| {
+            observe(
+                s,
+                Instruction {
+                    opcode: decoder.row(index),
+                    index,
+                    word,
+                },
+            );
+        })
+    }
+
+    #[inline]
+    fn step_with_row(
+        &mut self,
+        state: &mut ThreadState,
+        memory: &mut M,
+        observe: impl FnOnce(&ThreadState, &Decoder, u32, u16),
+    ) -> Option<Exit> {
         crate::state::note_running_thread(state);
         let exit = self.execute(state, memory, observe).err();
         if exit.is_none() || exit.is_some_and(|exit| exit.after_instruction()) {
@@ -321,11 +353,11 @@ impl<M: Memory> Interpreter<M> {
         &mut self,
         state: &mut ThreadState,
         memory: &mut M,
-        observe: impl FnOnce(&ThreadState, &Decoder, u32),
+        observe: impl FnOnce(&ThreadState, &Decoder, u32, u16),
     ) -> ExecResult {
         let pc = state.pc;
         self.cache.sync(memory.code_epoch());
-        let (handler, word) = match self.cache.get(pc) {
+        let (handler, word, row) = match self.cache.get(pc) {
             Some(decoded) => decoded,
             None => self.decode_at(pc, memory)?,
         };
@@ -334,7 +366,7 @@ impl<M: Memory> Interpreter<M> {
         if !break_points().is_empty() {
             report_break(pc, state, memory);
         }
-        observe(state, self.decoder(), word);
+        observe(state, self.decoder(), word, row);
         let result = invoke(handler, state, memory, pc, word);
         match &result {
             Ok(Flow::Next) => state.pc = next,
@@ -349,7 +381,7 @@ impl<M: Memory> Interpreter<M> {
 impl<M: Memory> Interpreter<M> {
     /// Fetches and decodes the instruction at `pc` and caches it.
     #[cold]
-    fn decode_at(&mut self, pc: u32, memory: &mut M) -> Result<(Handler<M>, u32), Exit> {
+    fn decode_at(&mut self, pc: u32, memory: &mut M) -> Result<(Handler<M>, u32, u16), Exit> {
         let word = loop {
             let epoch = memory.code_epoch();
             let fetched = memory.watch_code(pc).and_then(|()| memory.read_u32(pc));
@@ -370,8 +402,8 @@ impl<M: Memory> Interpreter<M> {
                 mnemonic: &instruction.opcode.mnemonic,
                 word,
             })?;
-        self.cache.insert(pc, handler, word);
-        Ok((handler, word))
+        self.cache.insert(pc, handler, word, instruction.index);
+        Ok((handler, word, instruction.index))
     }
 }
 

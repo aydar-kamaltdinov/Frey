@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 mod file;
+mod publish;
 pub use file::StoredFile;
 
 use super::profiles::Profile;
@@ -58,10 +59,83 @@ const PARTIAL_SUFFIX: &str = ".partial";
 
 /// A profile setting a title wrote: its XUSER_DATA type and value (the 8-byte union as the
 /// guest stores it, or a binary/string's bytes)
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SettingValue {
     pub data_type: u8,
     pub bytes: Vec<u8>,
+}
+
+/// In-memory contents of one settings or achievements file. A failed initial
+/// read leaves only this session's changes here until we can merge the rest.
+#[derive(Default)]
+pub(crate) struct ProfileFile<T> {
+    pub values: BTreeMap<u32, T>,
+    pub dirty: bool,
+    loaded: bool,
+}
+
+impl ProfileFile<SettingValue> {
+    pub fn load(&mut self, storage: &Storage, xuid: u64, title: u32) -> io::Result<()> {
+        if !self.loaded {
+            let mut saved = storage.settings(xuid, title)?;
+            // A setting written this session supersedes the saved one.
+            saved.append(&mut self.values);
+            self.values = saved;
+            self.loaded = true;
+        }
+        Ok(())
+    }
+
+    pub fn flush(
+        &mut self,
+        storage: &Storage,
+        xuid: u64,
+        title: u32,
+        log: &mut Vec<String>,
+    ) -> io::Result<()> {
+        if self.dirty {
+            self.load(storage, xuid, title)
+                .and_then(|()| storage.save_settings(xuid, title, &self.values))
+                .inspect_err(|error| {
+                    log.push(format!(
+                        "profile settings of {xuid:016X}/{title:08X} not stored: {error}"
+                    ))
+                })?;
+            self.dirty = false;
+        }
+        Ok(())
+    }
+}
+
+impl ProfileFile<u64> {
+    pub fn load(&mut self, storage: &Storage, xuid: u64, title: u32) -> io::Result<()> {
+        if !self.loaded {
+            // Re-earning an achievement must preserve its original FILETIME.
+            self.values.append(&mut storage.achievements(xuid, title)?);
+            self.loaded = true;
+        }
+        Ok(())
+    }
+
+    pub fn flush(
+        &mut self,
+        storage: &Storage,
+        xuid: u64,
+        title: u32,
+        log: &mut Vec<String>,
+    ) -> io::Result<()> {
+        if self.dirty {
+            self.load(storage, xuid, title)
+                .and_then(|()| storage.save_achievements(xuid, title, &self.values))
+                .inspect_err(|error| {
+                    log.push(format!(
+                        "achievements of {xuid:016X}/{title:08X} not stored: {error}"
+                    ))
+                })?;
+            self.dirty = false;
+        }
+        Ok(())
+    }
 }
 
 /// Shared snapshots let storage write a package without copying its files.
@@ -99,6 +173,20 @@ fn escape(name: &str) -> String {
             }
         })
         .collect()
+}
+
+// Reserve the staging suffix even for a title that names a real slot "save.partial".
+// An empty name must also be a component, never the content type directory itself.
+fn package_name(name: &str) -> String {
+    if name.is_empty() {
+        return "%empty".into();
+    }
+    let escaped = escape(name);
+    if escaped.to_ascii_lowercase().ends_with(PARTIAL_SUFFIX) {
+        let (base, suffix) = escaped.split_at(escaped.len() - PARTIAL_SUFFIX.len());
+        return format!("{base}%2E{}", &suffix[1..]);
+    }
+    escaped
 }
 
 /// `escape` undone; None for a component no escape made
@@ -147,7 +235,7 @@ impl Storage {
     ) -> PathBuf {
         self.titles_packages(owner, title)
             .join(format!("{content_type:08X}"))
-            .join(escape(file_name))
+            .join(package_name(file_name))
     }
 
     fn titles_packages(&self, owner: u64, title: u32) -> PathBuf {
@@ -230,12 +318,15 @@ impl Storage {
             .join(format!("{title:08X}.bin"))
     }
 
-    /// The settings `title` wrote for profile `xuid` (none when the file is missing or damaged)
-    pub fn settings(&self, xuid: u64, title: u32) -> BTreeMap<u32, SettingValue> {
-        std::fs::read(self.settings_path(xuid, title))
-            .ok()
-            .and_then(|bytes| parse_settings(&bytes))
-            .unwrap_or_default()
+    /// A missing file starts empty. Never replace an unreadable file with defaults.
+    pub fn settings(&self, xuid: u64, title: u32) -> io::Result<BTreeMap<u32, SettingValue>> {
+        match std::fs::read(self.settings_path(xuid, title)) {
+            Ok(bytes) => parse_settings(&bytes).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid profile settings")
+            }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(error) => Err(error),
+        }
     }
 
     pub fn save_settings(
@@ -261,13 +352,20 @@ impl Storage {
     }
 
     /// The achievements of `title` profile `xuid` earned: id → FILETIME
-    pub fn achievements(&self, xuid: u64, title: u32) -> BTreeMap<u32, u64> {
-        std::fs::read_to_string(self.achievements_path(xuid, title))
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|line| {
-                let (id, time) = line.split_once(' ')?;
-                Some((id.parse().ok()?, time.parse().ok()?))
+    pub fn achievements(&self, xuid: u64, title: u32) -> io::Result<BTreeMap<u32, u64>> {
+        let text = match std::fs::read_to_string(self.achievements_path(xuid, title)) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(error) => return Err(error),
+        };
+        text.lines()
+            .map(|line| {
+                let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid achievement");
+                let (id, time) = line.split_once(' ').ok_or_else(invalid)?;
+                Ok((
+                    id.parse().map_err(|_| invalid())?,
+                    time.parse().map_err(|_| invalid())?,
+                ))
             })
             .collect()
     }
@@ -306,8 +404,25 @@ impl Storage {
                 let directory_name = name_entry.file_name();
                 let Some(file_name) = directory_name
                     .to_str()
+                    .and_then(|name| {
+                        let Some(slot) = name.strip_suffix(publish::BACKUP_SUFFIX) else {
+                            return Some(name);
+                        };
+                        if matches!(slot, "" | "." | "..")
+                            || type_entry.path().join(slot).try_exists().ok()?
+                        {
+                            return None;
+                        }
+                        Some(slot)
+                    })
                     .filter(|name| !name.ends_with(PARTIAL_SUFFIX))
-                    .and_then(unescape)
+                    .and_then(|name| {
+                        if name == "%empty" {
+                            Some(String::new())
+                        } else {
+                            unescape(name)
+                        }
+                    })
                 else {
                     continue;
                 };
@@ -323,7 +438,9 @@ impl Storage {
     pub fn save_package(&self, owner: u64, title: u32, package: &StoredPackage) -> io::Result<()> {
         let directory =
             self.package_directory(owner, title, package.content_type, &package.file_name);
-        let partial = PathBuf::from(format!("{}{PARTIAL_SUFFIX}", directory.display()));
+        let mut staged = directory.as_os_str().to_owned();
+        staged.push(PARTIAL_SUFFIX);
+        let partial = PathBuf::from(staged);
         if partial.exists() {
             std::fs::remove_dir_all(&partial)?;
         }
@@ -345,10 +462,7 @@ impl Storage {
             }
             file.save(&host)?;
         }
-        if directory.exists() {
-            std::fs::remove_dir_all(&directory)?;
-        }
-        std::fs::rename(&partial, &directory)
+        publish::publish(&partial, &directory)
     }
 
     /// Removes `owner`'s stored package, if there is one
@@ -360,6 +474,7 @@ impl Storage {
         file_name: &str,
     ) -> io::Result<()> {
         let directory = self.package_directory(owner, title, content_type, file_name);
+        publish::remove_backup(&directory)?;
         match std::fs::remove_dir_all(directory) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
             _ => Ok(()),
@@ -442,10 +557,10 @@ mod tests {
     use frey_formats::storage::ReadAt;
 
     /// A fresh directory for one test (removed when it ends)
-    struct Scratch(PathBuf);
+    pub(super) struct Scratch(pub(super) PathBuf);
 
     impl Scratch {
-        fn new(name: &str) -> Self {
+        pub(super) fn new(name: &str) -> Self {
             let path = std::env::temp_dir()
                 .join(format!("frey-user-storage-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&path);
@@ -533,10 +648,15 @@ mod tests {
             .save_settings(0xE000_0000_0000_0001, 0x4D53_0842, &settings)
             .unwrap();
         assert_eq!(
-            storage.settings(0xE000_0000_0000_0001, 0x4D53_0842),
+            storage
+                .settings(0xE000_0000_0000_0001, 0x4D53_0842)
+                .unwrap(),
             settings
         );
-        assert!(storage.settings(0xE000_0000_0000_0001, 1).is_empty());
+        assert!(storage
+            .settings(0xE000_0000_0000_0001, 1)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -545,9 +665,9 @@ mod tests {
         let storage = Storage::at(scratch.0.clone());
         let earned = BTreeMap::from([(59, 134_000_000_000_000_000), (7, 1)]);
         storage.save_achievements(5, 1, &earned).unwrap();
-        assert_eq!(storage.achievements(5, 1), earned);
-        assert!(storage.achievements(5, 2).is_empty());
-        assert!(storage.achievements(6, 1).is_empty());
+        assert_eq!(storage.achievements(5, 1).unwrap(), earned);
+        assert!(storage.achievements(5, 2).unwrap().is_empty());
+        assert!(storage.achievements(6, 1).unwrap().is_empty());
     }
 
     #[test]
@@ -596,6 +716,71 @@ mod tests {
         edited.edit(3, |bytes| bytes[2] = 7).unwrap();
         assert_eq!(edited.read_vec(0, 3).unwrap(), [0, 0, 7]);
         assert_eq!(data.read_vec(0, 3).unwrap(), [0, 0, 0]);
+    }
+
+    #[test]
+    fn interrupted_replacement_keeps_one_visible_save() {
+        let scratch = Scratch::new("recovery");
+        let storage = Storage::at(scratch.0.clone());
+        let mut package = StoredPackage {
+            file_name: "slot".into(),
+            display_name: vec![1],
+            ..Default::default()
+        };
+        storage.save_package(5, 1, &package).unwrap();
+        let live = storage.package_directory(5, 1, 0, "slot");
+        let backup = live.with_file_name("slot%old");
+        std::fs::rename(&live, &backup).unwrap();
+        assert_eq!(storage.packages(5, 1)[0].file_name, "slot");
+        package.display_name = vec![2];
+        storage.save_package(5, 1, &package).unwrap();
+        assert!(!backup.exists());
+        std::fs::create_dir_all(backup.join(FILES_DIRECTORY)).unwrap();
+        std::fs::copy(live.join(DISPLAY_NAME_FILE), backup.join(DISPLAY_NAME_FILE)).unwrap();
+        let saves = storage.packages(5, 1);
+        assert_eq!(saves.len(), 1);
+        assert_eq!(saves[0].display_name, [2]);
+        storage.delete_package(5, 1, 0, "slot").unwrap();
+        assert!(!backup.exists());
+    }
+
+    #[test]
+    fn failed_exchange_preserves_the_last_save() {
+        let scratch = Scratch::new("exchange");
+        let storage = Storage::at(scratch.0.clone());
+        let package = StoredPackage {
+            file_name: "slot".into(),
+            display_name: vec![42],
+            ..Default::default()
+        };
+        storage.save_package(5, 1, &package).unwrap();
+        let live = storage.package_directory(5, 1, 0, "slot");
+        let staged = live.with_file_name("slot.partial");
+        assert!(publish::publish(&staged, &live).is_err());
+        assert_eq!(storage.packages(5, 1)[0].display_name, [42]);
+    }
+
+    #[test]
+    fn staging_cannot_replace_a_different_slot() {
+        let scratch = Scratch::new("reserved");
+        let storage = Storage::at(scratch.0.clone());
+        for name in ["slot.partial", "other.PARTIAL", "", "slot", "slot", "other"] {
+            let package = StoredPackage {
+                file_name: name.into(),
+                ..Default::default()
+            };
+            storage.save_package(5, 1, &package).unwrap();
+        }
+        let mut names: Vec<_> = storage
+            .packages(5, 1)
+            .into_iter()
+            .map(|p| p.file_name)
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["", "other", "other.PARTIAL", "slot", "slot.partial"]
+        );
     }
 
     #[test]

@@ -15,7 +15,7 @@ import java.util.concurrent.CancellationException
  * Walks the games directory chosen through SAF and lists what may be a game, without reading
  * file contents (that is the core's job, see [LibraryRepository]):
  * - a directory holding `default.xex` is an extracted game — its subdirectories are its content;
- * - an `.iso` file is a disc image;
+ * - an `.iso` file is a disc image and a `.zar` file is a ZArchive disc;
  * - any other file may be a CON/LIVE/PIRS package (Games on Demand header, XBLA, DLC); the core
  *   tells games and DLC from updates and saves. DLC goes with its game by title id, wherever it
  *   lies in the directory (but not inside an extracted game's folder, which is not walked).
@@ -36,9 +36,20 @@ class GameScanner(private val resolver: ContentResolver) {
     companion object {
         const val EXECUTABLE = "default.xex"
         private const val DISC_IMAGE_SUFFIX = ".iso"
+        private const val ZARCHIVE_SUFFIX = ".zar"
         private const val DATA_DIRECTORY_SUFFIX = ".data"
         private const val MAX_DEPTH = 12
         private const val MAX_ENTRIES = 20_000
+
+        /** SAF names the file here. The core receives only its descriptor and kind. */
+        internal fun classifyFile(name: String, folder: String): Pair<Int, String> {
+            val kind = when {
+                name.endsWith(DISC_IMAGE_SUFFIX, true) -> NativeCore.KIND_DISC_IMAGE
+                name.endsWith(ZARCHIVE_SUFFIX, true) -> NativeCore.KIND_ZARCHIVE
+                else -> return NativeCore.KIND_PACKAGE to folder
+            }
+            return kind to name.substringBeforeLast('.')
+        }
     }
 
     fun scan(tree: Uri, cancelled: () -> Boolean, progress: (String) -> Unit): List<Candidate> {
@@ -63,12 +74,10 @@ class GameScanner(private val resolver: ContentResolver) {
                     child.name.startsWith('.') -> Unit
                     child.directory && child.name.endsWith(DATA_DIRECTORY_SUFFIX, true) -> Unit
                     child.directory -> walk(child.id, child.name, depth + 1)
-                    child.name.endsWith(DISC_IMAGE_SUFFIX, true) -> candidates += Candidate(
-                        document(tree, child.id),
-                        NativeCore.KIND_DISC_IMAGE,
-                        child.name.dropLast(DISC_IMAGE_SUFFIX.length),
-                    )
-                    else -> candidates += Candidate(document(tree, child.id), NativeCore.KIND_PACKAGE, name)
+                    else -> {
+                        val (kind, fallback) = classifyFile(child.name, name)
+                        candidates += Candidate(document(tree, child.id), kind, fallback)
+                    }
                 }
             }
         }

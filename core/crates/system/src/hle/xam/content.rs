@@ -14,6 +14,17 @@ use super::overlapped::{complete_overlapped, ERROR_IO_PENDING};
 use crate::kernel::dlc::CONTENT_TYPE_MARKETPLACE;
 
 const ERROR_SUCCESS: u64 = 0;
+/// Win32 storage failures returned by XAM content calls.
+const ERROR_WRITE_FAULT: u64 = 29;
+const ERROR_DISK_FULL: u64 = 112;
+
+pub(super) fn save_error(error: std::io::Error) -> u64 {
+    match error.kind() {
+        std::io::ErrorKind::StorageFull => ERROR_DISK_FULL,
+        std::io::ErrorKind::PermissionDenied => ERROR_ACCESS_DENIED,
+        _ => ERROR_WRITE_FAULT,
+    }
+}
 const ERROR_NO_MORE_FILES: u64 = 0x12;
 /// sizeof(XCONTENT_DATA): device id, content type, display name WCHAR[128], file name CHAR[42]
 const CONTENT_DATA_SIZE: u32 = 0x134;
@@ -438,21 +449,17 @@ pub fn xam_content_close(call: &mut Call) -> Result<Outcome, Failure> {
     let name_address = call.argument_u32(0);
     let overlapped = call.argument_u32(1);
     let root = root_name(call, name_address)?;
-    let result = if call.kernel.files.content.unmount(&root) {
-        ERROR_SUCCESS
-    } else {
-        ERROR_FILE_NOT_FOUND
+    let result = match call.kernel.files.content.unmount(&root) {
+        Ok(true) => ERROR_SUCCESS,
+        Ok(false) => ERROR_FILE_NOT_FOUND,
+        Err(error) => save_error(error),
     };
     call.kernel
         .files
         .log
         .push(format!("content close {root:?} -> {result:#x}"));
     log_content_problems(call);
-    if overlapped != 0 {
-        complete_overlapped(call, overlapped, result as u32, 0)?;
-        return Ok(Outcome::Return(ERROR_IO_PENDING));
-    }
-    Ok(Outcome::Return(result))
+    finish_content_call(call, overlapped, result)
 }
 
 /// XamContentOpenFile(user, root, path, flags, ...): mounts the package (STFS) in the file at
@@ -520,13 +527,14 @@ fn read_text(call: &mut Call, at: u32) -> Result<String, Failure> {
 pub fn xam_content_flush(call: &mut Call) -> Result<Outcome, Failure> {
     let root = root_name(call, call.argument_u32(0))?;
     let overlapped = call.argument_u32(1);
-    call.kernel.files.content.flush(&root);
+    let result = call
+        .kernel
+        .files
+        .content
+        .flush(&root)
+        .map_or_else(save_error, |_| ERROR_SUCCESS);
     log_content_problems(call);
-    if overlapped != 0 {
-        complete_overlapped(call, overlapped, ERROR_SUCCESS as u32, 0)?;
-        return Ok(Outcome::Return(ERROR_IO_PENDING));
-    }
-    Ok(Outcome::Return(ERROR_SUCCESS))
+    finish_content_call(call, overlapped, result)
 }
 
 /// Win32 ERROR_NOT_LOGGED_ON
@@ -558,15 +566,19 @@ pub fn xam_content_get_creator(call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(ERROR_SUCCESS))
 }
 
+pub(crate) fn device_state(device: u32) -> u64 {
+    if device == HARD_DRIVE_DEVICE {
+        ERROR_SUCCESS
+    } else {
+        ERROR_DEVICE_NOT_CONNECTED
+    }
+}
+
 /// XamContentGetDeviceState(device id, XOVERLAPPED*) → ERROR_SUCCESS when it is present
 pub fn xam_content_get_device_state(call: &mut Call) -> Result<Outcome, Failure> {
     let device = call.argument_u32(0);
     let overlapped = call.argument_u32(1);
-    let result = if device == HARD_DRIVE_DEVICE {
-        ERROR_SUCCESS
-    } else {
-        ERROR_DEVICE_NOT_CONNECTED
-    };
+    let result = device_state(device);
     if overlapped != 0 {
         complete_overlapped(call, overlapped, result as u32, 0)?;
         return Ok(Outcome::Return(ERROR_IO_PENDING));
@@ -625,8 +637,8 @@ pub fn xam_get_private_enum_structure_from_handle(call: &mut Call) -> Result<Out
     Ok(Outcome::Return(ERROR_SUCCESS))
 }
 
-/// XamContentDelete(user, XCONTENT_DATA*, XOVERLAPPED*) → ERROR_SUCCESS, or
-/// ERROR_FILE_NOT_FOUND when no such package exists
+/// XamContentDelete(user, XCONTENT_DATA*, XOVERLAPPED*) reports storage
+/// failures and returns ERROR_FILE_NOT_FOUND when the package is absent.
 pub fn xam_content_delete(call: &mut Call) -> Result<Outcome, Failure> {
     let owner = owner(call, call.argument_u32(0));
     let (data, overlapped) = (call.argument_u32(1), call.argument_u32(2));
@@ -651,25 +663,21 @@ fn content_delete(
         .memory
         .read_c_string(data + CONTENT_DATA_FILE_NAME, CONTENT_FILE_NAME_LENGTH)?;
     let file_name = String::from_utf8_lossy(&file_name).into_owned();
-    let result = if call
+    let result = match call
         .kernel
         .files
         .content
         .delete(owner, content_type, &file_name)
     {
-        ERROR_SUCCESS
-    } else {
-        ERROR_FILE_NOT_FOUND
+        Ok(true) => ERROR_SUCCESS,
+        Ok(false) => ERROR_FILE_NOT_FOUND,
+        Err(error) => save_error(error),
     };
     call.kernel.files.log.push(format!(
         "content delete owner {owner:016X} type {content_type:08X} {file_name:?} -> {result:#x}"
     ));
     log_content_problems(call);
-    if overlapped != 0 {
-        complete_overlapped(call, overlapped, result as u32, 0)?;
-        return Ok(Outcome::Return(ERROR_IO_PENDING));
-    }
-    Ok(Outcome::Return(result))
+    finish_content_call(call, overlapped, result)
 }
 
 /// Win32 ERROR_INSUFFICIENT_BUFFER

@@ -96,7 +96,9 @@ impl VulkanRenderer {
         Ok(set)
     }
     /// Creates a shared descriptor pool for Set 1 texture sets.
-    pub(super) fn make_texture_set_pool(device: &ash::Device) -> Result<vk::DescriptorPool, String> {
+    pub(super) fn make_texture_set_pool(
+        device: &ash::Device,
+    ) -> Result<vk::DescriptorPool, String> {
         let sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
             .descriptor_count(TEXTURE_SET_POOL_SIZE as u32 * TEXTURE_SLOTS)];
@@ -112,10 +114,7 @@ impl VulkanRenderer {
         .map_err(|e| e.to_string())
     }
     /// A texture set (set 1) from the shared persistent pool: `views` with their samplers.
-    pub(super) fn make_set(
-        &mut self,
-        views: &TextureViews,
-    ) -> Result<vk::DescriptorSet, String> {
+    pub(super) fn make_set(&mut self, views: &TextureViews) -> Result<vk::DescriptorSet, String> {
         if self.texture_sets.len() >= TEXTURE_SET_POOL_SIZE
             || self.texture_sets_generation != self.view_generation
         {

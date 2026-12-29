@@ -11,13 +11,8 @@ fn each_tiled_pass_resolves_only_its_own_rectangle() {
         let window = (window_y as u32 & 0x7FFF) << 16;
         let scissor = [(active[1] as u32) << 16, 1280 | (active[3] as u32) << 16];
         for (index, &rectangle) in bands.iter().enumerate() {
-            let (area, crop) = clipped_resolve_rect(
-                rectangle,
-                scissor,
-                window,
-                VTX_WINDOW_OFFSET_ENABLE,
-                1280,
-            );
+            let (area, crop) =
+                clipped_resolve_rect(rectangle, scissor, window, VTX_WINDOW_OFFSET_ENABLE, 1280);
             if index == pass {
                 assert_eq!(area.offset, vk::Offset2D { x: 0, y: 0 });
                 assert_eq!(

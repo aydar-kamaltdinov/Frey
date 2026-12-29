@@ -7,15 +7,27 @@
 
 use super::*;
 
+const VERTEX_PAGE_BYTES: u32 = 4096;
+const VERTEX_PAGE_WORDS: u32 = VERTEX_PAGE_BYTES / 4;
+
+/// A write beside a pinned vertex range keeps faulting until the GPU retires
+/// the whole page. Repeated faults can permanently slow an unrelated JIT store.
+/// Snapshot buffers sharing either edge page instead of extending the pin.
+fn whole_vertex_pages(address: u32, words: u32) -> bool {
+    words != 0
+        && address.is_multiple_of(VERTEX_PAGE_BYTES)
+        && words.is_multiple_of(VERTEX_PAGE_WORDS)
+}
+
 /// How many words of a vertex buffer this draw copies. Up to 1024 words grow by powers of
 /// two, so a later draw in the same page reuses the copy. A longer read rounds up to a
 /// 4 KiB page. `grow_from` is a clean copy this draw reads past: it doubles, so ascending
 /// submeshes reach the buffer geometrically instead of recopying the prefix each page.
 fn vertex_copy_words(count: u32, total: u32, grow_from: Option<u32>) -> u32 {
-    let base = if count <= 1024 {
+    let base = if count <= VERTEX_PAGE_WORDS {
         count.next_power_of_two()
     } else {
-        count.div_ceil(1024) * 1024
+        count.next_multiple_of(VERTEX_PAGE_WORDS)
     }
     .min(total);
     match grow_from {
@@ -86,7 +98,6 @@ impl VulkanRenderer {
                 present,
             })
         };
-        self.vertex_page_volatility.expire(self.frames);
         let Some(entry) = self.vertex_cache.entry_mut(key) else {
             return miss(NoEntry, None);
         };
@@ -150,7 +161,17 @@ impl VulkanRenderer {
             (Short, Some(old)) => Some(old.words),
             _ => None,
         };
-        let words = vertex_copy_words(miss.count, miss.total, grow_from);
+        let mut words = vertex_copy_words(miss.count, miss.total, grow_from);
+        // Rounding up a copy must not read a still GPU-owned tail. Only
+        // the words needed by this draw have been made readable.
+        if words > miss.count
+            && bus.has_gpu_read(
+                address.wrapping_add(miss.count * 4),
+                (words - miss.count) * 4,
+            )
+        {
+            words = miss.count;
+        }
         let bytes = words * 4;
         let pages = &mut self.vertex_page_volatility;
         if pages.is_volatile(address, bytes, self.frames) {
@@ -171,7 +192,7 @@ impl VulkanRenderer {
             return CopyPlan::Upload(NoVersion);
         };
         if pages.observe_before_watch(address, bytes, self.frames, |page| {
-            bus.range_version(page << 12, 4096)
+            bus.range_version(page * VERTEX_PAGE_BYTES, VERTEX_PAGE_BYTES)
         }) {
             return CopyPlan::Upload(Volatile);
         }
@@ -316,16 +337,18 @@ impl VulkanRenderer {
             return None;
         };
         self.vertex_requests[VertexRequest::Cached as usize] += 1;
-        // The plan sampled the version before the watch. Read the bytes only after it.
         let began = crate::frame_costs::now_nanos();
-        bus.watch_as(frey_gpu::bus::Watched::Vertices, address, words * 4);
+        let version = bus
+            .watch_versioned(frey_gpu::bus::Watched::Vertices, address, words * 4)
+            .unwrap_or(version);
         WATCH_NANOS[1].fetch_add(
             crate::frame_costs::now_nanos().saturating_sub(began),
             std::sync::atomic::Ordering::Relaxed,
         );
-        if self
-            .shared_vertices(bus, address, endian, words, offset)
-            .is_none()
+        if !whole_vertex_pages(address, words)
+            || self
+                .shared_vertices(bus, address, endian, words, offset)
+                .is_none()
         {
             // SAFETY: the place lies inside the mapped cache buffer; no submission reads it
             // (new places only)
@@ -428,7 +451,19 @@ impl VulkanRenderer {
 
 #[cfg(test)]
 mod tests {
-    use super::vertex_copy_words;
+    use super::{vertex_copy_words, whole_vertex_pages, VERTEX_PAGE_BYTES, VERTEX_PAGE_WORDS};
+
+    #[test]
+    fn direct_vertex_reads_keep_neighbouring_stores_off_the_pinned_pages() {
+        let start = 3 * VERTEX_PAGE_BYTES;
+        assert!(whole_vertex_pages(start, VERTEX_PAGE_WORDS));
+        assert!(whole_vertex_pages(start, 3 * VERTEX_PAGE_WORDS));
+        assert!(!whole_vertex_pages(start, 0));
+        assert!(!whole_vertex_pages(start, VERTEX_PAGE_WORDS - 1));
+        assert!(!whole_vertex_pages(start, VERTEX_PAGE_WORDS + 1));
+        assert!(!whole_vertex_pages(start + 4, VERTEX_PAGE_WORDS));
+        assert!(!whole_vertex_pages(start + 4, VERTEX_PAGE_WORDS - 1));
+    }
 
     #[test]
     fn a_short_read_rounds_up_to_the_next_power_of_two() {

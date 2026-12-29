@@ -10,7 +10,7 @@ use super::super::{Call, Failure, Outcome};
 
 /// XOVERLAPPED: InternalLow (result) 0, InternalHigh 4, InternalContext 8, hEvent 12, ...,
 /// dwExtendedError 24
-const OVERLAPPED_RESULT: u32 = 0;
+pub(crate) const OVERLAPPED_RESULT: u32 = 0;
 const OVERLAPPED_LENGTH: u32 = 4;
 const OVERLAPPED_EVENT: u32 = 12;
 const OVERLAPPED_EXTENDED_ERROR: u32 = 24;
@@ -64,7 +64,7 @@ pub fn complete_overlapped(
 }
 
 /// ERROR_IO_INCOMPLETE: still pending
-const ERROR_IO_INCOMPLETE: u32 = 996;
+pub(crate) const ERROR_IO_INCOMPLETE: u32 = 996;
 
 /// XamGetOverlappedResult(XOVERLAPPED*, DWORD* result, BOOL wait) → its status (InternalLow),
 /// the result (InternalHigh) written. Every overlapped call here completes at once, so a

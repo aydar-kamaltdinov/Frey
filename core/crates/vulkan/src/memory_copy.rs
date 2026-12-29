@@ -299,6 +299,7 @@ impl Mover {
             register,
             registers: [[ZERO; 4]; REGISTERS],
             binding: None,
+            own_index: false,
             address: None,
             pieces: Vec::new(),
             position: None,
@@ -327,6 +328,8 @@ struct Run<'a> {
     register: &'a dyn Fn(u32) -> u32,
     registers: [[Value; 4]; REGISTERS],
     binding: Option<(u32, u32)>,
+    /// Whether the full fetch used the unmodified incoming vertex index.
+    own_index: bool,
     /// eA: the base's bits, the element index's line, the format word
     address: Option<(u32, (f64, f64), u32)>,
     pieces: Vec<Piece>,
@@ -340,15 +343,17 @@ impl Run<'_> {
     }
 
     fn fetch(&mut self, fetch: Fetch) {
-        let (constant, stride) = vertex_binding(fetch, &mut self.binding);
-        let index = self.registers[fetch.source_register() as usize]
-            [fetch.vertex_source_swizzle() as usize];
-        let own_index = index
-            == Value::Line {
-                slope: 1.0,
-                offset: 0.0,
-            };
-        let plain = own_index
+        let (constant, stride, reuse_index) = vertex_binding(fetch, &mut self.binding);
+        if !reuse_index {
+            let index = self.registers[fetch.source_register() as usize]
+                [fetch.vertex_source_swizzle() as usize];
+            self.own_index = index
+                == Value::Line {
+                    slope: 1.0,
+                    offset: 0.0,
+                };
+        }
+        let plain = self.own_index
             && fetch.vertex_format() == FORMAT_16_16_16_16
             && fetch.vertex_integer()
             && !fetch.vertex_signed()

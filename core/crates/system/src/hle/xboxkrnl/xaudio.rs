@@ -22,7 +22,7 @@
 use frey_cpu::memory::Memory;
 
 use super::super::{status, Call, Failure, Outcome};
-use crate::kernel::scheduler::{Wait, WaitKind};
+use crate::kernel::scheduler::Wait;
 use crate::loader::SC;
 use crate::system::create_thread;
 
@@ -129,11 +129,7 @@ pub fn wait_for_frame(call: &mut Call) -> Result<Outcome, Failure> {
     }
     call.kernel.audio.frame_deadlines.insert(client, deadline);
     call.kernel.audio.frames_called += 1;
-    Ok(Outcome::Wait(Wait {
-        objects: Vec::new(),
-        kind: WaitKind::Delay,
-        deadline: Some(deadline),
-    }))
+    Ok(Outcome::Wait(Wait::delay(deadline)))
 }
 
 /// Internal call after the frame wait: a client the title unregistered while its thread waited
@@ -166,10 +162,12 @@ pub fn x_audio_register_render_driver_client(call: &mut Call) -> Result<Outcome,
     call.memory.write_u32(client + 4, context)?;
     if call.kernel.audio.render_stub == 0 {
         let stub = super::sync::guest_stub(call, &STUB, "audio render")?;
-        call.kernel.internal_calls.insert(stub, wait_for_frame);
         call.kernel
             .internal_calls
-            .insert(stub + STUB_CHECK_OFFSET, end_if_unregistered);
+            .insert_local(stub, wait_for_frame);
+        call.kernel
+            .internal_calls
+            .insert_local(stub + STUB_CHECK_OFFSET, end_if_unregistered);
         call.kernel.audio.render_stub = stub;
     }
     let stub = call.kernel.audio.render_stub;
@@ -432,8 +430,8 @@ fn dump_xma_contexts(call: &mut Call) -> Result<(), Failure> {
         return Ok(());
     }
     let kicked = std::mem::take(&mut call.memory.xma().kicked);
-    let array = call.memory.xma().array;
-    for number in kicked {
+    let array = call.memory.xma_array_base();
+    for number in kicked.iter() {
         let base = crate::memory::map::PHYSICAL_64K_BASE
             | (array + number * crate::memory::xma::CONTEXT_BYTES);
         let mut words = [0u32; 16];

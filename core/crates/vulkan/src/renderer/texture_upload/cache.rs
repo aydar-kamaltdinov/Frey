@@ -40,6 +40,7 @@ impl VulkanRenderer {
                     address,
                     self.frames,
                     self.submissions,
+                    &self.texture_flushes,
                     &mut self.source_scratch,
                 ) {
                     let view = SampledView::of(&texture.image);
@@ -71,13 +72,13 @@ impl Texture {
         address: u32,
         frame: u64,
         submission: u64,
+        flushes: &TextureFlushes,
         scratch: &mut Vec<u8>,
     ) -> bool {
         let base_dirty = if let Some(base) = &mut self.sparse_base {
-            base.is_dirty(bus, submission, scratch)
+            base.is_dirty(bus, flushes, scratch)
         } else if self.volatility.is_polled(frame) {
-            self.volatility
-                .is_dirty(bus, address, self.bytes, submission)
+            self.polled_dirty(bus, address, submission)
         } else {
             let changed = range_dirty(bus, address, self.bytes, self.version);
             if changed
@@ -97,13 +98,40 @@ impl Texture {
             || self
                 .sparse_mips
                 .as_mut()
-                .is_some_and(|tail| tail.is_dirty(bus, submission, scratch))
+                .is_some_and(|tail| tail.is_dirty(bus, flushes, scratch))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::TextureVolatility;
+    use super::{PolledHash, TextureVolatility};
+
+    #[test]
+    fn submission_and_hash_zero_only_match_after_a_successful_copy() {
+        let mut history = TextureVolatility::default();
+        let first = PolledHash {
+            submission: 0,
+            hash: 0,
+            version: None,
+        };
+        assert!(!history.checked_in(0));
+        assert!(history.needs_copy(first));
+        assert!(!history.checked_in(0));
+        history.copied(false);
+        assert!(history.checked_in(0));
+        let next = PolledHash {
+            submission: 1,
+            hash: 0,
+            version: None,
+        };
+        assert!(!history.checked_in(1));
+        assert!(!history.needs_copy(next));
+        assert!(history.checked_in(1));
+        // The next upload was versioned. Its image has no committed hash.
+        history.copied(false);
+        assert!(!history.checked_in(1));
+        assert!(history.needs_copy(next));
+    }
 
     #[test]
     fn protected_uploads_keep_watches_until_ordinary_rewrites_resume() {

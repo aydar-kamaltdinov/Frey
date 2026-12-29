@@ -54,7 +54,7 @@ Beyond Good & Evil HD, Gears of War, Fable II and Forza Horizon 2.
 
 What is there:
 
-- **Games**: extracted folders, disc images (GDFX), Games on Demand (SVOD) and STFS packages
+- **Games**: extracted folders, disc images (GDFX), ZArchive files (`.zar` with `default.xex` at the root), Games on Demand (SVOD) and STFS packages
   (XBLA) are read directly; the library shows titles and covers.
 - **CPU**: the Xenon instruction set (PowerPC 64, VMX, VMX128) translated to AArch64, with an
   interpreter behind it.
@@ -141,7 +141,7 @@ Most Wanted, Beyond Good & Evil HD, Gears of War, Fable II и Forza Horizon 2.
 
 Что уже есть:
 
-- **Игры**: распакованные папки, образы дисков (GDFX), Games on Demand (SVOD) и пакеты STFS
+- **Игры**: распакованные папки, образы дисков (GDFX), архивы ZArchive (`.zar` с `default.xex` в корне), Games on Demand (SVOD) и пакеты STFS
   (XBLA) читаются напрямую; библиотека показывает названия и обложки.
 - **Процессор**: набор инструкций Xenon (PowerPC 64, VMX, VMX128) переводится в AArch64, с
   интерпретатором в запасе.

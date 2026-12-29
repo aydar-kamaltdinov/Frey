@@ -105,7 +105,8 @@ impl FieldRanges {
         endian: u32,
         stride: u32,
     ) {
-        bus.watch_as(Watched::Vertices, start, bytes);
+        // Existing fields in this group are stamped with the earlier version.
+        bus.watch_versioned(Watched::Vertices, start, bytes);
         let memory = match bus.read_physical_bytes(start, bytes as usize) {
             Some(memory) => memory,
             None => {

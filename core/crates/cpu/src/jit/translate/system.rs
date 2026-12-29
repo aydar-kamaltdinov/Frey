@@ -28,18 +28,12 @@ impl Emitter<'_> {
         let register = spr(word);
         let gpr = rt(word);
         match (decoded.mnemonic, register) {
-            ("mfspr", SPR_LR | SPR_CTR) => {
-                if register == SPR_LR {
-                    self.emit(arm64::ldr_x(A, STATE, lr()));
-                } else {
-                    self.load_ctr(A);
-                }
+            ("mfspr", SPR_LR) => self.store_gpr(LR, gpr),
+            ("mfspr", SPR_CTR) => {
+                self.load_ctr(A);
                 self.store_gpr(A, gpr);
             }
-            ("mtspr", SPR_LR) => {
-                self.load_gpr(A, gpr);
-                self.emit(arm64::str_x(A, STATE, lr()));
-            }
+            ("mtspr", SPR_LR) => self.load_gpr(LR, gpr),
             ("mtspr", SPR_CTR) => {
                 let value = self.src(gpr, A);
                 self.store_ctr(value);

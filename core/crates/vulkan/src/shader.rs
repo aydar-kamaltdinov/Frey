@@ -35,13 +35,16 @@ use frey_gpu::shader::disasm::Stage;
 use frey_gpu::shader::questions;
 use frey_gpu::shader::ucode::*;
 
+use crate::constant_blocks::VECTOR_WORDS;
 use crate::sampler_cache::{self, SamplerOverride, TextureBinding};
 use crate::shader_analysis::FETCH_GET_WEIGHTS;
 pub use crate::shader_analysis::{
-    control_constants_used, texture_constants_used, ControlConstants, TEXTURE_CONSTANTS,
+    control_constants_used, texture_constants_used, ControlConstants, DepthOutput,
+    TEXTURE_CONSTANTS,
 };
-use crate::constant_blocks::VECTOR_WORDS;
-use crate::shader_analysis::{RuntimeFlags, RuntimeLoops, LOOP_COUNTS_PER_WORD, STAGE_BOOLS, STAGE_LOOPS};
+use crate::shader_analysis::{
+    RuntimeFlags, RuntimeLoops, LOOP_COUNTS_PER_WORD, STAGE_BOOLS, STAGE_LOOPS,
+};
 use crate::spirv::{glsl, op, value, Id, Instructions, Module};
 use interface::StageInterface;
 use optimize::{BlockValues, Function};
@@ -197,7 +200,8 @@ const EXPORT_POINT_SIZE: u32 = 63;
 /// Pixel shader export of the fragment's depth (its X; the vertex shader's 62 and 63 are
 /// position and point size). Gears of War writes it in ~250k draws a minute.
 const EXPORT_DEPTH: u32 = 61;
-/// Mini vertex fetches reuse the previous fetch's constant and stride (gpu-005 `is_mini`)
+/// Mini fetch flag (gpu-005 `is_mini`). The inherited index is visible in Halo 4
+/// when a mini fetch overwrites the index register in the middle of a matrix.
 pub(crate) const VERTEX_FETCH_MINI_BIT: u32 = 32 + 30;
 
 /// a2xx_sq_surfaceformat values the vertex fetch converts
@@ -818,6 +822,8 @@ struct Builder {
     /// defined in `finish`
     register_limit: Id,
     previous: Id,
+    /// Index read by the last full VFETCH, before any destination writes.
+    vertex_fetch_index: Id,
     /// The LOD TEX_SET_TEX_LOD set, read by fetches with USE_REG_LOD (float, function scope)
     texture_lod: Id,
     /// The gradients TEX_SET_GRADIENTS_H and _V set (horizontal, vertical; xyz of a vec4,
@@ -873,6 +879,7 @@ struct Builder {
     show_snapshot_taken: bool,
     /// Its export 61 is the pixel's depth (`ControlConstants::depth_export`)
     depth_export: bool,
+    depth_output: DepthOutput,
     skip_fixed_alpha_test: bool,
     /// It writes export 61 while that is not the depth: the write goes to the point size's
     /// register, declared for it, and nowhere else
@@ -979,6 +986,7 @@ impl Builder {
         let register_limit = m.id();
         let entry_label = m.id();
         let previous = m.id();
+        let vertex_fetch_index = m.id();
         let texture_lod = m.id();
         let gradients = [m.id(), m.id()];
         let predicate = m.id();
@@ -1003,6 +1011,7 @@ impl Builder {
             registers_reached: 0,
             register_limit,
             previous,
+            vertex_fetch_index,
             texture_lod,
             gradients,
             address,
@@ -1027,6 +1036,7 @@ impl Builder {
             show_snapshot,
             show_snapshot_taken: false,
             depth_export: control.depth_export,
+            depth_output: control.depth_output,
             skip_fixed_alpha_test: control.skip_fixed_alpha_test,
             depth_export_dropped: false,
             uniforms,
@@ -1489,6 +1499,7 @@ impl Builder {
         let mut local = |ty, id| m.code(op::VARIABLE, &[ty, id, value::STORAGE_FUNCTION]);
         if has_loops {
             local(float_ptr, self.previous);
+            local(float_ptr, self.vertex_fetch_index);
             local(float_ptr, self.texture_lod);
             for gradient in self.gradients {
                 local(vec4_ptr, gradient);
@@ -1522,8 +1533,12 @@ impl Builder {
         let vec4_ptr = self.m.pointer(value::STORAGE_FUNCTION, self.vec4);
         let float_ptr = self.m.pointer(value::STORAGE_FUNCTION, self.float);
         let bool_ptr = self.m.pointer(value::STORAGE_FUNCTION, self.boolean);
-        self.declare_entry_point();
+        if self.stage == Stage::Pixel && self.param_gen != 0 {
+            self.declare_param_gen_inputs();
+        }
         let function = self.function_sections();
+        // The epilogue may add FragCoord and FragDepth to the interface.
+        self.declare_entry_point();
         // With an entry point of its own around it, the guest shader is a plain function.
         let guest = if self.completes_rectangles() {
             let guest = self.m.id();
@@ -1963,7 +1978,10 @@ pub(crate) mod tests {
         let vector = b.initial_register(0);
         let one = b.fconst(1.0);
         b.prologue(zero, one);
-        assert!(b.body.iter().any(|(op, args)| op == op::CONVERT_S_TO_F && args[1] == index));
+        assert!(b
+            .body
+            .iter()
+            .any(|(op, args)| op == op::CONVERT_S_TO_F && args[1] == index));
         assert!(b.body.iter().any(|(op, args)| {
             op == op::COMPOSITE_CONSTRUCT && args == [b.vec4, vector, index, zero, zero, zero]
         }));
@@ -2039,7 +2057,7 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let mut b = Builder::new(Stage::Pixel, 0b111, &control);
-        b.declare_entry_point();
+        b.declare_param_gen_inputs();
         b.initial_register(0); // Replaced by the generated position.
         b.initial_register(1);
         let zero = b.m.float_constant(0.0);
@@ -2425,6 +2443,37 @@ pub(crate) mod tests {
             translate(&words, Stage::Vertex, 0, 0, 0, &ControlConstants::default()).unwrap();
         assert_eq!(translated.interpolants, 1);
         validate(&translated.spirv);
+    }
+
+    #[test]
+    fn float24_pixel_depth_declares_both_raster_input_and_depth_output() {
+        for depth_output in [
+            DepthOutput::Native,
+            DepthOutput::Float24,
+            DepthOutput::Float24Less,
+        ] {
+            let enabled = depth_output != DepthOutput::Native;
+            let control = ControlConstants {
+                depth_output,
+                ..ControlConstants::default()
+            };
+            let ps = translate(&NULL_PIXEL_SHADER, Stage::Pixel, 0, 0, 0, &control).unwrap();
+            validate(&ps.spirv);
+            const EXECUTION_MODE: u32 = 3 << 16 | 16;
+            let has_mode = |mode| {
+                ps.spirv
+                    .windows(3)
+                    .any(|w| w[0] == EXECUTION_MODE && w[2] == mode)
+            };
+            assert_eq!(has_mode(value::EXECUTION_MODE_DEPTH_REPLACING), enabled);
+            assert_eq!(
+                has_mode(value::EXECUTION_MODE_DEPTH_LESS),
+                depth_output == DepthOutput::Float24Less
+            );
+            for builtin in [value::BUILT_IN_FRAG_COORD, value::BUILT_IN_FRAG_DEPTH] {
+                assert_eq!(declares_built_in(&ps.spirv, builtin), enabled);
+            }
+        }
     }
 
     #[test]
@@ -2825,7 +2874,16 @@ pub(crate) mod tests {
         let mut control = ControlConstants::default();
         control.loops[0] = 2;
         let plan = |end, emitted, skip| {
-            loops::LoopPlan::new(&clauses, &[], 0..end, &control, skip, emitted, false, RuntimeLoops::default())
+            loops::LoopPlan::new(
+                &clauses,
+                &[],
+                0..end,
+                &control,
+                skip,
+                emitted,
+                false,
+                RuntimeLoops::default(),
+            )
         };
         // Two copies of (two inner instructions + one outer instruction).
         let remaining = MAX_EMITTED_INSTRUCTIONS - 6;
@@ -2846,8 +2904,17 @@ pub(crate) mod tests {
         let mut control = ControlConstants::default();
         control.loops[0] = 150;
         let plan = |clauses: &[Cf]| {
-            loops::LoopPlan::new(clauses, &[], 0..3, &control, None, 0, false, RuntimeLoops::default())
-                .map(|plan| (plan.structured, plan.count, plan.instructions))
+            loops::LoopPlan::new(
+                clauses,
+                &[],
+                0..3,
+                &control,
+                None,
+                0,
+                false,
+                RuntimeLoops::default(),
+            )
+            .map(|plan| (plan.structured, plan.count, plan.instructions))
         };
         assert_eq!(plan(&clauses), Ok((true, 150, 1)));
         // The program's end inside the body: no SPIR-V loop, and 150 copies are too many
@@ -2862,7 +2929,16 @@ pub(crate) mod tests {
         clauses.extend([Cf(cf_loop(8, 0, 0)); 12]);
         let mut control = ControlConstants::default();
         control.loops[0] = MAX_UNROLLED_ITERATIONS;
-        let plan = loops::LoopPlan::new(&clauses, &[], 0..clauses.len(), &control, None, 0, false, RuntimeLoops::default());
+        let plan = loops::LoopPlan::new(
+            &clauses,
+            &[],
+            0..clauses.len(),
+            &control,
+            None,
+            0,
+            false,
+            RuntimeLoops::default(),
+        );
         assert!(matches!(plan, Err(e) if e.contains("unrolled loops past")));
     }
 

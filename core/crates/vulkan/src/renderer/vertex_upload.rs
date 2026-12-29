@@ -9,10 +9,23 @@ use super::*;
 /// (UFC Undisputed 3) takes 24 MiB.
 const MEMEXPORT_BYTES_MAX: u64 = UPLOAD_BYTES / 2;
 
-/// Vertices an index list reaches, counted from vertex 0.
-fn vertex_count(indices: &[u32]) -> u64 {
-    let highest = indices.iter().copied().max();
-    highest.map_or(0, |highest| u64::from(highest) + 1)
+/// First vertex and number of slots covering the draw's final Vulkan indices.
+/// Keep holes and repeated indices in place but omit the unused prefix.
+fn export_span(indices: &[u32]) -> (u32, u64) {
+    let Some((&first, rest)) = indices.split_first() else {
+        return (0, 0);
+    };
+    let (low, high) = rest.iter().fold((first, first), |(low, high), &index| {
+        (low.min(index), high.max(index))
+    });
+    (low, u64::from(high - low) + 1)
+}
+
+/// The shader adds the absolute invocation index in u32 words. Bias the base
+/// by the same amount so the first invocation writes at the reserved offset.
+fn export_base(offset: u64, first: u32, records: u32) -> u32 {
+    let skipped = first.wrapping_mul(records * shader::MEMEXPORT_RECORD_WORDS);
+    ((offset / 4) as u32).wrapping_sub(skipped)
 }
 
 /// The immutable part of preparing vertex fetches. Both screen bands of a
@@ -61,6 +74,55 @@ impl VertexPlan {
             }
         }
         reach
+    }
+
+    /// Dependencies are the words the shader consumes. A cache fill can copy
+    /// more, but publishing an export invalidates that copy before later use.
+    pub(super) fn reads(
+        &self,
+        registers: &frey_gpu::registers::Registers,
+        draw: &Draw,
+        mut touches: impl FnMut(u32, u32) -> bool,
+    ) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        // Only ordinary auto indices are known before reading the index buffer.
+        // Their conversion to R0.x must be exact, including the last vertex.
+        let first = registers.get(reg::VGT_INDX_OFFSET);
+        let last = first.saturating_add(draw.count().saturating_sub(1));
+        let reach = if draw.source_select() == SOURCE_AUTO
+            && draw.count() != 0
+            && last <= 1 << f32::MANTISSA_DIGITS
+            && !primitive::is_patch(draw.primitive())
+            && draw.primitive() != primitive::RECTANGLE_LIST
+        {
+            self.direct_reach(Some((first, last)), false)
+        } else {
+            Reach::default()
+        };
+        for (slot, &constant) in self.slots[..self.count].iter().enumerate() {
+            let binding = VertexBinding::read(registers, constant);
+            let (mut address, mut words) = (binding.address(), binding.words());
+            let (start, end) = reach[slot];
+            // Mixed strides, computed indices, short bindings and aliased or
+            // wrapped addresses keep the full binding. Endian swaps stay in-word.
+            if self.bounds[slot].0 != 0
+                && start < end
+                && end <= words
+                && address.saturating_add(end * 4) <= frey_gpu::bus::PHYSICAL_MASK + 1
+            {
+                address += start * 4;
+                words = end - start;
+            }
+            if touches(address, words * 4) {
+                if env_once!("FREY_LOG_EXPORT_READERS").is_some() {
+                    eprintln!("  vertex fetch {constant} {address:08X} {words} words");
+                }
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -583,9 +645,9 @@ impl VulkanRenderer {
         }
 
         if vertex_records != 0 {
-            let (offset, bytes) =
-                self.reserve_export_records(vertex_count(indices), vertex_records)?;
-            slots[shader::MEMEXPORT_SLOT] = (offset / 4) as u32;
+            let (first, count) = export_span(indices);
+            let (offset, bytes) = self.reserve_export_records(count, vertex_records)?;
+            slots[shader::MEMEXPORT_SLOT] = export_base(offset, first, vertex_records);
             // The records lie in the upload buffer
             *slots_in_cache &= !(1 << shader::MEMEXPORT_SLOT);
             return Ok(Some((offset, bytes)));
@@ -602,8 +664,7 @@ impl VulkanRenderer {
         let first_pixel = (scissor.offset.y as u32)
             .wrapping_mul(row)
             .wrapping_add(scissor.offset.x as u32);
-        let skipped = first_pixel.wrapping_mul(pixel_records * shader::MEMEXPORT_RECORD_WORDS);
-        slots[shader::MEMEXPORT_SLOT] = ((offset / 4) as u32).wrapping_sub(skipped);
+        slots[shader::MEMEXPORT_SLOT] = export_base(offset, first_pixel, pixel_records);
         slots[shader::MEMEXPORT_ROW_SLOT] = row;
         Ok(Some((offset, bytes)))
     }
@@ -641,7 +702,11 @@ impl VulkanRenderer {
             range: cached_indices,
             ..
         } = setup.list;
-        let DrawRasterPlan { rectangles, scissor, .. } = *raster;
+        let DrawRasterPlan {
+            rectangles,
+            scissor,
+            ..
+        } = *raster;
         let vertex = shaders.vertex.key;
         let shader = self.shaders[&vertex].as_ref().expect("ok");
         let translated = shader.interface();
@@ -651,12 +716,22 @@ impl VulkanRenderer {
         let position_signed = translated.position_signed;
         let position_index_computed = translated.position_index_computed;
         let vertices = vertex_upload_count(maximum_index);
+        // Settle the inputs before scanning fields or looking up cached copies.
+        // Computed indices use WHOLE_BUFFER until their fields are readable.
+        let submission = self.submissions;
+        let vertex_slots = &plan.slots[..plan.count];
+        for (slot, &constant) in vertex_slots.iter().enumerate() {
+            let binding = VertexBinding::read(bus.registers(), constant);
+            let needed = vertices.saturating_mul(plan.bounds[slot].1);
+            self.prepare_ram_access(bus, binding.address(), binding.words().min(needed) * 4)?;
+        }
+        self.restart_if_submitted_since(submission)?;
         let patch_draw = shaders.vertex.tessellated || primitive::is_patch(draw.primitive());
         let index_range = maximum_index.map(|highest| (lowest_index.min(highest), highest));
         let slot_reach = match index_range {
             Some(indices) if plan.computed && !patch_draw => self.vertex_ranges.computed_reach(
                 bus,
-                shader,
+                self.shaders[&vertex].as_ref().expect("ok"),
                 indices,
                 self.frames + 1,
                 self.draws,
@@ -664,7 +739,6 @@ impl VulkanRenderer {
             ),
             _ => plan.direct_reach(index_range, patch_draw),
         };
-        let vertex_slots = &plan.slots[..plan.count];
         let strides = &plan.strides[..plan.count];
         // A computed position index may not match the draw's vertex numbers.
         if let Some((slot, offset)) = position.filter(|_| !position_index_computed) {
@@ -756,7 +830,26 @@ impl VulkanRenderer {
 
 #[cfg(test)]
 mod tests {
-    use super::{shader, vertex_read_end, PaddingStats};
+    use super::{export_base, export_span, shader, vertex_read_end, PaddingStats};
+
+    #[test]
+    fn vertex_exports_keep_index_distances_without_an_unused_prefix() {
+        assert_eq!(export_span(&[]), (0, 0));
+        assert_eq!(export_span(&[7, 7]), (7, 1));
+        assert_eq!(export_span(&[0, u32::MAX]), (0, 1u64 << 32));
+        for first in [0, 7152, u32::MAX - 3] {
+            let indices = [first + 2, first, first + 3, first + 2];
+            assert_eq!(export_span(&indices), (first, 4));
+            let offset = 256;
+            let records = 11;
+            let stride = records * shader::MEMEXPORT_RECORD_WORDS;
+            let base = export_base(offset, first, records);
+            for index in indices {
+                let word = base.wrapping_add(index.wrapping_mul(stride));
+                assert_eq!(word, (offset / 4) as u32 + (index - first) * stride);
+            }
+        }
+    }
 
     #[test]
     fn padding_counts_each_binding_and_logs_new_bursts() {
@@ -783,6 +876,72 @@ mod tests {
 mod plan_tests {
     use super::*;
 
+    fn two_vertices(source: u32, primitive: u32) -> Draw<'static> {
+        Draw {
+            opcode: 0,
+            initiator: (2 << 16) | (source << 6) | primitive,
+            payload: &[],
+            vertex_shader: &[],
+            pixel_shader: &[],
+            vertex_hash: 0,
+            pixel_hash: 0,
+        }
+    }
+
+    #[test]
+    fn auto_indices_narrow_only_the_direct_slots_in_whole_words() {
+        let draw = two_vertices(SOURCE_AUTO, primitive::POINT_LIST);
+        let mut plan = VertexPlan {
+            count: 2,
+            ..VertexPlan::default()
+        };
+        plan.slots[..2].copy_from_slice(&[7, 9]);
+        plan.bounds[..2].copy_from_slice(&[(4, 4), (0, shader::WHOLE_BUFFER)]);
+        let mut r = frey_gpu::registers::Registers::default();
+        r.set(reg::VGT_INDX_OFFSET, 4);
+        r.set(reg::FETCH_CONSTANTS + 14, 0x2003);
+        r.set(reg::FETCH_CONSTANTS + 18, 0x3003);
+        r.set(reg::FETCH_CONSTANTS + 19, 64 << 2);
+        for endian in 0..4 {
+            r.set(reg::FETCH_CONSTANTS + 15, (64 << 2) | endian);
+            let mut reads = Vec::new();
+            assert!(!plan.reads(&r, &draw, |at, bytes| {
+                reads.push((at, bytes));
+                false
+            }));
+            assert_eq!(reads, [(0x2040, 32), (0x3000, 256)]);
+        }
+        let hits = |byte| plan.reads(&r, &draw, |at, bytes| (at..at + bytes).contains(&byte));
+        assert!(!hits(0x203f) && hits(0x2040) && hits(0x205f) && !hits(0x2060));
+        assert!(hits(0x30ff));
+    }
+
+    #[test]
+    fn uncertain_vertex_reads_keep_the_full_binding() {
+        let mut plan = VertexPlan {
+            count: 1,
+            ..VertexPlan::default()
+        };
+        plan.bounds[0] = (4, 4);
+        let mut r = frey_gpu::registers::Registers::default();
+        for (source, primitive, offset, address, words) in [
+            (SOURCE_DMA, primitive::POINT_LIST, 1, 0x1000, 24),
+            (SOURCE_IMMEDIATE, primitive::POINT_LIST, 1, 0x1000, 24),
+            (SOURCE_AUTO, primitive::QUAD_PATCH, 1, 0x1000, 24),
+            (SOURCE_AUTO, primitive::RECTANGLE_LIST, 1, 0x1000, 24),
+            (SOURCE_AUTO, primitive::POINT_LIST, 1, 0x1000, 9),
+            (SOURCE_AUTO, primitive::POINT_LIST, 1, 0xe000_1000, 24),
+            (SOURCE_AUTO, primitive::POINT_LIST, 1, 0x1fff_fff0, 24),
+            (SOURCE_AUTO, primitive::POINT_LIST, u32::MAX, 0x1000, 24),
+        ] {
+            let draw = two_vertices(source, primitive);
+            r.set(reg::VGT_INDX_OFFSET, offset);
+            r.set(reg::FETCH_CONSTANTS, address | 3);
+            r.set(reg::FETCH_CONSTANTS + 1, words << 2);
+            assert!(plan.reads(&r, &draw, |at, bytes| (at, bytes) == (address, words * 4)));
+        }
+    }
+
     #[test]
     fn prepared_vertex_ranges_match_the_general_fetch_path() {
         let mut plan = VertexPlan {
@@ -795,7 +954,12 @@ mod plan_tests {
                 let reach = plan.direct_reach(indices, patch);
                 for (i, &(stride, words)) in plan.bounds.iter().enumerate() {
                     let expected = crate::vertex_index_reach::slot_words(
-                        None, stride, words, indices, patch, &|_, _| unreachable!(),
+                        None,
+                        stride,
+                        words,
+                        indices,
+                        patch,
+                        &|_, _| unreachable!(),
                     );
                     assert_eq!(reach[i], expected);
                 }

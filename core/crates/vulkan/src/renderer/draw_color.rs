@@ -36,8 +36,12 @@ impl VulkanRenderer {
 
     /// Retire pending results between passes or when a guest CPU read is blocked.
     fn retire_draw_results(&mut self, bus: &mut dyn GpuBus) {
-        let pending_results = !self.writebacks_ready.is_empty()
-            || !self.sample_writes.is_empty()
+        // A retired copy no longer has a flight carrying readback_requested.
+        // Its CPU reader need not wait for the current render pass to end.
+        if !self.writebacks_ready.is_empty() {
+            return self.write_back(bus);
+        }
+        let pending_results = !self.sample_writes.is_empty()
             || self
                 .exports_pending
                 .first()
@@ -76,7 +80,7 @@ impl VulkanRenderer {
     /// Asks for the draw to be prepared again when `submission` went to the GPU meanwhile:
     /// its constants, vertices and export records lie in that submission's upload buffer.
     /// A texture over a resolve's output submits to bring that output into memory.
-    fn restart_if_submitted_since(&mut self, submission: u64) -> Result<(), String> {
+    pub(super) fn restart_if_submitted_since(&mut self, submission: u64) -> Result<(), String> {
         if self.submissions == submission {
             return Ok(());
         }
@@ -146,6 +150,12 @@ impl VulkanRenderer {
         let (vertex, pixel) = (shaders.vertex.key, shaders.pixel.key);
         let exporting = shaders.exporting();
         self.synchronize_draw_exports(bus, draw, (vertex, pixel), exporting, &mut stages)?;
+        // A resolve does not change RAM versions until read back. Settle it
+        // before consulting caches or taking offsets in the current submission.
+        if draw.source_select() == SOURCE_DMA {
+            let dma = crate::geometry::DmaIndices::from_draw(draw);
+            self.prepare_ram_access(bus, dma.start, dma.bytes)?;
+        }
         let uploads_begin = self.submissions;
         self.note_draw_shaders(bus, draw, pixel);
         stages.mark(DrawStage::BeforeIndices);

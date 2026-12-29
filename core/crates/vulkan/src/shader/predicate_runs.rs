@@ -191,9 +191,27 @@ mod tests {
         let ctrl = ControlConstants::default();
         let set = Slot::from_words([27 << 26, 0, 2 << 24]);
         let block = [copy(0, 1, 0), set, copy(1, 2, 3)];
-        assert!(alu_clause(clause(5, 0, 3, true), &block, &ctrl, RuntimeFlags::default()).is_none());
-        assert!(alu_clause(clause(1, 0, 3, true), &block, &ctrl, RuntimeFlags::default()).is_some());
-        assert!(alu_clause(clause(5, 2, 2, true), &block, &ctrl, RuntimeFlags::default()).is_none());
+        assert!(alu_clause(
+            clause(5, 0, 3, true),
+            &block,
+            &ctrl,
+            RuntimeFlags::default()
+        )
+        .is_none());
+        assert!(alu_clause(
+            clause(1, 0, 3, true),
+            &block,
+            &ctrl,
+            RuntimeFlags::default()
+        )
+        .is_some());
+        assert!(alu_clause(
+            clause(5, 2, 2, true),
+            &block,
+            &ctrl,
+            RuntimeFlags::default()
+        )
+        .is_none());
     }
 
     fn program(combined: bool) -> Translated {

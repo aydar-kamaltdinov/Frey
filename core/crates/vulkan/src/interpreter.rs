@@ -167,6 +167,8 @@ const KIND_WEIGHTS: u32 = 5;
 const KIND_JUMP: u32 = 6;
 const KIND_END_CLAUSE: u32 = 7;
 const KIND_STOP: u32 = 8;
+/// The mini fetch reads the full fetch's index (second aux word, `vertex.vert`).
+const VERTEX_REUSE_INDEX: u32 = 1 << 22;
 /// A texture fetch's image dimension (second aux word; `common.glsl` DIM_*)
 const DIMENSION_2D: u32 = 0;
 const DIMENSION_3D: u32 = 1;
@@ -343,7 +345,8 @@ impl Lowering<'_> {
                 if fetch.vertex_exponent_adjust() != 0 {
                     return Err("vertex fetch exponent adjust".into());
                 }
-                let (constant, stride) = crate::shader::vertex_binding(fetch, &mut self.last_fetch);
+                let (constant, stride, reuse_index) =
+                    crate::shader::vertex_binding(fetch, &mut self.last_fetch);
                 let slot_index =
                     self.layout
                         .vertex_slots
@@ -367,7 +370,11 @@ impl Lowering<'_> {
                     let field = word | offset << 2 | bits << 7;
                     packed[k / 2] |= field << (16 * (k % 2));
                 }
-                let layout = stride | count << 16 | (half as u32) << 20 | (float32 as u32) << 21;
+                let layout = stride
+                    | count << 16
+                    | (half as u32) << 20
+                    | (float32 as u32) << 21
+                    | if reuse_index { VERTEX_REUSE_INDEX } else { 0 };
                 self.push(
                     head | KIND_VERTEX_FETCH,
                     words,
@@ -705,6 +712,13 @@ mod tests {
             "{entries:?}"
         );
         assert!(!program.writes_depth);
+        let fetches: Vec<_> = program
+            .words
+            .chunks_exact(ENTRY_WORDS)
+            .filter(|e| e[0] & 15 == KIND_VERTEX_FETCH)
+            .map(|e| e[5] & VERTEX_REUSE_INDEX != 0)
+            .collect();
+        assert_eq!(fetches, [false, true]);
     }
 
     #[test]

@@ -62,6 +62,57 @@ fn rendering_loads_prior_color_depth_and_stencil_after_an_instance_ends() {
     }
 }
 
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn float_depth_test_uses_the_same_precision_as_packed_edram() {
+    use frey_gpu::edram::format::DepthFormat;
+
+    let mut renderer = VulkanRenderer::new().unwrap();
+    let mut bus = rectangle_bus(WIDTH, HEIGHT);
+    let program = constant_color_program();
+    let draw = rectangle_draw(&program);
+    let extent = rectangle(0, 0, WIDTH, HEIGHT);
+    let target = renderer.color_target(&mut bus).unwrap();
+    bus.registers.set(reg::RB_DEPTH_INFO, DEPTH_FLOAT | 64);
+    bus.registers.set(reg::RB_COLOR_CLEAR, 0);
+    // The rectangle has z = 1. Scale it to a value between two E4M20 steps.
+    bus.registers.set(reg::PA_CL_VTE_CNTL, 0x300 | (1 << 4));
+    bus.registers.set(
+        reg::RB_DEPTHCONTROL,
+        DEPTH_ENABLE | (vk::CompareOp::EQUAL.as_raw() as u32) << 4,
+    );
+    constant_color(&mut bus, [1.0, 0.0, 0.0, 1.0]);
+    for z in [
+        0.0,
+        -0.0,
+        2f32.powi(-34),
+        2f32.powi(-14),
+        f32::from_bits(2f32.powi(-14).to_bits() + 4),
+        0.5,
+        f32::from_bits(0.5f32.to_bits() + 5),
+        f32::from_bits(0.5f32.to_bits() + 12),
+        5.75 * 2f32.powi(-34),
+    ] {
+        bus.registers.set(reg::PA_CL_VPORT_XSCALE + 4, z.to_bits());
+        let packed = DepthFormat::Float24.encode(z, 0);
+        for (depth, red) in [(packed, 255), (packed + 0x100, 0)] {
+            bus.registers.set(reg::RB_DEPTH_CLEAR, depth);
+            renderer
+                .clear_rect(&mut bus, target, extent, true, true)
+                .unwrap();
+            renderer.draw(&mut bus, &draw).unwrap();
+            renderer.finish().unwrap();
+            let image = &renderer.targets[&target];
+            let pixels = renderer
+                .context
+                .read_image(&image.image, image.layout)
+                .unwrap();
+            let at = ((HEIGHT / 2 * WIDTH + WIDTH / 2) * 4) as usize;
+            assert_eq!(pixels[at], red, "z {z} against {depth:08x}");
+        }
+    }
+}
+
 fn check_reopen(across_submission: bool) {
     const DESTINATION: u32 = 0x4000;
     let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
@@ -120,7 +171,7 @@ fn check_reopen(across_submission: bool) {
         .unwrap();
     renderer
         .clear_depth_now(PendingDepthClear {
-            key: (64, WIDTH, 1, 0),
+            key: DepthKey::new(DEPTH_FLOAT | 64, WIDTH, 1, 0),
             rect: corner,
             depth: 0.25,
             stencil: 0x5A,
@@ -312,7 +363,7 @@ fn growing_edram_targets_preserves_earlier_color_and_depth_rows() {
     let mut bus = rectangle_bus(WIDTH, HEIGHT);
     bus.registers.set(reg::RB_DEPTH_INFO, DEPTH_FLOAT | 64);
     let target = renderer.color_target(&mut bus).unwrap();
-    let depth_key = (64, WIDTH, 1, 0);
+    let depth_key = DepthKey::new(DEPTH_FLOAT | 64, WIDTH, 1, 0);
 
     // First clear allocates the initial 256-row bucket for both colour and depth.
     renderer
@@ -439,7 +490,7 @@ fn msaa_4x_depth_only_clear_reads_white_through_the_wide_shadow_mask() {
     assert!(renderer.targets.contains_key(&wide_key));
     assert!(!renderer
         .depth_targets
-        .contains_key(&(SHADOW_BASE, WIDE_WIDTH, 1, 0)));
+        .contains_key(&DepthKey::new(SHADOW_BASE, WIDE_WIDTH, 1, 0)));
 
     // Step 2: half-pitch 4x MSAA MODE_DEPTH_ONLY rectangle clears SHADOW_BASE to UNORM24 depth 1.0
     // and stencil 0xFF (packed 8:8:8:8 RGBA = [255, 255, 255, 255]).
@@ -648,6 +699,61 @@ fn a_rectangle_written_whole_loads_nothing_from_another_format() {
             "blend {blend:08X} mask {mask:X} width {width}"
         );
         renderer.finish().unwrap();
+    }
+}
+
+/// A 7e3 surface copied via its UNORM view retains its ten-bit codes. Scanout
+/// must recover them before indexing either an identity or a custom display LUT.
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn scanout_reads_float10_bits_before_the_display_ramp() {
+    use frey_gpu::display::{D1GRPH_CONTROL, DC_LUT_PWL_DATA, DC_LUT_RW_INDEX, DC_LUT_RW_MODE};
+
+    const FRONT: u32 = 0x4000;
+    let mut renderer = VulkanRenderer::new().unwrap();
+    let mut bus = rectangle_bus(WIDTH, HEIGHT);
+    bus.registers.set(D1GRPH_CONTROL, 1 << 8);
+    bus.registers.set(
+        reg::RB_COLOR_INFO,
+        COLOR_2_10_10_10_FLOAT_AS_16_16_16_16 << 16,
+    );
+    constant_color(&mut bus, [1.0, 2.0, 8.0, 1.0]);
+    renderer
+        .draw(&mut bus, &rectangle_draw(&constant_color_program()))
+        .unwrap();
+
+    for (register, value) in [
+        (reg::RB_MODECONTROL, MODE_COPY),
+        (reg::RB_COLOR_INFO, COLOR_2_10_10_10_AS_16_16_16_16 << 16),
+        (reg::RB_COPY_CONTROL, 1 << 20),
+        (reg::RB_COPY_DEST_BASE, FRONT),
+        (reg::RB_COPY_DEST_PITCH, WIDTH | (HEIGHT << 16)),
+        (reg::RB_COPY_DEST_INFO, FORMAT_2_10_10_10 << 7),
+    ] {
+        bus.registers.set(register, value);
+    }
+    renderer.draw(&mut bus, &rectangle_draw(&[])).unwrap();
+    assert!(renderer.resolved[&FRONT].float10_alias);
+
+    // The 7e3 codes for 1, 2, 8 are 384, 512, 768. Change only the segment
+    // containing the green input to distinguish lookup from post-LUT packing.
+    for (frame, expected) in [(1, [96, 128, 191]), (2, [96, 0, 191])] {
+        if frame == 2 {
+            bus.registers.set(DC_LUT_RW_MODE / 4, 1);
+            bus.registers.set(DC_LUT_RW_INDEX / 4, 512 / 8);
+            for _ in 0..3 {
+                bus.registers.set(DC_LUT_PWL_DATA / 4, 0);
+            }
+        }
+        renderer.frames = frame;
+        renderer.copy_front_buffer(&mut bus, FRONT);
+        renderer.finish().unwrap();
+        let (_, _, rgba) = renderer.latest_frame().unwrap();
+        assert!(
+            rgba.chunks_exact(4).all(|pixel| pixel[..3] == expected),
+            "frame {frame}: {:?}",
+            &rgba[..4]
+        );
     }
 }
 

@@ -10,6 +10,7 @@ pub mod folder;
 pub mod gdfx;
 pub mod stfs;
 pub mod svod;
+pub mod zarchive;
 
 use std::sync::Arc;
 

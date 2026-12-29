@@ -61,11 +61,14 @@ fn in_runs(region: &[u8]) -> (usize, Vec<(u32, Vec<u8>)>) {
 #[test]
 fn runs_write_what_the_records_write_one_by_one() {
     let formats = [
+        FORMAT_16_16,
+        FORMAT_16_16_FLOAT,
         FORMAT_16_16_16_16,
         FORMAT_16_16_16_16_FLOAT,
         FORMAT_32_FLOAT,
         FORMAT_32_32_FLOAT_EXPORT,
         FORMAT_32_32_32_32_FLOAT_EXPORT,
+        FORMAT_2_10_10_10,
         FORMAT_8_8_8_8,
     ];
     for format in formats {
@@ -103,6 +106,51 @@ fn runs_write_what_the_records_write_one_by_one() {
 }
 
 #[test]
+fn xy_exports_write_one_word_per_element_in_fetch_order() {
+    let info = FORMAT_16_16 << 8 | SIGNED | INTEGER;
+    let mut region = record(0x400, 2, info, 0, [-2.0, 3.0, 4.0, 5.0]);
+    region.extend(record(0x400, 2, info, 1, [32768.0, -32769.0, 0.0, 0.0]));
+    let half = FORMAT_16_16_FLOAT << 8 | 2; // 8-in-32
+    region.extend(record(0x400, 4, half, 0, [1.0, -2.0, 3.0, 4.0]));
+    let (runs, written) = in_runs(&region);
+    assert_eq!(runs, 2);
+    assert_eq!(
+        written,
+        [
+            (0x1008, vec![0xfe, 0xff, 0x03, 0x00]),
+            (0x100c, vec![0xff, 0x7f, 0x00, 0x80]),
+            (0x1010, vec![0xc0, 0x00, 0x3c, 0x00]),
+        ]
+    );
+}
+
+#[test]
+fn signed_2101010_exports_pack_four_bytes_in_fetch_order() {
+    // Signed normalized, 8-in-32. Each component is masked before shifting
+    // so a negative X or Y cannot set the higher fields.
+    let info = FORMAT_2_10_10_10 << 8 | SIGNED | 2;
+    let mut region = record(0x400, 1, info, 0, [-2.0, 0.0, 1.0, -1.0]);
+    region.extend(record(0x400, 1, info, 1, [0.25, -0.25, 0.75, 1.0]));
+    let (runs, written) = in_runs(&region);
+    assert_eq!(runs, 1);
+    // (-511, 0, 511, -1), then (128, -128, 383, 1).
+    assert_eq!(written[0], (0x1004, vec![0xDF, 0xF0, 0x02, 0x01]));
+    assert_eq!(written[1], (0x1008, vec![0x57, 0xFE, 0x00, 0x80]));
+}
+
+#[test]
+fn integer_2101010_exports_clamp_each_field_to_its_own_range() {
+    let pack = |flags| {
+        let data = [-600.0f32, 1024.0, -1.0, -3.0].map(f32::to_bits);
+        let (words, count) = memory_export_words(data, FORMAT_2_10_10_10, flags).unwrap();
+        assert_eq!(count, 1);
+        words[0]
+    };
+    assert_eq!(pack(INTEGER | SIGNED), 0xBFF7_FE00);
+    assert_eq!(pack(INTEGER), 0x000F_FC00);
+}
+
+#[test]
 fn unknown_formats_and_negative_indices_are_reported() {
     let mut region = record(0x400, 0, 63 << 8, 0, [0.0; 4]);
     region.extend(record(0x400, 1, 63 << 8, 0, [0.0; 4]));
@@ -117,8 +165,68 @@ fn unknown_formats_and_negative_indices_are_reported() {
                 format: 63,
                 records: 2
             },
-            Export::NegativeAddress
+            Export::InvalidAddress
         ]
+    ));
+}
+
+#[test]
+fn invalid_indices_do_not_write_or_hide_the_next_record() {
+    let element = |value: f32, n: u32| {
+        let mut bytes = record(0x400, 0, FORMAT_32_FLOAT << 8, n, [0.0; 4]);
+        bytes[4..8].copy_from_slice(&value.to_le_bytes());
+        bytes
+    };
+    for invalid in [
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        f32::MAX,
+        f32::MIN,
+        TWO_23 + (1u32 << 30) as f32,
+    ] {
+        // The last two records test rounding a negative half before adding n.
+        let region = [
+            element(invalid, 1),
+            element(TWO_23 - 0.5, 1),
+            element(TWO_23 - 1.5, 3),
+        ]
+        .concat();
+        let mut exports = Exports::new(&region);
+        assert!(matches!(exports.next(), Some(Export::InvalidAddress)));
+        let Some(Export::Run(run)) = exports.next() else {
+            panic!("missing valid records after {invalid}")
+        };
+        assert_eq!((run.address, run.len()), (0x1000, 2));
+        assert!(exports.next().is_none());
+    }
+}
+
+#[test]
+fn a_run_stops_before_a_guest_address_would_wrap() {
+    // An exact f32 element index puts eM0 at the last dword. eM1 is past it.
+    let index = (1 << 30) - 128;
+    let mut region = record(127, index, FORMAT_32_FLOAT << 8, 0, [0.0; 4]);
+    region.extend(record(127, index, FORMAT_32_FLOAT << 8, 1, [0.0; 4]));
+    let mut exports = Exports::new(&region);
+    let Some(Export::Run(run)) = exports.next() else {
+        panic!("missing last dword")
+    };
+    assert_eq!((run.address, run.len()), (u32::MAX - 3, 1));
+    assert!(matches!(exports.next(), Some(Export::InvalidAddress)));
+    assert!(exports.next().is_none());
+
+    // A single 16-byte element starting at the last dword cannot fit either.
+    let last = record(
+        127,
+        (1 << 28) - 32,
+        FORMAT_32_32_32_32_FLOAT_EXPORT << 8,
+        0,
+        [0.0; 4],
+    );
+    assert!(matches!(
+        Exports::new(&last).next(),
+        Some(Export::InvalidAddress)
     ));
 }
 

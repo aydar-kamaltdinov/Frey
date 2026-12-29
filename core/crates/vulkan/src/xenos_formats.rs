@@ -544,6 +544,9 @@ pub(crate) fn clipped_resolve_rect(
     )
 }
 
+/// Four independent lanes of the texture cache hash.
+pub(crate) const HASH_BLOCK_BYTES: usize = size_of::<[u64; 4]>();
+
 /// A hash of guest bytes (the texture cache log and volatile texture polling):
 /// 4-lane multiply-rotate over 32-byte blocks to saturate wide pipelines.
 pub(crate) fn bytes_hash(bytes: &[u8]) -> u64 {
@@ -553,7 +556,7 @@ pub(crate) fn bytes_hash(bytes: &[u8]) -> u64 {
     let mut h1 = h0 ^ K0;
     let mut h2 = h0.wrapping_mul(K1);
     let mut h3 = h1.rotate_left(17);
-    let mut blocks = bytes.chunks_exact(32);
+    let mut blocks = bytes.chunks_exact(HASH_BLOCK_BYTES);
     for block in &mut blocks {
         let w0 = u64::from_le_bytes(block[0..8].try_into().unwrap());
         let w1 = u64::from_le_bytes(block[8..16].try_into().unwrap());

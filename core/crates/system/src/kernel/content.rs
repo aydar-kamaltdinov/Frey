@@ -8,7 +8,7 @@
 //! the ordinary file calls. Packages belong to the profile that made them (XUID 0: nobody
 //! signed in). With host storage (`user_storage`) a profile's stored packages are loaded when
 //! the title first asks for its content, and a changed package is written back when the title
-//! closes or flushes it (and when the session ends); without it they live for the run only,
+//! closes or flushes it, on relaunch and on exit. Without it they live for the run only,
 //! so scripted runs start with no saves.
 //!
 //! DLC of the title (`dlc`) belongs to no profile: every user's enumeration lists it, and
@@ -290,7 +290,7 @@ type PackageKey = (u64, u32, String);
 /// A package and the names its XCONTENT_DATA gives it
 pub struct Package {
     pub volume: Arc<ContentVolume>,
-    /// The file name as the title wrote it
+    /// The slot's original spelling, also the name of its directory on the host
     pub file_name: String,
     /// The display name (UTF-16 units, no terminator)
     pub display_name: Vec<u16>,
@@ -335,13 +335,16 @@ pub struct KeptPackages {
 }
 
 impl Content {
-    /// The packages to hand to the next executable (`adopt`)
-    pub fn keep(&mut self) -> KeptPackages {
-        KeptPackages {
+    /// Save before transferring ownership. The next executable might not load
+    /// or may belong to another title. On failure the outgoing title keeps
+    /// the whole catalogue so it can retry without reading stale files.
+    pub fn keep(&mut self) -> std::io::Result<KeptPackages> {
+        self.flush_all()?;
+        Ok(KeptPackages {
             title: self.title,
             loaded: std::mem::take(&mut self.loaded),
             packages: std::mem::take(&mut self.packages),
-        }
+        })
     }
 
     /// Takes the packages an executable of the same title made (`keep`); another title's are
@@ -407,11 +410,18 @@ impl Content {
             changed: AtomicBool::new(true),
             ..ContentVolume::default()
         });
+        // The guest ignores case. Keep the same directory on case-sensitive hosts
+        // when a title replaces a slot under a different spelling.
+        let key = (owner, content_type, name.to_ascii_lowercase());
+        let file_name = self
+            .packages
+            .get(&key)
+            .map_or_else(|| name.to_owned(), |slot| slot.file_name.clone());
         self.packages.insert(
-            (owner, content_type, name.to_ascii_lowercase()),
+            key,
             Package {
                 volume: volume.clone(),
-                file_name: name.to_string(),
+                file_name,
                 display_name,
             },
         );
@@ -432,34 +442,40 @@ impl Content {
 
     /// Unmounts `root`, storing its package when it changed; false when nothing was mounted
     /// there.
-    pub fn unmount(&mut self, root: &str) -> bool {
+    pub fn unmount(&mut self, root: &str) -> std::io::Result<bool> {
         let key = mount_key(root);
-        self.flush(root);
+        self.flush(root)?;
         self.mounted.remove(&key);
-        self.mounts.remove(&key).is_some() | self.read_only.remove(&key).is_some()
+        Ok(self.mounts.remove(&key).is_some() | self.read_only.remove(&key).is_some())
     }
 
     /// Stores the package mounted at `root` when it changed (XamContentFlush, close)
-    pub fn flush(&mut self, root: &str) {
+    pub fn flush(&mut self, root: &str) -> std::io::Result<()> {
         if let Some(key) = self.mounted.get(&mount_key(root)).cloned() {
-            self.store(&key);
+            self.store(&key)?;
         }
+        Ok(())
     }
 
-    /// Stores every changed package (the session ends)
-    pub fn flush_all(&mut self) {
+    /// Attempt every package, returning the first error and logging all of them.
+    pub fn flush_all(&mut self) -> std::io::Result<()> {
+        if self.storage.is_none() {
+            return Ok(());
+        }
+        let mut result = Ok(());
         let keys: Vec<PackageKey> = self.packages.keys().cloned().collect();
         for key in keys {
-            self.store(&key);
+            result = result.and(self.store(&key));
         }
+        result
     }
 
-    fn store(&mut self, key: &PackageKey) {
+    fn store(&mut self, key: &PackageKey) -> std::io::Result<()> {
         let (Some(storage), Some(package)) = (&self.storage, self.packages.get(key)) else {
-            return;
+            return Ok(());
         };
         if !package.volume.is_changed() {
-            return;
+            return Ok(());
         }
         let (files, directories) = package.volume.take_changes();
         let stored = StoredPackage {
@@ -475,16 +491,18 @@ impl Content {
                 "content: package {:?} of {:016X} not stored: {error}",
                 package.file_name, key.0
             ));
+            return Err(error);
         }
+        Ok(())
     }
 
-    /// Removes `owner`'s package (a mounted one stays usable through its mount) and its stored
-    /// copy; whether it existed
-    pub fn delete(&mut self, owner: u64, content_type: u32, name: &str) -> bool {
+    /// Remove the stored copy first so a failed delete leaves the package
+    /// available for retry. An existing mount keeps its volume on success.
+    pub fn delete(&mut self, owner: u64, content_type: u32, name: &str) -> std::io::Result<bool> {
         self.load(owner);
         let key = (owner, content_type, name.to_ascii_lowercase());
-        let Some(package) = self.packages.remove(&key) else {
-            return false;
+        let Some(package) = self.packages.get(&key) else {
+            return Ok(false);
         };
         if let Some(storage) = &self.storage {
             if let Err(error) =
@@ -494,9 +512,11 @@ impl Content {
                     "content: stored package {:?} of {owner:016X} not removed: {error}",
                     package.file_name
                 ));
+                return Err(error);
             }
         }
-        true
+        self.packages.remove(&key);
+        Ok(true)
     }
 
     /// The DLC package named `name` (any case), if the title has one
@@ -544,7 +564,7 @@ impl Content {
 
 impl Drop for Content {
     fn drop(&mut self) {
-        self.flush_all();
+        let _ = self.flush_all();
     }
 }
 
@@ -658,7 +678,7 @@ mod tests {
 
         let mut game = Content::default();
         game.title = TITLE;
-        game.adopt(installer.keep());
+        game.adopt(installer.keep().unwrap());
         assert!(game.loaded.contains(&0));
         assert!(!game.loaded.contains(&PLAYER));
         assert!(game.mounts.is_empty());
@@ -669,9 +689,24 @@ mod tests {
 
         let mut other = Content::default();
         other.title = TITLE + 1;
-        other.adopt(game.keep());
+        other.adopt(game.keep().unwrap());
         assert!(other.loaded.is_empty());
         assert!(other.package(0, 1, "Install").is_none());
+    }
+
+    #[test]
+    fn relaunch_into_another_title_saves_the_original_titles_files() {
+        let root = scratch("relaunch-other");
+        let mut original = stored_content(&root);
+        let volume = original.create(PLAYER, 1, "Slot", vec![]);
+        volume.create("data", false).write_at(0, &[17]).unwrap();
+        let mut other = stored_content(&root);
+        other.title = TITLE + 1;
+        other.adopt(original.keep().unwrap());
+        assert!(other.package(PLAYER, 1, "Slot").is_none());
+        let saved = stored_content(&root).package(PLAYER, 1, "Slot").unwrap();
+        assert_eq!(saved.file("data").unwrap().read_vec(0, 1).unwrap(), [17]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -684,8 +719,8 @@ mod tests {
         assert_eq!(content.list(PLAYER, 0).len(), 1);
         assert!(content.list(PLAYER, 2).is_empty());
         assert!(content.list(0, 1).is_empty());
-        assert!(!content.delete(0, 1, "Save01"));
-        assert!(content.delete(PLAYER, 1, "save01"));
+        assert!(!content.delete(0, 1, "Save01").unwrap());
+        assert!(content.delete(PLAYER, 1, "save01").unwrap());
         assert!(content.list(PLAYER, 1).is_empty());
     }
 
@@ -705,7 +740,9 @@ mod tests {
         assert_eq!(content.list(0, CONTENT_TYPE_MARKETPLACE).len(), 1);
         assert!(content.list(PLAYER, 1).iter().all(|item| item.0 == 1));
         assert!(content.dlc("map pack").is_some());
-        assert!(!content.delete(PLAYER, CONTENT_TYPE_MARKETPLACE, "Map Pack"));
+        assert!(!content
+            .delete(PLAYER, CONTENT_TYPE_MARKETPLACE, "Map Pack")
+            .unwrap());
     }
 
     #[test]
@@ -721,7 +758,7 @@ mod tests {
                 .create("Data/Slot.sav", false)
                 .write_at(0, &[1, 2, 3])
                 .unwrap();
-            assert!(content.unmount("save:"));
+            assert!(content.unmount("save:").unwrap());
         }
         let mut content = stored_content(&root);
         let listed = content.list(PLAYER, 1);
@@ -739,10 +776,74 @@ mod tests {
         assert!(package.read_dir("Data").is_ok());
         assert!(!package.is_changed());
         // A delete removes the stored copy too
-        assert!(content.delete(PLAYER, 1, "Save01"));
+        assert!(content.delete(PLAYER, 1, "Save01").unwrap());
         drop(content);
         assert!(stored_content(&root).list(PLAYER, 1).is_empty());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn replacing_a_slot_with_different_case_keeps_one_stored_package() {
+        let root = scratch("replace-case");
+        {
+            let mut content = stored_content(&root);
+            let old = content.create(PLAYER, 1, "Slot", vec![]);
+            old.create("old", false);
+            content.flush_all().unwrap();
+        }
+        {
+            let mut content = stored_content(&root);
+            let display: Vec<u16> = "New game".encode_utf16().collect();
+            let new = content.create(PLAYER, 1, "slot", display.clone());
+            new.create("data", false).write_at(0, &[42]).unwrap();
+            content.flush_all().unwrap();
+            // Inspect storage before the case-insensitive catalogue can merge duplicates.
+            let stored = Storage::at(root.clone()).packages(PLAYER, TITLE);
+            assert_eq!(stored.len(), 1);
+            assert_eq!(stored[0].file_name, "Slot");
+            assert_eq!(content.list(PLAYER, 1), [(1, "Slot".into(), display)]);
+        }
+        let mut content = stored_content(&root);
+        let saved = content.package(PLAYER, 1, "SLOT").unwrap();
+        assert!(saved.file("old").is_none());
+        assert_eq!(saved.file("data").unwrap().read_vec(0, 1).unwrap(), [42]);
+        assert!(content.delete(PLAYER, 1, "slot").unwrap());
+        assert!(stored_content(&root).list(PLAYER, 1).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_delete_preserves_the_catalogue_and_unflushed_edits() {
+        let root = scratch("delete-retry");
+        let live = root.join("live");
+        let offline = root.join("offline");
+        let mut content = stored_content(&live);
+        let volume = content.create(PLAYER, 1, "Slot", vec![]);
+        let file = volume.create("data", false);
+        file.write_at(0, &[1]).unwrap();
+        content.flush_all().unwrap();
+        file.write_at(0, &[2]).unwrap();
+
+        // Make the storage path inaccessible even to a privileged test runner.
+        std::fs::rename(&live, &offline).unwrap();
+        std::fs::write(&live, b"not a directory").unwrap();
+        assert!(content.delete(PLAYER, 1, "slot").is_err());
+        assert_eq!(content.take_problems().len(), 1);
+        assert_eq!(content.list(PLAYER, 1).len(), 1);
+        assert!(Arc::ptr_eq(
+            &content.package(PLAYER, 1, "Slot").unwrap(),
+            &volume
+        ));
+        assert!(volume.is_changed());
+
+        std::fs::remove_file(&live).unwrap();
+        std::fs::rename(offline, &live).unwrap();
+        content.flush_all().unwrap();
+        let saved = stored_content(&live).package(PLAYER, 1, "Slot").unwrap();
+        assert_eq!(saved.file("data").unwrap().read_vec(0, 1).unwrap(), [2]);
+        assert!(content.delete(PLAYER, 1, "slot").unwrap());
+        assert!(stored_content(&live).list(PLAYER, 1).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -753,12 +854,12 @@ mod tests {
         let volume = content.create(PLAYER, 1, "Save", vec![]);
         volume.create("slot", false).write_at(0, &[42]).unwrap();
         assert!(content.mount("save", PLAYER, 1, "Save"));
-        content.flush("save");
+        assert!(content.flush("save").is_err());
         assert!(!content.take_problems().is_empty());
         assert!(volume.is_changed());
 
         std::fs::remove_file(&root).unwrap();
-        content.flush("save");
+        content.flush("save").unwrap();
         assert!(content.take_problems().is_empty());
         assert!(!volume.is_changed());
         assert!(stored_content(&root).package(PLAYER, 1, "Save").is_some());
@@ -771,11 +872,11 @@ mod tests {
         let mut content = stored_content(&root);
         content.create(PLAYER, 1, "Save01", Vec::new());
         content.mount("save", PLAYER, 1, "Save01");
-        content.flush("save");
+        content.flush("save").unwrap();
         let directory = root.join(format!("{PLAYER:016X}/content/{TITLE:08X}/00000001/Save01"));
         assert!(directory.exists());
         std::fs::remove_dir_all(&directory).unwrap();
-        content.flush("save");
+        content.flush("save").unwrap();
         assert!(
             !directory.exists(),
             "an unchanged package is not written again"
@@ -784,7 +885,7 @@ mod tests {
             .create("a.bin", false)
             .write_at(0, &[7])
             .unwrap();
-        content.flush("save");
+        content.flush("save").unwrap();
         assert!(directory.join("files/a.bin").exists());
         drop(content);
         let _ = std::fs::remove_dir_all(&root);

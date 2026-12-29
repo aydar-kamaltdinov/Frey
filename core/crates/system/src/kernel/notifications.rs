@@ -12,6 +12,8 @@
 
 use frey_gpu::fast_hash::FastMap as HashMap;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock, RwLockWriteGuard};
 
 use frey_cpu::memory::MemoryFault;
 
@@ -33,41 +35,100 @@ pub struct Listener {
     pub queue: VecDeque<(u32, u32)>,
 }
 
+/// Only an empty queue on a registered listener can justify parking a worker.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Poll {
+    Empty,
+    NoMatch,
+    NeedsKernel,
+}
+
+/// Workers can answer an empty poll without taking the kernel lock.
+/// Only the kernel changes the queues and their combined count.
+#[derive(Clone, Default)]
+pub(crate) struct Pending {
+    count: Arc<AtomicUsize>,
+    listeners: Arc<RwLock<HashMap<u32, Listener>>>,
+}
+
+impl Pending {
+    pub(crate) fn any(&self) -> bool {
+        self.count.load(Ordering::Acquire) != 0
+    }
+
+    /// The caller can hold the worker sleep lock. Never block a publisher
+    /// signalling the event in guest RAM, which itself can wake workers.
+    pub(crate) fn poll(&self, event: u32, wanted: u32) -> Poll {
+        let Ok(listeners) = self.listeners.try_read() else {
+            return Poll::NeedsKernel;
+        };
+        let Some(listener) = listeners.get(&event) else {
+            return Poll::NoMatch;
+        };
+        if listener.queue.is_empty() {
+            Poll::Empty
+        } else if wanted == 0 || listener.queue.iter().any(|&(id, _)| id == wanted) {
+            Poll::NeedsKernel
+        } else {
+            Poll::NoMatch
+        }
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, HashMap<u32, Listener>> {
+        self.listeners.write().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
 #[derive(Default)]
 pub struct Notifications {
-    /// Listeners by their guest event object
-    listeners: HashMap<u32, Listener>,
-    /// Total queued notifications across all listeners for O(1) `FastCalls::refresh` checks
-    queued: usize,
+    queued: Pending,
 }
 
 impl Notifications {
     /// Whether any listener currently holds a queued notification.
     #[inline]
     pub fn has_queued(&self) -> bool {
-        self.queued != 0
+        self.queued.any()
+    }
+
+    pub(crate) fn pending(&self) -> Pending {
+        self.queued.clone()
     }
 
     /// Registers (or replaces) the listener for `event`, keeping `queued` exact.
     pub fn insert_listener(&mut self, event: u32, listener: Listener) {
-        if let Some(old) = self.listeners.insert(event, listener) {
-            self.queued = self.queued.saturating_sub(old.queue.len());
-        }
-        if let Some(added) = self.listeners.get(&event) {
-            self.queued += added.queue.len();
+        let added = listener.queue.len();
+        let removed = self
+            .queued
+            .write()
+            .insert(event, listener)
+            .map_or(0, |old| old.queue.len());
+        let total = self.queued.count.load(Ordering::Relaxed);
+        self.queued
+            .count
+            .store(total - removed + added, Ordering::Release);
+    }
+
+    /// Called only after the last handle to the event has closed.
+    pub(crate) fn remove_listener(&mut self, event: u32) {
+        if let Some(listener) = self.queued.write().remove(&event) {
+            self.queued
+                .count
+                .fetch_sub(listener.queue.len(), Ordering::Release);
         }
     }
 
     /// Removes and returns the first notification matching `wanted` (0: any), plus whether
     /// that listener's queue became empty.
     pub fn pop_matching(&mut self, event: u32, wanted: u32) -> Option<((u32, u32), bool)> {
-        let listener = self.listeners.get_mut(&event)?;
+        let mut listeners = self.queued.write();
+        let listener = listeners.get_mut(&event)?;
         let index = listener
             .queue
             .iter()
             .position(|(id, _)| wanted == 0 || *id == wanted)?;
         let item = listener.queue.remove(index)?;
-        self.queued = self.queued.saturating_sub(1);
+        self.queued.count.fetch_sub(1, Ordering::Release);
         Some((item, listener.queue.is_empty()))
     }
 
@@ -79,14 +140,53 @@ impl Notifications {
         parameter: u32,
     ) -> Result<(), MemoryFault> {
         let area = 1u64 << (id >> AREA_SHIFT);
-        for (&event, listener) in &mut self.listeners {
+        for (&event, listener) in self.queued.write().iter_mut() {
             if listener.areas & area == 0 {
                 continue;
             }
             listener.queue.push_back((id, parameter));
-            self.queued += 1;
+            // Publish before signalling. A worker woken by this event must
+            // consult the kernel even if it started with an empty queue.
+            self.queued.count.fetch_add(1, Ordering::Release);
             super::objects::set_signal_state(memory, event, 1)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_view_counts_only_items_still_queued_across_listeners() {
+        let mut queues = Notifications::default();
+        let worker = queues.pending();
+        let listener = || Listener {
+            areas: 1,
+            queue: VecDeque::from([(XN_SYS_UI, 1), (XN_SYS_SIGNINCHANGED, 1)]),
+        };
+        queues.insert_listener(1, listener());
+        queues.insert_listener(2, listener());
+        assert_eq!(
+            queues.pop_matching(1, XN_SYS_SIGNINCHANGED),
+            Some(((XN_SYS_SIGNINCHANGED, 1), false))
+        );
+        assert_eq!(queues.pop_matching(1, XN_SYS_SIGNINCHANGED), None);
+        assert_eq!(worker.poll(1, XN_SYS_SIGNINCHANGED), Poll::NoMatch);
+        assert_eq!(worker.poll(1, 0), Poll::NeedsKernel);
+        assert_eq!(worker.poll(2, XN_SYS_SIGNINCHANGED), Poll::NeedsKernel);
+        assert_eq!(worker.poll(3, 0), Poll::NoMatch);
+        queues.insert_listener(2, Listener::default());
+        assert_eq!(worker.poll(2, 0), Poll::Empty);
+        {
+            let _publishing = queues.queued.write();
+            assert_eq!(worker.poll(2, 0), Poll::NeedsKernel);
+        }
+        queues.remove_listener(2);
+        assert_eq!(worker.poll(2, 0), Poll::NoMatch);
+        assert!(worker.any());
+        assert_eq!(queues.pop_matching(1, 0), Some(((XN_SYS_UI, 1), true)));
+        assert!(!worker.any());
     }
 }

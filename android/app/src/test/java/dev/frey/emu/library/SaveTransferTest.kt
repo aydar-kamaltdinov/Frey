@@ -126,6 +126,100 @@ class SaveTransferTest {
     }
 
     @Test
+    fun aTruncatedArchiveCannotReplaceLiveSaves() {
+        val zip = exported(profilesWithSaves())
+        val target = temporary.newFolder("truncated", "profiles")
+        val old = "$bob/content/$title/00000001/career/files/old.dat"
+        write(target, old, "original")
+        // Drop only the end-of-central-directory record. All local entries still look complete.
+        val truncated = zip.copyOf(zip.size - 22)
+        val result = runCatching {
+            SaveTransfer.import(target, bob, "Bob", title, "test") { ByteArrayInputStream(truncated) }
+        }
+        assertTrue(result.isFailure)
+        assertEquals("original", target.resolve(old).readText())
+        assertFalse(target.resolve("$bob/settings/$title.bin").exists())
+    }
+
+    @Test
+    fun failurePublishingSettingsRollsBackAlreadyReplacedPackages() {
+        val zip = exported(profilesWithSaves())
+        val target = temporary.newFolder("rollback", "profiles")
+        val old = "$bob/content/$title/00000001/career/files/old.dat"
+        write(target, old, "original")
+        // A file occupies the settings parent, so publishing the second replacement fails.
+        write(target, "$bob/settings", "unrelated")
+        val result = runCatching {
+            SaveTransfer.import(target, bob, "Bob", title, "test") { ByteArrayInputStream(zip) }
+        }
+        assertTrue(result.isFailure)
+        assertEquals("original", target.resolve(old).readText())
+        assertFalse(target.resolve("$bob/content/$title/00000001/career/files/save.dat").exists())
+        assertEquals("unrelated", target.resolve("$bob/settings").readText())
+        assertEquals(listOf(bob), target.list()?.toList())
+    }
+
+    @Test
+    fun importOpensTheSourceOnceAndKeepsNestedSettingsInsideThePackage() {
+        val source = profilesWithSaves()
+        val nested = "content/$title/00000001/career/files/settings/$title.bin"
+        write(source, "$alice/$nested", "nested")
+        val zip = exported(source)
+        val target = temporary.newFolder("single", "profiles")
+        var opens = 0
+        SaveTransfer.import(target, bob, "Bob", title, "test") {
+            check(++opens == 1)
+            ByteArrayInputStream(zip)
+        }
+        assertEquals("nested", target.resolve("$bob/$nested").readText())
+        assertEquals("alice settings", target.resolve("$bob/settings/$title.bin").readText())
+    }
+
+    @Test
+    fun importRejectsRedirectedParents() {
+        val zip = exported(profilesWithSaves())
+        val target = temporary.newFolder("redirected", "profiles")
+        val other = temporary.newFolder("other")
+        val old = "$title/00000001/career/files/old.dat"
+        write(other, old, "original")
+        target.resolve(bob).mkdir()
+        Files.createSymbolicLink(target.resolve("$bob/content").toPath(), other.toPath())
+        val result = runCatching {
+            SaveTransfer.import(target, bob, "Bob", title, "test") { ByteArrayInputStream(zip) }
+        }
+        assertTrue(result.isFailure)
+        assertEquals("original", other.resolve(old).readText())
+    }
+
+    @Test
+    fun changingTheManifestAfterPreviewAbortsImport() {
+        val source = profilesWithSaves()
+        val expected = SaveTransfer.readManifest(ByteArrayInputStream(exported(source)))!!
+        val changed = exported(source, bob)
+        val target = temporary.newFolder("changed", "profiles")
+        val result = runCatching {
+            SaveTransfer.import(target, bob, "Bob", title, "test", expected) { ByteArrayInputStream(changed) }
+        }
+        assertTrue(result.isFailure)
+        assertTrue(target.listFiles()!!.isEmpty())
+    }
+
+    @Test
+    fun failedBackupLeavesOriginalPackagesIntact() {
+        val zip = exported(profilesWithSaves())
+        val target = temporary.newFolder("backup", "profiles")
+        val old = "$bob/content/$title/00000001/career/files/old.dat"
+        write(target, old, "original")
+        target.parentFile!!.resolve("save-backups").writeText("unrelated")
+        val result = runCatching {
+            SaveTransfer.import(target, bob, "Bob", title, "test") { ByteArrayInputStream(zip) }
+        }
+        assertTrue(result.isFailure)
+        assertEquals("original", target.resolve(old).readText())
+        assertFalse(target.resolve("$bob/settings/$title.bin").exists())
+    }
+
+    @Test
     fun an_archive_for_another_game_or_leaving_its_place_is_refused() {
         val target = temporary.newFolder("device2", "profiles")
         val source = exported(profilesWithSaves())

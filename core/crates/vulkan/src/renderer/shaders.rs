@@ -26,8 +26,13 @@ impl Shader {
         &self.module.interface
     }
 
-    fn new(module: std::sync::Arc<LazyShaderModule>) -> Self {
+    fn new(module: std::sync::Arc<LazyShaderModule>, words: &[u32], stage: Stage) -> Self {
         Self {
+            export_streams: if module.interface.memexport {
+                memexport::Streams::for_shader(words, stage)
+            } else {
+                None
+            },
             vertex_plan: vertex_upload::VertexPlan::new(&module.interface),
             module,
             program: Err("not prepared".into()),
@@ -179,7 +184,7 @@ impl VulkanRenderer {
                         translated,
                         self.shader_compile_stats.clone(),
                     );
-                    return Ok(Shader::new(module));
+                    return Ok(Shader::new(module, words, stage));
                 }
                 Ok(None) => self.shader_paths.not_inspectable += 1,
                 Err(reason) => {
@@ -192,7 +197,7 @@ impl VulkanRenderer {
         }
         shader::SHOW_THIS.with(|this| this.set(show));
         shader::CAPTURE_THIS.with(|this| this.set(capture));
-        let mut shader = Shader::new(LazyShaderModule::compile(device, recipe)?);
+        let mut shader = Shader::new(LazyShaderModule::compile(device, recipe)?, words, stage);
         if self.interpreter.is_some() && interpreter_mode() != InterpreterMode::Off {
             shader.program =
                 self.prepare_program(words, stage, shader.interface(), kinds, &control);

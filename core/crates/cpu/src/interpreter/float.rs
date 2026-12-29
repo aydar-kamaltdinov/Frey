@@ -293,7 +293,7 @@ fn directed(nearest: f64, error: f64, mode: u32) -> f64 {
     match mode {
         ROUND_UP if error > 0.0 => nearest.next_up(),
         ROUND_DOWN if error < 0.0 => nearest.next_down(),
-        ROUND_TOWARD_ZERO if error != 0.0 && (error < 0.0) != (nearest < 0.0) => {
+        ROUND_TOWARD_ZERO if nearest != 0.0 && error != 0.0 && (error < 0.0) != (nearest < 0.0) => {
             if nearest > 0.0 {
                 nearest.next_down()
             } else {
@@ -328,13 +328,40 @@ fn rounded_add(a: f64, b: f64, mode: u32) -> f64 {
     directed(sum, error, mode)
 }
 
+/// Sign of the exact difference a*c - (high + low), where high is the rounded
+/// sum and low its exact residual. Only the sign matters to directed rounding.
+fn product_error(a: f64, c: f64, high: f64, low: f64) -> f64 {
+    // A 106-bit product can have bits below the subnormal range only in the
+    // first 53 normal binades or below. Outside that range a tie is exact.
+    const TINY_LIMIT: f64 = f64::MIN_POSITIVE * (1u64 << f64::MANTISSA_DIGITS) as f64;
+    const SCALE: f64 = (1u128 << (2 * f64::MANTISSA_DIGITS)) as f64;
+    let difference = a.mul_add(c, -high);
+    if difference != low || high.abs() > TINY_LIMIT {
+        return difference - low;
+    }
+    // A nonzero product may be smaller than even half a subnormal. A zero
+    // high part means the entire sum is zero (both addends are representable).
+    if high == 0.0 {
+        return if a == 0.0 || c == 0.0 {
+            0.0
+        } else {
+            a.signum() * c.signum()
+        };
+    }
+    // Near cancellation the product has at most 106 significant bits. Its
+    // difference from high can underflow before the comparison to low. Scale
+    // all terms exactly to expose those bits. Here a*c is close to high and
+    // neither factor can exceed 2^105 even with a minimum subnormal partner.
+    (a * SCALE).mul_add(c, -(high * SCALE)) - low * SCALE
+}
+
 fn rounded_multiply(a: f64, b: f64, mode: u32) -> f64 {
     let product = a * b;
     if mode == ROUND_NEAREST || !a.is_finite() || !b.is_finite() {
         return product;
     }
     let error = if product.is_finite() {
-        a.mul_add(b, -product)
+        product_error(a, b, product, 0.0)
     } else {
         0.0
     };
@@ -346,9 +373,9 @@ fn rounded_divide(a: f64, b: f64, mode: u32) -> f64 {
     if mode == ROUND_NEAREST || !a.is_finite() || !b.is_finite() || b == 0.0 {
         return quotient;
     }
-    // a - q*b exactly: its sign over b's is the error's
+    // The sign of (a - q*b) divided by the sign of b is the error's sign.
     let remainder = if quotient.is_finite() {
-        (-quotient).mul_add(b, a)
+        product_error(-quotient, b, -a, 0.0)
     } else {
         0.0
     };
@@ -360,7 +387,7 @@ fn rounded_sqrt(b: f64, mode: u32) -> f64 {
     if mode == ROUND_NEAREST || !root.is_finite() || root == 0.0 {
         return root;
     }
-    directed(root, (-root).mul_add(root, b), mode)
+    directed(root, product_error(-root, root, -b, 0.0), mode)
 }
 
 /// To single precision in rounding mode `mode`. A directed double result rounded again the
@@ -417,20 +444,23 @@ fn rounded_fma(a: f64, c: f64, b: f64, mode: u32) -> f64 {
     if !nearest.is_finite() {
         return directed(nearest, 0.0, mode);
     }
-    let product = a * c;
-    if nearest == 0.0 && mode == ROUND_DOWN && product.is_sign_negative() != b.is_sign_negative() {
+    // Compare a*c with the exact difference nearest - b. If this difference
+    // overflows, all three terms are large enough to halve without losing bits.
+    let (high, low) = two_sum(nearest, -b);
+    let error = if high.is_finite() {
+        product_error(a, c, high, low)
+    } else {
+        let (high, low) = two_sum(nearest * 0.5, -b * 0.5);
+        product_error(a * 0.5, c, high, low)
+    };
+    // Only an exact cancellation gets the sign chosen by round-down.
+    if nearest == 0.0
+        && error == 0.0
+        && mode == ROUND_DOWN
+        && (a.is_sign_negative() ^ c.is_sign_negative()) != b.is_sign_negative()
+    {
         return -0.0;
     }
-    // TwoProd + TwoSum gives the sign of (a*c + b) - nearest for normal finite products.
-    let error = if product.is_finite() {
-        let ep = a.mul_add(c, -product);
-        let (s1, e1) = two_sum(product, b);
-        let (s2, e2) = two_sum(s1, -nearest);
-        let (t, et) = two_sum(e1, ep);
-        (s2 + t) + (e2 + et)
-    } else {
-        0.0
-    };
     directed(nearest, error, mode)
 }
 
@@ -669,6 +699,27 @@ mod tests {
         assert_eq!(
             double_to_single_bits(above_half, ROUND_TOWARD_ZERO),
             1.0f32.to_bits()
+        );
+    }
+
+    #[test]
+    fn directed_rounding_keeps_the_sign_of_tiny_residuals() {
+        let tiny = f64::from_bits(1);
+        assert_eq!(rounded_multiply(tiny, 0.5, ROUND_UP), tiny);
+        assert_eq!(rounded_multiply(-tiny, 0.5, ROUND_DOWN), -tiny);
+        assert_eq!(
+            rounded_divide(-tiny, 2.0, ROUND_TOWARD_ZERO).to_bits(),
+            (-0.0f64).to_bits()
+        );
+        assert_eq!(rounded_fma(tiny, tiny, -0.0, ROUND_DOWN).to_bits(), 0);
+        assert_eq!(
+            rounded_fma(-tiny, tiny, 1.0, ROUND_DOWN),
+            1.0f64.next_down()
+        );
+        assert_eq!(rounded_fma(tiny, tiny, 1.0, ROUND_UP), 1.0f64.next_up());
+        assert_eq!(
+            rounded_sqrt(tiny * 2.0, ROUND_DOWN).next_up(),
+            rounded_sqrt(tiny * 2.0, ROUND_UP)
         );
     }
 

@@ -65,10 +65,8 @@ fn finish(call: &mut Call, overlapped: u32, result: u32) -> Result<Outcome, Fail
     }
     let status = hresult_from_win32(result);
     let thread = call.current_thread();
-    call.memory.write_u32(
-        thread + crate::kernel::layout::thread::LAST_ERROR,
-        status,
-    )?;
+    call.memory
+        .write_u32(thread + crate::kernel::layout::thread::LAST_ERROR, status)?;
     Ok(Outcome::Return(status.into()))
 }
 

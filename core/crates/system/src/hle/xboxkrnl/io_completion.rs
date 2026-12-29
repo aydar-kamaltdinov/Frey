@@ -114,6 +114,7 @@ pub fn query(call: &mut Call) -> Result<Outcome, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hle::xboxkrnl::files;
     use crate::{hle, kernel::scheduler::Wait, memory::GuestMemory};
     use frey_cpu::state::ThreadState;
 
@@ -123,11 +124,15 @@ mod tests {
     const STATUS: u32 = OUT + 12;
     const POLL: u32 = OUT + 24;
 
-    fn invoke(call: &mut Call, name: &str, args: &[u32]) -> Outcome {
+    fn arguments(call: &mut Call, args: &[u32]) {
         call.state.gpr[3..11].fill(0);
         for (reg, arg) in call.state.gpr[3..].iter_mut().zip(args) {
             *reg = u64::from(*arg);
         }
+    }
+
+    fn invoke(call: &mut Call, name: &str, args: &[u32]) -> Outcome {
+        arguments(call, args);
         hle::find("xboxkrnl.exe", name).unwrap()(call).unwrap()
     }
 
@@ -275,6 +280,118 @@ mod tests {
             },
         );
         call.kernel.handles.insert(object)
+    }
+
+    #[test]
+    fn file_apc_is_published_only_when_the_worker_finishes_the_read() {
+        with_port(|call, _| {
+            let handle = asynchronous_file(call, b"abcd");
+            let (data, pcr, thread) = (OUT + 128, OUT + 512, OUT + 1024);
+            call.state.gpr[13] = pcr.into();
+            call.memory
+                .write_u32(pcr + crate::kernel::layout::pcr::CURRENT_THREAD, thread)
+                .unwrap();
+            arguments(call, &[handle, 0, 11, 22, STATUS, data, 8, 0]);
+            let read = files::prepare_read_file(call, files::FileBuffer::Buffer(data))
+                .unwrap()
+                .unwrap();
+            assert!(call.kernel.user_apcs.is_empty());
+            assert!(read.notify.needed()); // No event or port, only an APC.
+            files::execute_prepared_read(&read, &mut call.memory.view()).unwrap();
+            assert_eq!(
+                call.memory.read_u32(data).unwrap(),
+                u32::from_be_bytes(*b"abcd")
+            );
+            assert_eq!(call.memory.read_u64(STATUS).unwrap(), 4);
+            assert!(call.kernel.user_apcs.is_empty());
+            let result = files::finish_prepared_read(&read, call.memory, call.kernel).unwrap();
+            assert!(matches!(result, Outcome::Return(code) if code == status::PENDING as u64));
+            assert_eq!(call.kernel.user_apcs[&thread], [[11, 22, STATUS]]);
+
+            expect(
+                call,
+                "NtWriteFile",
+                &[handle, 0, 33, 44, STATUS, data, 2, 0],
+                0,
+            );
+            assert_eq!(call.memory.read_u64(STATUS).unwrap(), 2);
+            assert_eq!(
+                call.kernel.user_apcs[&thread],
+                [[11, 22, STATUS], [33, 44, STATUS]]
+            );
+        });
+    }
+
+    #[test]
+    fn file_apcs_are_not_queued_for_rejected_requests() {
+        with_port(|call, _| {
+            let handle = asynchronous_file(call, b"a");
+            let data = OUT + 128;
+            for name in ["NtReadFile", "NtWriteFile"] {
+                expect(
+                    call,
+                    name,
+                    &[0, 0, 11, 22, STATUS, data, 1, 0],
+                    status::INVALID_HANDLE,
+                );
+            }
+            let object = call.kernel.handles.object(handle).unwrap();
+            let file = call.kernel.files.open.get_mut(&object).unwrap();
+            file.writable = None;
+            file.node = crate::kernel::files::Node::Directory;
+            let args = [handle, 0, 11, 22, STATUS, data, 1, 0];
+            expect(call, "NtReadFile", &args, status::INVALID_DEVICE_REQUEST);
+            expect(call, "NtWriteFile", &args, status::MEDIA_WRITE_PROTECTED);
+            assert!(call.kernel.user_apcs.is_empty());
+        });
+    }
+
+    #[test]
+    fn file_apcs_are_not_queued_on_a_guest_memory_fault() {
+        with_port(|call, _| {
+            let handle = asynchronous_file(call, b"a");
+            let unmapped = OUT + 4096;
+            arguments(call, &[handle, 0, 11, 22, STATUS, unmapped, 1, 0]);
+            assert!(matches!(
+                files::nt_write_file(call),
+                Err(Failure::Memory(_))
+            ));
+            assert!(matches!(files::nt_read_file(call), Err(Failure::Memory(_))));
+            assert!(call.kernel.user_apcs.is_empty());
+        });
+    }
+
+    #[test]
+    fn file_apcs_follow_the_same_completion_boundary_as_events() {
+        with_port(|call, _| {
+            let handle = asynchronous_file(call, b"");
+            let data = OUT + 128;
+            expect(call, "NtCreateEvent", &[OUT, 0, 0, 0], 0);
+            let event = call.memory.read_u32(OUT).unwrap();
+            let object = call.kernel.handles.object(event).unwrap();
+            // EOF is returned during preparation. Only the status block is written.
+            let read = [handle, event, 11, 22, STATUS, data, 1, 0];
+            expect(call, "NtReadFile", &read, status::END_OF_FILE);
+            assert_eq!(
+                call.memory.read_u64(STATUS).unwrap(),
+                u64::from(status::END_OF_FILE) << 32
+            );
+            assert_eq!(objects::signal_state(call.memory, object).unwrap(), 0);
+            assert!(call.kernel.user_apcs.is_empty());
+
+            // A write the storage rejected has completed, with zero bytes and an error.
+            let offset = OUT + 64;
+            call.memory.write_u64(offset, u64::MAX).unwrap();
+            let write = [handle, event, 33, 44, STATUS, data, 1, offset];
+            expect(call, "NtWriteFile", &write, status::IO_DEVICE_ERROR);
+            assert_eq!(
+                call.memory.read_u64(STATUS).unwrap(),
+                u64::from(status::IO_DEVICE_ERROR) << 32
+            );
+            assert_eq!(objects::signal_state(call.memory, object).unwrap(), 1);
+            let thread = call.current_thread();
+            assert_eq!(call.kernel.user_apcs[&thread], [[33, 44, STATUS]]);
+        });
     }
 
     #[test]

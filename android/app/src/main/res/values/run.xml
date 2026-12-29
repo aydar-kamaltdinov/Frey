@@ -11,6 +11,7 @@
     <string name="run_record">Record frames</string>
     <string name="run_resume">Resume</string>
     <string name="run_close">Close game</string>
+    <string name="run_save_error">Frey could not save all changes. Recent progress may be lost.</string>
     <string name="run_load_error">Failed to load: %1$s</string>
     <string name="run_recording">Recording %1$d frames into %2$s</string>
 </resources>

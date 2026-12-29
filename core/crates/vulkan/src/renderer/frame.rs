@@ -78,10 +78,13 @@ impl VulkanRenderer {
     pub(crate) fn device(&self) -> &ash::Device {
         self.context.vk()
     }
+    /// The texture decoder builds one compute pipeline outside the graphics pool.
+    pub(super) fn cache_pipeline_count(&self, graphics: u64) -> u64 {
+        graphics + u64::from(self.texture_decoder.is_some())
+    }
     /// `Renderer::frame_end` without its time accounting
     pub(super) fn end_frame(&mut self, bus: &mut dyn GpuBus, front_buffer: u32) {
         self.frames += 1;
-        self.pipeline_cache.save(&self.context.device, false);
         self.update_presenter();
         self.log_front_buffer(front_buffer);
         if !self.present_front_buffer(bus, front_buffer) && !crate::present::active() {
@@ -89,13 +92,15 @@ impl VulkanRenderer {
         }
         // Exported memory into memory once done, without waiting (`publish_exports`)
         if let Err(error) = self.publish_exports(bus) {
-            self.log
-                .push(format!("memory export at frame end: {error}"));
+            return self
+                .rec
+                .fail_readback(format!("memory export at frame end: {error}"));
         }
-        if self.flush().is_ok() {
-            self.gpu_timing
-                .trace_frame_boundary(self.frames, self.submissions);
+        if let Err(error) = self.flush() {
+            return self.rec.fail_readback(format!("frame submission: {error}"));
         }
+        self.gpu_timing
+            .trace_frame_boundary(self.frames, self.submissions);
         // At most one frame queued ahead of the screen: the GPU finishes the previous frame
         // before this thread takes the next one's commands. Frames queued deeper only add
         // latency ("buffer-stuffing", Android frame pacing guide; libretro's Hard GPU Sync
@@ -144,6 +149,10 @@ impl VulkanRenderer {
 }
 
 impl Renderer for VulkanRenderer {
+    fn on_failure(&mut self, handler: frey_gpu::renderer::FailureHandler) {
+        self.rec.on_failure(handler);
+    }
+
     fn captures_extents(&self) -> bool {
         self.extents.is_some()
     }
@@ -202,22 +211,41 @@ impl Renderer for VulkanRenderer {
     }
 
     fn materialize_gpu_read(&mut self, bus: &mut dyn GpuBus, physical: u32) {
-        self.cpu_reads.asked(physical & !0xFFF);
+        self.cpu_reads
+            .asked(physical & !0xFFF, writeback::ReadSource::Immediate);
         self.materialize_gpu_range(bus, physical & !0xFFF, 4096, true);
         self.cpu_reads.answered(bus);
     }
 
     fn request_gpu_read(&mut self, bus: &mut dyn GpuBus, physical: u32) {
-        self.cpu_reads.asked(physical & !0xFFF);
+        self.cpu_reads
+            .asked(physical & !0xFFF, writeback::ReadSource::Queued);
         self.materialize_gpu_range(bus, physical & !0xFFF, 4096, false);
         self.cpu_reads.answered(bus);
     }
 
+    fn caches_invalidated(&mut self, physical: u32, bytes: u32) {
+        self.texture_flushes.flush_range(physical, bytes);
+    }
+
+    fn texture_cache_invalidated(&mut self) {
+        self.texture_flushes.flush_all();
+    }
+
+    fn forget_texture_flushes(&mut self) {
+        self.texture_flushes.forget();
+    }
+
     fn idle(&mut self, bus: &mut dyn GpuBus) {
+        if self.rec.failed() {
+            return;
+        }
         // Exported memory goes to the GPU and into memory as soon as it is done, without
         // waiting here (`publish_exports`)
         if let Err(error) = self.publish_exports(bus) {
-            self.log.push(format!("memory export at idle: {error}"));
+            return self
+                .rec
+                .fail_readback(format!("memory export at idle: {error}"));
         }
         let flush_samples =
             !self.slot.sample_events.is_empty() && occlusion_results() == OcclusionResults::Exact;
@@ -225,12 +253,15 @@ impl Renderer for VulkanRenderer {
         if flush_samples || flush_writebacks {
             // The title may poll memory for these counts or write-backs and send nothing until
             // they arrive: their work goes to the GPU now
-            if flush_samples && debug().sample_wait {
-                if let Err(error) = self.finish_for("sample counts") {
-                    self.log.push(format!("sample count finish: {error}"));
-                }
-            } else if let Err(error) = self.flush() {
-                self.log.push(format!("idle results flush: {error}"));
+            let result = if flush_samples && debug().sample_wait {
+                self.finish_for("sample counts")
+            } else {
+                self.flush()
+            };
+            if let Err(error) = result {
+                return self
+                    .rec
+                    .fail_readback(format!("idle results submission: {error}"));
             }
         }
         // Only requested copies may block. Poll other transfers and
@@ -275,32 +306,47 @@ impl Renderer for VulkanRenderer {
                 .any(|flight| !flight.slot.sample_events.is_empty())
     }
 
-    fn work_recorded(&self) -> u64 {
-        // Private images stay ordered on the queue. CPU reads of GPU-owned resolves
-        // trap, and DMA inputs are snapshotted or pinned until safe to overwrite.
-        // Only results published to guest RAM must delay a guest fence or interrupt.
-        let exporting = self
-            .exports_pending
+    fn arm_result_wake(&mut self) -> bool {
+        self.watch_front_submission()
+    }
+
+    fn exports_recorded(&self) -> u64 {
+        // Records move to exports_ready on retirement, before complete_work puts
+        // them in RAM. Keep the ticket across both transitions.
+        self.exports_pending
             .last()
-            .is_some_and(|export| export.submission == self.submissions);
-        if exporting || !self.slot.sample_events.is_empty() || !self.writebacks_recorded.is_empty() {
+            .map_or(self.last_export, |export| export.submission + 1)
+    }
+
+    fn work_recorded(&self) -> u64 {
+        if !self.slot.sample_events.is_empty() || !self.writebacks_recorded.is_empty() {
             self.submissions + 1
         } else {
-            self.last_guest_write
+            self.last_guest_write.max(self.exports_recorded())
         }
     }
 
     fn complete_work(&mut self, bus: &mut dyn GpuBus) -> u64 {
+        use frey_gpu::renderer::FAILED_TICKET;
         if self.rec.failed() {
-            // Nothing will complete any more: the title must not wait for it forever
-            return u64::MAX;
+            return FAILED_TICKET;
         }
-        self.poll();
-        self.apply_ready_exports(bus);
+        if let Err(error) = self.poll_ready() {
+            self.rec
+                .fail_readback(format!("retiring a guest fence: {error}"));
+            return FAILED_TICKET;
+        }
+        if self.apply_ready_exports(bus).is_err() {
+            return FAILED_TICKET;
+        }
         if !self.sample_writes.is_empty() || !self.writebacks_ready.is_empty() {
             self.write_back(bus);
         }
-        self.completed_submissions()
+        if self.rec.failed() {
+            FAILED_TICKET
+        } else {
+            self.completed_submissions()
+        }
     }
 
     fn submit_work(&mut self, ticket: u64, now: bool) {
@@ -308,14 +354,15 @@ impl Renderer for VulkanRenderer {
             return;
         }
         if let Err(error) = self.flush() {
-            self.log.push(format!("submission for a fence: {error}"));
+            self.rec
+                .fail_readback(format!("submission for a fence: {error}"));
         }
     }
 
     fn finish_work(&mut self, ticket: u64) {
         if let Err(error) = self.finish_submissions(ticket) {
-            self.log
-                .push(format!("wait for the stream's own writes: {error}"));
+            self.rec
+                .fail_readback(format!("waiting for guest memory: {error}"));
         }
     }
 
@@ -358,10 +405,18 @@ impl Renderer for VulkanRenderer {
         if self.slot.queries_ended + 1 >= SAMPLE_QUERIES {
             // The pool is full: the next recording opens a query of its own
             if let Err(error) = self.flush() {
-                self.log.push(format!("sample count flush: {error}"));
+                self.rec
+                    .fail_readback(format!("sample count flush: {error}"));
             }
         }
         true
+    }
+
+    fn sample_ticket(&self) -> u64 {
+        match occlusion_results() {
+            OcclusionResults::Exact => self.work_recorded(),
+            OcclusionResults::Previous => 0, // Already answered by sample_count.
+        }
     }
 
     fn viz_query(&mut self, word: u32) {
@@ -403,13 +458,11 @@ impl Renderer for VulkanRenderer {
         }
         self.visibility.reset();
         self.end_frame(bus, front_buffer);
-        self.busy_nanos += crate::frame_costs::now_nanos() - began;
-        // Pipelines the threads made since: the disk cache has them to save
         let (pipelines_made, pipeline_nanos) = self.pipeline_pool.counters();
-        for _ in self.pipelines_seen..pipelines_made {
-            self.pipeline_cache.note_created();
-        }
-        self.pipelines_seen = pipelines_made;
+        let completed = self.cache_pipeline_count(pipelines_made);
+        self.pipeline_cache
+            .save(&self.context.device, completed, false);
+        self.busy_nanos += crate::frame_costs::now_nanos() - began;
         let counters = crate::frame_costs::Counters {
             busy: self.busy_nanos,
             shader_nanos: self.shader_nanos.0,
@@ -569,6 +622,7 @@ impl Renderer for VulkanRenderer {
 
     fn report(&self) -> String {
         let mut report = self.diagnostic_report();
+        report.push_str(&format!("\n  {}\n", self.texture_flushes.report()));
         if self.visibility.references > 0 {
             report.push_str(&format!(
                 "\n  visibility: {} references, {} conditional draws, {} batches, enabled {}\n",

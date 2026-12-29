@@ -214,7 +214,6 @@ impl IndexCache {
         submission: u64,
         version: impl FnOnce() -> Option<u32>,
     ) -> Found {
-        self.page_volatility.expire(frame);
         if self.page_volatility.is_volatile(start, bytes, frame) {
             self.volatile += 1;
             return Found::Unkept;
@@ -359,16 +358,9 @@ mod tests {
         packed.data.packed_count = NonZeroU32::new(5);
         cache.insert(key(), packed);
 
-        let Found::Hit(hit) = cache.find(
-            key(),
-            0x1000,
-            12,
-            1,
-            Some(1),
-            true,
-            1,
-            || panic!("epoch matched"),
-        ) else {
+        let Found::Hit(hit) = cache.find(key(), 0x1000, 12, 1, Some(1), true, 1, || {
+            panic!("epoch matched")
+        }) else {
             panic!("expected a cached list");
         };
         assert_eq!(hit.last_used, 1);
@@ -438,9 +430,8 @@ mod tests {
                 cache.find(k, k.base, 12, u64::from(version) + 1, None, false, 1, || Some(version)),
                 Found::Miss(checked) if checked == version
             ));
-            let volatile = cache.observe_before_watch(k.base, 12, u64::from(version) + 1, |_| {
-                Some(version)
-            });
+            let volatile =
+                cache.observe_before_watch(k.base, 12, u64::from(version) + 1, |_| Some(version));
             assert_eq!(volatile, version == 4);
             if !volatile {
                 let place = cache.place(k, 6, u64::from(version)).unwrap();

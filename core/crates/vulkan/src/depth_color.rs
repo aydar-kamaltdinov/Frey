@@ -35,23 +35,29 @@ const VERTICES: u32 = 3;
 /// The fragment shader's push constants: source displacement, stencil source/value and
 /// depth number format. The ivec2 comes first so the following scalars need no padding.
 const PUSH_BYTES: u32 = 20;
-const FLOAT24_MANTISSA_BITS: u32 = 20;
-const FLOAT24_EXPONENT_BIAS: u32 = 15;
 
-/// RB_DEPTH_CLEAR's depth field, interpreted in the depth target's number format.
-pub(crate) fn clear_depth(bits: u32, floating: bool) -> f32 {
-    let bits = bits >> 8;
-    if !floating {
-        return bits as f32 / 0xFF_FFFF as f32;
+/// The numeric centre is used when decoding guest textures and for MSAA.
+pub(crate) fn clear_depth(word: u32, floating: bool) -> f32 {
+    frey_gpu::edram::format::DepthFormat::from_field(floating as u32)
+        .decode(word)
+        .0
+}
+
+/// A single-sample D32 image holds the lowest f32 rounding to this E4M20
+/// code. The midpoint belongs to the even code, so odd codes start one
+/// float later. Repacking the image recovers the original EDRAM bits.
+pub(crate) fn attachment_depth(word: u32, floating: bool) -> f32 {
+    let depth = clear_depth(word, floating);
+    if !floating || depth == 0.0 {
+        return depth;
     }
-    let exponent = bits >> FLOAT24_MANTISSA_BITS;
-    let mantissa = bits & ((1 << FLOAT24_MANTISSA_BITS) - 1);
-    let value = if exponent == 0 {
-        mantissa as f32 * 2f32.powi(1 - FLOAT24_EXPONENT_BIAS as i32 - FLOAT24_MANTISSA_BITS as i32)
+    let midpoint = if depth <= 2f32.powi(-14) {
+        (depth - 2f32.powi(-35)).to_bits()
     } else {
-        f32::from_bits(((exponent + 127 - FLOAT24_EXPONENT_BIAS) << 23) | (mantissa << 3))
+        depth.to_bits() - 4
     };
-    value.min(1.0)
+    let code = (word >> 8).min(0xF0_0000);
+    f32::from_bits(midpoint + (code & 1))
 }
 
 /// The stencil byte of the packed colour
@@ -259,7 +265,7 @@ impl DepthColorPipeline {
             render_area,
             areas,
             stencil,
-            floating_depth,
+            floating_depth as u32,
             delta,
         );
     }
@@ -274,8 +280,12 @@ impl DepthColorPipeline {
         numeric: vk::ImageView,
         area: vk::Rect2D,
         floating_depth: bool,
+        source_samples: u32,
         delta: [i32; 2],
     ) {
+        // Bit 1 asks the numeric output to undo the D32 lower-bound encoding.
+        // A resolved MSAA source already contains numeric depth.
+        let lower_bound = floating_depth && source_samples == 1;
         self.record_outputs(
             device,
             command,
@@ -285,7 +295,7 @@ impl DepthColorPipeline {
             area,
             &[area],
             Stencil::Image,
-            floating_depth,
+            floating_depth as u32 | ((lower_bound as u32) << 1),
             delta,
         );
     }
@@ -300,7 +310,7 @@ impl DepthColorPipeline {
         render_area: vk::Rect2D,
         areas: &[vk::Rect2D],
         stencil: Stencil,
-        floating_depth: bool,
+        depth_flags: u32,
         delta: [i32; 2],
     ) {
         if areas.is_empty() {
@@ -321,7 +331,7 @@ impl DepthColorPipeline {
             delta[1] as u32,
             use_constant,
             constant,
-            floating_depth as u32,
+            depth_flags,
         ];
         let mut push = [0u8; PUSH_BYTES as usize];
         for (out, word) in push.chunks_exact_mut(4).zip(words) {
@@ -615,6 +625,31 @@ mod tests {
     }
 
     #[test]
+    fn float24_attachment_edges_round_trip_and_exclude_the_preceding_float() {
+        use frey_gpu::edram::format::DepthFormat::Float24;
+        assert_eq!(attachment_depth(0xff, true), 0.0);
+        for exponent in 0..=15 {
+            for mantissa in [0, 1, 2, 3, 0x7ffff, 0x80000, 0xffffe, 0xfffff] {
+                let code = (exponent << 20) | mantissa;
+                if !(1..=0xF0_0000).contains(&code) {
+                    continue;
+                }
+                let edge = attachment_depth(code << 8 | 0xff, true);
+                assert_eq!(Float24.encode(edge, 0) >> 8, code);
+                assert_eq!(
+                    Float24.encode(f32::from_bits(edge.to_bits() - 1), 0) >> 8,
+                    code - 1
+                );
+            }
+        }
+        assert_eq!(
+            attachment_depth(u32::MAX, true),
+            attachment_depth(0xf000_0000, true)
+        );
+        assert_eq!(attachment_depth(u32::MAX, false), 1.0);
+    }
+
+    #[test]
     fn floating_depth_clear_decodes_normal_and_subnormal_fields() {
         for (bits, expected) in [
             (0, 0.0),
@@ -690,8 +725,8 @@ mod tests {
         pipeline
             .prepare_resolve(&context)
             .expect("depth resolve pipeline");
-        let dual = Some({
-            [vk::Format::R32_SFLOAT, TARGET_FORMAT, TARGET_FORMAT].map(|format| {
+        let dual = [(false, 1), (true, 1), (true, 4)].map(|(floating, samples)| {
+            let images = [TARGET_FORMAT, vk::Format::R32_SFLOAT].map(|format| {
                 context
                     .image(
                         WIDTH + 2,
@@ -701,7 +736,8 @@ mod tests {
                         vk::ImageAspectFlags::COLOR,
                     )
                     .unwrap()
-            })
+            });
+            (floating, samples, images)
         });
         let staging = context
             .buffer(
@@ -712,8 +748,9 @@ mod tests {
             .unwrap();
         let depths = [
             0.0f32,
-            2f32.powi(-34),
-            2f32.powi(-14),
+            // Lower bounds for codes 1 (odd) and 0x100000 (even).
+            f32::from_bits(2f32.powi(-35).to_bits() + 1),
+            2f32.powi(-14) - 2f32.powi(-35),
             0.25,
             0.5,
             1.0,
@@ -809,8 +846,8 @@ mod tests {
                         [0, 0],
                     );
                 }
-                if let Some(dual) = &dual {
-                    for image in dual {
+                for (floating, samples, images) in &dual {
+                    for image in images {
                         barrier(
                             device,
                             command,
@@ -836,33 +873,25 @@ mod tests {
                             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                         );
                     }
-                    for (packed, floating) in dual[1..].iter().zip([false, true]) {
-                        barrier(
-                            device,
-                            command,
-                            &dual[0],
-                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                        );
-                        pipeline.record_resolve(
-                            device,
-                            command,
-                            set,
-                            packed.view,
-                            dual[0].view,
-                            vk::Rect2D {
-                                offset: vk::Offset2D { x: 1, y: 0 },
-                                ..area
-                            },
-                            floating,
-                            [-1, 0],
-                        );
-                    }
+                    pipeline.record_resolve(
+                        device,
+                        command,
+                        set,
+                        images[0].view,
+                        images[1].view,
+                        vk::Rect2D {
+                            offset: vk::Offset2D { x: 1, y: 0 },
+                            ..area
+                        },
+                        *floating,
+                        *samples,
+                        [-1, 0],
+                    );
                 }
             })
             .unwrap();
         // Independent literal encodings: [0, min subnormal, min normal, 1/4, 1/2, 1].
-        let encodings = [
+        let encodings: [[u32; WIDTH as usize]; 2] = [
             [0, 0, 0x000400, 0x400000, 0x800000, 0xFFFFFF, 0, 0],
             [0, 1, 0x100000, 0xD00000, 0xE00000, 0xF00000, 0, 0],
         ];
@@ -884,26 +913,34 @@ mod tests {
                 ];
                 assert_eq!(pixel, expected, "pixel {index}, depth {}", depths[index]);
             }
-            if let Some(dual) = &dual {
+            for (_, _, [packed, _]) in dual
+                .iter()
+                .filter(|(floating, ..)| *floating as usize == mode)
+            {
                 let result = context
-                    .read_image(&dual[mode + 1], vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .read_image(packed, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                     .unwrap();
                 assert_eq!(&result[4..4 + DEPTH_BYTES], pixels);
                 assert_eq!(&result[..4], &[255; 4]);
                 assert_eq!(&result[4 + DEPTH_BYTES..], &[255; 4]);
             }
         }
-        if let Some(dual) = dual {
-            let expected = context
-                .read_image(&depth, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                .unwrap();
+        let source = context
+            .read_image(&depth, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .unwrap();
+        for (floating, samples, images) in &dual {
             let numeric = context
-                .read_image(&dual[0], vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .read_image(&images[1], vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                 .unwrap();
-            assert_eq!(&numeric[4..4 + DEPTH_BYTES], expected);
+            if *floating && *samples == 1 {
+                let expected = encodings[1].map(|code| clear_depth(code << 8, true).to_le_bytes());
+                assert_eq!(&numeric[4..4 + DEPTH_BYTES], expected.as_flattened());
+            } else {
+                assert_eq!(&numeric[4..4 + DEPTH_BYTES], source);
+            }
             assert_eq!(&numeric[..4], &1.0f32.to_le_bytes());
             assert_eq!(&numeric[4 + DEPTH_BYTES..], &1.0f32.to_le_bytes());
-            for target in &dual {
+            for target in images {
                 context.destroy_image(target);
             }
         }

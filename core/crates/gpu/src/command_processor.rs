@@ -20,7 +20,7 @@ mod draw_reads;
 
 use std::collections::BTreeMap;
 
-use crate::bus::{GpuBus, PHYSICAL_MASK};
+use crate::bus::{physical_address, GpuBus, PHYSICAL_MASK};
 use crate::pm4::opcodes::*;
 use crate::pm4::Packet;
 use crate::registers::*;
@@ -48,14 +48,16 @@ fn log_skipped() -> bool {
 }
 
 /// Whether registers `first..first + count` take a plain store run: no scratch register
-/// (mirrored to memory), no CP_INT_ACK (clears interrupt status), no WAIT_UNTIL, no display
-/// controller register (`Registers::plain_run`)
+/// (mirrored to memory), no CP_INT_ACK (clears interrupt status), no WAIT_UNTIL, no cache
+/// controls or display controller register (`Registers::plain_run`)
 fn plain_register_run(first: u32, count: u32) -> bool {
     let end = first.saturating_add(count);
     let scratch_end = SCRATCH_REG0 + SCRATCH_REGISTER_COUNT;
     !(first < scratch_end && end > SCRATCH_REG0)
         && !(first <= CP_INT_ACK && end > CP_INT_ACK)
         && !(first <= completion::WAIT_UNTIL && end > completion::WAIT_UNTIL)
+        && !(first <= COHER_BASE_HOST && end > COHER_SIZE_HOST)
+        && !(first <= TC_CNTL_STATUS && end > TC_CNTL_STATUS)
         && Registers::plain_run(first, count)
 }
 
@@ -102,7 +104,7 @@ pub struct Ring {
 /// What the processor did in one `process` call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Progress {
-    /// Read pointer reached the write pointer
+    /// No packets to process, including after a terminal renderer failure.
     Idle,
     /// A WAIT_REG_MEM condition does not hold yet; call again later
     Waiting,
@@ -111,6 +113,20 @@ pub enum Progress {
 #[derive(Debug)]
 pub struct Statistics {
     pub packets: u64,
+    /// Calls to process, including calls that only service renderer results.
+    pub process_calls: u64,
+    /// Calls that attempted no packet, not necessarily idle on the renderer.
+    pub no_packet_polls: u64,
+    /// WAIT_REG_MEM checks, excluding predicated skips and failed readbacks.
+    pub wait_checks: u64,
+    /// Checks that stopped the stream, including unsuccessful retries.
+    pub wait_blocked: u64,
+    /// Checks of the same stopped packet with no intervening packet.
+    pub wait_retries: u64,
+    /// Retries still blocked on exactly the same predicate and masked value.
+    pub wait_retries_unchanged: u64,
+    /// Packet ordinal and physical address expected on resuming a blocked wait.
+    retry_at: Option<(u64, u32)>,
     /// Predicated packets skipped by the bin mask, in all and by type-3 opcode
     pub predicated_skipped: u64,
     pub predicated_skipped_by_opcode: [u64; 128],
@@ -131,6 +147,13 @@ impl Default for Statistics {
     fn default() -> Self {
         Self {
             packets: 0,
+            process_calls: 0,
+            no_packet_polls: 0,
+            wait_checks: 0,
+            wait_blocked: 0,
+            wait_retries: 0,
+            wait_retries_unchanged: 0,
+            retry_at: None,
             predicated_skipped: 0,
             predicated_skipped_by_opcode: [0; 128],
             predicated_draws: Default::default(),
@@ -142,6 +165,25 @@ impl Default for Statistics {
             draws: 0,
             register_writes: 0,
         }
+    }
+}
+
+impl Statistics {
+    fn checked_wait(
+        &mut self,
+        packet: u32,
+        previous: Option<WaitState>,
+        blocked: Option<WaitState>,
+    ) {
+        self.wait_checks += 1;
+        // The ring can advance past a suspended indirect buffer. Its
+        // pointer alone cannot distinguish retries from new commands.
+        if self.retry_at == Some((self.packets, packet)) {
+            self.wait_retries += 1;
+            self.wait_retries_unchanged += u64::from(blocked.is_some() && previous == blocked);
+        }
+        self.wait_blocked += u64::from(blocked.is_some());
+        self.retry_at = blocked.map(|_| (self.packets.wrapping_add(1), packet));
     }
 }
 
@@ -246,6 +288,8 @@ pub struct CommandProcessor {
     pub draw_log: Vec<String>,
     /// VdSwap markers seen: the frame number in draw logs
     pub frames: u64,
+    /// Reports the one-based frame number at each PM4 swap marker, before renderer work.
+    pub on_frame: Option<Box<dyn FnMut(u64) + Send>>,
     /// Debugging (env FREY_LOG_OBJECTS): this frame's and the last frame's draws by signature
     /// (shaders and the draw packet), with how often each ran and was skipped by its bin mask
     objects: ObjectLog,
@@ -348,6 +392,7 @@ impl CommandProcessor {
         self.indirect_stack.clear();
         self.blocked_frames.clear();
         self.waiting_on = None;
+        self.statistics.retry_at = None;
     }
 
     /// Counts a gap or approximation; fixed reasons cost no allocation (some come thousands
@@ -437,9 +482,20 @@ impl CommandProcessor {
     }
 
     pub fn process(&mut self, bus: &mut impl GpuBus) -> Progress {
+        self.statistics.process_calls += 1;
         self.service_gpu_read_requests(bus);
         self.deliver_held(bus);
+        // Failure is terminal for this session. Do not retry a packet against stale RAM.
+        if self.completion.failed() {
+            self.statistics.no_packet_polls += 1;
+            return Progress::Idle;
+        }
+        let packets = self.statistics.packets;
         let progress = self.process_ring(bus);
+        self.statistics.no_packet_polls += u64::from(self.statistics.packets == packets);
+        if self.completion.failed() {
+            return progress;
+        }
         self.service_gpu_read_requests(bus);
         // The ring is empty, or a wait packet blocks it: the renderer delivers results the
         // title may be polling for (sample counts, exported memory), which need its submitted
@@ -480,6 +536,9 @@ impl CommandProcessor {
         loop {
             self.service_gpu_read_requests(bus);
             self.deliver_held(bus);
+            if self.completion.failed() {
+                return Progress::Idle;
+            }
             let raw_tail = bus.registers().ring_write_pointer();
             let write_pointer = raw_tail % size;
             if self.read_pointer == write_pointer {
@@ -527,6 +586,9 @@ impl CommandProcessor {
     }
 
     fn publish_read_pointer(&mut self, bus: &mut dyn GpuBus) {
+        if self.completion.failed() {
+            return;
+        }
         let pointer = self.read_pointer;
         bus.registers().set(CP_RB_RPTR, pointer);
         if let Some(address) = self.read_pointer_writeback {
@@ -553,7 +615,9 @@ impl CommandProcessor {
             size,
             wrap: false,
         };
-        self.prepare_memory(bus, stream.address(index), size.saturating_sub(index) * 4);
+        if !self.prepare_memory(bus, stream.address(index), size.saturating_sub(index) * 4) {
+            return false;
+        }
         while index < size {
             self.service_gpu_read_requests(bus);
             let packet = Packet::decode(bus.read_physical(stream.address(index)));
@@ -670,7 +734,9 @@ impl CommandProcessor {
             Packet::Type1 { first, second } => {
                 let (a, b) = (payload[0], payload[1]);
                 self.write_register(bus, first, a);
-                self.write_register(bus, second, b);
+                if !self.completion.failed() {
+                    self.write_register(bus, second, b);
+                }
                 Some(index + 1 + words)
             }
             Packet::Type2 => unreachable!("type-2 packets have no payload"),
@@ -797,7 +863,9 @@ impl CommandProcessor {
         if let Some(buf) = scratch {
             self.payload = buf;
         }
-        result
+        // A packet can fail indirectly, e.g. via a scratch mirror or nested buffer.
+        // Do not advance either stream past it.
+        result.filter(|_| !self.completion.failed())
     }
 
     /// Counts a predicated packet: draws by bin select and whether they ran, packets the bin
@@ -876,9 +944,9 @@ impl CommandProcessor {
                 else {
                     return false;
                 };
-                // Readback and held writes need a mutable bus. Let the copying path handle them.
+                // Readback and publishing GPU writes need a mutable bus.
                 let bytes = count.saturating_mul(4);
-                if bus.has_gpu_read(address, bytes) || self.holds_words_in(address, bytes) {
+                if bus.has_gpu_read(address, bytes) || self.needs_settle(address, bytes) {
                     return false;
                 }
                 let Some(values) = bus.physical_bytes(address, 4 * count as usize) else {
@@ -939,13 +1007,30 @@ impl CommandProcessor {
             }
         }
         if !plain_register_run(first, count) {
-            for (offset, &value) in values.iter().enumerate() {
+            let mut words = values.iter().copied().enumerate();
+            while let Some((offset, value)) = words.next() {
                 let register = if one_register {
                     first
                 } else {
                     first + offset as u32
                 };
+                // Use both words of a COHER pair from this packet. Reporting
+                // the new size with the old base would authorize an unrelated
+                // texture, and an MMIO writer can change either register.
+                if register == COHER_SIZE_HOST && !one_register {
+                    if let Some((_, base)) = words.next() {
+                        let registers = bus.registers();
+                        registers.write_pm4(COHER_SIZE_HOST, value);
+                        registers.write_pm4(COHER_BASE_HOST, base);
+                        self.statistics.register_writes += 2;
+                        self.invalidate_range(base, value);
+                        continue;
+                    }
+                }
                 self.write_register(bus, register, value);
+                if self.completion.failed() {
+                    break;
+                }
             }
             return;
         }
@@ -955,60 +1040,90 @@ impl CommandProcessor {
 
     fn write_register(&mut self, bus: &mut dyn GpuBus, register: u32, value: u32) {
         self.statistics.register_writes += 1;
-        bus.registers().set(register, value);
+        bus.registers().write_pm4(register, value);
         if let Some(address) = bus.registers().scratch_mirror(register) {
             self.write_words(bus, address, &[value]);
         }
-        if register == completion::WAIT_UNTIL {
-            self.wait_until(value);
+        match register {
+            completion::WAIT_UNTIL => self.wait_until(value),
+            // Only write_registers sees both words in a single packet.
+            // The other register here could be left over from a previous flush.
+            COHER_SIZE_HOST | COHER_BASE_HOST => {
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.forget_texture_flushes();
+                }
+            }
+            TC_CNTL_STATUS if value & TC_L2_INVALIDATE != 0 => {
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.texture_cache_invalidated();
+                }
+            }
+            _ => {}
         }
-        if register == CP_INT_ACK {
-            let status = bus.registers().get(CP_INT_STATUS);
-            bus.registers().set(CP_INT_STATUS, status & !value);
+    }
+
+    /// COHER names bytes. Rounding the base down to a word would drop
+    /// the last bytes of an unaligned range.
+    fn invalidate_range(&mut self, base: u32, bytes: u32) {
+        if bytes != 0 {
+            if let Some(renderer) = &mut self.renderer {
+                renderer.caches_invalidated(physical_address(base), bytes);
+            }
         }
     }
 
     /// Before the processor reads or writes RAM: its own held writes there are made, and
     /// resolves there are read back.
-    fn prepare_memory(&mut self, bus: &mut dyn GpuBus, address: u32, bytes: u32) {
+    fn prepare_memory(&mut self, bus: &mut dyn GpuBus, address: u32, bytes: u32) -> bool {
         self.settle_words(bus, address, bytes);
-        self.read_back(bus, address, bytes);
+        self.read_back(bus, address, bytes)
     }
 
     /// PM4 accesses RAM directly, bypassing guest CPU page traps. Read back only
     /// overlapping resolves, including before partial writes that must survive a
     /// later readback. A range can straddle two pages even when shorter than one.
-    fn read_back(&mut self, bus: &mut dyn GpuBus, address: u32, bytes: u32) {
+    fn read_back(&mut self, bus: &mut dyn GpuBus, address: u32, bytes: u32) -> bool {
+        // Settling an earlier write can itself have failed.
+        if self.completion.failed() {
+            return false;
+        }
         let bytes = bytes.min(PHYSICAL_MASK + 1);
         let contiguous = bytes.min(PHYSICAL_MASK + 1 - address);
-        if contiguous < bytes {
-            self.prepare_contiguous(bus, 0, bytes - contiguous);
+        if contiguous < bytes && !self.prepare_contiguous(bus, 0, bytes - contiguous) {
+            return false;
         }
-        self.prepare_contiguous(bus, address, contiguous);
+        self.prepare_contiguous(bus, address, contiguous)
     }
 
-    fn prepare_contiguous(&mut self, bus: &mut dyn GpuBus, address: u32, bytes: u32) {
+    fn prepare_contiguous(&mut self, bus: &mut dyn GpuBus, address: u32, bytes: u32) -> bool {
         const PAGE: u32 = 4096;
         if bytes == 0 || !bus.has_gpu_read(address, bytes) {
-            return;
+            return true;
         }
         let first = address & !(PAGE - 1);
         let last = (address + bytes - 1) & !(PAGE - 1);
         for page in (first..=last).step_by(PAGE as usize) {
             if first == last || bus.has_gpu_read(page, PAGE) {
                 self.materialize_gpu_read(bus, page);
+                // A synchronous readback must release the page. On failure the
+                // renderer keeps the old bytes protected while the session stops.
+                if bus.has_gpu_read(page, PAGE) {
+                    self.completion.fail();
+                    return false;
+                }
             }
         }
+        true
     }
 
     /// Reads a register or memory word for COND_WRITE.
-    fn poll(&mut self, bus: &mut dyn GpuBus, info: u32, address: u32) -> u32 {
+    fn poll(&mut self, bus: &mut dyn GpuBus, info: u32, address: u32) -> Option<u32> {
         if info & WAIT_MEMORY_SPACE != 0 {
             let address = address & ADDRESS_MASK;
-            self.prepare_memory(bus, address, 4);
-            bus.read_physical(address)
+            self.prepare_memory(bus, address, 4)
+                .then(|| bus.read_physical(address))
         } else {
-            bus.registers().get(address)
+            Some(bus.registers().get(address))
         }
     }
 
@@ -1026,7 +1141,9 @@ impl CommandProcessor {
             NOP if payload.starts_with(&crate::pm4::SWAP_MARKER) => {
                 self.objects.frame_end(self.frames);
                 self.frames += 1;
-                frame_gaps::swap();
+                if let Some(on_frame) = &mut self.on_frame {
+                    on_frame(self.frames);
+                }
                 crate::shader_early::frame(bus, self.frames as u64);
                 self.last_front_buffer = p(2, payload);
                 if let Some(renderer) = self.renderer.as_mut() {
@@ -1067,23 +1184,32 @@ impl CommandProcessor {
                 let info = p(0, payload);
                 let (function, mask, reference) =
                     (info & WAIT_FUNCTION_MASK, p(3, payload), p(2, payload));
+                // The wake-up must watch exactly the word tested here. Passing the raw
+                // packet address to the bus can select the CPU's offset 4K window.
+                let memory = info & WAIT_MEMORY_SPACE != 0;
+                let mut address = p(1, payload);
                 let value;
-                (proceed, value) = if info & WAIT_MEMORY_SPACE != 0 {
-                    let address = p(1, payload) & ADDRESS_MASK;
+                (proceed, value) = if memory {
+                    address &= ADDRESS_MASK;
                     self.wait_for_word(bus, address, (mask, function, reference))
                 } else {
-                    let value = bus.registers().get(p(1, payload)) & mask;
+                    let value = bus.registers().get(address) & mask;
                     (compare(function, value, reference), value)
                 };
                 // A plain value (no text built on every poll: the processor polls each turn)
-                self.waiting_on = (!proceed).then(|| WaitState {
-                    memory: info & WAIT_MEMORY_SPACE != 0,
-                    address: p(1, payload),
+                let blocked = (!proceed).then_some(WaitState {
+                    memory,
+                    address,
                     mask,
                     value,
                     function,
                     reference,
                 });
+                if !self.completion.failed() {
+                    self.statistics
+                        .checked_wait(self.trace_packet, self.waiting_on, blocked);
+                }
+                self.waiting_on = blocked;
             }
             REG_RMW => {
                 let register = p(0, payload);
@@ -1092,8 +1218,11 @@ impl CommandProcessor {
             }
             COND_WRITE => {
                 let info = p(0, payload);
-                let value = self.poll(bus, info, p(1, payload)) & p(3, payload);
-                if compare(info & WAIT_FUNCTION_MASK, value, p(2, payload)) {
+                let Some(value) = self.poll(bus, info, p(1, payload)) else {
+                    return false;
+                };
+                let masked = value & p(3, payload);
+                if compare(info & WAIT_FUNCTION_MASK, masked, p(2, payload)) {
                     let (target, data) = (p(4, payload), p(5, payload));
                     if info & COND_WRITE_MEMORY != 0 {
                         let address = target & ADDRESS_MASK;
@@ -1131,7 +1260,9 @@ impl CommandProcessor {
                     self.warn("pm4: EVENT_WRITE_EXT reports whole-surface extents (approximation)");
                 }
                 let address = p(1, payload) & ADDRESS_MASK;
-                self.prepare_memory(bus, address, WHOLE_SURFACE_EXTENTS.len() as u32 * 2);
+                if !self.prepare_memory(bus, address, WHOLE_SURFACE_EXTENTS.len() as u32 * 2) {
+                    return false;
+                }
                 for (index, pair) in WHOLE_SURFACE_EXTENTS.chunks(2).enumerate() {
                     let word = (pair[0] as u32) << 16 | pair[1] as u32;
                     bus.write_physical(address + 4 * index as u32, word);
@@ -1155,7 +1286,9 @@ impl CommandProcessor {
                 // counter grows by SAMPLES_PER_DRAW a draw (an approximation), so a query is
                 // visible when anything was drawn between its begin and end.
                 let address = bus.registers().get(RB_SAMPLE_COUNT_ADDR) & ADDRESS_MASK;
-                self.prepare_memory(bus, address, SAMPLE_COUNT_ENTRIES * 8);
+                if !self.prepare_memory(bus, address, SAMPLE_COUNT_ENTRIES * 8) {
+                    return false;
+                }
                 // Debugging (env FREY_SAMPLES_BY_DRAWS): the draw-count approximation even with a
                 // renderer, so every query that drew something reads as visible
                 static BY_DRAWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1163,14 +1296,17 @@ impl CommandProcessor {
                     *BY_DRAWS.get_or_init(|| std::env::var("FREY_SAMPLES_BY_DRAWS").is_ok());
                 if let Some(renderer) = self.renderer.as_mut().filter(|_| !by_draws) {
                     if renderer.sample_count(bus, address) {
+                        self.completion
+                            .note_samples(address, renderer.sample_ticket());
                         return proceed;
                     }
                 }
                 self.warn("pm4: occlusion query counts draws, not samples (approximation)");
                 let counter = (self.statistics.draws as u32).wrapping_mul(SAMPLES_PER_DRAW);
                 for entry in 0..SAMPLE_COUNT_ENTRIES {
-                    bus.write_physical(address + 8 * entry, counter.swap_bytes());
-                    bus.write_physical(address + 8 * entry + 4, 0);
+                    let low = address + 8 * entry;
+                    bus.write_physical(low & PHYSICAL_MASK, counter.swap_bytes());
+                    bus.write_physical((low + 4) & PHYSICAL_MASK, 0);
                 }
             }
             SET_CONSTANT => {
@@ -1218,7 +1354,9 @@ impl CommandProcessor {
                 match CONSTANT_BASES.get(kind) {
                     Some(base) => {
                         let first = base + (target & CONSTANT_OFFSET_MASK);
-                        self.prepare_memory(bus, address, count.saturating_mul(4));
+                        if !self.prepare_memory(bus, address, count.saturating_mul(4)) {
+                            return false;
+                        }
                         // In place from memory when the bus lends it with the registers
                         // (`write_registers_in_place`); the trace prints words, so it copies
                         let in_place = trace_register().is_none()
@@ -1274,7 +1412,9 @@ impl CommandProcessor {
                 let kind = p(0, payload) & SHADER_TYPE_MASK;
                 let address = p(0, payload) & ADDRESS_MASK;
                 let size = p(1, payload) & IMMEDIATE_SIZE_MASK;
-                self.prepare_memory(bus, address, size * 4);
+                if !self.prepare_memory(bus, address, size * 4) {
+                    return false;
+                }
                 self.load_shader_from_memory(bus, kind, address, size);
             }
             IM_LOAD_IMMEDIATE => {
@@ -1284,13 +1424,16 @@ impl CommandProcessor {
                 self.store_shader(kind, words, "IM_LOAD_IMMEDIATE");
             }
             DRAW_INDX | DRAW_INDX_2 | DRAW_INDX_BIN | DRAW_INDX_2_BIN => {
+                self.settle_for_draw(bus, opcode, payload);
+                if self.completion.failed() {
+                    return false;
+                }
                 self.statistics.draws += 1;
                 if self.draw_log_remaining > 0 && self.frames >= self.draw_log_from {
                     self.draw_log_remaining -= 1;
                     let line = self.describe_draw(bus, opcode, payload);
                     self.draw_log.push(line);
                 }
-                self.settle_for_draw(bus, opcode, payload);
                 self.render(bus, opcode, payload);
             }
             INTERRUPT | XE_INTERRUPT => {
@@ -1583,6 +1726,11 @@ mod tests {
             self.pending_page
                 .is_some_and(|page| address < page + 4096 && address + length > page)
         }
+        fn unprotect_gpu_read(&mut self, address: u32, length: u32) {
+            if self.has_gpu_read(address, length) {
+                self.pending_page = None;
+            }
+        }
 
         fn read_physical(&mut self, physical: u32) -> u32 {
             self.memory[(physical / 4) as usize]
@@ -1662,6 +1810,22 @@ mod tests {
     }
 
     #[test]
+    fn only_swap_markers_notify_their_own_processor_observer() {
+        let mut packets = type3(NOP, &[0]);
+        packets.extend(type3(NOP, &crate::pm4::SWAP_MARKER));
+        packets.extend(type3(NOP, &crate::pm4::SWAP_MARKER));
+        let (mut bus, mut cp) = bus_with(&packets);
+        let (mut other_bus, mut other) = bus_with(&packets);
+        let (tx, rx) = std::sync::mpsc::channel();
+        cp.on_frame = Some(Box::new(move |frame| tx.send(frame).unwrap()));
+        other.process(&mut other_bus);
+        assert_eq!(rx.try_iter().count(), 0);
+        cp.process(&mut bus);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [1, 2]);
+        assert_eq!((cp.frames, other.frames), (2, 2));
+    }
+
+    #[test]
     fn shader_loads_keep_their_direct_or_resumed_indirect_root() {
         let wait = |address| {
             type3(
@@ -1734,6 +1898,65 @@ mod tests {
         bus.memory[0x300 / 4] = 1;
         assert_eq!(cp.process(&mut bus), Progress::Idle);
         assert_eq!(bus.memory[0x304 / 4], 5);
+    }
+
+    #[test]
+    fn wait_statistics_compare_the_masked_word_and_predicate() {
+        let address = 0x300;
+        let wait = type3(WAIT_REG_MEM, &[3 | WAIT_MEMORY_SPACE, address, 1, 3, 0]);
+        let (mut bus, mut cp) = bus_with(&wait);
+        assert_eq!(cp.process(&mut bus), Progress::Waiting);
+        bus.write_physical(address, 4); // Only a masked-out bit changed.
+        assert_eq!(cp.process(&mut bus), Progress::Waiting);
+        assert_eq!(cp.statistics.wait_retries_unchanged, 1);
+        bus.write_physical(address, 2);
+        assert_eq!(cp.process(&mut bus), Progress::Waiting);
+        bus.write_physical(RING + 3 * 4, 3); // New reference, same value.
+        assert_eq!(cp.process(&mut bus), Progress::Waiting);
+        bus.write_physical(address, 3);
+        assert_eq!(cp.process(&mut bus), Progress::Idle);
+        assert_eq!(cp.statistics.wait_checks, 5);
+        assert_eq!(cp.statistics.wait_blocked, 4);
+        assert_eq!(cp.statistics.wait_retries, 4);
+        assert_eq!(cp.statistics.wait_retries_unchanged, 1);
+        assert_eq!(cp.statistics.no_packet_polls, 0);
+    }
+
+    #[test]
+    fn wait_statistics_track_indirect_resumes_and_new_invocations_separately() {
+        let wait = type3(WAIT_REG_MEM, &[3, SCRATCH_REG0, 1, u32::MAX, 0]);
+        let inner = type3(INDIRECT_BUFFER, &[0xa00, wait.len() as u32]);
+        let outer = type3(INDIRECT_BUFFER, &[0x800, inner.len() as u32]);
+        let (mut bus, mut cp) = bus_with(&outer.repeat(2));
+        bus.memory[0x800 / 4..0x800 / 4 + inner.len()].copy_from_slice(&inner);
+        bus.memory[0xa00 / 4..0xa00 / 4 + wait.len()].copy_from_slice(&wait);
+        assert_eq!(cp.process(&mut bus), Progress::Waiting);
+        assert_eq!(cp.process(&mut bus), Progress::Waiting);
+        bus.registers.set(SCRATCH_REG0, 1);
+        assert_eq!(cp.process(&mut bus), Progress::Idle);
+        assert_eq!(cp.statistics.wait_checks, 4);
+        assert_eq!(cp.statistics.wait_blocked, 2);
+        assert_eq!(cp.statistics.wait_retries, 2);
+        assert_eq!(cp.statistics.wait_retries_unchanged, 1);
+    }
+
+    #[test]
+    fn ring_reset_forgets_the_retry_but_preserves_the_totals() {
+        let mut wait = type3(WAIT_REG_MEM, &[3, SCRATCH_REG0, 1, u32::MAX, 0]);
+        wait[0] |= TYPE3_PREDICATE;
+        let (mut bus, mut cp) = bus_with(&wait);
+        assert_eq!(cp.process(&mut bus), Progress::Waiting);
+        cp.set_ring(RING, RING_DWORDS);
+        assert_eq!(cp.process(&mut bus), Progress::Waiting);
+        cp.bin_mask.0 = 0;
+        assert_eq!(cp.process(&mut bus), Progress::Idle); // Predicated skip.
+        assert_eq!(cp.process(&mut bus), Progress::Idle); // Empty ring.
+        assert_eq!(cp.statistics.process_calls, 4);
+        assert_eq!(cp.statistics.no_packet_polls, 1);
+        assert_eq!(cp.statistics.wait_checks, 2);
+        assert_eq!(cp.statistics.wait_blocked, 2);
+        assert_eq!(cp.statistics.wait_retries, 0);
+        assert_eq!(cp.statistics.wait_retries_unchanged, 0);
     }
 
     #[test]
@@ -1833,6 +2056,102 @@ mod tests {
         assert_eq!(bus.registers.get(CP_INT_STATUS) & 0x20, 0x20);
     }
 
+    #[derive(Debug, PartialEq, Eq)]
+    enum FlushEvent {
+        Range(u32, u32),
+        All,
+        Forget,
+    }
+
+    #[derive(Default)]
+    struct FlushLog(std::sync::Arc<std::sync::Mutex<Vec<FlushEvent>>>);
+    impl crate::renderer::Renderer for FlushLog {
+        fn draw(&mut self, _: &mut dyn GpuBus, _: &crate::renderer::Draw) -> Result<(), String> {
+            Ok(())
+        }
+        fn caches_invalidated(&mut self, physical: u32, bytes: u32) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(FlushEvent::Range(physical, bytes));
+        }
+        fn texture_cache_invalidated(&mut self) {
+            self.0.lock().unwrap().push(FlushEvent::All);
+        }
+        fn forget_texture_flushes(&mut self) {
+            self.0.lock().unwrap().push(FlushEvent::Forget);
+        }
+    }
+
+    // A type-0 packet with two consecutive register values (count minus one).
+    const COHER_PAIR: u32 = (1 << 16) | COHER_SIZE_HOST;
+
+    /// The packets a title's Direct3D library sends: COHER_STATUS, then size and base in one
+    /// run and a wait, or a write of TC_CNTL_STATUS. A run of ordinary registers says nothing.
+    #[test]
+    fn cache_flushes_reach_the_renderer_with_their_range() {
+        let coher = |size: u32, base: u32| {
+            let mut words = vec![0x0A31, 0x0300_0000, COHER_PAIR, size, base];
+            words.extend(type3(WAIT_REG_MEM, &[3, 0x0A31, 0, 0x8000_0000, 8]));
+            words
+        };
+        let mut ring = coher(0, 0);
+        ring.extend(coher(0x2000, 0xA012_3000));
+        ring.extend([TC_CNTL_STATUS, 0, TC_CNTL_STATUS, TC_L2_INVALIDATE]);
+        ring.extend([0x0001_2100, 1, 2]);
+        let (mut bus, mut cp) = bus_with(&ring);
+        let log = FlushLog::default();
+        let seen = log.0.clone();
+        cp.renderer = Some(Box::new(log));
+        cp.process(&mut bus);
+        assert_eq!(bus.registers.texture_mmio_epoch(), 0);
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            *seen,
+            [FlushEvent::Range(0x0012_3000, 0x2000), FlushEvent::All]
+        );
+    }
+
+    #[test]
+    fn a_partial_flush_uses_the_texture_window_and_keeps_the_last_byte() {
+        // The last byte falls on the first byte of a new texture page.
+        let ring = [COHER_PAIR, 2, 0xE001_0FFF];
+        let (mut bus, mut cp) = bus_with(&ring);
+        let log = FlushLog::default();
+        let seen = log.0.clone();
+        cp.renderer = Some(Box::new(log));
+        cp.process(&mut bus);
+        assert_eq!(*seen.lock().unwrap(), [FlushEvent::Range(0x0001_1FFF, 2)]);
+        assert_eq!(bus.registers.texture_mmio_epoch(), 0);
+    }
+
+    #[test]
+    fn separate_coher_packets_forget_checks_without_reusing_the_old_base_or_size() {
+        for separate in [
+            [COHER_SIZE_HOST, 0x2000, COHER_BASE_HOST, 0x8000],
+            [COHER_BASE_HOST, 0x8000, COHER_SIZE_HOST, 0x2000],
+        ] {
+            let mut ring = vec![COHER_PAIR, 0x1000, 0x3000];
+            ring.extend(separate);
+            let (mut bus, mut cp) = bus_with(&ring);
+            let log = FlushLog::default();
+            let seen = log.0.clone();
+            cp.renderer = Some(Box::new(log));
+            cp.process(&mut bus);
+            assert_eq!(
+                *seen.lock().unwrap(),
+                [
+                    FlushEvent::Range(0x3000, 0x1000),
+                    FlushEvent::Forget,
+                    FlushEvent::Forget,
+                ]
+            );
+            assert_eq!(bus.registers.get(COHER_BASE_HOST), 0x8000);
+            assert_eq!(bus.registers.get(COHER_SIZE_HOST), 0x2000);
+            assert_eq!(bus.registers.texture_mmio_epoch(), 0);
+        }
+    }
+
     struct ReadbackProbe(std::sync::Arc<std::sync::Mutex<Vec<u32>>>);
     impl crate::renderer::Renderer for ReadbackProbe {
         fn draw(&mut self, _: &mut dyn GpuBus, _: &crate::renderer::Draw) -> Result<(), String> {
@@ -1841,6 +2160,7 @@ mod tests {
         fn materialize_gpu_read(&mut self, bus: &mut dyn GpuBus, physical: u32) {
             self.0.lock().unwrap().push(physical);
             bus.write_physical(physical, 0xCAFE_BABE);
+            bus.unprotect_gpu_read(physical, 4096);
         }
     }
     #[test]
@@ -1851,6 +2171,7 @@ mod tests {
         cp.renderer = Some(Box::new(ReadbackProbe(seen.clone())));
         cp.process(&mut bus);
         assert_eq!(*seen.lock().unwrap(), [0x3000]);
+        assert_eq!(bus.pending_page, None);
         assert_eq!(&bus.memory[0x2ffc / 4..0x3004 / 4], &[1, 2]);
     }
 
@@ -1995,6 +2316,7 @@ mod tests {
         assert_eq!(cp.process(&mut bus), Progress::Idle);
         assert_eq!(cp.read_pointer, last);
         assert_eq!(cp.statistics.packets, 0);
+        assert_eq!(cp.statistics.no_packet_polls, 1);
 
         bus.write_physical(RING, 42);
         bus.registers.set(CP_RB_WPTR, 1);
@@ -2132,6 +2454,64 @@ mod tests {
         fn physical_bytes(&self, physical: u32, length: usize) -> Option<&[u8]> {
             let start = physical as usize;
             self.bytes.get(start..start.checked_add(length)?)
+        }
+    }
+
+    #[test]
+    fn shader_constants_observe_memory_exports_after_a_wait_on_both_paths() {
+        use crate::renderer::{Draw, Renderer};
+
+        const SOURCE: u32 = 0x1800;
+        struct PendingExport(bool);
+        impl Renderer for PendingExport {
+            fn draw(&mut self, _: &mut dyn GpuBus, _: &Draw) -> Result<(), String> {
+                unreachable!()
+            }
+            fn exports_recorded(&self) -> u64 {
+                1
+            }
+            fn finish_work(&mut self, ticket: u64) {
+                assert_eq!(ticket, 1);
+                assert!(!self.0, "waited again after publishing the export");
+                self.0 = true;
+            }
+            fn complete_work(&mut self, bus: &mut dyn GpuBus) -> u64 {
+                if self.0 {
+                    bus.write_physical(SOURCE, 42);
+                }
+                u64::from(self.0)
+            }
+        }
+
+        let load = |offset| type3(SET_SHADER_CONSTANTS, &[SOURCE, offset, 1]);
+        let ring = [
+            load(0x10),
+            type3(WAIT_FOR_IDLE, &[0]),
+            load(0x11),
+            load(0x12),
+        ]
+        .concat();
+        for lend_registers in [false, true] {
+            let mut bus = ByteBus {
+                bytes: vec![0; 0x2000],
+                registers: Registers::default(),
+                lend_registers,
+                register_borrows: 0,
+            };
+            for (index, &word) in ring.iter().enumerate() {
+                bus.write_physical(RING + 4 * index as u32, word);
+            }
+            bus.write_physical(SOURCE, 17);
+            bus.registers.set(CP_RB_WPTR, ring.len() as u32);
+            let mut cp = CommandProcessor::default();
+            cp.set_ring(RING, RING_DWORDS);
+            cp.renderer = Some(Box::new(PendingExport(false)));
+            assert_eq!(cp.process(&mut bus), Progress::Idle);
+            assert_eq!(
+                [0x4010, 0x4011, 0x4012].map(|r| bus.registers.get(r)),
+                [17, 42, 42],
+                "lend_registers={lend_registers}"
+            );
         }
     }
 
@@ -2431,46 +2811,6 @@ impl ObjectLog {
             eprintln!("  new: {}", describe(key, seen));
         }
         self.before = std::mem::take(&mut self.now);
-    }
-}
-
-/// Time between frames as the command processor reaches each frame's swap: the frame pace
-/// of a title locked to 30 fps (late frames show as gaps over `LATE_GAP_MS`). Read and reset
-/// by `take` (frey-run prints it every second).
-pub mod frame_gaps {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::OnceLock;
-    use std::time::Instant;
-
-    /// A frame of a 30 fps title shown a refresh late or worse
-    pub const LATE_GAP_MS: u64 = 40;
-    static START: OnceLock<Instant> = OnceLock::new();
-    static LAST_NANOS: AtomicU64 = AtomicU64::new(0);
-    static MAX_NANOS: AtomicU64 = AtomicU64::new(0);
-    static LATE: AtomicU64 = AtomicU64::new(0);
-    static COUNT: AtomicU64 = AtomicU64::new(0);
-
-    pub(crate) fn swap() {
-        let now = START.get_or_init(Instant::now).elapsed().as_nanos() as u64;
-        let last = LAST_NANOS.swap(now, Ordering::Relaxed);
-        if last == 0 {
-            return;
-        }
-        let gap = now - last;
-        MAX_NANOS.fetch_max(gap, Ordering::Relaxed);
-        COUNT.fetch_add(1, Ordering::Relaxed);
-        if gap > LATE_GAP_MS * 1_000_000 {
-            LATE.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    /// (frames, longest gap in ms, gaps over `LATE_GAP_MS`) since the last call
-    pub fn take() -> (u64, f64, u64) {
-        (
-            COUNT.swap(0, Ordering::Relaxed),
-            MAX_NANOS.swap(0, Ordering::Relaxed) as f64 / 1e6,
-            LATE.swap(0, Ordering::Relaxed),
-        )
     }
 }
 

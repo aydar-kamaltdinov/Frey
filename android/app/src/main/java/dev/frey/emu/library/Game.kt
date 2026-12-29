@@ -8,7 +8,7 @@ data class Game(
     /** SAF document of the executable, disc image or package header */
     val uri: String,
     val title: String,
-    /** Short label: FOLDER, ISO, GOD, XBLA, DEMO, STFS */
+    /** Short label: FOLDER, ISO, ZAR, GOD, XBLA, DEMO, STFS */
     val format: String,
     /** 8 hex digits, empty when unknown */
     val titleId: String,

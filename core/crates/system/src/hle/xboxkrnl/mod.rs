@@ -23,8 +23,10 @@ mod physical;
 mod pool;
 mod printf;
 pub(super) mod process;
+mod public_key;
 mod rtl_memory;
 mod slist;
+mod smc;
 mod statistics;
 pub(crate) mod strings;
 pub(crate) mod sync;
@@ -78,6 +80,15 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
         "RtlLeaveCriticalSection",
         critical_section::rtl_leave_critical_section,
     ),
+    (
+        "ExInitializeReadWriteLock",
+        sync::ex_initialize_read_write_lock,
+    ),
+    (
+        "ExAcquireReadWriteLockExclusive",
+        sync::ex_acquire_read_write_lock_exclusive,
+    ),
+    ("ExReleaseReadWriteLock", sync::ex_release_read_write_lock),
     ("KeTlsAlloc", tls::ke_tls_alloc),
     ("KeTlsFree", tls::ke_tls_free),
     ("KeTlsGetValue", tls::ke_tls_get_value),
@@ -103,12 +114,17 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ),
     ("XexUnloadImage", executable::xex_unload_image),
     ("XeKeysObscureKey", crypt::xe_keys_obscure_key),
+    ("XeCryptRandom", crypt::xe_crypt_random),
     ("XeCryptAesKey", crypt::xe_crypt_aes_key),
     ("XeCryptAesCbc", crypt::xe_crypt_aes_cbc),
     ("XeKeysAesCbcUsingKey", crypt::xe_keys_aes_cbc_using_key),
     ("XeCryptSha", crypt::xe_crypt_sha),
+    ("XeCryptBnQw_SwapDwQwLeBe", public_key::swap_dw_qw_le_be),
+    ("XeCryptBnQwNeRsaPubCrypt", public_key::rsa_pub_crypt),
+    ("XeCryptBnDwLePkcs1Verify", public_key::pkcs1_verify),
     ("KeBugCheck", debug::ke_bug_check),
     ("KeBugCheckEx", debug::ke_bug_check_ex),
+    ("HalSendSMCMessage", smc::send),
     ("HalReturnToFirmware", debug::hal_return_to_firmware),
     ("DbgPrint", debug::dbg_print),
     ("DbgBreakPoint", debug::dbg_break_point),

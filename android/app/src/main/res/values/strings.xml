@@ -17,6 +17,6 @@
     <string name="looking">Looking for games</string>
     <string name="library">Your library</string>
     <string name="try_search">Try another title or Title ID.</string>
-    <string name="add_folder">Add a folder with ISO, GOD, XBLA or extracted Xbox 360 games.</string>
+    <string name="add_folder">Add a folder with ISO, ZAR, GOD, XBLA or extracted Xbox 360 games.</string>
     <string name="choose_folder">Choose folder</string>
 </resources>

@@ -22,7 +22,7 @@ const MAGIC: [u8; 8] = *b"FREYPC01";
 const HEADER_BYTES: usize = 8 + 4 + 16 + 4 + 8;
 /// Changed when the shader translator's output changes, so the old pipelines are dropped
 /// instead of accumulating
-const FORMAT_VERSION: u32 = 6;
+const FORMAT_VERSION: u32 = 9;
 /// Larger files are not loaded (and start over)
 const MAX_BYTES: usize = 64 << 20;
 /// New pipelines are saved at most this often (and when the renderer goes)
@@ -47,13 +47,13 @@ fn directory() -> Option<PathBuf> {
 pub struct PipelineCache {
     pub cache: vk::PipelineCache,
     path: Option<PathBuf>,
-    /// Pipelines created since the last save
-    unsaved: u32,
+    /// Completed pipeline count covered by the last successful save
+    saved: u64,
     last_save: Instant,
     /// Bytes of driver data loaded at start (report)
     pub loaded_bytes: usize,
-    /// A save under way on a thread of its own (`save`): whether it wrote the file
-    saving: Option<std::thread::JoinHandle<bool>>,
+    /// A writer returns its starting count only after replacing the file.
+    saving: Option<std::thread::JoinHandle<Option<u64>>>,
 }
 
 /// Takes the driver's data and writes the file; false when either failed
@@ -124,7 +124,7 @@ impl PipelineCache {
             return Self {
                 cache: vk::PipelineCache::null(),
                 path: None,
-                unsaved: 0,
+                saved: 0,
                 last_save: Instant::now(),
                 loaded_bytes: 0,
                 saving: None,
@@ -136,66 +136,57 @@ impl PipelineCache {
         };
         Self {
             cache,
-            path,
-            unsaved: 0,
+            path: path.filter(|_| cache != vk::PipelineCache::null()),
+            saved: 0,
             last_save: Instant::now(),
             loaded_bytes,
             saving: None,
         }
     }
 
-    /// A pipeline was created through the cache.
-    pub fn note_created(&mut self) {
-        self.unsaved += 1;
+    /// At shutdown the last writer must finish before comparing its snapshot
+    /// with the final count. A failed save leaves the previous count intact.
+    fn save_path_if_due(&mut self, completed: u64, force: bool) -> Option<PathBuf> {
+        let path = self.path.as_ref()?;
+        if let Some(writer) = self.saving.take_if(|saving| force || saving.is_finished()) {
+            if let Ok(Some(saved)) = writer.join() {
+                self.saved = saved;
+            }
+        }
+        (self.saving.is_none()
+            && self.saved != completed
+            && (force || self.last_save.elapsed() >= SAVE_INTERVAL))
+            .then(|| path.clone())
     }
 
     /// Writes the cache when pipelines were added and the interval passed (`force`: now, and
     /// waited for). Otherwise the work is done on a thread of its own: taking 23 MiB from the
     /// driver and writing them stopped the renderer's thread for the length of several frames
     /// every time a scene brought new pipelines.
-    pub fn save(&mut self, device: &Device, force: bool) {
-        let Some(path) = self.path.clone() else {
+    pub fn save(&mut self, device: &Device, completed: u64, force: bool) {
+        let Some(path) = self.save_path_if_due(completed, force) else {
             return;
         };
-        // A save that finished: pipelines it failed to write are still unsaved
-        if self
-            .saving
-            .as_ref()
-            .is_some_and(|saving| force || saving.is_finished())
-        {
-            let written = self
-                .saving
-                .take()
-                .and_then(|saving| saving.join().ok())
-                .unwrap_or(false);
-            self.unsaved += !written as u32;
-        }
-        if self.saving.is_some()
-            || self.unsaved == 0
-            || (!force && self.last_save.elapsed() < SAVE_INTERVAL)
-        {
-            return;
-        }
         let (uuid, driver_version) = (device.pipeline_cache_uuid, device.driver_version);
-        self.unsaved = 0;
         self.last_save = Instant::now();
         if force {
-            self.unsaved +=
-                !write_file(&device.device, self.cache, &path, uuid, driver_version) as u32;
+            if write_file(&device.device, self.cache, &path, uuid, driver_version) {
+                self.saved = completed;
+            }
             return;
         }
         let (vulkan, cache) = (device.device.clone(), self.cache);
         self.saving = std::thread::Builder::new()
             .name("frey-pipeline-save".into())
-            .spawn(move || write_file(&vulkan, cache, &path, uuid, driver_version))
+            .spawn(move || {
+                write_file(&vulkan, cache, &path, uuid, driver_version).then_some(completed)
+            })
             .ok();
-        // No thread: the pipelines are still unsaved
-        self.unsaved += self.saving.is_none() as u32;
     }
 
     /// Saves what is new and destroys the cache.
-    pub fn destroy(&mut self, device: &Device) {
-        self.save(device, true);
+    pub fn destroy(&mut self, device: &Device, completed: u64) {
+        self.save(device, completed, true);
         // SAFETY: no pipeline creation uses it any more
         unsafe { device.device.destroy_pipeline_cache(self.cache, None) };
         self.cache = vk::PipelineCache::null();
@@ -233,12 +224,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shutdown_saves_pipelines_completed_after_the_last_frame() {
+        let mut cache = PipelineCache {
+            cache: vk::PipelineCache::null(),
+            path: Some(PathBuf::from("test.bin")),
+            saved: 0,
+            last_save: Instant::now() - SAVE_INTERVAL,
+            loaded_bytes: 0,
+            saving: None,
+        };
+        // The first frame that sees new work can already start a periodic save.
+        assert!(cache.save_path_if_due(0, false).is_none());
+        assert!(cache.save_path_if_due(3, false).is_some());
+        cache.last_save = Instant::now();
+        cache.saving = Some(std::thread::spawn(|| Some(3)));
+        // Two more pipelines finish before the pool joins, with no further frame.
+        assert!(cache.save_path_if_due(5, true).is_some());
+        assert_eq!(cache.saved, 3);
+        cache.saving = Some(std::thread::spawn(|| None));
+        assert!(
+            cache.save_path_if_due(5, true).is_some(),
+            "retry on failure"
+        );
+        cache.saving = Some(std::thread::spawn(|| Some(5)));
+        assert!(cache.save_path_if_due(5, true).is_none(), "already saved");
+    }
+
+    #[test]
     fn only_a_matching_whole_file_is_loaded() {
         let (uuid, other) = ([7u8; 16], [8u8; 16]);
         let file = with_header(b"driver data", &uuid, 42);
         assert_eq!(payload(&file, &uuid, 42), Some(&b"driver data"[..]));
         assert_eq!(payload(&file, &other, 42), None, "another device");
         assert_eq!(payload(&file, &uuid, 43), None, "another driver version");
+        let mut old = file.clone();
+        old[8..12].copy_from_slice(&(FORMAT_VERSION - 1).to_le_bytes());
+        assert_eq!(payload(&old, &uuid, 42), None, "older translator");
         assert_eq!(
             payload(&file[..file.len() - 1], &uuid, 42),
             None,

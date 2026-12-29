@@ -5,13 +5,6 @@
 
 use super::*;
 
-/// SQ constant blocks are contiguous and never written through MMIO.
-fn constant_block<const N: usize>(r: &frey_gpu::registers::Registers, base: u32) -> [u32; N] {
-    r.range(base, N as u32)
-        .try_into()
-        .expect("SQ constants fit the register file")
-}
-
 impl VulkanRenderer {
     /// The EDRAM target this draw writes, and the control constants its shaders specialize on.
     pub(super) fn prepare_draw_control(
@@ -133,8 +126,8 @@ impl VulkanRenderer {
             // cannot be bounded by `3 * indices`; leave their extents as whole surface.
             capture_position: patch & shader::PATCH_HARDWARE == 0
                 && self.extents.as_ref().is_some_and(|extents| extents.armed()),
-            bools: constant_block(r, BOOL_CONSTANTS),
-            loops: constant_block(r, LOOP_CONSTANTS),
+            bools: r.block(BOOL_CONSTANTS),
+            loops: r.block(LOOP_CONSTANTS),
             float10_targets,
             unorm_targets,
             // Debugging (env FREY_PATCH=<bits>, `shader::PATCH_*`) while the convention is settled
@@ -161,6 +154,24 @@ impl VulkanRenderer {
             // and 0 for occlusion boxes drawn with the same shader; freedreno writes 2 for
             // shaders without depth)
             depth_export: r.get(frey_gpu::registers::SQ_PROGRAM_CNTL) & PS_EXPORT_DEPTH != 0,
+            // A fragment depth export covers every sample. Keep per-sample
+            // interpolation in the rasterizer for multisampled surfaces.
+            depth_output: if self.current_samples != 1
+                || r.get(reg::RB_DEPTH_INFO) & DEPTH_FLOAT == 0
+                || r.get(reg::RB_DEPTHCONTROL) & DEPTH_ENABLE == 0
+            {
+                shader::DepthOutput::Native
+            } else if clip_cntl & CLIP_DISABLE == 0
+                && depth_offset == 0.0
+                && depth_bias_slope == 0.0
+                && r.get(frey_gpu::registers::SQ_PROGRAM_CNTL) & PS_EXPORT_DEPTH == 0
+            {
+                // The clipped, unbiased raster depth lies in [0,1]. Its
+                // E4M20 lower bound cannot increase it, allowing early rejection.
+                shader::DepthOutput::Float24Less
+            } else {
+                shader::DepthOutput::Float24
+            },
         };
         // Depth clamping on: clipping disabled, or depth clipped by the clip distances
         let clip_disabled = clip_cntl & CLIP_DISABLE != 0 || clip_unbiased;

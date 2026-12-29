@@ -6,6 +6,17 @@
 
 use super::*;
 
+/// A second draw with the opposite depth test would also repeat shader memory writes.
+fn can_repeat_for_depth_fails(
+    color_mask: u32,
+    depth: u32,
+    memexport_region: Option<(u64, usize)>,
+) -> bool {
+    memexport_region.is_none()
+        && color_mask == 0
+        && depth & (DEPTH_ENABLE | DEPTH_WRITE | STENCIL_ENABLE) == DEPTH_ENABLE
+}
+
 impl VulkanRenderer {
     #[cold]
     fn log_tall_pass(&self, bus: &mut dyn GpuBus, pass: &DrawPass, viewport: vk::Viewport) {
@@ -359,21 +370,22 @@ impl VulkanRenderer {
             // samples passed), to measure what they cost the GPU
             && env_once!("FREY_OCCLUSION_DEPTH_FAILS").is_none_or(|v| v != "0")
             && crate::dynamic_state::enabled()
-            && blend_state.color_mask == 0
-            && raster.depth & (DEPTH_ENABLE | DEPTH_WRITE | STENCIL_ENABLE) == DEPTH_ENABLE
+            && can_repeat_for_depth_fails(blend_state.color_mask, raster.depth, memexport_region)
         {
             self.measure_depth_fails(raster.depth, draw_indices, sample_scale);
         }
         // Register the current slot’s exports before a diagnostic can submit it.
-        // The records reach memory before a later draw or resolve reads them
-        // (`settle_exports`; consecutive exporting draws wait for the GPU once: Fable II
-        // simulates its fire particles in runs of them)
         if let Some((offset, bytes)) = memexport_region {
-            self.exports_pending.push(memexport::Pending {
-                offset,
-                bytes,
-                submission: self.submissions,
-            });
+            // Only ordinary vertex shaders start with the list index in R0.x.
+            let indices = if setup.shaders.vertex.export_records != 0
+                && self.control.patch == 0
+                && !plan.rectangles
+            {
+                setup.list.maximum.map(|high| (setup.list.lowest, high))
+            } else {
+                None
+            };
+            self.record_exports(&setup.shaders, offset, bytes, indices);
         }
         if debug().no_pass_batch {
             self.end_pass(PassEnd::Debugging);
@@ -382,15 +394,9 @@ impl VulkanRenderer {
         self.slot.pass_marks.count_draw(key.pixel);
         if let Some((draws, dir)) = &debug().dump_after_draw {
             if draws.contains(&(self.draws - 1)) {
-                let depth_base = bus.registers().get(reg::RB_DEPTH_INFO) & 0xFFF;
                 self.dump_targets(
                     target_key,
-                    (
-                        depth_base,
-                        target_key.pitch,
-                        target_key.samples,
-                        target_key.msaa,
-                    ),
+                    DepthKey::for_surface(bus.registers().get(reg::RB_DEPTH_INFO), target_key),
                     &format!("{dir}/draw-{}", self.draws - 1),
                 )?;
             }
@@ -417,21 +423,31 @@ impl VulkanRenderer {
                     bus.registers().get(reg::RB_DEPTH_INFO),
                     reg::COLOR_INFO_REGISTERS.map(|r| bus.registers().get(r)),
                 );
-                let depth_base = bus.registers().get(reg::RB_DEPTH_INFO) & 0xFFF;
-                let depth = self.pixel_history_depth(
-                    bus,
-                    (
-                        depth_base,
-                        target_key.pitch,
-                        target_key.samples,
-                        target_key.msaa,
-                    ),
-                    x,
-                    y,
-                )?;
+                let key =
+                    DepthKey::for_surface(bus.registers().get(reg::RB_DEPTH_INFO), target_key);
+                let depth = self.pixel_history_depth(key, x, y)?;
                 self.pixel_history_sample(target_key, x, y, &what, &depth)?;
             }
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn depth_fail_query_can_repeat_a_read_only_depth_test() {
+        assert!(can_repeat_for_depth_fails(0, DEPTH_ENABLE, None));
+        assert!(!can_repeat_for_depth_fails(1, DEPTH_ENABLE, None));
+        for depth in [0, DEPTH_ENABLE | DEPTH_WRITE, DEPTH_ENABLE | STENCIL_ENABLE] {
+            assert!(!can_repeat_for_depth_fails(0, depth, None));
+        }
+    }
+
+    #[test]
+    fn depth_fail_query_never_repeats_memory_exports() {
+        assert!(!can_repeat_for_depth_fails(0, DEPTH_ENABLE, Some((0, 32))));
     }
 }

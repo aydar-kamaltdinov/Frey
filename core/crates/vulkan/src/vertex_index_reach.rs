@@ -938,8 +938,14 @@ mod tests {
         let (zero, one, cond, vec_cond) = (3, 4, 5, 6);
         let words: Vec<(u16, Vec<u32>)> = vec![
             (op::SELECT, vec![float, 20, cond, one, zero]),
-            (op::COMPOSITE_CONSTRUCT, vec![vec4, 21, one, zero, zero, zero]),
-            (op::COMPOSITE_CONSTRUCT, vec![vec4, 22, zero, one, zero, zero]),
+            (
+                op::COMPOSITE_CONSTRUCT,
+                vec![vec4, 21, one, zero, zero, zero],
+            ),
+            (
+                op::COMPOSITE_CONSTRUCT,
+                vec![vec4, 22, zero, one, zero, zero],
+            ),
             (op::SELECT, vec![vec4, 23, vec_cond, 21, 22]),
             (op::COMPOSITE_EXTRACT, vec![float, 24, 23, 0]),
         ];

@@ -33,7 +33,7 @@ use std::time::Duration;
 
 use super::trace::now_nanos;
 
-/// How often the ran blocks are collected
+/// Sampling interval for the optional offline journal (two samples per second).
 const PERIOD: Duration = Duration::from_millis(500);
 /// Most blocks journaled in one run (one byte each); later blocks are not journaled
 const MOST_BLOCKS: usize = 1 << 23;
@@ -180,13 +180,9 @@ pub(super) fn dropped_part(part: usize, blocks: usize) {
 
 /// The collecting thread: the ids of the blocks that ran, every `PERIOD`
 fn collect() {
-    let journal = loop {
-        // Started from inside `journal()`'s initialisation: wait until it is published
-        if let Some(journal) = journal() {
-            break journal;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    // The collector starts inside the successful initializer. OnceLock blocks
+    // this thread until that initializer publishes the journal.
+    let journal = journal().expect("collector started with a journal");
     let mut line = String::new();
     loop {
         std::thread::sleep(PERIOD);

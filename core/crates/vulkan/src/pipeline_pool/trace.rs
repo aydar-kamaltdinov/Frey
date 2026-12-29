@@ -110,12 +110,13 @@ impl Trace {
 /// Both the recorder totals and the detailed trace use the same interval. In particular,
 /// writing a trace to a slow sink can block the recorder after the pipeline is already ready.
 pub(super) fn measure_wait<T>(
+    now: impl Fn() -> Instant,
     wait: impl FnOnce() -> T,
     report: impl FnOnce(Instant, Instant),
 ) -> (T, Duration) {
-    let began = Instant::now();
+    let began = now();
     let result = wait();
-    let ended = Instant::now();
+    let ended = now();
     report(began, ended);
     (result, ended.duration_since(began))
 }
@@ -303,16 +304,24 @@ mod tests {
 
     #[test]
     fn recorder_wait_excludes_time_spent_reporting_it() {
-        let mut reported = None;
+        let start = Instant::now();
+        let clock = Cell::new(start);
+        let ready = start + Duration::from_millis(1);
+        let reported = ready + Duration::from_millis(2);
         let (result, elapsed) = measure_wait(
-            || 42,
+            || clock.get(),
+            || {
+                clock.set(ready);
+                42
+            },
             |began, ended| {
-                reported = Some(ended.duration_since(began));
-                std::thread::sleep(Duration::from_millis(2));
+                assert_eq!((began, ended), (start, ready));
+                clock.set(reported);
             },
         );
         assert_eq!(result, 42);
-        assert_eq!(Some(elapsed), reported);
+        assert_eq!(clock.get(), reported);
+        assert_eq!(elapsed, ready - start);
     }
 
     #[test]

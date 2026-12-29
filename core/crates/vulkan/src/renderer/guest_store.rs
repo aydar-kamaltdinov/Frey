@@ -4,15 +4,16 @@
 //! Pack a requested resolve directly into shared RAM. The regular writeback queue
 //! keeps the pages protected through completion of the compute pass.
 
-use super::writeback::ResolveWriteback;
+use super::writeback::{covered_pages, ResolveWriteback};
 use super::{PassEnd, VulkanRenderer};
 use crate::buffer_compute::Region;
 use crate::context::{layers, texel_bytes, Buffer};
-use crate::resolve_memory::Ranges;
+use crate::resolve_memory::{Layout, Ranges};
 use crate::resolve_store::{Pass, ResolveStore};
 use crate::xenos_formats::RESOLVE_SWAP_RED_BLUE;
 use ash::vk;
-use frey_gpu::tiling::{self, TILE};
+use frey_gpu::bus::GpuBus;
+use frey_gpu::tiling::TILE;
 
 const WORD_BYTES: u32 = 4;
 /// Texels start at a multiple of the widest one
@@ -72,10 +73,11 @@ impl GuestStores {
 }
 
 impl VulkanRenderer {
-    /// Only write whole owned surfaces. The staging path also handles
-    /// individual bands and older copies still waiting for a CPU commit.
+    /// A single dispatch may write only the owned texels, and must cover
+    /// all of them. Scattered pages and older CPU copies use staging.
     pub(super) fn store_resolve(
         &mut self,
+        bus: &dyn GpuBus,
         address: u32,
         wb: ResolveWriteback,
     ) -> Result<bool, String> {
@@ -83,11 +85,17 @@ impl VulkanRenderer {
             return Ok(false);
         }
         let resolved = &self.resolved[&address];
-        let Some(StoreSpan { end, tail }) = wb.store_span(address, &resolved.pending_readback)
-        else {
+        let Some(area) = wb.owned_area(resolved.memory, &resolved.pending_readback) else {
             return Ok(false);
         };
-        if self.staged_overlap(address, end) {
+        let (start, end) = {
+            let mut pages = covered_pages(&resolved.pending_readback);
+            let (Some(span), None) = (pages.next(), pages.next()) else {
+                return Ok(false);
+            };
+            span
+        };
+        if self.staged_overlap(start, end) || !bus.can_store_resolve(start, end - start) {
             return Ok(false);
         }
         let stores = self.guest_stores.as_mut().expect("checked above");
@@ -101,21 +109,17 @@ impl VulkanRenderer {
         let (image_bytes, pitch) = (texel_bytes(image.format), image.width);
         let (image, aspect) = (image.image, image.aspect);
         let is_packed = packed.is_some();
-        let extent = vk::Extent2D {
-            width: wb.width,
-            height: wb.height,
-        };
+        let extent = area.extent;
         let Some(target) = ram.and_then(|ram| Region::guest(ram, address, end)) else {
             return Ok(false);
         };
-        let ram_buffer = target.buffer;
         let texels = u64::from(extent.width) * u64::from(extent.height);
         let source = stores.scratch(&self.context, texels * u64::from(image_bytes))?;
         let pass = Pass {
             source_word: 0,
             target_word: ((u64::from(address) - target.offset) / u64::from(WORD_BYTES)) as u32,
-            x: 0,
-            y: 0,
+            x: area.offset.x as u32,
+            y: area.offset.y as u32,
             width: extent.width,
             height: extent.height,
             pitch,
@@ -130,11 +134,17 @@ impl VulkanRenderer {
             .store
             .prepare(self.context.vk(), source, target, pass)
             .ok_or("no descriptor set to store a resolve")?;
+        // All fallible setup is done. On cancellation the dispatch is unused,
+        // its descriptor remains cached with the buffers, and staging can
+        // still deliver the pages the guest kept.
+        if !bus.claim_gpu_writeback(start, end - start) {
+            return Ok(false);
+        }
         stores.stores += 1;
         stores.bytes += texels * u64::from(wb.guest_bytes);
 
-        self.mark(|| "resolve: store in guest RAM".to_string());
         self.end_pass(PassEnd::Resolve);
+        self.mark(|| crate::pass_timing::GUEST_STORE.into());
         let pixels = match is_packed {
             true => self.packed_depth.get_mut(&address),
             false => self.resolved.get_mut(&address),
@@ -147,6 +157,11 @@ impl VulkanRenderer {
         let transfer = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
         self.rec.barrier(image, aspect, layout, transfer);
         let copy = vk::BufferImageCopy::default()
+            .image_offset(vk::Offset3D {
+                x: area.offset.x,
+                y: area.offset.y,
+                z: 0,
+            })
             .image_extent(vk::Extent3D {
                 width: extent.width,
                 height: extent.height,
@@ -165,24 +180,12 @@ impl VulkanRenderer {
                     device.cmd_pipeline_barrier(command, from.0, to.0, none, &[access], &[], &[]);
                 }
             };
-            // Reuse scratch after the last dispatch. The tail fill also
-            // follows earlier transfers reading this part of guest RAM.
+            // Reuse scratch after the last dispatch. The compute shader writes
+            // only texels, leaving holes in the last row of tiles untouched.
             barrier(
                 (Stage::COMPUTE_SHADER | Stage::TRANSFER, Access::empty()),
                 (Stage::TRANSFER, Access::TRANSFER_WRITE),
             );
-            if let Some(range) = tail {
-                // SAFETY: word-aligned, entirely inside the protected output.
-                unsafe {
-                    device.cmd_fill_buffer(
-                        command,
-                        ram_buffer,
-                        range.start,
-                        range.end - range.start,
-                        0,
-                    )
-                };
-            }
             // SAFETY: the image is in TRANSFER_SRC_OPTIMAL; the scratch holds the rectangle
             unsafe {
                 device.cmd_copy_image_to_buffer(command, image, transfer, source.buffer, &[copy]);
@@ -215,57 +218,103 @@ impl VulkanRenderer {
             transfer,
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         );
+        self.mark(|| crate::pass_timing::BETWEEN_PASSES.into());
         Ok(true)
     }
 }
 
-struct StoreSpan {
-    end: u32,
-    tail: Option<std::ops::Range<u64>>,
-}
-
 impl ResolveWriteback {
-    fn store_span(self, address: u32, ranges: &Ranges) -> Option<StoreSpan> {
-        let row = self.width.checked_mul(self.guest_bytes)?;
-        if address % WORD_BYTES != 0 || row % WORD_BYTES != 0 || row == 0 || self.height == 0 {
+    /// A cropped copy retains the pitch of its parent. Several copies can
+    /// also complete the entire image before the first guest read. Compare
+    /// exact ranges in parent coordinates, including byte order and tiling.
+    pub(super) fn owned_area(self, layout: Layout, ranges: &Ranges) -> Option<vk::Rect2D> {
+        let row = layout.pitch.checked_mul(layout.texel_bytes)?;
+        let tiled = self.info & (1 << 3) == 0;
+        if !layout.base.is_multiple_of(WORD_BYTES)
+            || !row.is_multiple_of(WORD_BYTES)
+            || layout.texel_bytes != self.guest_bytes
+            || (tiled && !layout.pitch.is_multiple_of(TILE))
+            || ranges.is_empty()
+        {
             return None;
         }
-        let bytes = row.checked_mul(self.height)?;
-        let mut end = address.checked_add(bytes)?;
-        let mut tail = None;
-        if self.info & (1 << 3) == 0 {
-            if self.width % TILE != 0 {
-                return None;
-            }
-            // Smaller texels interleave multiple tiles. Keep the CPU packer
-            // unless every byte in those tiles is a texel.
-            if self.guest_bytes < WORD_BYTES {
-                if tiling::tiled_extent(self.width, self.height, self.guest_bytes) != bytes {
-                    return None;
-                }
-            } else if self.height % TILE != 0 {
-                let first = self.height / TILE * TILE;
-                let start = address + first * row;
-                end = address.checked_add(self.last_tile_end(first)?)?;
-                tail = Some(u64::from(start)..u64::from(end));
-            }
+        let block = if tiled { layout.block_rows() } else { 1 };
+        let rows = layout.height.checked_next_multiple_of(block)?;
+        layout.base.checked_add(row.checked_mul(rows)?)?;
+        let whole = vk::Rect2D::default().extent(vk::Extent2D {
+            width: layout.pitch,
+            height: layout.height,
+        });
+        let owns = |area: vk::Rect2D| {
+            let (x, y) = (area.offset.x as u32, area.offset.y as u32);
+            let vk::Extent2D { width, height } = area.extent;
+            x <= layout.pitch
+                && width <= layout.pitch - x
+                && y <= layout.height
+                && height <= layout.height - y
+                && layout.copied_ranges([x, y], [width, height], tiled, self.info & 3) == *ranges
+        };
+        if self.area != whole && owns(self.area) {
+            return Some(self.area);
         }
-        // A watch can extend to the page boundary beyond the last texel.
-        ranges
-            .covers((address, end))
-            .then_some(StoreSpan { end, tail })
+        owns(whole).then_some(whole)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: u32 = 0x0500_4000;
+
+    fn tiled(width: u32, height: u32, guest_bytes: u32) -> (ResolveWriteback, Layout, Ranges) {
+        let layout = Layout {
+            base: BASE,
+            pitch: width,
+            height,
+            texel_bytes: guest_bytes,
+        };
+        let wb = ResolveWriteback {
+            area: vk::Rect2D::default().extent(vk::Extent2D { width, height }),
+            guest_bytes,
+            info: 2,
+        };
+        let ranges = layout.copied_ranges([0, 0], [width, height], true, wb.info);
+        (wb, layout, ranges)
     }
 
-    /// The CPU packer zeroes gaps up to the last texel. For word-sized and
-    /// wider texels each tile occupies an independent block. Only the last
-    /// partial tile can contain the highest byte, not necessarily at bottom right.
-    fn last_tile_end(self, first: u32) -> Option<u32> {
-        let last = (first..self.height)
-            .flat_map(|y| {
-                (self.width - TILE..self.width)
-                    .map(move |x| tiling::tiled_offset(x, y, self.width, self.guest_bytes))
-            })
-            .max()?;
-        (last + 1).checked_mul(self.guest_bytes)
+    #[test]
+    fn complete_resolves_need_their_texels_but_not_tile_padding() {
+        for (width, height, bytes) in [
+            (1280, 720, 4),
+            (1920, 1080, 4),
+            (64, 17, 8),
+            (32, 1, 8),
+            (96, 65, 2),
+            (96, 129, 1),
+        ] {
+            let (wb, layout, ranges) = tiled(width, height, bytes);
+            let end = ranges.iter().last().unwrap().1;
+            assert!(!ranges.covers((BASE, end)));
+            assert_eq!(wb.owned_area(layout, &ranges), Some(wb.area));
+            let interior = ranges.iter().nth(1).unwrap().0;
+            for at in [BASE, interior, end - 1] {
+                let mut missing = ranges.clone();
+                missing.remove((at, at + 1));
+                assert_eq!(wb.owned_area(layout, &missing), None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_dispatch_cannot_drop_an_earlier_band() {
+        let (mut wb, layout, whole) = tiled(96, 44, 4);
+        let full = wb.area;
+        wb.area.extent.width = 80;
+        let mut written = layout.copied_ranges([0, 0], [80, 44], true, wb.info);
+        assert_eq!(wb.owned_area(layout, &written), Some(wb.area));
+        written.union(layout.copied_ranges([95, 43], [1, 1], true, wb.info));
+        assert_eq!(wb.owned_area(layout, &written), None);
+        assert_eq!(wb.owned_area(layout, &whole), Some(full));
     }
 }

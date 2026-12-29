@@ -27,7 +27,6 @@ use frey_cpu::memory::{Memory, MemoryFault};
 
 use super::super::{Call, Failure, Outcome};
 use crate::kernel::objects;
-use crate::kernel::scheduler::{Wait, WaitKind};
 use crate::kernel::Kernel;
 use crate::memory::GuestMemory;
 
@@ -281,7 +280,7 @@ pub fn rtl_enter_critical_section(call: &mut Call) -> Result<Outcome, Failure> {
             let stub = super::sync::guest_stub(call, &ENTER_STUB, "critical section")?;
             call.kernel
                 .internal_calls
-                .insert(stub + 4 * ENTER_STUB_SC, enter_or_wait);
+                .insert_local(stub + 4 * ENTER_STUB_SC, enter_or_wait);
             call.kernel.critical_section_stub = stub;
         }
         return Ok(Outcome::TailCall {
@@ -346,11 +345,9 @@ fn enter_or_wait(call: &mut Call) -> Result<Outcome, Failure> {
             .or_default()
             .insert(thread);
     }
-    Ok(Outcome::Wait(Wait {
-        objects: vec![section],
-        kind: WaitKind::Any,
-        deadline: None,
-    }))
+    Ok(Outcome::Wait(
+        call.kernel.scheduler.wait_for_signal(section),
+    ))
 }
 
 pub fn rtl_try_enter_critical_section(call: &mut Call) -> Result<Outcome, Failure> {

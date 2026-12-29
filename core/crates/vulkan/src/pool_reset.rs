@@ -93,6 +93,12 @@ impl PoolResetter {
         self.requested
     }
 
+    /// Simulate a failed pool reset without invalidating live Vulkan objects.
+    #[cfg(test)]
+    pub(crate) fn inject_failure(&self) {
+        self.shared.progress.lock().unwrap().failure = Some("injected pool reset failure".into());
+    }
+
     /// Returns once the reset of `ticket` (and those before it) finished
     pub(crate) fn wait(&self, ticket: u64) -> Result<(), String> {
         let mut progress = self

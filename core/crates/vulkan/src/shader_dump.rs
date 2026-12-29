@@ -11,7 +11,7 @@
 //! (`NO_BIAS_LIMIT` for none), indexed vertex buffers (v4), the control constants
 //! (`control_words`), the microcode's length, the microcode.
 
-use crate::shader::{ControlConstants, DeviceOptions};
+use crate::shader::{ControlConstants, DepthOutput, DeviceOptions};
 use frey_gpu::shader::disasm::Stage;
 
 const INPUT_MAGIC: u32 = u32::from_le_bytes(*b"FRYI");
@@ -55,7 +55,7 @@ fn control_words(control: &ControlConstants) -> [u32; CONTROL_WORDS] {
         control.patch,
         control.param_gen,
     ]);
-    words[46] = control.depth_export as u32;
+    words[46] = u32::from(control.depth_export) | ((control.depth_output as u32) << 1);
     words[47] = control.skip_fixed_alpha_test as u32;
     words
 }
@@ -68,7 +68,12 @@ fn control_from(words: &[u32]) -> ControlConstants {
         unorm_targets: words[43],
         patch: words[44],
         param_gen: words[45],
-        depth_export: words[46] != 0,
+        depth_export: words[46] & 1 != 0,
+        depth_output: match words[46] >> 1 {
+            1 => DepthOutput::Float24,
+            2 => DepthOutput::Float24Less,
+            _ => DepthOutput::Native,
+        },
         skip_fixed_alpha_test: words[47] != 0,
         ..Default::default()
     };
@@ -206,6 +211,7 @@ mod tests {
                 control: ControlConstants {
                     clip_unbiased_depth: true,
                     depth_export: true,
+                    depth_output: DepthOutput::Float24,
                     ..Default::default()
                 },
                 device: DeviceOptions::default(),

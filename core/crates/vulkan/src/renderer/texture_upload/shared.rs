@@ -28,7 +28,9 @@ impl GuestContext<'_> {
         if f.tiled && f.format == FORMAT_8_8_8_8 && env_once!("FREY_CHECK_MIPS").is_none() {
             return Some((Output::TiledRgba8 { swizzle }, 4));
         }
-        if l.cube {
+        // MODE_WORDS indexes rows from the origin. Packed typed texels
+        // with a nonzero corner go through the CPU gather instead.
+        if l.cube || l.mips.packed_base {
             return None;
         }
         let (unit, _, _) = typed_texels(f.format)?;
@@ -66,11 +68,6 @@ impl VulkanRenderer {
         if target + size > UPLOAD_BYTES {
             return None;
         }
-        let tail = match output {
-            Output::Words { .. } => (0, 0),
-            _ => packed_base_offset(g.words, l.width, l.height)
-                .map_or((0, 0), |(x, y)| (x / l.block, y / l.block)),
-        };
         let pass = Pass {
             cube_stride_words: l.cube.then_some(l.face_stride / 4),
             source_word: (source / 4) as u32,
@@ -82,7 +79,7 @@ impl VulkanRenderer {
             format: g.fetch.format,
             output,
             tiled: g.fetch.tiled,
-            tail,
+            tail: l.tail,
             pitch_blocks: l.pitch_blocks,
             endian: g.fetch.endian,
             words: l.bytes / 4,

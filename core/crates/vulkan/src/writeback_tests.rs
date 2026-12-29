@@ -3,8 +3,11 @@
 
 //! Write-backs of resolve outputs into guest memory in the guest's texel format
 
-use super::writeback::ReadbackSource;
+use super::writeback::{publish_writeback, ReadbackSource};
 use super::*;
+
+#[path = "sparse_upload_tests.rs"]
+mod sparse_upload_tests;
 
 /// A 1:5:5:5 texel as textures of the format are read (X in the low five bits, W the top bit)
 fn read_1_5_5_5(bytes: [u8; 2]) -> [u8; 4] {
@@ -79,10 +82,13 @@ fn written_back_texels_take_the_guest_size_only() {
 
 #[derive(Default)]
 struct ReadTrapBus {
+    pending_cpu_store: bool,
     registers: frey_gpu::registers::Registers,
     writes: Vec<(u32, Vec<u8>)>,
     protected_pages: std::collections::BTreeSet<u32>,
+    discarded: Vec<(u32, u32)>,
     page_versions: std::collections::BTreeMap<u32, u32>,
+    version_queries: std::cell::Cell<usize>,
 }
 
 impl ReadTrapBus {
@@ -110,10 +116,6 @@ impl GpuBus for ReadTrapBus {
             .unwrap_or(0)
     }
 
-    fn read_bytes(&mut self, _physical: u32, out: &mut [u8]) {
-        out.fill(0);
-    }
-
     fn write_physical(&mut self, physical: u32, value: u32) {
         self.writes.push((physical, value.to_be_bytes().to_vec()));
     }
@@ -127,6 +129,14 @@ impl GpuBus for ReadTrapBus {
         self.writes.push((physical, bytes.to_vec()));
     }
 
+    fn can_store_resolve(&self, _: u32, _: u32) -> bool {
+        !self.pending_cpu_store
+    }
+
+    fn gpu_epoch(&self) -> Option<u64> {
+        Some(self.writes.len() as u64)
+    }
+
     fn gpu_store_done(&mut self, physical: u32, length: u32, _: bool) {
         assert!(
             self.has_gpu_read(physical, length),
@@ -138,6 +148,7 @@ impl GpuBus for ReadTrapBus {
     }
 
     fn range_version(&self, physical: u32, length: u32) -> Option<u32> {
+        self.version_queries.set(self.version_queries.get() + 1);
         if length == 0 {
             return Some(0);
         }
@@ -148,13 +159,14 @@ impl GpuBus for ReadTrapBus {
         )
     }
 
-    fn protect_gpu_read(&mut self, physical: u32, length: u32) {
+    fn protect_gpu_read(&mut self, physical: u32, length: u32) -> Vec<(u32, u32)> {
         if length == 0 {
-            return;
+            return Vec::new();
         }
         for page in Self::page_range(physical, length) {
             self.protected_pages.insert(page);
         }
+        std::mem::take(&mut self.discarded)
     }
 
     fn unprotect_gpu_read(&mut self, physical: u32, length: u32) {
@@ -172,6 +184,36 @@ impl GpuBus for ReadTrapBus {
         }
         Self::page_range(physical, length).any(|page| self.protected_pages.contains(&page))
     }
+}
+
+#[test]
+fn readback_lead_only_counts_flushes_of_the_published_version() {
+    let published = super::writeback::Publication::new(7, 11);
+    let request = std::time::Instant::now();
+    let (elapsed, flushes) = published.lead(7, request, 11).unwrap();
+    assert_eq!(flushes, 0);
+    assert_eq!(published.lead(7, request, 14), Some((elapsed, 3)));
+    assert_eq!(published.lead(8, request, 14), None);
+    assert_eq!(published.lead(7, request, 10), None);
+}
+
+#[test]
+fn readback_latency_counts_a_coalesced_page_once_under_its_first_source() {
+    use super::writeback::ReadSource;
+    let mut bus = ReadTrapBus::default();
+    let mut reads = CpuReads::default();
+    bus.protect_gpu_read(0x1000, 4096);
+    reads.asked(0x1000, ReadSource::Queued);
+    reads.asked(0x1000, ReadSource::Immediate);
+    reads.asked(0x2000, ReadSource::Immediate);
+    reads.answered(&bus);
+    assert!(reads.report().contains("queued 0 pages"));
+    bus.unprotect_gpu_read(0x1000, 4096);
+    reads.answered(&bus);
+    let report = reads.report();
+    assert!(report.contains("queued 1 pages"));
+    assert!(report.contains("synchronous 1 pages"));
+    assert!(report.contains("1 coalesced"));
 }
 
 fn insert_resolved_rgba(renderer: &mut VulkanRenderer, address: u32, width: u32, height: u32) {
@@ -217,12 +259,160 @@ fn insert_resolved(
     resolved.watched_bytes = width * height * size;
     resolved.pending_readback.add(layout.line());
     resolved.writeback = Some(ResolveWriteback {
-        width,
-        height,
+        area: vk::Rect2D::default().extent(vk::Extent2D { width, height }),
         info: 0,
         guest_bytes: size,
     });
     renderer.resolved.insert(address, resolved);
+}
+
+impl VulkanRenderer {
+    fn publish_resolve(
+        &mut self,
+        bus: &mut dyn GpuBus,
+        address: u32,
+        info: u32,
+        written: impl Into<Ranges>,
+    ) {
+        let image = &self.resolved[&address].image;
+        let area = vk::Rect2D::default().extent(vk::Extent2D {
+            width: image.width,
+            height: image.height,
+        });
+        self.publish_resolve_rect(bus, address, info, area, written);
+    }
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn dma_indices_see_a_resolve_before_the_first_cpu_read() {
+    const INDICES: u32 = 0x2000;
+    const OTHER: u32 = 0x4000;
+    let mut renderer = VulkanRenderer::new().unwrap();
+    let mut bus = ReadTrapBus {
+        registers: super::coverage_tests::rectangle_bus(32, 16).registers,
+        ..Default::default()
+    };
+    // RAM still contains the old triangle. The new image contains only zeros.
+    insert_resolved_rgba(&mut renderer, OTHER, 32, 32);
+    bus.protect_gpu_read(OTHER, 4096);
+    let pixel = super::coverage_tests::constant_color_program();
+    for (base, warm) in [(INDICES, false), (INDICES + 4096, true)] {
+        let draw = Draw {
+            opcode: frey_gpu::pm4::opcodes::DRAW_INDX,
+            initiator: (3 << 16) | (SOURCE_DMA << 6) | primitive::TRIANGLE_LIST,
+            payload: &[base, 3],
+            ..super::coverage_tests::rectangle_draw(&pixel)
+        };
+        bus.write_bytes(base, &[0, 0, 1, 0, 2, 0, 0, 0]);
+        if warm {
+            renderer.draw(&mut bus, &draw).unwrap();
+            assert_eq!(renderer.index_list, [0, 1, 2]);
+        }
+        insert_resolved_rgba(&mut renderer, base, 32, 32);
+        bus.protect_gpu_read(base, 4096);
+        renderer.draw(&mut bus, &draw).unwrap();
+        assert_eq!(renderer.index_list, [0, 0, 0], "warm={warm}");
+        assert_eq!(bus.read_physical(base), 0);
+        let reused = renderer.index_cache.reused;
+        renderer.draw(&mut bus, &draw).unwrap();
+        assert_eq!(renderer.index_cache.reused, reused + 1);
+    }
+    assert!(bus.has_gpu_read(OTHER, 4096));
+    renderer.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn copy_rectangle_reads_its_first_vertex_from_an_earlier_resolve() {
+    const IMAGE: u32 = 0x1000;
+    const FIRST: u32 = IMAGE + 4096 - 8;
+    let mut renderer = VulkanRenderer::new().unwrap();
+    let mut bus = ReadTrapBus {
+        registers: super::coverage_tests::rectangle_bus(32, 16).registers,
+        ..Default::default()
+    };
+    bus.registers.set(reg::RB_MODECONTROL, MODE_COPY);
+    bus.registers.set(reg::FETCH_CONSTANTS, FIRST | 3);
+    // The resolve replaces the invalid corner with (0, 0). The two other
+    // vertices live on the next page and are already readable.
+    bus.write_physical(FIRST, f32::NAN.to_bits());
+    for (i, value) in [32_f32, 0., 32., 16.].into_iter().enumerate() {
+        bus.write_physical(FIRST + 8 + i as u32 * 4, value.to_bits());
+    }
+    insert_resolved_rgba(&mut renderer, IMAGE, 32, 32);
+    bus.protect_gpu_read(IMAGE, 4096);
+    let draw = super::coverage_tests::rectangle_draw(&[]);
+    renderer.draw(&mut bus, &draw).unwrap();
+    assert_eq!(bus.read_physical(FIRST), 0);
+    renderer.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn a_large_vertex_binding_leaves_an_unused_resolve_in_place() {
+    const OTHER: u32 = 0x2000;
+    const VERTICES: u32 = OTHER - 6 * 4;
+    let mut renderer = VulkanRenderer::new().unwrap();
+    let mut bus = ReadTrapBus {
+        registers: super::coverage_tests::rectangle_bus(32, 16).registers,
+        ..Default::default()
+    };
+    bus.registers.set(reg::FETCH_CONSTANTS, VERTICES | 3);
+    bus.registers
+        .set(reg::FETCH_CONSTANTS + 1, (0xFF_FFFF << 2) | 2);
+    insert_resolved_rgba(&mut renderer, OTHER, 32, 32);
+    bus.protect_gpu_read(OTHER, 4096);
+    let pixel = super::coverage_tests::constant_color_program();
+    let draw = Draw {
+        initiator: (3 << 16) | (SOURCE_AUTO << 6) | primitive::TRIANGLE_LIST,
+        ..super::coverage_tests::rectangle_draw(&pixel)
+    };
+    // The triangle uses six words. The cache would round the copy to eight.
+    for _ in 0..2 {
+        renderer.draw(&mut bus, &draw).unwrap();
+    }
+    let key = vertex_cache::VertexBufferKey {
+        address: VERTICES,
+        endian: 2,
+    };
+    assert_eq!(renderer.vertex_cache.entry_mut(key).unwrap().words, 6);
+    assert!(bus.has_gpu_read(OTHER, 4096));
+    renderer.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn a_resolve_replaces_cached_vertex_words_before_the_next_draw() {
+    const VERTICES: u32 = 0x1000;
+    let mut renderer = VulkanRenderer::new().unwrap();
+    let mut bus = ReadTrapBus {
+        registers: super::coverage_tests::rectangle_bus(32, 16).registers,
+        ..Default::default()
+    };
+    bus.write_bytes(VERTICES, &1_f32.to_be_bytes());
+    let pixel = super::coverage_tests::constant_color_program();
+    let draw = Draw {
+        initiator: (3 << 16) | (SOURCE_AUTO << 6) | primitive::TRIANGLE_LIST,
+        ..super::coverage_tests::rectangle_draw(&pixel)
+    };
+    // Small streams use the persistent cache on their second use.
+    for _ in 0..2 {
+        renderer.draw(&mut bus, &draw).unwrap();
+    }
+    let key = vertex_cache::VertexBufferKey {
+        address: VERTICES,
+        endian: 2,
+    };
+    let before = renderer.vertex_cache.entry_mut(key).unwrap().version;
+    insert_resolved_rgba(&mut renderer, VERTICES, 32, 32);
+    bus.protect_gpu_read(VERTICES, 4096);
+    renderer.draw(&mut bus, &draw).unwrap();
+    assert_eq!(bus.read_physical(VERTICES), 0);
+    let after = renderer.vertex_cache.entry_mut(key).unwrap().version;
+    assert_ne!(before, after);
+    assert_eq!(Some(after), bus.range_version(VERTICES, 24));
+    renderer.finish().unwrap();
 }
 
 /// The draw's vertices and constants are uploaded before its textures are looked up. A texture
@@ -312,7 +502,7 @@ fn on_demand_readback_materializes_any_size() {
     output.pending_readback.add(output.memory.line());
     bus.protect_gpu_read(CPU_ADDR, 128 * 128 * 4);
     renderer
-        .record_writeback_source(ReadbackSource::Live(CPU_ADDR), CPU_ADDR, wb)
+        .record_writeback_source(&bus, ReadbackSource::Live(CPU_ADDR), CPU_ADDR, wb)
         .expect("record");
     let ticket = renderer.submissions + 1;
     assert_eq!(renderer.work_recorded(), ticket);
@@ -334,6 +524,61 @@ fn on_demand_readback_materializes_any_size() {
     bus.protect_gpu_read(EVICTED_ADDR, 4096);
     renderer.materialize_gpu_read(&mut bus, EVICTED_ADDR + 16);
     assert!(!bus.has_gpu_read(EVICTED_ADDR, 4096));
+}
+
+#[test]
+fn versioned_writeback_leaves_the_store_dirty_for_an_independent_reader() {
+    const ADDRESS: u32 = 0x4000;
+    const BYTES: u32 = 4096;
+    let mut bus = frey_gpu::replay::ReplayBus::default();
+    bus.write_bytes(ADDRESS, &[1]);
+    let mut resolves = frey_gpu::fast_hash::FastMap::default();
+    resolves.insert(ADDRESS, (BYTES, bus.range_version(ADDRESS, BYTES)));
+    assert!(bus.take_dirty(ADDRESS, BYTES));
+    assert!(!bus.take_dirty(ADDRESS, BYTES));
+
+    publish_writeback(
+        &mut resolves,
+        &mut bus,
+        (ADDRESS, ADDRESS + BYTES),
+        Some((ADDRESS, 1)),
+        |bus| {
+            bus.write_bytes(ADDRESS, &[2]);
+        },
+    );
+    assert_eq!(resolves[&ADDRESS].1, bus.range_version(ADDRESS, BYTES));
+    assert!(bus.take_dirty(ADDRESS, BYTES));
+    assert!(!bus.take_dirty(ADDRESS, BYTES));
+}
+
+#[test]
+fn writeback_does_not_hide_a_cpu_store_on_a_neighbouring_page_during_publication() {
+    const PAGE: u32 = super::writeback::PAGE_SIZE;
+    const BASE: u32 = 0x4000;
+    const BYTES: u32 = 2 * PAGE;
+    for (gpu, cpu) in [(BASE, BASE + PAGE), (BASE + PAGE, BASE)] {
+        let mut bus = ReadTrapBus::default();
+        let mut resolves = frey_gpu::fast_hash::FastMap::default();
+        // Both pages already contribute to the saved version.
+        bus.write_bytes(BASE + PAGE - 1, &[1, 2]);
+        resolves.insert(BASE, (BYTES, bus.range_version(BASE, BYTES)));
+        bus.protect_gpu_read(gpu, PAGE);
+        assert!(bus.claim_gpu_writeback(gpu, PAGE));
+
+        publish_writeback(
+            &mut resolves,
+            &mut bus,
+            (gpu, gpu + PAGE),
+            Some((gpu, PAGE)),
+            |bus| {
+                // The CPU can change the unclaimed page after the version check.
+                bus.write_bytes(cpu, &[3]);
+                bus.gpu_store_done(gpu, PAGE, true);
+            },
+        );
+        assert_eq!(resolves[&BASE].1, Some(3));
+        assert_ne!(resolves[&BASE].1, bus.range_version(BASE, BYTES));
+    }
 }
 
 #[test]
@@ -359,22 +604,152 @@ fn writeback_refreshes_clean_overlapping_resolves_without_masking_cpu_overwrites
     // Simulate a prior CPU write into DIRTY_SIBLING (outside CLEAN_SIBLING) before BAND materializes.
     bus.write_bytes(DIRTY_SIBLING + 0x4_0000, &[1, 2, 3, 4]);
 
-    let clean = crate::renderer::writeback::clean_overlapping_resolves(
-        &resolve_memory,
-        &bus,
-        BAND,
-        0x0014_0000,
+    let length = resolve_memory[&BAND].0;
+    bus.protect_gpu_read(BAND, length);
+    assert!(bus.claim_gpu_writeback(BAND, length));
+    publish_writeback(
+        &mut resolve_memory,
+        &mut bus,
+        (BAND, BAND + length),
+        Some((BAND, length)),
+        |bus| {
+            bus.gpu_store_done(BAND, length, true);
+        },
     );
-    assert!(clean.contains(&BAND));
+    let clean = |address| {
+        let (bytes, version) = resolve_memory[&address];
+        version == bus.range_version(address, bytes)
+    };
+    assert!(clean(BAND));
     assert!(
-        clean.contains(&CLEAN_SIBLING),
-        "clean overlapping resolve must have its watched version refreshed on GPU writeback"
+        clean(CLEAN_SIBLING),
+        "clean overlapping resolve must stay clean"
     );
     assert!(
-        !clean.contains(&DIRTY_SIBLING),
-        "already CPU-dirtied overlapping resolve must not be refreshed"
+        !clean(DIRTY_SIBLING),
+        "an earlier CPU write must still invalidate its resolve"
     );
-    assert!(!clean.contains(&DISJOINT));
+    assert_eq!(resolve_memory[&DISJOINT].1, Some(0));
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn failed_sample_submission_without_a_fence_stops_polling() {
+    use frey_gpu::renderer::Renderer;
+    assert_eq!(occlusion_results(), OcclusionResults::Exact);
+    check_failed_result_submission(|renderer, bus| {
+        assert!(renderer.sample_count(bus, 0x2000));
+    });
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn failed_export_submission_without_a_fence_stops_polling() {
+    check_failed_result_submission(|renderer, _| {
+        let offset = renderer.reserve(32).unwrap();
+        renderer.slot.upload.write(offset, &[0; 32]);
+        renderer.exports_pending.push(memexport::Pending::unknown(
+            renderer.submissions,
+            offset,
+            32,
+        ));
+    });
+}
+
+fn check_failed_result_submission(record: impl Fn(&mut VulkanRenderer, &mut ReadTrapBus)) {
+    use frey_gpu::renderer::Renderer;
+    for at_frame_end in [true, false] {
+        let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+        let mut bus = ReadTrapBus::default();
+        let (send, failure) = std::sync::mpsc::channel();
+        renderer.on_failure(Box::new(move |reason| send.send(reason).unwrap()));
+        record(&mut renderer, &mut bus);
+        assert!(renderer.results_pending());
+        renderer.pool_resetter.inject_failure();
+        if at_frame_end {
+            renderer.frame_end(&mut bus, 0);
+        } else {
+            renderer.idle(&mut bus);
+        }
+        assert!(!renderer.results_pending(), "at_frame_end={at_frame_end}");
+        assert!(failure
+            .try_recv()
+            .unwrap()
+            .contains("injected pool reset failure"));
+        let lines = renderer.log.len();
+        renderer.idle(&mut bus);
+        assert_eq!(renderer.log.len(), lines);
+        assert_eq!(renderer.flush_sites.values().sum::<u64>(), 1);
+        assert!(failure.try_recv().is_err());
+        assert!(bus.writes.is_empty());
+    }
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn failed_draw_copy_readback_keeps_guest_memory_intact() {
+    use crate::memory_copy::MemoryCopy;
+    let copy = MemoryCopy {
+        source: 0x2000,
+        destination: 0x4000,
+        bytes: 64,
+    };
+    for address in [copy.source, copy.destination] {
+        let mut renderer = VulkanRenderer::new().unwrap();
+        let mut bus = ReadTrapBus::default();
+        insert_resolved_rgba(&mut renderer, address, 32, 32);
+        bus.protect_gpu_read(address, 4096);
+        renderer.pool_resetter.inject_failure();
+        let result = renderer.perform_draw_copy(&mut bus, copy);
+        assert!(renderer.rec.failed());
+        assert!(bus.has_gpu_read(address, 4096));
+        assert!(
+            bus.writes.is_empty(),
+            "copied after readback failed at {address:#x}"
+        );
+        assert!(result.is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn failed_readback_submission_keeps_sync_pages_protected() {
+    check_failed_readback_submission(true);
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn failed_readback_submission_keeps_async_pages_protected() {
+    check_failed_readback_submission(false);
+}
+
+fn check_failed_readback_submission(wait: bool) {
+    use frey_gpu::renderer::Renderer;
+    const ADDRESS: u32 = 0x0637_3000;
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    let mut bus = ReadTrapBus::default();
+    insert_resolved_rgba(&mut renderer, ADDRESS, 32, 32);
+    bus.protect_gpu_read(ADDRESS, 4096);
+    let (send, failure) = std::sync::mpsc::channel();
+    renderer.on_failure(Box::new(move |reason| send.send(reason).unwrap()));
+    // Slot preparation fails after recording the copy but before queuing it.
+    renderer.pool_resetter.inject_failure();
+    if wait {
+        renderer.materialize_gpu_read(&mut bus, ADDRESS);
+    } else {
+        renderer.request_gpu_read(&mut bus, ADDRESS);
+    }
+    assert!(bus.has_gpu_read(ADDRESS, 4096), "wait={wait}");
+    assert!(bus.writes.is_empty());
+    assert_eq!(renderer.writebacks_recorded.len(), 1);
+    assert!(failure
+        .try_recv()
+        .unwrap()
+        .contains("injected pool reset failure"));
+    renderer.idle(&mut bus);
+    assert!(!renderer.results_pending());
+    assert!(bus.has_gpu_read(ADDRESS, 4096));
+    assert!(failure.try_recv().is_err());
 }
 
 #[test]
@@ -420,7 +795,7 @@ fn async_readback_request_flushes_without_duplicate_submit_and_completes_on_idle
     output.pending_readback.add(output.memory.line());
     bus.protect_gpu_read(CPU_ADDR, 64 * 32 * 4);
     renderer
-        .record_writeback_source(ReadbackSource::Live(CPU_ADDR), CPU_ADDR, wb)
+        .record_writeback_source(&bus, ReadbackSource::Live(CPU_ADDR), CPU_ADDR, wb)
         .expect("record");
     renderer.flush().expect("flush");
     let submitted = renderer.submissions;
@@ -429,6 +804,184 @@ fn async_readback_request_flushes_without_duplicate_submit_and_completes_on_idle
     renderer.drain_overlapping_writebacks(&mut bus, CPU_ADDR, 64 * 32 * 4);
     assert!(!bus.has_gpu_read(CPU_ADDR, 64 * 32 * 4));
     assert_eq!(bus.writes.len(), 2);
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn a_new_partial_resolve_does_not_restore_discarded_writeback_bytes() {
+    const BASE: u32 = 0x0637_3000;
+    const PAGE: u32 = 4096;
+    const NEXT: u32 = BASE + PAGE;
+    const LAST: u32 = NEXT + PAGE - 4;
+    const LINEAR: u32 = 1 << 3;
+    for submitted in [false, true] {
+        let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+        let mut bus = ReadTrapBus::default();
+        insert_resolved_rgba(&mut renderer, BASE, 64, 32);
+        renderer.publish_resolve(&mut bus, BASE, LINEAR, (BASE, NEXT + PAGE));
+        if submitted {
+            let wb = renderer.resolved[&BASE].writeback.unwrap();
+            renderer
+                .record_writeback_source(&bus, ReadbackSource::Live(BASE), BASE, wb)
+                .unwrap();
+            renderer.flush().unwrap();
+        }
+        // The new occupant uses only the first half of the second page for a resolve.
+        bus.unprotect_gpu_read(NEXT, PAGE);
+        bus.discarded.push((NEXT, NEXT + PAGE));
+        bus.write_bytes(LAST, &42u32.to_be_bytes());
+        bus.write_physical(BASE, u32::MAX);
+        bus.write_physical(NEXT, u32::MAX);
+        insert_resolved_rgba(&mut renderer, NEXT, 32, 16);
+        renderer.publish_resolve(&mut bus, NEXT, LINEAR, (NEXT, NEXT + PAGE / 2));
+        renderer.materialize_gpu_range(&mut bus, BASE, 2 * PAGE, true);
+        assert_eq!(bus.read_physical(BASE), 0);
+        assert_eq!(bus.read_physical(NEXT), 0);
+        assert_eq!(bus.read_physical(LAST), 42, "submitted={submitted}");
+        assert!(!bus.has_gpu_read(BASE, 2 * PAGE));
+    }
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn a_sparse_direct_store_does_not_hide_cpu_data_in_row_padding() {
+    const BASE: u32 = 0x4000;
+    const PAGE: u32 = super::writeback::PAGE_SIZE;
+    let layout = crate::resolve_memory::Layout {
+        base: BASE,
+        pitch: 32,
+        height: 32,
+        texel_bytes: 4,
+    };
+    // Each row skips four pixels. The last texel still ends at the page boundary.
+    let ranges = layout.copied_ranges([4, 0], [28, 32], false, 0);
+    assert_eq!(ranges.iter().last().unwrap().1, BASE + PAGE);
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    let mut bus = ReadTrapBus::default();
+    renderer
+        .resolve_memory
+        .insert(BASE, (PAGE, bus.range_version(BASE, PAGE)));
+    bus.write_bytes(BASE + 4, &[42]);
+    bus.protect_gpu_read(BASE, PAGE);
+    assert!(bus.claim_gpu_writeback(BASE, PAGE));
+    renderer.writebacks_ready.push(Writeback {
+        staging: None,
+        address: BASE,
+        ranges,
+        width: 32,
+        height: 32,
+        tiled: false,
+        swap: false,
+        endian: 0,
+        texel_bytes: 4,
+        guest_bytes: 4,
+        format: frey_gpu::texture::FORMAT_8_8_8_8,
+    });
+    renderer.write_back_resolves(&mut bus);
+    assert_ne!(
+        renderer.resolve_memory[&BASE].1,
+        bus.range_version(BASE, PAGE)
+    );
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn staged_fragments_share_version_checks_without_covering_gaps_or_recycled_pages() {
+    const PAGE: u32 = super::writeback::PAGE_SIZE;
+    const BASE: u32 = 0x4000;
+    const END: u32 = BASE + 3 * PAGE;
+    let middle = BASE + PAGE;
+    let last = middle + PAGE;
+    let data = vec![7; (END - BASE) as usize];
+    let fragments = [
+        (BASE, BASE + 4),
+        (middle - 4, middle + 4),
+        (last + 8, last + 12),
+        (END - 4, END),
+    ];
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    for recycle in [false, true] {
+        let mut bus = ReadTrapBus::default();
+        renderer.resolve_memory.insert(BASE, (END - BASE, Some(0)));
+        bus.write_bytes(BASE + 16, &[42]); // Older CPU data in a gap.
+        bus.protect_gpu_read(BASE, END - BASE);
+        if recycle {
+            bus.unprotect_gpu_read(middle, PAGE);
+            bus.write_bytes(middle, &[55]);
+        }
+        renderer.commit_staged(&mut bus, BASE, BASE, &data, &fragments);
+        if !recycle {
+            assert_eq!(bus.version_queries.get(), 2);
+        }
+        let mut expected = vec![(BASE + 16, vec![42])];
+        if recycle {
+            expected.push((middle, vec![55]));
+        }
+        expected.extend([
+            (BASE, vec![7; 4]),
+            (middle - 4, vec![7; if recycle { 4 } else { 8 }]),
+            (last + 8, vec![7; 4]),
+            (END - 4, vec![7; 4]),
+        ]);
+        assert_eq!(bus.writes, expected);
+        assert_ne!(
+            renderer.resolve_memory[&BASE].1,
+            bus.range_version(BASE, END - BASE)
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn staged_readback_preserves_a_recycled_page() {
+    check_recycled_readback(1);
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn staged_readback_preserves_a_recycled_page_and_commits_its_neighbor() {
+    check_recycled_readback(2);
+}
+
+fn check_recycled_readback(pages: u32) {
+    const BASE: u32 = 0x0637_3000;
+    const PAGE: u32 = 4096;
+    const NEW_WORD: u32 = 0xDEAD_BEEF;
+    let bytes = pages * PAGE;
+    let recycled = BASE + bytes - PAGE;
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    let mut bus = ReadTrapBus::default();
+    bus.write_physical(BASE, u32::MAX);
+    insert_resolved_rgba(&mut renderer, BASE, 32 * pages, 32);
+    renderer.publish_resolve(&mut bus, BASE, 0, (BASE, BASE + bytes));
+    let wb = renderer.resolved[&BASE].writeback.unwrap();
+    renderer
+        .record_writeback_source(&bus, ReadbackSource::Live(BASE), BASE, wb)
+        .unwrap();
+    renderer.flush().unwrap();
+    assert!(renderer.staged_overlap(recycled, recycled + PAGE));
+    assert!(bus.has_gpu_read(recycled, PAGE));
+
+    // Freeing and reusing a frame removes its trap and changes its watched
+    // version. An ordinary CPU store would have to wait for the readback.
+    bus.unprotect_gpu_read(recycled, PAGE);
+    bus.write_bytes(recycled, &NEW_WORD.to_be_bytes());
+    if pages > 1 {
+        assert!(bus.has_gpu_read(BASE, PAGE));
+    }
+    renderer.drain_overlapping_writebacks(&mut bus, BASE, bytes);
+    assert!(!bus.has_gpu_read(BASE, bytes));
+    if pages > 1 {
+        assert_eq!(
+            bus.read_physical(BASE),
+            0,
+            "the first page still belongs to the resolve"
+        );
+    }
+    assert_eq!(bus.read_physical(recycled), NEW_WORD);
+    if pages > 1 {
+        assert!(renderer.resolve_overwritten(&mut bus, BASE).unwrap());
+    }
 }
 
 #[test]
@@ -559,6 +1112,14 @@ fn tiled_updates_land_in_the_full_resolve_before_its_first_fetch() {
     assert_eq!(lookup(&renderer, cell, 512), None);
 }
 
+fn hold_recorder(renderer: &mut VulkanRenderer) -> std::sync::mpsc::Sender<()> {
+    let (release, delayed) = std::sync::mpsc::channel();
+    renderer.rec.commands(move |_, _| {
+        let _ = delayed.recv_timeout(std::time::Duration::from_secs(5));
+    });
+    release
+}
+
 #[test]
 #[ignore = "requires an available headless Vulkan device"]
 fn a_cpu_read_does_not_wait_for_a_later_copy() {
@@ -574,14 +1135,11 @@ fn a_cpu_read_does_not_wait_for_a_later_copy() {
     }
     // Hold both copies until the waiter has registered. Then make them both
     // eligible for a fence wait, independent of the host's scheduling.
-    let (release, delayed) = std::sync::mpsc::channel();
-    renderer.rec.commands(move |_, _| {
-        let _ = delayed.recv_timeout(std::time::Duration::from_secs(5));
-    });
+    let release = hold_recorder(&mut renderer);
     renderer.request_gpu_read(&mut bus, A);
     let output = &renderer.resolved[&B];
     renderer
-        .record_writeback_source(ReadbackSource::Live(B), B, output.writeback.unwrap())
+        .record_writeback_source(&bus, ReadbackSource::Live(B), B, output.writeback.unwrap())
         .unwrap();
     renderer.flush().unwrap();
     release.send(()).unwrap();
@@ -598,6 +1156,65 @@ fn a_cpu_read_does_not_wait_for_a_later_copy() {
     renderer.drain_overlapping_writebacks(&mut bus, B, 4096);
     assert!(!bus.has_gpu_read(B, 4096));
     assert_eq!(bus.writes.len(), 2);
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn idle_publishes_a_ready_read_before_waiting_for_another_request() {
+    use frey_gpu::renderer::Renderer;
+
+    const A: u32 = 0x0100_0000;
+    const B: u32 = 0x0200_0000;
+    let mut renderer = VulkanRenderer::new().unwrap();
+    let mut bus = ReadTrapBus::default();
+    let release = hold_recorder(&mut renderer);
+    for address in [A, B] {
+        insert_resolved_rgba(&mut renderer, address, 32, 32);
+        bus.protect_gpu_read(address, 4096);
+        renderer.request_gpu_read(&mut bus, address);
+    }
+    release.send(()).unwrap();
+    renderer
+        .rec
+        .wait_submitted(renderer.submissions - 1)
+        .unwrap();
+    // A retired during other work. B is submitted and eligible for a blocking wait.
+    renderer.retire_oldest().unwrap();
+    assert!(bus.has_gpu_read(A, 4096));
+    renderer.idle(&mut bus);
+    assert!(!bus.has_gpu_read(A, 4096));
+    assert!(bus.has_gpu_read(B, 4096));
+    renderer.idle(&mut bus);
+    assert!(!bus.has_gpu_read(B, 4096));
+    assert_eq!(bus.writes.len(), 2);
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn a_draw_publishes_a_ready_read_during_an_open_pass() {
+    use frey_gpu::renderer::Renderer;
+
+    const A: u32 = 0x0100_0000;
+    let mut renderer = VulkanRenderer::new().unwrap();
+    let mut bus = ReadTrapBus {
+        registers: super::coverage_tests::rectangle_bus(32, 16).registers,
+        ..Default::default()
+    };
+    insert_resolved_rgba(&mut renderer, A, 32, 32);
+    bus.protect_gpu_read(A, 4096);
+    let release = hold_recorder(&mut renderer);
+    renderer.request_gpu_read(&mut bus, A);
+    let pixel = super::coverage_tests::constant_color_program();
+    let draw = super::coverage_tests::rectangle_draw(&pixel);
+    renderer.draw(&mut bus, &draw).unwrap();
+    release.send(()).unwrap();
+    renderer.retire_oldest().unwrap();
+    assert!(renderer.pass.is_some());
+    assert!(bus.has_gpu_read(A, 4096));
+    renderer.draw(&mut bus, &draw).unwrap();
+    assert!(!bus.has_gpu_read(A, 4096));
+    assert_eq!(bus.writes.len(), 1);
+    renderer.finish().unwrap();
 }
 
 #[test]
@@ -675,35 +1292,318 @@ fn pm4_flushes_keep_outputs_resident_until_their_first_ram_consumer() {
     assert_eq!(cp.vertex_shader.as_slice(), &[0]);
 }
 
+fn depth_fixture(base: u32, side: u32, clear: u32) -> (VulkanRenderer, ReadTrapBus, vk::Rect2D) {
+    let renderer = VulkanRenderer::new().unwrap();
+    let mut bus = ReadTrapBus {
+        registers: coverage_tests::rectangle_bus(side, side).registers,
+        ..Default::default()
+    };
+    for (register, value) in [
+        (reg::RB_DEPTH_INFO, DEPTH_FLOAT | 1),
+        (reg::RB_DEPTH_CLEAR, clear),
+        (reg::RB_COPY_DEST_BASE, base),
+        (reg::RB_COPY_DEST_PITCH, side | (side << 16)),
+        (reg::RB_COPY_DEST_INFO, 2), // tiled, swap bytes within each word
+    ] {
+        bus.registers.set(register, value);
+    }
+    let area = vk::Rect2D::default().extent(vk::Extent2D {
+        width: side,
+        height: side,
+    });
+    (renderer, bus, area)
+}
+
+fn resolve_cleared_depth(renderer: &mut VulkanRenderer, bus: &mut ReadTrapBus, area: vk::Rect2D) {
+    let target = renderer.color_target(bus).unwrap();
+    renderer.clear_rect(bus, target, area, false, true).unwrap();
+    renderer.resolve_depth(bus, area, [0, 0]).unwrap();
+    assert!(bus.has_gpu_read(bus.registers.get(reg::RB_COPY_DEST_BASE), 4));
+}
+
+fn check_partial_depth_resolve_preserves_exports(tiled: bool) {
+    const BASE: u32 = 0x7000;
+    const SIDE: u32 = 32;
+    const CLEAR: u32 = 0xE000_00A5;
+    const VALUE: f32 = 0.25;
+    let (mut renderer, mut bus, area) = depth_fixture(BASE, SIDE, CLEAR);
+    if !tiled {
+        bus.registers.set(reg::RB_COPY_DEST_INFO, 2 | (1 << 3));
+    }
+    texture_gain_tests::export_to(&mut renderer, &mut bus, BASE, [VALUE; 4]);
+    let target = renderer.color_target(&mut bus).unwrap();
+    renderer
+        .clear_rect(&mut bus, target, area, false, true)
+        .unwrap();
+    let half = vk::Rect2D::default().extent(vk::Extent2D {
+        width: SIDE / 2,
+        height: SIDE,
+    });
+    renderer
+        .resolve_depth(&mut bus, half, [SIDE / 2, 0])
+        .unwrap();
+    let expected = VALUE.to_bits().swap_bytes();
+    assert_eq!(bus.read_physical(BASE), expected, "missing before readback");
+    renderer.materialize_gpu_read(&mut bus, BASE);
+    assert!(!bus.has_gpu_read(BASE, 4096));
+    let right = if tiled {
+        frey_gpu::tiling::tiled_offset(SIDE / 2, 0, SIDE, 4)
+    } else {
+        SIDE / 2
+    };
+    assert_eq!(bus.read_physical(BASE + right * 4), CLEAR);
+    for offset in (0..16).step_by(4) {
+        assert_eq!(
+            bus.read_physical(BASE + offset),
+            expected,
+            "tiled={tiled}, offset={offset}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn a_partial_depth_resolve_preserves_exports_outside_its_tiled_rectangle() {
+    check_partial_depth_resolve_preserves_exports(true);
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn a_partial_depth_resolve_preserves_exports_outside_its_linear_rectangle() {
+    check_partial_depth_resolve_preserves_exports(false);
+}
+
+fn check_depth_resolve_packing(first: u32, second: u32) {
+    const BASE: u32 = 0x7000;
+    const SIDE: u32 = 32;
+    const CLEAR: u32 = 0xE000_00A5;
+    const LINEAR: u32 = 1 << 3;
+    let (mut renderer, mut bus, area) = depth_fixture(BASE, SIDE, CLEAR);
+    let target = renderer.color_target(&mut bus).unwrap();
+    renderer
+        .clear_rect(&mut bus, target, area, false, true)
+        .unwrap();
+    let pixel = vk::Rect2D::default().extent(vk::Extent2D {
+        width: 1,
+        height: 1,
+    });
+    // These texels have different physical locations in linear and tiled
+    // memory. Neither write overlaps the other under either layout.
+    let copies = [(first, [0, 1]), (second, [31, 31])];
+    for (info, crop) in copies {
+        bus.registers.set(reg::RB_COPY_DEST_INFO, info);
+        renderer.resolve_depth(&mut bus, pixel, crop).unwrap();
+    }
+    if first == second {
+        assert!(
+            bus.writes.is_empty(),
+            "compatible resolves should stay resident"
+        );
+    }
+    renderer.materialize_gpu_read(&mut bus, BASE);
+    assert!(!bus.has_gpu_read(BASE, 4096));
+    for (info, [x, y]) in copies {
+        let index = if info & LINEAR != 0 {
+            y * SIDE + x
+        } else {
+            frey_gpu::tiling::tiled_offset(x, y, SIDE, 4)
+        };
+        let expected = if info & 3 == 2 {
+            CLEAR
+        } else {
+            CLEAR.swap_bytes()
+        };
+        assert_eq!(
+            bus.read_physical(BASE + 4 * index),
+            expected,
+            "at ({x},{y})"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn partial_depth_resolves_keep_their_own_byte_order() {
+    check_depth_resolve_packing(2, 0);
+    check_depth_resolve_packing(2, 2);
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn partial_depth_resolves_keep_their_own_tiling() {
+    const LINEAR: u32 = 1 << 3;
+    check_depth_resolve_packing(2, LINEAR | 2);
+    check_depth_resolve_packing(LINEAR | 2, 2);
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn failed_readback_prevents_a_resolve_packing_change() {
+    const BASE: u32 = 0x7000;
+    let (mut renderer, mut bus, mut area) = depth_fixture(BASE, 32, 0xE000_00A5);
+    resolve_cleared_depth(&mut renderer, &mut bus, area);
+    let original = renderer.resolved[&BASE].version;
+    area.extent.width = 16;
+    bus.registers.set(reg::RB_COPY_DEST_INFO, 0);
+    renderer.pool_resetter.inject_failure();
+    let error = renderer.resolve_depth(&mut bus, area, [16, 0]).unwrap_err();
+    assert!(error.contains("injected pool reset failure"));
+    assert_eq!(renderer.resolved[&BASE].version, original);
+    assert!(bus.has_gpu_read(BASE, 4096));
+    assert!(bus.writes.is_empty());
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn disjoint_depth_tiles_leave_the_middle_page_under_cpu_ownership() {
+    const BASE: u32 = 0x7000;
+    const TILE: u32 = frey_gpu::tiling::TILE;
+    const PAGE: u32 = TILE * TILE * 4;
+    const CLEAR: u32 = 0xE000_00A5;
+    let (mut renderer, mut bus, area) = depth_fixture(BASE, TILE * 3, CLEAR);
+    let target = renderer.color_target(&mut bus).unwrap();
+    renderer
+        .clear_rect(&mut bus, target, area, false, true)
+        .unwrap();
+    let tile = vk::Rect2D::default().extent(vk::Extent2D {
+        width: TILE,
+        height: TILE,
+    });
+    renderer
+        .resolve_depth(&mut bus, tile, [2 * TILE, 0])
+        .unwrap();
+    renderer.resolve_depth(&mut bus, tile, [0, 0]).unwrap();
+    assert!(bus.has_gpu_read(BASE, PAGE));
+    assert!(!bus.has_gpu_read(BASE + PAGE, PAGE));
+    assert!(bus.has_gpu_read(BASE + 2 * PAGE, PAGE));
+    // A CPU write in the gap invalidates the texture view, not its pending tiles.
+    bus.write_bytes(BASE + PAGE, &42u32.to_be_bytes());
+    assert!(renderer.resolve_overwritten(&mut bus, BASE).unwrap());
+    renderer.materialize_gpu_read(&mut bus, BASE);
+    assert!(!bus.has_gpu_read(BASE, 3 * PAGE));
+    assert_eq!(bus.read_physical(BASE), CLEAR);
+    assert_eq!(bus.read_physical(BASE + PAGE), 42);
+    assert_eq!(bus.read_physical(BASE + 2 * PAGE), CLEAR);
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn resolve_and_memory_export_keep_the_last_writer_of_each_byte() {
+    const BASE: u32 = 0x7000;
+    const SIDE: u32 = 32;
+    const CLEAR: u32 = 0xE000_00A5;
+    const EXPORTED: u32 = BASE + 16;
+    const VALUE: f32 = 0.25;
+    for (export_last, staged) in [(true, false), (true, true), (false, false)] {
+        let (mut renderer, mut bus, area) = depth_fixture(BASE, SIDE, CLEAR);
+        if export_last {
+            resolve_cleared_depth(&mut renderer, &mut bus, area);
+            if staged {
+                let wb = renderer.resolved[&BASE].writeback.unwrap();
+                renderer
+                    .record_writeback_source(&bus, ReadbackSource::Live(BASE), BASE, wb)
+                    .unwrap();
+                renderer.finish().unwrap();
+                assert_eq!(renderer.writebacks_ready.len(), 1);
+            }
+        }
+        texture_gain_tests::export_to(&mut renderer, &mut bus, EXPORTED, [VALUE; 4]);
+        assert!(!renderer.exports_pending.is_empty());
+        if !export_last {
+            resolve_cleared_depth(&mut renderer, &mut bus, area);
+            assert_eq!(bus.read_physical(EXPORTED), VALUE.to_bits().swap_bytes());
+        }
+        renderer.settle_exports(&mut bus).unwrap();
+        renderer.materialize_gpu_read(&mut bus, BASE);
+        assert!(!bus.has_gpu_read(BASE, 4096));
+        for at in (BASE..BASE + SIDE * SIDE * 4).step_by(4) {
+            let expected = if export_last && (EXPORTED..EXPORTED + 16).contains(&at) {
+                VALUE.to_bits().swap_bytes()
+            } else {
+                CLEAR
+            };
+            assert_eq!(
+                bus.read_physical(at),
+                expected,
+                "export_last={export_last} staged={staged} at {at:#x}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn linear_depth_resolve_does_not_wait_for_exports_to_unused_rows() {
+    const BASE: u32 = 0x7000;
+    const SIDE: u32 = 32;
+    const EXPORTED: u32 = BASE + 16 * SIDE * 4;
+    let (mut renderer, mut bus, mut area) = depth_fixture(BASE, SIDE, 0xE000_00A5);
+    bus.registers.set(reg::RB_COPY_DEST_INFO, 1 << 3); // linear
+    area.extent.height = 1;
+    texture_gain_tests::export_to(&mut renderer, &mut bus, EXPORTED, [0.25; 4]);
+    resolve_cleared_depth(&mut renderer, &mut bus, area);
+    assert!(!renderer.exports_pending.is_empty());
+    assert!(bus.writes.is_empty());
+    renderer.settle_exports(&mut bus).unwrap();
+    assert_eq!(bus.read_physical(EXPORTED), 0.25f32.to_bits().swap_bytes());
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn failed_readback_while_publishing_an_export_fails_its_ticket() {
+    const BASE: u32 = 0x7000;
+    let (mut renderer, mut bus, area) = depth_fixture(BASE, 32, 0xE000_00A5);
+    resolve_cleared_depth(&mut renderer, &mut bus, area);
+    texture_gain_tests::export_to(&mut renderer, &mut bus, BASE, [0.25; 4]);
+    renderer.finish().unwrap();
+    assert!(!renderer.exports_ready.is_empty());
+    renderer.pool_resetter.inject_failure();
+    assert_eq!(
+        renderer.complete_work(&mut bus),
+        frey_gpu::renderer::FAILED_TICKET
+    );
+    assert!(renderer.rec.failed());
+    assert!(bus.has_gpu_read(BASE, 4096));
+    assert!(bus.writes.is_empty());
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn exports_retired_during_readback_are_published_before_their_ticket() {
+    const BASE: u32 = 0x7000;
+    const NEXT: u32 = 0x9000;
+    let (mut renderer, mut bus, area) = depth_fixture(BASE, 32, 0xE000_00A5);
+    resolve_cleared_depth(&mut renderer, &mut bus, area);
+    texture_gain_tests::export_to(&mut renderer, &mut bus, BASE, [0.25; 4]);
+    let first = renderer.exports_recorded();
+    // Keep the first draw in flight until the second is recorded.
+    let (release, delayed) = std::sync::mpsc::channel();
+    renderer.rec.commands(move |_, _| {
+        let _ = delayed.recv_timeout(std::time::Duration::from_secs(2));
+    });
+    renderer.flush().unwrap();
+    texture_gain_tests::export_to(&mut renderer, &mut bus, NEXT, [0.5; 4]);
+    let second = renderer.exports_recorded();
+    assert!(second > first);
+    release.send(()).unwrap();
+    renderer.finish_submissions(first).unwrap();
+    // Publishing the first export reads back the page and submits the
+    // second draw with the copy. Its bytes must reach RAM in this call.
+    let completed = renderer.complete_work(&mut bus);
+    assert_ne!(completed, frey_gpu::renderer::FAILED_TICKET);
+    assert!(completed >= second);
+    assert_eq!(bus.read_physical(BASE), 0.25f32.to_bits().swap_bytes());
+    assert_eq!(bus.read_physical(NEXT), 0.5f32.to_bits().swap_bytes());
+}
+
 #[test]
 #[ignore = "requires an available headless Vulkan device"]
 fn depth_resolve_materializes_packed_depth_and_stencil_on_cpu_read() {
     const BASE: u32 = 0x4000;
     const SIDE: u32 = 32;
     const CLEAR: u32 = 0xE000_00A5;
-    let mut renderer = VulkanRenderer::new().unwrap();
-    let mut bus = ReadTrapBus {
-        registers: coverage_tests::rectangle_bus(SIDE, SIDE).registers,
-        ..Default::default()
-    };
-    for (register, value) in [
-        (reg::RB_DEPTH_INFO, DEPTH_FLOAT | 1),
-        (reg::RB_DEPTH_CLEAR, CLEAR),
-        (reg::RB_COPY_DEST_BASE, BASE),
-        (reg::RB_COPY_DEST_PITCH, SIDE | (SIDE << 16)),
-        (reg::RB_COPY_DEST_INFO, 2), // tiled, swap bytes within each word
-    ] {
-        bus.registers.set(register, value);
-    }
-    let target = renderer.color_target(&mut bus).unwrap();
-    let area = vk::Rect2D::default().extent(vk::Extent2D {
-        width: SIDE,
-        height: SIDE,
-    });
-    renderer
-        .clear_rect(&mut bus, target, area, false, true)
-        .unwrap();
-    renderer.resolve_depth(&mut bus, area, [0, 0]).unwrap();
+    let (mut renderer, mut bus, area) = depth_fixture(BASE, SIDE, CLEAR);
+    resolve_cleared_depth(&mut renderer, &mut bus, area);
     assert!(bus.writes.is_empty());
     assert!(bus.has_gpu_read(BASE, 4));
     renderer.materialize_gpu_read(&mut bus, BASE);
@@ -723,7 +1623,12 @@ fn depth_resolve_materializes_packed_depth_and_stencil_on_cpu_read() {
 struct HostRam {
     allocation: std::sync::Arc<Allocation>,
 }
-struct Allocation(*mut u8);
+enum Backing {
+    Heap,
+    #[cfg(target_os = "android")]
+    DmaBuf,
+}
+struct Allocation(*mut u8, Backing);
 // SAFETY: the retained owner only frees the allocation on final drop.
 // Tests access the raw pointer exclusively outside GPU work.
 unsafe impl Send for Allocation {}
@@ -758,15 +1663,22 @@ impl Default for HostRam {
         let ptr = unsafe { std::alloc::alloc_zeroed(Self::LAYOUT) };
         assert!(!ptr.is_null());
         Self {
-            allocation: std::sync::Arc::new(Allocation(ptr)),
+            allocation: std::sync::Arc::new(Allocation(ptr, Backing::Heap)),
         }
     }
 }
 
 impl Drop for Allocation {
     fn drop(&mut self) {
-        // SAFETY: allocated with this layout
-        unsafe { std::alloc::dealloc(self.0, HostRam::LAYOUT) };
+        match self.1 {
+            // SAFETY: allocated with this layout in HostRam::default.
+            Backing::Heap => unsafe { std::alloc::dealloc(self.0, HostRam::LAYOUT) },
+            #[cfg(target_os = "android")]
+            Backing::DmaBuf => {
+                // SAFETY: the complete mapping created by from_dma_buf.
+                unsafe { libc::munmap(self.0.cast(), HostRam::LAYOUT.size()) };
+            }
+        }
     }
 }
 
@@ -774,8 +1686,29 @@ impl Drop for Allocation {
 unsafe impl frey_gpu::bus::GuestRam for HostRam {
     const BYTES: u64 = frey_gpu::bus::PHYSICAL_MASK as u64 + 1;
 
+    #[cfg(not(target_os = "android"))]
     unsafe fn from_dma_buf(_: std::fs::File, _: frey_gpu::bus::RamId) -> Option<Self> {
         None
+    }
+
+    #[cfg(target_os = "android")]
+    unsafe fn from_dma_buf(file: std::fs::File, _: frey_gpu::bus::RamId) -> Option<Self> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the renderer supplies a fresh coherent allocation of BYTES
+        // bytes. mmap retains its own reference after the file is closed.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                Self::LAYOUT.size(),
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        (ptr != libc::MAP_FAILED).then(|| Self {
+            allocation: std::sync::Arc::new(Allocation(ptr.cast(), Backing::DmaBuf)),
+        })
     }
 
     fn host_memory(&mut self) -> Option<(*mut u8, frey_gpu::bus::HostBacking)> {
@@ -906,6 +1839,35 @@ fn a_replaced_depth_output_keeps_its_unread_bits() {
 
 #[test]
 #[ignore = "requires an available headless Vulkan device and FREY_SHARED_RAM=1"]
+fn shared_resolve_falls_back_to_staging_after_partial_reuse() {
+    const BASE: u32 = 0x0500_4000;
+    const PAGE: u32 = 4096;
+    const END: u32 = BASE + 2 * PAGE;
+    let mut renderer = VulkanRenderer::new().unwrap();
+    let (_ram, backing) = renderer.guest_memory::<HostRam>();
+    assert!(renderer.guest_stores.is_some(), "{backing}");
+    let mut bus = ReadTrapBus::default();
+    insert_resolved_rgba(&mut renderer, BASE, 64, 32);
+    renderer.publish_resolve(&mut bus, BASE, 0, (BASE, END));
+
+    // A direct dispatch would overwrite both pages. Only the first still
+    // belongs to this resolve when its CPU reader requests it.
+    bus.unprotect_gpu_read(BASE + PAGE, PAGE);
+    renderer.materialize_gpu_read(&mut bus, BASE);
+    assert_eq!(bus.writes, [(BASE, vec![0; PAGE as usize])]);
+    assert!(!bus.has_gpu_read(BASE, 2 * PAGE));
+
+    // A fresh resolve can use the prepared descriptor and bypass staging.
+    bus.writes.clear();
+    renderer.publish_resolve(&mut bus, BASE, 0, (BASE, END));
+    renderer.materialize_gpu_read(&mut bus, BASE);
+    assert!(bus.writes.is_empty());
+    assert!(!bus.has_gpu_read(BASE, 2 * PAGE));
+    assert_eq!(bus.range_version(BASE + PAGE, PAGE), Some(1));
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device and FREY_SHARED_RAM=1"]
 fn shared_tiled_tail_matches_staging_down_to_the_last_byte() {
     const BASE: u32 = 0x0800_0000;
     let mut renderer = VulkanRenderer::new().unwrap();
@@ -920,6 +1882,8 @@ fn shared_tiled_tail_matches_staging_down_to_the_last_byte() {
         (64, 40, vk::Format::R8G8B8A8_UNORM),
         (64, 48, vk::Format::R8G8B8A8_UNORM),
         (64, 63, vk::Format::R8G8B8A8_UNORM),
+        (1280, 720, vk::Format::R8G8B8A8_UNORM),
+        (1920, 1080, vk::Format::R8G8B8A8_UNORM),
     ] {
         let size = crate::context::texel_bytes(format);
         let bytes = frey_gpu::tiling::tiled_size(width, height, size);
@@ -929,7 +1893,7 @@ fn shared_tiled_tail_matches_staging_down_to_the_last_byte() {
             height,
             texel_bytes: size,
         };
-        let end = layout.copied_watch_end([0, 0], [width, height], true);
+        let written = layout.copied_ranges([0, 0], [width, height], true, 0);
         // SAFETY: disjoint ranges of our test allocation, not yet used by Vulkan.
         unsafe {
             ram.allocation
@@ -938,17 +1902,39 @@ fn shared_tiled_tail_matches_staging_down_to_the_last_byte() {
                 .write_bytes(0xA5, bytes as usize)
         };
         insert_resolved(&mut renderer, address, width, height, format);
-        renderer.publish_resolve(&mut bus, address, 0, (address, end));
+        // The fixture normally starts with full rows already marked. Publish
+        // only this copy, leaving the gaps of its last tile row untouched.
+        renderer
+            .resolved
+            .get_mut(&address)
+            .unwrap()
+            .pending_readback = Ranges::default();
+        bus.page_versions.clear();
+        renderer.publish_resolve(&mut bus, address, 0, written.clone());
         renderer.materialize_gpu_read(&mut bus, address);
-        assert!(bus.writes.is_empty());
+        assert!(
+            bus.writes.is_empty(),
+            "unexpected staging of {width}x{height}"
+        );
+        assert!(!bus.page_versions.is_empty());
+        assert!(bus.page_versions.values().all(|&version| version == 1));
+        assert!(!bus.has_gpu_read(address, bytes));
         // Obtain the CPU reference by requesting the same unchanged image again.
-        let stores = renderer.guest_stores.take();
-        renderer.publish_resolve(&mut bus, address, 0, (address, end));
+        bus.pending_cpu_store = true;
+        renderer.publish_resolve(&mut bus, address, 0, written);
         renderer.materialize_gpu_read(&mut bus, address);
-        renderer.guest_stores = stores;
-        let (base, mut expected) = bus.writes.pop().unwrap();
-        assert_eq!(base, address);
-        expected.resize(bytes as usize, 0xA5);
+        bus.pending_cpu_store = false;
+        assert!(!bus.writes.is_empty());
+        let mut expected = vec![0xA5; bytes as usize];
+        for (base, data) in bus.writes.drain(..) {
+            let first = (base - address) as usize;
+            expected[first..first + data.len()].copy_from_slice(&data);
+        }
+        assert!(expected.contains(&0xA5));
+        assert_eq!(
+            expected.iter().filter(|&&v| v == 0).count(),
+            (width * height * size) as usize
+        );
         // SAFETY: the synchronous request waited for the above range.
         let result = unsafe {
             std::slice::from_raw_parts(ram.allocation.0.add(address as usize), bytes as usize)
@@ -965,12 +1951,15 @@ fn shared_tiled_tail_matches_staging_down_to_the_last_byte() {
 
 #[test]
 #[ignore = "requires an available headless Vulkan device and FREY_SHARED_RAM=1"]
-fn imported_buffer_retains_guest_allocation_until_destroyed() {
+fn imported_buffer_retains_the_backing_it_needs() {
     let mut renderer = VulkanRenderer::new().unwrap();
-    let (ram, _) = renderer.guest_memory::<HostRam>();
+    let (ram, backing) = renderer.guest_memory::<HostRam>();
+    assert!(renderer.guest_ram.is_some(), "{backing}");
     let allocation = std::sync::Arc::downgrade(&ram.allocation);
     drop(ram);
-    assert!(allocation.upgrade().is_some());
+    // Android imports its own descriptor. A host pointer import needs
+    // the original allocation until the Vulkan buffer is released.
+    assert_eq!(allocation.upgrade().is_some(), !cfg!(target_os = "android"));
     drop(renderer);
     assert!(allocation.upgrade().is_none());
 }
@@ -1099,6 +2088,431 @@ mod shared_reads {
                 (renderer.dma_direct, renderer.dma_snapshots),
                 if snapshot { (0, 2) } else { (2, 0) }
             );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an available headless Vulkan device and FREY_SHARED_RAM=1"]
+    fn shared_linear_r8_rewrites_switch_from_dma_to_content_checks() {
+        check_linear_rewrites(TEXTURE_DIMENSION_2D);
+    }
+
+    #[test]
+    #[ignore = "requires an available headless Vulkan device and FREY_SHARED_RAM=1"]
+    fn shared_volume_rewrites_check_the_last_padded_slice() {
+        check_linear_rewrites(TEXTURE_DIMENSION_3D);
+    }
+
+    #[test]
+    #[ignore = "requires an available headless Vulkan device"]
+    fn tiled_volume_base_follows_the_packed_flag_even_on_a_cache_hit() {
+        let mut renderer = VulkanRenderer::new().unwrap();
+        let mut plane = Plane::new(32 * 32 * 16 * 4);
+        for y in 0..16 {
+            for x in 16..32 {
+                let at = frey_gpu::tiling::tiled_volume_offset_32(x, y, 0) as usize * 4;
+                plane.bus.lent[at..at + 4].fill(0x42);
+            }
+        }
+        for (flags, expected) in [(PACKED_MIPS, 0x42), (0, 0xff), (PACKED_MIPS, 0x42)] {
+            let words = [
+                FETCH_TYPE_TEXTURE | (1 << 31) | (1 << 22),
+                PLANE_BASE | FORMAT_8_8_8_8,
+                15 | (15 << 11) | (15 << 22),
+                0x688 << 1,
+                0,
+                (TEXTURE_DIMENSION_3D << 9) | flags,
+            ];
+            let view = renderer.texture_words(&mut plane, words).unwrap();
+            renderer.finish().unwrap();
+            let texture = renderer
+                .textures
+                .values()
+                .find(|t| t.image.image == view.image)
+                .unwrap();
+            let slice = renderer
+                .context
+                .read_image(&texture.image, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .unwrap();
+            assert_eq!(slice, vec![expected; 16 * 16 * 4]);
+        }
+    }
+
+    const PLANE_BASE: u32 = 0x20_0000;
+    const RACING_WRITE: u32 = 6;
+    struct Plane {
+        bus: Bus,
+        version: u32,
+        watches: u32,
+        copies: u32,
+        copied_bytes: usize,
+    }
+    impl GpuBus for Plane {
+        fn registers(&mut self) -> &mut frey_gpu::registers::Registers {
+            self.bus.registers()
+        }
+        fn read_physical(&mut self, _: u32) -> u32 {
+            unreachable!()
+        }
+        fn write_physical(&mut self, _: u32, _: u32) {
+            unreachable!()
+        }
+        fn texture_epoch(&self) -> Option<u64> {
+            Some(u64::from(self.version))
+        }
+        fn range_version(&self, _: u32, _: u32) -> Option<u32> {
+            Some(self.version)
+        }
+        fn watch_for_textures(&mut self, _: u32, _: u32) {
+            self.watches += 1;
+        }
+        fn physical_bytes(&self, address: u32, length: usize) -> Option<&[u8]> {
+            self.bus.physical_bytes(address, length)
+        }
+        fn read_bytes(&mut self, address: u32, out: &mut [u8]) {
+            let start = (address - PLANE_BASE) as usize;
+            self.copies += u32::from(start == 0);
+            self.copied_bytes += out.len();
+            out.copy_from_slice(&self.bus.lent[start..start + out.len()]);
+            // A store between the lookup and the snapshot changes one texel.
+            if start == 0 && self.version == RACING_WRITE {
+                out[0] = 0xCC;
+            }
+        }
+        fn try_dma_read(
+            &self,
+            id: &RamId,
+            address: u32,
+            length: u32,
+        ) -> Option<Box<dyn PendingRead>> {
+            if self.bus.snapshot {
+                let start = (address - PLANE_BASE) as usize;
+                let bytes = self.bus.lent[start..start + length as usize].to_vec();
+                return Some(Box::new(Read(Some(bytes))));
+            }
+            self.bus.try_dma_read(id, address, length)
+        }
+    }
+
+    impl Plane {
+        fn new(bytes: usize) -> Self {
+            Self {
+                bus: Bus {
+                    registers: Default::default(),
+                    snapshot: false,
+                    lent: vec![0xFF; bytes],
+                },
+                version: 0,
+                watches: 0,
+                copies: 0,
+                copied_bytes: 0,
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an available headless Vulkan device and FREY_SHARED_RAM=1"]
+    fn rewritten_dxt1_sees_two_versions_in_one_submission() {
+        // A tiled DXT1 base with biased channels needs a compute decode and
+        // generated mips. The source fills a 32 by 32 tile of 8-byte blocks.
+        const BYTES: usize = 32 * 32 * 8;
+        const BIASED_RGB: u32 = 0x2A;
+        let words = [
+            FETCH_TYPE_TEXTURE | (1 << 31) | (4 << 22) | (BIASED_RGB << 2),
+            PLANE_BASE | frey_gpu::compressed::FORMAT_DXT1,
+            127 | (63 << 13),
+            0x688 << 1,
+            1 << 6,
+            TEXTURE_DIMENSION_2D << 9,
+        ];
+        let mut renderer = VulkanRenderer::new().unwrap();
+        let (ram, _) = renderer.guest_memory::<HostRam>();
+        let mut plane = Plane::new(BYTES);
+        let mut images = Vec::new();
+        let mut frame = |version, value| {
+            renderer.frames += 1;
+            plane.version = version;
+            plane.bus.lent.fill(value);
+            // SAFETY: the previous submission finished and the plane fits in RAM.
+            unsafe {
+                ram.allocation
+                    .0
+                    .add(PLANE_BASE as usize)
+                    .write_bytes(value, BYTES)
+            };
+            renderer.texture_words(&mut plane, words).unwrap();
+            if version != 4 {
+                renderer.finish().unwrap();
+            }
+            if version == 0 || version == 5 {
+                let image = &renderer.textures.values().next().unwrap().image;
+                assert_eq!(image.levels, 2);
+                let layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+                images.push([0, 1].map(|level| {
+                    renderer
+                        .context
+                        .read_image_level(image, layout, level)
+                        .unwrap()
+                }));
+            }
+            (renderer.dma_direct, plane.watches, plane.copies)
+        };
+        assert_eq!(frame(0, 6), (1, 1, 0));
+        for version in 1..=4 {
+            assert_eq!(frame(version, version as u8), (1, version + 1, version));
+        }
+        // No finish between these draws. The second must see the CPU write.
+        assert_eq!(frame(5, 6), (1, 6, 5));
+        assert_eq!(plane.copied_bytes, 5 * BYTES);
+        assert!(
+            images[0] == images[1],
+            "staged base or mip differs from DMA"
+        );
+    }
+
+    fn check_linear_rewrites(dimension: u32) {
+        const PITCH: usize = 64;
+        const WIDTH: usize = 48;
+        const HEIGHT: usize = 16;
+        let mut renderer = VulkanRenderer::new().unwrap();
+        let (ram, backing) = renderer.guest_memory::<HostRam>();
+        assert!(renderer.guest_ram.is_some(), "{backing}");
+        let width = WIDTH as u32 - 1;
+        let height = HEIGHT as u32 - 1;
+        let (format, size, unit, rows) = if dimension == TEXTURE_DIMENSION_3D {
+            // Two slices starting 32 rows apart. The last one has no trailing padding.
+            (
+                FORMAT_8_8_8_8,
+                width | (height << 11) | (1 << 22),
+                4,
+                32 + HEIGHT,
+            )
+        } else {
+            (
+                frey_gpu::texture::FORMAT_8,
+                width | (height << 13),
+                1,
+                HEIGHT,
+            )
+        };
+        let bytes = PITCH * rows * unit;
+        let mut plane = Plane::new(bytes);
+        let words = [
+            FETCH_TYPE_TEXTURE | ((PITCH as u32 / 32) << 22),
+            PLANE_BASE | format,
+            size,
+            0,
+            0,
+            dimension << 9,
+        ];
+        let mut frame = |version: u32, value: u8| {
+            renderer.frames += 1;
+            plane.version = version;
+            for row in plane.bus.lent.chunks_exact_mut(PITCH * unit) {
+                row[..WIDTH * unit].fill(value);
+            }
+            if version == 9 {
+                plane.bus.lent[bytes - PITCH * unit] ^= 1;
+            }
+            if version == 5 && dimension == TEXTURE_DIMENSION_3D {
+                // A store in the row tail and one between slices touch no texels.
+                plane.bus.lent[WIDTH * unit] ^= 1;
+                plane.bus.lent[PITCH * HEIGHT * unit] ^= 1;
+            }
+            // SAFETY: the imported allocation covers this plane and the previous
+            // submission has finished. Both the CPU and DMA see the same bytes.
+            unsafe {
+                ram.allocation
+                    .0
+                    .add(PLANE_BASE as usize)
+                    .copy_from_nonoverlapping(plane.bus.lent.as_ptr(), bytes);
+            }
+            renderer.texture_words(&mut plane, words).unwrap();
+            renderer.finish().unwrap();
+            (renderer.dma_direct, plane.watches, plane.copies)
+        };
+
+        // Stable data stays on the original DMA upload. The fourth rewrite
+        // in a distinct frame takes the first staged snapshot.
+        assert_eq!(frame(0, 1), (1, 1, 0));
+        assert_eq!(frame(0, 1), (1, 1, 0));
+        for version in 1..4 {
+            assert_eq!(
+                frame(version, version as u8 + 1),
+                (u64::from(version + 1), version + 1, 0)
+            );
+        }
+        assert_eq!(frame(4, 5), (4, 4, 1));
+        assert_eq!(frame(5, 5), (4, 4, 1));
+        // Restoring the bytes seen during lookup must refresh the raced image.
+        assert_eq!(frame(RACING_WRITE, 6), (4, 4, 2));
+        assert_eq!(frame(7, 6), (4, 4, 3));
+        assert_eq!(frame(8, 6), (4, 4, 3));
+        if dimension == TEXTURE_DIMENSION_3D {
+            // A write confined to the last row of the second slice must be noticed.
+            assert_eq!(frame(9, 6), (4, 4, 4));
+            assert_eq!(plane.copied_bytes, 4 * WIDTH * HEIGHT * 2 * unit);
+        }
+        assert_eq!(renderer.dma_snapshots, 0);
+        let check_pixels = |renderer: &VulkanRenderer, value| {
+            let image = &renderer.textures.values().next().unwrap().image;
+            let pixels = renderer
+                .context
+                .read_image(image, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .unwrap();
+            // read_image reads the first slice.
+            assert_eq!(pixels.len(), WIDTH * HEIGHT * unit);
+            assert_eq!(pixels.iter().copied().find(|&p| p != value), None);
+        };
+        check_pixels(&renderer, 6);
+
+        // Unwatched writes leave the epoch unchanged. Test a changed and
+        // an unchanged second lookup, then break the new watch with a store.
+        for values in [&[7, 8][..], &[9, 9, 10], &[11, 12, 13]] {
+            renderer.frames += 1;
+            let submission = renderer.submissions;
+            let mut copies = plane.copies;
+            let watches = plane.watches;
+            for (i, &value) in values.iter().enumerate() {
+                if i != 1 {
+                    plane.version += 1;
+                }
+                if i == 0 || value != values[i - 1] {
+                    copies += 1;
+                    plane.bus.lent.fill(value);
+                    // SAFETY: the plane fits in RAM and previous DMA uploads
+                    // finished. Staged copies read the private snapshot.
+                    unsafe {
+                        ram.allocation
+                            .0
+                            .add(PLANE_BASE as usize)
+                            .write_bytes(value, bytes);
+                    }
+                }
+                let texture = renderer
+                    .texture_words_classified(&mut plane, words)
+                    .unwrap();
+                assert_eq!(texture.reuse == TextureReuse::Unwatched, i == 0);
+                assert_eq!(plane.copies, copies);
+                assert_eq!(plane.watches, watches + i as u32);
+            }
+            // Stable draws after the second lookup need no extra content checks.
+            let hits = renderer.texture_memo_hits;
+            renderer.texture_words(&mut plane, words).unwrap();
+            assert_eq!(renderer.texture_memo_hits, hits + 1);
+            assert_eq!(plane.copies, copies);
+            assert_eq!(renderer.dma_direct, 4);
+            assert_eq!(renderer.submissions, submission);
+            renderer.finish().unwrap();
+            check_pixels(&renderer, *values.last().unwrap());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an available headless Vulkan device"]
+    fn packed_byte_and_typed_bases_use_the_tail_corner() {
+        check_packed_bases(false);
+    }
+
+    #[test]
+    #[ignore = "requires an available headless Vulkan device and FREY_SHARED_RAM=1"]
+    fn shared_packed_byte_and_typed_bases_use_the_tail_corner() {
+        check_packed_bases(true);
+    }
+
+    fn check_packed_bases(shared: bool) {
+        const PITCH: u32 = 32;
+        let mut renderer = VulkanRenderer::new().unwrap();
+        let ram = shared.then(|| renderer.guest_memory::<HostRam>().0);
+        assert_eq!(renderer.guest_ram.is_some(), shared);
+        for (format, unit, tiled, endian) in [
+            (frey_gpu::texture::FORMAT_8, 1, false, 0),
+            (FORMAT_16, 2, false, 0),
+            (FORMAT_32_FLOAT, 4, false, 2),
+            (FORMAT_32_FLOAT, 4, true, 0),
+        ] {
+            for (width, height, left, top) in [(8, 8, 16, 0), (16, 4, 0, 16)] {
+                let rows = if tiled { 32 } else { top + height };
+                let mut plane = Plane::new((PITCH * rows * unit) as usize);
+                let bytes = &mut plane.bus.lent;
+                bytes.fill(0);
+                for y in 0..height {
+                    for x in 0..width {
+                        let index = if tiled {
+                            tiling::tiled_offset(x + left, y + top, PITCH, unit)
+                        } else {
+                            (y + top) * PITCH + x + left
+                        };
+                        let start = (index * unit) as usize;
+                        for lane in 0..unit {
+                            let byte = if endian == 2 { 3 - lane } else { lane };
+                            bytes[start + byte as usize] = (y * width + x + lane + 1) as u8;
+                        }
+                    }
+                }
+                if let Some(ram) = &ram {
+                    // SAFETY: the previous submission finished and the tile fits in RAM.
+                    unsafe {
+                        ram.allocation
+                            .0
+                            .add(PLANE_BASE as usize)
+                            .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+                    }
+                }
+                // The first three fetches switch only the packed bit, without
+                // changing the address or version. Then force a DMA snapshot.
+                let dma = shared && !tiled && endian == 0;
+                let direct = renderer.dma_direct;
+                let snapshots = renderer.dma_snapshots;
+                for (packed, snapshot) in
+                    [(true, false), (false, false), (true, false), (true, true)]
+                {
+                    if snapshot {
+                        if !dma {
+                            break;
+                        }
+                        plane.version += 1;
+                        plane.bus.snapshot = true;
+                        for byte in &mut plane.bus.lent {
+                            *byte += 0x40;
+                        }
+                    }
+                    let words = [
+                        FETCH_TYPE_TEXTURE | (1 << 22) | (u32::from(tiled) << 31),
+                        PLANE_BASE | format | (endian << 6),
+                        (width - 1) | ((height - 1) << 13),
+                        0x688 << 1,
+                        0,
+                        (TEXTURE_DIMENSION_2D << 9) | if packed { PACKED_MIPS } else { 0 },
+                    ];
+                    let view = renderer.texture_words(&mut plane, words).unwrap();
+                    renderer.finish().unwrap();
+                    let texture = renderer
+                        .textures
+                        .values()
+                        .find(|t| t.image.image == view.image)
+                        .unwrap();
+                    let pixels = renderer
+                        .context
+                        .read_image(&texture.image, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                        .unwrap();
+                    assert_eq!(pixels.len(), (width * height * unit) as usize);
+                    for (i, &byte) in pixels.iter().enumerate() {
+                        let expected = if packed {
+                            (i / unit as usize + i % unit as usize + 1) as u8
+                                + u8::from(snapshot) * 0x40
+                        } else {
+                            0
+                        };
+                        assert_eq!(byte, expected,
+                            "format {format}, {width}x{height}, tiled={tiled}, packed={packed}, byte {i}");
+                    }
+                }
+                if dma {
+                    assert_eq!(renderer.dma_direct - direct, 2);
+                    assert_eq!(renderer.dma_snapshots - snapshots, 1);
+                }
+            }
         }
     }
 
@@ -1323,5 +2737,278 @@ mod shared_reads {
         assert_eq!(notes(0x1001_0000, &mut bus), (2, 1));
         drop(renderer);
         drop(ram);
+    }
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn a_cpu_write_in_the_live_output_preserves_the_parked_tail() {
+    const BASE: u32 = 0x7000;
+    const TILE: u32 = frey_gpu::tiling::TILE;
+    const PAGE: u32 = TILE * TILE * 4;
+    const CLEAR: u32 = 0xE000_00A5;
+    let (mut renderer, mut bus, area) = depth_fixture(BASE, 2 * TILE, CLEAR);
+    let target = renderer.color_target(&mut bus).unwrap();
+    renderer
+        .clear_rect(&mut bus, target, area, false, true)
+        .unwrap();
+    let tile = vk::Rect2D::default().extent(vk::Extent2D {
+        width: TILE,
+        height: TILE,
+    });
+    // The taller output owns only page 2. A shorter output at the same
+    // base owns page 1 and watches pages 0 and 1 for texture invalidation.
+    renderer.resolve_depth(&mut bus, tile, [0, TILE]).unwrap();
+    bus.registers
+        .set(reg::RB_COPY_DEST_PITCH, (2 * TILE) | (TILE << 16));
+    renderer.resolve_depth(&mut bus, tile, [TILE, 0]).unwrap();
+    assert!(!bus.has_gpu_read(BASE, PAGE));
+    bus.write_bytes(BASE, &42u32.to_be_bytes());
+    assert!(renderer.resolve_overwritten(&mut bus, BASE).unwrap());
+    assert_eq!(bus.read_physical(BASE), 42);
+    assert_eq!(bus.read_physical(BASE + PAGE), CLEAR);
+    assert_eq!(bus.read_physical(BASE + 2 * PAGE), CLEAR);
+    assert!(!bus.has_gpu_read(BASE, 3 * PAGE));
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn a_partial_format_change_keeps_the_other_half_of_the_parked_image() {
+    const BASE: u32 = 0x7000;
+    const SIDE: u32 = frey_gpu::tiling::TILE;
+    const CLEAR: u32 = 0xE000_00A5;
+    let (mut renderer, mut bus, area) = depth_fixture(BASE, SIDE, CLEAR);
+    // The colour resolve is zero everywhere, but RAM still holds old bytes.
+    bus.write_physical(BASE, 0xDEAD_BEEF);
+    insert_resolved_rgba(&mut renderer, BASE, SIDE, SIDE);
+    renderer.publish_resolve(&mut bus, BASE, 0, (BASE, BASE + SIDE * SIDE * 4));
+    let target = renderer.color_target(&mut bus).unwrap();
+    renderer
+        .clear_rect(&mut bus, target, area, false, true)
+        .unwrap();
+    let half = vk::Rect2D::default().extent(vk::Extent2D {
+        width: SIDE / 2,
+        height: SIDE,
+    });
+    // Depth replaces the right half of every row, leaving colour on the left.
+    renderer
+        .resolve_depth(&mut bus, half, [SIDE / 2, 0])
+        .unwrap();
+    renderer.materialize_gpu_read(&mut bus, BASE);
+    let right = frey_gpu::tiling::tiled_offset(SIDE / 2, 0, SIDE, 4);
+    assert_eq!(bus.read_physical(BASE + right * 4), CLEAR);
+    assert_eq!(bus.read_physical(BASE), 0);
+    assert!(!bus.has_gpu_read(BASE, SIDE * SIDE * 4));
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn evicting_the_last_parked_owner_publishes_its_bytes_and_releases_the_page() {
+    const BASE: u32 = 0x7000;
+    const SIDE: u32 = frey_gpu::tiling::TILE;
+    const BYTES: u32 = SIDE * SIDE * 4;
+    const CLEAR: u32 = 0xE000_00A5;
+    let (mut renderer, mut bus, area) = depth_fixture(BASE, SIDE, CLEAR);
+    resolve_cleared_depth(&mut renderer, &mut bus, area);
+    renderer.park(BASE);
+    assert_eq!(renderer.parked.len(), 1);
+    assert!(bus.has_gpu_read(BASE, BYTES));
+    assert_eq!(bus.read_physical(BASE), 0);
+
+    renderer.trim_parked(&mut bus, 0).unwrap();
+    assert!(renderer.parked.is_empty());
+    assert!(!bus.has_gpu_read(BASE, BYTES));
+    for address in (BASE..BASE + BYTES).step_by(4) {
+        assert_eq!(bus.read_physical(address), CLEAR, "{address:#x}");
+    }
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device and FREY_SHARED_RAM=1"]
+fn shared_partial_resolves_preserve_neighbours_and_claim_only_touched_pages() {
+    const BASE: u32 = 0x0800_4000;
+    const PITCH: u32 = 96;
+    const HEIGHT: u32 = 44;
+    const INFO: u32 = 0xEF82; // FORMAT_16_16_FLOAT (31), tiled, 8-in-32
+    const UNTOUCHED: u8 = 0xA5;
+    let mut renderer = VulkanRenderer::new().unwrap();
+    let (ram, backing) = renderer.guest_memory::<HostRam>();
+    assert!(renderer.guest_stores.is_some(), "{backing}");
+    insert_resolved(
+        &mut renderer,
+        BASE,
+        PITCH,
+        HEIGHT,
+        vk::Format::R16G16_SFLOAT,
+    );
+    let output = renderer.resolved.get_mut(&BASE).unwrap();
+    output.pending_readback = Ranges::default();
+    let layout = output.memory;
+    let image = output.image.image;
+    let bytes = tiling::tiled_size(PITCH, HEIGHT, 4) as usize;
+
+    // Two distinct finite half floats per texel expose both a wrong source
+    // offset and a scratch row stride that still includes the unused columns.
+    let pixel = |x: u32, y: u32| 0x4000_3C00 | (y << 16) | x;
+    let data: Vec<_> = (0..PITCH * HEIGHT)
+        .flat_map(|i| pixel(i % PITCH, i / PITCH).to_le_bytes())
+        .collect();
+    let offset = renderer.upload(&data).unwrap();
+    let buffer = renderer.slot.upload.handle();
+    renderer.rec.commands(move |device, command| {
+        let color = vk::ImageAspectFlags::COLOR;
+        let dst = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        image_barrier(device, command, image, color, dst, dst);
+        let copy = vk::BufferImageCopy::default()
+            .buffer_offset(offset)
+            .image_subresource(layers(color))
+            .image_extent(vk::Extent3D {
+                width: PITCH,
+                height: HEIGHT,
+                depth: 1,
+            });
+        // SAFETY: the upload slot holds the whole image until the fence.
+        unsafe { device.cmd_copy_buffer_to_image(command, buffer, image, dst, &[copy]) };
+    });
+
+    for ([x, y], [width, height], direct) in [
+        ([0, 0], [80, 44], true),  // 80 visible columns, all six pages
+        ([35, 5], [53, 21], true), // pages 1 and 2, both origins offset
+        ([0, 0], [64, 44], false), // pages 0, 1, 3 and 4, leaving page 2 free
+    ] {
+        let mut bus = ReadTrapBus::default();
+        let area = vk::Rect2D::default()
+            .offset(vk::Offset2D {
+                x: x as i32,
+                y: y as i32,
+            })
+            .extent(vk::Extent2D { width, height });
+        let mut expected = vec![UNTOUCHED; bytes];
+        let mut versions = std::collections::BTreeMap::new();
+        for row in y..y + height {
+            for col in x..x + width {
+                let at = 4 * tiling::tiled_offset(col, row, PITCH, 4);
+                expected[at as usize..at as usize + 4]
+                    .copy_from_slice(&pixel(col, row).to_be_bytes());
+                versions.insert((BASE + at) / super::writeback::PAGE_SIZE, 1);
+            }
+        }
+        // SAFETY: the allocation covers the padded image and any earlier dispatch has retired.
+        let address = unsafe {
+            let address = ram.allocation.0.add(BASE as usize);
+            address.write_bytes(UNTOUCHED, bytes);
+            address
+        };
+        let written = layout.copied_ranges([x, y], [width, height], true, INFO & 3);
+        renderer.publish_resolve_rect(&mut bus, BASE, INFO, area, written);
+        assert!(bus.protected_pages.iter().eq(versions.keys()), "{area:?}");
+        let wb = renderer.resolved[&BASE].writeback.unwrap();
+        renderer
+            .record_writeback_source(&bus, ReadbackSource::Live(BASE), BASE, wb)
+            .unwrap();
+        assert_eq!(renderer.writebacks_recorded.len(), 1);
+        assert_eq!(
+            renderer.writebacks_recorded[0].staging.is_none(),
+            direct,
+            "{area:?}"
+        );
+        renderer.finish().unwrap();
+        renderer.write_back_resolves(&mut bus);
+        assert!(bus.protected_pages.is_empty());
+        assert_eq!(bus.page_versions, versions, "{area:?}");
+        assert_eq!(bus.writes.is_empty(), direct, "{area:?}");
+
+        // SAFETY: the synchronous finish waited for all writes to this range.
+        let mut actual = unsafe { std::slice::from_raw_parts(address, bytes) }.to_vec();
+        // The test bus captures staged writes separately from the shared allocation.
+        if !direct {
+            assert!(actual.iter().all(|&byte| byte == UNTOUCHED));
+            for (start, data) in bus.writes {
+                let at = (start - BASE) as usize;
+                actual[at..at + data.len()].copy_from_slice(&data);
+            }
+        }
+        let mismatch = actual.iter().zip(&expected).position(|(a, b)| a != b);
+        assert_eq!(mismatch, None, "{area:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn adopting_a_partial_tile_keeps_the_rest_of_the_parent() {
+    check_partial_tile(0);
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn a_tile_with_different_byte_order_stays_separate() {
+    check_partial_tile(2);
+}
+
+fn check_partial_tile(tile_endian: u32) {
+    const BASE: u32 = 0x0400_0000;
+    const TILE: u32 = BASE + 32 * 32 * 4;
+    const WIDTH: u32 = 128;
+    const HEIGHT: u32 = 64;
+    const OLD: u32 = 0xFFFF_FFFF;
+    const NEW: u32 = 0x5555_5555;
+
+    let mut renderer = VulkanRenderer::new().unwrap();
+    let mut bus = ReadTrapBus {
+        registers: super::coverage_tests::rectangle_bus(WIDTH, HEIGHT).registers,
+        ..Default::default()
+    };
+    bus.registers.set(reg::RB_MODECONTROL, MODE_COPY);
+    bus.registers.set(reg::RB_COPY_CONTROL, 1 << 20);
+    let draw = super::coverage_tests::rectangle_draw(&[]);
+    let target = renderer.color_target(&mut bus).unwrap();
+    // The smaller target starts one tile into the first. Its rectangle only
+    // modifies x=48..64 of the parent, leaving x=32..48 in that tile alone.
+    for (address, x, right, height, color) in
+        [(BASE, 0, WIDTH, HEIGHT, OLD), (TILE, 16, 32, 32, NEW)]
+    {
+        let endian = if address == BASE { 0 } else { tile_endian };
+        bus.registers
+            .set(reg::RB_COPY_DEST_INFO, FORMAT_8_8_8_8 << 7 | endian);
+        bus.registers.set(reg::RB_COPY_DEST_BASE, address);
+        bus.registers
+            .set(reg::RB_COPY_DEST_PITCH, WIDTH | (height << 16));
+        bus.registers.set(reg::RB_COLOR_CLEAR, color);
+        let full = vk::Rect2D::default().extent(vk::Extent2D {
+            width: WIDTH,
+            height: HEIGHT,
+        });
+        renderer
+            .clear_rect(&mut bus, target, full, true, false)
+            .unwrap();
+        for (i, v) in [x, 0, right, 0, right, height].into_iter().enumerate() {
+            bus.write_physical(0x1000 + i as u32 * 4, (v as f32 - 0.5).to_bits());
+        }
+        renderer.draw(&mut bus, &draw).unwrap();
+    }
+    let words = [
+        1 << 31 | (WIDTH / 32) << 22 | FETCH_TYPE_TEXTURE,
+        BASE | FORMAT_8_8_8_8,
+        (WIDTH - 1) | ((HEIGHT - 1) << 13),
+        (1 << 3 | 2 << 6 | 3 << 9) << 1,
+        0,
+        TEXTURE_DIMENSION_2D << 9,
+    ];
+    let parts = renderer.texture_parts(&FetchConstant::decode(&words), BASE);
+    assert!(matches!(parts, TextureParts::Cells(ref cells) if cells == &[(TILE, [32, 0])]));
+    renderer.texture_words(&mut bus, words).unwrap();
+    assert_eq!(renderer.resolved.contains_key(&TILE), tile_endian != 0);
+    assert_eq!(bus.has_gpu_read(TILE, 4096), tile_endian == 0);
+    renderer.materialize_gpu_read(&mut bus, TILE);
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let pixel = BASE + 4 * tiling::tiled_offset(x, y, WIDTH, 4);
+            let changed = (48..64).contains(&x) && y < 32;
+            assert_eq!(
+                bus.read_physical(pixel),
+                if changed { NEW } else { OLD },
+                "({x},{y})"
+            );
+        }
     }
 }

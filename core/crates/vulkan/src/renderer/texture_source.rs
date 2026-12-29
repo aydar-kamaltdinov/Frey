@@ -54,7 +54,7 @@ impl VulkanRenderer {
                 ));
             }
         }
-        self.resolve_overwritten(bus, address);
+        self.resolve_overwritten(bus, address)?;
         if dimension == TEXTURE_DIMENSION_3D {
             return self.texture_volume(bus, address, &words, &fetch);
         }
@@ -125,7 +125,10 @@ impl VulkanRenderer {
     ) -> Result<TextureParts, String> {
         let mut parts = self.texture_parts(fetch, address);
         if let TextureParts::Cells(cells) = &parts {
-            self.adopt_cells(bus, fetch, address, cells)?;
+            if !self.adopt_cells(bus, fetch, address, cells)? {
+                // The RAM upload reads each remaining owner in its own packing.
+                return Ok(TextureParts::Memory);
+            }
             parts = self.texture_parts(fetch, address);
         }
         if let TextureParts::Outputs(outputs) = &parts {
@@ -136,7 +139,7 @@ impl VulkanRenderer {
                 };
                 if source != address {
                     // Check every source, even after the first invalidation.
-                    dropped |= self.resolve_overwritten(bus, source);
+                    dropped |= self.resolve_overwritten(bus, source)?;
                 }
             }
             if dropped {

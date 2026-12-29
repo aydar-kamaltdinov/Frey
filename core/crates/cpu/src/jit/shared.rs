@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 
+use super::StoreProfile;
 mod ring;
 mod scan;
 
@@ -34,14 +35,14 @@ use super::arm64;
 use super::exec_memory::{self, ExecMemory, PATH_ALIGNMENT, RING_PARTS};
 use super::translate;
 use super::{
-    interpret_for_mode, interpreted_mode, jit_range, lookup_slot, place_split, remaining_budget,
-    split_bytes, BlockEntry, BlockMap, CallAnswer, CallHook, Context, JitStatistics, Lookup,
-    MemoryMode, EMPTY_PC, LOOKUP_ENTRIES, PAGE_COUNT, PAGE_SHIFT, SLOTS,
+    interpret_for_mode, interpreted_mode, jit_range, lookup_slot, place_split, split_bytes,
+    BlockEntry, BlockMap, CallAnswer, CallHook, Context, JitStatistics, Lookup, MemoryMode,
+    PagedExecution, EMPTY_PC, LOOKUP_ENTRIES, PAGE_COUNT, PAGE_SHIFT, SLOTS,
 };
 use crate::fastmem::FaultSites;
 use crate::interpreter::{Exit, InstructionDispatch, Interpreter};
 use crate::memory::{FastTables, Memory};
-use crate::state::ThreadState;
+use crate::state::{ReservationClock, ThreadState};
 
 const SLOT_EMPTY: usize = 0;
 const SLOT_QUEUED: usize = 1;
@@ -386,7 +387,7 @@ impl<M: Memory + Send + 'static> SharedCodeCache<M> {
 
         let inner = Arc::new(SharedInner {
             arena: RwLock::new(initial_arena.clone()),
-            memory_mode: MemoryMode::from_tables(compiler_memory.fast_tables()),
+            memory_mode: MemoryMode::from_tables(compiler_memory.fast_tables(), &compiler_memory),
             arena_gen: AtomicU64::new(if initial_arena.is_some() { 1 } else { 0 }),
             queue: Mutex::new(CompileQueue::default()),
             wake: Condvar::new(),
@@ -425,6 +426,10 @@ impl<M: Memory + Send + 'static> SharedCodeCache<M> {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
+    pub fn patch_report(&self) -> Option<String> {
+        self.inner.current_arena().0?.fault_sites.patch_report()
+    }
+
     /// Creates a lightweight worker handle backed by this shared cache.
     pub fn worker(&self) -> SharedJitWorker<M> {
         let (arena, arena_gen) = self.inner.current_arena();
@@ -451,6 +456,8 @@ impl<M: Memory + Send + 'static> SharedCodeCache<M> {
             ]
             .into_boxed_slice(),
             interpreter: Interpreter::new(),
+            stores: StoreProfile::default(),
+            reservation_clock: None,
         }
     }
 
@@ -472,11 +479,25 @@ impl<M: Memory + Send + 'static> Drop for SharedCodeCache<M> {
             let mut q = self.inner.lock_queue();
             q.shutdown = true;
             self.inner.wake.notify_all();
+            // The compiler can also be waiting to reclaim a code generation.
+            self.inner.left.notify_all();
         }
         if let Some(handle) = self.compiler.take() {
             let _ = handle.join();
         }
     }
+}
+
+/// Preserve each main-path B after relocation and before the ring can link it.
+/// The displacement to the cold stub depends on both placement addresses.
+fn link_sites<'a>(
+    translation: &'a translate::Translation,
+    placed: &'a super::Placed,
+) -> impl Iterator<Item = (usize, u32, u32)> + 'a {
+    translation
+        .pending_links
+        .iter()
+        .map(move |&(at, target)| (placed.address(at) as usize, target, placed.hot[at]))
 }
 
 fn compiler_loop<M: Memory + Send + 'static>(
@@ -554,12 +575,10 @@ fn compiler_loop<M: Memory + Send + 'static>(
         }
 
         let tables = memory.fast_tables();
-        if MemoryMode::from_tables(tables) != cache.memory_mode {
+        if MemoryMode::from_tables(tables, memory) != cache.memory_mode {
             arena.publish_slot(pc, SLOT_EMPTY);
             continue;
         }
-        let fast = tables.is_some();
-        let fastmem = tables.is_some_and(|t| !t.fastmem.is_null());
 
         // Code-use journal (`super::usage`, off unless asked for): this block's id and byte
         let usage = super::usage::next_block();
@@ -600,10 +619,8 @@ fn compiler_loop<M: Memory + Send + 'static>(
             },
             helpers,
             translate::Options {
-                fast,
-                fastmem,
-                count_yield_hints,
-                record_starts: map.is_some(),
+                report_poll_hints: true,
+                ..cache.memory_mode.options(count_yield_hints, map.is_some())
             },
             &linked,
             |address| matches!(arena.load_slot(address), SLOT_QUEUED | 4..),
@@ -642,10 +659,9 @@ fn compiler_loop<M: Memory + Send + 'static>(
         let (hot_base, cold_base) = if let Some(bases) = addresses() {
             bases
         } else {
-            let part_bytes = exec_memory::RING_PART_BYTES;
             let required =
                 hot.next_multiple_of(PATH_ALIGNMENT) + cold.next_multiple_of(PATH_ALIGNMENT);
-            if required > part_bytes {
+            if required > exec_memory::CHUNK_BYTES {
                 arena.publish_slot(pc, SLOT_UNCOMPILABLE);
                 continue;
             }
@@ -678,10 +694,7 @@ fn compiler_loop<M: Memory + Send + 'static>(
         }
 
         // Its links to placed blocks and theirs to it
-        let sites = translation
-            .pending_links
-            .iter()
-            .map(|&(at, target)| (placed.address(at) as usize, target));
+        let sites = link_sites(&translation, &placed);
         ring.placed(&cache, &arena, pc, entry, translation.instructions, sites);
 
         if let Some(map) = &mut map {
@@ -770,7 +783,9 @@ fn rollover_arena<M: Memory + Send + 'static>(
     // A fresh ring for the fresh arena; what was dropped and compiled again stays counted
     *ring = ring.fresh();
     super::usage::dropped_all(reason);
-    let fresh = Arc::new(CodeArena::<M>::new(epoch)?);
+    let mut fresh = CodeArena::<M>::new(epoch)?;
+    fresh.fault_sites.continue_report(&old.fault_sites);
+    let fresh = Arc::new(fresh);
     {
         let mut slot = cache
             .arena
@@ -799,6 +814,8 @@ fn rollover_arena<M: Memory + Send + 'static>(
 /// and a fast Tier-0 interpreter for uncompiled cold blocks.
 pub struct SharedJitWorker<M: Memory + Send + 'static> {
     cache: Arc<SharedInner<M>>,
+    stores: StoreProfile,
+    reservation_clock: Option<Arc<ReservationClock>>,
     arena: Option<Arc<CodeArena<M>>>,
     arena_gen: u64,
     /// The drop epoch this worker saw last, published in `cache.workers` (`ring`)
@@ -824,6 +841,21 @@ impl<M: Memory + Send + 'static> Drop for SharedJitWorker<M> {
 unsafe impl<M: Memory + Send + 'static> Send for SharedJitWorker<M> {}
 
 impl<M: Memory + Send + 'static> SharedJitWorker<M> {
+    /// Drain after the worker has returned from native execution.
+    pub fn take_store_profile(&mut self) -> StoreProfile {
+        std::mem::take(&mut self.stores)
+    }
+
+    /// Executable mapping held by this worker, including both veneer pools.
+    /// A sample from a retired mapping may no longer be identifiable.
+    pub fn host_code_range(&self) -> std::ops::Range<u64> {
+        let Some(arena) = &self.arena else {
+            return 0..0;
+        };
+        let start = (arena.code_base - exec_memory::RING_VENEER_BYTES) as u64;
+        start..start + exec_memory::RING_CAPACITY as u64
+    }
+
     pub fn run(
         &mut self,
         state: &mut ThreadState,
@@ -936,6 +968,8 @@ impl<M: Memory + Send + 'static> SharedJitWorker<M> {
             self.drop_epoch = epoch;
             self.clear_lookup();
             exec_memory::instruction_barrier();
+            // A drop can race the first publication in the loop above.
+            self.cache.worker_moved();
         }
     }
 
@@ -968,11 +1002,15 @@ impl<M: Memory + Send + 'static> SharedJitWorker<M> {
         mut calls: Option<&mut CallHook<'_, M>>,
     ) -> (u64, Option<Exit>) {
         let epoch_counter = memory.code_epoch_counter();
+        let reservation_clock =
+            super::bind_clock(&mut self.reservation_clock, memory.reservation_clock());
         let epoch_pointer = epoch_counter.as_ref().map_or(std::ptr::null(), Arc::as_ptr);
         let tables = memory.fast_tables();
-        if MemoryMode::from_tables(tables) != self.cache.memory_mode {
+        if MemoryMode::from_tables(tables, memory) != self.cache.memory_mode {
             return self.interpreter.run(state, memory, budget);
         }
+        let paged = self.cache.memory_mode.enter_paged(memory);
+        let reservation_masks = PagedExecution::masks(paged.as_ref());
         let tables = tables.unwrap_or(FastTables {
             pages: std::ptr::null(),
             physical: std::ptr::null_mut(),
@@ -981,12 +1019,14 @@ impl<M: Memory + Send + 'static> SharedJitWorker<M> {
         });
         let fastmem = !tables.fastmem.is_null();
         let start = state.retired_instructions;
-        let hints_before = state.yield_hints;
+        // A previous slice's candidate has already been offered to its
+        // caller. A new run must execute the hint even if nobody parked.
+        state.poll_load = [0; 2];
         let profile = self.cache.profile;
 
         loop {
             let steps = state.retired_instructions - start;
-            let remaining = remaining_budget(budget, steps, state.yield_hints - hints_before);
+            let remaining = budget.saturating_sub(steps);
             if remaining == 0 {
                 return (steps, None);
             }
@@ -1032,8 +1072,13 @@ impl<M: Memory + Send + 'static> SharedJitWorker<M> {
                     if let Some(hook) = calls.as_deref_mut() {
                         let site = state.pc.wrapping_sub(4);
                         match hook(state, memory, site) {
-                            CallAnswer::Continue => continue,
-                            CallAnswer::EndSlice => {
+                            CallAnswer::Continue
+                                if Arc::as_ptr(memory.reservation_clock()) == reservation_clock =>
+                            {
+                                crate::state::note_running_thread(state);
+                                continue;
+                            }
+                            CallAnswer::Continue | CallAnswer::EndSlice => {
                                 return (state.retired_instructions - start, None)
                             }
                             answer @ (CallAnswer::EndQuantum | CallAnswer::PollWait) => {
@@ -1049,12 +1094,6 @@ impl<M: Memory + Send + 'static> SharedJitWorker<M> {
                 }
                 return (state.retired_instructions - start, Some(exit));
             };
-
-            if fastmem {
-                if let Some(arena) = &self.arena {
-                    crate::fastmem::set_active_sites(&arena.fault_sites);
-                }
-            }
 
             // SAFETY: only the lifetime is erased; `calls_ptr` is used by `system_call` during
             // this block execution alone.
@@ -1074,12 +1113,18 @@ impl<M: Memory + Send + 'static> SharedJitWorker<M> {
                 ),
                 lookup: self.lookup.as_ptr(),
                 limit,
-                stop_chaining: 0,
+                comparison: super::comparison_fields(state),
+                scalar_rounding: translate::scalar_rounding(state.fpscr),
                 scratch: [0; 2],
                 fastmem: tables.fastmem,
                 return_address: frame.leave,
+                helper_entry: frame.helper,
+                stores: &raw mut self.stores,
                 code_epoch_counter: epoch_pointer,
                 entry_epoch: epoch,
+                reservation_masks,
+                reservation_clock,
+                reservation_pages: tables.pages,
                 state: state_pointer,
                 memory,
                 exit: None,
@@ -1087,15 +1132,15 @@ impl<M: Memory + Send + 'static> SharedJitWorker<M> {
                 calls: calls_ptr,
             };
 
-            // SAFETY: `entry` is a valid compiled block inside `self.arena`, kept alive for
-            // the entire call.
-            let result = unsafe { frame.run(state_pointer, &mut context, entry) };
-            if fastmem {
-                if let Some(arena) = &self.arena {
-                    if arena.fault_sites.has_hot() {
-                        self.cache.request_arena_check();
-                    }
-                }
+            let arena = self
+                .arena
+                .as_ref()
+                .expect("compiled entry has a live arena");
+            // SAFETY: the arena owning the entry and its fault sites stays live
+            // for the entire call.
+            let result = unsafe { frame.run(&mut context, entry, &arena.fault_sites) };
+            if fastmem && arena.fault_sites.has_hot() {
+                self.cache.request_arena_check();
             }
             if result != 0 {
                 return (state.retired_instructions - start, context.exit.take());
@@ -1109,6 +1154,9 @@ mod tests {
     use super::*;
     use crate::memory::MemoryFault;
     use std::sync::atomic::AtomicU64;
+
+    /// Bounds a stalled test only. Completion depends on the worker's state.
+    const WORKER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
     #[test]
     fn maintenance_survives_release_and_can_share_a_compile_request() {
@@ -1219,6 +1267,29 @@ mod tests {
         state.gpr[1] = 0x8000;
         state.lr = 0x2000;
         state
+    }
+
+    #[test]
+    fn shutdown_cancels_reclamation_while_a_worker_still_owns_old_code() {
+        let cache = SharedCodeCache::new(SharedTestMem::new(4096), true);
+        let inner = cache.inner.clone();
+        inner
+            .workers
+            .lock()
+            .unwrap()
+            .push(Arc::new(AtomicU64::new(0)));
+        let (send, receive) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            send.send(ring::wait_for_workers(&inner, 1, 0)).unwrap();
+        });
+        let deadline = std::time::Instant::now() + WORKER_TIMEOUT;
+        while !cache.inner.leave_waiting.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        drop(cache);
+        assert!(!receive.recv_timeout(WORKER_TIMEOUT).unwrap());
+        waiter.join().unwrap();
     }
 
     #[test]
@@ -1336,7 +1407,7 @@ mod tests {
             return;
         }
         cache.precompile(&[0x1004, 0x1000, 0x2004, 0x2000]);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + WORKER_TIMEOUT;
         while cache.statistics().blocks < 4 {
             assert!(std::time::Instant::now() < deadline);
             std::thread::yield_now();
@@ -1362,6 +1433,109 @@ mod tests {
     }
 
     #[test]
+    fn grouped_hints_stop_at_the_first_taken_counter_retry() {
+        use crate::state::YIELD_HINT;
+        const PC: u32 = 0x1000;
+        const DATA: u32 = 0x2000;
+        let mut mem = SharedTestMem::new(0x3000);
+        let program = [
+            YIELD_HINT,
+            YIELD_HINT,
+            0x80c5_0004, // lwz r6,4(r5)
+            0x7ce6_4050, // subf r7,r6,r8
+            0x7d09_3840, // cmplw cr2,r9,r7
+            0x4188_ffec, // blt cr2 to the first hint
+            0x4400_0002, // sc
+        ];
+        mem.write_code(PC, &program);
+        let cache = SharedCodeCache::new(mem.clone(), true);
+        if !cache.enabled() || std::env::var_os("FREY_JIT_NO_SIDE_EXITS").is_some() {
+            return;
+        }
+        cache.precompile(&[PC]);
+        let deadline = std::time::Instant::now() + WORKER_TIMEOUT;
+        while cache.statistics().blocks == 0 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let mut worker = cache.worker();
+        let mut state = state_at(PC);
+        state.gpr[5] = DATA.into();
+        state.gpr[8] = 15;
+        state.gpr[9] = 4;
+        mem.write_u32(DATA + 4, 3).unwrap();
+        let budget = program.len() as u64;
+        // The back edge skips sc and leaves the next hint for the next slice.
+        let iteration = budget - 1;
+        assert_eq!(worker.run(&mut state, &mut mem, budget), (iteration, None));
+        assert_eq!((state.pc, state.yield_hints), (PC, 2));
+        assert_eq!(state.poll_load, [DATA + 4, 3]);
+        mem.write_u32(DATA + 4, 11).unwrap();
+        let exit = Some(Exit::SystemCall { level: 0 });
+        assert_eq!(worker.run(&mut state, &mut mem, budget), (budget, exit));
+        assert_eq!(state.retired_instructions, iteration + budget);
+        assert_eq!(state.yield_hints, 4);
+        assert_eq!(state.poll_load[0], 0);
+    }
+
+    #[test]
+    fn a_masked_counter_keeps_both_retries_and_clears_both_exits() {
+        const PC: u32 = 0x1000;
+        const DATA: u32 = 0x2000;
+        let mut mem = SharedTestMem::new(0x3000);
+        let code = [
+            crate::state::YIELD_HINT,
+            0x80c5_0004, // lwz r6,4(r5)
+            0x7ce6_4050, // subf r7,r6,r8
+            0x54e7_077f, // rlwinm. r7,r7,0,29,31
+            0x4182_0018, // beq done
+            0x2907_0002, // cmplwi cr2,r7,2
+            0x408a_ffe8, // bne cr2,retry
+            0x54ca_0038, // rlwinm r10,r6,0,0,28
+            0x7d09_5040, // cmplw cr2,r9,r10
+            0x4189_ffdc, // bgt cr2,retry
+            0x4400_0002, // done: sc
+        ];
+        mem.write_code(PC, &code);
+        let cache = SharedCodeCache::new(mem.clone(), true);
+        if !cache.enabled() || std::env::var_os("FREY_JIT_NO_SIDE_EXITS").is_some() {
+            return;
+        }
+        cache.precompile(&[PC]);
+        let deadline = std::time::Instant::now() + WORKER_TIMEOUT;
+        while cache.statistics().blocks == 0 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let mut worker = cache.worker();
+        // More host throughput within a slice must not buy extra retries.
+        let body = code.len() as u64;
+        for budget in [body, body * body, body * body * body] {
+            for (word, steps, retry) in
+                [(2, 6, false), (3, 7, true), (8, 10, true), (16, 11, false)]
+            {
+                let mut state = state_at(PC);
+                state.gpr[5] = DATA.into();
+                state.gpr[8] = 10;
+                state.gpr[9] = 9;
+                mem.write_u32(DATA + 4, word).unwrap();
+                let result = worker.run(&mut state, &mut mem, budget);
+                assert_eq!(
+                    result,
+                    (steps, (!retry).then_some(Exit::SystemCall { level: 0 }))
+                );
+                assert_eq!(state.yield_hints, 1);
+                if retry {
+                    assert_eq!(state.pc, PC);
+                    assert_eq!(state.poll_load, [DATA + 4, word]);
+                } else {
+                    assert_eq!(state.poll_load[0], 0);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn compiler_watches_code_before_caching_an_untranslatable_block() {
         const PC: u32 = 0x1000;
         let mem = SharedTestMem::new(0x10000);
@@ -1373,7 +1547,7 @@ mod tests {
         cache.precompile(&[PC]);
         let (arena, _) = cache.inner.current_arena();
         let arena = arena.unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + WORKER_TIMEOUT;
         while arena.load_slot(PC) != SLOT_UNCOMPILABLE {
             assert!(std::time::Instant::now() < deadline, "no compiler result");
             std::thread::yield_now();
@@ -1396,7 +1570,7 @@ mod tests {
         let (arena, _) = cache.inner.current_arena();
         let arena = arena.unwrap();
         let wait_for_block = |pc| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let deadline = std::time::Instant::now() + WORKER_TIMEOUT;
             while arena.load_slot(pc) < 4 {
                 assert!(
                     std::time::Instant::now() < deadline,
@@ -1440,7 +1614,7 @@ mod tests {
         let mut worker = cache.worker();
         let mut view = mem.clone();
         let mut check_compiled = |expected| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let deadline = std::time::Instant::now() + WORKER_TIMEOUT;
             loop {
                 let mut state = state_at(0x1000);
                 worker.run(&mut state, &mut view, 100);
@@ -1652,7 +1826,7 @@ mod tests {
 
         // Reclamation is asynchronous. Observe actual destruction, without taking another
         // strong reference that could itself delay reclamation.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + WORKER_TIMEOUT;
         while released.strong_count() != 0 {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -1693,28 +1867,30 @@ mod tests {
             let into = entry as i64;
             arm64::b(((into - at as i64) / 4) as i32)
         };
-        // A block of nops (a link site's B +1 at word 1); placed, published, its entry
-        let place = |ring: &mut ring::Ring, pc: u32, link_to: Option<u32>| -> usize {
-            let mut words = [NOP; 32];
-            words[1] = arm64::b(1);
+        // A synthetic exit at word 1 targets its own cold path when unlinked.
+        let place = |ring: &mut ring::Ring, pc: u32, link_to: Option<u32>| {
+            let mut words = [NOP; 2];
+            let cold = [NOP];
             let bases = code()
-                .block_addresses(std::mem::size_of_val(&words), 0)
+                .block_addresses(std::mem::size_of_val(&words), std::mem::size_of_val(&cold))
                 .expect("room");
-            code().install(bases, &words, &[]);
             let entry = bases.0 as usize;
-            let sites = link_to.map(|target| (entry + 4, target)).into_iter();
+            let site = entry + 4;
+            words[1] = branch_to(site, bases.1 as usize);
+            code().install(bases, &words, &cold);
+            let sites = link_to.map(|target| (site, target, words[1])).into_iter();
             ring.placed(&cache, &arena, pc, entry, words.len(), sites);
             arena.publish_slot(pc, entry);
-            entry
+            (entry, words[1])
         };
         let next_part = |ring: &mut ring::Ring| {
             code().audit_exhaust();
             assert!(ring.advance(&cache, &arena, true));
         };
 
-        let first = place(&mut ring, 0x1000, None);
+        let (first, _) = place(&mut ring, 0x1000, None);
         next_part(&mut ring);
-        let caller = place(&mut ring, 0x2000, Some(0x1000));
+        let (caller, fallback) = place(&mut ring, 0x2000, Some(0x1000));
         let site = caller + 4;
         assert_eq!(
             word(site),
@@ -1737,16 +1913,12 @@ mod tests {
             SLOT_EMPTY,
             "dropped block left the table"
         );
-        assert_eq!(
-            word(site),
-            arm64::b(1),
-            "jump into the dropped block unlinked"
-        );
+        assert_eq!(word(site), fallback, "jump into the dropped block unlinked");
         assert_eq!(cache.drop_epoch.load(Ordering::SeqCst), 1);
         assert_eq!(ring.dropped_blocks, 1);
 
         // Compiled again in part 63 (> 128 MiB above part 1): linked via lower veneer slot 0
-        let again = place(&mut ring, 0x1000, None);
+        let (again, _) = place(&mut ring, 0x1000, None);
         assert_eq!(ring.regenerated, 1);
         let into_again = again as i64;
         assert!(
@@ -1765,20 +1937,25 @@ mod tests {
         // A worker still in code since before the drop: part 0 waits for it
         let worker = Arc::new(AtomicU64::new(0));
         cache.workers.lock().unwrap().push(worker.clone());
-        let leaves = {
-            let worker = worker.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(30));
+        std::thread::scope(|scope| {
+            let leaves = scope.spawn(|| {
+                let deadline = std::time::Instant::now() + WORKER_TIMEOUT;
+                while !cache.leave_waiting.load(Ordering::SeqCst) {
+                    if std::time::Instant::now() >= deadline {
+                        // Release the compiler even if it missed registration.
+                        worker.store(ring::OUTSIDE, Ordering::SeqCst);
+                        cache.worker_moved();
+                        panic!("compiler did not wait for the worker");
+                    }
+                    std::thread::yield_now();
+                }
                 worker.store(1, Ordering::SeqCst);
-            })
-        };
-        let began = std::time::Instant::now();
-        next_part(&mut ring);
-        assert!(
-            began.elapsed() >= std::time::Duration::from_millis(25),
-            "part 0 written again before the worker left it"
-        );
-        leaves.join().unwrap();
+                cache.worker_moved();
+            });
+            next_part(&mut ring);
+            assert_eq!(worker.load(Ordering::SeqCst), 1, "part 0 reused too early");
+            leaves.join().unwrap();
+        });
         assert_eq!(code().part(), 0);
         // Beginning part 0 dropped part 1 (the caller's): its site is void, nothing patched
         assert_eq!(arena.load_slot(0x2000), SLOT_EMPTY);
@@ -1865,10 +2042,7 @@ mod tests {
                 .iter()
                 .map(|&(at, _)| placed.address(at) as usize)
                 .collect();
-            let sites = translation
-                .pending_links
-                .iter()
-                .map(|&(at, target)| (placed.address(at) as usize, target));
+            let sites = link_sites(&translation, &placed);
             ring.placed(&cache, &arena, pc, entry, translation.instructions, sites);
             arena.publish_slot(pc, entry);
             (entry, site_addrs)
@@ -1879,7 +2053,7 @@ mod tests {
         let (entry_3000, _) = compile_and_place(&mut ring, 0x3000);
         assert_eq!(sites_1000.len(), 1);
         let site_1000 = sites_1000[0];
-        assert_eq!(word(site_1000), arm64::b(1), "0x2000 not placed yet");
+        let fallback_1000 = word(site_1000);
 
         // Advance to part 62 (`RING_PARTS - 2`), > 240 MiB above part 0.
         for _ in 0..(RING_PARTS - 2) {
@@ -1933,9 +2107,19 @@ mod tests {
             ]
             .into_boxed_slice(),
             interpreter: Interpreter::new(),
+            stores: StoreProfile::default(),
+            reservation_clock: None,
         };
+        let mapping = worker.host_code_range();
+        assert_eq!(mapping.start, lower_veneer_0 as u64);
+        assert!(mapping.contains(&(entry_1000 as u64)));
+        assert!(mapping.contains(&(upper_veneer_0 as u64)));
         let mut state = state_at(0x1000);
         let mut view = mem.clone();
+        // The budget exit must bypass the link even after the veneer was installed.
+        assert_eq!(worker.run(&mut state, &mut view, 2), (2, None));
+        assert_eq!((state.pc, state.gpr[3]), (0x2000, 10));
+        let mut state = state_at(0x1000);
         let (ran, exit) = worker.run(&mut state, &mut view, 100);
         assert_eq!(exit, Some(Exit::SystemCall { level: 0 }));
         assert_eq!(ran, 6);
@@ -1959,7 +2143,7 @@ mod tests {
         assert_eq!(arena.load_slot(0x2000), SLOT_EMPTY);
         assert_eq!(
             word(site_1000),
-            arm64::b(1),
+            fallback_1000,
             "0x1000 unlinked when far target part 62 dropped"
         );
         let drop_epoch = cache.drop_epoch.load(Ordering::SeqCst);
@@ -1987,7 +2171,7 @@ mod tests {
             0x6004,
             entry_1000,
             1,
-            std::iter::once((fake_site_a, 0x4000)),
+            std::iter::once((fake_site_a, 0x4000, saved_a)),
         );
         let lower_veneer_1 = code().veneer_address(false, 1);
         assert_eq!(
@@ -2006,7 +2190,7 @@ mod tests {
             0x6008,
             entry_1000,
             1,
-            std::iter::once((fake_site_a, 0x5000)),
+            std::iter::once((fake_site_a, 0x5000, saved_a)),
         );
         assert_eq!(
             word(fake_site_a),
@@ -2014,6 +2198,16 @@ mod tests {
             "retired veneer slot 0 must be reclaimed after worker advances past drop_epoch"
         );
         code().patch_instruction(fake_site_a as *const u8, saved_a);
+
+        // Exercise the restored cold lookup. With the target gone, the worker
+        // must request it again and interpret its two instructions meanwhile.
+        let mut state = state_at(0x1000);
+        assert_eq!(
+            worker.run(&mut state, &mut view, 100),
+            (6, Some(Exit::SystemCall { level: 0 }))
+        );
+        assert_eq!(state.gpr[3], 42);
+        assert_eq!(arena.load_slot(0x2000), SLOT_QUEUED);
     }
 
     /// Fault sites per part of the ring: clearing a part forgets its sites and its accesses

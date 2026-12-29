@@ -977,27 +977,42 @@ mod tests {
 
     #[test]
     fn a_shader_parts_time_excludes_its_inline_links() {
-        let mut pool = PipelinePool::new();
+        use std::time::{Duration, Instant};
+
+        // Synthetic elapsed times only advance in the build and link closures.
+        let start = Instant::now();
+        let clock = Arc::new(Mutex::new(start));
+        let mut pool = PipelinePool::with_clock({
+            let clock = clock.clone();
+            move || *clock.lock().unwrap()
+        });
         let part = Arc::new(ShaderPart::default());
-        // Each link runs on the part's worker, so all four intervals must fit
-        // into the time from enqueueing the part until its worker exits.
-        for _ in 0..3 {
+        let build = Duration::from_millis(1);
+        let links = [2, 3, 4].map(Duration::from_millis);
+        for link in links {
             let stats = pool.stats_handle();
             let ready = part.clone();
+            let clock = clock.clone();
             assert!(!part.register_waiter(move || {
                 assert_eq!(ready.get_ready(), Some(Ok(vk::Pipeline::null())));
-                let began = std::time::Instant::now();
-                std::thread::sleep(std::time::Duration::from_millis(4));
-                stats.record(began.elapsed().as_nanos() as u64, "link".into());
+                *clock.lock().unwrap() += link;
+                stats.record(link.as_nanos() as u64, "link".into());
             }));
         }
-        let began = std::time::Instant::now();
-        part.ensure_built(&pool, || Ok(vk::Pipeline::null()), "part".into());
+        part.ensure_built(
+            &pool,
+            move || {
+                *clock.lock().unwrap() += build;
+                Ok(vk::Pipeline::null())
+            },
+            "part".into(),
+        );
         pool.finish();
         let stats = pool.statistics();
-        assert_eq!(stats.made, 4);
+        assert_eq!(stats.made, 1 + links.len() as u64);
         assert_eq!(pool.counters(), (stats.made, stats.nanos));
-        assert!(u128::from(stats.nanos) <= began.elapsed().as_nanos());
+        let total = build + links.iter().sum::<Duration>();
+        assert_eq!(u128::from(stats.nanos), total.as_nanos());
     }
 
     #[test]

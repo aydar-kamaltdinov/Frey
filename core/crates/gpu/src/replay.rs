@@ -439,16 +439,21 @@ impl GpuBus for RecordingBus<'_> {
         self.inner.watch(physical, length);
     }
 
-    fn watch_as(&mut self, holds: crate::bus::Watched, physical: u32, length: u32) {
-        self.inner.watch_as(holds, physical, length);
+    fn watch_versioned(
+        &mut self,
+        holds: crate::bus::Watched,
+        physical: u32,
+        length: u32,
+    ) -> Option<u32> {
+        self.inner.watch_versioned(holds, physical, length)
     }
 
     fn watch_for_textures(&mut self, physical: u32, length: u32) {
         self.inner.watch_for_textures(physical, length);
     }
 
-    fn protect_gpu_read(&mut self, physical: u32, length: u32) {
-        self.inner.protect_gpu_read(physical, length);
+    fn protect_gpu_read(&mut self, physical: u32, length: u32) -> Vec<(u32, u32)> {
+        self.inner.protect_gpu_read(physical, length)
     }
 
     fn unprotect_gpu_read(&mut self, physical: u32, length: u32) {
@@ -457,6 +462,14 @@ impl GpuBus for RecordingBus<'_> {
 
     fn has_gpu_read(&self, physical: u32, length: u32) -> bool {
         self.inner.has_gpu_read(physical, length)
+    }
+
+    fn claim_gpu_writeback(&self, physical: u32, length: u32) -> bool {
+        self.inner.claim_gpu_writeback(physical, length)
+    }
+
+    fn can_store_resolve(&self, physical: u32, length: u32) -> bool {
+        self.inner.can_store_resolve(physical, length)
     }
 
     fn gpu_store_done(&mut self, physical: u32, length: u32, textures: bool) {
@@ -564,6 +577,10 @@ impl RecordingRenderer {
 }
 
 impl Renderer for RecordingRenderer {
+    fn on_failure(&mut self, handler: crate::renderer::FailureHandler) {
+        self.inner.on_failure(handler);
+    }
+
     fn draw(&mut self, bus: &mut dyn GpuBus, draw: &Draw) -> Result<(), String> {
         self.record_draw(bus, draw, None)
     }
@@ -578,6 +595,19 @@ impl Renderer for RecordingRenderer {
         self.inner.viz_query(word)
     }
 
+    // Not recorded: a replay without them checks memory at every use.
+    fn caches_invalidated(&mut self, physical: u32, bytes: u32) {
+        self.inner.caches_invalidated(physical, bytes);
+    }
+
+    fn texture_cache_invalidated(&mut self) {
+        self.inner.texture_cache_invalidated();
+    }
+
+    fn forget_texture_flushes(&mut self) {
+        self.inner.forget_texture_flushes();
+    }
+
     fn idle(&mut self, bus: &mut dyn GpuBus) {
         // Idle polls do not consume draw state. Avoid scanning the register file.
         self.record_event(&[TAG_IDLE]);
@@ -588,8 +618,16 @@ impl Renderer for RecordingRenderer {
         self.inner.results_pending()
     }
 
+    fn arm_result_wake(&mut self) -> bool {
+        self.inner.arm_result_wake()
+    }
+
     fn work_recorded(&self) -> u64 {
         self.inner.work_recorded()
+    }
+
+    fn exports_recorded(&self) -> u64 {
+        self.inner.exports_recorded()
     }
 
     fn complete_work(&mut self, bus: &mut dyn GpuBus) -> u64 {
@@ -651,6 +689,10 @@ impl Renderer for RecordingRenderer {
                 out.write_all(&address.to_le_bytes())
             },
         )
+    }
+
+    fn sample_ticket(&self) -> u64 {
+        self.inner.sample_ticket()
     }
 
     fn frame_end(&mut self, bus: &mut dyn GpuBus, front_buffer: u32) {
@@ -741,6 +783,14 @@ pub struct ReplayBus {
 }
 
 impl ReplayBus {
+    /// Replay recordings that distinguish GPU-resident pages from guest RAM.
+    pub fn with_gpu_ownership() -> Self {
+        Self {
+            gpu_owned: vec![false; PHYSICAL_SIZE / PAGE],
+            ..Self::default()
+        }
+    }
+
     fn page(&mut self, number: u32) -> &mut [u8; PAGE] {
         self.pages
             .entry(number)
@@ -814,9 +864,10 @@ impl ReplayBus {
 }
 
 impl GpuBus for ReplayBus {
-    fn protect_gpu_read(&mut self, physical: u32, length: u32) {
+    fn protect_gpu_read(&mut self, physical: u32, length: u32) -> Vec<(u32, u32)> {
         let pages = Self::page_range(physical, length, self.gpu_owned.len());
         self.gpu_owned[pages].fill(true);
+        Vec::new()
     }
 
     fn unprotect_gpu_read(&mut self, physical: u32, length: u32) {
@@ -889,6 +940,9 @@ impl GpuBus for ReplayBus {
     }
 
     fn tracked_range_version(&self, physical: u32, length: u32) -> Option<u32> {
+        if self.has_gpu_read(physical, length) {
+            return None;
+        }
         self.range_version(physical, length)
     }
 
@@ -941,17 +995,14 @@ impl Replay {
         let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);
         let mut magic = [0u8; 8];
         reader.read_exact(&mut magic)?;
-        let gpu_owned = match &magic {
-            MAGIC | VERSION_2 => vec![false; PHYSICAL_SIZE / PAGE],
-            LEGACY => Vec::new(),
+        let bus = match &magic {
+            MAGIC | VERSION_2 => ReplayBus::with_gpu_ownership(),
+            LEGACY => ReplayBus::default(),
             _ => return Err(std::io::Error::other("not a Frey recording")),
         };
         Ok(Self {
             input: lz4_flex::frame::FrameDecoder::new(reader),
-            bus: ReplayBus {
-                gpu_owned,
-                ..Default::default()
-            },
+            bus,
             supports_viz: &magic == MAGIC,
             gamma_snapshot_seen: false,
             gamma_warning_shown: false,
@@ -1622,8 +1673,12 @@ mod tests {
         bus.unprotect_gpu_read(1, 1);
         assert!(!bus.has_gpu_read(0, 4096));
         assert!(bus.has_gpu_read(4096, 1));
+        assert_eq!(bus.tracked_range_version(0, 4096), Some(0));
+        assert_eq!(bus.tracked_range_version(4095, 2), None);
+        assert_eq!(bus.range_version(4095, 2), Some(0));
         bus.unprotect_gpu_read(4096, u32::MAX);
         assert!(!bus.has_gpu_read(0, u32::MAX));
+        assert_eq!(bus.tracked_range_version(4095, 2), Some(0));
         bus.protect_gpu_read(u32::MAX, u32::MAX);
         assert!(!bus.has_gpu_read(0, u32::MAX));
     }

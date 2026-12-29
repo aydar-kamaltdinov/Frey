@@ -68,12 +68,8 @@ impl Xer {
     }
 }
 
-/// A reservation made by lwarx/ldarx: the store-conditional succeeds only if no other
-/// guest thread ran and no store-conditional succeeded since (`reservation_generation`),
-/// and memory still holds `value` at `address` (`Memory::compare_exchange`). The value alone
-/// let another thread's write of a different value and back (ABA) through.
-///
-/// A plain layout (`size` 0: none) so generated code reads and writes it (`jit` lwarx/stwcx.).
+/// A reservation made by lwarx/ldarx. Memory with physical aliases can also
+/// retain the actual byte offset and the version of its reservation granule.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct Reservation {
@@ -82,6 +78,10 @@ pub struct Reservation {
     pub size: u32,
     pub value: u64,
     pub generation: u64,
+    pub physical: u32,
+    /// Identity of the memory that issued the reservation, shared by its views.
+    pub domain: u32,
+    pub version: u64,
 }
 
 impl Reservation {
@@ -92,39 +92,141 @@ impl Reservation {
     }
 }
 
-/// The generation counter's address, for generated code (`jit` lwarx/stwcx.)
-pub fn reservation_generation_address() -> u64 {
-    &RESERVATION_GENERATION as *const std::sync::atomic::AtomicU64 as u64
+/// One per independent RAM. The JIT reads the counters and identity directly.
+/// A pointer is not an identity: a subsequent session could reuse its address.
+#[repr(C)]
+pub struct ReservationClock {
+    pub(crate) generation: std::sync::atomic::AtomicU64,
+    pub domain: u32,
+    // An emulated device or unaligned access can re-enter the memory manager.
+    // Never wait for one when retiring a RAM frame.
+    fallback: std::sync::atomic::AtomicU64,
+    pub(crate) versions: Box<[std::sync::atomic::AtomicU64; RESERVATION_SLOTS]>,
 }
 
-/// Reservations made before the generation changed are lost: it advances when a
-/// store-conditional succeeds and when a different guest thread starts running
-/// (`note_running_thread`). The architecture lets a store-conditional fail for any
-/// intervening access; failing on every switch is within that.
-static RESERVATION_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-thread_local! {
-    /// The thread state that last ran on this host thread (its address), to see switches:
-    /// each host thread running guest code (`System::run_parallel`) sees its own
-    static RUNNING_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
+/// One slot per physical granule of the 512 MiB RAM. Simple memories with
+/// larger address spaces may conservatively collide above this range.
+pub const RESERVATION_BYTES: usize = 512 * 1024 * 1024;
+pub(crate) const RESERVATION_SLOTS: usize =
+    RESERVATION_BYTES / crate::memory::RESERVATION_GRANULE as usize;
 
-pub fn reservation_generation() -> u64 {
-    RESERVATION_GENERATION.load(std::sync::atomic::Ordering::Acquire)
-}
-
-/// Invalidates every reservation (a store-conditional succeeded, or the thread changed).
-pub fn lose_reservations() {
-    RESERVATION_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-}
-
-/// The CPU engines call this as they start running `state`: a different thread than the
-/// last one loses every reservation made before.
-#[inline]
-pub fn note_running_thread(state: &ThreadState) {
-    let this = state as *const ThreadState as usize;
-    if RUNNING_THREAD.with(|running| running.replace(this)) != this {
-        lose_reservations();
+impl Default for ReservationClock {
+    fn default() -> Self {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        let domain = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("reservation domains exhausted");
+        Self {
+            generation: Default::default(),
+            domain,
+            fallback: Default::default(),
+            // SAFETY: every AtomicU64 has a valid zero representation. Leave
+            // untouched pages backed by the OS zero page, as for guest RAM.
+            versions: unsafe { Box::new_zeroed().assume_init() },
+        }
     }
+}
+
+impl ReservationClock {
+    fn slot(&self, physical: u32) -> &std::sync::atomic::AtomicU64 {
+        let index = physical / crate::memory::RESERVATION_GRANULE;
+        self.versions.get(index as usize).unwrap_or(&self.fallback)
+    }
+
+    pub fn version(&self, physical: u32) -> u64 {
+        self.slot(physical)
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Claim only this granule for the duration of the data CAS. An LR that
+    /// observed an odd version cannot win. Never wait for another writer.
+    /// Call after any GPU waits that can change the mapping.
+    pub fn claim(&self, token: &Reservation) -> Option<ReservationClaim<'_>> {
+        use std::sync::atomic::Ordering;
+        let version = token.version;
+        if token.domain != self.domain || version & 1 != 0 {
+            return None;
+        }
+        let slot = self.slot(token.physical);
+        slot.compare_exchange(version, version + 1, Ordering::SeqCst, Ordering::Acquire)
+            .ok()?;
+        let claim = ReservationClaim { slot, version };
+        (token.generation == self.current()).then_some(claim)
+    }
+
+    /// Mapping changes can invalidate a token even if the bytes did not change.
+    pub fn current(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Before reusing frames, follow this with `drain_stores` on their ranges.
+    pub fn invalidate(&self) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// After invalidation, drain only stores that already passed their final
+    /// mapping check. The claim and epoch use sequential consistency so that
+    /// either the writer sees the new epoch or we see its odd version.
+    pub fn drain_stores(&self, bytes: std::ops::Range<usize>) {
+        use std::sync::atomic::Ordering;
+        let granule = crate::memory::RESERVATION_GRANULE as usize;
+        for slot in &self.versions[bytes.start / granule..bytes.end.div_ceil(granule)] {
+            while slot.load(Ordering::SeqCst) & 1 != 0 {
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
+/// An unfinished store (including a fault) restores the previous version.
+pub struct ReservationClaim<'a> {
+    slot: &'a std::sync::atomic::AtomicU64,
+    version: u64,
+}
+
+impl ReservationClaim<'_> {
+    pub fn finish(mut self, stored: bool) -> bool {
+        if stored {
+            self.version = self.version.wrapping_add(2);
+        }
+        stored
+    }
+}
+
+impl Drop for ReservationClaim<'_> {
+    fn drop(&mut self) {
+        self.slot
+            .store(self.version, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Memories without their own clock share the same granule versions.
+pub(crate) static DEFAULT_RESERVATIONS: std::sync::LazyLock<std::sync::Arc<ReservationClock>> =
+    std::sync::LazyLock::new(Default::default);
+
+thread_local! {
+    /// Host worker and the last guest state it ran. Never dereference a
+    /// previously seen address: the guest may have exited or moved.
+    static RUNNING_THREAD: (std::thread::ThreadId, std::cell::Cell<usize>) =
+        (std::thread::current().id(), std::cell::Cell::new(0));
+}
+
+/// A guest keeps its reservation only across consecutive runs on the same
+/// worker. Check both ends: a guest can migrate and come back while its old
+/// worker was idle. Never invalidate a reservation on an unrelated worker.
+#[inline]
+pub fn note_running_thread(state: &mut ThreadState) {
+    let this = state as *const ThreadState as usize;
+    RUNNING_THREAD.with(|(worker, running)| {
+        if running.replace(this) != this || state.last_worker != Some(*worker) {
+            if state.last_worker.is_some() {
+                state.reservation = Reservation::default();
+            }
+            state.last_worker = Some(*worker);
+        }
+    });
 }
 
 #[derive(Clone, Debug)]
@@ -145,24 +247,21 @@ pub struct ThreadState {
     /// Address of the next instruction
     pub pc: u32,
     pub reservation: Reservation,
+    /// Host worker on which this guest state last ran (`note_running_thread`).
+    pub last_worker: Option<std::thread::ThreadId>,
     /// Architectural Time Base (`mftb` / `mfspr 268|269`), initialized by the system layer.
     pub time_base: TimeBase,
     pub retired_instructions: u64,
-    /// Spin-wait hints (`or r31,r31,r31`) generated code passed without leaving
-    /// (`Jit::count_yield_hints`); whoever runs the thread takes the count and charges each
-    /// `YIELD_HINT_COST` of its quantum
+    /// Spin-wait hints (`or r31,r31,r31`) counted in generated code for profiling.
+    /// Each one is already included in `retired_instructions`.
     pub yield_hints: u64,
     /// Non-architectural hint for the scheduler. Effective address and value of a
     /// possible completion counter. A zero address means no observation.
     pub poll_load: [u32; 2],
 }
 
-/// `or r31,r31,r31` with Rc clear, used in guest spin loops.
-pub(crate) const YIELD_HINT: u32 = 0x7FFF_FB78;
-
-/// Extra scheduling budget charged per hint by both engines, in instruction units.
-/// This is a scheduler tuning parameter, not a Xenon cycle count.
-pub const YIELD_HINT_COST: u64 = 512;
+/// `or r31,r31,r31` with Rc clear. The scheduler checks this hint at a GPU fence.
+pub const YIELD_HINT: u32 = 0x7FFF_FB78;
 
 /// Xenon architectural time base frequency (49.875 MHz).
 pub const GUEST_TIME_BASE_HZ: u64 = 49_875_000;
@@ -353,6 +452,7 @@ impl Default for ThreadState {
             msr: 0,
             pc: 0,
             reservation: Reservation::default(),
+            last_worker: None,
             time_base: TimeBase::default(),
             retired_instructions: 0,
             yield_hints: 0,

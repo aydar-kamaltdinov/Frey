@@ -16,7 +16,7 @@ pub(super) struct BranchFlag {
 }
 
 impl BranchFlag {
-    /// A CSEL or a distant side exit needs an isolated flag in a W register.
+    /// A CSEL needs an isolated flag in a W register.
     fn into_word(self, asm: &mut Assembler) -> Self {
         let Some(bit) = self.bit else { return self };
         asm.emit(arm64::ubfx(false, host::C, self.reg, bit, 1));
@@ -41,6 +41,16 @@ enum BranchTest {
     Flag(BranchFlag),
 }
 
+/// Possible results of the compare on one edge of a conditional branch.
+#[derive(Clone, Copy)]
+pub(super) enum Comparison {
+    Equal,
+    Greater,
+    Less,
+    NotEqual { less: u32 },
+    NotLess,
+}
+
 fn target(word: u32, pc: u32) -> u32 {
     let displacement = bd(word) as u32;
     if bit30(word) {
@@ -51,12 +61,119 @@ fn target(word: u32, pc: u32) -> u32 {
 }
 
 impl Emitter<'_> {
+    /// With a pinned CR and an adjacent forward bc, branch on NZCV first.
+    /// Each edge then knows either the result or a pair of adjacent entries
+    /// in Context::comparison. No new branches or extra retirement points.
+    /// Return the native start of the bc for the guest instruction map.
+    pub(super) fn compare_branch(
+        &mut self,
+        tail: &[(u32, Decoded)],
+        index: usize,
+        in_poll: bool,
+    ) -> Option<u32> {
+        use Comparison::*;
+        let [(word, cmp), (branch, b), ..] = tail else {
+            return None;
+        };
+        let (word, branch) = (*word, *branch);
+        let pc = self.pc.wrapping_add(4);
+        if b.mnemonic != "bc"
+            || !matches!(cmp.mnemonic, "cmp" | "cmpl" | "cmpi" | "cmpli")
+            || in_poll
+            || self.layout.pinned(CR_GUEST).is_none()
+            || !SIDE_EXITS.with(|on| *on)
+            || bit30(branch)
+            || bit31(branch)
+            || bd(branch) <= 0
+            || bo(branch) & (BO_KEEP_CTR | BO_IGNORE_CONDITION) != BO_KEEP_CTR
+            || bi(branch) >> 2 != crfd(word)
+            || self.loop_heads.iter().any(|head| head.head == pc)
+            || super::super::trace::traced(self.pc)
+            || super::super::trace::traced(pc)
+        {
+            return None;
+        }
+        let bit = bi(branch) & 3;
+        let zero = cmp.mnemonic == "cmpli" && uimm16(word) == 0;
+        // Testing GT otherwise leaves EQ or LT, which are not adjacent in
+        // the comparison table. Keep the ordinary path for that and SO.
+        if !matches!((zero, bit), (true, 1 | 2) | (false, 0 | 2)) {
+            return None;
+        }
+        self.last_cr_flags = None;
+        let entry = self.slow_entry();
+        let positive = bo(branch) & BO_CONDITION_VALUE != 0;
+        let (taken, fallthrough) = if zero {
+            // Unsigned comparison against zero can only give GT or EQ.
+            let a = self.src(ra(word), host::A);
+            let nonzero = (bit == 1) == positive;
+            self.asm
+                .compare_zero_to(a, word & COMPARE_DOUBLEWORD != 0, nonzero, entry.label);
+            if nonzero {
+                (Greater, Equal)
+            } else {
+                (Equal, Greater)
+            }
+        } else {
+            let less = self.compare_flags(cmp.mnemonic, word).less;
+            let (condition, yes, no) = if bit == 0 {
+                (less, Less, NotLess)
+            } else {
+                (cond::EQ, Equal, NotEqual { less })
+            };
+            self.asm.b_cond_to(
+                if positive {
+                    condition
+                } else {
+                    cond::invert(condition)
+                },
+                entry.label,
+            );
+            if positive {
+                (yes, no)
+            } else {
+                (no, yes)
+            }
+        };
+        let branch_start = (self.asm.code.len() - 1) as u32;
+        let field = crfd(word);
+        self.slow.push(Slow::SideExit {
+            entry,
+            target: target(branch, pc),
+            executed: index + 2,
+            clear_poll: false,
+            comparison: Some((field, taken)),
+        });
+        self.write_branch_comparison(field, fallthrough);
+        Some(branch_start)
+    }
+
+    /// Cache spills at a side exit preserve NZCV. Consume it before SUBS
+    /// charges the block. The comparison bytes already include XER.SO.
+    pub(super) fn write_branch_comparison(&mut self, field: u32, result: Comparison) {
+        use host::{C, CONTEXT};
+        use Comparison::*;
+        let (index, increment) = match result {
+            Equal => (0, None),
+            Greater => (1, None),
+            Less => (2, None),
+            NotLess => (0, Some(cond::NE)),       // EQ or GT
+            NotEqual { less } => (1, Some(less)), // GT or LT
+        };
+        let base = if let Some(condition) = increment {
+            self.emit(arm64::cinc(true, C, CONTEXT, condition));
+            C
+        } else {
+            CONTEXT
+        };
+        self.emit(arm64::ldrb(C, base, index));
+        self.set_cr_field(field, C);
+    }
+
     /// LR = the next instruction, for LK = 1.
     pub(super) fn link(&mut self, word: u32, pc: u32) {
         if bit31(word) {
-            self.asm
-                .load_constant(true, host::A, pc.wrapping_add(4) as u64);
-            self.emit(arm64::str_x(host::A, host::STATE, lr()));
+            self.asm.load_constant(false, LR, pc.wrapping_add(4) as u64);
         }
     }
 
@@ -143,10 +260,9 @@ impl Emitter<'_> {
                 };
                 self.asm.b_cond_to(chosen, target);
             }
-            // The inverted branch skips just the loop back edge. A taken
-            // side exit targets a separate cold path beyond TBZ range.
-            BranchTest::Flag(flag) if invert => flag.branch(self.asm, false, target),
-            BranchTest::Flag(flag) => flag.into_word(self.asm).branch(self.asm, true, target),
+            // Side exits follow the main path of at most `MAX_BLOCK_INSTRUCTIONS`, within
+            // reach of TBZ.
+            BranchTest::Flag(flag) => flag.branch(self.asm, !invert, target),
         }
     }
 
@@ -175,6 +291,7 @@ impl Emitter<'_> {
         pc: u32,
         index: usize,
         prev_cr_flags: Option<LiveCrFlags>,
+        in_poll: bool,
     ) {
         let bo = bo(word);
         let target = target(word, pc);
@@ -196,6 +313,8 @@ impl Emitter<'_> {
                 entry,
                 target,
                 executed: index + 1,
+                clear_poll: in_poll && target > pc,
+                comparison: None,
             });
             return;
         };
@@ -207,9 +326,8 @@ impl Emitter<'_> {
         // Retire one iteration. The prefix counts towards the limit but is
         // charged only once, on exit (including the normal fallthrough).
         let prefix = (target.wrapping_sub(self.start) / 4) as usize;
-        let total = self.retire_block(index + 1, prefix);
-        self.compare_limit(total);
-        self.asm.b_cond_to(cond::HS, entry.label);
+        self.retire_block(index + 1, prefix);
+        self.asm.b_cond_to(self.budget_reached(), entry.label);
         self.emit_cache_for_head(at);
         self.asm.b_to(head.label);
         self.end_conditional(not_taken);
@@ -220,6 +338,7 @@ impl Emitter<'_> {
             entry,
             next: target,
             pending: prefix,
+            return_to: self.return_zero,
         });
     }
 
@@ -230,18 +349,20 @@ impl Emitter<'_> {
         let not_taken = pc.wrapping_add(4);
         let taken = (mnemonic == "bc").then(|| target(word, pc));
         if taken.is_none() {
-            if mnemonic == "bclr" {
-                self.emit(arm64::ldr_x(E, STATE, lr()));
+            let source = if mnemonic == "bclr" {
+                LR
             } else {
                 self.load_ctr(E);
-            }
+                E
+            };
+            // bclrl takes its target from the old LR, even when LK is set.
             if !decrement && bo & BO_IGNORE_CONDITION != 0 {
-                self.emit(arm64::clear_low_bits(C, E, 2));
+                self.emit(arm64::clear_low_bits(C, source, 2));
                 self.link(word, pc);
                 self.end = Some(BlockEnd::Indirect);
                 return;
             }
-            self.emit(arm64::clear_low_bits(E, E, 2));
+            self.emit(arm64::clear_low_bits(E, source, 2));
         }
         let flag = self.branch_flag(word, decrement);
         self.link(word, pc);

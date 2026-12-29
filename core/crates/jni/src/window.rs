@@ -7,7 +7,7 @@
 //!
 //! The display queue and pacing are independent of the platform window implementation.
 
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// One presented frame, RGBA bytes row by row.
@@ -34,8 +34,10 @@ struct Mailbox {
     stop: bool,
 }
 
-/// The screen's refresh period frames are paced in multiples of (60 Hz)
-const REFRESH: Duration = Duration::from_micros(16_667);
+/// CPU copies arrive at most 60 times a second (`session::MAX_SHOWN_PER_SECOND`).
+/// Round that fallback cadence to microseconds. The swapchain has its own display timing.
+const COPY_HZ: u64 = 60;
+const REFRESH: Duration = Duration::from_micros(1_000_000u64.div_ceil(COPY_HZ));
 /// Frames kept waiting at most: more means the screen fell behind, and the oldest go
 const QUEUED_FRAMES: usize = 3;
 /// Weight of a new arrival interval in the running estimate of the game's frame period
@@ -75,6 +77,19 @@ impl Pacer {
     }
 }
 
+/// A new frame or a spurious notification must not advance the reserved frame's
+/// deadline. Dropping the display cancels the wait under the same queue lock.
+fn wait_for_post(mailbox: MutexGuard<'_, Mailbox>, ready: &Condvar, due: Instant) -> bool {
+    let remaining = due.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return !mailbox.stop;
+    }
+    let (mailbox, _) = ready
+        .wait_timeout_while(mailbox, remaining, |mailbox| !mailbox.stop)
+        .unwrap_or_else(|poison| poison.into_inner());
+    !mailbox.stop
+}
+
 /// A thread that shows frames in a window at the game's steady pace: the presenter queues
 /// frames (never waiting for the screen, whose buffers are released at its refresh), and
 /// the thread posts one per period (`Pacer`). Arrival jitter showed a 30 fps movie with
@@ -105,6 +120,11 @@ impl Display {
                             }
                             if let Some((frame, arrived)) = mailbox.frames.pop_front() {
                                 pacer.arrived(arrived);
+                                if let Some(due) = next_post {
+                                    if !wait_for_post(mailbox, ready, due) {
+                                        return;
+                                    }
+                                }
                                 break frame;
                             }
                             mailbox = ready
@@ -112,12 +132,6 @@ impl Display {
                                 .unwrap_or_else(|poison| poison.into_inner());
                         }
                     };
-                    // Not before the frame's turn; a frame late for it goes at once and the
-                    // pace starts again from it
-                    let now = Instant::now();
-                    if let Some(due) = next_post.filter(|due| *due > now) {
-                        std::thread::sleep(due - now);
-                    }
                     let posted = Instant::now();
                     window.show(&frame);
                     let period = pacer.period();
@@ -154,5 +168,36 @@ impl Drop for Display {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_the_display_cancels_a_pending_post() {
+        use std::sync::mpsc::channel;
+
+        const WATCHDOG: Duration = Duration::from_secs(5);
+        let display = Display {
+            mailbox: Arc::default(),
+            thread: None,
+        };
+        let shared = display.mailbox.clone();
+        let (entered, waiting) = channel();
+        let (post, result) = channel();
+        let thread = std::thread::spawn(move || {
+            let (lock, ready) = &*shared;
+            let mailbox = lock.lock().unwrap();
+            entered.send(()).unwrap();
+            post.send(wait_for_post(mailbox, ready, Instant::now() + 2 * WATCHDOG))
+                .unwrap();
+        });
+        // Drop must take the lock held by the thread until it starts waiting.
+        waiting.recv_timeout(WATCHDOG).unwrap();
+        drop(display);
+        assert!(!result.recv_timeout(WATCHDOG).unwrap());
+        thread.join().unwrap();
     }
 }

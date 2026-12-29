@@ -7,16 +7,19 @@ mod achievements;
 #[cfg(test)]
 mod batch_tests;
 mod content;
+pub(crate) use content::device_state;
 mod heap;
 pub(crate) mod input;
 mod loader;
+pub(crate) use loader::SYSTEM_VERSION;
 mod messages;
-mod net;
+pub(crate) mod net;
 mod notify;
-mod overlapped;
+pub(crate) mod overlapped;
 mod task;
 mod ui;
 mod user;
+pub(crate) use user::check_local_privilege;
 mod video;
 
 use super::Function;

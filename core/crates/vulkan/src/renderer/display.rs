@@ -89,8 +89,7 @@ impl VulkanRenderer {
     pub(super) fn update_presenter(&mut self) {
         // The swapchain lives on the recording thread (it presents on the queue it submits
         // to): a new or gone window is handed to it; it remakes a stale swapchain itself
-        let (changes, window) = crate::present::window();
-        if changes != self.window_changes {
+        if let Some((changes, window)) = crate::present::changed_window(self.window_changes) {
             self.window_changes = changes;
             self.end_pass(PassEnd::Present);
             self.rec.window(changes, window);
@@ -125,10 +124,7 @@ impl VulkanRenderer {
             }
         }
         self.end_pass(PassEnd::Present);
-        let graded = match self.ramp_changes_picture(bus) {
-            true => self.grade(bus, address),
-            false => None,
-        };
+        let graded = self.grade(bus, address);
         let resolved = self.resolved.get_mut(&address).expect("found");
         let (width, height) = (resolved.image.width, resolved.image.height);
         let source = match graded {
@@ -161,6 +157,12 @@ impl VulkanRenderer {
     /// remade to its size), uploading the ramp when it changed. The graded image, in
     /// TRANSFER_SRC_OPTIMAL, or None when the pass could not be recorded (the plain blit shows).
     fn grade(&mut self, bus: &mut dyn GpuBus, address: u32) -> Option<vk::Image> {
+        // Halo 3 scans out the bits of a 7e3 resolve as 2:10:10:10. Restore them in
+        // the same pass as the LUT, even when the LUT itself is the identity.
+        let float10_alias = self.resolved.get(&address)?.float10_alias;
+        if !float10_alias && !self.ramp_changes_picture(bus) {
+            return None;
+        }
         let generation = bus.registers().gamma_generation();
         let kind = scanout_kind(bus);
         if self
@@ -168,7 +170,12 @@ impl VulkanRenderer {
             .as_ref()
             .is_none_or(|(_, seen, seen_kind)| *seen != generation || *seen_kind != kind)
         {
-            let texels = bus.registers().gamma().rgb16(kind);
+            // Debugging without gamma still needs the original ten-bit indices.
+            let texels = if gamma_disabled() {
+                frey_gpu::display::GammaLut::default().rgb16(frey_gpu::display::LutKind::Pwl)
+            } else {
+                bus.registers().gamma().rgb16(kind)
+            };
             let staging = self.pooled_buffer(crate::gamma::RAMP_BYTES).ok()?;
             let image = crate::gamma::upload_ramp(&self.context, &texels, &staging);
             let staging_buffer = staging.buffer;
@@ -247,6 +254,7 @@ impl VulkanRenderer {
                 previous_layout,
                 width,
                 height,
+                float10_alias,
             )
         });
         Some(target)
@@ -254,9 +262,7 @@ impl VulkanRenderer {
 
     /// Whether the display gamma ramp scanout uses now changes the picture (not the identity)
     fn ramp_changes_picture(&mut self, bus: &mut dyn GpuBus) -> bool {
-        // Debugging (env FREY_NO_GAMMA): the front buffer shown without the ramp, to compare
-        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *OFF.get_or_init(|| std::env::var("FREY_NO_GAMMA").is_ok()) {
+        if gamma_disabled() {
             return false;
         }
         let generation = bus.registers().gamma_generation();
@@ -288,11 +294,7 @@ impl VulkanRenderer {
             resolved.image.format,
         );
         self.end_pass(PassEnd::Present);
-        // Through the display gamma ramp as on screen, when it is not the identity
-        let graded = match self.ramp_changes_picture(bus) {
-            true => self.grade(bus, address),
-            false => None,
-        };
+        let graded = self.grade(bus, address);
         let format = if graded.is_some() {
             crate::gamma::OUTPUT_FORMAT
         } else {
@@ -368,6 +370,10 @@ impl VulkanRenderer {
         );
         self.presenting = Some(readback);
     }
+}
+
+fn gamma_disabled() -> bool {
+    env_once!("FREY_NO_GAMMA").is_some()
 }
 
 /// The display table scanout uses (`GammaLut::scanout_kind`). Debugging (env

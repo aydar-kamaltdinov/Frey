@@ -126,7 +126,16 @@ impl FrameCosts {
     /// A frame ended with the counters `now`
     /// `presenting`: frames reach a screen (else a long frame is the freeze, `freeze_journal`)
     pub(crate) fn frame_end(&mut self, now: Counters, frame: u64, presenting: bool) {
-        let time = std::time::Instant::now();
+        self.frame_end_at(std::time::Instant::now(), now, frame, presenting);
+    }
+
+    fn frame_end_at(
+        &mut self,
+        time: std::time::Instant,
+        now: Counters,
+        frame: u64,
+        presenting: bool,
+    ) {
         let before = std::mem::replace(&mut self.at_last_end, now);
         let uploads = std::mem::take(&mut self.uploads);
         let Some(last) = self.last_end.replace(time) else {
@@ -238,9 +247,15 @@ mod tests {
 
     #[test]
     fn only_long_frames_are_described_with_their_own_costs() {
+        use std::time::{Duration, Instant};
+
         let mut costs = FrameCosts::default();
-        costs.frame_end(Counters::default(), 1, true);
-        costs.frame_end(
+        let start = Instant::now();
+        let threshold = Duration::from_secs_f64(LONG_FRAME_MS / 1e3);
+        let short_end = start + threshold - Duration::from_nanos(1);
+        costs.frame_end_at(start, Counters::default(), 1, true);
+        costs.frame_end_at(
+            short_end,
             Counters {
                 draws: 10,
                 ..Default::default()
@@ -249,8 +264,8 @@ mod tests {
             true,
         );
         assert_eq!(costs.long_frames, 0, "a short frame");
-        std::thread::sleep(std::time::Duration::from_millis(LONG_FRAME_MS as u64 + 5));
-        costs.frame_end(
+        costs.frame_end_at(
+            short_end + threshold,
             Counters {
                 draws: 25,
                 pipelines: 2,

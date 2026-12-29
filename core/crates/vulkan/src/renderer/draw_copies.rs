@@ -4,8 +4,8 @@
 //! Draws that only move guest memory (`crate::memory_copy`), made as a copy on the GPU thread.
 //!
 //! Everything recorded before such a draw has taken its vertices, indices and textures from
-//! memory already, and exports still on the GPU are put into memory first, so the copy sees and
-//! leaves memory as the draw would in its place.
+//! memory already. Earlier exports to either range must reach memory first so that the copy
+//! reads the latest source and is the last writer of its destination.
 
 use std::time::{Duration, Instant};
 
@@ -95,23 +95,34 @@ impl VulkanRenderer {
         let Some(copy) = self.draw_copies.of_draw(bus, draw) else {
             return Ok(false);
         };
-        self.settle_exports(bus)?;
-        for start in [copy.source, copy.destination] {
-            if bus.has_gpu_read(start, copy.bytes) {
-                self.materialize_gpu_range(bus, start, copy.bytes, true);
-            }
+        self.perform_draw_copy(bus, copy)?;
+        Ok(true)
+    }
+
+    /// Both ranges must be resident in RAM before the copy. A deferred
+    /// resolve at the destination could otherwise overwrite the new bytes.
+    pub(super) fn perform_draw_copy(
+        &mut self,
+        bus: &mut dyn GpuBus,
+        copy: MemoryCopy,
+    ) -> Result<(), String> {
+        let starts = [copy.source, copy.destination];
+        self.settle_exports_at(bus, &starts, copy.bytes)?;
+        for start in starts {
+            self.prepare_ram_access(bus, start, copy.bytes)?;
         }
         let texture = self.prepare_texture_move(bus, copy);
         self.draw_copies.perform(bus, copy);
         if let Some(moved) = texture {
             self.finish_texture_move(bus, moved);
         }
-        Ok(true)
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{coverage_tests, memexport, texture_gain_tests::export_to};
     use super::*;
     use frey_gpu::registers::Registers;
 
@@ -132,6 +143,98 @@ mod tests {
         fn registers(&mut self) -> &mut Registers {
             &mut self.registers
         }
+    }
+
+    const COPY: MemoryCopy = MemoryCopy {
+        source: 0x6000,
+        destination: 0x6020,
+        bytes: 16,
+    };
+    const GAP: u32 = COPY.source + COPY.bytes;
+
+    fn fixture() -> (VulkanRenderer, Memory) {
+        let mut setup = coverage_tests::rectangle_bus(32, 16);
+        let mut bytes = vec![0; 0x8000];
+        setup.read_bytes(0x1000, &mut bytes[0x1000..0x1018]);
+        (
+            VulkanRenderer::new().unwrap(),
+            Memory {
+                bytes,
+                registers: setup.registers,
+            },
+        )
+    }
+
+    #[test]
+    #[ignore = "requires an available headless Vulkan device"]
+    fn a_copy_skips_an_export_in_the_gap_but_publishes_retired_records() {
+        let (mut renderer, mut bus) = fixture();
+        bus.write_physical(COPY.source, 42);
+        export_to(&mut renderer, &mut bus, GAP, [1.0; 4]);
+        let before = renderer.submissions;
+        renderer.perform_draw_copy(&mut bus, COPY).unwrap();
+        assert_eq!(renderer.submissions, before);
+        assert!(!renderer.exports_pending.is_empty());
+        assert_eq!(bus.read_physical(COPY.destination), 42);
+        assert_eq!(bus.read_physical(GAP), 0);
+
+        // The fence has retired, but no one has applied its records to RAM yet.
+        renderer.finish().unwrap();
+        assert!(renderer.exports_pending.is_empty());
+        assert!(!renderer.exports_ready.is_empty());
+        let next = MemoryCopy {
+            source: GAP,
+            ..COPY
+        };
+        renderer.perform_draw_copy(&mut bus, next).unwrap();
+        assert_eq!(
+            bus.read_physical(COPY.destination),
+            1f32.to_bits().swap_bytes()
+        );
+        assert!(renderer.exports_ready.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires an available headless Vulkan device"]
+    fn a_copy_waits_for_the_last_writer_of_either_range() {
+        let (mut renderer, mut bus) = fixture();
+        // The first export overlaps only the last word read by the copy.
+        let last = COPY.bytes - 4;
+        export_to(&mut renderer, &mut bus, COPY.source + last, [0.25; 4]);
+        renderer.perform_draw_copy(&mut bus, COPY).unwrap();
+        assert_eq!(
+            bus.read_physical(COPY.destination + last),
+            0.25f32.to_bits().swap_bytes()
+        );
+
+        export_to(&mut renderer, &mut bus, COPY.source + last, [0.75; 4]);
+        renderer.flush().unwrap();
+        // This export must not be published over the copy afterwards.
+        export_to(&mut renderer, &mut bus, COPY.destination, [0.5; 4]);
+        renderer.perform_draw_copy(&mut bus, COPY).unwrap();
+        assert!(renderer.exports_pending.is_empty());
+        assert!(renderer.exports_ready.is_empty());
+        assert_eq!(bus.read_physical(COPY.destination), 0);
+        assert_eq!(
+            bus.read_physical(COPY.destination + last),
+            0.75f32.to_bits().swap_bytes()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an available headless Vulkan device"]
+    fn a_copy_waits_for_an_unclassified_export() {
+        let (mut renderer, mut bus) = fixture();
+        let bytes = [0; crate::shader::MEMEXPORT_RECORD_WORDS as usize * 4];
+        let offset = renderer.upload(&bytes).unwrap();
+        renderer.exports_pending.push(memexport::Pending::unknown(
+            renderer.submissions,
+            offset,
+            bytes.len(),
+        ));
+        renderer.perform_draw_copy(&mut bus, COPY).unwrap();
+        assert!(renderer.exports_pending.is_empty());
+        assert!(renderer.exports_ready.is_empty());
     }
 
     #[test]

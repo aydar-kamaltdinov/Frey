@@ -37,7 +37,7 @@ const WORD_NAN_RESULT: u64 = 0x8000_0000;
 /// What fctid and fctidz give for a NaN (the interpreter's `to_doubleword`)
 const DOUBLEWORD_NAN_RESULT: u64 = 0x8000_0000_0000_0000;
 
-pub(super) fn fpscr() -> u32 {
+fn fpscr() -> u32 {
     offset_of!(ThreadState, fpscr) as u32
 }
 
@@ -358,8 +358,8 @@ impl Emitter<'_> {
                     self.emit(arm64::logic_reg(false, arm64::Logic::Orr, false, A, B, A));
                     self.emit(arm64::str_w(A, STATE, fpscr()));
                 }
-                if self.float_mode == super::FloatMode::Scalar && mask & RN_MASK != 0 {
-                    self.emit_fpcr_scalar_rounding();
+                if mask & RN_MASK != 0 {
+                    self.update_scalar_rounding(A);
                 }
             }
             "fcmpu" | "fcmpo" => {

@@ -75,14 +75,58 @@ impl Emitter<'_> {
         self.emit(arm64::load_store_register(
             1, true, tmp_flag, CODE_PAGES, dst, false,
         ));
-        // Writes respect all page protections. Reads only need pending GPU data.
-        if store {
+        if store && !self.native_reservations {
+            self.check_tracked_store([tmp_idx, dst, tmp_off, tmp_flag], cross_bytes, entry);
+        } else if store {
             self.asm.compare_zero_to(tmp_flag, false, true, entry);
         } else {
-            self.asm
-                .branch_on_bit(tmp_flag, crate::memory::PAGE_GPU_READ_BIT, true, entry);
+            // The slow path is beyond the reach of TBNZ
+            self.emit(arm64::ubfx(
+                false,
+                tmp_flag,
+                tmp_flag,
+                crate::memory::PAGE_GPU_READ_BIT,
+                1,
+            ));
+            self.asm.compare_zero_to(tmp_flag, false, true, entry);
         }
         self.emit(arm64::add_reg(true, dst, tmp_off, dst, PAGE_SHIFT));
+    }
+
+    /// The paged run guard drains stores that passed this test before a bit
+    /// was set. Every other page protection still applies to the whole page.
+    fn check_tracked_store(
+        &mut self,
+        [tmp, page, offset, flags]: [Reg; 4],
+        cross_bytes: u32,
+        slow: Label,
+    ) {
+        use crate::memory::{PAGE_STORE_TRAP, RESERVATION_GRANULE};
+        const SHIFT: u32 = RESERVATION_GRANULE.trailing_zeros();
+        const _: () = assert!(PAGE_BYTES / RESERVATION_GRANULE == u32::BITS);
+        let clear = self.begin_conditional();
+        self.asm.compare_zero_to(flags, false, false, clear);
+        self.emit(arm64::cmp_imm(false, flags, u32::from(PAGE_STORE_TRAP)));
+        self.asm.b_cond_to(cond::NE, slow);
+        // Unaligned scalars may touch two granules. VMX stores, including
+        // partial vectors, and dcbz stay inside one aligned 16/32/128-byte block.
+        if cross_bytes > 1 {
+            self.emit(arm64::ubfx(false, tmp, offset, 0, SHIFT));
+            self.emit(arm64::cmp_imm(
+                false,
+                tmp,
+                RESERVATION_GRANULE - cross_bytes,
+            ));
+            self.asm.b_cond_to(cond::HI, slow);
+        }
+        self.emit(arm64::ldr_x(tmp, CONTEXT, CONTEXT_RESERVATION_MASKS));
+        self.asm.compare_zero_to(tmp, true, false, slow);
+        self.emit(arm64::load_store_register(4, true, flags, tmp, page, true));
+        self.emit(arm64::lsr(false, tmp, offset, SHIFT));
+        self.emit(arm64::lsrv(false, flags, flags, tmp));
+        self.asm.branch_on_bit(flags, 0, false, clear);
+        self.asm.b_to(slow);
+        self.end_conditional(clear);
     }
 
     /// Both ordered fastmem and reservation accesses need natural alignment.
@@ -93,15 +137,46 @@ impl Emitter<'_> {
         }
     }
 
-    pub(super) fn memory_access(&mut self, access: Access, word: u32, pc: u32, index: usize) {
+    /// A single GPR's low word is already the entire effective address.
+    /// Ordered accesses and update forms still need ADDRESS separately.
+    fn fastmem_index(&self, access: Access, word: u32, ordering: Ordering) -> Option<usize> {
+        if !self.fastmem || ordering != Ordering::Plain || access.update || access.float {
+            return None;
+        }
+        match access.form {
+            Form::Displacement if ra(word) != 0 && simm16(word) == 0 => Some(ra(word)),
+            Form::DisplacementDs if ra(word) != 0 && ds14(word) == 0 => Some(ra(word)),
+            Form::Indexed if ra(word) == 0 => Some(rb(word)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn memory_access(
+        &mut self,
+        access: Access,
+        word: u32,
+        pc: u32,
+        index: usize,
+        poll_load: bool,
+    ) {
         let started = self.asm.code.len();
         let ordering = self.access_ordering(access, ra(word), index);
-        self.effective_address(access.form, word);
+        // note_poll reads ADDRESS after the load, even when RT overwrites RA.
+        let direct_index = self
+            .fastmem_index(access, word, ordering)
+            .filter(|_| !poll_load);
+        let offset = match direct_index {
+            Some(base) => self.src(base, A),
+            None => {
+                self.effective_address(access.form, word);
+                ADDRESS
+            }
+        };
         let data = self.access_register(access, rt(word));
         let entry = self.slow_entry();
         let known = self.save_scratch(|_| true);
 
-        self.emit_access(access, ordering, data, entry.label);
+        self.emit_access(access, ordering, data, offset, entry.label);
         let join = self.bind_join_with_scratch(known);
         if !access.store {
             self.finish_load(access, rt(word), data);
@@ -118,6 +193,7 @@ impl Emitter<'_> {
             pc,
             index,
             ordering,
+            direct_index,
             update_register: ra(word),
             data,
         });
@@ -164,10 +240,17 @@ impl Emitter<'_> {
         VALUE
     }
 
-    fn emit_access(&mut self, access: Access, ordering: Ordering, data: Reg, entry: Label) {
+    fn emit_access(
+        &mut self,
+        access: Access,
+        ordering: Ordering,
+        data: Reg,
+        offset: Reg,
+        entry: Label,
+    ) {
         let bytes = access.bytes;
         let (base, offset) = if self.fastmem {
-            (SPARE, ADDRESS)
+            (SPARE, offset)
         } else if self.fast {
             self.translate_page_table([T0, T1, T2, T3], access.store, bytes, entry);
             (PHYSICAL, T1)
@@ -192,6 +275,8 @@ impl Emitter<'_> {
             } else {
                 arm64::load_acquire(bytes, rcpc(), operand, T1)
             }
+        } else if self.fastmem && offset != ADDRESS {
+            arm64::load_store_uxtw(bytes, !access.store, operand, base, offset)
         } else {
             arm64::load_store_register(bytes, !access.store, operand, base, offset, false)
         };

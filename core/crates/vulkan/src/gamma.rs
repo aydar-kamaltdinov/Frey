@@ -6,7 +6,8 @@
 //! controller's lookup table (`frey_gpu::display::GammaLut`) into an 8:8:8:8 image.
 //!
 //! The table is a 1024 x 1 16-bit image (`RAMP_FORMAT`), texel i the output of 10-bit input i;
-//! the renderer uploads it when the ramp changes. Identity ramps skip the pass.
+//! the renderer uploads it when the ramp changes. Identity ramps skip the pass unless the
+//! image still needs conversion to the stored 7e3 bits before scanout.
 
 use crate::context::{image_barrier, layers, Buffer, Context, Image};
 use ash::vk;
@@ -30,14 +31,8 @@ pub struct GammaPipeline {
 impl GammaPipeline {
     pub fn new(device: &ash::Device) -> Result<Self, vk::Result> {
         let set_layout = crate::copy::fragment_sampler_set_layout(device, 2)?;
-        let set_layouts = [set_layout];
-        // SAFETY: object creation with valid infos; destroyed in `destroy`
-        let layout = unsafe {
-            device.create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts),
-                None,
-            )?
-        };
+        let layout =
+            crate::copy::fragment_pipeline_layout(device, set_layout, size_of::<u32>() as u32)?;
         let vertex = crate::copy::fullscreen_vertex(device)?;
         let fragment = crate::copy::shader_module(device, FRAGMENT_SPIRV)?;
         let pipeline =
@@ -88,6 +83,7 @@ impl GammaPipeline {
         target_layout: vk::ImageLayout,
         width: u32,
         height: u32,
+        float10_alias: bool,
     ) {
         let area = vk::Rect2D {
             offset: vk::Offset2D::default(),
@@ -123,6 +119,13 @@ impl GammaPipeline {
                 0,
                 &[set],
                 &[],
+            );
+            device.cmd_push_constants(
+                command,
+                self.layout,
+                vk::ShaderStageFlags::FRAGMENT,
+                0,
+                &u32::from(float10_alias).to_ne_bytes(),
             );
             device.cmd_set_viewport(command, 0, &[crate::copy::viewport_of(area)]);
             device.cmd_set_scissor(command, 0, &[area]);

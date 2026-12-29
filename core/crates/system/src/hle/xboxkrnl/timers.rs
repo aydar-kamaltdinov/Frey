@@ -42,7 +42,7 @@ pub fn nt_set_timer_ex(call: &mut Call) -> Result<Outcome, Failure> {
     let Some(timer) = call.kernel.handles.object(handle) else {
         return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
     };
-    let now = call.kernel.clock.system_time();
+    let now = call.kernel.clock.deadline_time();
     let due = scheduler::deadline(call.memory, due_pointer, now)?.unwrap_or(now);
     let previous = objects::signal_state(call.memory, timer)?;
     objects::set_signal_state(call.memory, timer, 0)?;

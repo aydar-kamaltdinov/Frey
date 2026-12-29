@@ -411,7 +411,7 @@ impl GpuBus for TextureBus {
     }
 }
 
-fn draw(renderer: &mut VulkanRenderer, bus: &mut TextureBus, vertex: &[u32], pixel: &[u32]) {
+fn draw(renderer: &mut VulkanRenderer, bus: &mut dyn GpuBus, vertex: &[u32], pixel: &[u32]) {
     renderer
         .draw(
             bus,
@@ -475,27 +475,196 @@ fn pixel_history_reads_multisampled_color() {
     );
 }
 
+// The same producer writes to a different stream after the first one has retired.
+const EXPORT_A: u32 = 0x6000;
+const EXPORT_B: u32 = 0x7000;
+const EXPORT_VALUE: f32 = 0.25;
+
+pub(super) fn export_to(
+    renderer: &mut VulkanRenderer,
+    bus: &mut dyn GpuBus,
+    destination: u32,
+    data: [f32; 4],
+) {
+    const ADDRESS_CONSTANT: u32 = 7;
+    const DATA_CONSTANT: u32 = 8;
+    const STREAM_BIAS: u32 = 0x4B00_0000;
+    let address = [
+        0x4000_0000 | (destination >> 2),
+        STREAM_BIAS,
+        STREAM_BIAS | (FORMAT_32_32_32_32_FLOAT_EXPORT << 8),
+        STREAM_BIAS | 1,
+    ];
+    bus.registers()
+        .set_run(reg::FLOAT_CONSTANTS + 4 * ADDRESS_CONSTANT, &address, false);
+    bus.registers().set_run(
+        reg::FLOAT_CONSTANTS + 4 * DATA_CONSTANT,
+        &data.map(f32::to_bits),
+        false,
+    );
+    let vertex = vertex_memory_export(ADDRESS_CONSTANT, DATA_CONSTANT);
+    draw(renderer, bus, &vertex, &pixel_sample());
+}
+
+fn switched_export() -> (VulkanRenderer, TextureBus) {
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    let mut bus = TextureBus::new([31, 79, 157, 229]);
+    export_to(&mut renderer, &mut bus, EXPORT_A, [EXPORT_VALUE; 4]);
+    renderer.settle_exports(&mut bus).unwrap();
+    assert_eq!(
+        bus.read_physical(EXPORT_A),
+        EXPORT_VALUE.to_bits().swap_bytes()
+    );
+    export_to(&mut renderer, &mut bus, EXPORT_B, [EXPORT_VALUE; 4]);
+    assert_eq!(bus.read_physical(EXPORT_B), 0);
+    assert!(!renderer.exports_pending.is_empty());
+    (renderer, bus)
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn switched_export_feeds_the_next_texture_fetch() {
+    let (mut renderer, mut bus) = switched_export();
+    bus.texture(EXPORT_B, FORMAT_8_8_8_8, [1, 1], 0, IDENTITY);
+    draw(&mut renderer, &mut bus, &POSITION, &pixel_sample());
+    let pixels = target_pixels(&mut renderer);
+    renderer.settle_exports(&mut bus).unwrap();
+    assert_eq!(
+        bus.read_physical(EXPORT_B),
+        EXPORT_VALUE.to_bits().swap_bytes()
+    );
+    assert_region(&pixels, 0, HEIGHT, EXPORT_VALUE.to_le_bytes());
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn switched_export_feeds_another_exporting_draw() {
+    let (mut renderer, mut bus) = switched_export();
+    bus.texture(EXPORT_B, FORMAT_8_8_8_8, [1, 1], 0, IDENTITY);
+    // The same draw consumes B as a texture and writes A through eM0.
+    export_to(&mut renderer, &mut bus, EXPORT_A, [0.5; 4]);
+    assert_eq!(
+        bus.read_physical(EXPORT_B),
+        EXPORT_VALUE.to_bits().swap_bytes()
+    );
+    assert_region(
+        &target_pixels(&mut renderer),
+        0,
+        HEIGHT,
+        EXPORT_VALUE.to_le_bytes(),
+    );
+    renderer.settle_exports(&mut bus).unwrap();
+    assert_eq!(bus.read_physical(EXPORT_A), 0.5f32.to_bits().swap_bytes());
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn switched_export_includes_the_pixel_shaders_element_offset() {
+    // eA copies C0, eM1 writes C1 one element beyond the base. The address
+    // uses the CPU's 4 KiB physical window and the stream declares one index.
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    let mut bus = TextureBus::new([31, 79, 157, 229]);
+    let base = 0xe000_0000 + EXPORT_B - 0x1000 - 16;
+    let bias = 0x4b00_0000;
+    let constants = [
+        0x4000_0000 | (base >> 2),
+        bias,
+        bias | (FORMAT_32_32_32_32_FLOAT_EXPORT << 8),
+        bias | 1,
+        EXPORT_VALUE.to_bits(),
+        0,
+        0,
+        0,
+    ];
+    bus.registers.set_run(
+        reg::FLOAT_CONSTANTS + 4 * shader::STAGE_CONSTANTS,
+        &constants,
+        false,
+    );
+    let copy = |source, destination| words(export(source, destination) & !(3 << 94));
+    let pixel = [
+        words((2u128 << 44) | (2 << 12) | 1),
+        copy(0, shader::EXPORT_ADDRESS),
+        copy(1, shader::EXPORT_DATA_FIRST + 1),
+    ]
+    .concat();
+    draw(&mut renderer, &mut bus, &POSITION, &pixel);
+    bus.texture(EXPORT_B, FORMAT_8_8_8_8, [1, 1], 0, IDENTITY);
+    draw(&mut renderer, &mut bus, &POSITION, &pixel_sample());
+    let pixels = target_pixels(&mut renderer);
+    renderer.settle_exports(&mut bus).unwrap();
+    assert_eq!(
+        bus.read_physical(EXPORT_B),
+        EXPORT_VALUE.to_bits().swap_bytes()
+    );
+    assert_region(&pixels, 0, HEIGHT, EXPORT_VALUE.to_le_bytes());
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn switched_export_supplies_the_copy_rectangle() {
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    let mut bus = TextureBus::new([31, 79, 157, 229]);
+    // The export replaces two invalid float2 positions. The last one is in RAM.
+    bus.write_physical(EXPORT_B, f32::NAN.to_bits().swap_bytes());
+    bus.write_physical(EXPORT_B + 16, 32f32.to_bits().swap_bytes());
+    bus.write_physical(EXPORT_B + 20, 16f32.to_bits().swap_bytes());
+    export_to(&mut renderer, &mut bus, EXPORT_B, [0., 0., 32., 0.]);
+    bus.registers.set(reg::RB_MODECONTROL, MODE_COPY);
+    bus.registers.set(reg::FETCH_CONSTANTS, EXPORT_B | 3);
+    bus.registers.set(reg::FETCH_CONSTANTS + 1, 6 << 2); // Little-endian float2.
+    draw(&mut renderer, &mut bus, &POSITION, &[]);
+    assert_eq!(bus.read_physical(EXPORT_B), 0);
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn switched_export_no_longer_blocks_reads_of_the_previous_destination() {
+    let (mut renderer, mut bus) = switched_export();
+    bus.texture(EXPORT_A, FORMAT_8_8_8_8, [1, 1], 0, IDENTITY);
+    let before = renderer.export_waits_skipped;
+    draw(&mut renderer, &mut bus, &POSITION, &pixel_sample());
+    assert_eq!(renderer.export_waits_skipped, before + 1);
+    let pixels = target_pixels(&mut renderer);
+    assert_region(&pixels, 0, HEIGHT, EXPORT_VALUE.to_le_bytes());
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn switched_export_is_visible_after_a_pm4_wait() {
+    use frey_gpu::command_processor::{CommandProcessor, Progress};
+    use frey_gpu::pm4::opcodes::{SET_SHADER_CONSTANTS, WAIT_FOR_IDLE};
+    use frey_gpu::registers::CP_RB_WPTR;
+
+    let (renderer, mut bus) = switched_export();
+    let mut cp = CommandProcessor::default();
+    cp.renderer = Some(Box::new(renderer));
+    cp.set_ring(0, 16);
+    let packets = [
+        0xc000_0000 | (u32::from(WAIT_FOR_IDLE) << 8),
+        0,
+        0xc002_0000 | (u32::from(SET_SHADER_CONSTANTS) << 8),
+        EXPORT_B,
+        0,
+        1,
+    ];
+    for (index, word) in packets.into_iter().enumerate() {
+        bus.write_physical(4 * index as u32, word);
+    }
+    bus.registers.set(CP_RB_WPTR, packets.len() as u32);
+    assert_eq!(cp.process(&mut bus), Progress::Idle);
+    assert_eq!(
+        bus.registers.get(reg::FLOAT_CONSTANTS),
+        EXPORT_VALUE.to_bits().swap_bytes()
+    );
+}
+
 #[test]
 #[ignore = "requires an available headless Vulkan device"]
 fn pixel_history_retires_a_draw_with_memory_exports() {
     const DESTINATION: u32 = 0x6000;
-    const ADDRESS_CONSTANT: u32 = 7;
-    const DATA_CONSTANT: u32 = 8;
-    const STREAM_BIAS: u32 = 0x4B00_0000;
-    let data = [0.25f32, -0.5, 1.25, -2.5].map(f32::to_bits);
-    let address = [
-        0x4000_0000 | (DESTINATION >> 2),
-        STREAM_BIAS,
-        STREAM_BIAS | (FORMAT_32_32_32_32_FLOAT_EXPORT << 8),
-        STREAM_BIAS,
-    ];
+    let data = [0.25f32, -0.5, 1.25, -2.5];
     let mut bus = TextureBus::new([31, 79, 157, 229]);
-    for (constant, words) in [(ADDRESS_CONSTANT, address), (DATA_CONSTANT, data)] {
-        for (channel, word) in words.into_iter().enumerate() {
-            bus.registers
-                .set(reg::FLOAT_CONSTANTS + 4 * constant + channel as u32, word);
-        }
-    }
     bus.registers.set(reg::RB_DEPTH_INFO, DEPTH_FLOAT | 64);
     bus.registers
         .set(reg::RB_DEPTHCONTROL, DEPTH_ENABLE | DEPTH_WRITE | 0x70);
@@ -505,8 +674,7 @@ fn pixel_history_retires_a_draw_with_memory_exports() {
 
     let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
     renderer.pixel_history_for_test = Some((WIDTH / 2, HEIGHT / 2, Some(renderer.frames)));
-    let vertex = vertex_memory_export(ADDRESS_CONSTANT, DATA_CONSTANT);
-    draw(&mut renderer, &mut bus, &vertex, &pixel_sample());
+    export_to(&mut renderer, &mut bus, DESTINATION, data);
 
     // The diagnostic retired the draw's submission and read a real depth attachment.
     let history = renderer.pixel_history_last.values().next().unwrap();
@@ -519,7 +687,7 @@ fn pixel_history_retires_a_draw_with_memory_exports() {
     assert!(renderer.exports_ready.is_empty());
     let expected = data
         .into_iter()
-        .flat_map(u32::to_le_bytes)
+        .flat_map(f32::to_le_bytes)
         .collect::<Vec<_>>();
     assert_eq!(bus.memory[destination], expected);
 }
@@ -966,12 +1134,16 @@ fn thirteenth_pixel_texture_survives_a_vertex_texture_fetch() {
     bus.memory[last..last + 4].copy_from_slice(&expected);
     for slot in 2..=13 {
         for i in 0..6 {
-            let word = bus.registers.get(reg::FETCH_CONSTANTS + TEXTURE_SLOT * 6 + i);
+            let word = bus
+                .registers
+                .get(reg::FETCH_CONSTANTS + TEXTURE_SLOT * 6 + i);
             bus.registers.set(reg::FETCH_CONSTANTS + slot * 6 + i, word);
         }
     }
-    bus.registers
-        .set(reg::FETCH_CONSTANTS + 13 * 6 + 1, last as u32 | FORMAT_8_8_8_8);
+    bus.registers.set(
+        reg::FETCH_CONSTANTS + 13 * 6 + 1,
+        last as u32 | FORMAT_8_8_8_8,
+    );
 
     // Two EXEC clauses of six fetches, then EXEC_END with the last fetch and export.
     let six = (1u128 << 44) | (0x555 << 16) | (6 << 12);
@@ -1070,7 +1242,8 @@ fn all_alpha_functions_match_ordered_comparisons() {
 #[ignore = "requires an available headless Vulkan device"]
 fn matching_colour_resolve_preserves_bytes_for_texture_reads() {
     let input = [31, 79, 157, 229];
-    assert_region(&colour_round_trip(input, 0), 0, HEIGHT, input);
+    let pixels = colour_round_trip(input, 0, FORMAT_8_8_8_8);
+    assert_region(&pixels, 0, HEIGHT, input);
 }
 
 /// Gamma target writes and gamma texture reads must agree through a raw resolve.
@@ -1079,7 +1252,7 @@ fn matching_colour_resolve_preserves_bytes_for_texture_reads() {
 #[ignore = "requires an available headless Vulkan device"]
 fn gamma_resolve_round_trip_preserves_linear_colour() {
     let input = [64, 128, 192, 229];
-    let pixels = colour_round_trip(input, GAMMA_RGB);
+    let pixels = colour_round_trip(input, GAMMA_RGB, FORMAT_8_8_8_8);
     // EDRAM backing images can be taller than the drawn rectangle.
     let drawn = &pixels[..(WIDTH * HEIGHT * 4) as usize];
     for texel in drawn.chunks_exact(4) {
@@ -1097,13 +1270,19 @@ fn gamma_resolve_round_trip_preserves_linear_colour() {
 #[ignore = "requires an available headless Vulkan device"]
 fn biased_resolve_decodes_rgb_and_preserves_alpha() {
     // SQ_TEX_SIGN_UNSIGNED_BIASED on RGB. Neutral displacement is near zero.
-    let pixels = colour_round_trip([128, 192, 64, 229], 0b10_10_10);
+    let pixels = colour_round_trip([128, 192, 64, 229], 0b10_10_10, FORMAT_8_8_8_8);
     assert_region(&pixels, 0, HEIGHT, [1, 129, 0, 229]);
 }
 
-fn colour_round_trip(input: [u8; 4], signs: u32) -> Vec<u8> {
-    use frey_gpu::texture::FORMAT_8_8_8_8;
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
+fn biased_2101010_resolve_decodes_rgb_and_preserves_alpha() {
+    // Thirds are exact in 8, 10 and 2 bits. Only the final UNORM target clips negative red.
+    let pixels = colour_round_trip([85, 170, 255, 170], 0b10_10_10, FORMAT_2_10_10_10);
+    assert_region(&pixels, 0, HEIGHT, [0, 85, 255, 170]);
+}
 
+fn colour_round_trip(input: [u8; 4], signs: u32, format: u32) -> Vec<u8> {
     let mut bus = TextureBus::new(input);
     if signs == GAMMA_RGB {
         bus.registers.set(
@@ -1119,12 +1298,12 @@ fn colour_round_trip(input: [u8; 4], signs: u32) -> Vec<u8> {
         (reg::RB_COPY_CONTROL, 1 << 20),
         (reg::RB_COPY_DEST_BASE, RESOLVE_ADDRESS),
         (reg::RB_COPY_DEST_PITCH, WIDTH | (HEIGHT << 16)),
-        (reg::RB_COPY_DEST_INFO, FORMAT_8_8_8_8 << 7),
+        (reg::RB_COPY_DEST_INFO, format << 7),
     ] {
         bus.registers.set(register, value);
     }
     draw(&mut renderer, &mut bus, &POSITION, &[]);
-    if env_once!("FREY_NO_COPY_IMAGE").is_none() {
+    if format == FORMAT_8_8_8_8 && env_once!("FREY_NO_COPY_IMAGE").is_none() {
         assert_eq!(renderer.transfer_copies, 1);
     }
     // Repeat a resolve to the existing image. One completed write publishes one version.
@@ -1132,13 +1311,7 @@ fn colour_round_trip(input: [u8; 4], signs: u32) -> Vec<u8> {
     draw(&mut renderer, &mut bus, &POSITION, &[]);
     assert_eq!(renderer.resolved[&RESOLVE_ADDRESS].version, previous + 1);
     bus.registers.set(reg::RB_MODECONTROL, 4);
-    bus.texture(
-        RESOLVE_ADDRESS,
-        FORMAT_8_8_8_8,
-        [WIDTH, HEIGHT],
-        0,
-        IDENTITY,
-    );
+    bus.texture(RESOLVE_ADDRESS, format, [WIDTH, HEIGHT], 0, IDENTITY);
     bus.registers.set(reg::RB_COLOR_INFO, 0);
     if signs != 0 {
         let fetch = reg::FETCH_CONSTANTS + TEXTURE_SLOT * 6;
@@ -1288,9 +1461,8 @@ fn resolved_depth_fetched_as_8888_applies_swizzle_and_restores_edram_depth_stenc
     ] {
         bus.registers.set(register, value);
     }
-    renderer
-        .depth_rows((DEPTH_BASE, TILE_WIDTH, 1, 0), HEIGHT)
-        .unwrap();
+    let depth_key = VulkanRenderer::depth_key_now(&mut bus, TILE_WIDTH, 1);
+    renderer.depth_rows(depth_key, HEIGHT).unwrap();
     let color0 = renderer.color_target(&mut bus).unwrap();
     renderer
         .clear_rect(&mut bus, color0, area, false, true)
@@ -1335,7 +1507,10 @@ fn resolved_depth_fetched_as_8888_applies_swizzle_and_restores_edram_depth_stenc
 
     // 3. Overwrite stencil alone on the bottom half of RESTORE_BASE with 0x7E using
     //    RB_COLOR_MASK = 0x1 (red channel only, as Far Cry 3's stencil pass does).
-    bus.write_physical(TEXTURE_ADDRESS, u32::from_be_bytes([0x7E, 0xAA, 0xBB, 0xCC]));
+    bus.write_physical(
+        TEXTURE_ADDRESS,
+        u32::from_be_bytes([0x7E, 0xAA, 0xBB, 0xCC]),
+    );
     set_linear_texture(&mut bus, TEXTURE_ADDRESS, [1, 1], IDENTITY);
     bus.registers.set(reg::RB_COLOR_MASK, 0x1);
     bus.registers

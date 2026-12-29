@@ -135,18 +135,11 @@ impl Builder {
         ScalarOperands::Channels { x, w }
     }
 
-    pub(super) fn emit_coissued_scalar(
-        &mut self,
-        alu: Alu,
-        both_write: u32,
-        vector_dest: DestTarget,
-        scalar_dest: DestTarget,
-        operands: ScalarOperands,
-    ) -> Result<(), String> {
+    fn scalar_result(&mut self, alu: Alu, operands: ScalarOperands) -> Result<Option<Id>, String> {
         let scalar_opcode = alu.scalar_opcode();
         let is_folded = matches!(operands, ScalarOperands::Folded(_));
         let mut result = match operands {
-            ScalarOperands::Inactive => return Ok(()),
+            ScalarOperands::Inactive => return Ok(None),
             ScalarOperands::Folded(value) => self.fconst(value),
             ScalarOperands::ConstantResult(value) => value,
             ScalarOperands::ClearPredicate => self.clear_predicate(),
@@ -158,6 +151,20 @@ impl Builder {
         if scalar_opcode != RETAIN_PREVIOUS {
             self.store_state(StateRegister::Previous, result);
         }
+        Ok(Some(result))
+    }
+
+    pub(super) fn emit_coissued_scalar(
+        &mut self,
+        alu: Alu,
+        both_write: u32,
+        vector_dest: DestTarget,
+        scalar_dest: DestTarget,
+        operands: ScalarOperands,
+    ) -> Result<(), String> {
+        let Some(result) = self.scalar_result(alu, operands)? else {
+            return Ok(());
+        };
         let scalar_mask = alu.scalar_write_mask() & !both_write;
         if scalar_mask != 0 {
             // An export's scalar result goes to the vector's export: D3D splits a colour as
@@ -188,12 +195,43 @@ impl Builder {
         // Both units read the old registers. Commit only after both reads.
         let scalar = self.read_scalar_operands(alu);
         let vector = self.compute_vector(alu, mask)?;
+        let vector = self.clamp_vector_result(alu, vector);
+        // An eMn record is a whole element. Emitting one per unit would
+        // overwrite the first result. Only combine fully defined elements.
+        if alu.export()
+            && (EXPORT_DATA_FIRST..=EXPORT_DATA_LAST).contains(&alu.vector_dest())
+            && alu.vector_write_mask() != 0
+            && alu.scalar_write_mask() != 0
+            && (mask | alu.scalar_write_mask()) == 0xf
+            && !discards(alu)
+        {
+            if let Some(value) = self.scalar_result(alu, scalar)? {
+                let element = self.export_element(vector, mask, value, both_write);
+                return self.write_target(vector_dest, 0xf, true, element);
+            }
+        }
         if both_write != 0 {
             let one = self.vconst([1.0; 4]);
             self.write_target(vector_dest, both_write, true, one)?;
         }
         self.write_vector_result(alu, vector_dest, mask, vector)?;
         self.emit_coissued_scalar(alu, both_write, vector_dest, scalar_dest, scalar)
+    }
+
+    fn export_element(&mut self, vector: VectorResult, mask: u32, scalar: Id, ones: u32) -> Id {
+        let mut lanes = [scalar; 4];
+        for lane in active_channels(ones) {
+            lanes[lane as usize] = self.fconst(1.0);
+        }
+        for lane in active_channels(mask) {
+            lanes[lane as usize] = match vector {
+                VectorResult::Channels(values) => values[lane as usize],
+                VectorResult::Scalar(v) => v,
+                VectorResult::Vector(v) => self.component(v, lane),
+                VectorResult::Inactive => unreachable!("nonempty vector mask"),
+            };
+        }
+        self.vector_from_channels(lanes)
     }
 
     fn compute_vector(&mut self, alu: Alu, mask: u32) -> Result<VectorResult, String> {
@@ -240,6 +278,19 @@ impl Builder {
         self.compute(op::F_ADD, self.float, &[dot, c0])
     }
 
+    fn clamp_vector_result(&mut self, alu: Alu, result: VectorResult) -> VectorResult {
+        use VectorResult::*;
+        match result {
+            Scalar(value) if alu.vector_clamp() => Scalar(self.saturate(value)),
+            Vector(value) if alu.vector_clamp() => {
+                let (zero, one) = (self.vconst([0.0; 4]), self.vconst([1.0; 4]));
+                Vector(self.glsl(self.vec4, glsl::N_CLAMP, &[value, zero, one]))
+            }
+            // Per-channel results are already clamped by compute_channel.
+            other => other,
+        }
+    }
+
     fn write_vector_result(
         &mut self,
         alu: Alu,
@@ -251,19 +302,8 @@ impl Builder {
         match result {
             Inactive => Ok(()),
             Channels(values) => self.write_channels(dest, mask, alu.export(), values),
-            Scalar(mut value) => {
-                if alu.vector_clamp() {
-                    value = self.saturate(value);
-                }
-                self.write_scalar_target(dest, mask, alu.export(), value)
-            }
-            Vector(mut value) => {
-                if alu.vector_clamp() {
-                    let (zero, one) = (self.vconst([0.0; 4]), self.vconst([1.0; 4]));
-                    value = self.glsl(self.vec4, glsl::N_CLAMP, &[value, zero, one]);
-                }
-                self.write_target(dest, mask, alu.export(), value)
-            }
+            Scalar(value) => self.write_scalar_target(dest, mask, alu.export(), value),
+            Vector(value) => self.write_target(dest, mask, alu.export(), value),
         }
     }
 

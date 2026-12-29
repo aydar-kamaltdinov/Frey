@@ -17,13 +17,14 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ash::vk;
 
 use crate::device::Device;
 
 mod trace;
+pub use trace::pm4_observer;
 
 /// Told the swapchain's nominal refresh duration (nanoseconds, 0: presenting stopped) and the
 /// `VK_GOOGLE_display_timing` `actualPresentTime` (CLOCK_MONOTONIC nanoseconds) of each
@@ -37,9 +38,19 @@ pub fn set_display_listeners(nominal: NominalListener, displayed: DisplayedListe
     let _ = LISTENERS.set((nominal, displayed));
 }
 
-/// The window to present into (`ANativeWindow*` as an address; None: no window) and a count
-/// of changes, so the renderer sees a new one
-static WINDOW: Mutex<Option<usize>> = Mutex::new(None);
+/// An owned Android window reference. The recorder may process a queued window
+/// change after the host has already detached the corresponding SurfaceView.
+///
+/// # Safety
+/// Implementors must keep the returned ANativeWindow alive and usable from the
+/// recording thread until the last reference is dropped.
+pub unsafe trait NativeWindow: Send + Sync {
+    fn raw(&self) -> *mut c_void;
+}
+
+pub type WindowRef = Arc<dyn NativeWindow>;
+
+static WINDOW: Mutex<Option<WindowRef>> = Mutex::new(None);
 static WINDOW_CHANGES: AtomicU64 = AtomicU64::new(0);
 /// Whether direct presentation is wanted at all (the host's switch)
 static WANTED: AtomicBool = AtomicBool::new(true);
@@ -48,11 +59,13 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// The window change count the renderer last tried to present for (`cpu_path_allowed`)
 static TRIED: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// The window frames go to from now on (None when the window went away). The caller keeps the
-/// window valid until this call returns; the surface made from it takes its own reference.
-pub fn set_window(window: Option<*mut c_void>) {
-    *WINDOW.lock().unwrap_or_else(|p| p.into_inner()) = window.map(|w| w as usize);
-    WINDOW_CHANGES.fetch_add(1, Ordering::AcqRel);
+/// Publish the window and its generation together. Drop the old owner outside the lock.
+pub fn set_window(window: Option<WindowRef>) {
+    let mut slot = WINDOW.lock().unwrap_or_else(|p| p.into_inner());
+    let old = std::mem::replace(&mut *slot, window);
+    WINDOW_CHANGES.fetch_add(1, Ordering::Release);
+    drop(slot);
+    drop(old);
 }
 
 /// Turns direct presentation on or off (off: the host shows frames it reads back).
@@ -76,19 +89,53 @@ pub fn cpu_path_allowed() -> bool {
     !active() && TRIED.load(Ordering::Acquire) == WINDOW_CHANGES.load(Ordering::Acquire)
 }
 
-/// The window change count and window, for the renderer
-pub(crate) fn window() -> (u64, Option<usize>) {
-    let changes = WINDOW_CHANGES.load(Ordering::Acquire);
-    let window = WANTED
-        .load(Ordering::Acquire)
-        .then(|| *WINDOW.lock().unwrap_or_else(|p| p.into_inner()))
-        .flatten();
-    (changes, window)
+/// The common case needs only a generation check, with no lock or Arc traffic.
+pub(crate) fn changed_window(seen: u64) -> Option<(u64, Option<WindowRef>)> {
+    if seen == WINDOW_CHANGES.load(Ordering::Acquire) {
+        return None;
+    }
+    let slot = WINDOW.lock().unwrap_or_else(|p| p.into_inner());
+    let generation = WINDOW_CHANGES.load(Ordering::Acquire);
+    let window = if WANTED.load(Ordering::Acquire) {
+        slot.clone()
+    } else {
+        None
+    };
+    Some((generation, window))
 }
 
-/// A presented frame's semaphores, returned when its submission retired
+/// A render-finished semaphore belongs to one image of one swapchain.
+struct PresentImage {
+    target: vk::Image,
+    rendered: vk::Semaphore,
+}
+
+/// Build the entire image set before allowing the recorder to acquire an image.
+fn prepare_images(
+    images: Result<Vec<vk::Image>, vk::Result>,
+    mut create: impl FnMut() -> Result<vk::Semaphore, vk::Result>,
+    mut destroy: impl FnMut(vk::Semaphore),
+) -> Result<Vec<PresentImage>, vk::Result> {
+    let images = images?;
+    if images.is_empty() {
+        return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
+    }
+    let mut ready: Vec<PresentImage> = Vec::with_capacity(images.len());
+    for target in images {
+        let rendered = create().inspect_err(|_| {
+            for image in &ready {
+                destroy(image.rendered);
+            }
+        })?;
+        ready.push(PresentImage { target, rendered });
+    }
+    Ok(ready)
+}
+
+/// The acquire semaphore returns to the pool once the submission retires.
 pub(crate) struct Pending {
-    pub index: u32,
+    index: u32,
+    pub target: vk::Image,
     pub acquired: vk::Semaphore,
     pub rendered: vk::Semaphore,
 }
@@ -98,10 +145,8 @@ pub(crate) struct Presenter {
     swapchains: ash::khr::swapchain::Device,
     surface: vk::SurfaceKHR,
     swapchain: vk::SwapchainKHR,
-    pub images: Vec<vk::Image>,
+    images: Vec<PresentImage>,
     pub extent: vk::Extent2D,
-    /// Per swapchain image: signalled when its blit is done, waited by its present
-    rendered: Vec<vk::Semaphore>,
     /// Acquire semaphores not in use
     spare: Vec<vk::Semaphore>,
     /// The swapchain no longer matches the window (resized, rotated): made again next frame
@@ -124,7 +169,7 @@ pub(crate) struct Presenter {
 
 impl Presenter {
     /// A surface and swapchain on `window`; None when the device cannot present there.
-    pub fn new(device: &Device, window: usize) -> Option<Self> {
+    pub fn new(device: &Device, window: &dyn NativeWindow) -> Option<Self> {
         if !device.presentable {
             return None;
         }
@@ -133,7 +178,7 @@ impl Presenter {
         // SAFETY: the host passed a live ANativeWindow; the surface takes a reference to it
         let surface = unsafe {
             android.create_android_surface(
-                &vk::AndroidSurfaceCreateInfoKHR::default().window(window as *mut c_void),
+                &vk::AndroidSurfaceCreateInfoKHR::default().window(window.raw()),
                 None,
             )
         }
@@ -158,7 +203,6 @@ impl Presenter {
             swapchain: vk::SwapchainKHR::null(),
             images: Vec::new(),
             extent: vk::Extent2D::default(),
-            rendered: Vec::new(),
             spare: Vec::new(),
             stale: true,
             rotated: false,
@@ -169,42 +213,59 @@ impl Presenter {
             present_id: 1,
             trace: None,
         };
-        presenter
-            .remake(
-                device,
-                vk::Extent2D {
-                    width: 1280,
-                    height: 720,
-                },
-            )
-            .then_some(presenter)
+        let fallback = vk::Extent2D {
+            width: 1280,
+            height: 720,
+        };
+        if presenter.make(device, fallback).is_err() {
+            presenter.destroy(device);
+            return None;
+        }
+        Some(presenter)
+    }
+
+    pub fn image_count(&self) -> usize {
+        self.images.len()
+    }
+
+    /// A lost surface requires the window to be attached again. The normal
+    /// attachment path falls back to the host copy path if that fails.
+    fn invalidate(&mut self, error: vk::Result) {
+        self.stale = true;
+        if error == vk::Result::ERROR_SURFACE_LOST_KHR {
+            WINDOW_CHANGES.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub fn remake(&mut self, device: &Device, fallback: vk::Extent2D) -> bool {
+        if let Err(error) = self.make(device, fallback) {
+            self.invalidate(error);
+            return false;
+        }
+        true
     }
 
     /// (Re)makes the swapchain for the window's current size (`fallback`: when it has none).
-    pub fn remake(&mut self, device: &Device, fallback: vk::Extent2D) -> bool {
+    fn make(&mut self, device: &Device, fallback: vk::Extent2D) -> Result<(), vk::Result> {
+        self.stale = true;
         // SAFETY: plain queries on our surface; the old swapchain is retired through
         // old_swapchain and destroyed once the queue is idle
         unsafe {
-            let Ok(capabilities) = self
+            let capabilities = self
                 .surfaces
-                .get_physical_device_surface_capabilities(device.physical, self.surface)
-            else {
-                return false;
-            };
+                .get_physical_device_surface_capabilities(device.physical, self.surface)?;
             let formats = self
                 .surfaces
-                .get_physical_device_surface_formats(device.physical, self.surface)
-                .unwrap_or_default();
+                .get_physical_device_surface_formats(device.physical, self.surface)?;
             let format = [vk::Format::R8G8B8A8_UNORM, vk::Format::B8G8R8A8_UNORM]
                 .into_iter()
                 .find_map(|wanted| formats.iter().find(|f| f.format == wanted))
                 .or(formats.first())
-                .copied();
-            let Some(format) = format else { return false };
+                .copied()
+                .ok_or(vk::Result::ERROR_FORMAT_NOT_SUPPORTED)?;
             let modes = self
                 .surfaces
-                .get_physical_device_surface_present_modes(device.physical, self.surface)
-                .unwrap_or_default();
+                .get_physical_device_surface_present_modes(device.physical, self.surface)?;
             // The panel latches on vblank either way. Android's loader rejects IMMEDIATE
             // and FIFO_RELAXED, and maps MAILBOX to setSwapInterval(0), FIFO to
             // setSwapInterval(1) (swapchain.cpp). Interval 1 holds every queued image for
@@ -222,7 +283,7 @@ impl Presenter {
                 capabilities.current_extent
             };
             if extent.width == 0 || extent.height == 0 {
-                return false;
+                return Err(vk::Result::ERROR_OUT_OF_DATE_KHR);
             }
             // Triple buffering keeps input latency low while giving FIFO a free image.
             let mut count = capabilities.min_image_count.max(3);
@@ -247,8 +308,7 @@ impl Presenter {
             .into_iter()
             .find(|alpha| capabilities.supported_composite_alpha.contains(*alpha))
             .unwrap_or(vk::CompositeAlphaFlagsKHR::OPAQUE);
-            let old = self.swapchain;
-            let Ok(swapchain) = self.swapchains.create_swapchain(
+            let replacement = self.swapchains.create_swapchain(
                 &vk::SwapchainCreateInfoKHR::default()
                     .surface(self.surface)
                     .min_image_count(count)
@@ -264,17 +324,26 @@ impl Presenter {
                     .composite_alpha(alpha)
                     .present_mode(mode)
                     .clipped(true)
-                    .old_swapchain(old),
+                    .old_swapchain(self.swapchain),
                 None,
-            ) else {
-                return false;
-            };
-            let _ = device.device.queue_wait_idle(device.queue.lock().handle);
-            if old != vk::SwapchainKHR::null() {
-                self.swapchains.destroy_swapchain(old, None);
-            }
+            );
+            // VkSwapchainCreateInfoKHR: calling vkCreateSwapchainKHR retires
+            // oldSwapchain even on failure. A retry must never pass it again.
+            self.release_swapchain(device);
+            let swapchain = replacement?;
+            let images = prepare_images(
+                self.swapchains.get_swapchain_images(swapchain),
+                || {
+                    device
+                        .device
+                        .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+                },
+                |semaphore| device.device.destroy_semaphore(semaphore, None),
+            )
+            .inspect_err(|_| self.swapchains.destroy_swapchain(swapchain, None))?;
             self.swapchain = swapchain;
-            self.trace = None;
+            self.images = images;
+            self.extent = extent;
             self.trace = trace::Trace::start(self.timing.is_some());
             self.mode = mode;
             if let Some(timing) = &self.timing {
@@ -289,28 +358,17 @@ impl Presenter {
                     on_nominal(nominal);
                 }
             }
-            self.images = self
-                .swapchains
-                .get_swapchain_images(swapchain)
-                .unwrap_or_default();
-            self.extent = extent;
-            while self.rendered.len() < self.images.len() {
-                match device
-                    .device
-                    .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
-                {
-                    Ok(semaphore) => self.rendered.push(semaphore),
-                    Err(_) => return false,
-                }
-            }
             self.stale = false;
             self.rotated = transform != capabilities.current_transform;
-            !self.images.is_empty()
+            Ok(())
         }
     }
 
     /// The next swapchain image and the semaphore signalled when it is ready.
     pub fn acquire(&mut self, device: &Device) -> Result<Pending, vk::Result> {
+        if self.stale {
+            return Err(vk::Result::ERROR_OUT_OF_DATE_KHR);
+        }
         let acquired = match self.spare.pop() {
             Some(semaphore) => semaphore,
             // SAFETY: object creation with a valid info
@@ -328,16 +386,18 @@ impl Presenter {
         match result {
             Ok((index, suboptimal)) => {
                 self.stale |= suboptimal && !self.rotated;
+                let image = &self.images[index as usize];
                 Ok(Pending {
                     index,
+                    target: image.target,
                     acquired,
-                    rendered: self.rendered[index as usize],
+                    rendered: image.rendered,
                 })
             }
             Err(error) => {
                 self.spare.push(acquired);
-                if error == vk::Result::ERROR_OUT_OF_DATE_KHR {
-                    self.stale = true;
+                if !matches!(error, vk::Result::NOT_READY | vk::Result::TIMEOUT) {
+                    self.invalidate(error);
                 }
                 Err(error)
             }
@@ -388,8 +448,8 @@ impl Presenter {
                 self.stale |= suboptimal && !self.rotated;
                 true
             }
-            Err(_) => {
-                self.stale = true;
+            Err(error) => {
+                self.invalidate(error);
                 false
             }
         }
@@ -421,20 +481,33 @@ impl Presenter {
         self.spare.push(acquired);
     }
 
-    /// Destroys the swapchain, the surface and the semaphores (the queue idle first).
-    pub fn destroy(&mut self, device: &Device) {
+    /// Retire just this generation. The surface and the free acquire semaphores
+    /// live across remakes, including retries after a failed creation.
+    fn release_swapchain(&mut self, device: &Device) {
+        if self.swapchain == vk::SwapchainKHR::null() {
+            return;
+        }
+        self.trace = None;
         if let (Some(_), Some((on_nominal, _))) = (&self.timing, LISTENERS.get()) {
             on_nominal(0);
         }
         // SAFETY: after the queue is idle nothing uses them
         unsafe {
             let _ = device.device.queue_wait_idle(device.queue.lock().handle);
-            for semaphore in self.rendered.drain(..).chain(self.spare.drain(..)) {
-                device.device.destroy_semaphore(semaphore, None);
+            for image in self.images.drain(..) {
+                device.device.destroy_semaphore(image.rendered, None);
             }
-            if self.swapchain != vk::SwapchainKHR::null() {
-                self.swapchains.destroy_swapchain(self.swapchain, None);
-                self.swapchain = vk::SwapchainKHR::null();
+            self.swapchains.destroy_swapchain(self.swapchain, None);
+            self.swapchain = vk::SwapchainKHR::null();
+        }
+    }
+
+    pub fn destroy(mut self, device: &Device) {
+        self.release_swapchain(device);
+        // SAFETY: the swapchain is gone and the spare semaphores are idle.
+        unsafe {
+            for semaphore in self.spare {
+                device.device.destroy_semaphore(semaphore, None);
             }
             self.surfaces.destroy_surface(self.surface, None);
         }
@@ -455,4 +528,52 @@ pub(crate) fn present_mode_name(mode: vk::PresentModeKHR) -> &'static str {
 pub(crate) fn set_active(changes: u64, active: bool) {
     ACTIVE.store(active, Ordering::Release);
     TRIED.store(changes, Ordering::Release);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ash::vk::Handle;
+
+    #[test]
+    fn missing_swapchain_images_never_allocate_semaphores() {
+        for (images, error) in [
+            (
+                Err(vk::Result::ERROR_SURFACE_LOST_KHR),
+                vk::Result::ERROR_SURFACE_LOST_KHR,
+            ),
+            (Ok(Vec::new()), vk::Result::ERROR_INITIALIZATION_FAILED),
+        ] {
+            let result = prepare_images(images, || unreachable!(), |_| unreachable!());
+            assert_eq!(result.err(), Some(error));
+        }
+    }
+
+    #[test]
+    fn failed_image_setup_releases_the_partial_set_before_retry() {
+        let images = [vk::Image::from_raw(1), vk::Image::from_raw(2)];
+        let first = vk::Semaphore::from_raw(10);
+        let mut attempts = [Ok(first), Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY)].into_iter();
+        let mut released = Vec::new();
+        let failed = prepare_images(
+            Ok(images.to_vec()),
+            || attempts.next().unwrap(),
+            |semaphore| released.push(semaphore),
+        );
+        assert_eq!(failed.err(), Some(vk::Result::ERROR_OUT_OF_HOST_MEMORY));
+        assert_eq!(released, [first]);
+
+        let mut ids = 20..;
+        let ready = prepare_images(
+            Ok(images.to_vec()),
+            || Ok(vk::Semaphore::from_raw(ids.next().unwrap())),
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(ready.len(), images.len());
+        for (i, image) in ready.iter().enumerate() {
+            assert_eq!(image.target, images[i]);
+            assert_eq!(image.rendered.as_raw(), 20 + i as u64);
+        }
+    }
 }

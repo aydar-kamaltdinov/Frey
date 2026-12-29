@@ -24,11 +24,12 @@ pub fn physical_address(address: u32) -> u32 {
     }
 }
 
-/// What a watched range holds (`GpuBus::watch_as`); textures have their own watch
+/// The GPU resource consuming a watched range (`GpuBus::watch_versioned`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Watched {
     Vertices,
     Indices,
+    Textures,
 }
 
 /// Identity of one allocation imported by both Fastmem and the renderer.
@@ -70,6 +71,12 @@ pub enum DmaSource {
 }
 
 pub trait GpuBus {
+    /// After protecting a resolve, can the GPU write it directly to RAM?
+    /// A bus with pending CPU stores may require a staged copy instead.
+    fn can_store_resolve(&self, _physical: u32, _length: u32) -> bool {
+        true
+    }
+
     /// Borrow only from the same imported allocation. Recording buses need a snapshot.
     fn try_dma_read(
         &self,
@@ -86,6 +93,12 @@ pub trait GpuBus {
     /// the command processor moves on to the next packet.
     fn write_fence(&mut self, physical: u32, value: u32) {
         self.write_physical(physical, value);
+    }
+    /// Called after the interrupt reached its completion point and CP_INT_STATUS was set.
+    /// Return true if the CPU received the mask through the bus. Otherwise the command
+    /// processor keeps it for the caller of `take_interrupts`.
+    fn publish_interrupt(&mut self, _mask: u32, _frames: u64) -> bool {
+        false
     }
     fn registers(&mut self) -> &mut Registers;
 
@@ -133,17 +146,21 @@ pub trait GpuBus {
         self.physical_bytes(physical, length)
     }
 
-    /// Asks (`on`) that a CPU write to the page holding `physical` wake the thread running the
-    /// command processor (a wait packet waits on it), or stops asking.
-    fn wake_on_write(&mut self, _physical: u32, _on: bool) {}
-
     /// Starts reporting CPU writes to `[physical, physical + length)` (`take_dirty`).
     fn watch(&mut self, _physical: u32, _length: u32) {}
 
-    /// `watch`, naming what the range holds: counted apart in the report of what watching
-    /// costs
-    fn watch_as(&mut self, _holds: Watched, physical: u32, length: u32) {
-        self.watch(physical, length);
+    /// Sample the version, arm the watch, then let the caller copy. A
+    /// store can consume a watch immediately. Reading the version after
+    /// arming could include that store and miss every subsequent one.
+    /// Compare a returned version with `range_version`. Only a bus that
+    /// returns None needs to keep separate state for `take_dirty`.
+    fn watch_versioned(&mut self, holds: Watched, physical: u32, length: u32) -> Option<u32> {
+        let version = self.range_version(physical, length);
+        match holds {
+            Watched::Textures => self.watch_for_textures(physical, length),
+            Watched::Vertices | Watched::Indices => self.watch(physical, length),
+        }
+        version
     }
 
     /// `watch` for a texture's memory: writes there also change `texture_epoch`
@@ -154,11 +171,26 @@ pub trait GpuBus {
     /// Marks guest pages `[physical, physical + length)` as holding GPU-resident resolve data
     /// (`PROT_NONE` in fastmem / `PAGE_GPU_READ`): any guest CPU access traps and triggers
     /// on-demand readback before proceeding.
-    fn protect_gpu_read(&mut self, _physical: u32, _length: u32) {}
+    /// Return half-open physical byte ranges whose previous traps the CPU
+    /// discarded. Drop pending copies for those pages before publishing new ones.
+    fn protect_gpu_read(&mut self, _physical: u32, _length: u32) -> Vec<(u32, u32)> {
+        Vec::new()
+    }
 
     /// Clears GPU-read protection on `[physical, physical + length)` once the GPU materialized
     /// those bytes into guest RAM (or dropped the resolve).
     fn unprotect_gpu_read(&mut self, _physical: u32, _length: u32) {}
+
+    /// Claim every page of a resolve store until unprotect_gpu_read. A CPU
+    /// freeing RAM can cancel an unclaimed resolve. A threaded bus must make
+    /// this check and the claim atomic with respect to that cancellation.
+    fn claim_gpu_writeback(&self, physical: u32, length: u32) -> bool {
+        const PAGE: u32 = 4096;
+        let Some(last) = length.checked_sub(1).and_then(|n| physical.checked_add(n)) else {
+            return false;
+        };
+        (physical / PAGE..=last / PAGE).all(|page| self.has_gpu_read(page * PAGE, PAGE))
+    }
 
     /// Publish bytes written directly into protected RAM before releasing the pages.
     fn gpu_store_done(&mut self, _physical: u32, _length: u32, _textures: bool) {}
@@ -191,7 +223,8 @@ pub trait GpuBus {
         None
     }
 
-    /// A version only if every byte is already tracked. Querying never arms a write watch.
+    /// A version only if every byte is already tracked and readable in RAM.
+    /// Querying never arms a write watch or requests a GPU readback.
     fn tracked_range_version(&self, _physical: u32, _length: u32) -> Option<u32> {
         None
     }

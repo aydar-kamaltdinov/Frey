@@ -13,6 +13,24 @@ use ash::vk;
 const HISTORY: usize = 512;
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
+fn enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("FREY_LOG_PRESENT_IDS").as_deref() == Ok("1"))
+}
+
+/// Attach once per executable. Swap markers also cover frames with no presented image.
+/// Their frame numbers survive swapchain replacement, but restart with the processor.
+pub fn pm4_observer() -> Option<Box<dyn FnMut(u64) + Send>> {
+    if !enabled() {
+        return None;
+    }
+    eprintln!("present trace event=executable");
+    Some(Box::new(|frame| {
+        let marker_ns = monotonic_ns();
+        eprintln!("present trace event=pm4 frame={frame} marker_ns={marker_ns}");
+    }))
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Request {
     id: u32,
@@ -30,8 +48,7 @@ pub(super) struct Trace {
 
 impl Trace {
     pub(super) fn start(timing_supported: bool) -> Option<Self> {
-        static ENABLED: OnceLock<bool> = OnceLock::new();
-        if !*ENABLED.get_or_init(|| std::env::var("FREY_LOG_PRESENT_IDS").as_deref() == Ok("1")) {
+        if !enabled() {
             return None;
         }
         if !timing_supported {

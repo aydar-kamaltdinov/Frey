@@ -12,9 +12,9 @@
 //!
 //! Handing over: operations collect in a batch on the GPU thread and go through a channel
 //! (`std::sync::mpsc`: a lock-free queue; a receiver with nothing to do sleeps until a batch
-//! arrives, no polling). A batch is a rendering pass (the renderer hands over at each pass's
-//! end) or what led to a submission: boundaries of the work itself, the same for any title.
-//! Every hand-over wakes this thread (a system call on both sides); handing over by time
+//! arrives, no polling). Batches end at pass boundaries and submissions. A pass closed
+//! for a resolve can stay with the following transfers while the batch has room.
+//! Each hand-over can wake this thread. Handing over by time
 //! made a batch of every few draws and cost the GPU thread more than it saved. Emptied
 //! batches come back through a second channel for reuse (no allocation per batch).
 //!
@@ -38,10 +38,10 @@ use ash::vk;
 
 use crate::context::{image_barrier, layers};
 use crate::device::Device;
-use crate::present::{Pending, Presenter};
+use crate::present::{Pending, Presenter, WindowRef};
 use crate::texture_descriptors::DrawTextures;
 
-/// Room a new batch vector starts with (it grows as needed; vectors are reused)
+/// Initial allocation in operations. An individual pass can grow beyond it.
 const BATCH_CAPACITY: usize = 256;
 
 /// Upper bounds of the present-gap buckets (milliseconds); the last bucket is beyond them
@@ -170,10 +170,10 @@ enum Op {
         number: u64,
     },
     Present(PresentOp),
-    /// The host's window changed (`present::window`)
+    /// The host's window changed (`present::changed_window`)
     Window {
         changes: u64,
-        window: Option<usize>,
+        window: Option<WindowRef>,
     },
     /// Host work in order with the commands (RenderDoc's capture brackets)
     Host(Box<dyn FnOnce() + Send>),
@@ -185,9 +185,15 @@ enum Op {
 struct Submitted {
     /// Submissions with lower numbers are on the queue.
     next: u64,
-    /// Successful timed submissions that included an early command buffer. Retirements
-    /// remove them in submission order, bounding the queue to in-flight slots.
-    early_timestamps: VecDeque<u64>,
+    /// The recorder has stopped submitting. A device error alone cannot release
+    /// a DMA guard while the recording thread is still inside a submit call.
+    stopped: bool,
+}
+
+#[derive(Default)]
+struct Failure {
+    reason: Option<String>,
+    handler: Option<frey_gpu::renderer::FailureHandler>,
 }
 
 /// What both threads see
@@ -205,8 +211,8 @@ struct Shared {
     /// Fence waits that had to wait for their submission first: count, nanoseconds
     submission_waits: AtomicU64,
     submission_wait_nanos: AtomicU64,
-    error: Mutex<Option<String>>,
-    /// Lock-free mirror of `error.is_some()` for `wait_submitted` (avoids nested lock)
+    error: Mutex<Failure>,
+    /// Lock-free mirror of `error.reason.is_some()` for status checks.
     has_error: AtomicBool,
     /// A swapchain exists to present into
     presenting: AtomicBool,
@@ -239,9 +245,7 @@ impl Shared {
         let submitted = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
         let submitted = self
             .submitted_changed
-            .wait_while(submitted, |s| {
-                s.next <= number && !self.has_error.load(Ordering::Acquire)
-            })
+            .wait_while(submitted, |s| s.next <= number && !s.stopped)
             .unwrap_or_else(|p| p.into_inner());
         submitted.next > number
     }
@@ -256,7 +260,7 @@ impl Shared {
             return; // The recorder stopped before submitting this read.
         }
         let error = loop {
-            match wait() {
+            match self.fence_result(number, wait()) {
                 Ok(()) => return,
                 Err(vk::Result::TIMEOUT) => continue,
                 Err(error) => break error,
@@ -266,7 +270,7 @@ impl Shared {
         // error must leave their guards intact while the recorder keeps running.
         self.note(format!("DMA fence {number}: {error}"));
         if error != vk::Result::ERROR_DEVICE_LOST {
-            let result = idle();
+            let result = self.fence_result(number, idle());
             assert!(
                 matches!(result, Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST)),
                 "cannot establish completion of DMA read {number}: {result:?}"
@@ -274,41 +278,66 @@ impl Shared {
         }
     }
 
-    fn note_submitted(&self, number: u64, early_timestamp: bool) {
-        let mut submitted = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
-        submitted.next = number + 1;
-        if early_timestamp {
-            submitted.early_timestamps.push_back(number);
-        }
-        drop(submitted);
+    fn note_submitted(&self, number: u64) {
+        self.submitted
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .next = number + 1;
         self.submitted_now.store(number + 1, Ordering::Release);
         self.submitted_changed.notify_all();
     }
 
-    fn take_early_timestamp(&self, number: u64) -> bool {
-        let mut submitted = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
-        debug_assert!(submitted.next > number);
-        debug_assert!(submitted
-            .early_timestamps
-            .front()
-            .is_none_or(|&first| first >= number));
-        if submitted.early_timestamps.front() == Some(&number) {
-            submitted.early_timestamps.pop_front();
-            true
-        } else {
-            false
+    fn fence_result<T>(&self, number: u64, result: Result<T, vk::Result>) -> Result<T, vk::Result> {
+        if let Err(vk::Result::ERROR_DEVICE_LOST) = &result {
+            self.report_error(
+                format!("submission {number}: Vulkan device lost at fence"),
+                false,
+            );
         }
+        result
+    }
+
+    // Only the recording thread (or the sender after disconnection) can
+    // confirm that pending DMA reads will never be submitted.
+    fn stop_submissions(&self) {
+        self.submitted
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .stopped = true;
+        self.submitted_changed.notify_all();
     }
 
     fn fail(&self, what: String) {
-        // Publish under the same mutex used to enter the condition variable wait.
-        let _submitted = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
-        self.error
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get_or_insert(what);
-        self.has_error.store(true, Ordering::Release);
-        self.submitted_changed.notify_all();
+        self.report_error(what, true);
+    }
+
+    fn report_error(&self, what: String, stopped: bool) {
+        let mut error = self.error.lock().unwrap_or_else(|p| p.into_inner());
+        let handler = if error.reason.is_none() {
+            error.reason = Some(what.clone());
+            self.has_error.store(true, Ordering::Release);
+            error.handler.take()
+        } else {
+            None
+        };
+        drop(error);
+        if stopped {
+            self.stop_submissions();
+        }
+        if let Some(handler) = handler {
+            handler(what);
+        }
+    }
+
+    // Registration can race the first submission. Never call out under a recorder lock.
+    fn on_failure(&self, handler: frey_gpu::renderer::FailureHandler) {
+        let mut error = self.error.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(reason) = error.reason.clone() {
+            drop(error);
+            handler(reason);
+        } else {
+            error.handler = Some(handler);
+        }
     }
 
     fn note(&self, line: String) {
@@ -322,6 +351,8 @@ impl Shared {
 /// The GPU thread's end: makes operations and hands them over
 pub(crate) struct Recorder {
     batch: Vec<Op>,
+    /// Survives batch handoffs until the next command buffer begins.
+    has_early_commands: bool,
     sender: Option<Sender<Vec<Op>>>,
     returned: Receiver<Vec<Op>>,
     shared: Arc<Shared>,
@@ -330,7 +361,7 @@ pub(crate) struct Recorder {
 
 impl Recorder {
     pub(crate) fn new(device: Arc<Device>) -> Self {
-        crate::stall::start_watchdog();
+        let watchdog = crate::stall::start_watchdog();
         let (sender, receiver) = channel::<Vec<Op>>();
         let (give_back, returned) = channel::<Vec<Op>>();
         let shared = Arc::new(Shared::default());
@@ -338,10 +369,15 @@ impl Recorder {
         let thread = std::thread::Builder::new()
             .name("frey-record".into())
             .spawn(move || {
+                let _watchdog = watchdog;
                 raise_priority();
                 let mut side = Side::new(device, side_shared.clone());
                 let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     for mut batch in receiver {
+                        if !side.failed && side_shared.has_error.load(Ordering::Acquire) {
+                            side.failed = true;
+                            side_shared.stop_submissions();
+                        }
                         let began = Instant::now();
                         for op in batch.drain(..) {
                             side.run(op);
@@ -362,6 +398,7 @@ impl Recorder {
             .expect("recorder thread");
         Self {
             batch: Vec::with_capacity(BATCH_CAPACITY),
+            has_early_commands: false,
             sender: Some(sender),
             returned,
             shared,
@@ -371,6 +408,16 @@ impl Recorder {
 
     fn push(&mut self, op: Op) {
         self.batch.push(op);
+    }
+
+    /// A resolve continues recording transfers from the pass we just closed.
+    /// Only combine small passes. Use the original allocation as the boundary
+    /// so reusing a vector that grew for a large pass cannot keep extending a
+    /// chain of resolves. Submit, sync and shutdown always drain pending work.
+    pub(crate) fn end_resolve_pass(&mut self) {
+        if self.batch.len() >= BATCH_CAPACITY {
+            self.hand_over();
+        }
     }
 
     /// Hands the batch made so far to the recording thread
@@ -396,6 +443,7 @@ impl Recorder {
         early: vk::CommandBuffer,
         timing: crate::gpu_timing::Submission,
     ) {
+        self.has_early_commands = false;
         self.push(Op::Begin(command, early, timing));
     }
 
@@ -406,7 +454,12 @@ impl Recorder {
         &mut self,
         commands: impl FnOnce(&ash::Device, vk::CommandBuffer) + Send + 'static,
     ) {
+        self.has_early_commands = true;
         self.push(Op::Early(Box::new(commands)));
+    }
+
+    pub(crate) fn has_early_commands(&self) -> bool {
+        self.has_early_commands
     }
 
     /// Commands for the command buffer being recorded; they own what they use
@@ -470,7 +523,7 @@ impl Recorder {
         self.push(Op::Present(present));
     }
 
-    pub(crate) fn window(&mut self, changes: u64, window: Option<usize>) {
+    pub(crate) fn window(&mut self, changes: u64, window: Option<WindowRef>) {
         self.push(Op::Window { changes, window });
     }
 
@@ -478,12 +531,9 @@ impl Recorder {
         self.push(Op::Host(Box::new(work)));
     }
 
-    /// Retires `number` after its fence. For a timed submission, returns whether an
-    /// early start timestamp was recorded.
-    pub(crate) fn retired(&self, number: u64, timed: bool) -> bool {
-        let began_early = timed && self.shared.take_early_timestamp(number);
+    /// Retires `number` after its fence.
+    pub(crate) fn retired(&self, number: u64) {
         self.shared.retired.store(number + 1, Ordering::Release);
-        began_early
     }
 
     /// Only a conflicting writer pays for a wait. The slot drops its read guards
@@ -507,6 +557,15 @@ impl Recorder {
                 },
             );
         })
+    }
+
+    /// Report a lost device even when the caller polls without blocking.
+    pub(crate) fn fence_result<T>(
+        &self,
+        number: u64,
+        result: Result<T, vk::Result>,
+    ) -> Result<T, vk::Result> {
+        self.shared.fence_result(number, result)
     }
 
     /// Whether submission `number` is on the queue: its fence may be queried from now on
@@ -554,11 +613,21 @@ impl Recorder {
         result.map_err(|_| "recorder stopped before reaching the synchronization point".into())
     }
 
+    pub(crate) fn on_failure(&self, handler: frey_gpu::renderer::FailureHandler) {
+        self.shared.on_failure(handler);
+    }
+
+    /// A required readback failed on the GPU thread. Wake the guest with the first
+    /// failure, keeping DMA sources pinned until the recorder actually stops or submits.
+    pub(crate) fn fail_readback(&self, reason: String) {
+        self.shared.report_error(reason, false);
+    }
+
     pub(crate) fn failed(&self) -> bool {
         self.shared.has_error.load(Ordering::Acquire)
     }
 
-    /// The first failure of the recording thread, if any.
+    /// The first terminal renderer failure, if any.
     pub(crate) fn error(&self) -> Option<String> {
         if !self.failed() {
             return None;
@@ -567,6 +636,7 @@ impl Recorder {
             .error
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .reason
             .clone()
     }
 
@@ -912,7 +982,8 @@ impl Side {
                 skipped += 1;
             }
             if self.bound.textures.as_ref() != Some(&op.textures) {
-                op.textures.bind(&self.device, command, op.layout, op.textures_index);
+                op.textures
+                    .bind(&self.device, command, op.layout, op.textures_index);
                 self.bound.textures = Some(op.textures);
             } else {
                 skipped += 1;
@@ -1095,8 +1166,7 @@ impl Side {
             crate::stall::log(&format!("submission {number} failed: {error}"));
             return;
         }
-        self.shared
-            .note_submitted(number, early_open && self.timing.has_queries());
+        self.shared.note_submitted(number);
         if let (Some(pending), Some(presenter)) = (self.pending.take(), self.presenter.as_mut()) {
             if presenter.present(&self.device, &pending.image, pending.frame, number) {
                 self.shared.presented.fetch_add(1, Ordering::Relaxed);
@@ -1162,16 +1232,14 @@ impl Side {
             return;
         };
         if presenter.stale {
-            if presenter.remake(&self.device, op.fallback) {
-                self.shared.remakes.fetch_add(1, Ordering::Relaxed);
+            if !presenter.remake(&self.device, op.fallback) {
+                return;
             }
+            self.shared.remakes.fetch_add(1, Ordering::Relaxed);
             eprintln!(
                 "swapchain made again: {}x{} (frame {}x{})",
                 presenter.extent.width, presenter.extent.height, op.width, op.height
             );
-            if presenter.stale {
-                return;
-            }
         }
         let pending = match presenter.acquire(&self.device) {
             Ok(pending) => pending,
@@ -1184,7 +1252,7 @@ impl Side {
                 return;
             }
         };
-        let (target, extent) = (presenter.images[pending.index as usize], presenter.extent);
+        let (target, extent) = (pending.target, presenter.extent);
         let (device, command) = (&self.device.device, self.command);
         // The swapchain image is ours after the acquire semaphore, which the submission waits
         // for at the transfer stage (`submit_inner`): the transition must come after that wait,
@@ -1245,9 +1313,11 @@ impl Side {
         });
     }
 
-    fn set_window(&mut self, changes: u64, window: Option<usize>) {
+    fn set_window(&mut self, changes: u64, window: Option<WindowRef>) {
         self.drop_presenter();
-        self.presenter = window.and_then(|window| Presenter::new(&self.device, window));
+        self.presenter = window
+            .as_deref()
+            .and_then(|window| Presenter::new(&self.device, window));
         crate::present::set_active(changes, self.presenter.is_some());
         self.shared
             .presenting
@@ -1255,7 +1325,7 @@ impl Side {
         if let Some(presenter) = &self.presenter {
             let line = format!(
                 "presenting through a swapchain of {} images, {}x{}, {}",
-                presenter.images.len(),
+                presenter.image_count(),
                 presenter.extent.width,
                 presenter.extent.height,
                 crate::present::present_mode_name(presenter.mode)
@@ -1268,21 +1338,22 @@ impl Side {
 
     /// Destroys the presenter (the queue idle first) and the acquire semaphores in use
     fn drop_presenter(&mut self) {
-        if let Some(mut presenter) = self.presenter.take() {
+        if let Some(presenter) = self.presenter.take() {
             presenter.destroy(&self.device);
         }
-        // SAFETY: the queue is idle (destroy waited; without a presenter none were acquired
-        // since the last one went)
+        // SAFETY: releasing the corresponding swapchain waited for every
+        // submission using these semaphores. A failed submit leaves its
+        // acquire semaphore in pending instead of moving it into acquired.
         unsafe {
-            let _ = self
-                .device
-                .device
-                .queue_wait_idle(self.device.queue.lock().handle);
             for (_, semaphore) in self.acquired.drain(..) {
                 self.device.device.destroy_semaphore(semaphore, None);
             }
+            if let Some(pending) = self.pending.take() {
+                self.device
+                    .device
+                    .destroy_semaphore(pending.image.acquired, None);
+            }
         }
-        self.pending = None;
     }
 
     fn destroy(&mut self) {
@@ -1293,6 +1364,83 @@ impl Side {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_batches_keep_order_and_drain_at_capacity_submit_and_stop() {
+        let (sender, batches) = channel();
+        let mut recorder = Recorder {
+            batch: Vec::with_capacity(BATCH_CAPACITY * 2),
+            has_early_commands: false,
+            sender: Some(sender),
+            returned: channel().1,
+            shared: Arc::default(),
+            thread: None,
+        };
+        for _ in 1..BATCH_CAPACITY {
+            recorder.host(|| {});
+            recorder.end_resolve_pass();
+        }
+        assert!(batches.try_recv().is_err());
+        recorder.host(|| {});
+        recorder.end_resolve_pass();
+        assert_eq!(batches.try_recv().unwrap().len(), BATCH_CAPACITY);
+
+        recorder.host(|| {});
+        recorder.end_resolve_pass();
+        recorder.submit(vk::Fence::null(), 0);
+        assert!(matches!(
+            batches.try_recv().unwrap().as_slice(),
+            [Op::Host(_), Op::Submit { number: 0, .. }]
+        ));
+        recorder.host(|| {});
+        recorder.end_resolve_pass();
+        recorder.stop();
+        assert!(matches!(
+            batches.try_recv().unwrap().as_slice(),
+            [Op::Host(_)]
+        ));
+    }
+
+    #[test]
+    fn terminal_failure_reaches_early_and_late_listeners_once() {
+        for late in [false, true] {
+            let shared = Shared::default();
+            let (tx, rx) = channel();
+            if late {
+                shared.fail("first".into());
+            }
+            shared.on_failure(Box::new(move |reason| tx.send(reason).unwrap()));
+            shared.fail("first".into());
+            shared.fail("second".into());
+            assert_eq!(rx.try_recv().unwrap(), "first");
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn a_queued_window_outlives_the_host_until_the_operation_is_consumed() {
+        struct TestWindow;
+        // SAFETY: this ownership test never returns a fake pointer to the driver.
+        unsafe impl crate::present::NativeWindow for TestWindow {
+            fn raw(&self) -> *mut std::ffi::c_void {
+                unreachable!()
+            }
+        }
+        let host: WindowRef = Arc::new(TestWindow);
+        let weak = Arc::downgrade(&host);
+        let queued = Op::Window {
+            changes: 1,
+            window: Some(host.clone()),
+        };
+        drop(host);
+        std::thread::spawn(move || {
+            assert!(weak.upgrade().is_some());
+            drop(queued);
+            assert!(weak.upgrade().is_none());
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn a_pipeline_without_colour_makes_the_next_draw_set_blend_again() {
@@ -1317,9 +1465,49 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_fence_reports_failure_before_the_recorder_stops() {
+        let shared = Shared::default();
+        let (tx, rx) = channel();
+        shared.on_failure(Box::new(move |reason| tx.send(reason).unwrap()));
+        shared.note_submitted(0);
+
+        assert!(!shared.fence_result(0, Ok(false)).unwrap());
+        assert!(rx.try_recv().is_err());
+        assert!(shared
+            .fence_result::<bool>(0, Err(vk::Result::ERROR_DEVICE_LOST))
+            .is_err());
+        assert!(rx.try_recv().unwrap().contains("device lost"));
+        assert!(!shared.submitted.lock().unwrap().stopped);
+
+        // A submit racing device loss must still be accounted for. A DMA
+        // writer cannot skip the wait until the recorder confirms cancellation.
+        shared.note_submitted(1);
+        shared.stop_submissions();
+        assert!(shared.wait_queued(1));
+        assert!(!shared.wait_queued(2));
+    }
+
+    #[test]
+    fn a_dma_fence_can_be_the_first_observer_of_device_loss() {
+        let shared = Shared::default();
+        let (tx, rx) = channel();
+        shared.on_failure(Box::new(move |reason| tx.send(reason).unwrap()));
+        shared.note_submitted(0);
+        shared.wait_dma(
+            0,
+            || Err(vk::Result::ERROR_DEVICE_LOST),
+            || panic!("already lost"),
+        );
+        shared.fail("later failure".into());
+        assert!(rx.try_recv().unwrap().contains("device lost"));
+        assert!(rx.try_recv().is_err());
+        assert!(!shared.wait_queued(1));
+    }
+
+    #[test]
     fn dma_wait_failure_does_not_cancel_later_submissions() {
         let shared = Shared::default();
-        shared.note_submitted(0, false);
+        shared.note_submitted(0);
         let mut drained = false;
         shared.wait_dma(
             0,
@@ -1332,7 +1520,7 @@ mod tests {
         assert!(drained);
         assert!(!shared.has_error.load(Ordering::Acquire));
 
-        shared.note_submitted(1, false);
+        shared.note_submitted(1);
         shared.fail("recorder stopped before submission 2".into());
         assert!(shared.wait_queued(1));
         shared.wait_dma(
@@ -1343,17 +1531,13 @@ mod tests {
     }
 
     #[test]
-    fn early_gpu_timing_follows_the_submission_that_recorded_it() {
+    fn submission_progress_is_visible_without_waiting() {
         let shared = Shared::default();
-        shared.note_submitted(0, true);
-        shared.note_submitted(1, false);
-        shared.note_submitted(2, true);
-        assert_eq!(shared.submitted_now.load(Ordering::Acquire), 3);
-
-        assert!(shared.take_early_timestamp(0));
-        assert!(!shared.take_early_timestamp(1));
-        assert!(shared.take_early_timestamp(2));
-        assert!(shared.submitted.lock().unwrap().early_timestamps.is_empty());
+        for number in 0..3 {
+            shared.note_submitted(number);
+            assert_eq!(shared.submitted_now.load(Ordering::Acquire), number + 1);
+            assert!(shared.wait_queued(number));
+        }
     }
 
     #[test]

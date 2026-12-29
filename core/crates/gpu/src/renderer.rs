@@ -94,7 +94,16 @@ pub struct FrameInfo {
     pub height: u32,
 }
 
+/// One terminal error per renderer. This may run on the command recording thread.
+pub type FailureHandler = Box<dyn FnOnce(String) + Send>;
+
+/// Terminal result of `Renderer::complete_work`. The failure handler stops the session.
+pub const FAILED_TICKET: u64 = u64::MAX;
+
 pub trait Renderer: Send {
+    /// Report a terminal failure even if the guest is blocked waiting for GPU memory.
+    fn on_failure(&mut self, _handler: FailureHandler) {}
+
     /// Executes `draw`; an error names why it was dropped (reported once per reason).
     fn draw(&mut self, bus: &mut dyn GpuBus, draw: &Draw) -> Result<(), String>;
 
@@ -116,6 +125,12 @@ pub trait Renderer: Send {
     /// when the renderer does not count (the command processor approximates instead).
     fn sample_count(&mut self, _bus: &mut dyn GpuBus, _address: u32) -> bool {
         false
+    }
+
+    /// After accepting a ZPASS_DONE event, the ticket that publishes its counters.
+    /// Zero when the answer was written immediately.
+    fn sample_ticket(&self) -> u64 {
+        self.work_recorded()
     }
 
     /// Whether this renderer captures screen extents for `EVENT_WRITE_EXT`. When false, the
@@ -150,6 +165,17 @@ pub trait Renderer: Send {
         self.materialize_gpu_read(bus, physical);
     }
 
+    /// The title empties the GPU's caches of `bytes` bytes at `physical`: draws from here on
+    /// see what the CPU stored there. A console draw may miss such a store before this.
+    fn caches_invalidated(&mut self, _physical: u32, _bytes: u32) {}
+
+    /// The title empties the whole texture cache.
+    fn texture_cache_invalidated(&mut self) {}
+
+    /// An incomplete COHER write has no reliable range. Discard earlier checks
+    /// without treating this as evidence that the title flushed any texture.
+    fn forget_texture_flushes(&mut self) {}
+
     /// The command processor has nothing more to do for now: results the title may poll for
     /// (`sample_count`) are completed and written.
     fn idle(&mut self, _bus: &mut dyn GpuBus) {}
@@ -160,14 +186,27 @@ pub trait Renderer: Send {
         false
     }
 
-    /// Monotonic ticket for work that must complete before the guest observes a fence.
+    /// Ask for an unpark of the current command processor when the next
+    /// submitted result can be checked. False requests the polling fallback.
+    fn arm_result_wake(&mut self) -> bool {
+        false
+    }
+
+    /// Monotonic ticket of the latest memory export. Unlike protected resolves, its
+    /// destination is unknown until the GPU finishes, so a reader cannot trap on it.
+    fn exports_recorded(&self) -> u64 {
+        0
+    }
+
+    /// Includes other guest-visible work (e.g. sample counts) in the same ticket sequence.
     /// Private work can remain queued if all later accesses are ordered against it.
     fn work_recorded(&self) -> u64 {
-        0
+        self.exports_recorded()
     }
 
     /// The ticket up to which the GPU is done, without waiting. What that work leaves in
     /// memory for the title (exports, sample counts) is there when this returns.
+    /// `FAILED_TICKET` cancels outstanding work without signalling its fences.
     fn complete_work(&mut self, _bus: &mut dyn GpuBus) -> u64 {
         0
     }

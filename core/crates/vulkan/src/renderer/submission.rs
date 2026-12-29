@@ -12,6 +12,22 @@ use super::{display::Readback, PassEnd, VulkanRenderer, Writeback};
 use crate::context::{Buffer, Context, Image};
 use crate::submission_slot::{Slot, SAMPLE_QUERIES};
 
+/// Host delays at each boundary. Queue ownership is needed by some
+/// synchronous callers even after the last fence has signalled.
+#[derive(Default)]
+pub(super) struct WaitTimes {
+    pub(super) submit_ns: u64,
+    pub(super) fence_ns: u64,
+    pub(super) sync_ns: u64,
+    pub(super) syncs: u64,
+}
+
+impl WaitTimes {
+    pub(super) fn retire_ns(&self) -> u64 {
+        self.submit_ns + self.fence_ns
+    }
+}
+
 /// Check for recording failures between fence wait slices.
 const FENCE_WAIT_SLICE_NANOS: u64 = 500_000_000;
 
@@ -26,6 +42,9 @@ const BUFFER_POOL_BYTES: u64 = 256 << 20;
 /// A submitted command buffer and what it holds until its fence signals
 pub(super) struct Flight {
     fence: vk::Fence,
+    /// A successful submit includes the early buffer iff early commands were
+    /// queued, including any recorded by commit_dma_uploads just before submit.
+    pub(super) has_early_commands: bool,
     pub(super) slot: Slot,
     garbage: Garbage,
     pub(super) writebacks: Vec<Writeback>,
@@ -185,9 +204,11 @@ impl VulkanRenderer {
         let number = self.submissions;
         // No more fallible preparation or guest memory accesses before submit.
         self.last_guest_write = self.work_recorded();
+        self.last_export = self.exports_recorded();
         self.commit_dma_uploads(number, fence);
         self.in_flight.push_back(Flight {
             fence,
+            has_early_commands: self.rec.has_early_commands(),
             slot: std::mem::replace(&mut self.slot, next),
             garbage: std::mem::take(&mut self.garbage),
             writebacks: std::mem::take(&mut self.writebacks_recorded),
@@ -197,6 +218,7 @@ impl VulkanRenderer {
         });
         self.submissions += 1;
         self.volatile_copies.clear();
+        self.texture_flushes.forget();
         self.sampled_views_in_submission.clear();
         self.written_views_in_submission.clear();
         self.draws_at_submit = self.draws;
@@ -243,6 +265,22 @@ impl VulkanRenderer {
         self.garbage.images.push(image);
     }
 
+    /// Only the oldest submission can retire next. The recorder's wait
+    /// checks queue submission before touching the Vulkan fence. Retirement
+    /// cancels or joins the wait before this handle can be reused.
+    pub(super) fn watch_front_submission(&mut self) -> bool {
+        let Some(front) = self.in_flight.front() else {
+            return false;
+        };
+        if self.rec.failed() {
+            return false;
+        }
+        self.result_wake.arm(|| {
+            self.rec
+                .dma_wait(self.context.device.clone(), front.number, front.fence)
+        })
+    }
+
     /// Waits for a submission and releases what it held: its resources become spare, its
     /// write-backs ready, its front buffer copy the shown frame.
     pub(super) fn retire_oldest(&mut self) -> Result<(), String> {
@@ -257,7 +295,9 @@ impl VulkanRenderer {
         crate::stall::gpu_waits(crate::stall::Wait::Fence, flight.number);
         loop {
             // SAFETY: our fence; it signals after the recording thread submitted it
-            match unsafe { device.wait_for_fences(&[flight.fence], true, FENCE_WAIT_SLICE_NANOS) } {
+            let result =
+                unsafe { device.wait_for_fences(&[flight.fence], true, FENCE_WAIT_SLICE_NANOS) };
+            match self.rec.fence_result(flight.number, result) {
                 Ok(()) => break,
                 Err(vk::Result::TIMEOUT) => {
                     if let Some(error) = self.rec.error() {
@@ -273,11 +313,14 @@ impl VulkanRenderer {
         }
         crate::stall::gpu_done();
         let fence_wait_ns = fence_wait.elapsed().as_nanos() as u64;
-        let waited = retire_wait.elapsed().as_micros() as u64;
+        let submit_ns = fence_wait.duration_since(retire_wait).as_nanos() as u64;
+        let waited = submit_ns + fence_wait_ns;
         self.fence_wait_nanos += fence_wait_ns;
-        *self.wait_by_reason.entry(self.wait_reason).or_default() += waited;
-        self.retire_wait_micros.0 += waited;
-        self.retire_wait_micros.1 = self.retire_wait_micros.1.max(waited);
+        let times = self.wait_by_reason.entry(self.wait_reason).or_default();
+        times.submit_ns += submit_ns;
+        times.fence_ns += fence_wait_ns;
+        self.retire_wait_nanos.0 += waited;
+        self.retire_wait_nanos.1 = self.retire_wait_nanos.1.max(waited);
         crate::recorder::journal_if_long(fence_wait_ns, || {
             format!(
                 "GPU thread waited for the fence of submission {}",
@@ -302,14 +345,12 @@ impl VulkanRenderer {
         let mut flight = self.in_flight.pop_front().expect("completed submission");
         self.retired += 1;
         // Its acquire semaphore (if it presented) is free again on the recording thread.
-        let began_early = self
-            .rec
-            .retired(flight.number, flight.slot.gpu_timing.has_queries());
+        self.rec.retired(flight.number);
         // SAFETY: the slot's existing fence completed above; no extra wait is introduced.
         unsafe {
             flight.slot.gpu_timing.collect(
                 &self.context.device,
-                began_early,
+                flight.has_early_commands,
                 &mut self.gpu_timing,
                 flight.number,
             )
@@ -319,6 +360,7 @@ impl VulkanRenderer {
             .pass_marks
             .collect(&self.context.device, &mut self.pass_totals);
         flight.slot.dma_reads.clear();
+        self.result_wake.release();
         self.spare_fences.push(flight.fence);
         // Each offset belongs to this slot. Copy the completed bytes before its upload
         // buffer returns to the reusable pool.
@@ -327,14 +369,11 @@ impl VulkanRenderer {
             .partition_point(|record| record.submission <= flight.number);
         for record in self.exports_pending.drain(..count) {
             debug_assert_eq!(record.submission, flight.number);
-            // SAFETY: the slot's fence has signaled, and this region is still reserved.
-            let data = unsafe {
-                flight
-                    .slot
-                    .upload
-                    .read_completed(record.offset, record.bytes)
-            };
-            self.exports_ready.push(data.to_vec());
+            self.exports_ready
+                .push(record.copy_completed(|offset, bytes| {
+                    // SAFETY: the slot's fence has signaled, and this region is still reserved.
+                    unsafe { flight.slot.upload.read_completed(offset, bytes) }
+                }));
         }
         if !flight.garbage.images.is_empty() {
             // Sets holding these views are dead. The slot being recorded made none with them
@@ -416,33 +455,40 @@ impl VulkanRenderer {
         Ok(())
     }
 
+    fn signaled(&self, flight: &Flight) -> Result<bool, String> {
+        // A fence cannot be queried while the recorder is submitting it.
+        if !self.rec.is_submitted(flight.number) {
+            return Ok(false);
+        }
+        // SAFETY: the flight owns this submitted fence until retirement.
+        let status = unsafe { self.context.vk().get_fence_status(flight.fence) };
+        self.rec
+            .fence_result(flight.number, status)
+            .map_err(|error| error.to_string())
+    }
+
     /// Whether the GPU finished every submission sent (the newest one's fence signaled)
     pub(super) fn gpu_idle(&self) -> bool {
-        self.in_flight.back().is_none_or(|flight| {
-            // Not submitted yet: not idle, and its fence not to be queried while the recording
-            // thread submits it
-            self.rec.is_submitted(flight.number)
-                // SAFETY: a fence of ours, submitted; a status query has no other effect
-                && unsafe { self.context.vk().get_fence_status(flight.fence) }.unwrap_or(false)
-        })
+        self.in_flight
+            .back()
+            .is_none_or(|flight| self.signaled(flight).unwrap_or(false))
     }
 
     /// Retires the submissions that finished already, oldest first, without waiting.
     pub(super) fn poll(&mut self) {
+        // Opportunistic polling can retry a failed retirement. A guest waiting for
+        // a specific ticket needs the error instead of polling that ticket forever.
+        let _ = self.poll_ready();
+    }
+
+    pub(super) fn poll_ready(&mut self) -> Result<(), String> {
         while let Some(front) = self.in_flight.front() {
-            // Not before its submission: the recording thread may be submitting it
-            if !self.rec.is_submitted(front.number) {
+            if !self.signaled(front)? {
                 break;
             }
-            // SAFETY: querying our fence, submitted
-            let done = unsafe { self.context.vk().get_fence_status(front.fence) }.unwrap_or(false);
-            if !done {
-                break;
-            }
-            if self.retire_oldest().is_err() {
-                break;
-            }
+            self.retire_oldest()?;
         }
+        Ok(())
     }
 
     /// How many submissions, from the first, the GPU is done with
@@ -483,7 +529,12 @@ impl VulkanRenderer {
             }
             // The recording thread idle too (its presents done): reads that follow may use
             // the queue themselves (debugging dumps)
-            self.rec.sync()
+            let start = std::time::Instant::now();
+            let result = self.rec.sync();
+            let times = self.wait_by_reason.entry(reason).or_default();
+            times.sync_ns += start.elapsed().as_nanos() as u64;
+            times.syncs += 1;
+            result
         })();
         self.wait_reason = before;
         result
@@ -491,6 +542,7 @@ impl VulkanRenderer {
 
     /// Releases recording, in-flight and spare submission resources after workers stopped.
     pub(super) fn destroy_submissions(&mut self) {
+        self.result_wake.release();
         for flight in self.in_flight.drain(..) {
             flight.slot.destroy(&self.context);
             flight.garbage.destroy(&self.context);
@@ -545,23 +597,29 @@ mod tests {
         let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
         let offset = renderer.reserve(bytes.len() as u64).unwrap();
         renderer.slot.upload.write(offset, &bytes);
-        let pending = super::super::memexport::Pending {
-            offset,
-            bytes: bytes.len(),
-            submission: renderer.submissions,
-        };
+        let pending =
+            super::super::memexport::Pending::unknown(renderer.submissions, offset, bytes.len());
         renderer.exports_pending.push(pending);
 
         let ticket = renderer.work_recorded();
         assert_eq!(ticket, renderer.submissions + 1);
+        assert_eq!(renderer.exports_recorded(), ticket);
         assert!(renderer.complete_work(&mut bus) < ticket);
         assert!(bus.writes.is_empty());
         renderer.submit_work(ticket, false);
         assert_eq!(renderer.submissions, ticket, "an idle GPU gets the work");
         assert_eq!(renderer.work_recorded(), ticket);
+        assert_eq!(renderer.exports_recorded(), ticket);
         renderer.finish_work(ticket);
+        assert_eq!(renderer.exports_recorded(), ticket);
         assert!(renderer.complete_work(&mut bus) >= ticket);
         assert_eq!(bus.writes.len(), 1);
+
+        renderer.sample_count(&mut bus, 0x2000);
+        assert!(renderer.work_recorded() > ticket);
+        assert_eq!(renderer.exports_recorded(), ticket);
+        renderer.flush().unwrap();
+        assert_eq!(renderer.exports_recorded(), ticket);
     }
 
     #[test]
@@ -591,11 +649,11 @@ mod tests {
             renderer.slot.upload.write(offset, &bytes);
             renderer
                 .exports_pending
-                .push(super::super::memexport::Pending {
+                .push(super::super::memexport::Pending::unknown(
+                    renderer.submissions,
                     offset,
-                    bytes: bytes.len(),
-                    submission: renderer.submissions,
-                });
+                    bytes.len(),
+                ));
         };
         record(&mut renderer, 0x1000, 1);
         renderer.settle_exports(&mut bus).unwrap();
@@ -603,6 +661,7 @@ mod tests {
 
         // A ring-buffer switch introduces an address never used by earlier exports.
         // One producer has already been submitted, while the next is still recording.
+        let first_upload = renderer.slot.upload.handle();
         record(&mut renderer, 0x4000, 2);
         renderer.flush().unwrap();
         record(&mut renderer, 0x4010, 3);
@@ -613,6 +672,12 @@ mod tests {
             renderer.submissions, submissions,
             "the first export is already queued"
         );
+        // Reuse the first slot and overwrite the same guest address before publication.
+        renderer.retire_oldest().unwrap();
+        renderer.flush().unwrap();
+        assert_eq!(renderer.slot.upload.handle(), first_upload);
+        record(&mut renderer, 0x4000, 4);
+        assert_eq!(bus.writes.len(), 1);
         renderer.settle_exports(&mut bus).unwrap();
         assert!(renderer.exports_pending.is_empty());
         assert!(renderer.exports_ready.is_empty());
@@ -622,6 +687,7 @@ mod tests {
         ]
         .concat();
         assert_eq!(bus.writes[1], (0x4000, expected));
+        assert_eq!(bus.writes[2], (0x4000, [4u32.to_le_bytes(); 4].concat()));
     }
 
     #[test]

@@ -114,9 +114,21 @@ mod tests {
         std::fs::write(god.join("C3F9"), god_header(0x4D53_082D, "Gears", 1, 1)).unwrap();
         std::fs::write(root.join("systeminfo.txt"), b"text").unwrap();
 
+        std::fs::write(root.join("Race.ZaR"), b"truncated").unwrap();
         let result = scan(&root);
         let formats: Vec<_> = result.games.iter().map(|game| game.format).collect();
-        assert_eq!(formats, [DumpFormat::GamesOnDemand, DumpFormat::Folder]);
+        assert_eq!(
+            formats,
+            [
+                DumpFormat::GamesOnDemand,
+                DumpFormat::Folder,
+                DumpFormat::ZArchive
+            ]
+        );
+        let archive = &result.games[2];
+        assert_eq!(archive.file_name(), "Race");
+        assert_eq!(archive.format.label(), "ZAR");
+        assert!(archive.open_volume().is_err());
         assert!(result.warnings.is_empty(), "{:?}", result.warnings);
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -10,25 +10,25 @@ use super::*;
 /// x21-x23 hold page tables, and T0/T2 are needed for address translation.
 #[derive(Clone, Copy)]
 pub(super) struct RegisterLayout {
-    condition: Option<Reg>,
+    fastmem: bool,
     pub(super) counters_in_registers: bool,
     pub(super) gp_cache: &'static [Reg],
 }
 
 impl RegisterLayout {
-    /// The frame initializer and generated blocks must agree on x21/x22.
+    /// The frame initializer and generated blocks must agree on x21.
     pub(super) fn uses_counters(fastmem: bool) -> bool {
         fastmem && *COUNTER_IN_REGISTER
     }
 
     pub(super) fn new(fastmem: bool) -> Self {
         Self {
-            condition: fastmem.then_some(host::CONDITION),
+            fastmem,
             counters_in_registers: Self::uses_counters(fastmem),
-            gp_cache: if fastmem && WIDE_CACHE.with(|on| *on) {
-                &FASTMEM_CACHE_REGISTERS
-            } else {
-                &CACHE_REGISTERS
+            gp_cache: match (fastmem, WIDE_CACHE.with(|on| *on)) {
+                (false, _) => &CACHE_REGISTERS,
+                (true, true) => &FASTMEM_CACHE_REGISTERS,
+                (true, false) => &COMMON_CACHE_REGISTERS,
             },
         }
     }
@@ -38,38 +38,75 @@ impl RegisterLayout {
         match guest {
             1 => Some(host::GPR1),
             31 => Some(host::GPR31),
-            CR_GUEST => self.condition,
+            _ if self.fastmem => FASTMEM_PINNED
+                .iter()
+                .find_map(|&(host, r)| (guest == r).then_some(host)),
             _ => None,
         }
     }
 }
 
+/// One mapping for the emitter, native entry and helper boundaries.
+/// The shared stub spills x7, x8 and x17 before calling Rust and reloads them
+/// even if the helper exits the chain with a fault.
+const FASTMEM_PINNED: [(Reg, usize); 5] = [
+    (host::GPR3, 3),
+    (host::GPR9, 9),
+    (host::GPR10, 10),
+    (host::GPR11, 11),
+    (host::CONDITION, CR_GUEST),
+];
+
+pub(super) fn load_fastmem_gprs(asm: &mut Assembler) {
+    for (host, guest) in FASTMEM_PINNED {
+        asm.emit(cache_load(host, guest));
+    }
+}
+
+/// Publish the chain at either host boundary. Only fastmem frees the
+/// table registers for CR and the budget. The caller handles guest LR
+/// before the outermost call. Leave the arguments and return value alone.
+pub(super) fn save_chain(asm: &mut Assembler) {
+    use host::*;
+    asm.emit(cache_store(GPR1, 1));
+    asm.emit(cache_store(GPR31, 31));
+    let done = asm.label();
+    asm.compare_zero_to(SPARE, true, false, done);
+    for (host, guest) in FASTMEM_PINNED {
+        asm.emit(cache_store(host, guest));
+    }
+    if RegisterLayout::uses_counters(true) {
+        // Subtraction modulo 2^64 recovers the count even on overshoot.
+        asm.emit(arm64::ldr_x(CALL, CONTEXT, CONTEXT_BUDGET_END));
+        asm.emit(arm64::sub_reg(true, CALL, CALL, REMAINING));
+        asm.emit(arm64::str_x(CALL, STATE, retired()));
+    }
+    asm.bind(done);
+}
+
+/// Restore the chain even on exceptional returns. A helper can lower the
+/// budget or change guest registers. Its result spans x0 and x1 for reads.
+pub(super) fn reload_chain(asm: &mut Assembler) {
+    use host::*;
+    asm.emit(cache_load(GPR1, 1));
+    asm.emit(cache_load(GPR31, 31));
+    let done = asm.label();
+    asm.compare_zero_to(SPARE, true, false, done);
+    load_fastmem_gprs(asm);
+    if RegisterLayout::uses_counters(true) {
+        asm.emit(arm64::ldr_x(REMAINING, STATE, retired()));
+        asm.emit(arm64::ldr_x(CALL, CONTEXT, CONTEXT_LIMIT));
+        // A code change can set the limit to zero. Publish the exact
+        // retired count on exit without allowing another block.
+        asm.emit(arm64::cmp_reg(true, CALL, REMAINING));
+        asm.emit(arm64::csel(true, CALL, CALL, REMAINING, cond::HS));
+        asm.emit(arm64::str_x(CALL, CONTEXT, CONTEXT_BUDGET_END));
+        asm.emit(arm64::sub_reg(true, REMAINING, CALL, REMAINING));
+    }
+    asm.bind(done);
+}
+
 impl Emitter<'_> {
-    /// Handlers can inspect CR and add to the retired count. The two pinned
-    /// GPRs already write through to ThreadState at every commit.
-    pub(super) fn save_for_helper(&mut self) {
-        if let Some(cr) = self.layout.condition {
-            self.emit(cache_store(cr, CR_GUEST));
-        }
-        if self.layout.counters_in_registers {
-            self.emit(arm64::str_x(host::RETIRED, host::STATE, retired()));
-        }
-    }
-
-    /// Restore the chain's registers even on an exceptional return. A handler
-    /// can change guest state and lower the instruction limit.
-    pub(super) fn reload_after_helper(&mut self) {
-        self.emit(cache_load(host::GPR1, 1));
-        self.emit(cache_load(host::GPR31, 31));
-        if let Some(cr) = self.layout.condition {
-            self.emit(cache_load(cr, CR_GUEST));
-        }
-        if self.layout.counters_in_registers {
-            self.emit(arm64::ldr_x(host::RETIRED, host::STATE, retired()));
-            self.emit(arm64::ldr_x(host::LIMIT, host::CONTEXT, CONTEXT_LIMIT));
-        }
-    }
-
     fn pool_for(&self, class: RegClass) -> &'static [Reg] {
         match class {
             RegClass::Gp => self.layout.gp_cache,
@@ -111,8 +148,6 @@ impl Emitter<'_> {
 
     pub(super) fn store_gpr(&mut self, s: Reg, register: usize) {
         if let Some(cached) = self.layout.pinned(register) {
-            // r1 and r31 stay current in the state (chained blocks and helpers rely on it)
-            self.emit(arm64::str_x(s, host::STATE, gpr(register)));
             if cached != s {
                 self.emit(arm64::mov(cached, s));
             }
@@ -176,10 +211,7 @@ impl Emitter<'_> {
             return;
         }
         let value = self.resident_integer(source);
-        let d = self
-            .layout
-            .pinned(target)
-            .unwrap_or_else(|| self.dst(target, host::A));
+        let d = self.dst(target, host::A);
         match value {
             Some(s) => self.emit(arm64::mov(d, s)),
             None => self.emit(arm64::ldr_x(d, host::STATE, gpr(source))),
@@ -218,12 +250,16 @@ impl Emitter<'_> {
         }
     }
 
-    /// Where an instruction writes guest GPR `register`: its cache register (taken now), or
-    /// `scratch` where it is not cached (r1, r31, stubs, the cache off). `commit` after.
+    /// Write directly to a pinned or cached register, otherwise use scratch.
+    /// As with a cached destination, a faulting load leaves the old value
+    /// intact. Its slow path restores the chain before installing the result.
     /// Operands are taken first (`src`), so the least recently used register this may give
     /// back is never one of them.
     pub(super) fn dst(&mut self, register: usize, scratch: Reg) -> Reg {
-        if self.layout.pinned(register).is_some() || !self.caching() {
+        if let Some(host) = self.layout.pinned(register) {
+            return host;
+        }
+        if !self.caching() {
             return scratch;
         }
         match self.cached(register, false, true) {

@@ -2,19 +2,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! Fixed-point loads and stores (PowerPC Book I v2.02, 3.3.2-3.3.7) and the reservation pair
-//! lwarx/stwcx. (Book II 3.3.2).
+//! lwarx/stwcx. (PowerPC Book II v2.02, 1.7.3.1).
 //!
 //! Effective addresses: `(RA|0) + displacement` or `(RA|0) + RB`, computed in 64 bits and used
 //! as 32 bits. Update forms (`u`) write the effective address back to RA.
 //!
-//! Reservations are value-based: lwarx remembers the value it loaded and stwcx. stores only if
-//! memory still holds it (`Memory::compare_exchange`). A store by another thread that writes the
-//! same value back goes unnoticed — the usual emulator trade-off, harmless for lock loops.
+//! Memory validates the reservation against the address and intervening stores.
 
 use super::{Core, ExecResult, Flow};
 use crate::isa::fields::{ds14, field, ra, rb, rt, simm16};
 use crate::memory::{Memory, MemoryFault};
-use crate::state::{cr, Reservation};
+use crate::state::cr;
 
 /// lswi: NB = 0 means 32 bytes
 const STRING_MAX_IMMEDIATE: u32 = 32;
@@ -276,20 +274,9 @@ pub fn stswx<M: Memory>(core: &mut Core<M>, word: u32) -> ExecResult {
 
 fn load_reserved<M: Memory>(core: &mut Core<M>, word: u32, size: usize) -> ExecResult {
     let address = core.address(word, Address::Indexed);
-    // The generation before the value: a store-conditional of another thread that succeeds
-    // between the two then fails this one (read after, it slipped through)
-    let generation = crate::state::reservation_generation();
-    let value = match size {
-        4 => u32::from_be_bytes(core.memory.load_array(address)?) as u64,
-        _ => u64::from_be_bytes(core.memory.load_array(address)?),
-    };
-    core.state.reservation = Reservation {
-        address,
-        size: size as u32,
-        value,
-        generation,
-    };
-    core.set_gpr(rt(word), value);
+    let reservation = core.memory.load_reserved(address, size)?;
+    core.state.reservation = reservation;
+    core.set_gpr(rt(word), reservation.value);
     Ok(Flow::Next)
 }
 
@@ -297,23 +284,14 @@ fn store_conditional<M: Memory>(core: &mut Core<M>, word: u32, size: usize) -> E
     let address = core.address(word, Address::Indexed);
     let value = core.gpr(rt(word));
     let stored = match core.state.reservation.take() {
-        Some(reservation)
-            if reservation.address == address
-                && reservation.size as usize == size
-                && reservation.generation == crate::state::reservation_generation() =>
-        {
+        Some(reservation) if reservation.size as usize == size => {
             let new = if size == 4 {
                 value & 0xFFFF_FFFF
             } else {
                 value
             };
-            let stored = core
-                .memory
-                .compare_exchange(address, size, reservation.value, new)?;
-            if stored {
-                crate::state::lose_reservations();
-            }
-            stored
+            core.memory
+                .store_conditional(address, size, reservation, new)?
         }
         _ => false,
     };

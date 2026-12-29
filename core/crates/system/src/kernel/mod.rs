@@ -15,6 +15,7 @@ pub mod files;
 pub mod graphics;
 pub mod handles;
 pub mod input;
+pub(crate) mod input_poll;
 pub mod io_completion;
 pub mod layout;
 pub mod modules;
@@ -24,6 +25,8 @@ pub mod pool;
 pub mod profiles;
 pub mod scheduler;
 pub mod spin_loops;
+pub(crate) mod sync_stats;
+pub mod tasks;
 pub mod thread_block;
 mod thread_objects;
 pub mod time;
@@ -35,6 +38,34 @@ pub mod variables;
 pub mod video;
 pub mod virtual_memory;
 pub mod xconfig;
+
+/// System stubs are bound at their guest `sc`, independently of title imports.
+/// Keep the wake rule with the function when a stub is replaced.
+#[derive(Default)]
+pub struct InternalCalls(crate::address_map::AddressMap<InternalCall>);
+
+#[derive(Clone, Copy)]
+pub(crate) enum InternalCall {
+    MayWake(crate::hle::Function),
+    Local(crate::hle::Function),
+}
+
+impl InternalCalls {
+    pub fn insert(&mut self, site: u32, function: crate::hle::Function) {
+        self.0.insert(site, InternalCall::MayWake(function));
+    }
+
+    /// The handler can park, migrate or exit its own thread. Any wake
+    /// required by these outcomes is handled by the scheduler itself.
+    pub(crate) fn insert_local(&mut self, site: u32, function: crate::hle::Function) {
+        self.0.insert(site, InternalCall::Local(function));
+    }
+
+    pub(crate) fn resolve(&self, site: u32) -> Option<InternalCall> {
+        self.0.get(&site).copied()
+    }
+}
+
 #[derive(Default)]
 pub struct Kernel {
     pub virtual_memory: virtual_memory::VirtualMemory,
@@ -65,7 +96,7 @@ pub struct Kernel {
     /// The guest trampoline DPC routines run through (0 until first needed)
     pub dpc_stub: u32,
     /// KTHREADs of XAM tasks XamTaskCancel asked to stop (`XamTaskShouldExit` tells them)
-    pub cancelled_tasks: std::collections::HashSet<u32>,
+    pub cancelled_tasks: tasks::CancelledTasks,
     /// Kernel pool blocks (ExAllocatePool*)
     pub pool: pool::Pool,
     /// The title's execution info block (XamGetExecutionId; 0 until first asked)
@@ -76,8 +107,6 @@ pub struct Kernel {
     pub section_waiters: HashMap<u32, frey_gpu::fast_hash::FastSet<u32>>,
     pub input: input::Input,
     pub graphics: graphics::Graphics,
-    /// Guest block holding the graphics interrupt callback for the interrupt thread
-    pub graphics_callback_block: Option<u32>,
     pub profiles: profiles::Profiles,
     /// Where profiles, their settings and saves are kept between runs (None: for the run only)
     pub user_storage: Option<user_storage::Storage>,
@@ -85,8 +114,8 @@ pub struct Kernel {
     pub language: xconfig::ConsoleLanguage,
     /// Profile settings titles wrote, by (XUID, title id): setting id → value (loaded from the
     /// storage when first asked for)
-    pub profile_settings:
-        HashMap<(u64, u32), std::collections::BTreeMap<u32, user_storage::SettingValue>>,
+    pub(crate) profile_settings:
+        HashMap<(u64, u32), user_storage::ProfileFile<user_storage::SettingValue>>,
     pub achievements: achievements::Achievements,
     pub notifications: notifications::Notifications,
     pub files: files::FileSystem,
@@ -95,10 +124,10 @@ pub struct Kernel {
     pub lzx: HashMap<u32, lzxd::Lzxd>,
     pub timers: timers::Timers,
     pub scheduler: scheduler::Scheduler,
-    /// PCR, KTHREAD and TLS blocks of exited threads, oldest first, for new threads
+    /// Scheduler slots of exited threads, oldest first, for new threads
     /// (`system::create_thread`): titles that start threads all the time (Alone in the Dark,
     /// thousands in a minute) ran the system data window out
-    pub spare_thread_blocks: std::collections::VecDeque<thread_block::ThreadBlock>,
+    pub(crate) spare_threads: std::collections::VecDeque<usize>,
     pub(crate) thread_objects: thread_objects::ThreadObjects,
     /// The title's KPROCESS (made with the first thread; 0 before)
     pub title_process: u32,
@@ -108,7 +137,7 @@ pub struct Kernel {
     pub default_stack_size: u32,
     pub next_thread_id: u32,
     /// System stubs: address of their `sc` → the HLE function it calls
-    pub internal_calls: crate::address_map::AddressMap<crate::hle::Function>,
+    pub internal_calls: InternalCalls,
     /// Notable kernel events for reports (services answered as unavailable, ...)
     pub log: Vec<String>,
     /// Lines `note_once` already logged (hot HLE paths note approximations without scanning
@@ -179,7 +208,7 @@ impl Kernel {
                         .push(format!("sign-in: profile not stored: {error}"));
                 }
             }
-            self.profiles.signed_in[0] = Some(profile);
+            self.profiles.set_user(0, Some(profile));
             let mask = self.profiles.signed_in_mask();
             let _held = self
                 .scheduler
@@ -203,12 +232,12 @@ impl Kernel {
         self.files.content.storage = storage.clone();
         self.files.content.title = title;
         let stored = storage.as_ref().and_then(user_storage::Storage::signed_in);
-        if let (Some(profile), Some(_)) = (stored, &self.profiles.signed_in[0]) {
+        if let (Some(profile), Some(_)) = (stored, self.profiles.user(0)) {
             self.log.push(format!(
                 "profile {:?} ({:016X}) signed in from the host storage",
                 profile.gamertag, profile.xuid
             ));
-            self.profiles.signed_in[0] = Some(profile);
+            self.profiles.set_user(0, Some(profile));
         }
         self.user_storage = storage;
     }
@@ -237,31 +266,55 @@ impl Kernel {
         &mut self,
         xuid: u64,
         title: u32,
-    ) -> &mut std::collections::BTreeMap<u32, user_storage::SettingValue> {
-        let storage = &self.user_storage;
-        self.profile_settings
-            .entry((xuid, title))
-            .or_insert_with(|| {
-                storage
-                    .as_ref()
-                    .map(|storage| storage.settings(xuid, title))
-                    .unwrap_or_default()
-            })
+    ) -> &std::collections::BTreeMap<u32, user_storage::SettingValue> {
+        let file = self.profile_settings.entry((xuid, title)).or_default();
+        if let Some(storage) = &self.user_storage {
+            let _ = file.load(storage, xuid, title);
+        }
+        &file.values
     }
 
-    /// Writes the settings `title` keeps for profile `xuid` to the storage, if there is one
-    pub fn store_profile_settings(&mut self, xuid: u64, title: u32) {
-        let (Some(storage), Some(settings)) = (
-            &self.user_storage,
-            self.profile_settings.get(&(xuid, title)),
-        ) else {
-            return;
-        };
-        if let Err(error) = storage.save_settings(xuid, title, settings) {
-            self.log.push(format!(
-                "profile settings of {xuid:016X} not stored: {error}"
-            ));
+    /// Preserve the entire update in memory until the host accepts the file.
+    pub fn store_profile_settings(
+        &mut self,
+        xuid: u64,
+        title: u32,
+        written: Vec<(u32, user_storage::SettingValue)>,
+    ) -> std::io::Result<()> {
+        let file = self.profile_settings.entry((xuid, title)).or_default();
+        for (id, value) in written {
+            if file.values.get(&id) != Some(&value) {
+                file.values.insert(id, value);
+                file.dirty = true;
+            }
         }
+        let Some(storage) = &self.user_storage else {
+            return Ok(());
+        };
+        file.flush(storage, xuid, title, &mut self.log)
+    }
+
+    pub fn store_achievements(&mut self, xuid: u64, title: u32) -> std::io::Result<()> {
+        let Some(storage) = &self.user_storage else {
+            return Ok(());
+        };
+        let file = self.achievements.earned.entry((xuid, title)).or_default();
+        file.flush(storage, xuid, title, &mut self.log)
+    }
+
+    /// Try every pending profile file even if a different one fails.
+    pub(crate) fn flush_profile_saves(&mut self) -> std::io::Result<()> {
+        let Some(storage) = &self.user_storage else {
+            return Ok(());
+        };
+        let mut result = Ok(());
+        for (&(xuid, title), file) in &mut self.profile_settings {
+            result = result.and(file.flush(storage, xuid, title, &mut self.log));
+        }
+        for (&(xuid, title), file) in &mut self.achievements.earned {
+            result = result.and(file.flush(storage, xuid, title, &mut self.log));
+        }
+        result
     }
 
     /// Logs `note` the first time only.

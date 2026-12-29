@@ -9,15 +9,17 @@ use crate::vertex_index_reach::{FetchedField, FetchedFields, IndexSources};
 
 type IndexDefinitions<'a> = IndexSources<'a, &'a Function<'a>>;
 
-pub(crate) fn vertex_binding(fetch: Fetch, last: &mut Option<(u32, u32)>) -> (u32, u32) {
+/// Constant, stride and whether to reuse the index of a full VFETCH. A mini
+/// without a preceding binding keeps the standalone fetch fallback.
+pub(crate) fn vertex_binding(fetch: Fetch, last: &mut Option<(u32, u32)>) -> (u32, u32, bool) {
     if fetch.0.bit(VERTEX_FETCH_MINI_BIT) {
-        if let Some(binding) = *last {
-            return binding;
+        if let Some((constant, stride)) = *last {
+            return (constant, stride, true);
         }
     }
-    let binding = (fetch.vertex_constant(), fetch.vertex_stride());
-    *last = Some(binding);
-    binding
+    let (constant, stride) = (fetch.vertex_constant(), fetch.vertex_stride());
+    *last = Some((constant, stride));
+    (constant, stride, false)
 }
 
 fn vertex_words(format: u32) -> Result<u32, String> {
@@ -49,6 +51,7 @@ pub(super) struct VertexInputs {
     pub(super) position_signed: bool,
     pub(super) position_index_computed: bool,
     last: Option<(u32, u32)>,
+    last_computed: bool,
 }
 
 // A batch fits in one EXEC. Each fetch reads at most a vec4.
@@ -66,6 +69,7 @@ pub(super) struct VertexAccess {
     stride: u32,
     words: usize,
     pub(super) computed: bool,
+    reuse_index: bool,
 }
 
 impl VertexInputs {
@@ -77,7 +81,7 @@ impl VertexInputs {
         if fetch.vertex_exponent_adjust() != 0 {
             return Err("vertex fetch exponent adjust".into());
         }
-        let (constant, stride) = vertex_binding(fetch, &mut self.last);
+        let (constant, stride, reuse_index) = vertex_binding(fetch, &mut self.last);
         let slot = match self.slots.iter().position(|&c| c == constant) {
             Some(slot) => slot,
             None if self.slots.len() < VERTEX_SLOTS => {
@@ -93,8 +97,11 @@ impl VertexInputs {
         let used = stride.max(fetch.vertex_offset() + format_words);
         // An index the shader computed (Fable II's roofs add C20.x to the vertex index to read
         // their vertex colours) reaches past the draw's highest index: the whole buffer
-        let computed =
-            fetch.source_register() != 0 || fetch.vertex_source_swizzle() != 0 || index_written;
+        if !reuse_index {
+            self.last_computed =
+                fetch.source_register() != 0 || fetch.vertex_source_swizzle() != 0 || index_written;
+        }
+        let computed = self.last_computed;
         if self.position_fetch.is_none() && fetch.vertex_format() != format::K_8_8_8_8 {
             self.position_fetch = Some((slot, fetch.vertex_offset()));
             self.position_format = fetch.vertex_format();
@@ -111,6 +118,7 @@ impl VertexInputs {
             stride,
             words: format_words as usize,
             computed,
+            reuse_index,
         })
     }
 }
@@ -136,7 +144,8 @@ impl Builder {
     }
 
     /// One buffer selection can serve consecutive fetches until a fetch reads
-    /// a register written earlier in the batch. Mini fetches inherit the slot.
+    /// a register written earlier in the batch. Mini fetches use the index
+    /// already read by the full fetch, even if that register has since changed.
     pub(super) fn try_vertex_batch(
         &mut self,
         slots: &[Slot],
@@ -150,17 +159,14 @@ impl Builder {
                 break;
             }
             let fetch = Fetch(slot);
-            if fetch.opcode() != FETCH_VERTEX
-                || fetch.predicate_select()
-                || written & (1u64 << fetch.source_register()) != 0
-            {
-                break;
-            }
-            if fetch.0.bit(VERTEX_FETCH_MINI_BIT) && binding.is_none() {
+            if fetch.opcode() != FETCH_VERTEX || fetch.predicate_select() {
                 break;
             }
             let previous = binding;
-            let (constant, _) = vertex_binding(fetch, &mut binding);
+            let (constant, _, reuse_index) = vertex_binding(fetch, &mut binding);
+            if !reuse_index && written & (1u64 << fetch.source_register()) != 0 {
+                break;
+            }
             if i != 0 && previous.map(|(c, _)| c) != Some(constant) {
                 break;
             }
@@ -229,8 +235,14 @@ impl Builder {
         base: Id,
         addresses: &mut [Id],
     ) {
-        let index =
-            self.load_register_channel(fetch.source_register(), fetch.vertex_source_swizzle());
+        let index = if access.reuse_index {
+            self.load_state(StateRegister::VertexFetchIndex)
+        } else {
+            let index =
+                self.load_register_channel(fetch.source_register(), fetch.vertex_source_swizzle());
+            self.store_state(StateRegister::VertexFetchIndex, index);
+            index
+        };
         self.record_index(access, index);
         // Truncate before multiplying by the stride. Rounding (vertex + 0.5) / 48
         // would fetch the next occlusion box for half of Fable II's vertices.
@@ -453,6 +465,7 @@ mod tests {
             slot,
             stride,
             computed: true,
+            reuse_index: false,
             words: 1,
         };
         for slot in 0..3 {
@@ -473,6 +486,68 @@ mod tests {
             builder.fetch_indices[..4],
             [Some(vec![5, 6]), None, None, None]
         );
+    }
+
+    #[test]
+    fn mini_fetches_keep_the_full_index_when_a_row_overwrites_its_register() {
+        // Halo 4 fetches three matrix rows at offsets 0, 4, 2. The second
+        // writes R0, whose x component supplied the full fetch's row index.
+        let row = |dest: u32, offset: u32, mini: bool| {
+            Slot::from_words([
+                dest << 12,
+                (u32::from(mini) << 30) | (format::K_16_16_16_16 << 16) | 0x688,
+                (offset << 8) | 6,
+            ])
+        };
+        let rows = [row(3, 0, false), row(0, 4, true), row(4, 2, true)];
+        for batched in [false, true] {
+            let mut b = Builder::new(Stage::Vertex, 0, &ControlConstants::default());
+            let index = b.fconst(7.0);
+            b.write_channel(0, 0, index);
+            if batched {
+                assert_eq!(b.try_vertex_batch(&rows, ExecSequence(0b01_01_01)), Ok(3));
+            } else {
+                for slot in rows {
+                    b.fetch(Fetch(slot)).unwrap();
+                }
+            }
+            assert_ne!(b.load_register_channel(0, 0), index);
+            assert_eq!(b.fetch_indices[0], Some(vec![index]));
+        }
+    }
+
+    #[test]
+    fn mini_fetch_uses_the_index_from_the_taken_path() {
+        let slots = frey_gpu::shader::disasm::slots(&super::super::tests::VERTEX);
+        let mut b = Builder::new(Stage::Vertex, 0, &ControlConstants::default());
+        let (first, second) = (b.fconst(3.0), b.fconst(7.0));
+        b.write_channel(0, 0, first);
+        b.fetch(Fetch(slots[3])).unwrap();
+        let condition = b.m.bool_constant(true);
+        b.branch_merging(condition, |b| {
+            b.write_channel(0, 0, second);
+            b.fetch(Fetch(slots[3]))
+        })
+        .unwrap();
+        let merged = b.load_state(StateRegister::VertexFetchIndex);
+        assert!(b
+            .body
+            .iter()
+            .any(|(op, w)| op == op::PHI && w[1] == merged && w[2] == second && w[4] == first));
+        b.write_channel(0, 0, first);
+        b.fetch(Fetch(slots[4])).unwrap();
+        assert_eq!(b.fetch_indices[0], Some(vec![first, second, merged]));
+    }
+
+    #[test]
+    fn a_mini_after_writing_r0_keeps_the_incoming_vertex_range() {
+        let slots = frey_gpu::shader::disasm::slots(&super::super::tests::VERTEX);
+        let mut b = Builder::new(Stage::Vertex, 0, &ControlConstants::default());
+        for slot in [slots[3], slots[4], slots[4]] {
+            b.fetch(Fetch(slot)).unwrap();
+        }
+        assert_eq!(b.usage.inputs.words, [7]);
+        assert_eq!(b.usage.inputs.range_strides, [7]);
     }
 
     #[test]

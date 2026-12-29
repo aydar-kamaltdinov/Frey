@@ -386,7 +386,15 @@ mod tests {
             assert_eq!(tiled, expected);
 
             let mut unpacked = vec![0u8; linear.len()];
-            unpack_tiled_32_rows(&tiled, &mut unpacked, width, width, width, (0, 0), 0..height);
+            unpack_tiled_32_rows(
+                &tiled,
+                &mut unpacked,
+                width,
+                width,
+                width,
+                (0, 0),
+                0..height,
+            );
             assert_eq!(unpacked, linear);
         }
     }

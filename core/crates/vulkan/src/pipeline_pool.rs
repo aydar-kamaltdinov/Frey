@@ -98,6 +98,7 @@ impl Pending {
 
     pub(crate) fn wait_timed(&self) -> (Result<vk::Pipeline, String>, std::time::Duration) {
         trace::measure_wait(
+            Instant::now,
             || self.wait(),
             |began, ended| {
                 if let Some(trace) = &self.trace {
@@ -240,7 +241,12 @@ pub(crate) struct PipelinePool {
     counters: Arc<Counters>,
 }
 
-fn serve(jobs: &Jobs, statistics: &Mutex<Statistics>, counters: &Counters) {
+fn serve(
+    jobs: &Jobs,
+    statistics: &Mutex<Statistics>,
+    counters: &Counters,
+    now: impl Fn() -> Instant,
+) {
     loop {
         // The next job; asleep on the condition variable while there is none
         let job = {
@@ -255,7 +261,7 @@ fn serve(jobs: &Jobs, statistics: &Mutex<Statistics>, counters: &Counters) {
                 queue = jobs.added.wait(queue).unwrap_or_else(|p| p.into_inner());
             }
         };
-        let began = Instant::now();
+        let began = now();
         let make = job.make;
         let ((result, waiters), vulkan) = match &job.pending.trace {
             Some(trace) => {
@@ -264,7 +270,7 @@ fn serve(jobs: &Jobs, statistics: &Mutex<Statistics>, counters: &Counters) {
             }
             None => (make(), None),
         };
-        let finished = Instant::now();
+        let finished = now();
         let nanos = finished.duration_since(began).as_nanos() as u64;
         // Publish the compiled pipeline immediately so any waiting draw thread resumes without
         // waiting on statistics bookkeeping
@@ -309,6 +315,10 @@ fn record_stats(
 
 impl PipelinePool {
     pub(crate) fn new() -> Self {
+        Self::with_clock(Instant::now)
+    }
+
+    pub(super) fn with_clock(now: impl Fn() -> Instant + Clone + Send + 'static) -> Self {
         let jobs = Arc::new(Jobs::default());
         let statistics = Arc::new(Mutex::new(Statistics::default()));
         let counters = Arc::new(Counters::default());
@@ -316,9 +326,10 @@ impl PipelinePool {
             .map(|index| {
                 let (jobs, statistics, counters) =
                     (jobs.clone(), statistics.clone(), counters.clone());
+                let now = now.clone();
                 std::thread::Builder::new()
                     .name(format!("frey-pipelines-{index}"))
-                    .spawn(move || serve(&jobs, &statistics, &counters))
+                    .spawn(move || serve(&jobs, &statistics, &counters, now))
                     .expect("pipeline thread")
             })
             .collect();
@@ -482,7 +493,7 @@ mod tests {
             pool.counters.clone(),
         );
         pool.threads.push(std::thread::spawn(move || {
-            serve(&jobs, &stats, &counters);
+            serve(&jobs, &stats, &counters, Instant::now);
         }));
     }
 
@@ -530,29 +541,45 @@ mod tests {
 
     #[test]
     fn jobs_run_at_once_and_each_pending_gets_its_own_result() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        // Every worker must enter a job before any can finish it. Dropping
+        // the gates on timeout also releases the jobs before the pool joins.
+        const START_TIMEOUT: Duration = Duration::from_secs(5);
         let mut pool = PipelinePool::new();
-        let began = std::time::Instant::now();
-        let pendings: Vec<_> = (1..=THREADS as u64)
+        let jobs = pool.threads.len() as u64;
+        let (entered, started) = channel();
+        let mut gates = Vec::new();
+        let pendings: Vec<_> = (1..=jobs)
             .map(|n| {
+                let entered = entered.clone();
+                let (gate, proceed) = channel::<()>();
+                gates.push(gate);
                 pool.make(
                     move || {
-                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        let _ = entered.send(());
+                        let _ = proceed.recv();
                         Ok(vk::Pipeline::from_raw(n))
                     },
                     format!("job {n}"),
                 )
             })
             .collect();
+        drop(entered);
+        for _ in 0..jobs {
+            started
+                .recv_timeout(START_TIMEOUT)
+                .expect("jobs must overlap");
+        }
+        assert!(pendings.iter().all(|job| job.try_get().is_none()));
+        drop(gates);
         for (n, pending) in (1..).zip(&pendings) {
             assert_eq!(pending.wait().unwrap().as_raw(), n);
         }
-        assert!(
-            began.elapsed() < std::time::Duration::from_millis(50 * THREADS as u64),
-            "made at once"
-        );
         let failed = pool.make(|| Err("no".into()), "failing".into());
         assert_eq!(failed.wait(), Err("no".into()));
         pool.finish();
-        assert_eq!(pool.statistics().made, THREADS as u64 + 1);
+        assert_eq!(pool.statistics().made, jobs + 1);
     }
 }

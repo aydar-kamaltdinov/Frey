@@ -23,7 +23,7 @@
 //!   written into it, or written since by another output); a read takes each row from the
 //!   output that holds it.
 
-use frey_gpu::tiling::TILE;
+use frey_gpu::tiling::{tiled_offset, TILE};
 
 /// Elements of this many bytes and more keep every 32 rows in one block of memory; smaller
 /// ones pair rows of tiles (2 bytes: 64 rows, 1 byte: 128) (`frey_gpu::tiling::tiled_offset`;
@@ -44,7 +44,6 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
-
     /// Rows the layout keeps in one block of memory
     pub fn block_rows(&self) -> u32 {
         TILE * (ROW_BLOCK_MIN_BYTES / self.texel_bytes.clamp(1, ROW_BLOCK_MIN_BYTES))
@@ -129,6 +128,134 @@ impl Layout {
         };
         let last = frey_gpu::tiling::tiled_offset(last_x, page_y, self.pitch, self.texel_bytes);
         self.base + (last * self.texel_bytes + 1).next_multiple_of(WATCH_PAGE_BYTES)
+    }
+
+    /// Exact guest bytes written by this rectangle, including the endian transform
+    /// of a partial word. Unwritten pixels and tile padding can belong to the CPU.
+    pub fn copied_ranges(
+        &self,
+        [x, y]: [u32; 2],
+        [width, height]: [u32; 2],
+        tiled: bool,
+        endian: u32,
+    ) -> Ranges {
+        if width == 0 || height == 0 {
+            return Ranges::default();
+        }
+        let bytes = self.texel_bytes;
+        let row = self.pitch * bytes;
+        let whole_blocks =
+            self.pitch.is_multiple_of(TILE) && (y | height).is_multiple_of(self.block_rows());
+        if width == self.pitch && (!tiled || whole_blocks) && (endian == 0 || row.is_multiple_of(4))
+        {
+            return (self.base + y * row, self.base + (y + height) * row).into();
+        }
+        if !tiled {
+            return self.copied_runs(x..x + width, y..y + height, false, endian);
+        }
+
+        // Each tile repeats the same swizzle at its own origin. For 1- and
+        // 2-byte elements its two halves occupy separate lanes of a 4 KiB page.
+        // Each lane is ordered across tiles, even when a page spans tile rows.
+        let narrow = bytes < ROW_BLOCK_MIN_BYTES;
+        let half = tiled_offset(0, TILE / 2, TILE, bytes) * bytes;
+        let mut lower = Ranges::default();
+        let mut upper = Ranges::default();
+        let mut previous = None;
+        let mut runs = Ranges::default();
+        for ty in (y / TILE * TILE..y + height).step_by(TILE as usize) {
+            let rows = y.saturating_sub(ty)..(y + height - ty).min(TILE);
+            for tx in (x / TILE * TILE..x + width).step_by(TILE as usize) {
+                let base = self.base + tiled_offset(tx, ty, self.pitch, bytes) * bytes;
+                let cols = x.saturating_sub(tx)..(x + width - tx).min(TILE);
+                if cols == (0..TILE) && rows == (0..TILE) {
+                    let size = TILE * TILE * bytes;
+                    if narrow {
+                        lower.push((base, base + size / 2));
+                        upper.push((base + half, base + half + size / 2));
+                    } else {
+                        lower.push((base, base + size));
+                    }
+                    continue;
+                }
+                // A clipped row of tiles usually repeats one edge many times.
+                let shape = (cols, rows.clone());
+                if previous.as_ref() != Some(&shape) {
+                    runs = self.copied_runs(shape.0.clone(), shape.1.clone(), true, endian);
+                    previous = Some(shape);
+                }
+                for (start, end) in runs.iter() {
+                    let lane = if narrow && start >= half {
+                        &mut upper
+                    } else {
+                        &mut lower
+                    };
+                    lane.push((base + start, base + end));
+                }
+            }
+        }
+        lower.union(upper);
+        lower
+    }
+
+    /// A linear rectangle in guest memory, or one clipped tile relative to
+    /// its origin. In a tile, each run ends at an 8-column or 16-byte boundary.
+    fn copied_runs(
+        &self,
+        cols: std::ops::Range<u32>,
+        rows: std::ops::Range<u32>,
+        tiled: bool,
+        endian: u32,
+    ) -> Ranges {
+        let bytes = self.texel_bytes;
+        let stride = (16 / bytes).min(8);
+        // Byte lane permutation in frey_gpu::compressed::swap_endian.
+        let xor = match endian {
+            1 => 1,
+            2 => 3,
+            3 => 2,
+            _ => 0,
+        };
+        let mut runs = Vec::new();
+        for y in rows {
+            let mut x = cols.start;
+            while x < cols.end {
+                let (element, next) = if tiled {
+                    (
+                        tiled_offset(x, y, TILE, bytes),
+                        (x + 1).next_multiple_of(stride).min(cols.end),
+                    )
+                } else {
+                    (y * self.pitch + x, cols.end)
+                };
+                let mut start = element * bytes;
+                let mut end = start + (next - x) * bytes;
+                // Whole words stay whole. Only the two ends can change coverage.
+                if xor != 0 {
+                    while start < end && !start.is_multiple_of(4) {
+                        let at = start ^ xor;
+                        runs.push((at, at + 1));
+                        start += 1;
+                    }
+                    while start < end && !end.is_multiple_of(4) {
+                        end -= 1;
+                        let at = end ^ xor;
+                        runs.push((at, at + 1));
+                    }
+                }
+                if start < end {
+                    runs.push((start, end));
+                }
+                x = next;
+            }
+        }
+        runs.sort_unstable_by_key(|r| r.0);
+        let base = if tiled { 0 } else { self.base };
+        let mut ranges = Ranges::default();
+        for (start, end) in runs {
+            ranges.push((base + start, base + end));
+        }
+        ranges
     }
 
     /// `range` of the row line widened to the whole blocks of memory it lies in
@@ -303,11 +430,52 @@ pub(crate) fn find_band(
         .map(|(_, base, x, y)| (base, x, y))
 }
 
-/// Ranges `start..end` of a row line, kept sorted and disjoint
+/// Ranges `start..end` of a row line or guest bytes, kept sorted and disjoint
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Ranges(Vec<(u32, u32)>);
 
+impl From<(u32, u32)> for Ranges {
+    fn from(range: (u32, u32)) -> Self {
+        let mut ranges = Self::default();
+        ranges.add(range);
+        ranges
+    }
+}
+
 impl Ranges {
+    /// Append a nonempty range in ascending order of start address.
+    fn push(&mut self, (start, end): (u32, u32)) {
+        if let Some(last) = self.0.last_mut() {
+            debug_assert!(last.0 <= start);
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                return;
+            }
+        }
+        self.0.push((start, end));
+    }
+
+    /// Merge two ordered lists in one pass, including interleaved tile fragments.
+    pub fn union(&mut self, other: Self) {
+        if self.is_empty() {
+            *self = other;
+        } else if let [range] = other.0.as_slice() {
+            self.add(*range);
+        } else if !other.is_empty() {
+            let mut left = std::mem::take(self).0.into_iter().peekable();
+            self.0.reserve(left.len() + other.0.len());
+            for right in other.0 {
+                while let Some(range) = left.next_if(|r| r.0 <= right.0) {
+                    self.push(range);
+                }
+                self.push(right);
+            }
+            for range in left {
+                self.push(range);
+            }
+        }
+    }
+
     pub fn add(&mut self, (start, end): (u32, u32)) {
         if start >= end {
             return;
@@ -346,6 +514,42 @@ impl Ranges {
         self.0 = kept;
     }
 
+    /// Remove the texels claimed by a later resolve. Both lists are sorted,
+    /// so even two interleaved sets of tile fragments take one pass.
+    pub fn subtract(&mut self, newer: &Self) {
+        let (Some(&(first, _)), Some(&(_, last))) = (newer.0.first(), newer.0.last()) else {
+            return;
+        };
+        if self.is_empty() || !self.intersects((first, last)) {
+            return;
+        }
+        if newer.0.len() == 1 && first <= self.0[0].0 && last >= self.0.last().unwrap().1 {
+            self.0.clear();
+            return;
+        }
+        let mut cuts = newer.iter().peekable();
+        let mut kept = Vec::with_capacity(self.0.len());
+        for &(mut start, end) in &self.0 {
+            while let Some(&(from, to)) = cuts.peek() {
+                if from >= end {
+                    break;
+                }
+                if start < from {
+                    kept.push((start, from));
+                }
+                start = start.max(to);
+                if to >= end {
+                    break;
+                }
+                cuts.next();
+            }
+            if start < end {
+                kept.push((start, end));
+            }
+        }
+        self.0 = kept;
+    }
+
     pub fn intersects(&self, (start, end): (u32, u32)) -> bool {
         if start >= end {
             return false;
@@ -371,6 +575,10 @@ impl Ranges {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    pub fn as_slice(&self) -> &[(u32, u32)] {
+        &self.0
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
@@ -425,6 +633,72 @@ mod tests {
     }
 
     #[test]
+    fn copied_ranges_match_the_bytes_packed_and_swapped() {
+        for bytes in [1, 2, 4, 8, 16] {
+            for (pitch, crop, extent) in [
+                (5, [1, 0], [1, 5]),
+                (7, [0, 1], [7, 3]),
+                (32, [31, 31], [1, 1]),
+                (45, [3, 5], [37, 86]),
+                (96, [32, 32], [64, 64]),
+                (96, [7, 17], [82, 64]),
+                (128, [0, 0], [128, 128]),
+                (128, [0, 32], [128, 16]),
+                (160, [1, 1], [158, 65]),
+            ] {
+                let [x, y] = crop;
+                let [width, height] = extent;
+                let output = Layout {
+                    texel_bytes: bytes,
+                    ..layout(0x12000, pitch, y + height)
+                };
+                for tiled in [false, true] {
+                    let capacity = frey_gpu::tiling::tiled_extent(pitch, output.height, bytes);
+                    let mut mask = vec![0; capacity as usize];
+                    for row in y..y + height {
+                        for col in x..x + width {
+                            let index = if tiled {
+                                tiled_offset(col, row, pitch, bytes)
+                            } else {
+                                row * pitch + col
+                            };
+                            mask[(index * bytes) as usize..((index + 1) * bytes) as usize].fill(1);
+                        }
+                    }
+                    for endian in 0..=3 {
+                        let mut expected = mask.clone();
+                        frey_gpu::compressed::swap_endian(&mut expected, endian);
+                        let ranges = output.copied_ranges(crop, extent, tiled, endian);
+                        let mut actual = vec![0; expected.len()];
+                        let mut previous = None;
+                        for (start, end) in ranges.iter() {
+                            assert!(start < end && previous.is_none_or(|last| last < start));
+                            previous = Some(end);
+                            actual[(start - output.base) as usize..(end - output.base) as usize]
+                                .fill(1);
+                        }
+                        assert!(
+                            actual == expected,
+                            "{output:?} {crop:?} {extent:?} {tiled} {endian}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn merging_ranges_bridges_adjacent_and_overlapping_fragments() {
+        let mut ranges = Ranges::default();
+        ranges.union(Ranges(vec![(2, 3), (5, 6), (8, 11), (15, 18)]));
+        ranges.union(Ranges(vec![(1, 5), (8, 9), (10, 12), (20, 22)]));
+        assert_eq!(ranges, Ranges(vec![(1, 6), (8, 12), (15, 18), (20, 22)]));
+        ranges.union((6, 20).into());
+        ranges.union((25, 25).into());
+        assert_eq!(ranges, Ranges(vec![(1, 22)]));
+    }
+
+    #[test]
     fn narrow_resolve_padding_does_not_invalidate_the_following_depth_map() {
         let writer = Layout {
             base: 0x1000,
@@ -456,7 +730,6 @@ mod tests {
             Some(overlapping.line())
         );
     }
-
 
     #[test]
     fn tiled_watch_ends_on_the_last_page_with_a_copied_texel() {
@@ -795,6 +1068,15 @@ mod tests {
     }
 
     #[test]
+    fn newer_fragments_replace_only_the_bytes_they_cover() {
+        let mut older = Ranges(vec![(2, 5), (7, 10), (12, 15), (20, 32)]);
+        older.subtract(&Ranges(vec![(0, 3), (4, 13), (15, 18), (21, 22), (23, 24)]));
+        assert_eq!(older.0, [(3, 4), (13, 15), (20, 21), (22, 23), (24, 32)]);
+        older.subtract(&Ranges::from((3, 32)));
+        assert!(older.is_empty());
+    }
+
+    #[test]
     fn ranges_merge_split_and_answer() {
         let mut ranges = Ranges::default();
         ranges.add((10, 20));
@@ -863,9 +1145,20 @@ mod tests {
         // Even before 052C1000 exists in `resolved` (exact_version = None), its declared
         // destination height is 352 rows (160 + 352 > 352) with window (0, 0), so it is NOT a
         // band of 0525D000.
-        assert_eq!(find_band([older], &partial, 640, 352, (0, 0), None, true), None);
         assert_eq!(
-            find_band([older, exact], &partial, 640, 352, (0, 0), Some(exact.version), true),
+            find_band([older], &partial, 640, 352, (0, 0), None, true),
+            None
+        );
+        assert_eq!(
+            find_band(
+                [older, exact],
+                &partial,
+                640,
+                352,
+                (0, 0),
+                Some(exact.version),
+                true
+            ),
             None
         );
 
@@ -927,7 +1220,15 @@ mod tests {
         );
         // Full resolve to the whole texture itself stays direct (band = None).
         assert_eq!(
-            find_band([whole], &whole.memory, 1024, 1024, (0, 0), Some(whole.version), true),
+            find_band(
+                [whole],
+                &whole.memory,
+                1024,
+                1024,
+                (0, 0),
+                Some(whole.version),
+                true
+            ),
             None
         );
     }
@@ -959,11 +1260,15 @@ mod tests {
         // adoption must clear that widened block range rather than `cell.rows(0, 64)` alone.
         let whole = layout(0x068D_3000, 1024, 1024);
         let cell = layout(0x06B6_5000, 1024, 384);
-        assert_eq!(whole.place_tiles(&Layout { height: 64, ..cell }, 64), Some((576, 640)));
+        assert_eq!(
+            whole.place_tiles(&Layout { height: 64, ..cell }, 64),
+            Some((576, 640))
+        );
 
         let mut stale = Ranges::default();
         let cell_rows = cell.rows(0, 64);
-        let marked = stale_after(&cell, cell_rows, cell.write_end(), &whole).expect("overlaps whole");
+        let marked =
+            stale_after(&cell, cell_rows, cell.write_end(), &whole).expect("overlaps whole");
         stale.add(marked);
         assert!(stale.intersects(whole.line()));
 

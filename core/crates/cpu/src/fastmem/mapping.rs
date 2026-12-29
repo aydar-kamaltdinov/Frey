@@ -3,26 +3,29 @@
 
 //! Linux and Android share the same mmap, memfd and signal ABI for Fastmem.
 use super::dma_views::{Layout, View};
-use super::{Fastmem, Protection, HOST_PAGE};
 #[cfg(target_arch = "aarch64")]
-use super::{FaultInfo, ACTIVE_SITES, FAULTS, FAULTS_BY_REGION, LAST_FAULT};
+use super::{route_fault, FAULTS, FAULTS_BY_REGION};
+use super::{Fastmem, Protection, HOST_PAGE, SPAN};
 use std::ffi::c_void;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::sync::Mutex;
 
-/// The reservation: every 32-bit effective address plus one PROT_NONE guard page so a
-/// multi-byte access near 0xFFFF_FFFF faults cleanly into the slow path instead of crossing
-/// past the 4 GiB reservation into unrelated host memory.
-const SPAN: usize = (1 << 32) + HOST_PAGE;
-
 pub(super) struct Backing {
     file: std::fs::File,
-    dma: Option<DmaViews>,
+    // Serialize changes with disabling the window. A concurrent MAP_FIXED must
+    // never restore a writable alias after a failed protection change.
+    views: Mutex<Views>,
+}
+
+enum Views {
+    Memfd,
+    Dma(DmaViews),
+    Disabled,
 }
 
 impl Backing {
     pub(super) fn active(&self) -> bool {
-        self.dma.as_ref().is_none_or(DmaViews::active)
+        !matches!(*self.views.lock().unwrap(), Views::Disabled)
     }
 
     fn anonymous(size: usize) -> Option<Self> {
@@ -40,7 +43,10 @@ impl Backing {
         // SAFETY: the successful call above transferred sole ownership.
         let file = unsafe { std::fs::File::from_raw_fd(fd as i32) };
         file.set_len(size as u64).ok()?;
-        Some(Self { file, dma: None })
+        Some(Self {
+            file,
+            views: Mutex::new(Views::Memfd),
+        })
     }
 }
 
@@ -56,7 +62,7 @@ impl Fastmem {
         let backing = match shared {
             Some(file) => Backing {
                 file,
-                dma: Some(DmaViews::new()?),
+                views: Mutex::new(Views::Dma(DmaViews::new()?)),
             },
             None => Backing::anonymous(physical_size)?,
         };
@@ -86,7 +92,6 @@ impl Fastmem {
                 return None;
             }
             install_handler();
-            BASE.store(base as usize, std::sync::atomic::Ordering::Relaxed);
             Some(Self {
                 base: base.cast(),
                 backing,
@@ -127,22 +132,15 @@ impl Fastmem {
                 offset as libc::off_t,
             ) != libc::MAP_FAILED
         };
-        if let Some(dma) = &self.backing.dma {
-            return dma.change(self, |layout| {
-                if !apply() {
-                    return false;
-                }
-                layout.map(
-                    start..start + bytes,
-                    view.map(|_| View {
-                        delta: offset as i64 - start as i64,
-                        protection,
-                    }),
-                );
-                true
-            });
-        }
-        apply();
+        self.change("mmap", apply, |layout| {
+            layout.map(
+                start..start + bytes,
+                view.map(|_| View {
+                    delta: offset as i64 - start as i64,
+                    protection,
+                }),
+            );
+        });
     }
 
     /// Sets host memory protection (`PROT_NONE`, `PROT_READ`, or `PROT_READ | PROT_WRITE`) on
@@ -158,16 +156,9 @@ impl Fastmem {
             let start = address as usize;
             let apply =
                 || libc::mprotect(self.base.add(start).cast::<c_void>(), bytes, protection) == 0;
-            if let Some(dma) = &self.backing.dma {
-                return dma.change(self, |layout| {
-                    if !apply() {
-                        return false;
-                    }
-                    layout.protect(start..start + bytes, protection);
-                    true
-                });
-            }
-            apply();
+            self.change("mprotect", apply, |layout| {
+                layout.protect(start..start + bytes, protection);
+            });
         }
     }
 }
@@ -192,8 +183,6 @@ pub fn monotonic_nanos() -> u64 {
     }
 }
 
-/// The base, for the fault address's guest address (statistics)
-static BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PREVIOUS: std::sync::OnceLock<[libc::sigaction; 2]> = std::sync::OnceLock::new();
 
 /// Installs the SIGSEGV/SIGBUS handler once, keeping the previous ones to chain to.
@@ -224,24 +213,13 @@ extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *mut c_v
             let entered = monotonic_nanos();
             let context = &mut *context.cast::<libc::ucontext_t>();
             let pc = context.uc_mcontext.pc as usize;
-            let sites = ACTIVE_SITES.with(|active| active.get());
-            if !sites.is_null() {
-                if let Some((resume, site)) = (*sites).resume(pc) {
-                    context.uc_mcontext.pc = resume as u64;
-                    FAULTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let guest = (context.uc_mcontext.fault_address as usize)
-                        .wrapping_sub(BASE.load(std::sync::atomic::Ordering::Relaxed));
-                    FAULTS_BY_REGION[(guest >> 28) & 15]
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    LAST_FAULT.with(|last| {
-                        last.set(Some(FaultInfo {
-                            entered,
-                            guest: guest as u32,
-                            site,
-                        }))
-                    });
-                    return;
-                }
+            let address = context.uc_mcontext.fault_address as usize;
+            if let Some((resume, guest)) = route_fault(pc, address, entered) {
+                context.uc_mcontext.pc = resume as u64;
+                FAULTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                FAULTS_BY_REGION[(guest >> 28) as usize]
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return;
             }
         }
         let index = if signal == libc::SIGBUS { 1 } else { 0 };
@@ -269,7 +247,7 @@ const MAX_REMAP: usize = 1 << 20;
 const WINDOW: usize = 1 << 32;
 
 struct DmaViews {
-    layout: Mutex<Option<Layout>>,
+    layout: Layout,
     budget: usize,
 }
 
@@ -288,29 +266,34 @@ impl DmaViews {
         // half available for the application, driver and concurrent allocations.
         let budget = limit.checked_sub(used)? / 8;
         (budget > SCAN).then(|| Self {
-            layout: Mutex::new(Some(Layout::new(WINDOW))),
+            layout: Layout::new(WINDOW),
             budget,
         })
     }
+}
 
-    fn active(&self) -> bool {
-        self.layout.lock().unwrap().is_some()
-    }
-
-    fn change(&self, memory: &Fastmem, operation: impl FnOnce(&mut Layout) -> bool) {
-        let mut active = self.layout.lock().unwrap();
-        let Some(layout) = active.as_mut() else {
-            return;
-        };
-        if operation(layout) && self.maintain(memory, layout) {
+impl Fastmem {
+    fn change(&self, name: &str, apply: impl FnOnce() -> bool, record: impl FnOnce(&mut Layout)) {
+        let mut views = self.backing.views.lock().unwrap();
+        if matches!(*views, Views::Disabled) {
             return;
         }
+        let reason = if !apply() {
+            format!("{name}: {}", std::io::Error::last_os_error())
+        } else {
+            let Views::Dma(dma) = &mut *views else { return };
+            record(&mut dma.layout);
+            if dma.maintain(self) {
+                return;
+            }
+            format!("DMA-BUF layout reached {} pieces", dma.layout.count())
+        };
         // A failed protection change must never let a compiled store skip a
         // watch. Keep the reservation but send accesses to the JIT slow path.
         // SAFETY: this replaces only our own aliases. The physical mapping stays live.
         let blocked = unsafe {
             libc::mmap(
-                memory.base.cast(),
+                self.base.cast(),
                 WINDOW,
                 libc::PROT_NONE,
                 libc::MAP_FIXED | libc::MAP_ANONYMOUS | libc::MAP_PRIVATE | libc::MAP_NORESERVE,
@@ -321,16 +304,17 @@ impl DmaViews {
         assert_ne!(
             blocked,
             libc::MAP_FAILED,
-            "cannot protect the fastmem reservation"
+            "cannot protect the fastmem reservation after {reason}: {}",
+            std::io::Error::last_os_error()
         );
-        eprintln!(
-            "DMA-BUF views unavailable after {} pieces, using slow accesses",
-            layout.count()
-        );
-        *active = None;
+        *views = Views::Disabled;
+        eprintln!("Fastmem views disabled after {reason}, using slow accesses");
     }
+}
 
-    fn maintain(&self, memory: &Fastmem, layout: &mut Layout) -> bool {
+impl DmaViews {
+    fn maintain(&mut self, memory: &Fastmem) -> bool {
+        let layout = &mut self.layout;
         if layout.count() <= self.budget {
             return true;
         }
@@ -354,5 +338,51 @@ impl DmaViews {
             layout.map(range, Some(view));
         }
         layout.count() < self.budget * 4
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_memfd_changes_close_all_aliases_permanently() {
+        const A: u32 = 0xA000_0000;
+        const C: u32 = 0xC000_0000;
+        for protect in [true, false] {
+            let Some(memory) = Fastmem::new(2 * HOST_PAGE) else {
+                return;
+            };
+            memory.map(A, 0, HOST_PAGE, true);
+            memory.map(C, 0, HOST_PAGE, true);
+            assert!(memory.views_active());
+            // SAFETY: this test owns the physical mapping and both writable aliases.
+            unsafe {
+                memory.base.add(A as usize).write_volatile(42);
+                assert_eq!(memory.base.add(C as usize).read_volatile(), 42);
+            }
+            // An unaligned address or file offset forces EINVAL.
+            if protect {
+                memory.protect(A + 1, HOST_PAGE, false);
+            } else {
+                memory.map(A, 1, HOST_PAGE, true);
+            }
+            assert!(!memory.views_active());
+            memory.map(A, 0, HOST_PAGE, true);
+            memory.protect(C, HOST_PAGE, true);
+            // SAFETY: the separate physical mapping must survive for software accesses.
+            assert_eq!(unsafe { memory.physical.read_volatile() }, 42);
+            let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+            for address in [A, C] {
+                let host = memory.base as usize + address as usize;
+                assert!(maps.lines().any(|line| {
+                    let mut fields = line.split_whitespace();
+                    let (start, end) = fields.next().unwrap().split_once('-').unwrap();
+                    let hex = |s| usize::from_str_radix(s, 16).unwrap();
+                    (hex(start)..hex(end)).contains(&host)
+                        && fields.next().unwrap().starts_with("---")
+                }));
+            }
+        }
     }
 }

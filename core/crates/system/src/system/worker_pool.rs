@@ -70,7 +70,10 @@ fn serve(slot: &Slot, progress: &Progress) {
         let mut state = locked(&progress.state);
         state.0 -= 1;
         state.1 |= panicked;
-        progress.finished.notify_all();
+        // The coordinator is the sole waiter and cannot use a partial batch.
+        if state.0 == 0 {
+            progress.finished.notify_one();
+        }
     }
 }
 

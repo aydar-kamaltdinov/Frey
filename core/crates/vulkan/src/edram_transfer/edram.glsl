@@ -175,6 +175,20 @@ float from_float24(uint bits) {
     return min(uintBitsToFloat(((exponent + 112u) << 23) | (mantissa << 3)), 1.0);
 }
 
+// Single-sample D32 stores the lowest float rounding to this E4M20 code
+// (depth_color::attachment_depth). The smallest normal follows a subnormal,
+// so its lower midpoint still uses half the fixed step. Ties go to even.
+float float24_lower_bound(uint bits) {
+    uint code = min(bits, 0xF00000u);
+    if (code == 0u) {
+        return 0.0;
+    }
+    uint midpoint = code <= 0x100000u
+        ? floatBitsToUint((float(code) - 0.5) * pow2(-34))
+        : ((code + (112u << 20)) << 3) - 4u;
+    return uintBitsToFloat(midpoint + (code & 1u));
+}
+
 // edram::format::ColorFormat::encode
 uvec2 encode_colour(uint format, vec4 value) {
     switch (format) {
@@ -271,7 +285,7 @@ uint encode_depth(bool floating, float depth, uint stencil) {
     return bits << 8 | (stencil & 0xFFu);
 }
 
-float decode_depth(bool floating, uint word) {
+float attachment_depth(bool floating, uint word) {
     uint bits = word >> 8;
-    return floating ? from_float24(bits) : from_unorm24(bits);
+    return floating ? float24_lower_bound(bits) : from_unorm24(bits);
 }

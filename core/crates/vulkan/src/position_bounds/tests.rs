@@ -143,7 +143,7 @@ fn projected_corner_bounds_contain_interior_points() {
 
 #[test]
 fn rewriting_index_or_vertex_memory_invalidates_cached_screen_bounds() {
-    let mut bus = frey_gpu::replay::ReplayBus::default();
+    let mut bus = frey_gpu::replay::ReplayBus::with_gpu_ownership();
     let shader = half_fetch_dot4();
     let draw = Draw {
         opcode: 0,
@@ -176,7 +176,18 @@ fn rewriting_index_or_vertex_memory_invalidates_cached_screen_bounds() {
     let mut misses = |bus: &mut frey_gpu::replay::ReplayBus| {
         cache.misses(bus, &draw, viewport, [0.0; 8], 1.0, rect(0, 0, 80, 40))
     };
+    // The old positions would cull the draw. A pending resolve must prevent
+    // both decoding those bytes and reusing a previously cached bound.
+    bus.protect_gpu_read(0x2000, 4);
+    assert!(!misses(&mut bus));
+    bus.unprotect_gpu_read(0x2000, 4);
     assert!(misses(&mut bus));
+    for address in [0x2000, 0x1000] {
+        bus.protect_gpu_read(address, 4);
+        assert!(!misses(&mut bus));
+        bus.unprotect_gpu_read(address, 4);
+        assert!(misses(&mut bus));
+    }
     bus.write_bytes(0x1004, &[3, 0, 0, 0]);
     assert!(!misses(&mut bus));
     bus.write_bytes(0x2000 + 3 * 20, &y_bits(0x3800));

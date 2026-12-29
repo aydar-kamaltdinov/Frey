@@ -44,16 +44,27 @@ static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
     count: 0,
 });
 
-/// Clears recorded freezes and events and restarts the journal's clock for a new session.
-pub fn reset() {
+/// Owns the journal's background diagnostics for one title, including loading.
+/// Dropping the session stops and joins the worker, leaving the report readable.
+#[must_use = "keep the journal session alive for the duration of the title"]
+pub struct JournalSession {
+    _probe: Option<HostProbe>,
+}
+
+/// Begin a fresh journal before loading the title.
+pub fn begin_session() -> JournalSession {
     let mut journal = journal();
     journal.epoch = Some(Instant::now());
     journal.freezes.clear();
     journal.events.clear();
     journal.count = 0;
+    drop(journal);
+    set_second(String::new());
+    JournalSession {
+        _probe: start_host_probe(),
+    }
 }
 
-/// Seconds on the journal's clock (from `reset` or its first use)
 /// The renderer's summary of the last second (where its thread's time went a frame, its own
 /// GPU work), read into the session report's history line
 static SECOND: Mutex<String> = Mutex::new(String::new());
@@ -68,10 +79,13 @@ pub fn second() -> String {
     SECOND.lock().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
+fn epoch() -> Instant {
+    *journal().epoch.get_or_insert_with(Instant::now)
+}
+
+/// Seconds on the journal's clock (from `begin_session` or its first use).
 pub fn seconds() -> f64 {
-    let mut journal = journal();
-    let epoch = *journal.epoch.get_or_insert_with(Instant::now);
-    epoch.elapsed().as_secs_f64()
+    epoch().elapsed().as_secs_f64()
 }
 
 fn journal() -> std::sync::MutexGuard<'static, Journal> {
@@ -145,35 +159,94 @@ pub fn report() -> String {
 const PROBE_PERIOD: std::time::Duration = std::time::Duration::from_millis(5);
 const PROBE_LATE_MS: f64 = 30.0;
 
-/// Starts the host probe (once): a thread sleeping `PROBE_PERIOD` at a time that journals
-/// each oversleep over `PROBE_LATE_MS` — the whole process stood still (the host's scheduler,
-/// memory reclaim), not one of our threads
-pub fn start_host_probe() {
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    STARTED.call_once(|| {
-        let _ = std::thread::Builder::new()
-            .name("frey-probe".into())
-            .spawn(|| loop {
-                let start = seconds();
-                std::thread::sleep(PROBE_PERIOD);
-                let end = seconds();
-                let late = (end - start) * 1e3 - PROBE_PERIOD.as_secs_f64() * 1e3;
-                if late >= PROBE_LATE_MS {
-                    note(start, end, || {
-                        format!(
-                            "host: a {:.0} ms sleep took {:.0} ms (the process stood still)",
-                            PROBE_PERIOD.as_secs_f64() * 1e3,
-                            (end - start) * 1e3
-                        )
-                    });
-                }
-            });
-    });
+/// Optional host scheduling diagnostics. Stop before the next title resets the clock.
+struct HostProbe {
+    stop: std::sync::mpsc::Sender<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for HostProbe {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn probe_enabled(setting: Option<&str>, android: bool) -> bool {
+    match setting {
+        Some("0") => false,
+        Some("1") => true,
+        _ => !android,
+    }
+}
+
+/// FREY_HOST_PROBE=1 enables the 5 ms timer on Android. Other journal sources
+/// (including frame gaps and GPU waits) run independently of this thread.
+fn start_host_probe() -> Option<HostProbe> {
+    if !probe_enabled(
+        std::env::var("FREY_HOST_PROBE").ok().as_deref(),
+        cfg!(target_os = "android"),
+    ) {
+        return None;
+    }
+    spawn_probe()
+}
+
+fn spawn_probe() -> Option<HostProbe> {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    let (stop, receiver) = channel();
+    let epoch = epoch();
+    let thread = std::thread::Builder::new()
+        .name("frey-probe".into())
+        .spawn(move || loop {
+            let start = epoch.elapsed().as_secs_f64();
+            if receiver.recv_timeout(PROBE_PERIOD) != Err(RecvTimeoutError::Timeout) {
+                break;
+            }
+            let end = epoch.elapsed().as_secs_f64();
+            let late = (end - start) * 1e3 - PROBE_PERIOD.as_secs_f64() * 1e3;
+            if late >= PROBE_LATE_MS {
+                note(start, end, || {
+                    format!(
+                        "host: a {:.0} ms wait took {:.0} ms",
+                        PROBE_PERIOD.as_secs_f64() * 1e3,
+                        (end - start) * 1e3
+                    )
+                });
+            }
+        })
+        .ok()?;
+    Some(HostProbe {
+        stop,
+        thread: Some(thread),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn android_probe_is_opt_in_and_desktop_can_opt_out() {
+        assert!(!probe_enabled(None, true));
+        assert!(probe_enabled(Some("1"), true));
+        assert!(probe_enabled(None, false));
+        assert!(!probe_enabled(Some("0"), false));
+    }
+
+    #[test]
+    fn dropping_a_session_stops_its_probe() {
+        for _ in 0..2 {
+            let session = JournalSession {
+                _probe: spawn_probe(),
+            };
+            let sender = session._probe.as_ref().unwrap().stop.clone();
+            drop(session);
+            assert!(sender.send(()).is_err());
+        }
+    }
 
     #[test]
     fn a_freeze_lists_the_events_overlapping_it() {

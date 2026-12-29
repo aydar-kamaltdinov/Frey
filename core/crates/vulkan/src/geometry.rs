@@ -350,14 +350,18 @@ fn indices_from_source(
             if let Some(mode) = dbg.log_patches {
                 log_patch_draw(bus, draw, source, mode);
             }
-            let patches = patch_cells(bus, source, QUAD_PATCH);
+            let patches = patch_cells(source, QUAD_PATCH, patch_levels(bus));
             let quad = dbg.patch.unwrap_or(shader::PATCH_QUAD) & shader::PATCH_QUAD != 0;
-            patch_grid(&patches, quad, source);
+            patch_grid(patches, quad, words);
+            std::mem::swap(words, source);
             vk::PrimitiveTopology::TRIANGLE_LIST
         }
         TRIANGLE_PATCH => {
-            let patches = patch_cells(bus, source, TRIANGLE_PATCH);
-            triangle_patch_grid(&patches, source);
+            triangle_patch_grid(
+                patch_cells(source, TRIANGLE_PATCH, patch_levels(bus)),
+                words,
+            );
+            std::mem::swap(words, source);
             vk::PrimitiveTopology::TRIANGLE_LIST
         }
         other => {
@@ -510,6 +514,16 @@ pub(crate) fn expand_rectangles(
     Ok(out)
 }
 
+/// The mode and level bits used both for grid selection and in the index cache key.
+pub(crate) fn patch_levels(bus: &mut dyn GpuBus) -> [u32; 3] {
+    let r = bus.registers();
+    [
+        r.get(reg::VGT_HOS_CNTL) & TESS_MODE_MASK,
+        r.get(reg::VGT_HOS_MIN_TESS_LEVEL),
+        r.get(reg::VGT_HOS_MAX_TESS_LEVEL),
+    ]
+}
+
 /// Each patch of a draw as (its number, segments a side), from the raw indices (with
 /// VGT_INDX_OFFSET added, except adaptive draws': their values are edge factors).
 /// Adaptive mode reads a factor per edge: the largest of a patch's edges, clamped to
@@ -519,30 +533,34 @@ pub(crate) fn expand_rectangles(
 /// VGT_GRP_INDEX_32, "with index offset and clamp": Fable II's colour terrain sets
 /// VGT_GROUP_VECT_0_FMT_CNTL so, a patch a draw, the offset choosing the quarter of the cell;
 /// rebuilt from 0, every draw took the first quarter). Adaptive draws' patches count from 0
-pub(crate) fn patch_cells(bus: &mut dyn GpuBus, source: &[u32], primitive: u32) -> Vec<(u32, u32)> {
-    let r = bus.registers();
-    let adaptive = r.get(reg::VGT_HOS_CNTL) & TESS_MODE_MASK == TESS_MODE_ADAPTIVE;
-    let (min_level, max_level) = (
-        f32::from_bits(r.get(reg::VGT_HOS_MIN_TESS_LEVEL)),
-        f32::from_bits(r.get(reg::VGT_HOS_MAX_TESS_LEVEL)),
-    );
-    if adaptive {
-        source
-            .chunks_exact(primitive::patch_edges(primitive))
-            .enumerate()
-            .map(|(p, edges)| {
-                let level = edges
+pub(crate) fn patch_cells(
+    source: &[u32],
+    primitive: u32,
+    [mode, min, max]: [u32; 3],
+) -> impl Iterator<Item = (u32, u32)> + '_ {
+    let adaptive = mode == TESS_MODE_ADAPTIVE;
+    let (min_level, max_level) = (f32::from_bits(min), f32::from_bits(max));
+    let words = if adaptive {
+        primitive::patch_edges(primitive)
+    } else {
+        1
+    };
+    let fixed = patch_segments(max_level);
+    source
+        .chunks_exact(words)
+        .enumerate()
+        .map(move |(p, data)| {
+            if adaptive {
+                let level = data
                     .iter()
                     .map(|&f| f32::from_bits(f))
                     .fold(min_level, f32::max)
                     .min(max_level);
                 (p as u32, patch_segments(level))
-            })
-            .collect()
-    } else {
-        let segments = patch_segments(max_level);
-        source.iter().map(|&p| (p, segments)).collect()
-    }
+            } else {
+                (data[0], fixed)
+            }
+        })
 }
 
 /// The packed patch and segment fields to add to the compact grid's local indices, and
@@ -577,10 +595,14 @@ pub(crate) fn quad_grid_template(segments: u32) -> impl Iterator<Item = [u16; 6]
 /// The index list of quad patches `patches` into `source`: with `quad`, each grid square as
 /// two triangles, (0,0) (1,0) (1,1) and (0,0) (1,1) (0,1), the corner order of an
 /// untessellated patch (`shader::quad_patch_vertex`); else three corners a patch
-pub(crate) fn patch_grid(patches: &[(u32, u32)], quad: bool, source: &mut Vec<u32>) {
+pub(crate) fn patch_grid(
+    patches: impl IntoIterator<Item = (u32, u32)>,
+    quad: bool,
+    source: &mut Vec<u32>,
+) {
     source.clear();
     if quad {
-        for &(p, segments) in patches {
+        for (p, segments) in patches {
             let vertex = |j, i| shader::quad_patch_vertex(p, segments, j, i);
             for cell in quad_grid_cells(segments, vertex) {
                 source.extend_from_slice(&cell);
@@ -589,26 +611,37 @@ pub(crate) fn patch_grid(patches: &[(u32, u32)], quad: bool, source: &mut Vec<u3
     } else {
         source.extend(
             patches
-                .iter()
-                .flat_map(|&(p, _)| (0..3).map(move |k| p.wrapping_mul(3).wrapping_add(k))),
+                .into_iter()
+                .flat_map(|(p, _)| (0..3).map(move |k| p.wrapping_mul(3).wrapping_add(k))),
         );
     }
 }
 
 /// The index list of triangle patches `patches` into `source`: the grid cells of a quad patch
 /// below its diagonal i + j = S, cut along that direction (`shader::PATCH_TRIANGLE`)
-pub(crate) fn triangle_patch_grid(patches: &[(u32, u32)], source: &mut Vec<u32>) {
+pub(crate) fn triangle_patch_grid(
+    patches: impl IntoIterator<Item = (u32, u32)>,
+    source: &mut Vec<u32>,
+) {
     source.clear();
-    for &(p, segments) in patches {
+    for (p, segments) in patches {
         let vertex = |j, i| shader::quad_patch_vertex(p, segments, j, i);
         for j in 0..segments {
-            for i in 0..segments - j {
+            // Every row ends on the diagonal with one triangle. All preceding
+            // cells contribute both triangles, in the same winding order.
+            let last = segments - j - 1;
+            for i in 0..last {
                 let (right, up) = (vertex(j, i + 1), vertex(j + 1, i));
-                source.extend_from_slice(&[vertex(j, i), right, up]);
-                if i + j + 1 < segments {
-                    source.extend_from_slice(&[right, vertex(j + 1, i + 1), up]);
-                }
+                source.extend_from_slice(&[
+                    vertex(j, i),
+                    right,
+                    up,
+                    right,
+                    vertex(j + 1, i + 1),
+                    up,
+                ]);
             }
+            source.extend_from_slice(&[vertex(j, last), vertex(j, last + 1), vertex(j + 1, last)]);
         }
     }
 }
@@ -618,10 +651,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn adaptive_cells_keep_patch_order_and_ignore_incomplete_edges() {
+        let levels = [TESS_MODE_ADAPTIVE, 1.0f32.to_bits(), 4.0f32.to_bits()];
+        let factors = [f32::NAN, 0.0, 0.5, 2.5, 0.0, 0.0, 6.0, 0.0, 0.0, 9.0].map(f32::to_bits);
+        for (primitive, expected) in [
+            (primitive::TRIANGLE_PATCH, &[(0, 2), (1, 4), (2, 5)][..]),
+            (primitive::QUAD_PATCH, &[(0, 4), (1, 5)][..]),
+        ] {
+            let cells = patch_cells(&factors, primitive, levels);
+            assert_eq!(cells.collect::<Vec<_>>(), expected);
+        }
+        let fixed = patch_cells(&[2, 9], primitive::QUAD_PATCH, [0, 0, 1.5f32.to_bits()]);
+        assert_eq!(fixed.collect::<Vec<_>>(), [(2, 3), (9, 3)]);
+    }
+
+    #[test]
     fn a_triangle_patch_is_cut_into_segments_squared_triangles_of_one_winding() {
         let mut list = Vec::new();
         for segments in 1..=MAX_PATCH_SEGMENTS {
-            triangle_patch_grid(&[(5, segments)], &mut list);
+            triangle_patch_grid([(5, segments)], &mut list);
             assert_eq!(list.len() as u32, segments * segments * 3);
             for triangle in list.chunks_exact(3) {
                 let [a, b, c] = [0, 1, 2].map(|k| {
@@ -675,7 +723,7 @@ mod tests {
                 assert_eq!(cell, [a, a + 1, a + 65, a, a + 65, a + 64]);
             }
             for patch in [0, 1, 127, 0x3fff, 0x4000, 0x7fff, 0x8000, u32::MAX] {
-                patch_grid(&[(patch, segments)], true, &mut reference);
+                patch_grid([(patch, segments)], true, &mut reference);
                 let maximum = reference.iter().copied().max().unwrap();
                 match patch_grid_vertex_offset(patch, segments) {
                     Some((offset, effective_maximum)) => {

@@ -78,7 +78,8 @@ impl Builder {
             (coords, Some(corner))
         } else {
             let vertex = self.initial_channels[0][0].expect("vertex input declared");
-            self.body.result(op::CONVERT_S_TO_F, self.float, vertex, &[index]);
+            self.body
+                .result(op::CONVERT_S_TO_F, self.float, vertex, &[index]);
             ([vertex, zero, zero, zero], None)
         };
         self.define_input(0, op::COMPOSITE_CONSTRUCT, &r0, needs_array);

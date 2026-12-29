@@ -3,11 +3,15 @@
 
 package dev.frey.emu.run
 
+import androidx.lifecycle.Lifecycle
 import java.util.concurrent.Executors
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -15,6 +19,77 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class EmulationSessionsTest {
+    @Test
+    fun recordingCallbackExpiresWhenItsSessionCloses() {
+        val owner = UiSession(7L)
+        var current: UiSession? = owner
+        val recordings = mutableListOf<Long>()
+        val record = owner.recordFrames({ current }) { recordings.add(it) }
+
+        record()
+        current = null
+        record()
+        current = UiSession(owner.handle)
+        record()
+        assertEquals(listOf(7L), recordings)
+    }
+
+    @Test
+    fun signinCallbackForwardsCancellationOnlyToItsOwnSession() {
+        val owner = UiSession(5L)
+        var current: UiSession? = owner
+        val answers = mutableListOf<Pair<Long, String?>>()
+        val answer = owner.answerSignin({ current }) { handle, name -> answers.add(handle to name) }
+
+        answer(null)
+        current = null
+        answer("Late")
+        current = UiSession(owner.handle)
+        answer("Reused")
+        assertEquals(listOf(5L to null), answers)
+    }
+
+    @Test
+    fun stoppedActivityKeepsTheSameHandleAndResumesOnlyWhenVisible() = runBlocking {
+        val visibility = MutableStateFlow(Lifecycle.State.STARTED)
+        val events = mutableListOf<String>()
+        val owner = launch(start = CoroutineStart.UNDISPATCHED) {
+            EmulationSessions(Dispatchers.Unconfined).run(
+                open = { 5L },
+                publish = {},
+                close = { events.add("close $it") },
+            ) { handle ->
+                visibility.awaitVisible { error("visible") }
+                events.add("run $handle")
+                visibility.value = Lifecycle.State.CREATED
+                visibility.awaitVisible { events.add("pause $handle") }
+                events.add("run $handle")
+            }
+        }
+        assertEquals(listOf("run 5", "pause 5"), events)
+        visibility.value = Lifecycle.State.STARTED
+        owner.join()
+        assertEquals(listOf("run 5", "pause 5", "run 5", "close 5"), events)
+    }
+
+    @Test
+    fun leavingWhileStoppedClosesWithoutResuming() = runBlocking {
+        val visibility = MutableStateFlow(Lifecycle.State.CREATED)
+        val events = mutableListOf<String>()
+        val owner = launch(start = CoroutineStart.UNDISPATCHED) {
+            EmulationSessions(Dispatchers.Unconfined).run(
+                open = { 7L },
+                publish = {},
+                close = { events.add("close $it") },
+            ) { handle ->
+                visibility.awaitVisible { events.add("pause $handle") }
+                error("cancelled session resumed")
+            }
+        }
+        owner.cancelAndJoin()
+        assertEquals(listOf("pause 7", "close 7"), events)
+    }
+
     @Test
     fun cancelledSessionReleasesHandleBeforeNextOpen() {
         Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { ui ->

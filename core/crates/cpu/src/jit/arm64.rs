@@ -159,11 +159,6 @@ pub fn casal(wide: bool, s: Reg, t: Reg, n: Reg) -> u32 {
     (if wide { 0xC8E0_FC00 } else { 0x88E0_FC00 }) | (s << 16) | (n << 5) | t
 }
 
-/// LDADDAL Ws/Xs, Wt/Xt, [Xn] (LSE): [Xn] += s atomically, t gets the old value.
-pub fn ldaddal(wide: bool, s: Reg, t: Reg, n: Reg) -> u32 {
-    (if wide { 0xF8E0_0000 } else { 0xB8E0_0000 }) | (s << 16) | (n << 5) | t
-}
-
 /// LDAR Wt/Xt, [Xn]: a load with acquire.
 pub fn ldar(wide: bool, t: Reg, n: Reg) -> u32 {
     (if wide { 0xC8DF_FC00 } else { 0x88DF_FC00 }) | (n << 5) | t
@@ -208,6 +203,11 @@ pub fn load_store_register(bytes: u32, load: bool, t: Reg, n: Reg, m: Reg, scale
         | t
 }
 
+/// LDR/STR at [Xn, Wm, UXTW] (option 010 instead of 011).
+pub fn load_store_uxtw(bytes: u32, load: bool, t: Reg, n: Reg, m: Reg) -> u32 {
+    load_store_register(bytes, load, t, n, m, false) & !(1 << 13)
+}
+
 /// STP / LDP Xa, Xb, [SP, #offset]! / [SP], #offset / [SP, #offset].
 pub fn stp_pre(a: Reg, b: Reg, offset: i32) -> u32 {
     0xA980_0000 | ((((offset / 8) as u32) & 0x7f) << 15) | (b << 10) | (SP << 5) | a
@@ -249,20 +249,14 @@ pub fn sub_imm(wide: bool, d: Reg, n: Reg, imm: u32) -> u32 {
     debug_assert!(imm < 4096);
     sf(wide) | 0x5100_0000 | (imm << 10) | (n << 5) | d
 }
-/// SUBS Rd, Rn, #imm12 with optional LSL #12 (sets the flags: LO when the result wrapped below zero)
+/// SUBS Rd, Rn, #imm12. LS holds when the subtraction borrows or yields zero.
 pub fn subs_imm(wide: bool, d: Reg, n: Reg, imm: u32) -> u32 {
-    let field = if imm < 4096 {
-        imm
-    } else {
-        debug_assert!(imm < 1 << 24 && imm & 0xFFF == 0);
-        (1 << 12) | (imm >> 12)
-    };
-    sf(wide) | 0x7100_0000 | (field << 10) | (n << 5) | d
+    debug_assert!(imm < 4096);
+    sf(wide) | 0x7100_0000 | (imm << 10) | (n << 5) | d
 }
 /// CMP Rn, #imm12 (SUBS ZR).
 pub fn cmp_imm(wide: bool, n: Reg, imm: u32) -> u32 {
-    debug_assert!(imm < 4096);
-    sf(wide) | 0x7100_001F | (imm << 10) | (n << 5)
+    subs_imm(wide, ZR, n, imm)
 }
 
 /// CMN Rn, #imm12 (ADDS ZR, Rn, #imm): compares with -imm.
@@ -275,6 +269,12 @@ pub fn cmn_imm(wide: bool, n: Reg, imm: u32) -> u32 {
 pub fn ccmn_imm(wide: bool, n: Reg, imm: u32, condition: u32) -> u32 {
     debug_assert!(imm < 32 && condition < 16);
     sf(wide) | 0x3A40_0800 | (imm << 16) | (condition << 12) | (n << 5)
+}
+
+/// CCMP Xn, Xm, #0, cond. A false condition leaves Z clear.
+pub fn ccmp_x(n: Reg, m: Reg, condition: u32) -> u32 {
+    debug_assert!(condition < 16);
+    0xFA40_0000 | (m << 16) | (condition << 12) | (n << 5)
 }
 
 /// ADD / SUB Rd, Rn, Rm, LSL #shift.
@@ -540,9 +540,9 @@ pub fn cset(d: Reg, condition: u32) -> u32 {
     0x1A9F_07E0 | ((condition ^ 1) << 12) | d
 }
 
-/// CINC Wd, Wn, condition: conditional increment without changing NZCV.
-pub fn cinc(d: Reg, n: Reg, condition: u32) -> u32 {
-    0x1A80_0400 | (n << 16) | ((condition ^ 1) << 12) | (n << 5) | d
+/// CINC Rd, Rn, condition: conditional increment without changing NZCV.
+pub fn cinc(wide: bool, d: Reg, n: Reg, condition: u32) -> u32 {
+    sf(wide) | 0x1A80_0400 | (n << 16) | ((condition ^ 1) << 12) | (n << 5) | d
 }
 /// CSEL Rd, Rn, Rm, cond.
 pub fn csel(wide: bool, d: Reg, n: Reg, m: Reg, condition: u32) -> u32 {
@@ -1777,10 +1777,17 @@ mod system_assembler {
                 load_store_register(4, false, 13, 22, 10, false),
                 "str w13, [x22, x10]",
             ),
+            (
+                load_store_uxtw(8, true, 9, 26, 9),
+                "ldr x9, [x26, w9, uxtw]",
+            ),
+            (
+                load_store_uxtw(4, false, 6, 26, 3),
+                "str w6, [x26, w3, uxtw]",
+            ),
             (stp(19, 20, 16), "stp x19, x20, [sp, #16]"),
             (ldp(23, 24, 48), "ldp x23, x24, [sp, #48]"),
             (add_imm(false, 24, 9, 0x7ff), "add w24, w9, #0x7ff"),
-            (subs_imm(true, 9, 9, 4096), "subs x9, x9, #1, lsl #12"),
             (sub_imm(true, 9, 9, 1), "sub x9, x9, #1"),
             (cmp_imm(false, 11, 0xffc), "cmp w11, #0xffc"),
             (add_reg(true, 10, 11, 10, 12), "add x10, x11, x10, lsl #12"),
@@ -1831,8 +1838,11 @@ mod system_assembler {
             (eor_one(10, 10), "eor w10, w10, #1"),
             (ccmn_imm(false, 3, 1, cond::EQ), "ccmn w3, #1, #0, eq"),
             (ccmn_imm(true, 12, 31, cond::NE), "ccmn x12, #31, #0, ne"),
+            (ccmp_x(13, 11, cond::HI), "ccmp x13, x11, #0, hi"),
+            (ccmp_x(13, 11, cond::LO), "ccmp x13, x11, #0, lo"),
             (cset(11, cond::LT), "cset w11, lt"),
             (cset(11, cond::HI), "cset w11, hi"),
+            (cinc(true, 11, 20, cond::LT), "cinc x11, x20, lt"),
             (csel(false, 12, 12, 13, cond::NE), "csel w12, w12, w13, ne"),
             (csel(true, 12, 12, 13, cond::EQ), "csel x12, x12, x13, eq"),
             (ret(), "ret"),

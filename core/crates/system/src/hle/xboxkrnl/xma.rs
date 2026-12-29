@@ -10,7 +10,7 @@ use frey_gpu::bus::physical_address;
 
 use super::super::{status, Call, Failure, Outcome};
 use crate::memory::map::PHYSICAL_64K_BASE;
-use crate::memory::xma::CONTEXT_BYTES;
+use crate::memory::xma::{ContextMask, CONTEXT_BYTES};
 use crate::memory::xma_decoder::{
     Then, INPUT_VALID, OFFSET_MASK, OUTPUT_VALID, PACKET_COUNT_MASK, STEREO,
 };
@@ -49,14 +49,35 @@ pub fn xma_create_context(call: &mut Call) -> Result<Outcome, Failure> {
 pub fn xma_release_context(call: &mut Call) -> Result<Outcome, Failure> {
     let context = call.argument_u32(0);
     if let Some(number) = number_of(call.memory, context) {
-        call.memory.xma().release(number);
+        call.memory.with_xma_context(
+            number,
+            |memory| {
+                memory.update_xma(|hw| hw.release(number));
+                Ok(())
+            },
+            Then::Nothing,
+        )?;
     }
     Ok(Outcome::Return(0))
 }
 
 /// The number of the context at guest address `context`
 fn number_of(memory: &GuestMemory, context: u32) -> Option<u32> {
-    memory.xma().number_of(physical_address(context))
+    memory.xma_context_number(physical_address(context))
+}
+
+/// Match the kernel's success result for an unknown context. A false result
+/// asks the caller to enter the full disable / block path with the original ABI.
+pub(crate) fn try_disable(
+    memory: &mut GuestMemory,
+    context: u32,
+    wait: bool,
+) -> Result<bool, MemoryFault> {
+    let Some(number) = number_of(memory, context) else {
+        return Ok(true);
+    };
+    memory.finish_xma(ContextMask::of(number))?;
+    Ok(memory.update_xma(|hw| hw.try_disable(number, wait)))
 }
 
 /// The XMA calls workers make most (Far Cry 3: 6 million in a few minutes, each a question
@@ -68,11 +89,39 @@ pub(crate) enum XmaQuery {
     IsInputBuffer0Valid,
     IsInputBuffer1Valid,
     IsOutputBufferValid,
+    InputBufferReadOffset,
     OutputBufferReadOffset,
     OutputBufferWriteOffset,
 }
 
 impl XmaQuery {
+    /// The exact context word behind each register-only reply. Enable and
+    /// disable change decoder state and cannot participate in a read wait.
+    fn field(self) -> Option<(u32, u32, u32)> {
+        Some(match self {
+            Self::IsInputBuffer0Valid => (0, INPUT_VALID[0], INPUT_VALID[0].trailing_zeros()),
+            Self::IsInputBuffer1Valid => (0, INPUT_VALID[1], INPUT_VALID[1].trailing_zeros()),
+            Self::IsOutputBufferValid => (1, OUTPUT_VALID, OUTPUT_VALID.trailing_zeros()),
+            Self::InputBufferReadOffset => (WORD_INPUT_OFFSET, OFFSET_MASK, 0),
+            Self::OutputBufferReadOffset => (WORD_OUTPUT_READ, BLOCKS_MASK, 0),
+            Self::OutputBufferWriteOffset => (0, u32::MAX, WRITE_OFFSET_SHIFT),
+            Self::Enable | Self::Disable => return None,
+        })
+    }
+
+    pub(crate) fn dependency(
+        self,
+        memory: &GuestMemory,
+        context: u32,
+        result: u64,
+    ) -> Option<(u32, u32)> {
+        let (index, mask, shift) = self.field()?;
+        number_of(memory, context)?;
+        let address = context.checked_add(4 * index)?;
+        let word = memory.poll_input_word(address)?;
+        (u64::from((word & mask) >> shift) == result).then_some((address, word))
+    }
+
     pub(crate) fn by_name(name: &str) -> Option<Self> {
         Some(match name {
             "XMAEnableContext" => Self::Enable,
@@ -80,6 +129,7 @@ impl XmaQuery {
             "XMAIsInputBuffer0Valid" => Self::IsInputBuffer0Valid,
             "XMAIsInputBuffer1Valid" => Self::IsInputBuffer1Valid,
             "XMAIsOutputBufferValid" => Self::IsOutputBufferValid,
+            "XMAGetInputBufferReadOffset" => Self::InputBufferReadOffset,
             "XMAGetOutputBufferReadOffset" => Self::OutputBufferReadOffset,
             "XMAGetOutputBufferWriteOffset" => Self::OutputBufferWriteOffset,
             _ => return None,
@@ -97,30 +147,25 @@ pub(crate) fn answer(
     let Some(number) = number_of(memory, context) else {
         return Ok(0);
     };
-    let word = |memory: &mut GuestMemory, index: u32| memory.read_u32(context + 4 * index);
-    Ok(match query {
+    let result = match query {
         XmaQuery::Enable => {
-            let enable = |memory: &mut GuestMemory| {
-                memory.xma().enable(number);
-                Ok(0)
-            };
-            memory.with_xma_context(number, enable, Then::Decode)?
+            // Serialize with the decoder as for a context edit. Enable and
+            // queue the context in one register lock acquisition.
+            let _decoder = memory.xma_decoder();
+            memory.update_xma(|hw| hw.enable(number));
+            0
         }
-        // The decoder works inside the calls that start it, so none is on the context once
-        // this one has its turn: there is nothing to wait for
         XmaQuery::Disable => {
-            let disable = |memory: &mut GuestMemory| {
-                memory.xma().enabled.remove(&number);
-                Ok(0)
-            };
-            memory.with_xma_context(number, disable, Then::Nothing)?
+            memory.finish_xma(ContextMask::of(number))?;
+            memory.update_xma(|hw| hw.disable(number));
+            0
         }
-        XmaQuery::IsInputBuffer0Valid => u32::from(word(memory, 0)? & INPUT_VALID[0] != 0),
-        XmaQuery::IsInputBuffer1Valid => u32::from(word(memory, 0)? & INPUT_VALID[1] != 0),
-        XmaQuery::IsOutputBufferValid => u32::from(word(memory, 1)? & OUTPUT_VALID != 0),
-        XmaQuery::OutputBufferReadOffset => word(memory, WORD_OUTPUT_READ)? & BLOCKS_MASK,
-        XmaQuery::OutputBufferWriteOffset => word(memory, 0)? >> WRITE_OFFSET_SHIFT,
-    })
+        query => {
+            let (index, mask, shift) = query.field().unwrap();
+            (memory.read_u32(context + 4 * index)? & mask) >> shift
+        }
+    };
+    Ok(result)
 }
 
 /// A query through the kernel (`answer`)
@@ -200,10 +245,11 @@ pub fn xma_initialize_context(call: &mut Call) -> Result<Outcome, Failure> {
         for (index, &word) in words.iter().enumerate() {
             memory.write_u32(context + 4 * index as u32, word)?;
         }
-        let mut xma = memory.xma();
-        xma.enabled.remove(&number);
-        xma.kernel_driven.insert(number);
-        xma.reset.insert(number);
+        memory.update_xma(|hw| {
+            hw.disable(number);
+            hw.kernel_driven.insert(number);
+            hw.reset.insert(number);
+        });
         Ok(())
     };
     call.memory
@@ -284,12 +330,7 @@ pub fn xma_set_input_buffer_read_offset(call: &mut Call) -> Result<Outcome, Fail
 
 /// XMAGetInputBufferReadOffset(XMA_CONTEXT*): in bits
 pub fn xma_get_input_buffer_read_offset(call: &mut Call) -> Result<Outcome, Failure> {
-    let context = call.argument_u32(0);
-    if number_of(call.memory, context).is_none() {
-        return Ok(Outcome::Return(0));
-    }
-    let word = call.memory.read_u32(context + 4 * WORD_INPUT_OFFSET)?;
-    Ok(Outcome::Return(u64::from(word & OFFSET_MASK)))
+    query(call, XmaQuery::InputBufferReadOffset)
 }
 
 /// XMASetLoopData(XMA_CONTEXT*, XMA_LOOP_DATA*): the decoder does not apply loops
@@ -306,11 +347,60 @@ pub fn xma_enable_context(call: &mut Call) -> Result<Outcome, Failure> {
 
 /// XMADisableContext(XMA_CONTEXT*, BOOL wait) (NFS 825E083C: r4 = 1, 825E09A4: r4 = 0)
 pub fn xma_disable_context(call: &mut Call) -> Result<Outcome, Failure> {
-    query(call, XmaQuery::Disable)
+    let result = query(call, XmaQuery::Disable)?;
+    if call.argument_u32(1) != 0 {
+        return xma_block_while_in_use(call);
+    }
+    Ok(result)
 }
 
-/// XMABlockWhileInUse(XMA_CONTEXT*): the decoder is done with a context when the call that
-/// started it returns
-pub fn xma_block_while_in_use(_call: &mut Call) -> Result<Outcome, Failure> {
+/// XMABlockWhileInUse waits on this decoder context only.
+pub fn xma_block_while_in_use(call: &mut Call) -> Result<Outcome, Failure> {
+    use crate::kernel::scheduler::{Wait, WaitKind};
+    if let Some(number) = number_of(call.memory, call.argument_u32(0)) {
+        if call.memory.xma().wait_while_in_use(number) {
+            return Ok(Outcome::Wait(Wait {
+                objects: Vec::new(),
+                kind: WaitKind::Xma(number),
+                deadline: None,
+            }));
+        }
+    }
     Ok(Outcome::Return(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::map::{physical_to_window, PHYSICAL_4K_BASE};
+
+    #[test]
+    fn xma_queries_read_live_aliases_without_the_register_lock() {
+        let mut memory = GuestMemory::new();
+        let mut reader = memory.view();
+        let array = memory.xma_context_array();
+        let context = PHYSICAL_64K_BASE | array;
+        let alias = physical_to_window(array, PHYSICAL_4K_BASE);
+        let (send, receive) = std::sync::mpsc::channel();
+        let held = memory.xma();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let offset = XmaQuery::OutputBufferWriteOffset;
+                let valid = XmaQuery::IsInputBuffer0Valid;
+                reader
+                    .write_u32(context, (5 << WRITE_OFFSET_SHIFT) | INPUT_VALID[0])
+                    .unwrap();
+                assert_eq!(answer(&mut reader, offset, alias).unwrap(), 5);
+                assert_eq!(answer(&mut reader, valid, alias).unwrap(), 1);
+                reader.write_u32(alias, 7 << WRITE_OFFSET_SHIFT).unwrap();
+                assert_eq!(answer(&mut reader, offset, context).unwrap(), 7);
+                assert_eq!(answer(&mut reader, valid, context).unwrap(), 0);
+                assert_eq!(answer(&mut reader, offset, context + 4).unwrap(), 0);
+                let _ = send.send(());
+            });
+            let result = receive.recv_timeout(std::time::Duration::from_secs(2));
+            drop(held);
+            result.expect("context queries must progress while the register lock is held");
+        });
+    }
 }

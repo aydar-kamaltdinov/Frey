@@ -26,7 +26,7 @@ impl Completion {
     ) -> Self {
         let selected = if wait.kind == WaitKind::Any && result != status::TIMEOUT {
             wait.objects
-                .get(result as usize)
+                .get((result & !status::ABANDONED_WAIT_0) as usize)
                 .map(|&address| (address, objects::object_type(memory, address).ok()))
         } else {
             None
@@ -49,7 +49,11 @@ impl fmt::Display for Completion {
                 Some(kind) => write!(f, "{kind:?} ")?,
                 None => write!(f, "object ")?,
             }
-            write!(f, "{address:08X} (index {})", self.result)?;
+            write!(
+                f,
+                "{address:08X} (index {})",
+                self.result & !status::ABANDONED_WAIT_0
+            )?;
         } else if self.result == status::TIMEOUT {
             write!(f, "deadline expired")?;
         } else if matches!(self.kind, WaitKind::IoCompletion(_)) {

@@ -301,6 +301,10 @@ fn pack(mnemonic: &str) -> Option<(Narrow, u32)> {
 const SINGLE_EXPONENT_SHIFT: u32 = 23;
 const SINGLE_EXPONENT_BITS: u32 = 8;
 const SINGLE_EXPONENT_MAX: u32 = 255;
+/// One quarter of the largest finite power of two in f32. MOVI can
+/// broadcast this limit using just the top byte of each word.
+const DOT_PRODUCT_LIMIT: u32 = (SINGLE_EXPONENT_MAX - 1 - 4u32.ilog2()) << SINGLE_EXPONENT_SHIFT;
+const _: () = assert!(DOT_PRODUCT_LIMIT.trailing_zeros() >= 24);
 /// Single-precision quiet-NaN bit (`0x0040_0000 = 0x40 << 16`, `MOVI Vd.4S, #0x40, LSL #16`).
 const SINGLE_QUIET_NAN_BYTE: u32 = 0x40;
 const SINGLE_QUIET_NAN_SHIFT: u32 = 16;
@@ -433,51 +437,69 @@ impl Emitter<'_> {
         self.emit(arm64::simd3(simd::BIT, 0, RESULT, THIRD, TEMP));
     }
 
-    /// vmsum3fp128 / vmsum4fp128 with one rounding (interpreter `dot`): with the stepwise sum
-    /// of the factors TABLE × SECOND in RESULT, replaces it by the products and their sum in
-    /// double precision rounded once to single, unless the stepwise sum is not finite (its NaN
-    /// and overflow rules stand). Clobbers THIRD, TEMP, WRAPPED, A, B.
-    fn exact_dot(&mut self, count: u32) {
-        use host::*;
+    /// The interpreter uses the stepwise f32 sum only if it is non-finite.
+    /// When every rounded product has magnitude below 2^125, each partial
+    /// sum of n <= 4 terms is bounded by n * 2^125, itself representable
+    /// in f32 even after rounding or flushing. FACGT rejects NaNs as well.
+    /// An exceptional fourth lane of a dot3 only takes the longer path.
+    fn dot(&mut self, count: u32, factors: [Reg; 2]) {
+        let [x, y] = factors;
+        self.emit(arm64::simd3(simd::FMUL, 0, RESULT, x, y));
+        self.emit(arm64::movi_words_shifted(TEMP, DOT_PRODUCT_LIMIT >> 24, 24));
+        self.emit(arm64::simd3(simd::FACGT, 0, THIRD, TEMP, RESULT));
+        self.emit(arm64::uminv_bytes(TEMP, THIRD));
+        self.emit(arm64::fmov_to_general(host::A, TEMP));
+        let entry = self.asm.label();
+        self.asm.compare_zero_to(host::A, false, false, entry);
+        // Both paths preserve the factors, including a cached destination
+        // used as an input. Commit the destination only after they rejoin.
+        let exact = self.asm.repair_join(&[
+            (true, RESULT),
+            (true, THIRD),
+            (true, TEMP),
+            (true, WRAPPED),
+            (false, host::A),
+        ]);
+        self.exact_dot(count, factors);
+        let join = self.asm.repair_join(&[]);
+        self.slow.push(super::Slow::DotNanOverflow {
+            entry,
+            exact,
+            join,
+            count,
+            factors,
+        });
+        self.flush(RESULT);
+        self.emit(arm64::dup_element(LANE_WORD, RESULT, RESULT, 0));
+    }
+
+    /// Products and sums in double precision, rounded once to single.
+    fn exact_dot(&mut self, count: u32, [x, y]: [Reg; 2]) {
         // Guest elements 0 and 1 sit in host lanes 3 and 2 (upper half): widen and multiply
         // both in parallel in f64, then add `p0 + p1` (exact f64 addition is commutative).
-        self.emit(arm64::fcvtl_single_to_double(true, TEMP, TABLE));
-        self.emit(arm64::fcvtl_single_to_double(true, WRAPPED, SECOND));
+        self.emit(arm64::fcvtl_single_to_double(true, TEMP, x));
+        self.emit(arm64::fcvtl_single_to_double(true, WRAPPED, y));
         self.emit(arm64::simd3(simd::FMUL, 1, THIRD, TEMP, WRAPPED));
         self.emit(arm64::faddp_double_pair(THIRD, THIRD));
         if count == 3 {
             // Guest element 2 sits in host lane 1; leave host lane 0 (unused element 3) untouched.
-            self.emit(arm64::dup_scalar_word(TEMP, TABLE, 1));
+            self.emit(arm64::dup_scalar_word(TEMP, x, 1));
             self.emit(arm64::fcvt_single_to_double(TEMP, TEMP));
-            self.emit(arm64::dup_scalar_word(WRAPPED, SECOND, 1));
+            self.emit(arm64::dup_scalar_word(WRAPPED, y, 1));
             self.emit(arm64::fcvt_single_to_double(WRAPPED, WRAPPED));
             self.emit(arm64::fp3(arm64::fp::FMUL, TEMP, TEMP, WRAPPED));
             self.emit(arm64::fp3(arm64::fp::FADD, THIRD, THIRD, TEMP));
         } else {
             // Guest elements 2 and 3 sit in host lanes 1 and 0 (lower half): widen and multiply
             // both in parallel, then accumulate `+ p2` (lane 1) followed by `+ p3` (lane 0).
-            self.emit(arm64::fcvtl_single_to_double(false, TEMP, TABLE));
-            self.emit(arm64::fcvtl_single_to_double(false, WRAPPED, SECOND));
+            self.emit(arm64::fcvtl_single_to_double(false, TEMP, x));
+            self.emit(arm64::fcvtl_single_to_double(false, WRAPPED, y));
             self.emit(arm64::simd3(simd::FMUL, 1, TEMP, TEMP, WRAPPED));
             self.emit(arm64::dup_scalar_double(WRAPPED, TEMP, 1));
             self.emit(arm64::fp3(arm64::fp::FADD, THIRD, THIRD, WRAPPED));
             self.emit(arm64::fp3(arm64::fp::FADD, THIRD, THIRD, TEMP));
         }
-        self.emit(arm64::fcvt_double_to_single(THIRD, THIRD));
-        // Exponent 255: the stepwise sum is an infinity or a NaN, keep it
-        self.emit(arm64::fmov_to_general(A, RESULT));
-        self.emit(arm64::ubfx(
-            false,
-            A,
-            A,
-            SINGLE_EXPONENT_SHIFT,
-            SINGLE_EXPONENT_BITS,
-        ));
-        self.emit(arm64::cmp_imm(false, A, SINGLE_EXPONENT_MAX));
-        self.emit(arm64::fmov_to_general(A, RESULT));
-        self.emit(arm64::fmov_to_general(B, THIRD));
-        self.emit(arm64::csel(false, A, A, B, arm64::cond::EQ));
-        self.emit(arm64::fmov_from_general(RESULT, A));
+        self.emit(arm64::fcvt_double_to_single(RESULT, THIRD));
     }
 
     /// VSCR[SAT] |= (RESULT != WRAPPED) (clobbers WRAPPED, A, B).
@@ -697,39 +719,11 @@ impl Emitter<'_> {
                     self.flush(RESULT);
                 }
                 FloatOp::Dot(count, x, y) => {
-                    // Flushed factors, products rounded each, summed element 0 first (host
-                    // lane 3: elements are stored from the top lane down), the sum flushed
                     let vx = self.src_float_vr(x, TABLE);
                     let vy = self.src_float_vr(y, SECOND);
-                    self.flushed_input(TABLE, vx, x);
-                    self.flushed_input(SECOND, vy, y);
-                    // Products in RESULT
-                    self.emit(arm64::simd3(simd::FMUL, 0, RESULT, TABLE, SECOND));
-                    // (p - p) == (p - p) is true in every lane iff all 4 products are finite
-                    // (no NaN operands, no 0 * Inf, no finite * finite overflow to ±Inf).
-                    self.emit(arm64::simd3(simd::FSUB, 0, THIRD, RESULT, RESULT));
-                    self.emit(arm64::simd3(simd::FCMEQ, 0, THIRD, THIRD, THIRD));
-                    self.emit(arm64::uminv_bytes(TEMP, THIRD));
-                    self.emit(arm64::fmov_to_general(host::A, TEMP));
-                    self.emit(arm64::simd3(simd::ORR, 0, THIRD, RESULT, RESULT));
-                    let entry = self.asm.label();
-                    self.asm.compare_zero_to(host::A, false, false, entry);
-                    let join = self.asm.repair_join(&[
-                        (true, RESULT),
-                        (true, THIRD),
-                        (true, TEMP),
-                        (true, WRAPPED),
-                    ]);
-                    self.slow.push(super::Slow::DotNanOverflow { entry, join });
-                    // FADD of quiet NaNs keeps the first (the sum so far)
-                    self.emit(arm64::dup_scalar_word(RESULT, THIRD, 3));
-                    for element in 1..count {
-                        self.emit(arm64::dup_scalar_word(TEMP, THIRD, 3 - element));
-                        self.emit(arm64::fadd_single(RESULT, RESULT, TEMP));
-                    }
-                    self.exact_dot(count);
-                    self.flush(RESULT);
-                    self.emit(arm64::dup_element(2, RESULT, RESULT, 0));
+                    let fx = self.flushed_operand(TABLE, vx, x);
+                    let fy = self.flushed_operand(SECOND, vy, y);
+                    self.dot(count, [fx, fy]);
                 }
             }
             let vd = match wrote_vd {
@@ -1249,14 +1243,18 @@ impl Emitter<'_> {
         self.emit(arm64::simd3(simd::ORR, 0, dst, src, TEMP));
     }
 
-    /// Cold path for `vmsum3fp128` / `vmsum4fp128` when any lane product `RESULT = TABLE * SECOND`
-    /// is NaN or ±Inf: repairs finite-factor overflow to default QNaN and applies VMX operand NaN
-    /// priority into `THIRD` (preserving `TABLE` and `SECOND` for `exact_dot`).
-    pub(super) fn emit_dot_nan_overflow_repair(&mut self) {
+    /// Repair finite-factor overflow to default QNaN and apply VMX operand
+    /// priority before adding. Preserve both inputs for the finite-sum path.
+    pub(super) fn emit_dot_nan_overflow_repair(
+        &mut self,
+        count: u32,
+        [x, y]: [Reg; 2],
+        exact: arm64::Label,
+    ) {
         self.emit(arm64::simd3(simd::FSUB, 0, THIRD, RESULT, RESULT));
         self.emit(arm64::simd3(simd::FCMEQ, 0, THIRD, THIRD, THIRD));
         self.emit(arm64::simd2(simd::NOT, 0, THIRD, THIRD));
-        for factor in [TABLE, SECOND] {
+        for factor in [x, y] {
             self.emit(arm64::simd3(simd::FSUB, 0, TEMP, factor, factor));
             self.emit(arm64::simd3(simd::FCMEQ, 0, TEMP, TEMP, TEMP));
             self.emit(arm64::simd3(simd::AND, 0, THIRD, THIRD, TEMP));
@@ -1267,9 +1265,25 @@ impl Emitter<'_> {
         self.emit(arm64::simd3(simd::ORR, 0, WRAPPED, TEMP, WRAPPED));
         self.emit(arm64::simd3(simd::BSL, 0, THIRD, WRAPPED, RESULT));
         self.emit(arm64::simd3(simd::ORR, 0, RESULT, THIRD, THIRD));
-        self.nan_override(SECOND);
-        self.nan_override(TABLE);
+        self.nan_override(y);
+        self.nan_override(x);
         self.emit(arm64::simd3(simd::ORR, 0, THIRD, RESULT, RESULT));
+        // Guest element 0 is host lane 3. FADD of quiet NaNs keeps the first.
+        self.emit(arm64::dup_scalar_word(RESULT, THIRD, 3));
+        for element in 1..count {
+            self.emit(arm64::dup_scalar_word(TEMP, THIRD, 3 - element));
+            self.emit(arm64::fadd_single(RESULT, RESULT, TEMP));
+        }
+        self.emit(arm64::fmov_to_general(host::A, RESULT));
+        self.emit(arm64::ubfx(
+            false,
+            host::A,
+            host::A,
+            SINGLE_EXPONENT_SHIFT,
+            SINGLE_EXPONENT_BITS,
+        ));
+        self.emit(arm64::cmp_imm(false, host::A, SINGLE_EXPONENT_MAX));
+        self.asm.b_cond_to(arm64::cond::NE, exact);
     }
 
     /// RESULT = v quieted in the lanes where `v` is a NaN (applied from the lowest-priority

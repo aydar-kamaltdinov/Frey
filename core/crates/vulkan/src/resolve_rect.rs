@@ -37,7 +37,11 @@ const SWIZZLE_ONE: u32 = 5;
 const MAX_COPY_COORDINATE: f32 = 1_048_576.0;
 
 /// Exclusive pixel bounds [left, top, right, bottom], before the window offset.
-pub(crate) fn rectangle(bus: &mut dyn GpuBus, draw: &Draw<'_>) -> Result<[i32; 4], String> {
+pub(crate) fn rectangle(
+    bus: &mut dyn GpuBus,
+    draw: &Draw<'_>,
+    prepare: impl FnOnce(&mut dyn GpuBus, u32, u32) -> Result<(), String>,
+) -> Result<[i32; 4], String> {
     if draw.primitive() != RECTANGLE_LIST
         || draw.count() != 3
         || draw.source_select() != SOURCE_AUTO
@@ -45,7 +49,13 @@ pub(crate) fn rectangle(bus: &mut dyn GpuBus, draw: &Draw<'_>) -> Result<[i32; 4
         return Err("resolve rectangle: expected three auto-indexed RECTLIST vertices".into());
     }
     let fetch = pass_through_fetch(draw.vertex_shader)?;
-    PositionBuffer::new(bus, fetch)?.bounds(bus, 0)
+    let buffer = PositionBuffer::new(bus, fetch)?;
+    // Copy draws bypass normal vertex upload. Make just the three float2
+    // positions, including their stride gaps, readable before decoding.
+    let first = buffer.address_of::<8>(0, 0)?;
+    let last = buffer.address_of::<8>(2, 0)?;
+    prepare(bus, first, last - first + 8)?;
+    buffer.bounds(bus, 0)
 }
 
 /// The same checked addresses, endian and pixel center for one resolve or a list of clears.
@@ -88,12 +98,7 @@ impl PositionBuffer {
         })
     }
 
-    fn read<const N: usize>(
-        &self,
-        bus: &mut dyn GpuBus,
-        vertex: u32,
-        component: u32,
-    ) -> Result<[u8; N], String> {
+    fn address_of<const N: usize>(&self, vertex: u32, component: u32) -> Result<u32, String> {
         let word = self
             .start
             .checked_add(vertex)
@@ -105,11 +110,19 @@ impl PositionBuffer {
                     .is_some_and(|end| end <= self.words)
             })
             .ok_or("rectangles: vertex fetch outside its buffer")?;
-        let at = word
-            .checked_mul(4)
+        word.checked_mul(4)
             .and_then(|offset| self.address.checked_add(offset))
             .filter(|&at| at <= frey_gpu::bus::PHYSICAL_MASK - (N as u32 - 1))
-            .ok_or("rectangles: vertex address overflow")?;
+            .ok_or_else(|| "rectangles: vertex address overflow".into())
+    }
+
+    fn read<const N: usize>(
+        &self,
+        bus: &mut dyn GpuBus,
+        vertex: u32,
+        component: u32,
+    ) -> Result<[u8; N], String> {
+        let at = self.address_of::<N>(vertex, component)?;
         let mut bytes = [0; N];
         bus.read_bytes(at, &mut bytes);
         frey_gpu::compressed::swap_endian(&mut bytes, self.endian);
@@ -581,10 +594,17 @@ mod tests {
                 let at = 64 + ((index + 1) * 4 + 1) * 4;
                 bus.memory[at..at + 8].copy_from_slice(&bytes);
             }
-            assert_eq!(rectangle(&mut bus, &draw).unwrap(), [0, 256, 1280, 512]);
+            let prepare = |_: &mut dyn GpuBus, address, bytes| {
+                assert_eq!((address, bytes), (84, 40));
+                Ok(())
+            };
+            assert_eq!(
+                rectangle(&mut bus, &draw, prepare).unwrap(),
+                [0, 256, 1280, 512]
+            );
             bus.registers
                 .set(reg::FETCH_CONSTANTS + 191, (14 << 2) | endian);
-            assert!(rectangle(&mut bus, &draw).is_err());
+            assert!(rectangle(&mut bus, &draw, prepare).is_err());
         }
     }
 

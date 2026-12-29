@@ -6,6 +6,8 @@
 //! stops on a fault the rings are merged by time and printed with the threads' state and the
 //! faulting thread's registers and the memory they point at: what ran at once with what, and
 //! on which objects, from the first crash.
+//! Successful inline calls that simply continue execution are counted in
+//! FastCalls. Include their arguments and timestamps in detailed traces only.
 
 use frey_cpu::memory::Memory;
 
@@ -75,6 +77,7 @@ struct Entry {
 /// One worker's ring
 pub(super) struct Ring {
     worker: usize,
+    detailed: bool,
     capacity: usize,
     entries: Vec<Entry>,
     next: usize,
@@ -82,21 +85,42 @@ pub(super) struct Ring {
 
 impl Ring {
     pub(super) fn new(worker: usize) -> Self {
-        let capacity = ring_events().max(1);
+        let capacity = ring_events();
         Self {
             worker,
+            detailed: capacity != 0
+                && [
+                    "FREY_JOURNAL_EVENTS",
+                    "FREY_TRACE_PC",
+                    "FREY_WATCH",
+                    "FREY_WATCH_VALUE",
+                    "FREY_WATCH_RANGE",
+                    "FREY_WATCH_OBJECT",
+                ]
+                .into_iter()
+                .any(|name| std::env::var_os(name).is_some()),
             capacity,
             entries: Vec::with_capacity(capacity),
             next: 0,
         }
     }
 
+    #[inline]
+    pub(super) fn detailed(&self) -> bool {
+        self.detailed
+    }
+
     pub(super) fn record(&mut self, event: Event) {
-        self.record_at(frey_cpu::jit::trace::now_nanos(), event);
+        if self.capacity != 0 {
+            self.record_at(frey_cpu::jit::trace::now_nanos(), event);
+        }
     }
 
     /// An event with the time it happened (`frey_cpu::jit::trace::now_nanos`)
     pub(super) fn record_at(&mut self, nanos: u64, event: Event) {
+        if self.capacity == 0 {
+            return;
+        }
         let entry = Entry {
             nanos,
             worker: self.worker,

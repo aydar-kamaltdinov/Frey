@@ -15,7 +15,7 @@
 //! - The 16-byte veneer loads `entry` into `x16` (`IP0`, scratch and dead at
 //!   every chained block entry) and branches via `BR x16`, with instruction-cache maintenance
 //!   completed before patching the caller's single 32-bit `B` instruction.
-//! - Unlinking still patches only the caller's single 32-bit `B` back to `B +1`. Freed veneer
+//! - Unlinking restores the caller's single 32-bit `B` to its own cold lookup. Freed veneer
 //!   slots are retired behind `drop_epoch` (`VeneerPool::retiring`) and reused only after
 //!   `workers_left(cache, epoch)` confirms no worker could still be executing inside the veneer.
 //!
@@ -23,7 +23,7 @@
 //! 1. every block of the part leaves the block table (its slot goes back to empty: the next
 //!    worker that needs it requests it again);
 //! 2. every direct or veneered jump from another part into those blocks is unlinked: its `B`
-//!    goes back to `B +1`, the way through the lookup that follows it, and waits to be linked
+//!    goes back to the original branch to the cold lookup, and waits to be linked
 //!    to the block once it is compiled again;
 //! 3. the drop epoch goes up. A worker clears its lookup cache when it sees a new epoch
 //!    (between two blocks run from the run loop) and says so (`SharedInner::workers`).
@@ -32,7 +32,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use frey_hash::{FastMap, FastSet};
 
@@ -44,11 +44,9 @@ use crate::memory::Memory;
 /// A worker out of generated code (`SharedInner::workers`): it clears its lookup cache before
 /// it runs code again
 pub(super) const OUTSIDE: u64 = u64::MAX;
-/// How long the compiler waits for the workers to leave a dropped part before it says so
-const SLOW_LEAVE_NANOS: u64 = 50_000_000;
-/// The longest sleep between two looks at the workers while they leave a dropped part (they
-/// wake the compiler when they leave; this bounds a missed wake and the shutdown check)
-const LEAVE_LOOK_EVERY: Duration = Duration::from_millis(10);
+/// One diagnostic if reclaiming a part stalls compilation. The log threshold
+/// never authorizes reuse. Only worker progress or shutdown ends the wait.
+const SLOW_LEAVE_WARNING: Duration = Duration::from_millis(50);
 
 /// Scratch register `IP0` (`x16`), dead at `entry` (`translate::host::CALL`).
 const VENEER_REG: arm64::Reg = 16;
@@ -57,7 +55,10 @@ const VENEER_REG: arm64::Reg = 16;
 #[derive(Clone, Copy)]
 struct Site {
     at: usize,
-    part: usize,
+    /// The caller's relocated B, saved before the first link and kept across relinks.
+    fallback: u32,
+    // Share a machine word with the instruction on 64-bit hosts.
+    part: u32,
     generation: u64,
 }
 
@@ -184,7 +185,7 @@ impl Ring {
     }
 
     fn valid(&self, site: &Site) -> bool {
-        self.parts[site.part].generation == site.generation
+        self.parts[site.part as usize].generation == site.generation
     }
 
     fn select_spare(&self, samples: &[std::sync::atomic::AtomicU64; RING_PARTS]) -> usize {
@@ -289,7 +290,7 @@ impl Ring {
 
     /// A block was placed at `entry` in the current part: counted, and its link sites linked
     /// where their targets are placed (else they wait for them); the sites waiting for it
-    /// are linked to it
+    /// are linked to it. Each site supplies its address, guest target and original B.
     pub(super) fn placed<M: Memory + Send + 'static>(
         &mut self,
         cache: &SharedInner<M>,
@@ -297,7 +298,7 @@ impl Ring {
         pc: u32,
         entry: usize,
         instructions: usize,
-        sites: impl Iterator<Item = (usize, u32)>,
+        sites: impl Iterator<Item = (usize, u32, u32)>,
     ) {
         debug_assert!(!self.veneers.contains_key(&pc));
         // SAFETY: the compiler thread (the caller) is the sole writer to `code`
@@ -311,10 +312,11 @@ impl Ring {
             self.regenerated += 1;
             self.regenerated_instructions += instructions as u64;
         }
-        for (at, target) in sites {
+        for (at, target, fallback) in sites {
             let site = Site {
                 at,
-                part: current,
+                fallback,
+                part: u32::try_from(current).expect("ring part fits in u32"),
                 generation,
             };
             let slot = if target == pc {
@@ -370,7 +372,7 @@ impl Ring {
                 let mut unlinked = Vec::new();
                 for site in sites {
                     if self.valid(&site) {
-                        code.patch_instruction(site.at as *const u8, arm64::b(1));
+                        code.patch_instruction(site.at as *const u8, site.fallback);
                         unlinked.push(site);
                     }
                 }
@@ -381,7 +383,7 @@ impl Ring {
         }
         // Void sites (of dropped parts) are forgotten now and then
         let generations: Vec<u64> = self.parts.iter().map(|part| part.generation).collect();
-        let still = |site: &Site| generations[site.part] == site.generation;
+        let still = |site: &Site| generations[site.part as usize] == site.generation;
         self.waiting.retain(|_, sites| {
             sites.retain(still);
             !sites.is_empty()
@@ -449,12 +451,12 @@ fn workers_left<M: Memory + Send + 'static>(cache: &SharedInner<M>, epoch: u64) 
 /// Waits until every worker left the code of a part dropped at `epoch`; false if the cache
 /// shuts down first. Asleep meanwhile: a worker that leaves generated code or sees the new
 /// epoch wakes it (`SharedInner::left`, asked for through `leave_waiting`)
-fn wait_for_workers<M: Memory + Send + 'static>(
+pub(super) fn wait_for_workers<M: Memory + Send + 'static>(
     cache: &SharedInner<M>,
     epoch: u64,
     part: usize,
 ) -> bool {
-    let began = super::super::trace::now_nanos();
+    let began = Instant::now();
     let mut said = false;
     cache.leave_waiting.store(true, Ordering::SeqCst);
     let mut queue = cache.lock_queue();
@@ -467,26 +469,33 @@ fn wait_for_workers<M: Memory + Send + 'static>(
         if workers_left(cache, epoch) {
             break true;
         }
-        let waited = super::super::trace::now_nanos().saturating_sub(began);
-        if waited > SLOW_LEAVE_NANOS && !said {
+        let waited = began.elapsed();
+        if waited >= SLOW_LEAVE_WARNING && !said {
             said = true;
             eprintln!(
                 "warning: jit: compiling waits for a worker still in the old code of part {part} ({} ms so far)",
-                waited / 1_000_000
+                waited.as_millis()
             );
         }
-        queue = cache
-            .left
-            .wait_timeout(queue, LEAVE_LOOK_EVERY)
-            .unwrap_or_else(|poison| poison.into_inner())
-            .0;
+        queue = if said {
+            cache
+                .left
+                .wait(queue)
+                .unwrap_or_else(|poison| poison.into_inner())
+        } else {
+            cache
+                .left
+                .wait_timeout(queue, SLOW_LEAVE_WARNING - waited)
+                .unwrap_or_else(|poison| poison.into_inner())
+                .0
+        };
     };
     drop(queue);
     cache.leave_waiting.store(false, Ordering::SeqCst);
     if said && left {
         eprintln!(
             "jit: the workers left part {part} after {} ms",
-            super::super::trace::now_nanos().saturating_sub(began) / 1_000_000
+            began.elapsed().as_millis()
         );
     }
     left

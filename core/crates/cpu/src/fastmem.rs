@@ -25,10 +25,16 @@ mod dma_views;
     path = "fastmem/unavailable.rs"
 )]
 mod mapping;
+pub(crate) mod patches;
 pub use mapping::monotonic_nanos;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 /// Host page size fastmem works with
 pub const HOST_PAGE: usize = 4096;
+
+/// Reservation plus a guard page for accesses that straddle the end of guest RAM.
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
+const SPAN: usize = (1 << 32) + HOST_PAGE;
 
 /// Host page protection applied to fastmem guest views.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,7 +77,7 @@ impl Fastmem {
         Self::create(physical_size, Some(fd))
     }
 
-    /// The reservation survives a DMA-BUF mapping failure, but no access through
+    /// The reservation survives a mapping or protection failure, but no access through
     /// it can succeed again. Fault sites must then use the software path.
     pub fn views_active(&self) -> bool {
         self.backing.active()
@@ -205,6 +211,7 @@ pub struct FaultSites {
     pending: [std::sync::atomic::AtomicUsize; PENDING],
     pending_head: std::sync::atomic::AtomicUsize,
     pending_any: std::sync::atomic::AtomicBool,
+    history: Option<Box<patches::History>>,
 }
 
 // SAFETY: chunks are append-only and never reallocated; readers only inspect indices `< len`
@@ -229,6 +236,7 @@ impl FaultSites {
             pending: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(PENDING_EMPTY)),
             pending_head: std::sync::atomic::AtomicUsize::new(0),
             pending_any: std::sync::atomic::AtomicBool::new(false),
+            history: patches::enabled().then(Default::default),
         }
     }
 
@@ -273,6 +281,9 @@ impl FaultSites {
         for slot in &self.pending {
             slot.store(PENDING_EMPTY, Relaxed);
         }
+        if let Some(history) = &mut self.history {
+            history.pending.get_mut().unwrap().clear();
+        }
         self.pending_head.store(0, Relaxed);
         self.pending_any.store(false, Relaxed);
     }
@@ -286,6 +297,13 @@ impl FaultSites {
             return;
         };
         list.len.store(0, Release);
+        if let Some(history) = &self.history {
+            history
+                .pending
+                .lock()
+                .unwrap()
+                .retain(|entry, _| *entry >> PENDING_LIST_SHIFT != part);
+        }
         for slot in &self.pending {
             let index = slot.load(Acquire);
             if index != PENDING_EMPTY && index >> PENDING_LIST_SHIFT == part {
@@ -325,6 +343,10 @@ impl FaultSites {
     /// after the slow path finishes) against `entry`, queueing it for direct slow-path patching
     /// once it reaches `HOT_FAULTS`.
     pub fn record_persistent_fault(&self, entry: usize) {
+        self.record_with(entry, None);
+    }
+
+    fn record_with(&self, entry: usize, sample: Option<patches::Sample>) {
         use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
         let part = entry >> PENDING_LIST_SHIFT;
         let mid = entry & ((1 << PENDING_LIST_SHIFT) - 1);
@@ -335,7 +357,23 @@ impl FaultSites {
             return;
         }
         let counter = list.fault_counter_at(mid);
-        if counter.fetch_add(1, Relaxed) + 1 == HOT_FAULTS {
+        // A diagnostic history must follow the counter order on all workers.
+        // Release it before publishing the queue slot to the compiler.
+        let count = {
+            let mut history = self.history.as_ref().map(|h| h.pending.lock().unwrap());
+            let count = counter.fetch_add(1, Relaxed) + 1;
+            if count <= HOT_FAULTS {
+                if let (Some(history), Some(sample)) = (&mut history, sample) {
+                    let row = history.entry(entry).or_default();
+                    if count == 1 {
+                        row.clear();
+                    }
+                    row.push(sample);
+                }
+            }
+            count
+        };
+        if count == HOT_FAULTS {
             let slot = self.pending_head.fetch_add(1, Relaxed) % PENDING;
             if self.pending[slot]
                 .compare_exchange(PENDING_EMPTY, entry, Release, Relaxed)
@@ -360,6 +398,9 @@ impl FaultSites {
         for slot in &self.pending {
             let entry = slot.swap(PENDING_EMPTY, AcqRel);
             if entry != PENDING_EMPTY {
+                if let Some(history) = &self.history {
+                    history.take(entry);
+                }
                 let list = &self.lists[entry >> PENDING_LIST_SHIFT];
                 out.push(list.site_at(entry & ((1 << PENDING_LIST_SHIFT) - 1)));
             }
@@ -389,11 +430,6 @@ pub fn faults_by_region() -> [u64; 16] {
     std::array::from_fn(|index| FAULTS_BY_REGION[index].load(std::sync::atomic::Ordering::Relaxed))
 }
 
-thread_local! {
-    /// The fault sites of the generated code this thread runs (`set_active_sites`)
-    static ACTIVE_SITES: std::cell::Cell<*const FaultSites> = const { std::cell::Cell::new(std::ptr::null()) };
-}
-
 /// Details of a fastmem fault routed to its slow path on this thread.
 #[derive(Clone, Copy)]
 pub struct FaultInfo {
@@ -405,26 +441,121 @@ pub struct FaultInfo {
     pub site: usize,
 }
 
+/// A signal and its slow path must use the same code arena and memory window.
+/// The stack owns both the borrows and the pending fault across nested JIT calls.
+struct FaultFrame<'a> {
+    sites: &'a FaultSites,
+    base: usize,
+    last: std::cell::Cell<Option<FaultInfo>>,
+}
+
 thread_local! {
-    /// This thread's last fault sent to a slow path, until taken (`take_last_fault`).
-    static LAST_FAULT: std::cell::Cell<Option<FaultInfo>> = const { std::cell::Cell::new(None) };
+    // Publish a single pointer so the handler never sees half of a frame.
+    static ACTIVE: AtomicPtr<()> = const { AtomicPtr::new(std::ptr::null_mut()) };
 }
 
-/// This thread's last fault sent to a slow path, once.
-pub fn take_last_fault() -> Option<FaultInfo> {
-    LAST_FAULT.with(|last| last.take())
-}
-
-/// Records a persistent fault against the currently active `FaultSites` on this thread.
-pub fn record_persistent_fault(site: usize) {
-    let sites = ACTIVE_SITES.with(|active| active.get());
-    if !sites.is_null() {
-        // SAFETY: `ACTIVE_SITES` points to the live `FaultSites` for this thread's active JIT run.
-        unsafe { (*sites).record_persistent_fault(site) };
+#[inline]
+pub(crate) fn with_fault_frame<T>(sites: &FaultSites, base: *mut u8, run: impl FnOnce() -> T) -> T {
+    struct Restore<'a>(&'a AtomicPtr<()>, *mut ());
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.0.store(self.1, Ordering::Release);
+        }
     }
+
+    let frame = FaultFrame {
+        sites,
+        base: base as usize,
+        last: std::cell::Cell::new(None),
+    };
+    ACTIVE.with(|active| {
+        // Only this thread writes ACTIVE. Restore the outer frame before this one expires.
+        let previous = active.load(Ordering::Relaxed);
+        let next = if frame.base == 0 {
+            if previous.is_null() {
+                return run();
+            }
+            std::ptr::null_mut()
+        } else {
+            std::ptr::from_ref(&frame).cast_mut().cast()
+        };
+        let _restore = Restore(active, previous);
+        active.store(next, Ordering::Release);
+        run()
+    })
 }
 
-/// The fault sites the signal handler consults on this thread (the JIT sets them as it runs).
-pub fn set_active_sites(sites: *const FaultSites) {
-    ACTIVE_SITES.with(|active| active.set(sites));
+#[inline]
+fn with_active<T>(read: impl FnOnce(&FaultFrame<'_>) -> T) -> Option<T> {
+    ACTIVE.with(|active| {
+        let ptr = active.load(Ordering::Acquire).cast::<FaultFrame<'_>>();
+        // SAFETY: only with_fault_frame publishes a pointer, on this thread, for
+        // the duration of its call. The borrow cannot escape the callback.
+        unsafe { ptr.as_ref() }.map(read)
+    })
+}
+
+/// Match only an access in this frame's code and reserved window (including the
+/// guard page for an access crossing the end of the guest address space).
+#[cfg(any(
+    test,
+    all(
+        target_arch = "aarch64",
+        any(target_os = "android", target_os = "linux")
+    )
+))]
+fn route_fault(pc: usize, address: usize, entered: u64) -> Option<(usize, u32)> {
+    with_active(|frame| {
+        let offset = address.wrapping_sub(frame.base);
+        if offset >= SPAN {
+            return None;
+        }
+        let (resume, site) = frame.sites.resume(pc)?;
+        let guest = offset as u32;
+        frame.last.set(Some(FaultInfo {
+            entered,
+            guest,
+            site,
+        }));
+        Some((resume, guest))
+    })?
+}
+
+/// This frame's last fault sent to a slow path, once.
+pub fn take_last_fault() -> Option<FaultInfo> {
+    with_active(|frame| frame.last.take())?
+}
+
+#[cfg(test)]
+pub(crate) fn active_sites() -> *const FaultSites {
+    with_active(|frame| std::ptr::from_ref(frame.sites)).unwrap_or(std::ptr::null())
+}
+
+#[test]
+fn fault_frames_isolate_pending_faults_and_reject_foreign_addresses() {
+    const PC: usize = 0x100;
+    const RESUME: usize = 0x120;
+    const BASE: usize = 0x10_0000;
+    let sites = FaultSites::default();
+    sites.add(PC, RESUME);
+    assert_eq!(route_fault(PC, BASE, 0), None);
+    with_fault_frame(&sites, BASE as *mut u8, || {
+        assert_eq!(route_fault(PC, BASE - 1, 0), None);
+        assert_eq!(route_fault(PC, BASE + SPAN, 0), None);
+        assert_eq!(route_fault(PC + 4, BASE, 0), None);
+        assert!(take_last_fault().is_none());
+        assert_eq!(route_fault(PC, BASE + 8, 1), Some((RESUME, 8)));
+        with_fault_frame(&sites, std::ptr::null_mut(), || {
+            assert_eq!(route_fault(PC, BASE, 0), None);
+            assert!(take_last_fault().is_none());
+        });
+        with_fault_frame(&sites, (BASE + SPAN) as *mut u8, || {
+            assert!(take_last_fault().is_none());
+            assert_eq!(route_fault(PC, BASE + SPAN, 2), Some((RESUME, 0)));
+        });
+        let outer = take_last_fault().unwrap();
+        assert_eq!((outer.guest, outer.entered), (8, 1));
+        assert!(take_last_fault().is_none());
+    });
+    assert_eq!(route_fault(PC, BASE, 0), None);
 }

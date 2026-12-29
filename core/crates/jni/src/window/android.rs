@@ -6,6 +6,7 @@
 //! Source: NDK android/native_window.h and android/native_window_jni.h.
 
 use std::ffi::c_void;
+use std::sync::Arc;
 
 use super::Frame;
 
@@ -51,15 +52,23 @@ extern "C" {
 
 /// A window frames are shown in; released when dropped.
 pub struct Window {
-    window: *mut ANativeWindow,
+    window: Arc<WindowOwner>,
     /// The buffer size set last.
     size: (u32, u32),
 }
 
-// SAFETY: ANativeWindow is reference counted and may be used from any thread; the presenter
-// that owns this serializes its use
-unsafe impl Send for Window {}
-unsafe impl Sync for Window {}
+/// One reference from ANativeWindow_fromSurface, shared by CPU display and Vulkan.
+struct WindowOwner(*mut ANativeWindow);
+
+// SAFETY: the NDK window reference can cross threads. Only the display thread
+// mutates CPU buffers, and Vulkan takes its own reference on surface creation.
+unsafe impl Send for WindowOwner {}
+unsafe impl Sync for WindowOwner {}
+unsafe impl frey_vulkan::present::NativeWindow for WindowOwner {
+    fn raw(&self) -> *mut c_void {
+        self.0.cast()
+    }
+}
 
 impl Window {
     /// The window behind a `Surface` object.
@@ -68,15 +77,15 @@ impl Window {
     /// `env` and `surface` must be a valid JNIEnv and android.view.Surface reference.
     pub unsafe fn from_surface(env: *mut c_void, surface: *mut c_void) -> Option<Self> {
         let window = ANativeWindow_fromSurface(env, surface);
-        (!window.is_null()).then_some(Self {
-            window,
+        (!window.is_null()).then(|| Self {
+            window: Arc::new(WindowOwner(window)),
             size: (0, 0),
         })
     }
 
     /// The ANativeWindow, for a Vulkan surface (`frey_vulkan::present::set_window`)
-    pub fn raw(&self) -> *mut c_void {
-        self.window.cast()
+    pub fn reference(&self) -> frey_vulkan::present::WindowRef {
+        self.window.clone()
     }
 
     /// Copies `frame` into the window's next buffer and posts it.
@@ -86,7 +95,7 @@ impl Window {
         unsafe {
             if self.size != (width, height) {
                 ANativeWindow_setBuffersGeometry(
-                    self.window,
+                    self.window.0,
                     width as i32,
                     height as i32,
                     FORMAT_RGBX_8888,
@@ -94,7 +103,7 @@ impl Window {
                 self.size = (width, height);
             }
             let mut buffer: WindowBuffer = std::mem::zeroed();
-            if ANativeWindow_lock(self.window, &mut buffer, std::ptr::null_mut()) != 0 {
+            if ANativeWindow_lock(self.window.0, &mut buffer, std::ptr::null_mut()) != 0 {
                 return;
             }
             let rows = (height as usize).min(buffer.height.max(0) as usize);
@@ -106,14 +115,14 @@ impl Window {
                 let to = buffer.bits.cast::<u8>().add(row * stride);
                 std::ptr::copy_nonoverlapping(from.as_ptr(), to, row_bytes);
             }
-            ANativeWindow_unlockAndPost(self.window);
+            ANativeWindow_unlockAndPost(self.window.0);
         }
     }
 }
 
-impl Drop for Window {
+impl Drop for WindowOwner {
     fn drop(&mut self) {
         // SAFETY: the reference taken in from_surface
-        unsafe { ANativeWindow_release(self.window) };
+        unsafe { ANativeWindow_release(self.0) };
     }
 }

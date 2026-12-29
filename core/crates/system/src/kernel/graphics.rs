@@ -10,6 +10,7 @@
 //! title's threads below DPC level at the end of their slice.
 
 use std::collections::VecDeque;
+use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::gpu_thread::GpuThread;
@@ -30,8 +31,6 @@ pub struct Graphics {
     /// (then locked only now and then: setup, reports, screenshots)
     pub processor: Arc<Mutex<CommandProcessor>>,
     pub gpu_thread: Option<GpuThread>,
-    /// The frame count at the last service, to notice new frames
-    pub last_frames: u64,
     /// Shared code of the interrupt thread, installed once.
     pub interrupt_stub: u32,
     /// (function, context) from VdSetGraphicsInterruptCallback
@@ -40,14 +39,16 @@ pub struct Graphics {
     pub pending: VecDeque<(u32, u8)>,
     /// The processor that registered the callback: vblanks are delivered there
     pub interrupt_processor: u8,
+    /// Scheduling hint only. The GPU can wake the worker hosting the
+    /// interrupt stub after migration without locking the guest kernel.
+    /// Delivery still follows the queued processor and the guest affinity.
+    pub interrupt_worker: Arc<AtomicU8>,
     /// Synchronization event the interrupt thread waits on (0 until it exists)
     pub interrupt_event: u32,
     /// FILETIME of the next vertical blank
     pub next_vblank: u64,
     pub vblanks: u64,
     pub swaps_requested: u64,
-    /// Host time (ns since start) of each frame the GPU presented, for pacing reports
-    pub present_times: Vec<u64>,
     /// The vblank period (`VBLANK_TICKS`; `FREY_VBLANK_HZ` overrides it for experiments)
     pub vblank_ticks: u64,
     /// How often the command processor ended a scheduler round in each state
@@ -61,11 +62,6 @@ pub struct Graphics {
 }
 
 impl Graphics {
-    /// Hands the command processor its renderer
-    pub fn attach_renderer(&mut self, renderer: Box<dyn frey_gpu::renderer::Renderer>) {
-        self.processor().renderer = Some(renderer);
-    }
-
     /// The command processor, locked (waits while the GPU thread is processing)
     pub fn processor(&self) -> MutexGuard<'_, CommandProcessor> {
         self.processor.lock().unwrap_or_else(|e| e.into_inner())

@@ -6,6 +6,7 @@
 //! Formats seen on the device (Obsidian "Frey/04 Форматы игр"):
 //! - extracted folder with `default.xex` (NFS Most Wanted);
 //! - disc image `.iso` (Fable II);
+//! - ZArchive `.zar` with a game tree;
 //! - Games on Demand: `<TitleID>/00007000/<header>` + `<header>.data/DataNNNN` (Gears, Forza);
 //! - STFS package: `<TitleID>/000D0000/<package>` (XBLA: Beyond Good & Evil HD).
 //!
@@ -26,6 +27,7 @@ use crate::storage::{FileStorage, ReadAt};
 use crate::volume::folder::FolderVolume;
 use crate::volume::gdfx::GdfxVolume;
 use crate::volume::stfs::StfsVolume;
+use crate::volume::zarchive::ZArchiveVolume;
 use crate::volume::{svod, Volume};
 use crate::xcontent::{ContentKind, VolumeDescriptor, XContentHeader};
 use crate::xdbf::Xdbf;
@@ -34,11 +36,13 @@ use crate::xex::{resources, Xex};
 /// The executable every dump format names the same way.
 pub const EXECUTABLE: &str = "default.xex";
 pub const DISC_IMAGE_EXTENSION: &str = "iso";
+pub const ZARCHIVE_EXTENSION: &str = "zar";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DumpFormat {
     Folder,
     DiscImage,
+    ZArchive,
     GamesOnDemand,
     /// STFS package: XBLA, demo or installed game
     Package(ContentKind),
@@ -50,6 +54,7 @@ impl DumpFormat {
         match self {
             Self::Folder => "FOLDER",
             Self::DiscImage => "ISO",
+            Self::ZArchive => "ZAR",
             Self::GamesOnDemand => "GOD",
             Self::Package(ContentKind::ArcadeTitle) => "XBLA",
             Self::Package(ContentKind::GameDemo) => "DEMO",
@@ -92,7 +97,7 @@ impl GameDump {
     /// Name of the dump on disk, used when the metadata has none.
     pub fn file_name(&self) -> String {
         let stem = match self.format {
-            DumpFormat::DiscImage => self.path.file_stem(),
+            DumpFormat::DiscImage | DumpFormat::ZArchive => self.path.file_stem(),
             _ => self.path.file_name(),
         };
         stem.map(|name| name.to_string_lossy().into_owned())
@@ -102,6 +107,10 @@ impl GameDump {
     pub fn open_volume(&self) -> Result<Box<dyn Volume>> {
         match self.format {
             DumpFormat::Folder => Ok(Box::new(FolderVolume::host(&self.path))),
+            DumpFormat::ZArchive => {
+                let storage = Arc::new(FileStorage::open(&self.path)?);
+                Ok(Box::new(ZArchiveVolume::open(storage)?))
+            }
             DumpFormat::DiscImage => {
                 let storage: Arc<dyn ReadAt> = Arc::new(FileStorage::open(&self.path)?);
                 Ok(Box::new(GdfxVolume::open(storage)?))
@@ -124,7 +133,7 @@ impl GameDump {
             DumpFormat::GamesOnDemand | DumpFormat::Package(_) => {
                 package_metadata(&FileStorage::open(&self.path)?)?
             }
-            DumpFormat::Folder | DumpFormat::DiscImage => {
+            DumpFormat::Folder | DumpFormat::DiscImage | DumpFormat::ZArchive => {
                 executable_metadata(self.open_volume()?.open(EXECUTABLE)?.as_ref())?
             }
         };
@@ -258,14 +267,19 @@ pub fn open(path: &Path) -> Result<Option<GameDump>> {
                 path: path.to_path_buf(),
             }));
     }
-    let is_disc = path
-        .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case(DISC_IMAGE_EXTENSION));
-    if is_disc {
-        return Ok(Some(GameDump {
-            format: DumpFormat::DiscImage,
-            path: path.to_path_buf(),
-        }));
+    for (extension, format) in [
+        (DISC_IMAGE_EXTENSION, DumpFormat::DiscImage),
+        (ZARCHIVE_EXTENSION, DumpFormat::ZArchive),
+    ] {
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
+        {
+            return Ok(Some(GameDump {
+                format,
+                path: path.to_path_buf(),
+            }));
+        }
     }
     let storage = FileStorage::open(path)?;
     if storage.len() < 4 || crate::xcontent::signature(&storage.read_vec(0, 4)?).is_none() {

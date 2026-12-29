@@ -96,7 +96,8 @@ impl VulkanRenderer {
             };
             if source.image.width != size
                 || source.image.height != size
-                || (source.image.format == vk::Format::R16_UNORM) != (format == vk::Format::R16_UNORM)
+                || (source.image.format == vk::Format::R16_UNORM)
+                    != (format == vk::Format::R16_UNORM)
             {
                 return Ok(None);
             }

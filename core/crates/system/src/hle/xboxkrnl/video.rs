@@ -6,30 +6,21 @@
 //! (825A860C: the callback writes GPU registers), VdSetGraphicsInterruptCallback(callback,
 //! context) (825A8620; the callback takes (source, context), 825979A8).
 //!
-//! The interrupt thread runs this stub (`r31` = the block `{callback}`):
-//! `sc` (wait for an interrupt) · `sc` (take one: r3 = source or -1, r4 = context) ·
-//! `cmpwi r3,-1` · `beq` back · `lwz r12,0(r31)` · `mtctr r12` · `bctrl` · `b` back.
+//! One guest thread drains the interrupt queue in order, migrating before it takes a
+//! source. Its stub dispatches with `sc` (r3 = source, r4 = context, r12 = callback),
+//! then `mtctr r12` · `bctrl` · `b` back. A wake restarts at the dispatch call.
+
+use std::sync::atomic::Ordering;
 
 use frey_cpu::memory::Memory;
 
-use super::super::{status, Call, Failure, Outcome};
+use super::super::{Call, Failure, Outcome};
 use crate::kernel::objects::{self, ObjectType, EVENT_SIZE};
-use crate::kernel::scheduler::{Wait, WaitKind};
 use crate::loader::SC;
 use crate::system::create_thread;
 
-const STUB: [u32; 8] = [
-    SC,
-    SC,
-    0x2C03_FFFF,
-    0x4182_FFF4,
-    0x819F_0000,
-    0x7D89_03A6,
-    0x4E80_0421,
-    0x4BFF_FFE4,
-];
-const NO_SOURCE: u64 = u32::MAX as u64;
-const CALLBACK_REGISTER: usize = 31;
+const STUB: [u32; 4] = [SC, 0x7D89_03A6, 0x4E80_0421, 0x4BFF_FFF4];
+const CALLBACK_REGISTER: usize = 12;
 const STUB_STACK_SIZE: u32 = 0x4000;
 /// The interrupt thread's priority: above every thread, an audio client's (31, NT's highest)
 /// included. An interrupt takes its processor whatever runs there. DOOM 3 BFG's main thread
@@ -54,31 +45,38 @@ pub fn vd_shutdown_engines(_call: &mut Call) -> Result<Outcome, Failure> {
     Ok(Outcome::Return(0))
 }
 
-/// Internal call: wait until an interrupt is pending
-pub fn wait_for_interrupt(call: &mut Call) -> Result<Outcome, Failure> {
-    if !call.kernel.graphics.pending.is_empty() {
-        return Ok(Outcome::Return(status::SUCCESS as u64));
+/// Capture the callback and its arguments together, only on the target processor.
+fn dispatch_interrupt(call: &mut Call) -> Result<Outcome, Failure> {
+    let graphics = &call.kernel.graphics;
+    let (Some((callback, context)), Some(&(source, processor))) =
+        (graphics.interrupt_callback, graphics.pending.front())
+    else {
+        // The callback or the destination may change before the event wakes us.
+        call.state.pc = graphics.interrupt_stub;
+        return Ok(Outcome::Wait(
+            call.kernel
+                .scheduler
+                .wait_for_signal(graphics.interrupt_event),
+        ));
+    };
+    let kthread = call.current_thread();
+    let Some(thread) = call.kernel.scheduler.by_kthread(kthread) else {
+        return Err(Failure::Unsupported(
+            "missing graphics interrupt thread".into(),
+        ));
+    };
+    if thread.processor() != u32::from(processor) {
+        // Leave the source and the signal intact until the worker gives up
+        // the registers and the target processor can run the handler.
+        thread.set_affinity(call.memory, 1 << processor)?;
+        call.kernel
+            .graphics
+            .interrupt_worker
+            .store(processor, Ordering::Relaxed);
+        return Ok(Outcome::Migrate);
     }
-    Ok(Outcome::Wait(Wait {
-        objects: vec![call.kernel.graphics.interrupt_event],
-        kind: WaitKind::Any,
-        deadline: None,
-    }))
-}
-
-/// Internal call: take the next source (r3) with the callback's context (r4)
-pub fn take_interrupt(call: &mut Call) -> Result<Outcome, Failure> {
     let graphics = &mut call.kernel.graphics;
-    let Some((_, context)) = graphics.interrupt_callback else {
-        return Ok(Outcome::Return(NO_SOURCE));
-    };
-    let Some((source, processor)) = graphics.pending.pop_front() else {
-        return Ok(Outcome::Return(NO_SOURCE));
-    };
-    // The handler runs as if on the interrupted processor (its PCR's processor number)
-    let processor_address =
-        call.state.gpr[13] as u32 + crate::kernel::layout::pcr::PROCESSOR_NUMBER;
-    call.memory.write_u8(processor_address, processor)?;
+    graphics.pending.pop_front();
     // The handler tells a vblank from a command processor interrupt by this status bit
     let status = if source == crate::kernel::graphics::SOURCE_VBLANK {
         frey_gpu::registers::DISPLAY_VBLANK_PENDING
@@ -88,7 +86,6 @@ pub fn take_interrupt(call: &mut Call) -> Result<Outcome, Failure> {
     call.memory
         .gpu_registers
         .set(frey_gpu::registers::DISPLAY_INTERRUPT_STATUS, status);
-    let graphics = &mut call.kernel.graphics;
     if graphics.pending.is_empty() {
         let event = graphics.interrupt_event;
         let _held = call
@@ -100,7 +97,8 @@ pub fn take_interrupt(call: &mut Call) -> Result<Outcome, Failure> {
         objects::set_signal_state(call.memory, event, 0)?;
     }
     call.state.gpr[4] = context as u64;
-    if let Some(count) = call.kernel.graphics.delivered.get_mut(source as usize) {
+    call.state.gpr[CALLBACK_REGISTER] = callback as u64;
+    if let Some(count) = graphics.delivered.get_mut(source as usize) {
         *count += 1;
     }
     Ok(Outcome::Return(source as u64))
@@ -110,52 +108,48 @@ pub fn take_interrupt(call: &mut Call) -> Result<Outcome, Failure> {
 pub fn vd_set_graphics_interrupt_callback(call: &mut Call) -> Result<Outcome, Failure> {
     let callback = call.argument_u32(0);
     let context = call.argument_u32(1);
-    let first = call.kernel.graphics.interrupt_callback.is_none();
-    call.kernel.graphics.interrupt_callback = (callback != 0).then_some((callback, context));
-    if !first || callback == 0 {
-        if let Some(block) = call.kernel.graphics_callback_block {
-            call.memory.write_u32(block, callback)?;
-        }
+    if callback == 0 || call.kernel.graphics.interrupt_callback.is_some() {
+        call.kernel.graphics.interrupt_callback = (callback != 0).then_some((callback, context));
         return Ok(Outcome::Return(0));
     }
-    let event = call.data.allocate(call.memory, EVENT_SIZE)?;
-    objects::initialize(call.memory, event, ObjectType::SynchronizationEvent, 0)?;
-    let block = call.data.allocate(call.memory, 4)?;
-    call.memory.write_u32(block, callback)?;
-    if call.kernel.graphics.interrupt_stub == 0 {
-        let stub = super::sync::guest_stub(call, &STUB, "graphics interrupt")?;
-        call.kernel.internal_calls.insert(stub, wait_for_interrupt);
-        call.kernel.internal_calls.insert(stub + 4, take_interrupt);
-        call.kernel.graphics.interrupt_stub = stub;
-    }
-    let stub = call.kernel.graphics.interrupt_stub;
-    call.kernel.graphics.interrupt_event = event;
-    call.kernel.graphics.next_vblank = call.kernel.clock.system_time();
-    call.kernel.graphics_callback_block = Some(block);
-    // Interrupts arrive on the processor that registered the callback (assumption: NFS's D3D
-    // worker waits on the per-processor event of the registering processor)
+    // Vblanks and packets without a target mask use the registering processor
+    // (assumption: NFS's D3D worker waits on its per-processor event).
     let processor_address =
         call.state.gpr[13] as u32 + crate::kernel::layout::pcr::PROCESSOR_NUMBER;
     let processor = call.memory.read_u8(processor_address)?;
-    let index = create_thread(
-        call.memory,
-        call.data,
-        call.kernel,
-        STUB_STACK_SIZE,
-        stub,
-        &[],
-        false,
-    )?;
-    let thread = &mut call.kernel.scheduler.threads[index];
-    let interrupt_pcr = thread.block.pcr;
-    thread.state.gpr[CALLBACK_REGISTER] = block as u64;
-    // Scheduled on that processor too (the worker of `System::run_parallel`)
-    thread.affinity = 1 << processor;
-    thread.priority = INTERRUPT_PRIORITY;
-    call.memory.write_u8(
-        interrupt_pcr + crate::kernel::layout::pcr::PROCESSOR_NUMBER,
-        processor,
-    )?;
+    if processor >= crate::kernel::graphics::PROCESSORS {
+        return Err(Failure::Unsupported(format!(
+            "invalid graphics interrupt processor {processor}"
+        )));
+    }
+    if call.kernel.graphics.interrupt_stub == 0 {
+        let event = call.data.allocate(call.memory, EVENT_SIZE)?;
+        objects::initialize(call.memory, event, ObjectType::SynchronizationEvent, 0)?;
+        let stub = super::sync::guest_stub(call, &STUB, "graphics interrupt")?;
+        let index = create_thread(
+            call.memory,
+            call.data,
+            call.kernel,
+            STUB_STACK_SIZE,
+            stub,
+            &[],
+            false,
+        )?;
+        let thread = &mut call.kernel.scheduler.threads[index];
+        thread.set_affinity(call.memory, 1 << processor)?;
+        thread.priority = INTERRUPT_PRIORITY;
+        call.kernel
+            .internal_calls
+            .insert_local(stub, dispatch_interrupt);
+        call.kernel.graphics.interrupt_stub = stub;
+        call.kernel.graphics.interrupt_event = event;
+        call.kernel
+            .graphics
+            .interrupt_worker
+            .store(processor, Ordering::Relaxed);
+    }
+    call.kernel.graphics.interrupt_callback = Some((callback, context));
+    call.kernel.graphics.next_vblank = call.kernel.clock.system_time();
     call.kernel.graphics.interrupt_processor = processor;
     call.kernel
         .log

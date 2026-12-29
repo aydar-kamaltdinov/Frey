@@ -17,15 +17,78 @@ impl Builder {
     fn pixel_epilogue(&mut self) {
         self.show_register();
         self.finish_colors();
-        if let Some(depth) = self.stage_interface.frag_depth {
+        let mut z = if self.stage_interface.frag_depth.is_some() {
             let raw = self.compute(op::LOAD, self.vec4, &[self.raw_point_size]);
-            let mut x = self.component(raw, 0);
             // Debugging (env FREY_DEPTH_EXPORT_ONE): every exported depth 1.0
             if depth_export_one() {
-                x = self.fconst(1.0);
+                self.fconst(1.0)
+            } else {
+                self.component(raw, 0)
             }
-            self.code(op::STORE, &[depth, x]);
+        } else if self.depth_output != DepthOutput::Native {
+            let coord = self.fragment_coordinates();
+            let pixel = self.compute(op::LOAD, self.vec4, &[coord]);
+            self.component(pixel, 2)
+        } else {
+            return;
+        };
+        if self.depth_output != DepthOutput::Native {
+            z = self.float24_lower_bound(z);
         }
+        let output = self.fragment_depth();
+        self.code(op::STORE, &[output, z]);
+    }
+
+    /// Store the first FP32 value rounding to the same E4M20 code. Ordered
+    /// comparisons (including equality) are unchanged. For interpolated depth
+    /// this is <= z, allowing DepthLess even when rounding would increase z.
+    /// See depth_color::attachment_depth for clears and EDRAM loads.
+    fn float24_lower_bound(&mut self, z: Id) -> Id {
+        let (f, u) = (self.float, self.uint);
+        let zero = self.fconst(0.0);
+        let one = self.fconst(1.0);
+        let z = self.glsl(f, glsl::N_CLAMP, &[z, zero, one]);
+
+        // Above 2^-14 a bin spans eight floats. Round to nearest even, then
+        // back up four floats to the midpoint, even at a power of two.
+        let [shift, mask, keep, half] = [3, 1, !7, 4].map(|v| self.m.uint_constant(v));
+        let bits = self.compute(op::BITCAST, u, &[z]);
+        let high = self.compute(op::SHIFT_RIGHT_LOGICAL, u, &[bits, shift]);
+        let odd = self.compute(op::BITWISE_AND, u, &[high, mask]);
+        let bias = self.compute(op::I_ADD, u, &[shift, odd]);
+        let rounded = self.compute(op::I_ADD, u, &[bits, bias]);
+        let normal = self.compute(op::BITWISE_AND, u, &[rounded, keep]);
+        let midpoint = self.compute(op::I_SUB, u, &[normal, half]);
+        let code = self.compute(op::SHIFT_RIGHT_LOGICAL, u, &[normal, shift]);
+
+        // The smallest normal also has a subnormal predecessor. Its
+        // lower midpoint is still half a fixed step (2^-35) below it.
+        let threshold = self.fconst(2f32.powi(-14));
+        // Compare as floats so that -0.0 also takes the zero path.
+        let centre = self.compute(op::BITCAST, f, &[normal]);
+        let tiny = self.compute(
+            op::F_ORD_LESS_THAN_EQUAL,
+            self.boolean,
+            &[centre, threshold],
+        );
+        let limited = self.glsl(f, glsl::F_MIN, &[z, threshold]);
+        let scale = self.fconst(2f32.powi(34));
+        let scaled = self.compute(op::F_MUL, f, &[limited, scale]);
+        let integer = self.glsl(f, glsl::ROUND_EVEN, &[scaled]);
+        let small_code = self.compute(op::CONVERT_F_TO_U, u, &[integer]);
+        let half_step = self.fconst(0.5);
+        let edge = self.compute(op::F_SUB, f, &[integer, half_step]);
+        let edge = self.glsl(f, glsl::F_MAX, &[edge, zero]);
+        let step = self.fconst(2f32.powi(-34));
+        let small = self.compute(op::F_MUL, f, &[edge, step]);
+        let small = self.compute(op::BITCAST, u, &[small]);
+
+        // Ties belong to the even bin. For odd bins take the next float.
+        let midpoint = self.select(u, tiny, small, midpoint);
+        let code = self.select(u, tiny, small_code, code);
+        let odd = self.compute(op::BITWISE_AND, u, &[code, mask]);
+        let lower = self.compute(op::I_ADD, u, &[midpoint, odd]);
+        self.compute(op::BITCAST, f, &[lower])
     }
 
     /// The alpha test on color 0's alpha: the function's bits pass when alpha is less (1),

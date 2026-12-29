@@ -319,6 +319,10 @@ mod tests {
                 flags: 0x0C,
             }]
         );
-        assert!(Xdbf::parse(&database()).unwrap().achievements(1).unwrap().is_empty());
+        assert!(Xdbf::parse(&database())
+            .unwrap()
+            .achievements(1)
+            .unwrap()
+            .is_empty());
     }
 }

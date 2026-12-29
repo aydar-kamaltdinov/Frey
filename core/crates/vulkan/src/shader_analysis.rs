@@ -18,6 +18,16 @@ pub const TEXTURE_CONSTANTS: u32 = 32;
 /// TEX_GET_WEIGHTS (instr_fetch_opc_t)
 pub(crate) const FETCH_GET_WEIGHTS: u32 = 19;
 
+/// Single-sample E4M20 stores a D32 representative of the rounded value.
+/// Only unmodified raster depth can promise a conservative depth output.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum DepthOutput {
+    #[default]
+    Native,
+    Float24,
+    Float24Less,
+}
+
 /// The boolean and loop constants a shader's control flow reads (SQ bool constants 0x4900..,
 /// loop constants 0x4908..), baked into its translation: bit n of `bools[n / 32]` is bool
 /// constant n; a loop constant holds the count in bits 0-7 (start and step above, unused).
@@ -57,6 +67,7 @@ pub struct ControlConstants {
     /// pixel shader and mode 0: given the shader's depth (the scene's own) instead of the
     /// boxes', visible objects counted no samples and were not drawn
     pub depth_export: bool,
+    pub depth_output: DepthOutput,
     /// The fixed-function alpha test is disabled or passes unconditionally for this draw.
     /// Instructions that discard fragments in the guest shader still apply.
     pub skip_fixed_alpha_test: bool,

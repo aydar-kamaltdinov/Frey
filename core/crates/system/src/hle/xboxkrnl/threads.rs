@@ -9,6 +9,7 @@ use frey_cpu::memory::Memory;
 
 use super::super::{status, Call, Failure, Outcome};
 use crate::kernel::handles;
+use crate::kernel::scheduler::ThreadStatus;
 use crate::system::create_thread;
 
 /// ExCreateThread creation flags
@@ -66,18 +67,14 @@ pub fn ex_create_thread(call: &mut Call) -> Result<Outcome, Failure> {
         .kernel
         .scheduler
         .by_kthread(creator)
-        .map_or(0, |thread| thread.affinity);
+        .map_or(0, |thread| thread.active_affinity());
     let affinity = match flags >> CREATE_AFFINITY_SHIFT {
         0 => inherited,
         mask => mask,
     };
     let thread = &mut call.kernel.scheduler.threads[index];
     if affinity != 0 {
-        thread.affinity = affinity;
-        call.memory.write_u8(
-            thread.block.pcr + crate::kernel::layout::pcr::PROCESSOR_NUMBER,
-            affinity.trailing_zeros() as u8,
-        )?;
+        thread.set_affinity(call.memory, affinity)?;
     }
     let (handle, id) = (thread.handle, thread.block.id);
     let handle = if flags & CREATE_RETURNS_OBJECT != 0 {
@@ -190,35 +187,20 @@ pub fn ke_query_base_priority_thread(call: &mut Call) -> Result<Outcome, Failure
     Ok(Outcome::Return(priority as i64 as u64))
 }
 
-/// KeSetAffinityThread(PKTHREAD, affinity, PULONG previous) → NTSTATUS. The thread moves to
-/// the lowest processor in the mask: its PRCB.Number changes (threads still share one host
-/// thread; the number is what guest code sees).
+/// KeSetAffinityThread(PKTHREAD, affinity, PULONG previous) → NTSTATUS.
 pub fn ke_set_affinity_thread(call: &mut Call) -> Result<Outcome, Failure> {
-    use crate::kernel::layout::pcr;
     let kthread = call.argument_u32(0);
     let affinity = call.argument_u32(1);
     let previous_out = call.argument_u32(2);
-    let (previous, pcr_address) = match call.kernel.scheduler.by_kthread(kthread) {
-        Some(thread) => (
-            std::mem::replace(&mut thread.affinity, affinity),
-            thread.block.pcr,
-        ),
-        None => return Ok(Outcome::Return(status::INVALID_HANDLE as u64)),
+    let Some(thread) = call.kernel.scheduler.by_kthread(kthread) else {
+        return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
     };
-    if affinity != 0 {
-        call.memory.write_u8(
-            pcr_address + pcr::PROCESSOR_NUMBER,
-            affinity.trailing_zeros() as u8,
-        )?;
-    }
+    let previous = thread.set_affinity(call.memory, affinity)?;
     if previous_out != 0 {
         call.memory.write_u32(previous_out, previous)?;
     }
-    // The calling thread moving to another processor gives up its quantum: it would otherwise
-    // keep running on the old worker while already reading the new processor number, at the
-    // same time as that processor's own threads (per-processor data a title guards only by
-    // running on one hardware thread)
-    if kthread == call.current_thread() && affinity != 0 && affinity != previous {
+    // A caller changing its own affinity gives up the processor as soon as IRQL allows.
+    if affinity != previous && kthread == call.current_thread() {
         return Ok(Outcome::Yield(status::SUCCESS as u64));
     }
     Ok(Outcome::Return(status::SUCCESS as u64))
@@ -297,9 +279,6 @@ pub fn ke_set_current_stack_pointers(call: &mut Call) -> Result<Outcome, Failure
     Ok(Outcome::Return(0))
 }
 
-/// The current thread's pseudo handle (NtCurrentThread)
-const CURRENT_THREAD_HANDLE: u32 = 0xFFFF_FFFE;
-
 /// NtQueueApcThread(thread, routine, context, IO_STATUS_BLOCK*, reserved) (xkelib): a user APC
 /// for the thread, run at its next alertable wait as routine(context, status block, reserved)
 pub fn nt_queue_apc_thread(call: &mut Call) -> Result<Outcome, Failure> {
@@ -309,17 +288,17 @@ pub fn nt_queue_apc_thread(call: &mut Call) -> Result<Outcome, Failure> {
         call.argument_u32(2),
         call.argument_u32(3),
     );
-    let kthread = if handle == CURRENT_THREAD_HANDLE {
-        Some(call.current_thread())
-    } else {
-        call.kernel.handles.object(handle)
-    };
-    let Some(kthread) = kthread.filter(|&k| call.kernel.scheduler.by_kthread(k).is_some()) else {
+    // A direct reference can keep the original KTHREAD alive past exit.
+    let Some(thread) = call
+        .thread_of_handle(handle)
+        .and_then(|object| call.kernel.scheduler.by_kthread(object))
+        .filter(|thread| !matches!(thread.status, ThreadStatus::Exited(_)))
+    else {
         return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
     };
     call.kernel
         .user_apcs
-        .entry(kthread)
+        .entry(thread.block.kthread)
         .or_default()
         .push_back([routine, context, status_block]);
     Ok(Outcome::Return(status::SUCCESS as u64))

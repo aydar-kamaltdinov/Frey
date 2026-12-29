@@ -3,8 +3,6 @@
 
 package dev.frey.emu.core
 
-import java.util.concurrent.atomic.AtomicInteger
-
 /**
  * XINPUT_GAMEPAD button bits (Microsoft XInput); the same values as `button` in
  * core/crates/system/src/kernel/input.rs.
@@ -26,52 +24,74 @@ object XboxButton {
     const val Y = 0x8000
 }
 
-/**
- * The controller as the user holds it right now. Written from the UI thread (keys,
- * touches, joystick motion), passed to the core by the frame loop once per display frame,
- * hence atomics. A quick tap can begin and end between two passes, so every press is also
- * latched until the next pass has carried it to the core.
- */
-class ControllerState {
-    private val buttons = AtomicInteger(0)
-    /** Buttons pressed since the last [applyTo], kept even if released meanwhile. */
-    private val latched = AtomicInteger(0)
-    private val triggers = Array(2) { AtomicInteger(0) }
-    private val sticks = Array(STICK_AXES) { AtomicInteger(0) }
+/** UI-thread state. The core latches taps and samples reports on its own clock. */
+class ControllerState(private val currentHandle: () -> Long?) {
+    private var buttons = 0
+    private val triggers = IntArray(2)
+    private val sticks = IntArray(STICK_AXES)
+    private var batching = false
+    private var dirty = false
 
-    fun press(button: Int) {
-        buttons.getAndUpdate { it or button }
-        latched.getAndUpdate { it or button }
+    /** One joystick event can change both sticks, the hat and both triggers. */
+    fun motion(update: () -> Boolean): Boolean {
+        batching = true
+        return try {
+            update()
+        } finally {
+            batching = false
+            if (dirty) publish()
+        }
     }
 
-    fun release(button: Int) {
-        buttons.getAndUpdate { it and button.inv() }
-    }
+    fun press(button: Int) = set(button, true)
+    fun release(button: Int) = set(button, false)
 
-    fun set(button: Int, pressed: Boolean) = if (pressed) press(button) else release(button)
+    fun set(button: Int, pressed: Boolean) {
+        val next = if (pressed) buttons or button else buttons and button.inv()
+        if (buttons == next) return
+        buttons = next
+        publish()
+    }
 
     /** [value] in 0..1. */
     fun setTrigger(trigger: Trigger, value: Float) {
-        triggers[trigger.ordinal].set((value.coerceIn(0f, 1f) * TRIGGER_MAX).toInt())
+        val next = (value.coerceIn(0f, 1f) * TRIGGER_MAX).toInt()
+        if (triggers[trigger.ordinal] == next) return
+        triggers[trigger.ordinal] = next
+        publish()
     }
 
     /** [x] and [y] in -1..1 with up and right positive. */
     fun setStick(stick: Stick, x: Float, y: Float) {
-        sticks[stick.ordinal * 2].set(toAxis(x))
-        sticks[stick.ordinal * 2 + 1].set(toAxis(y))
+        val index = stick.ordinal * 2
+        val horizontal = toAxis(x)
+        val vertical = toAxis(y)
+        if (sticks[index] == horizontal && sticks[index + 1] == vertical) return
+        sticks[index] = horizontal
+        sticks[index + 1] = vertical
+        publish()
     }
 
-    /** Hands the current state to the core. */
-    fun applyTo(handle: Long) {
+    /** Focus changes can swallow key-up and the last joystick motion. */
+    fun clear() {
+        buttons = 0
+        triggers.fill(0)
+        sticks.fill(0)
+        publish()
+    }
+
+    fun publish() {
+        dirty = batching
+        if (batching) return
         NativeCore.setInput(
-            handle,
-            buttons.get() or latched.getAndSet(0),
-            triggers[0].get(),
-            triggers[1].get(),
-            sticks[0].get(),
-            sticks[1].get(),
-            sticks[2].get(),
-            sticks[3].get(),
+            currentHandle() ?: return,
+            buttons,
+            triggers[0],
+            triggers[1],
+            sticks[0],
+            sticks[1],
+            sticks[2],
+            sticks[3],
         )
     }
 

@@ -82,6 +82,24 @@ fn stream_constant() -> [f32; 4] {
 
 #[test]
 #[ignore = "requires an available headless Vulkan device"]
+fn data_before_the_first_address_does_not_write_guest_memory() {
+    let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
+    let mut bus = ExportBus {
+        inner: rectangle_bus(WIDTH, HEIGHT),
+        writes: Vec::new(),
+    };
+    set_half(&mut bus, 0, stream_constant());
+    set_half(&mut bus, 1, EXPORTED);
+    let mut program = exporting_program();
+    program[3..].rotate_left(3); // eM0 before eA
+    renderer.draw(&mut bus, &rectangle_draw(&program)).unwrap();
+    assert!(!renderer.exports_pending.is_empty());
+    renderer.settle_exports(&mut bus).unwrap();
+    assert!(bus.writes.is_empty());
+}
+
+#[test]
+#[ignore = "requires an available headless Vulkan device"]
 fn every_pixel_of_a_rectangle_exports_to_memory() {
     let mut renderer = VulkanRenderer::new().expect("headless Vulkan required");
     let mut bus = ExportBus {

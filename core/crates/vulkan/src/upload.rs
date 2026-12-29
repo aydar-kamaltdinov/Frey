@@ -6,7 +6,10 @@
 //! the cursor only after that slot's fence has signaled. Only the recording slot is writable
 //! by the CPU, and callers write exclusively within their current reservations.
 
+use std::mem::MaybeUninit;
+
 use ash::vk;
+use frey_gpu::registers::RegisterRange;
 
 use crate::context::{Buffer, Context};
 
@@ -63,20 +66,41 @@ impl UploadBuffer {
         Some(start)
     }
 
-    pub(crate) fn write(&mut self, offset: u64, bytes: &[u8]) {
-        assert!(offset <= self.buffer.size && bytes.len() as u64 <= self.buffer.size - offset);
+    fn writable(&mut self, offset: u64, size: usize) -> &mut [MaybeUninit<u8>] {
+        assert!(offset <= self.buffer.size && size as u64 <= self.buffer.size - offset);
         let mapped = self.mapped().expect("mapped upload buffer");
-        // SAFETY: the bounds above cover the copy. The recording slot owns the reservation.
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.add(offset as usize), bytes.len())
-        };
+        // SAFETY: the recording slot owns this bounded reservation. Its
+        // mapped bytes need not have been written before.
+        unsafe { std::slice::from_raw_parts_mut(mapped.add(offset as usize).cast(), size) }
+    }
+
+    pub(crate) fn write(&mut self, offset: u64, bytes: &[u8]) {
+        self.writable(offset, bytes.len())
+            .write_copy_of_slice(bytes);
+    }
+
+    /// Each register can change concurrently. Read it once and give the
+    /// upload and the reuse check identical bits, including NaN payloads.
+    pub(crate) fn write_constant_run(
+        &mut self,
+        offset: u64,
+        registers: RegisterRange<'_>,
+        start: usize,
+        mirror: &mut [u32],
+    ) {
+        let dst = self.writable(offset, std::mem::size_of_val(mirror));
+        let (vectors, rest) = mirror.as_chunks_mut::<4>();
+        assert!(rest.is_empty());
+        let (targets, _) = dst.as_chunks_mut::<16>();
+        for (i, (saved, target)) in vectors.iter_mut().zip(targets).enumerate() {
+            let value = registers.read::<4>(start + 4 * i).expect("constant vector");
+            *saved = value;
+            target.write_copy_of_slice(value.map(u32::to_ne_bytes).as_flattened());
+        }
     }
 
     pub(crate) fn zero(&mut self, offset: u64, size: usize) {
-        assert!(offset <= self.buffer.size && size as u64 <= self.buffer.size - offset);
-        let mapped = self.mapped().expect("mapped upload buffer");
-        // SAFETY: the bounds above cover the write. The recording slot owns the reservation.
-        unsafe { mapped.add(offset as usize).write_bytes(0, size) };
+        self.writable(offset, size).fill(MaybeUninit::new(0));
     }
 
     /// Reads a reserved region after the submission that wrote it has finished.
@@ -100,6 +124,39 @@ impl UploadBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constant_runs_preserve_bits_and_gaps_in_both_copies() {
+        const UNTOUCHED: u32 = 0xDEAD_BEEF;
+        let mut regs = frey_gpu::registers::Registers::default();
+        let words = [0x7FC1_2345, 0x8000_0000, 0xFF80_0000, 1, 5, 6, 7, 8];
+        regs.set_run(4, &words, false);
+        // The pixel stage reserves a header ahead of its constant vectors.
+        let mut mapped = [UNTOUCHED; 20];
+        let mut mirror = [UNTOUCHED; 16];
+        let mut upload = UploadBuffer {
+            buffer: Buffer {
+                size: std::mem::size_of_val(&mapped) as u64,
+                mapped: Some(mapped.as_mut_ptr().cast()),
+                ..Buffer::default()
+            },
+            alignment: 16,
+            used: 0,
+        };
+        assert_eq!(upload.try_reserve(80, 80), Some(0));
+        upload.write_constant_run(32, regs.range(0, 16), 4, &mut mirror[4..12]);
+        let mut expected = [UNTOUCHED; 16];
+        expected[4..12].copy_from_slice(&words);
+        assert_eq!(mapped[..4], [UNTOUCHED; 4]);
+        assert_eq!(mapped[4..], expected);
+        assert_eq!(mirror, expected);
+
+        regs.set(9, 0x7FA5_4321);
+        upload.write_constant_run(48, regs.range(0, 16), 8, &mut mirror[8..12]);
+        expected[9] = 0x7FA5_4321;
+        assert_eq!(mapped[4..], expected);
+        assert_eq!(mirror, expected);
+    }
 
     #[test]
     fn binding_tails_and_full_slots_preserve_existing_offsets() {

@@ -75,9 +75,13 @@ impl VulkanRenderer {
                 debug_assert!(first + count <= read);
                 let start = first as usize * 4;
                 let end = start + count as usize * 4;
-                let words = &asked.constants[start..end];
-                upload.write(at(constants_first + first), word_bytes(words));
-                block.data[start..end].copy_from_slice(words);
+                let words = &mut block.data[start..end];
+                upload.write_constant_run(
+                    at(constants_first + first),
+                    asked.constants,
+                    start,
+                    words,
+                );
                 written += words.len() as u64;
             }
         }

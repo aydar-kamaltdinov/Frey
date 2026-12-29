@@ -8,9 +8,10 @@ use frey_gpu::shader::disasm::Stage;
 use crate::spirv::{op, value, Id};
 
 use super::{
-    Builder, ShaderUsage, BINDING_VERTEX_CACHE, BINDING_VERTICES, COLOR_TARGETS, EXPORT_ADDRESS,
-    EXPORT_DATA_FIRST, EXPORT_DEPTH, EXPORT_POINT_SIZE, EXPORT_POSITION, INTERPOLANTS,
-    MEMEXPORT_DATA, PARAM_GEN_POINT_COORD, POSITION_CAPTURE_BUFFER, POSITION_CAPTURE_STRIDE,
+    Builder, DepthOutput, ShaderUsage, BINDING_VERTEX_CACHE, BINDING_VERTICES, COLOR_TARGETS,
+    EXPORT_ADDRESS, EXPORT_DATA_FIRST, EXPORT_DEPTH, EXPORT_POINT_SIZE, EXPORT_POSITION,
+    INTERPOLANTS, MEMEXPORT_DATA, PARAM_GEN_POINT_COORD, POSITION_CAPTURE_BUFFER,
+    POSITION_CAPTURE_STRIDE,
 };
 
 pub(super) enum Export {
@@ -122,10 +123,16 @@ impl Builder {
         self.in_entry(|b| {
             let ty = b.m.vector(b.uint, 4);
             let controls = b.push_vector(super::VERTEX_FLAGS_MEMBER, ty);
-            b.stage_interface.vertex_flags =
-                b.compute(op::COMPOSITE_EXTRACT, b.uint, &[controls, super::VERTEX_FLAGS_COMPONENT]);
-            b.stage_interface.round_mode =
-                b.compute(op::COMPOSITE_EXTRACT, b.uint, &[controls, super::ROUND_MODE_COMPONENT]);
+            b.stage_interface.vertex_flags = b.compute(
+                op::COMPOSITE_EXTRACT,
+                b.uint,
+                &[controls, super::VERTEX_FLAGS_COMPONENT],
+            );
+            b.stage_interface.round_mode = b.compute(
+                op::COMPOSITE_EXTRACT,
+                b.uint,
+                &[controls, super::ROUND_MODE_COMPONENT],
+            );
         });
     }
 
@@ -360,14 +367,23 @@ impl Builder {
     pub(super) fn depth_target(&mut self) -> Id {
         if !self.depth_export {
             self.depth_export_dropped = true;
-        } else if self.stage_interface.frag_depth.is_none() {
-            self.stage_interface.frag_depth = Some(self.built_in(
-                value::STORAGE_OUTPUT,
-                self.float,
-                value::BUILT_IN_FRAG_DEPTH,
-            ));
+        } else {
+            self.fragment_depth();
         }
         self.raw_point_size
+    }
+
+    pub(super) fn fragment_depth(&mut self) -> Id {
+        if let Some(output) = self.stage_interface.frag_depth {
+            return output;
+        }
+        let output = self.built_in(
+            value::STORAGE_OUTPUT,
+            self.float,
+            value::BUILT_IN_FRAG_DEPTH,
+        );
+        self.stage_interface.frag_depth = Some(output);
+        output
     }
 
     /// The pixel's gl_FragCoord: the trace's when it has one, else declared here once.
@@ -382,7 +398,7 @@ impl Builder {
     }
 
     /// Declares the pixel built-ins that PARAM_GEN reads.
-    fn declare_param_gen_inputs(&mut self) {
+    pub(super) fn declare_param_gen_inputs(&mut self) {
         let coord = self.fragment_coordinates();
         let facing = self.built_in(
             value::STORAGE_INPUT,
@@ -409,9 +425,6 @@ impl Builder {
             Stage::Pixel => value::EXECUTION_MODEL_FRAGMENT,
         };
         let main = self.main;
-        if self.stage == Stage::Pixel && self.param_gen != 0 {
-            self.declare_param_gen_inputs();
-        }
         self.m
             .entry_point(model, main, "main", &self.stage_interface.variables);
         if self.capture_position {
@@ -439,6 +452,10 @@ impl Builder {
             if self.stage_interface.frag_depth.is_some() {
                 self.m
                     .execution_mode(main, value::EXECUTION_MODE_DEPTH_REPLACING);
+                if self.depth_output == DepthOutput::Float24Less && !self.depth_export {
+                    self.m
+                        .execution_mode(main, value::EXECUTION_MODE_DEPTH_LESS);
+                }
             }
         }
     }

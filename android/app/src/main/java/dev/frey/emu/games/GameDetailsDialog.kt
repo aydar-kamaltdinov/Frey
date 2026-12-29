@@ -12,6 +12,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -37,11 +38,14 @@ import dev.frey.emu.run.dumpPath
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import dev.frey.emu.library.NameSource
+
+private data class PendingImport(val uri: Uri, val manifest: SaveTransfer.Manifest, val currentName: String?)
 
 @Composable
 fun GameDetailsDialog(game: Game, onLaunch: () -> Unit, onDismiss: () -> Unit) {
@@ -49,37 +53,58 @@ fun GameDetailsDialog(game: Game, onLaunch: () -> Unit, onDismiss: () -> Unit) {
     var message by remember { mutableStateOf<String?>(null) }
     var confirmClear by remember(game) { mutableStateOf(false) }
     // A zip whose saves come from another profile: asked before importing
-    var foreign by remember { mutableStateOf<Pair<Uri, SaveTransfer.Manifest>?>(null) }
+    var foreign by remember { mutableStateOf<PendingImport?>(null) }
+    var busy by remember { mutableStateOf(false) }
     // The language chosen for the game, and the game's languages while the list is open
     var language by remember { mutableStateOf(GameLanguages.chosen(context, game.titleId)) }
     var languages by remember { mutableStateOf<List<Int>?>(null) }
     val scope = rememberCoroutineScope()
+    // Keep launch, clear and other transfers out of the way while a document is in flight.
+    fun transfer(failureMessage: Int, action: suspend () -> Unit) {
+        if (busy) return
+        busy = true
+        message = null
+        scope.launch {
+            try {
+                action()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                message = context.getString(failureMessage)
+            } finally {
+                busy = false
+            }
+        }
+    }
+
     val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(ZIP_TYPE)) { uri ->
         uri ?: return@rememberLauncherForActivityResult
-        message = exportSaves(context, game, uri)
+        transfer(R.string.detail_export_failed) {
+            message = withContext(Dispatchers.IO) { exportSaves(context, game, uri) }
+        }
     }
     val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri ?: return@rememberLauncherForActivityResult
-        val manifest = runCatching {
-            context.contentResolver.openInputStream(uri)?.use { SaveTransfer.readManifest(it) }
-        }.getOrElse {
-            message = context.getString(R.string.detail_open)
-            return@rememberLauncherForActivityResult
-        }
-        val current = Profiles.xuid(context) ?: SaveTransfer.NO_PROFILE_XUID
-        message = when {
-            manifest == null -> context.getString(R.string.detail_archive)
-            manifest.titleId != game.titleId.uppercase(Locale.ROOT) ->
-                context.getString(R.string.detail_wrong_game, manifest.titleId)
-            manifest.xuid != current && manifest.xuid != SaveTransfer.NO_PROFILE_XUID -> {
-                foreign = uri to manifest
-                null
+        transfer(R.string.detail_open) {
+            val (manifest, current, name) = withContext(Dispatchers.IO) {
+                val manifest = context.contentResolver.openInputStream(uri)?.use { SaveTransfer.readManifest(it) }
+                val xuid = Profiles.xuid(context) ?: SaveTransfer.NO_PROFILE_XUID
+                Triple(manifest, xuid, Profiles.name(context))
             }
-            else -> importSaves(context, game, uri)
+            message = when {
+                manifest == null -> context.getString(R.string.detail_archive)
+                manifest.titleId != game.titleId.uppercase(Locale.ROOT) ->
+                    context.getString(R.string.detail_wrong_game, manifest.titleId)
+                manifest.xuid != current && manifest.xuid != SaveTransfer.NO_PROFILE_XUID -> {
+                    foreign = PendingImport(uri, manifest, name)
+                    null
+                }
+                else -> withContext(Dispatchers.IO) { importSaves(context, game, uri, manifest) }
+            }
         }
     }
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!busy) onDismiss() },
         title = { Text(game.title) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -96,8 +121,8 @@ fun GameDetailsDialog(game: Game, onLaunch: () -> Unit, onDismiss: () -> Unit) {
                     Text(stringResource(R.string.detail_dlc, game.dlc.size), style = MaterialTheme.typography.bodySmall)
                     game.dlc.forEach { Text("• ${it.name}", style = MaterialTheme.typography.bodySmall) }
                 }
-                TextButton(onClick = {
-                    scope.launch {
+                TextButton(enabled = !busy, onClick = {
+                    transfer(R.string.detail_read_error) {
                         val found = withContext(Dispatchers.IO) { readLanguages(context, game) }
                         found.onSuccess { languages = it }.onFailure {
                             message = if (it is IllegalStateException) it.message else context.getString(R.string.detail_read_error)
@@ -108,28 +133,31 @@ fun GameDetailsDialog(game: Game, onLaunch: () -> Unit, onDismiss: () -> Unit) {
                 }
                 Text(stringResource(R.string.detail_warning))
                 Column {
-                    TextButton(onClick = {
-                        val xuid = Profiles.xuid(context) ?: SaveTransfer.NO_PROFILE_XUID
-                        if (SaveTransfer.hasSaves(Profiles.directory(context), xuid, game.titleId)) {
-                            exporter.launch(archiveName(context, game))
-                        } else {
-                            message = context.getString(R.string.detail_empty)
+                    TextButton(enabled = !busy, onClick = {
+                        transfer(R.string.detail_export_failed) {
+                            val present = withContext(Dispatchers.IO) {
+                                val xuid = Profiles.xuid(context) ?: SaveTransfer.NO_PROFILE_XUID
+                                SaveTransfer.hasSaves(Profiles.directory(context), xuid, game.titleId)
+                            }
+                            if (present) exporter.launch(archiveName(context, game))
+                            else message = context.getString(R.string.detail_empty)
                         }
                     }) { Text(stringResource(R.string.detail_export)) }
-                    TextButton(onClick = { importer.launch(arrayOf(ZIP_TYPE, "application/octet-stream")) }) {
+                    TextButton(enabled = !busy, onClick = { importer.launch(arrayOf(ZIP_TYPE, "application/octet-stream")) }) {
                         Text(stringResource(R.string.detail_import))
                     }
                     if (GameData.validTitle(game.titleId)) {
-                        TextButton(onClick = { confirmClear = true }) {
+                        TextButton(enabled = !busy, onClick = { confirmClear = true }) {
                             Text(stringResource(R.string.detail_clear), color = MaterialTheme.colorScheme.error)
                         }
                     }
                 }
+                if (busy) LinearProgressIndicator()
                 message?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
             }
         },
-        confirmButton = { TextButton(onClick = onLaunch) { Text(stringResource(R.string.detail_launch)) } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.close)) } },
+        confirmButton = { TextButton(enabled = !busy, onClick = onLaunch) { Text(stringResource(R.string.detail_launch)) } },
+        dismissButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text(stringResource(R.string.close)) } },
     )
     if (confirmClear) {
         ClearGameDataDialog(game, onCancel = { confirmClear = false }) { result ->
@@ -149,19 +177,24 @@ fun GameDetailsDialog(game: Game, onLaunch: () -> Unit, onDismiss: () -> Unit) {
             onCancel = { languages = null },
         )
     }
-    foreign?.let { (uri, manifest) ->
-        ForeignSavesDialog(
-            context = context,
-            manifest = manifest,
-            onImportHere = { foreign = null; message = importSaves(context, game, uri) },
-            onSwitchProfile = {
-                foreign = null
-                message = if (Profiles.signIn(context, manifest.xuid, manifest.gamertag)) {
-                    importSaves(context, game, uri)
-                } else {
-                    context.getString(R.string.detail_switch_failed, manifest.gamertag)
+    foreign?.let { (uri, manifest, currentName) ->
+        fun confirmImport(switchProfile: Boolean) {
+            foreign = null
+            transfer(R.string.detail_import_failed) {
+                message = withContext(Dispatchers.IO) {
+                    if (switchProfile && !Profiles.signIn(context, manifest.xuid, manifest.gamertag)) {
+                        context.getString(R.string.detail_switch_failed, manifest.gamertag)
+                    } else {
+                        importSaves(context, game, uri, manifest)
+                    }
                 }
-            },
+            }
+        }
+        ForeignSavesDialog(
+            current = currentName,
+            manifest = manifest,
+            onImportHere = { confirmImport(false) },
+            onSwitchProfile = { confirmImport(true) },
             onCancel = { foreign = null },
         )
     }
@@ -174,13 +207,12 @@ fun GameDetailsDialog(game: Game, onLaunch: () -> Unit, onDismiss: () -> Unit) {
  */
 @Composable
 private fun ForeignSavesDialog(
-    context: Context,
+    current: String?,
     manifest: SaveTransfer.Manifest,
     onImportHere: () -> Unit,
     onSwitchProfile: () -> Unit,
     onCancel: () -> Unit,
 ) {
-    val current = Profiles.name(context)
     AlertDialog(
         onDismissRequest = onCancel,
         title = { Text(stringResource(R.string.detail_foreign)) },
@@ -253,9 +285,11 @@ private fun exportSaves(context: Context, game: Game, uri: Uri): String = runCat
     context.getString(R.string.detail_export_ok, files)
 }.getOrElse { context.getString(R.string.detail_export_failed) }
 
-private fun importSaves(context: Context, game: Game, uri: Uri): String = runCatching {
+private fun importSaves(context: Context, game: Game, uri: Uri, expected: SaveTransfer.Manifest): String = runCatching {
     val xuid = Profiles.xuid(context) ?: SaveTransfer.NO_PROFILE_XUID
-    val files = SaveTransfer.import(Profiles.directory(context), xuid, Profiles.name(context).orEmpty(), game.titleId, BuildConfig.GIT_TAG) {
+    val files = SaveTransfer.import(
+        Profiles.directory(context), xuid, Profiles.name(context).orEmpty(), game.titleId, BuildConfig.GIT_TAG, expected,
+    ) {
         context.contentResolver.openInputStream(uri) ?: error(context.getString(R.string.detail_open))
     }
     context.getString(R.string.detail_import_ok, files)

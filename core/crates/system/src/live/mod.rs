@@ -21,6 +21,7 @@
 pub mod scan;
 pub mod watch;
 
+use crate::loader::Import;
 use crate::memory::GuestMemory;
 use frey_gpu::fast_hash::FastMap as HashMap;
 use frey_gpu::registers::Registers;
@@ -37,9 +38,8 @@ const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
 /// The port the Android app serves on (`adb forward tcp:7360 tcp:7360`)
 pub const DEFAULT_PORT: u16 = 7360;
 
-/// How often the sampler reads the watch list, and while it is empty
+/// How often the sampler reads a nonempty watch list
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(20);
-const IDLE_INTERVAL: Duration = Duration::from_millis(200);
 /// How often the emulation thread hands over a snapshot
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
 /// Change events kept, and plot points per item
@@ -67,6 +67,23 @@ struct Snapshot {
     frames: u64,
     guest_seconds: f64,
     imports: Vec<(String, u64)>,
+}
+
+impl Snapshot {
+    /// Thunks are only appended within an executable. Keep the names by
+    /// slot and copy only counters once a slot has been called.
+    fn update_imports<'a>(&mut self, imports: impl Iterator<Item = (&'a Import, u64)>) {
+        for (i, (import, calls)) in imports.enumerate() {
+            if i == self.imports.len() {
+                self.imports.push((String::new(), 0));
+            }
+            let (name, count) = &mut self.imports[i];
+            if calls != 0 && name.is_empty() {
+                *name = import.display_name();
+            }
+            *count = calls;
+        }
+    }
 }
 
 struct Value {
@@ -102,8 +119,10 @@ struct Shared {
 #[derive(Default)]
 struct State {
     shared: Mutex<Shared>,
-    /// Signalled with `Shared::stopped`: ends the sampler's sleep at once
-    stopping: Condvar,
+    /// Wake a parked sampler on the first watch or on shutdown.
+    sampler: Condvar,
+    #[cfg(test)]
+    sampled: Condvar,
 }
 
 impl State {
@@ -128,7 +147,7 @@ impl Drop for Live {
     /// memory, and the process's next session needs both free.
     fn drop(&mut self) {
         self.state.lock().stopped = true;
-        self.state.stopping.notify_all();
+        self.state.sampler.notify_one();
         // The server waits in accept(): a connection to its own port makes it see `stopped`
         if let Err(error) = TcpStream::connect((LOOPBACK, self.port)) {
             eprintln!(
@@ -186,22 +205,26 @@ impl Live {
 
     /// From the emulation thread: the frame count, guest time and import calls (name, calls),
     /// taken at most every `PUBLISH_INTERVAL`
-    pub fn publish(
+    pub fn publish<'a>(
         &mut self,
         frames: u64,
         guest_seconds: f64,
-        imports: impl FnOnce() -> Vec<(String, u64)>,
+        imports: impl Iterator<Item = (&'a Import, u64)>,
     ) {
         if self.last_publish.elapsed() < PUBLISH_INTERVAL {
             return;
         }
-        self.last_publish = Instant::now();
-        let imports = imports();
-        self.state.lock().snapshot = Snapshot {
-            frames,
-            guest_seconds,
-            imports,
+        // The caller may hold the kernel lock. Never wait for watch reads
+        // or a client formatting JSON. A later pass will retry publication.
+        let mut shared = match self.state.shared.try_lock() {
+            Ok(shared) => shared,
+            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
         };
+        self.last_publish = Instant::now();
+        shared.snapshot.frames = frames;
+        shared.snapshot.guest_seconds = guest_seconds;
+        shared.snapshot.update_imports(imports);
     }
 
     /// The buttons `/press` holds now: XINPUT bits, and the stick pushes of `STICK_NAMES`
@@ -238,21 +261,27 @@ fn add_watch(shared: &mut Shared, text: &str) -> bool {
 /// It sleeps with the lock released.
 fn sample(state: Arc<State>, memory: GuestMemory, registers: Registers, started: Instant) {
     let mut shared = state.lock();
-    while !shared.stopped {
+    loop {
+        shared = state
+            .sampler
+            .wait_while(shared, |s| !s.stopped && s.watches.is_empty())
+            .unwrap_or_else(|poison| poison.into_inner());
+        if shared.stopped {
+            break;
+        }
         read_watches(
             &mut shared,
             &memory,
             &registers,
             started.elapsed().as_secs_f64(),
         );
-        let interval = if shared.watches.is_empty() {
-            IDLE_INTERVAL
-        } else {
-            SAMPLE_INTERVAL
-        };
+        #[cfg(test)]
+        state.sampled.notify_one();
         shared = state
-            .stopping
-            .wait_timeout_while(shared, interval, |shared| !shared.stopped)
+            .sampler
+            .wait_timeout_while(shared, SAMPLE_INTERVAL, |s| {
+                !s.stopped && !s.watches.is_empty()
+            })
             .unwrap_or_else(|poison| poison.into_inner())
             .0;
     }
@@ -373,6 +402,7 @@ fn answer(mut stream: TcpStream, server: &mut Server) -> std::io::Result<()> {
         }
         "/watch" => {
             let mut guard = state.lock();
+            let was_empty = guard.watches.is_empty();
             let mut ok = true;
             if let Some(text) = parameter("add") {
                 ok = add_watch(&mut guard, &text);
@@ -383,6 +413,9 @@ fn answer(mut stream: TcpStream, server: &mut Server) -> std::io::Result<()> {
             }
             if let Some(list) = parameter("set") {
                 set_watches(&mut guard, &list);
+            }
+            if was_empty && !guard.watches.is_empty() {
+                state.sampler.notify_one();
             }
             let body = if ok {
                 state_json(&guard, registers, started)
@@ -508,6 +541,7 @@ fn state_json(shared: &Shared, registers: &Registers, started: Instant) -> Strin
         .snapshot
         .imports
         .iter()
+        .filter(|(_, calls)| *calls > 0)
         .map(|(name, calls)| format!("[{},{calls}]", json_string(name)))
         .collect();
     let gamma = registers.display().gamma;
@@ -669,6 +703,72 @@ mod tests {
     fn decodes_escapes_and_keeps_plus() {
         assert_eq!(percent_decode("p%3A82B71360+1C%2B4"), "p:82B71360+1C+4");
         assert_eq!(json_string("a\"b\\\n"), "\"a\\\"b\\\\\\u000a\"");
+    }
+
+    #[test]
+    fn publishing_skips_busy_readers_and_reuses_names_as_modules_load() {
+        let mut live = Live {
+            state: Arc::default(),
+            threads: Vec::new(),
+            last_publish: Instant::now() - PUBLISH_INTERVAL,
+            port: 0,
+        };
+        let import = Import {
+            library: "test".into(),
+            ordinal: 1,
+            name: Some("First"),
+        };
+        let state = live.state.clone();
+        {
+            let busy = state.lock();
+            live.publish(1, 0.1, [(&import, 1)].into_iter());
+            assert_eq!(busy.snapshot.frames, 0);
+        }
+        live.publish(2, 0.2, [(&import, 2)].into_iter());
+        let name = state.lock().snapshot.imports[0].0.as_ptr();
+        let other = Import {
+            ordinal: 2,
+            name: None,
+            library: "next".into(),
+        };
+        live.last_publish -= PUBLISH_INTERVAL;
+        live.publish(3, 0.3, [(&import, 3), (&other, 0)].into_iter());
+        {
+            let shared = state.lock();
+            assert_eq!(shared.snapshot.imports[0].0.as_ptr(), name);
+            assert_eq!(shared.snapshot.imports[0].1, 3);
+            let json = state_json(&shared, &Registers::default(), Instant::now());
+            assert!(json.contains(r#""imports":[["First",3]]"#));
+        }
+        live.last_publish -= PUBLISH_INTERVAL;
+        live.publish(4, 0.4, [(&import, 4), (&other, 1)].into_iter());
+        assert_eq!(state.lock().snapshot.imports[1], (other.display_name(), 1));
+    }
+
+    #[test]
+    fn an_empty_sampler_resumes_on_the_first_watch() {
+        let memory = GuestMemory::new();
+        let live = Live::start(0, memory.view(), Registers::default(), "").unwrap();
+        let mut client = TcpStream::connect((LOOPBACK, live.port)).unwrap();
+        client.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+        client
+            .write_all(b"GET /watch?add=r:1925 HTTP/1.0\r\n\r\n")
+            .unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.contains("r:1925"));
+        const SAMPLE_TIMEOUT: Duration = Duration::from_secs(2);
+        let (shared, _) = live
+            .state
+            .sampled
+            .wait_timeout_while(live.state.lock(), SAMPLE_TIMEOUT, |state| {
+                !state.values.contains_key("r:1925")
+            })
+            .unwrap();
+        assert!(
+            shared.values.contains_key("r:1925"),
+            "sampler stayed parked"
+        );
     }
 
     #[test]

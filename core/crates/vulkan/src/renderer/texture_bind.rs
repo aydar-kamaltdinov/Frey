@@ -14,6 +14,41 @@ pub(super) fn texture_layout(fetch: &FetchConstant, address: u32) -> Layout {
     }
 }
 
+/// Formats that preserve a complete 32-bit word for a 2:10:10:10 fetch.
+/// Other guest layouts may also be backed by RGBA8 but store fewer bytes per texel.
+pub(super) fn word_2101010(fetch: u32, format: vk::Format, bytes: u32) -> bool {
+    bytes == 4
+        && matches!(fetch, FORMAT_2_10_10_10 | FORMAT_2_10_10_10_AS_16_16_16_16)
+        && matches!(
+            format,
+            vk::Format::R8G8B8A8_UNORM | vk::Format::A2B10G10R10_UNORM_PACK32
+        )
+}
+
+/// Complete an ordered list of current bands with the original output in
+/// uncovered rows. No fallback overlaps a band written by a newer resolve.
+fn fill_row_gaps(address: u32, height: u32, parts: Vec<Part>) -> Vec<Part> {
+    let fallback = |start, end| Part {
+        source: Source::Live(address),
+        from_y: start,
+        to_y: start,
+        rows: end - start,
+    };
+    let mut filled = Vec::with_capacity(parts.len() + 1);
+    let mut y = 0;
+    for part in parts {
+        if part.to_y > y {
+            filled.push(fallback(y, part.to_y));
+        }
+        y = part.to_y + part.rows;
+        filled.push(part);
+    }
+    if y < height {
+        filled.push(fallback(y, height));
+    }
+    filled
+}
+
 impl VulkanRenderer {
     /// The order every copy of guest memory is made in: its version is read, then its pages
     /// are watched, then its bytes are read. A store counts only on a watched page and stops
@@ -29,13 +64,11 @@ impl VulkanRenderer {
         address: u32,
         bytes: u32,
     ) -> Option<u32> {
-        let version = bus.range_version(address, bytes);
-        bus.watch_for_textures(address, bytes);
-        version
+        bus.watch_versioned(frey_gpu::bus::Watched::Textures, address, bytes)
     }
     /// Before a texture's memory is copied: writes from now on count (`GpuBus::watch`), and its
-    /// write count before is the copy's (`version_then_watch`). A polled texture has its hash
-    /// taken instead.
+    /// write count before is the copy's (`version_then_watch`). A polled texture may
+    /// have armed the watch already, before its comparison.
     pub(super) fn watch_texture(
         &mut self,
         bus: &mut dyn GpuBus,
@@ -43,43 +76,40 @@ impl VulkanRenderer {
         address: u32,
         bytes: u32,
     ) {
-        self.watched_version = if self.hash_polled_texture(bus, key, address, bytes) {
-            None
-        } else {
-            Self::version_then_watch(bus, address, bytes)
+        self.watched_version = match self.hash_polled_texture(bus, key, address, bytes) {
+            Some(sample) => sample.version,
+            None => Self::version_then_watch(bus, address, bytes),
         };
     }
 
-    /// Takes the hash of a polled texture's memory, unless `Texture::is_dirty` just did; false for
-    /// a texture that is not polled or whose memory the bus does not lend.
+    /// Takes the hash of a polled texture's memory, unless `Texture::is_dirty` just did.
     fn hash_polled_texture(
         &mut self,
         bus: &mut dyn GpuBus,
         key: &crate::texture_cache_log::Key,
         address: u32,
         bytes: u32,
-    ) -> bool {
+    ) -> Option<PolledHash> {
         let (frame, submission) = (self.frames, self.submissions);
-        let polled = self
+        let texture = self
             .textures
             .get_mut(key)
-            .map(|texture| &mut texture.volatility)
-            .filter(|volatility| volatility.is_polled(frame));
-        let Some(volatility) = polled else {
-            return false;
-        };
-        if volatility
+            .filter(|texture| texture.bytes == bytes && texture.volatility.is_polled(frame))?;
+        if let Some(sample) = texture
+            .volatility
             .changed
-            .is_some_and(|taken| taken.submission == submission)
+            .filter(|taken| taken.submission == submission)
         {
-            return true;
+            return Some(sample);
         }
-        let Some(memory) = bus.physical_bytes(address, bytes as usize) else {
-            return false;
+        let memory = bus.physical_bytes(address, bytes as usize)?;
+        let sample = PolledHash {
+            submission,
+            hash: texture.polled_hash(memory),
+            version: None,
         };
-        let hash = bytes_hash(memory);
-        volatility.changed = Some(PolledHash { submission, hash });
-        true
+        texture.volatility.changed = Some(sample);
+        Some(sample)
     }
 
     /// The top-left `width` × `height` of the resolve output at `address` (in shader-read
@@ -100,7 +130,7 @@ impl VulkanRenderer {
             width,
             height,
             packed,
-            crate::copy::Clamp::None,
+            CropConversion::Uniform(crate::copy::Clamp::None),
         )
     }
     /// `cropped_texture`, its texels converted on the way (`crate::copy::Clamp`): 7e3 bits
@@ -112,7 +142,7 @@ impl VulkanRenderer {
         width: u32,
         height: u32,
         packed: bool,
-        convert: crate::copy::Clamp,
+        convert: CropConversion,
     ) -> Result<Views, String> {
         fn output(renderer: &VulkanRenderer, source: Source, packed: bool) -> &Resolved {
             match source {
@@ -122,10 +152,11 @@ impl VulkanRenderer {
         }
         use crate::copy::Clamp;
         let format = match convert {
-            Clamp::Biased(_) => vk::Format::R16G16B16A16_SFLOAT,
-            Clamp::Float7e3Bits | Clamp::Word8888As2101010 | Clamp::SwappedWord8888As2101010 => {
-                vk::Format::A2B10G10R10_UNORM_PACK32
-            }
+            CropConversion::Uniform(Clamp::Biased(_)) => vk::Format::R16G16B16A16_SFLOAT,
+            CropConversion::Words2101010
+            | CropConversion::Uniform(
+                Clamp::Float7e3Bits | Clamp::Word8888As2101010 | Clamp::SwappedWord8888As2101010,
+            ) => vk::Format::A2B10G10R10_UNORM_PACK32,
             _ => output(self, parts[0].source, packed).image.format,
         };
         let wanted: Vec<(Part, u64)> = parts
@@ -176,14 +207,29 @@ impl VulkanRenderer {
         }
         let mut sets = Vec::with_capacity(parts.len());
         for part in parts {
-            let source = output(self, part.source, packed).image.view;
+            let part_output = output(self, part.source, packed);
+            let view = SampledView::of(&part_output.image);
+            let (source, conversion) = match convert {
+                CropConversion::Uniform(clamp) => (view.handle, clamp),
+                CropConversion::Words2101010 => match (view.format, part_output.swapped) {
+                    (vk::Format::R8G8B8A8_UNORM, false) => (view.handle, Clamp::Word8888As2101010),
+                    (vk::Format::R8G8B8A8_UNORM, true) => {
+                        (view.handle, Clamp::SwappedWord8888As2101010)
+                    }
+                    (vk::Format::A2B10G10R10_UNORM_PACK32, false) => (view.handle, Clamp::None),
+                    (vk::Format::A2B10G10R10_UNORM_PACK32, true) => {
+                        (self.channel_view(view, [2, 1, 0, 3])?.handle, Clamp::None)
+                    }
+                    _ => return Err(format!("unexpected 2:10:10:10 source {:?}", view.format)),
+                },
+            };
             let set = self.slot.descriptors.image_set(
                 self.context.vk(),
                 &mut self.slot_pools_added,
                 ImageBindings::Copy(source),
                 |device, pool| self.copier.set(device, pool, source, self.sampler),
             )?;
-            sets.push(set);
+            sets.push((set, conversion));
         }
         let cropped = self.cropped.get_mut(&key).expect("made");
         self.rec.barrier(
@@ -194,7 +240,7 @@ impl VulkanRenderer {
         );
         let (copier, view) = (self.copier, cropped.image.view);
         let mut store = attachment_sync::AttachmentStore::default();
-        for (part, set) in parts.iter().zip(sets) {
+        for (part, (set, convert)) in parts.iter().zip(sets) {
             let area = vk::Rect2D {
                 offset: vk::Offset2D {
                     x: 0,
@@ -265,10 +311,8 @@ impl VulkanRenderer {
             Source::Packed(address) => self.packed_depth.get_mut(&address).expect("packed depth"),
         }
     }
-    /// After `area` of the output at `address` was written: those rows of memory are its own
-    /// now and stale in every other output over them, parked ones too (`Resolved::stale`,
-    /// `resolve_memory::stale_after`). Whole rows: the columns a resolve leaves are the
-    /// pitch's padding past its width.
+    /// Invalidate overlapping rows in other views for texture sampling.
+    /// RAM writeback has finer ownership, tracked by `publish_resolve_rect`.
     /// Advance the version here too. Crops, cubes and packed depth all depend on it.
     pub(super) fn mark_written(&mut self, address: u32, area: vk::Rect2D) -> u64 {
         let owner = self
@@ -389,8 +433,15 @@ impl VulkanRenderer {
             .iter()
             .map(|(&base, r)| (Source::Live(base), r))
             .chain(self.parked.iter().map(|(&key, r)| (Source::Parked(key), r)));
+        // Halo 3 alternates packed colour and native normal rows at the same
+        // pitch. A 2:10:10:10 fetch can read either as the original 32-bit word.
+        let words = word_2101010(fetch.format, format, read.texel_bytes);
         let mut candidates: Vec<(Source, Layout, u32, &Ranges)> = sources
-            .filter(|(_, r)| r.image.format == format && r.memory.same_rows(read))
+            .filter(|(_, r)| {
+                (r.image.format == format
+                    || (words && word_2101010(fetch.format, r.image.format, r.memory.texel_bytes)))
+                    && r.memory.same_rows(read)
+            })
             .map(|(source, r)| (source, r.memory, r.image.height, &r.stale))
             .collect();
         for (address, memory, height, stale) in &packed_rows {
@@ -606,6 +657,15 @@ impl VulkanRenderer {
             }
         }
         if exact {
+            // Keep the original fallback only in the gaps. For example, while
+            // processing band two, the bottom half may not have been drawn yet.
+            if self.resolved[&address].image.height >= fetch.height
+                && parts
+                    .iter()
+                    .any(|p| self.source(p.source).image.format != format)
+            {
+                return TextureParts::Outputs(fill_row_gaps(address, fetch.height, parts));
+            }
             return TextureParts::Outputs(Self::top_left(address, fetch.height).to_vec());
         }
         TextureParts::Memory
@@ -620,10 +680,37 @@ impl VulkanRenderer {
         fetch: &FetchConstant,
         address: u32,
         cells: &[(u32, [u32; 2])],
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let first = &self.resolved[&cells[0].0];
         let (format, swapped, cell_writeback) =
             (first.image.format, first.swapped, first.writeback);
+        // A cell's extent is its bottom-right corner. A cropped cell does
+        // not own the pixels between its origin and the copy's top-left.
+        // Validate the entire merge before changing any image or ownership.
+        let Some(packing) = self
+            .resolved
+            .get(&address)
+            .and_then(|r| r.writeback)
+            .or(cell_writeback)
+        else {
+            return Ok(false);
+        };
+        let mut copies = Vec::with_capacity(cells.len());
+        for &(base, [x, y]) in cells {
+            let cell = &self.resolved[&base];
+            let Some(wb) = cell.writeback else {
+                return Ok(false);
+            };
+            if wb.info & (1 << 3) != 0 || !wb.same_packing(packing.info) {
+                return Ok(false);
+            }
+            let Some(mut area) = wb.owned_area(cell.memory, &cell.pending_readback) else {
+                return Ok(false);
+            };
+            area.offset.x += x as i32;
+            area.offset.y += y as i32;
+            copies.push((base, area, [-(x as i32), -(y as i32)]));
+        }
         let memory = Layout {
             base: address,
             height: fetch.height,
@@ -637,11 +724,7 @@ impl VulkanRenderer {
             whole.whole_texture = true;
             whole.version = self.resolved_writes;
             if whole.writeback.is_none() {
-                whole.writeback = cell_writeback.map(|wb| ResolveWriteback {
-                    width: whole.image.width,
-                    height: whole.image.height,
-                    ..wb
-                });
+                whole.writeback = cell_writeback;
             }
         } else {
             let image = self
@@ -668,11 +751,7 @@ impl VulkanRenderer {
             whole.swapped = swapped;
             whole.whole_texture = true;
             whole.extent = [memory.pitch, memory.height];
-            whole.writeback = cell_writeback.map(|wb| ResolveWriteback {
-                width: memory.pitch,
-                height: memory.height,
-                ..wb
-            });
+            whole.writeback = cell_writeback;
             self.note_resolve_range(memory.bytes());
             self.resolved.insert(address, whole);
             self.resolve_ranges_counts = Some((self.resolved.len(), self.parked.len()));
@@ -681,10 +760,8 @@ impl VulkanRenderer {
                 fetch.width, fetch.height, fetch.format
             ));
         }
-        // The oldest first: where two wrote the same place the later one stays
-        let mut cells = cells.to_vec();
-        cells.sort_by_key(|(base, _)| self.resolved[base].version);
-        for (base, [x, y]) in cells {
+        // The validated cells own disjoint guest bytes.
+        for (base, area, delta) in copies {
             let Some(cell) = self.resolved.remove(&base) else {
                 continue;
             };
@@ -697,22 +774,12 @@ impl VulkanRenderer {
                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                 );
             }
-            let area = vk::Rect2D {
-                offset: vk::Offset2D {
-                    x: x as i32,
-                    y: y as i32,
-                },
-                extent: vk::Extent2D {
-                    width: cell.extent[0],
-                    height: cell.extent[1],
-                },
-            };
             self.copy_by_drawing(DrawnCopy {
                 source: cell.image.view,
                 address,
                 layer: None,
                 area,
-                delta: [-(x as i32), -(y as i32)],
+                delta,
                 scale: 1.0,
                 gather: crate::copy::Gather::Texel,
                 clamp: crate::copy::Clamp::None,
@@ -720,9 +787,7 @@ impl VulkanRenderer {
             // What the cell's resolve marked stale in the whole (`mark_written`) is there now
             let cell_rows = cell.memory.rows(0, cell.extent[1]);
             if let Some(whole) = self.resolved.get_mut(&address) {
-                for span in cell.pending_readback.iter() {
-                    whole.pending_readback.add(span);
-                }
+                whole.pending_readback.union(cell.pending_readback);
                 if let Some(stale) =
                     stale_after(&cell.memory, cell_rows, cell.write_end, &whole.memory)
                 {
@@ -736,7 +801,7 @@ impl VulkanRenderer {
         self.note_resolve_memory(bus, address, memory.write_end());
         self.last_binding = None;
         self.last_textures = None;
-        Ok(())
+        Ok(true)
     }
     /// Moves the resolve output at `address` aside (`parked`), by its format; one parked
     /// image of the same format there before goes away.
@@ -753,19 +818,28 @@ impl VulkanRenderer {
                 self.discard_image(replaced.image);
             }
         }
-        // The least recently written goes when too many wait
-        while self.parked.len() > PARKED_LIMIT {
-            let oldest = self
+    }
+
+    /// Prefer a clean victim. If all parked images own guest bytes, save
+    /// the oldest before evicting the only copy of those bytes.
+    pub(super) fn trim_parked(&mut self, bus: &mut dyn GpuBus, limit: usize) -> Result<(), String> {
+        while self.parked.len() > limit {
+            let (&key, image) = self
                 .parked
                 .iter()
-                .min_by_key(|(_, parked)| parked.version)
-                .map(|(key, _)| *key);
-            let Some(old) = oldest.and_then(|key| self.remove_parked(key)) else {
-                break;
-            };
+                .min_by_key(|(_, r)| (!r.pending_readback.is_empty(), r.version))
+                .expect("above limit");
+            if !image.pending_readback.is_empty() {
+                self.materialize_gpu_range(bus, key.0, image.watched_bytes, true);
+                if let Some(error) = self.rec.error() {
+                    return Err(error);
+                }
+            }
+            let old = self.remove_parked(key).expect("selected for eviction");
             self.resolve_ranges_dirty = true;
             self.discard_image(old.image);
         }
+        Ok(())
     }
     /// Takes a parked output out; its depth and stencil bits go with it
     fn remove_parked(&mut self, key: (u32, vk::Format, u32, u32)) -> Option<Resolved> {
@@ -803,9 +877,13 @@ impl VulkanRenderer {
     /// memory again. Forza Horizon 2: after its level loads, textures streamed into memory that
     /// loading-screen resolves had used were drawn as those black outputs (live run black,
     /// a replay of the same frame, starting without outputs, fine).
-    pub(super) fn resolve_overwritten(&mut self, bus: &mut dyn GpuBus, address: u32) -> bool {
+    pub(super) fn resolve_overwritten(
+        &mut self,
+        bus: &mut dyn GpuBus,
+        address: u32,
+    ) -> Result<bool, String> {
         let Some(&(bytes, version)) = self.resolve_memory.get(&address) else {
-            return false;
+            return Ok(false);
         };
         let written = match version {
             Some(version) => bus.range_version(address, bytes) != Some(version),
@@ -819,7 +897,22 @@ impl VulkanRenderer {
                 .and_then(|v| u32::from_str_radix(&v, 16).ok())
         }) == Some(address);
         if !written && !forced {
-            return false;
+            return Ok(false);
+        }
+        // The version covers the whole texture. A CPU store in a hole between
+        // tiles invalidates the view, but the GPU may still own adjacent tiles.
+        // Preserve them in RAM before releasing either the live or parked image.
+        let mut span = bytes;
+        let mut parked = Vec::new();
+        for (&key, image) in &self.parked {
+            if key.0 == address {
+                span = span.max(image.watched_bytes);
+                parked.push(key);
+            }
+        }
+        self.materialize_gpu_range(bus, address, span, true);
+        if let Some(error) = self.rec.error() {
+            return Err(error);
         }
         self.resolve_memory.remove(&address);
         self.resolve_ranges_dirty = true;
@@ -831,22 +924,16 @@ impl VulkanRenderer {
         if let Some(old) = self.packed_depth.remove(&address) {
             self.discard_image(old.image);
         }
-        let parked: Vec<_> = self
-            .parked
-            .keys()
-            .filter(|key| key.0 == address)
-            .copied()
-            .collect();
         for key in parked {
             if let Some(old) = self.remove_parked(key) {
                 self.discard_image(old.image);
             }
         }
-        self.unprotect_if_clear(bus, address, bytes);
+        self.unprotect_if_clear(bus, address, span);
         self.overwritten_outputs += 1;
         self.last_binding = None;
         self.last_textures = None;
-        true
+        Ok(true)
     }
     /// Puts back the parked output at `address` of `format` if it has this size (the current
     /// one there is parked in its place); false if there is none to reuse.
@@ -911,7 +998,7 @@ impl VulkanRenderer {
                 classified.view.handle,
                 self.samplers.get(&self.context.device, &sampler)?,
             ),
-            memory_only: classified.memory_only,
+            reuse: classified.reuse,
         })
     }
 }

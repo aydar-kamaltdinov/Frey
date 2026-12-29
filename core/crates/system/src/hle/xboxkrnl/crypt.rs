@@ -6,11 +6,35 @@
 //! words), so it survives between calls; the compression functions are the `sha1` and `sha2`
 //! crates'.
 
+use aes::cipher::generic_array::GenericArray;
 use frey_cpu::memory::Memory;
-use sha2::digest::generic_array::GenericArray;
 
 use super::super::{Call, Failure, Outcome};
 use crate::memory::GuestMemory;
+
+/// XeCryptRandom(out, byte_count), xkelib keXeCrypt.h, ordinal 394.
+/// Use the host OS random source and bound scratch space independently of the request.
+pub fn xe_crypt_random(call: &mut Call) -> Result<Outcome, Failure> {
+    use std::io::Read;
+
+    let out = call.argument_u32(0);
+    let count = call.argument_u32(1);
+    if count == 0 {
+        return Ok(Outcome::Return(0));
+    }
+    if out.checked_add(count - 1).is_none() {
+        return Err(Failure::Unsupported("XeCryptRandom output wraps".into()));
+    }
+    let unavailable = |e| Failure::Unsupported(format!("XeCryptRandom: {e}"));
+    let mut source = std::fs::File::open("/dev/urandom").map_err(unavailable)?;
+    let mut bytes = [0; 1024];
+    for offset in (0..count).step_by(bytes.len()) {
+        let size = bytes.len().min((count - offset) as usize);
+        source.read_exact(&mut bytes[..size]).map_err(unavailable)?;
+        call.memory.write_bytes(out + offset, &bytes[..size])?;
+    }
+    Ok(Outcome::Return(0))
+}
 
 const STATE_COUNT: u32 = 0;
 const STATE_WORDS: u32 = 4;
@@ -19,7 +43,7 @@ const BLOCK: usize = 64;
 /// One hash: its state words from the start (FIPS 180-4) and its compression function
 struct Hash {
     initial: &'static [u32],
-    compress: fn(&mut [u32], &[u8; BLOCK]),
+    compress: fn(&mut [u32], &[[u8; BLOCK]]),
 }
 
 impl Hash {
@@ -40,10 +64,8 @@ const SHA1: Hash = Hash {
         0x1032_5476,
         0xC3D2_E1F0,
     ],
-    compress: |words, block| {
-        let mut state: [u32; 5] = words.try_into().expect("five words");
-        sha1::compress(&mut state, &[GenericArray::clone_from_slice(block)]);
-        words.copy_from_slice(&state);
+    compress: |words, blocks| {
+        sha1::block_api::compress(words.try_into().expect("five words"), blocks);
     },
 };
 
@@ -58,10 +80,8 @@ const SHA256: Hash = Hash {
         0x1F83_D9AB,
         0x5BE0_CD19,
     ],
-    compress: |words, block| {
-        let mut state: [u32; 8] = words.try_into().expect("eight words");
-        sha2::compress256(&mut state, &[GenericArray::clone_from_slice(block)]);
-        words.copy_from_slice(&state);
+    compress: |words, blocks| {
+        sha2::block_api::compress256(words.try_into().expect("eight words"), blocks);
     },
 };
 
@@ -341,21 +361,40 @@ fn finish(memory: &mut GuestMemory, hash: &Hash, state: u32) -> Result<Vec<u8>, 
         .collect())
 }
 
-/// Adds `input` to the hash at `state`: fills the block buffer, compresses whole blocks
+/// Pass whole blocks to RustCrypto in one batch. The guest can read the entire
+/// buffer, including the suffix left by the last complete block after a short write.
+fn feed_blocks<const N: usize>(
+    buffer: &mut [u8; N],
+    used: usize,
+    mut input: &[u8],
+    mut compress: impl FnMut(&[[u8; N]]),
+) {
+    if used != 0 {
+        let take = input.len().min(N - used);
+        buffer[used..used + take].copy_from_slice(&input[..take]);
+        if used + take < N {
+            return;
+        }
+        compress(std::slice::from_ref(buffer));
+        input = &input[take..];
+    }
+    let (blocks, tail) = input.as_chunks::<N>();
+    if let Some(last) = blocks.last() {
+        compress(blocks);
+        *buffer = *last;
+    }
+    buffer[..tail.len()].copy_from_slice(tail);
+}
+
+/// Adds `input` to the hash at `state`.
 fn update(memory: &mut GuestMemory, hash: &Hash, state: u32, input: &[u8]) -> Result<(), Failure> {
     let count = memory.read_u32(state + STATE_COUNT)?;
     let mut buffer = [0u8; BLOCK];
     memory.read(state + hash.buffer(), &mut buffer)?;
     let mut words = read_words(memory, hash, state)?;
-    let mut filled = count as usize % BLOCK;
-    for &byte in input {
-        buffer[filled] = byte;
-        filled += 1;
-        if filled == BLOCK {
-            (hash.compress)(&mut words, &buffer);
-            filled = 0;
-        }
-    }
+    feed_blocks(&mut buffer, count as usize % BLOCK, input, |blocks| {
+        (hash.compress)(&mut words, blocks);
+    });
     memory.write_bytes(state + hash.buffer(), &buffer)?;
     write_words(memory, state, &words)?;
     memory.write_u32(state + STATE_COUNT, count.wrapping_add(input.len() as u32))?;
@@ -430,15 +469,9 @@ fn update512(memory: &mut GuestMemory, state: u32, input: &[u8]) -> Result<(), F
     let mut buffer = [0u8; BLOCK512];
     memory.read(state + STATE512_BUFFER, &mut buffer)?;
     let mut words = read_words512(memory, state)?;
-    let mut filled = (count % BLOCK512 as u64) as usize;
-    for &byte in input {
-        buffer[filled] = byte;
-        filled += 1;
-        if filled == BLOCK512 {
-            sha2::compress512(&mut words, &[GenericArray::clone_from_slice(&buffer)]);
-            filled = 0;
-        }
-    }
+    feed_blocks(&mut buffer, count as usize % BLOCK512, input, |blocks| {
+        sha2::block_api::compress512(&mut words, blocks);
+    });
     memory.write_bytes(state + STATE512_BUFFER, &buffer)?;
     write_words512(memory, state, &words)?;
     memory.write_u64(
@@ -466,6 +499,76 @@ fn write_words512(memory: &mut GuestMemory, state: u32, words: &[u64; 8]) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::Digest;
+
+    // Before the first full block, unused bytes keep their initial contents.
+    // Later, the partial block overwrites only the front of the last full block.
+    const UNTOUCHED: u8 = 0xA5;
+
+    fn check_buffer<const N: usize>(memory: &mut GuestMemory, address: u32, input: &[u8]) {
+        let mut expected = [UNTOUCHED; N];
+        for chunk in input.chunks(N) {
+            expected[..chunk.len()].copy_from_slice(chunk);
+        }
+        let mut actual = [0; N];
+        memory.read(address, &mut actual).unwrap();
+        assert_eq!(actual, expected, "after {} bytes", input.len());
+    }
+
+    // An empty update, a partial block completed ahead of two whole blocks
+    // and a tail, an exact fill, several aligned blocks, then a short tail.
+    fn split_points(block: usize) -> [usize; 6] {
+        [7, 7, 3 * block + 11, 4 * block, 7 * block, 7 * block + 11]
+    }
+
+    #[test]
+    fn sha1_and_sha256_preserve_guest_state_between_updates() {
+        const STATE: u32 = 0x4000_0000;
+        let input: Vec<u8> = (0..7 * BLOCK + 11).map(|i| (i % 251) as u8).collect();
+        let mut memory = GuestMemory::new();
+        memory.map(STATE, 0x1000).unwrap();
+        for (hash, buffer, expected) in [
+            (&SHA1, STATE + 24, sha1::Sha1::digest(&input).to_vec()),
+            (&SHA256, STATE + 36, sha2::Sha256::digest(&input).to_vec()),
+        ] {
+            memory.write_u32(STATE, 0).unwrap();
+            write_words(&mut memory, STATE, hash.initial).unwrap();
+            memory.write_bytes(buffer, &[UNTOUCHED; BLOCK]).unwrap();
+            let mut start = 0;
+            for end in split_points(BLOCK) {
+                update(&mut memory, hash, STATE, &input[start..end]).unwrap();
+                assert_eq!(memory.read_u32(STATE).unwrap(), end as u32);
+                check_buffer::<BLOCK>(&mut memory, buffer, &input[..end]);
+                start = end;
+            }
+            assert_eq!(finish(&mut memory, hash, STATE).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn sha384_and_sha512_preserve_guest_state_between_updates() {
+        const STATE: u32 = 0x4000_0000;
+        const BUFFER: u32 = STATE + 72;
+        let input: Vec<u8> = (0..7 * BLOCK512 + 11).map(|i| (i % 251) as u8).collect();
+        let mut memory = GuestMemory::new();
+        memory.map(STATE, 0x1000).unwrap();
+        for (hash, expected) in [
+            (&SHA384, sha2::Sha384::digest(&input).to_vec()),
+            (&SHA512, sha2::Sha512::digest(&input).to_vec()),
+        ] {
+            memory.write_u64(STATE, 0).unwrap();
+            write_words512(&mut memory, STATE, &hash.initial).unwrap();
+            memory.write_bytes(BUFFER, &[UNTOUCHED; BLOCK512]).unwrap();
+            let mut start = 0;
+            for end in split_points(BLOCK512) {
+                update512(&mut memory, STATE, &input[start..end]).unwrap();
+                assert_eq!(memory.read_u64(STATE).unwrap(), end as u64);
+                check_buffer::<BLOCK512>(&mut memory, BUFFER, &input[..end]);
+                start = end;
+            }
+            assert_eq!(finish512(&mut memory, hash, STATE).unwrap(), expected);
+        }
+    }
 
     fn digest(hash: &Hash, parts: &[&[u8]]) -> String {
         const STATE: u32 = 0x4000_0000;

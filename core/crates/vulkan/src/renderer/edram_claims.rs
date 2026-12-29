@@ -54,8 +54,6 @@ const STENCIL_WRITE_MASK_SHIFT: u32 = 16;
 const STENCIL_WRITE_MASK: u32 = 0xFF;
 /// reg::RB_STENCILREFMASK: the reference value
 const STENCIL_REFERENCE: u32 = 0xFF;
-/// RB_DEPTH_INFO: the depth format's bit
-const DEPTH_FORMAT_SHIFT: u32 = 16;
 
 /// What a draw needs of EDRAM, or what the open pass has claimed for its draws
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -268,9 +266,9 @@ fn colour_surface(key: TargetKey, format: u32) -> Surface {
 
 pub(super) fn depth_surface(key: DepthKey) -> Surface {
     Surface {
-        base: key.0,
-        pitch: key.1,
-        samples: guest_samples(key.3),
+        base: key.base,
+        pitch: key.pitch,
+        samples: guest_samples(key.msaa),
         size: SampleSize::Bits32,
         depth: true,
     }
@@ -440,10 +438,7 @@ impl VulkanRenderer {
             }
             Holder::Depth(key) => Reading {
                 surface: depth_surface(key),
-                format: self
-                    .depth_targets
-                    .get(&key)
-                    .is_some_and(|target| target.float_depth) as u32,
+                format: u32::from(key.floating),
             },
         }
     }
@@ -469,7 +464,7 @@ impl VulkanRenderer {
             msaa: 0,
             ..key
         };
-        let depth_base = bus.registers().get(reg::RB_DEPTH_INFO) & 0xFFF;
+        let depth = DepthKey::for_surface(bus.registers().get(reg::RB_DEPTH_INFO), wide);
         let colour_image = if colour {
             self.targets.contains_key(&wide)
         } else {
@@ -481,11 +476,7 @@ impl VulkanRenderer {
                     && !crate::xenos_formats::is_64bit_color_format(candidate.format)
             })
         };
-        if colour_image
-            || self
-                .depth_targets
-                .contains_key(&(depth_base, wide.pitch, 1, 0))
-        {
+        if colour_image || self.has_depth_image(depth) {
             (wide, 2)
         } else {
             (key, 1)
@@ -637,7 +628,9 @@ impl VulkanRenderer {
         if planes.contains(Planes::LOW8) && stencil != left(back, back_mask) {
             return false;
         }
-        let floating = (r.get(reg::RB_DEPTH_INFO) >> DEPTH_FORMAT_SHIFT) & 1;
+        // A fill writes the guest word directly, also for hardware MSAA where
+        // the shared image key does not distinguish depth formats.
+        let floating = r.get(reg::RB_DEPTH_INFO) & DEPTH_FLOAT != 0;
         let depth = if planes.contains(Planes::HIGH24) {
             match crate::resolve_rect::rectangles_depth(bus, draw) {
                 Ok(depth) => depth,
@@ -646,7 +639,7 @@ impl VulkanRenderer {
         } else {
             0.0
         };
-        let word = DepthFormat::from_field(floating).encode(depth, stencil);
+        let word = DepthFormat::from_field(u32::from(floating)).encode(depth, stencil);
         let surface = depth_surface(depth_key);
         let mut tiles = Vec::new();
         let mut spans = Vec::new();
@@ -729,10 +722,8 @@ impl VulkanRenderer {
     /// claimed before when it is still open (`same_pass`). `overwrite`: rectangles of the
     /// depth image the draw writes whole in the planes given (not loaded); `colours`: the same
     /// of the colour images. Loads end the open pass; the images exist with the rows needed
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn claim_pass(
         &mut self,
-        bus: &mut dyn GpuBus,
         bound: &[Option<TargetKey>; MAX_TARGETS],
         depth_key: DepthKey,
         need: PassClaim,
@@ -779,13 +770,9 @@ impl VulkanRenderer {
             loads.extend(claimed.loads);
         }
         if !claim.depth.is_empty() {
-            if depth_key.2 > 1 {
+            if depth_key.samples > 1 {
                 self.edram_counts.untracked += 1;
             } else {
-                let floating = bus.registers().get(reg::RB_DEPTH_INFO) & DEPTH_FLOAT != 0;
-                if let Some(target) = self.depth_targets.get_mut(&depth_key) {
-                    target.float_depth = floating;
-                }
                 let surface = depth_surface(depth_key);
                 let (whole, overwritten) = match &overwrite {
                     Some((rects, planes)) => (
@@ -920,7 +907,7 @@ impl VulkanRenderer {
         key: DepthKey,
         rect: vk::Rect2D,
     ) -> Result<(), String> {
-        if key.2 > 1 {
+        if key.samples > 1 {
             self.edram_counts.untracked += 1;
             return Ok(());
         }
@@ -1324,7 +1311,7 @@ mod tests {
 
     fn depth(base: u32, pitch: u32, msaa: u32) -> Reading {
         Reading {
-            surface: depth_surface((base, pitch, 1, msaa)),
+            surface: depth_surface(DepthKey::new(base, pitch, 1, msaa)),
             format: 0,
         }
     }

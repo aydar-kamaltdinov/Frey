@@ -13,8 +13,8 @@
 
 use crate::shader::{MEMEXPORT_RECORD_WORDS, VS_CAPTURE_MARKER};
 use crate::xenos_formats::{
-    FORMAT_16_16_16_16, FORMAT_16_16_16_16_FLOAT, FORMAT_32_32_32_32_FLOAT_EXPORT,
-    FORMAT_32_32_FLOAT_EXPORT, FORMAT_32_FLOAT,
+    FORMAT_16_16, FORMAT_16_16_16_16, FORMAT_16_16_16_16_FLOAT, FORMAT_16_16_FLOAT,
+    FORMAT_2_10_10_10, FORMAT_32_32_32_32_FLOAT_EXPORT, FORMAT_32_32_FLOAT_EXPORT, FORMAT_32_FLOAT,
 };
 use frey_gpu::texture::FORMAT_8_8_8_8;
 
@@ -43,7 +43,7 @@ pub(super) enum Export<'a> {
         format: u32,
         records: usize,
     },
-    NegativeAddress,
+    InvalidAddress,
 }
 
 /// Records of one stream, their elements one after another
@@ -66,11 +66,14 @@ impl Run<'_> {
     pub fn pack<'o>(&self, out: &'o mut [u8; RUN_BYTES]) -> &'o [u8] {
         let out = &mut out[..self.records.len() * self.element];
         match self.format {
+            FORMAT_16_16 => self.pack_as::<FORMAT_16_16>(out),
+            FORMAT_16_16_FLOAT => self.pack_as::<FORMAT_16_16_FLOAT>(out),
             FORMAT_16_16_16_16 => self.pack_as::<FORMAT_16_16_16_16>(out),
             FORMAT_16_16_16_16_FLOAT => self.pack_as::<FORMAT_16_16_16_16_FLOAT>(out),
             FORMAT_32_FLOAT => self.pack_as::<FORMAT_32_FLOAT>(out),
             FORMAT_32_32_FLOAT_EXPORT => self.pack_as::<FORMAT_32_32_FLOAT_EXPORT>(out),
             FORMAT_32_32_32_32_FLOAT_EXPORT => self.pack_as::<FORMAT_32_32_32_32_FLOAT_EXPORT>(out),
+            FORMAT_2_10_10_10 => self.pack_as::<FORMAT_2_10_10_10>(out),
             FORMAT_8_8_8_8 => self.pack_as::<FORMAT_8_8_8_8>(out),
             format => unreachable!("run of export format {format}"),
         }
@@ -106,10 +109,11 @@ impl<'a> Exports<'a> {
     fn run_length(&self, first_index: i64, most: usize) -> usize {
         let stream = |record| (word(record, 0), word(record, 2));
         let first = stream(&self.records[0]);
-        self.records
+        // The caller has already decoded and validated the first record.
+        1 + self.records[1..]
             .iter()
-            .take(most)
-            .zip(first_index..)
+            .take(most - 1)
+            .zip(first_index + 1..)
             .take_while(|&(record, index)| {
                 stream(record) == first && element_index(record) == index
             })
@@ -141,6 +145,10 @@ impl<'a> Iterator for Exports<'a> {
         let info = (info_float - TWO_23) as u32;
         let format = (info >> 8) & 0x3F;
         let first_index = element_index(first);
+        if u32::try_from(first_index).is_err() {
+            self.take(1);
+            return Some(Export::InvalidAddress);
+        }
         let Some((_, words)) = memory_export_words([0; 4], format, info) else {
             let records = self.run_length(first_index, usize::MAX);
             self.take(records);
@@ -148,12 +156,16 @@ impl<'a> Iterator for Exports<'a> {
         };
         let element = words * 4;
         let base = (address & BASE_MASK) << 2;
-        let start = i64::from(frey_gpu::bus::physical_address(base)) + first_index * element as i64;
-        if first_index < 0 || start < 0 {
+        let start =
+            u64::from(frey_gpu::bus::physical_address(base)) + first_index as u64 * element as u64;
+        // Keep guest window aliases, but never wrap a run into the first bytes of RAM.
+        let room = (u64::from(u32::MAX) + 1).saturating_sub(start);
+        let most = room.min(RUN_BYTES as u64) as usize / element;
+        if most == 0 {
             self.take(1);
-            return Some(Export::NegativeAddress);
+            return Some(Export::InvalidAddress);
         }
-        let length = self.run_length(first_index, RUN_BYTES / element);
+        let length = self.run_length(first_index, most);
         Some(Export::Run(Run {
             base,
             address: start as u32,
@@ -174,8 +186,19 @@ fn word(record: &[u8; RECORD_BYTES], at: usize) -> u32 {
 /// four 8-byte elements with eM0-eM3 after one eA; all at the index, three of every four were
 /// lost)
 fn element_index(record: &[u8; RECORD_BYTES]) -> i64 {
-    let index = (f32::from_bits(word(record, 1)) - TWO_23).round() as i64;
-    index + i64::from(word(record, 3))
+    let biased = word(record, 1);
+    let n = i64::from(word(record, 3));
+    // In [2^23, 2^24) the mantissa is exactly the unbiased integer index.
+    let integer = biased.wrapping_sub(TWO_23.to_bits());
+    if integer < 1 << 23 {
+        return i64::from(integer) + n;
+    }
+    let index = (f32::from_bits(biased) - TWO_23).round();
+    if !index.is_finite() {
+        return -1; // Invalid even with a positive n.
+    }
+    // A negative rounded index can still become valid after adding n.
+    (index as i64).saturating_add(n)
 }
 
 #[cfg(test)]

@@ -9,6 +9,7 @@
 //! user 0's. With host storage (`user_storage`) that profile is kept and signs in at the next
 //! start in place of the default one; without it profiles live for the run only.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Controller slots / user indices
@@ -89,9 +90,26 @@ impl SigninExchange {
     }
 }
 
+/// Workers see only the sign-in bits. Profile data stays under the kernel lock.
+/// The single writer publishes before posting XN_SYS_SIGNINCHANGED.
+#[derive(Clone, Default)]
+pub(crate) struct SigninMask(Arc<AtomicU32>);
+
+impl SigninMask {
+    #[inline]
+    pub(crate) fn state(&self, index: u32) -> u32 {
+        if index < MAX_USERS as u32 && self.0.load(Ordering::Acquire) & (1 << index) != 0 {
+            SIGNED_IN_LOCALLY
+        } else {
+            NOT_SIGNED_IN
+        }
+    }
+}
+
 pub struct Profiles {
     /// Signed-in profile per user index
-    pub signed_in: [Option<Profile>; MAX_USERS],
+    signed_in: [Option<Profile>; MAX_USERS],
+    mask: SigninMask,
     pub signin: Arc<Mutex<SigninExchange>>,
     /// A sign-in prompt is open (its answer is looked for: `Kernel::service_signin`)
     pub prompt_open: bool,
@@ -108,6 +126,7 @@ impl Default for Profiles {
             .is_none()
             .then(|| Profile::local(DEFAULT_GAMERTAG));
         Self {
+            mask: SigninMask(Arc::new(AtomicU32::new(u32::from(first.is_some())))),
             signed_in: [first, None, None, None],
             signin: Arc::default(),
             prompt_open: false,
@@ -116,6 +135,15 @@ impl Default for Profiles {
 }
 
 impl Profiles {
+    pub(crate) fn signin_view(&self) -> SigninMask {
+        self.mask.clone()
+    }
+
+    pub fn set_user(&mut self, slot: usize, profile: Option<Profile>) {
+        self.signed_in[slot] = profile;
+        self.mask.0.store(self.signed_in_mask(), Ordering::Release);
+    }
+
     pub fn user(&self, index: u32) -> Option<&Profile> {
         self.signed_in.get(index as usize)?.as_ref()
     }

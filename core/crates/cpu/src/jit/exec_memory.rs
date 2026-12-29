@@ -63,6 +63,12 @@ const _: () = {
     assert!(upper_min >= B_MIN_BYTES && upper_max <= B_MAX_BYTES);
 };
 
+/// Code is placed in chunks, main paths from the start and slow paths from the end of each.
+/// Anywhere in a chunk is within reach of B.cond / CBZ (1 MiB), so branches between the
+/// two paths of a block need no veneer on the main path.
+pub(super) const CHUNK_BYTES: usize = RING_PART_BYTES / 4;
+const _: () = assert!(CHUNK_BYTES < 1 << 20 && CHUNK_BYTES.is_multiple_of(PATH_ALIGNMENT));
+
 /// Each main or slow path starts on this byte boundary.
 pub(super) const PATH_ALIGNMENT: usize = 16;
 
@@ -141,6 +147,8 @@ pub struct ExecMemory {
     /// Aligned bytes occupied by main and slow paths at opposite ends of the current part.
     used: usize,
     cold_used: usize,
+    /// The chunk being filled (`CHUNK_BYTES`), as an offset in the part
+    chunk: usize,
     mode: Mode,
 }
 
@@ -203,6 +211,7 @@ impl ExecMemory {
                 part: 0,
                 used: 0,
                 cold_used: 0,
+                chunk: 0,
                 mode: Mode::MapJit,
             })
         }
@@ -232,6 +241,7 @@ impl ExecMemory {
                     part: 0,
                     used: 0,
                     cold_used: 0,
+                    chunk: 0,
                     mode: Mode::Protect { page },
                 })
             })
@@ -274,6 +284,7 @@ impl ExecMemory {
             part: 0,
             used: 0,
             cold_used: 0,
+            chunk: 0,
             mode: Mode::Huge,
         })
     }
@@ -323,6 +334,7 @@ impl ExecMemory {
                     part: 0,
                     used: 0,
                     cold_used: 0,
+                    chunk: 0,
                     mode: Mode::DualView,
                 }),
                 (None, Some(write)) => {
@@ -423,15 +435,30 @@ impl ExecMemory {
         self.part = part;
         self.used = 0;
         self.cold_used = 0;
+        self.chunk = 0;
     }
 
     /// Exact execution addresses, including space for alignment between blocks.
     pub fn block_addresses(&self, hot_bytes: usize, cold_bytes: usize) -> Option<(u64, u64)> {
-        let hot = self.part_start(self.part) + self.used;
-        let end = self.part_start(self.part) + self.part_bytes - self.cold_used;
-        let cold = end.checked_sub(cold_bytes.checked_next_multiple_of(PATH_ALIGNMENT)?)?;
-        (hot.checked_add(hot_bytes.checked_next_multiple_of(PATH_ALIGNMENT)?)? <= cold)
-            .then_some((hot as u64, cold as u64))
+        self.place(hot_bytes, cold_bytes)
+            .map(|(_, hot, cold)| (hot as u64, cold as u64))
+    }
+
+    /// The chunk (this one or the next) with room for both paths and their addresses in it.
+    fn place(&self, hot_bytes: usize, cold_bytes: usize) -> Option<(usize, usize, usize)> {
+        let hot_bytes = hot_bytes.checked_next_multiple_of(PATH_ALIGNMENT)?;
+        let cold_bytes = cold_bytes.checked_next_multiple_of(PATH_ALIGNMENT)?;
+        let part = self.part_start(self.part);
+        let next = self.chunk + CHUNK_BYTES;
+        [(self.chunk, self.used, self.cold_used), (next, 0, 0)]
+            .into_iter()
+            .filter(|&(chunk, ..)| chunk < self.part_bytes)
+            .find_map(|(chunk, used, cold_used)| {
+                let end = self.part_bytes.min(chunk + CHUNK_BYTES) - cold_used;
+                let hot = chunk + used;
+                let cold = end.checked_sub(cold_bytes)?;
+                (hot.checked_add(hot_bytes)? <= cold).then_some((chunk, part + hot, part + cold))
+            })
     }
 
     /// Drops all code (the caller forgets every block pointing into it).
@@ -439,6 +466,7 @@ impl ExecMemory {
         self.part = 0;
         self.used = 0;
         self.cold_used = 0;
+        self.chunk = 0;
     }
 
     /// Install both relocated paths only after checking the complete span. The
@@ -446,7 +474,15 @@ impl ExecMemory {
     pub fn install(&mut self, bases: (u64, u64), hot: &[u32], cold: &[u32]) {
         let hot_bytes = std::mem::size_of_val(hot);
         let cold_bytes = std::mem::size_of_val(cold);
-        assert_eq!(self.block_addresses(hot_bytes, cold_bytes), Some(bases));
+        let (chunk, hot_at, cold_at) = self
+            .place(hot_bytes, cold_bytes)
+            .expect("room for the block");
+        assert_eq!((hot_at as u64, cold_at as u64), bases);
+        if chunk != self.chunk {
+            self.chunk = chunk;
+            self.used = 0;
+            self.cold_used = 0;
+        }
         self.write_code(bases.0 as usize, hot);
         self.write_code(bases.1 as usize, cold);
         self.used += hot_bytes.next_multiple_of(PATH_ALIGNMENT);
@@ -484,9 +520,11 @@ impl ExecMemory {
             .expect("instruction address overflow");
         assert!(offset >= self.code_offset && last <= code_end);
         let start = self.code_offset + self.part * self.part_bytes;
-        let end = start + self.part_bytes;
-        if (start..end).contains(&offset) {
-            assert!(last <= start + self.used || (offset >= end - self.cold_used && last <= end));
+        if (start..start + self.part_bytes).contains(&offset) {
+            // Chunks before the current one are full, the later ones empty
+            let chunk = start + self.chunk;
+            let end = start + self.part_bytes.min(self.chunk + CHUNK_BYTES);
+            assert!(last <= chunk + self.used || (offset >= end - self.cold_used && last <= end));
         }
         // SAFETY: the checked offset is inside both mappings, and single-word B patches are
         // concurrently safe on DualView/Huge/MapJit.
@@ -560,9 +598,18 @@ impl Drop for ExecMemory {
 
 #[cfg(test)]
 impl ExecMemory {
+    /// Its size.
+    fn enter_last_chunk(&mut self) -> usize {
+        self.chunk = (self.part_bytes - 1) / CHUNK_BYTES * CHUNK_BYTES;
+        self.used = 0;
+        self.cold_used = 0;
+        self.part_bytes - self.chunk
+    }
+
     pub(super) fn audit_exhaust(&mut self) {
-        self.used = self.part_bytes / 2;
-        self.cold_used = self.part_bytes / 2;
+        let bytes = self.enter_last_chunk();
+        self.used = bytes / 2;
+        self.cold_used = bytes / 2;
     }
 }
 
@@ -571,13 +618,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn both_paths_of_a_block_stay_within_one_chunk() {
+        let Some(mut code) = ExecMemory::ring() else {
+            return;
+        };
+        code.begin_part(1);
+        let start = code.part_start(1) as u64;
+        code.used = CHUNK_BYTES - 32;
+        assert_eq!(
+            code.block_addresses(16, 16),
+            Some((start + code.used as u64, start + CHUNK_BYTES as u64 - 16))
+        );
+        // Too big for the rest of the chunk: both paths go into the next one
+        let bases = code.block_addresses(32, 16).unwrap();
+        let next = start + CHUNK_BYTES as u64;
+        assert_eq!(bases, (next, next + CHUNK_BYTES as u64 - 16));
+        code.install(bases, &[1; 8], &[2; 4]);
+        assert_eq!((code.used, code.cold_used), (32, 16));
+        assert_eq!(code.block_addresses(4, 0).unwrap().0, next + 32);
+        assert!(code.block_addresses(CHUNK_BYTES, 16).is_none());
+    }
+
+    #[test]
     fn main_and_slow_paths_share_the_entire_part_without_overlap() {
         let Some(mut code) = ExecMemory::ring() else {
             return;
         };
         code.begin_part(2);
-        let bytes = code.part_bytes();
-        let base = code.part_start(2) as u64;
+        let bytes = code.enter_last_chunk();
+        let base = (code.part_start(2) + code.chunk) as u64;
         // The main path already occupies all but 64 bytes.
         code.used = bytes - 64;
         let start = base + code.used as u64;
@@ -598,7 +667,7 @@ mod tests {
             assert_eq!(*(bases.1 as *const u32), 2);
             assert_eq!(*(tail.1 as *const u32), 3);
         }
-        code.begin_part(2);
+        code.enter_last_chunk();
         assert_eq!(
             code.block_addresses(bytes, 0),
             Some((base, base + bytes as u64))

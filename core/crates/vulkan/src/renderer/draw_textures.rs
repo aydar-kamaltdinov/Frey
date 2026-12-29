@@ -14,10 +14,8 @@ struct TextureFetch {
     words: [u32; 6],
 }
 
-fn fetch_words(r: &Registers, binding: TextureBinding) -> &[u32; 6] {
-    r.range(reg::FETCH_CONSTANTS + 6 * binding.constant, 6)
-        .try_into()
-        .expect("SQ fetch constant")
+fn fetch_words(r: &Registers, binding: TextureBinding) -> [u32; 6] {
+    r.block(reg::FETCH_CONSTANTS + 6 * binding.constant)
 }
 
 pub(super) struct LastTextures {
@@ -37,7 +35,7 @@ impl DrawTextureStamp {
         } else if self != current {
             // Only resolve state changed. Ordinary memory textures are still valid.
             for slot in slots {
-                if slot.is_some_and(|kept| !kept.texture.memory_only) {
+                if slot.is_some_and(|kept| kept.texture.reuse != TextureReuse::MemoryOnly) {
                     *slot = None;
                 }
             }
@@ -58,7 +56,7 @@ impl LastTextures {
             && (self.stamp == stamp || (self.memory_only && self.stamp.matches_for_memory(&stamp)))
             && self.fetches[..self.count]
                 .iter()
-                .all(|f| *fetch_words(r, f.binding) == f.words)
+                .all(|f| fetch_words(r, f.binding) == f.words)
     }
 }
 
@@ -114,11 +112,11 @@ impl VulkanRenderer {
         for (index, &binding) in pixel.iter().chain(vertex).enumerate() {
             fetches[index] = TextureFetch {
                 binding,
-                words: *fetch_words(registers, binding),
+                words: fetch_words(registers, binding),
             };
         }
         let inputs = fetches[..count].split_at(pixel.len());
-        let (views, memory_only) = self.lookup_texture_slots(bus, draw, stamp, inputs, idle)?;
+        let (views, reuse) = self.lookup_texture_slots(bus, draw, stamp, inputs, idle)?;
         // Empty scissors left for exports or debugging must still perform texture lookups.
         if empty_scissor {
             self.note_empty_scissor(bus.registers(), draw, exporting);
@@ -126,14 +124,15 @@ impl VulkanRenderer {
         }
         let set = self.texture_set(views)?;
         // A lookup can create a resolved cube, so check eligibility after all lookups.
-        let plain = fetches[..count]
-            .iter()
-            .all(|f| self.texture_memoizable(&f.words));
+        let plain = reuse != TextureReuse::Unwatched
+            && fetches[..count]
+                .iter()
+                .all(|f| self.texture_memoizable(&f.words));
         self.previous_draw_textures = plain.then(|| LastTextures {
             shaders,
             idle,
             stamp,
-            memory_only,
+            memory_only: reuse == TextureReuse::MemoryOnly,
             fetches,
             count,
             set: set.clone(),
@@ -172,18 +171,25 @@ impl VulkanRenderer {
         texture_stamp: DrawTextureStamp,
         (pixel, vertex): (&[TextureFetch], &[TextureFetch]),
         [idle_pixel, idle_vertex]: [u32; 2],
-    ) -> Result<(TextureViews, bool), String> {
+    ) -> Result<(TextureViews, TextureReuse), String> {
         let mut views = [(self.blank.view, self.sampler); TEXTURE_SLOTS as usize];
-        let mut all_memory_only = true;
+        let mut reuse = TextureReuse::MemoryOnly;
         self.slot_textures_stamp
             .retain_slots(&texture_stamp, &mut self.slot_textures);
 
         // Pixel and vertex slots are disjoint, so each slot is visited once.
-        let ps = pixel.iter().enumerate().map(|(i, t)| (i, t, "PS", idle_pixel));
-        let vs = vertex
+        let ps = pixel
             .iter()
             .enumerate()
-            .map(|(i, t)| (shader::VERTEX_TEXTURE_FIRST as usize + i, t, "VS", idle_vertex));
+            .map(|(i, t)| (i, t, "PS", idle_pixel));
+        let vs = vertex.iter().enumerate().map(|(i, t)| {
+            (
+                shader::VERTEX_TEXTURE_FIRST as usize + i,
+                t,
+                "VS",
+                idle_vertex,
+            )
+        });
         for (slot, &fetch, stage, idle) in ps.chain(vs) {
             let TextureFetch { binding, words } = fetch;
             if idle & 1 << binding.constant != 0 {
@@ -197,7 +203,9 @@ impl VulkanRenderer {
                 kept.texture
             } else {
                 let texture = self.draw_texture(bus, binding, words, draw, stage)?;
-                self.slot_textures[slot] = self.texture_memoizable(&words).then_some(SlotTexture {
+                let cache =
+                    texture.reuse != TextureReuse::Unwatched && self.texture_memoizable(&words);
+                self.slot_textures[slot] = cache.then_some(SlotTexture {
                     words,
                     sampler,
                     texture,
@@ -205,10 +213,10 @@ impl VulkanRenderer {
                 texture
             };
             views[slot] = texture.binding;
-            all_memory_only &= texture.memory_only;
+            reuse = reuse.min(texture.reuse);
         }
         self.slot_textures_stamp = texture_stamp;
-        Ok((views, all_memory_only))
+        Ok((views, reuse))
     }
 
     #[cold]
@@ -225,7 +233,7 @@ impl VulkanRenderer {
             .map(|&texture| {
                 let words = fetch_words(r, texture);
                 let constant = texture.constant;
-                let f = FetchConstant::decode(words);
+                let f = FetchConstant::decode(&words);
                 let resolved = self
                     .resolved
                     .contains_key(&frey_gpu::bus::physical_address(f.base));
@@ -349,7 +357,11 @@ mod tests {
                 sampler: Default::default(),
                 texture: DrawTexture {
                     binding: Default::default(),
-                    memory_only,
+                    reuse: if memory_only {
+                        TextureReuse::MemoryOnly
+                    } else {
+                        TextureReuse::FullStamp
+                    },
                 },
             })
         };

@@ -277,6 +277,7 @@ fn byte_reversed_load() {
 
 #[test]
 fn reservation_succeeds_when_memory_is_unchanged() {
+    let _engines = crate::test_engines::exclusive();
     // lwarx r3,0,r4 ; addi r3,r3,1 ; stwcx. r3,0,r4
     let (state, mut memory) = run(&[0x7C60_2028, 0x3863_0001, 0x7C60_212D], |state, memory| {
         state.gpr[4] = DATA as u64;
@@ -471,13 +472,67 @@ fn vmx128_float_to_signed_fixed_point_uses_unsigned_scale() {
 }
 
 #[test]
+fn switching_guest_threads_on_an_unrelated_worker_preserves_a_reservation() {
+    let _engines = crate::test_engines::exclusive();
+    let mut interpreter = Interpreter::new();
+    let mut memory = FlatMemory::new(BASE, SIZE);
+    memory.write_u32(BASE, 0x7C60_2028).unwrap(); // lwarx r3,0,r4
+    memory.write_u32(BASE + 4, 0x7C60_212D).unwrap(); // stwcx. r3,0,r4
+    let mut state = ThreadState {
+        pc: BASE,
+        ..Default::default()
+    };
+    state.gpr[4] = DATA.into();
+    assert_eq!(interpreter.step(&mut state, &mut memory), None);
+    std::thread::spawn(|| {
+        let mut other = FlatMemory::new(BASE, SIZE);
+        other.write_u32(BASE, 0x6000_0000).unwrap(); // nop
+        let mut cpu = Interpreter::new();
+        let mut threads = [ThreadState::default(), ThreadState::default()];
+        for thread in &mut threads {
+            thread.pc = BASE;
+            assert_eq!(cpu.step(thread, &mut other), None);
+        }
+    })
+    .join()
+    .unwrap();
+    state.gpr[3] = 7;
+    assert_eq!(interpreter.step(&mut state, &mut memory), None);
+    assert_eq!(state.cr_field(0) & cr::EQ, cr::EQ);
+    assert_eq!(memory.read_u32(DATA).unwrap(), 7);
+}
+
+#[test]
+fn a_reservation_does_not_follow_a_thread_back_to_its_previous_worker() {
+    let _engines = crate::test_engines::exclusive();
+    let mut interpreter = Interpreter::new();
+    let mut memory = FlatMemory::new(BASE, SIZE);
+    memory.write_u32(BASE, 0x6000_0000).unwrap(); // nop
+    memory.write_u32(BASE + 4, 0x7C60_2028).unwrap(); // lwarx r3,0,r4
+    memory.write_u32(BASE + 8, 0x7C60_212D).unwrap(); // stwcx. r3,0,r4
+    let mut state = ThreadState {
+        pc: BASE,
+        ..Default::default()
+    };
+    state.gpr[4] = DATA.into();
+    assert_eq!(interpreter.step(&mut state, &mut memory), None);
+    std::thread::scope(|scope| {
+        scope.spawn(|| assert_eq!(Interpreter::new().step(&mut state, &mut memory), None));
+    });
+    state.gpr[3] = 7;
+    assert_eq!(interpreter.step(&mut state, &mut memory), None);
+    assert_eq!(state.cr_field(0) & cr::EQ, 0);
+    assert_eq!(memory.read_u32(DATA).unwrap(), 0);
+}
+
+#[test]
 fn audit_frey_reservation_detects_another_threads_aba_write() {
     let mut memory = FlatMemory::new(BASE, SIZE);
     memory.write_u32(BASE, 0x7C60_2028).unwrap(); // lwarx r3,0,r4
     memory.write_u32(BASE + 4, 0x7C60_212D).unwrap(); // stwcx. r3,0,r4
     memory.write_u32(BASE + 0x100, 0x90C4_0000).unwrap(); // stw r6,0(r4)
     memory.write_u32(DATA, 41).unwrap();
-    let _engines = crate::test_engines::shared();
+    let _engines = crate::test_engines::exclusive();
     let mut interpreter = Interpreter::new();
     let mut first = ThreadState {
         pc: BASE,
@@ -670,6 +725,35 @@ fn vupkd3d128_normshort4_biases_four_signed_halves_into_three() {
         state.vr[0] = 0x1234_5678_9ABC_DEF0_0001_FFFF_7FFF_8001_u128;
     });
     assert_eq!(state.vr[57], 0x4040_0001_403F_FFFF_4040_7FFF_403F_8001_u128);
+}
+
+#[test]
+fn observed_opcode_tracks_the_cached_handler_across_code_changes() {
+    let _engines = crate::test_engines::shared();
+    let mut interpreter = Interpreter::new();
+    let mut memory = FlatMemory::new(BASE, SIZE);
+    let mut state = ThreadState::default();
+    let mut seen = Vec::new();
+    // Two visits to each instruction. The second visits use the decoded page.
+    for word in [0x3863_0001, 0x6063_0004] {
+        memory.write_u32(BASE, word).unwrap();
+        let row = interpreter.decoder().decode(word).unwrap().index;
+        for _ in 0..2 {
+            state.pc = BASE;
+            let exit = interpreter.step_decoded(&mut state, &mut memory, |before, ins| {
+                assert_eq!((ins.word, ins.index), (word, row));
+                seen.push((before.gpr[3], ins.opcode.mnemonic));
+            });
+            assert!(exit.is_none());
+        }
+    }
+    assert_eq!(seen, [(0, "addi"), (1, "addi"), (2, "ori"), (6, "ori")]);
+    assert_eq!(state.gpr[3], 6);
+    memory.write_u32(BASE, 0).unwrap();
+    state.pc = BASE;
+    let exit = interpreter.step_decoded(&mut state, &mut memory, |_, _| panic!("stale row"));
+    assert_eq!(exit, Some(Exit::Undefined { word: 0 }));
+    assert_eq!(state.retired_instructions, 4);
 }
 
 #[test]

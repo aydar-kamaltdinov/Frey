@@ -4,6 +4,56 @@
 use super::*;
 
 #[test]
+fn predicated_loop_writes_read_the_previous_value_once() {
+    let mut b = Builder::new(Stage::Pixel, 0, &ControlConstants::default());
+    b.enter_loop();
+    b.active = Some(b.m.bool_constant(true));
+    let value = b.vconst([1.0; 4]);
+    b.write(7, 0b1010, false, value).unwrap();
+    let loads: Vec<_> = b.body.iter().filter(|(op, _)| *op == op::LOAD).collect();
+    assert_eq!(loads.len(), 1);
+    let old = loads[0].1[1];
+    assert!(b
+        .body
+        .iter()
+        .any(|(op, words)| op == op::VECTOR_SHUFFLE && words[2] == old));
+    assert!(b
+        .body
+        .iter()
+        .any(|(op, words)| op == op::SELECT && words[4] == old));
+}
+
+#[test]
+fn predicated_loop_fetch_updates_only_the_selected_lane() {
+    let mut b = Builder::new(Stage::Pixel, 0, &ControlConstants::default());
+    b.enter_loop();
+    let condition = b.m.bool_constant(true);
+    b.active = Some(condition);
+    // R7.__x_ keeps the other three channels, even when predicated.
+    let fetch = Fetch(Slot::from_words([7 << 12, 0o7077, 0]));
+    let value = b.fconst(0.25);
+    b.write_fetched(fetch, &[value]).unwrap();
+    let loads: Vec<_> = b.body.iter().filter(|(op, _)| *op == op::LOAD).collect();
+    assert_eq!(loads.len(), 1);
+    let [ty, old, target] = *loads[0].1 else {
+        unreachable!()
+    };
+    assert_eq!(ty, b.float);
+    let register = b.m.int_constant(7);
+    let channel = b.m.int_constant(2);
+    assert!(b.body.iter().any(|(op, words)| {
+        op == op::ACCESS_CHAIN && words[1..] == [target, b.registers, register, channel]
+    }));
+    let selected = b.body.iter().find(|(op, _)| *op == op::SELECT).unwrap().1;
+    assert_eq!(&selected[2..], &[condition, value, old]);
+    assert!(b
+        .body
+        .iter()
+        .any(|i| i == (op::STORE, &[target, selected[1]])));
+    assert_eq!(b.written_in_loop, 1 << 7);
+}
+
+#[test]
 fn coissued_constant_multiply_reads_the_channel_before_the_vector_write() {
     // MAXv R0.y = max(C1.y, C1.y) and MUL_CONST_0 R4.w = C2.x * R0.y.
     let alu = Alu(Slot::from_words([
@@ -17,9 +67,62 @@ fn coissued_constant_multiply_reads_the_channel_before_the_vector_write() {
     b.alu_body(alu).unwrap();
     assert_ne!(b.load_register_channel(0, 1), old);
     let product = b.load_register_channel(4, 3);
-    assert!(b.body.iter().any(|(opcode, words)| {
-        opcode == op::F_MUL && words[1] == product && words[3] == old
-    }));
+    assert!(b
+        .body
+        .iter()
+        .any(|(opcode, words)| { opcode == op::F_MUL && words[1] == product && words[3] == old }));
+}
+
+// MAXv C0, C0 and RETAIN_PREV C1.w. An export uses vector_dest for both
+// results, even when the instruction's scalar_dest field is zero.
+fn split_export(dest: u32, vector: u32, scalar: u32) -> Alu {
+    Alu(Slot::from_words([
+        dest | 1 << 15 | vector << 16 | scalar << 20 | RETAIN_PREVIOUS << 26,
+        0,
+        2 << 24 | 1,
+    ]))
+}
+
+#[test]
+fn one_complete_split_memory_export_makes_one_record_per_instruction() {
+    for stage in [Stage::Vertex, Stage::Pixel] {
+        let mut b = Builder::new(stage, 0, &ControlConstants::default());
+        b.alu_body(split_export(EXPORT_ADDRESS, 7, 8)).unwrap();
+        assert_eq!(b.memexport_records, 0);
+        for mask in 1..0xf {
+            b.alu_body(split_export(EXPORT_DATA_LAST, mask, 0xf ^ mask))
+                .unwrap();
+            assert_eq!(b.memexport_records, mask);
+        }
+        for (vector, scalar) in [(0xf, 0x8), (0x8, 0xf), (0xf, 0xf)] {
+            let before = b.memexport_records;
+            b.alu_body(split_export(EXPORT_DATA_FIRST, vector, scalar))
+                .unwrap();
+            assert_eq!(b.memexport_records, before + 1);
+        }
+        let shader = b.finish();
+        super::tests::validate(&shader.spirv);
+    }
+}
+
+#[test]
+#[ignore = "requires headless Vulkan with vertex stores"]
+fn split_memory_export_keeps_vector_and_scalar_lanes() {
+    let programs = [(0b0111, 0b1000), (0b1010, 0b1101)].map(|(vector, scalar)| {
+        let mut b = Builder::new(Stage::Vertex, 0, &ControlConstants::default());
+        let address = b.vconst([2.0, 8_388_608.0, 8_388_608.0, 0.0]);
+        b.memory_export(EXPORT_ADDRESS, 0xf, address).unwrap();
+        b.alu_body(split_export(EXPORT_DATA_FIRST, vector, scalar))
+            .unwrap();
+        assert_eq!(b.memexport_records, 1);
+        b.finish()
+    });
+    let input = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0].map(f32::to_bits);
+    if let Some(rows) = super::vertex_test::exports(programs, [input.as_slice()]) {
+        // Both units select W in the second instruction, so W must be 1.0.
+        let expected = [[1.0, 2.0, 3.0, 8.0], [8.0, 2.0, 8.0, 1.0]];
+        assert_eq!(rows, [expected.map(|row| row.map(f32::to_bits))]);
+    }
 }
 
 #[test]
@@ -59,7 +162,10 @@ fn branch_state_reaches_the_matching_loop_variables() {
             op == op::PHI && words[..3] == [ty, phi, value] && words[4] == before[slot]
         }));
         assert!(b.body.iter().any(|i| i == (op::STORE, &[pointer, phi])));
-        assert!(b.body.iter().any(|i| i == (op::LOAD, &[ty, loaded, pointer])));
+        assert!(b
+            .body
+            .iter()
+            .any(|i| i == (op::LOAD, &[ty, loaded, pointer])));
     }
 }
 
@@ -526,7 +632,13 @@ fn relative_writes_cover_only_reached_registers_and_report_the_first_overflow() 
 /// EXEC of 4 instructions twice, `guarded`, then EXEC_END exporting R2
 fn flagged_program(stage: Stage, guarded: u64) -> Vec<u32> {
     let export = if stage == Stage::Vertex { 62 } else { 0 };
-    let row = |dest: u32| [dest | 0xF << 16 | SCALAR_NONE << 26, 0, 2 << 24 | 2 << 16 | 2 << 8];
+    let row = |dest: u32| {
+        [
+            dest | 0xF << 16 | SCALAR_NONE << 26,
+            0,
+            2 << 24 | 2 << 16 | 2 << 8,
+        ]
+    };
     let mut words = Vec::new();
     let exec = 1u64 << 44 | 4 << 12 | 3;
     words.extend_from_slice(&pack_cf_pair(exec, exec));
@@ -585,7 +697,10 @@ fn flags_of_heavy_clauses_exports_and_jumps_stay_baked() {
     let jump = 11u64 << 44 | 1 << 42 | 129 << 34 | 4;
     for guarded in [heavy, export, jump] {
         let words = flagged_program(Stage::Pixel, guarded);
-        assert_eq!(DecodedShader::new(&words).flags(Stage::Pixel).words(), [0; 4]);
+        assert_eq!(
+            DecodedShader::new(&words).flags(Stage::Pixel).words(),
+            [0; 4]
+        );
     }
 }
 
@@ -706,6 +821,9 @@ fn loop_counts_are_unpacked_from_their_byte() {
     let mut block = vec![0; VERTEX_LOOPS_VECTOR as usize * 4];
     block.extend(control.stage_loop_counts(Stage::Vertex));
     if let Some(result) = super::vertex_test::exports(programs, [block.as_slice()]) {
-        assert_eq!(result, vec![[[17.0_f32.to_bits(); 4], [200.0_f32.to_bits(); 4]]]);
+        assert_eq!(
+            result,
+            vec![[[17.0_f32.to_bits(); 4], [200.0_f32.to_bits(); 4]]]
+        );
     }
 }

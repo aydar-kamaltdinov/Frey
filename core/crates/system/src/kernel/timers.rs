@@ -11,7 +11,12 @@ use super::objects;
 use crate::memory::GuestMemory;
 
 /// FILETIME ticks per millisecond (timer periods are in milliseconds)
-pub const TICKS_PER_MILLISECOND: u64 = 10_000;
+pub const TICKS_PER_MILLISECOND: u64 = 1_000 * super::time::TICKS_PER_MICROSECOND;
+
+/// Guest TickCount is the integer number of milliseconds since boot.
+pub(crate) fn until_next_tick(boot: u64) -> u64 {
+    TICKS_PER_MILLISECOND - boot % TICKS_PER_MILLISECOND
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Armed {

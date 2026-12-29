@@ -34,6 +34,20 @@ fn strips_sampler_bits_from_texture_key_word0() {
 }
 
 #[test]
+fn gamma_rgb_does_not_hide_converted_alpha() {
+    use frey_gpu::compressed::FORMAT_DXT1;
+    let gamma = super::GAMMA_RGB;
+    let biased_alpha = gamma | (2 << 6);
+    assert!(native_compressed_format(FORMAT_DXT1, gamma).is_some());
+    assert!(native_compressed_format(FORMAT_DXT1, biased_alpha).is_none());
+    let fetch = |sign: u32| [0x8100_0002 | (sign << 2), FORMAT_DXT1, 0, 0, 0, 1 << 9];
+    let plain = fetch(gamma);
+    let converted = fetch(biased_alpha);
+    assert_ne!(texture_key_word0(plain[0]), texture_key_word0(converted[0]));
+    assert_ne!(texture_memo_key(plain), texture_memo_key(converted));
+}
+
+#[test]
 fn memo_key_strips_sampler_filters_and_border_but_keeps_mip_filter() {
     let base = [
         0x8200_00FE,
@@ -389,11 +403,41 @@ fn instruction_mip_filter_selects_the_stored_level_before_upload() {
 }
 
 #[test]
+fn expanded_rgba_uses_the_stored_mip_size_without_changing_the_fetch_format() {
+    // Tiled 512x512 8:8:8:8_AS_16_16_16_16. Only levels 1..=9 are resident.
+    let words = [
+        0x8400_00FE,
+        0x1485_10B2,
+        0x003F_E1FF,
+        0x00A8_0C14,
+        0x0000_0247,
+        0x1485_1A18,
+    ];
+    let image = super::sampled_image_words(words, Default::default());
+    let fetch = frey_gpu::texture::FetchConstant::decode(&image);
+    assert_eq!((fetch.width, fetch.height, fetch.pitch), (256, 256, 256));
+    assert_eq!(image[1], words[1]);
+    assert_eq!(image[4], 0x203);
+    assert_eq!(image[5], words[5] + 256 * 256 * 4);
+}
+
+#[test]
 fn a_mip_chain_cannot_wrap_to_the_start_of_memory() {
     let mut words = STREAMING_CTX1;
     words[5] = 0xffff_fa18;
     assert_eq!(super::stored_base_words(&words), None);
     words[4] = 0x003f_0a4b;
+    assert_eq!(super::stored_base_words(&words), None);
+}
+
+#[test]
+fn a_decoded_bc_base_cannot_move_beyond_the_one_texel_mip() {
+    let mut words = STREAMING_CTX1;
+    words[2] = 63 | (63 << 13);
+    words[5] &= !PACKED_MIPS;
+    words[4] = (6 << 2) | (7 << 6);
+    assert_eq!(super::stored_base_words(&words).unwrap()[2], 0);
+    words[4] = (7 << 2) | (7 << 6);
     assert_eq!(super::stored_base_words(&words), None);
 }
 

@@ -266,7 +266,6 @@ impl VulkanRenderer {
                     attachment_store: attachment_sync::AttachmentStore::pending(samples > 1),
                     drawn_height: 0,
                     has_float10: false,
-                    float_depth: false,
                 },
             );
         } else if self.targets[&key].image.height < wanted {
@@ -308,11 +307,10 @@ impl VulkanRenderer {
         Ok(())
     }
     pub(super) fn depth_rows(&mut self, key: DepthKey, rows: u32) -> Result<(), String> {
-        let (pitch, samples) = (key.1, key.2.max(1));
-        let key = (key.0, pitch, samples, key.3);
+        let DepthKey { pitch, samples, .. } = key;
         let wanted = wanted_target_rows(rows, samples);
         if !self.depth_targets.contains_key(&key) {
-            let (depth, stencil) = initial_depth_value();
+            let (depth, stencil) = initial_depth_value(key);
             let image = self.depth_target_image(pitch, samples, wanted)?;
             self.depth_targets.insert(
                 key,
@@ -322,7 +320,6 @@ impl VulkanRenderer {
                     attachment_store: Default::default(),
                     drawn_height: 0,
                     has_float10: false,
-                    float_depth: false,
                 },
             );
             self.pending_depth_clears.insert(
@@ -351,7 +348,7 @@ impl VulkanRenderer {
             return Ok(());
         }
         self.end_pass(PassEnd::DepthLayout);
-        let (_, pitch, samples, _) = key;
+        let DepthKey { pitch, samples, .. } = key;
         let image = self.depth_target_image(pitch, samples, wanted)?;
         if let Some(views) = self.depth_views.remove(&key) {
             self.garbage.attachment_views.extend(views);
@@ -372,7 +369,7 @@ impl VulkanRenderer {
             }
         }
         if from != vk::ImageLayout::UNDEFINED {
-            let (depth, stencil) = initial_depth_value();
+            let (depth, stencil) = initial_depth_value(key);
             self.clear_new_depth_image(&image, depth, stencil);
             self.copy_target_prefix(src, aspect, from, extent, image.image);
             let entry = self.depth_targets.get_mut(&key).expect("present");
@@ -388,48 +385,43 @@ impl VulkanRenderer {
         self.target_grows[1] += 1;
         Ok(())
     }
-    /// The depth buffer at RB_DEPTH_INFO's base for a target `pitch` wide with `samples`, in `layout`.
+    /// Prepare an existing depth image for reading, including any deferred clears.
     pub(super) fn depth_target(
         &mut self,
-        bus: &mut dyn GpuBus,
-        pitch: u32,
-        samples: u32,
+        key: DepthKey,
         layout: vk::ImageLayout,
     ) -> Result<vk::ImageView, String> {
-        let key = Self::depth_key_now(bus, pitch, samples);
-        // Whatever reads or writes it next sees the clears asked for before
         self.flush_depth_clears(Some(key))?;
-        self.depth_target_with_pending_clears(bus, pitch, samples, layout)
+        Ok(self.depth_layout(key, layout))
     }
-    /// `depth_target` without recording its pending clears first: for the draw pass that
-    /// records them inside itself and for the clears' own passes
-    pub(super) fn depth_target_with_pending_clears(
-        &mut self,
-        bus: &mut dyn GpuBus,
-        pitch: u32,
-        samples: u32,
-        layout: vk::ImageLayout,
-    ) -> Result<vk::ImageView, String> {
-        self.depth_layout_rows(Self::depth_key_now(bus, pitch, samples), 1, layout)
-    }
-    /// The depth buffer the registers name now (RB_DEPTH_INFO's base, RB_SURFACE_INFO's
+    /// The depth buffer the registers name now (RB_DEPTH_INFO's base and format, RB_SURFACE_INFO's
     /// sample count), `pitch` wide in an image of `samples` hardware samples
     pub(super) fn depth_key_now(bus: &mut dyn GpuBus, pitch: u32, samples: u32) -> DepthKey {
         let r = bus.registers();
-        (
-            r.get(reg::RB_DEPTH_INFO) & 0xFFF,
+        DepthKey::new(
+            r.get(reg::RB_DEPTH_INFO),
             pitch,
-            samples.max(1),
+            samples,
             (r.get(reg::RB_SURFACE_INFO) >> 16) & 3,
         )
     }
+
+    /// A resolve can be the first use of the alternate interpretation.
+    pub(super) fn has_depth_image(&self, key: DepthKey) -> bool {
+        self.depth_targets.contains_key(&key)
+            || (key.samples == 1
+                && self.depth_targets.contains_key(&DepthKey {
+                    floating: !key.floating,
+                    ..key
+                }))
+    }
+
     pub(super) fn depth_layout_rows(
         &mut self,
         key: DepthKey,
         rows: u32,
         layout: vk::ImageLayout,
     ) -> Result<vk::ImageView, String> {
-        let key = (key.0, key.1, key.2.max(1), key.3);
         self.depth_rows(key, rows)?;
         Ok(self.depth_layout(key, layout))
     }
@@ -480,12 +472,12 @@ impl VulkanRenderer {
         Ok(())
     }
     /// Views of the depth target `key`'s depth and of its stencil, made once.
-    /// For MSAA depth targets (`key.2 > 1`), views are created on its single-sampled resolve image.
+    /// For MSAA depth targets, views are created on the single-sampled resolve image.
     pub(super) fn depth_views(&mut self, key: DepthKey) -> Result<[vk::ImageView; 2], String> {
         if let Some(&views) = self.depth_views.get(&key) {
             return Ok(views);
         }
-        let image = if key.2 > 1 {
+        let image = if key.samples > 1 {
             self.msaa_depth_resolved[&key].image.image
         } else {
             self.depth_targets[&key].image.image
@@ -718,7 +710,6 @@ impl VulkanRenderer {
                     attachment_store: Default::default(),
                     drawn_height: 0,
                     has_float10: false,
-                    float_depth: false,
                 },
             );
         }
@@ -775,7 +766,7 @@ impl VulkanRenderer {
         });
         Ok(dst_view)
     }
-    /// Resolves `rect` of an MSAA depth/stencil target (`key.2 > 1`) into a cached single-sampled
+    /// Resolves `rect` of an MSAA depth/stencil target into a cached single-sampled
     /// `DEPTH_FORMAT` image using dynamic rendering `SAMPLE_ZERO` resolve, transitioning the
     /// resolved image to `final_layout`.
     pub(super) fn resolve_msaa_depth(
@@ -810,7 +801,6 @@ impl VulkanRenderer {
                     attachment_store: Default::default(),
                     drawn_height: 0,
                     has_float10: false,
-                    float_depth: false,
                 },
             );
         }

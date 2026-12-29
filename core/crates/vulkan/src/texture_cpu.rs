@@ -260,7 +260,8 @@ mod tests {
         for face in 0..6u32 {
             for y in 0..size {
                 for x in 0..size {
-                    let at = face as usize * stride + (((y + tail.1) * pitch + x + tail.0) * 4) as usize;
+                    let at =
+                        face as usize * stride + (((y + tail.1) * pitch + x + tail.0) * 4) as usize;
                     source[at..at + 4].copy_from_slice(&[face as u8 + 1, x as u8, y as u8, 7]);
                 }
             }
@@ -290,7 +291,11 @@ mod tests {
                         } else {
                             [face as u8 + 1; 3]
                         };
-                        assert_eq!(texels[at..at + 3], expected, "format {format} face {face} ({x}, {y})");
+                        assert_eq!(
+                            texels[at..at + 3],
+                            expected,
+                            "format {format} face {face} ({x}, {y})"
+                        );
                     }
                 }
             }

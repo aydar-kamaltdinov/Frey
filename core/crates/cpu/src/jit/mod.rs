@@ -16,6 +16,8 @@
 mod arm64;
 mod exec_memory;
 pub mod shared;
+mod store_profile;
+pub use store_profile::{StoreCounts, StoreProfile};
 #[cfg(test)]
 mod tests;
 mod translate;
@@ -24,25 +26,51 @@ mod usage;
 pub use shared::{SharedCodeCache, SharedJitWorker};
 
 use crate::interpreter::{invoke, Exit, Flow, Handler, Interpreter};
-use crate::memory::{FastTables, Memory};
-use crate::state::ThreadState;
+use crate::memory::{FastTables, Memory, PagedView};
+use crate::state::{ReservationClock, ThreadState};
 use exec_memory::ExecMemory;
+use std::sync::atomic::{fence, Ordering};
+use std::sync::Arc;
 
 const PAGE_SHIFT: u32 = 12;
 const PAGE_COUNT: usize = 1 << (32 - PAGE_SHIFT);
 const SLOTS: usize = 1 << (PAGE_SHIFT - 2);
 
-/// What generated code and its helpers share during one block. repr(C): the code reads the
-/// first three fields at fixed offsets (`translate::CONTEXT_*`).
+/// Pin the counter across calls into memory handlers. Repeated slices on the
+/// same RAM (including worker views) need no atomic reference count updates.
+fn bind_clock(
+    bound: &mut Option<Arc<ReservationClock>>,
+    current: &Arc<ReservationClock>,
+) -> *const ReservationClock {
+    if bound.as_ref().is_none_or(|old| !Arc::ptr_eq(old, current)) {
+        *bound = Some(current.clone());
+    }
+    Arc::as_ptr(current)
+}
+
+/// PowerPC Book I, integer comparisons. Native instructions can update
+/// XER.CA, but all writes of XER.SO go through an interpreter handler or
+/// call hook. Refresh these bytes whenever either can resume the chain.
+fn comparison_fields(state: &ThreadState) -> [u8; 3] {
+    use crate::state::cr;
+    let so = if state.xer.so { cr::SO } else { 0 };
+    [cr::EQ, cr::GT, cr::LT].map(|result| (result | so) as u8)
+}
+
+/// What generated code and its helpers share during a chain. The emitter
+/// uses fixed offsets for the prefix through stores.
 #[repr(C)]
 pub struct Context<M: Memory> {
-    /// Initial x21-x23: RAM tables or the fastmem counter and hash multiplier.
+    /// Keep first so LDRB can index by the comparison result directly.
+    comparison: [u8; 3],
+    /// ARM FPCR.RMode for the current FPSCR[RN], even during VMX execution.
+    scalar_rounding: u8,
+    /// RAM tables, or fastmem budget and its absolute endpoint. With fastmem
+    /// x22/x23 are then loaded from guest state, leaving slot 1 for recovery.
     frame_registers: [u64; 3],
     lookup: *const Lookup,
     /// Retired count at which chained blocks return
     limit: u64,
-    /// Set by helpers when guest code changed: blocks return instead of chaining
-    stop_chaining: u64,
     /// 16 bytes generated code stores a vector through (an element store picks its word)
     scratch: [u64; 2],
     /// The fastmem base (`FastTables::fastmem`), null without
@@ -52,6 +80,13 @@ pub struct Context<M: Memory> {
     /// by generated `isync`. Null when the memory has no directly readable counter.
     code_epoch_counter: *const std::sync::atomic::AtomicU64,
     entry_epoch: u64,
+    reservation_masks: *const u32,
+    reservation_clock: *const ReservationClock,
+    /// Fastmem LR still needs the physical address to handle aliases.
+    reservation_pages: *const u32,
+    /// Shared AArch64 call boundary for all translated blocks.
+    helper_entry: u64,
+    stores: *mut StoreProfile,
     state: *mut ThreadState,
     memory: *mut M,
     exit: Option<Exit>,
@@ -92,10 +127,7 @@ const _: () = {
         std::mem::offset_of!(Context<crate::memory::FlatMemory>, limit)
             == translate::CONTEXT_LIMIT as usize
     );
-    assert!(
-        std::mem::offset_of!(Context<crate::memory::FlatMemory>, stop_chaining)
-            == translate::CONTEXT_STOP_CHAINING as usize
-    );
+    assert!(std::mem::offset_of!(Context<crate::memory::FlatMemory>, comparison) == 0);
     assert!(
         std::mem::offset_of!(Context<crate::memory::FlatMemory>, scratch)
             == translate::CONTEXT_SCRATCH as usize
@@ -116,6 +148,22 @@ const _: () = {
         std::mem::offset_of!(Context<crate::memory::FlatMemory>, entry_epoch)
             == translate::CONTEXT_CODE_EPOCH_COUNTER as usize + 8
     );
+    assert!(
+        std::mem::offset_of!(Context<crate::memory::FlatMemory>, reservation_masks)
+            == translate::CONTEXT_RESERVATION_MASKS as usize
+    );
+    assert!(
+        std::mem::offset_of!(Context<crate::memory::FlatMemory>, reservation_clock)
+            == translate::CONTEXT_RESERVATION_CLOCK as usize
+    );
+    assert!(
+        std::mem::offset_of!(Context<crate::memory::FlatMemory>, reservation_pages)
+            == translate::CONTEXT_RESERVATION_PAGES as usize
+    );
+    assert!(
+        std::mem::offset_of!(Context<crate::memory::FlatMemory>, helper_entry)
+            == translate::CONTEXT_HELPER_ENTRY as usize
+    );
 };
 
 /// One slot of the lookup cache generated code chains through: guest pc (zero-extended) and
@@ -132,10 +180,10 @@ const LOOKUP_ENTRIES: usize = 1 << translate::LOOKUP_BITS;
 const EMPTY_PC: u64 = u64::MAX;
 
 fn lookup_slot(pc: u32) -> usize {
-    // A multiplicative hash of the word address, its top bits the slot
-    // (`Translator::lookup_next` computes the same): the low bits alone put addresses
-    // 256 KiB apart in one slot, evicting each other on every indirect branch
-    ((pc >> 2).wrapping_mul(translate::LOOKUP_MULTIPLIER) >> (32 - translate::LOOKUP_BITS)) as usize
+    // The low bits of the word address (`Emitter::lookup_next_reg` computes the same in one
+    // instruction). In a profile of 4.6 thousand hot blocks 2^17 slots by the low bits
+    // collided less than 2^16 by a multiplicative hash (162 blocks against 278).
+    (pc >> 2) as usize & (LOOKUP_ENTRIES - 1)
 }
 
 /// Helper codes returned to generated code
@@ -558,8 +606,15 @@ extern "C" fn system_call<M: Memory>(
         state.pc = next;
         // SAFETY: run_with_calls supplied the hook for this run alone.
         let answer = unsafe { (*hook)(state, memory, pc) };
+        context.comparison = comparison_fields(state);
+        context.scalar_rounding = translate::scalar_rounding(state.fpscr);
         match answer {
-            CallAnswer::Continue => {
+            // A replacement RAM needs fresh tables and a new clock on re-entry.
+            CallAnswer::Continue
+                if Arc::as_ptr(memory.reservation_clock()) == context.reservation_clock =>
+            {
+                // The hook may have run a different guest on this worker.
+                crate::state::note_running_thread(state);
                 // A direct link assumes the fall-through PC, 32-bit mode and unchanged code.
                 if state.pc == next
                     && !interpreted_mode(state)
@@ -570,7 +625,7 @@ extern "C" fn system_call<M: Memory>(
                 state.retired_instructions += index + 1;
                 return HELPER_BRANCHED;
             }
-            CallAnswer::EndSlice => {
+            CallAnswer::Continue | CallAnswer::EndSlice => {
                 state.retired_instructions += index + 1;
                 return HELPER_EXIT;
             }
@@ -612,15 +667,17 @@ extern "C" fn fallback<M: Memory>(
     let epoch = memory.code_epoch();
     let mode = interpreted_mode(state);
     let mut result = invoke(handler, state, memory, pc, word as u32);
+    context.comparison = comparison_fields(state);
+    context.scalar_rounding = translate::scalar_rounding(state.fpscr);
     if let (Ok(_), Some(fault)) = (&result, fault) {
         let memory = unsafe { &mut *context.memory };
         if !memory.store_faulted(fault.guest, fault.entered) && !memory.load_faulted(fault.guest) {
-            crate::fastmem::record_persistent_fault(fault.site);
+            use crate::fastmem::patches::{self, Access};
+            patches::record(memory, fault, pc, Access::Fallback);
         }
     }
     let mode_changed = interpreted_mode(unsafe { &*context.state }) != mode;
     if unsafe { &*context.memory }.code_epoch() != epoch || mode_changed {
-        context.stop_chaining = 1;
         // Generated code checks only the limit at block ends: this one stops it
         context.limit = 0;
         // The instruction changed code, or the mode blocks are translated for (MSR[SF] 0:
@@ -698,7 +755,8 @@ extern "C" fn read_memory<M: Memory>(
     };
     if let (Ok(_), Some(fault)) = (&value, fault) {
         if !memory.load_faulted(fault.guest) {
-            crate::fastmem::record_persistent_fault(fault.site);
+            use crate::fastmem::patches::{self, Access};
+            patches::record(memory, fault, pc as u32, Access::Load);
         }
     }
     match value {
@@ -740,12 +798,17 @@ extern "C" fn write_memory<M: Memory>(
     };
     if let (Ok(()), Some(fault)) = (&written, fault) {
         if !memory.store_faulted(fault.guest, fault.entered) {
-            crate::fastmem::record_persistent_fault(fault.site);
+            use crate::fastmem::patches::{self, Access};
+            patches::record(
+                memory,
+                fault,
+                pc as u32,
+                Access::Store(address, bytes as usize),
+            );
         }
     }
     let code_changed = memory.code_epoch() != epoch;
     if code_changed {
-        context.stop_chaining = 1;
         // Generated code checks only the limit at block ends: this one stops it
         context.limit = 0;
     }
@@ -763,17 +826,75 @@ extern "C" fn write_memory<M: Memory>(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MemoryMode {
     Calls,
-    Paged,
-    Fastmem,
+    Paged { tracked: bool },
+    Fastmem { tracked: bool },
+}
+
+/// One interval per run, including linked blocks and helpers. A newly
+/// installed watch can tell when any earlier direct stores have drained.
+struct PagedExecution {
+    view: Arc<PagedView>,
+    outer: bool,
+}
+
+impl PagedExecution {
+    fn enter(view: Arc<PagedView>) -> Self {
+        // A call hook can reenter the JIT on this view. Keep the outer run odd.
+        let outer = view.sequence.fetch_or(1, Ordering::SeqCst) & 1 == 0;
+        // Publish entry before generated code loads page flags or store masks.
+        fence(Ordering::SeqCst);
+        Self { view, outer }
+    }
+
+    fn masks(run: Option<&Self>) -> *const u32 {
+        match run {
+            Some(run) if !run.view.masks.is_empty() => run.view.masks.as_ptr().cast(),
+            _ => std::ptr::null(),
+        }
+    }
+}
+
+impl Drop for PagedExecution {
+    fn drop(&mut self) {
+        if self.outer {
+            self.view.sequence.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 }
 
 impl MemoryMode {
-    fn from_tables(tables: Option<FastTables>) -> Self {
-        match tables {
-            Some(tables) if !tables.fastmem.is_null() => Self::Fastmem,
-            Some(_) => Self::Paged,
-            None => Self::Calls,
+    fn from_tables(tables: Option<FastTables>, memory: &impl Memory) -> Self {
+        let Some(tables) = tables else {
+            return Self::Calls;
+        };
+        // A block that inlines LR/SC cannot run against a tracking memory.
+        let tracked = memory.tracks_reservations();
+        if tables.fastmem.is_null() {
+            Self::Paged { tracked }
+        } else {
+            Self::Fastmem { tracked }
         }
+    }
+
+    fn options(self, count_yield_hints: bool, record_starts: bool) -> translate::Options {
+        translate::Options {
+            fast: self != Self::Calls,
+            fastmem: matches!(self, Self::Fastmem { .. }),
+            native_reservations: matches!(
+                self,
+                Self::Paged { tracked: false } | Self::Fastmem { tracked: false }
+            ),
+            count_yield_hints,
+            report_poll_hints: false,
+            record_starts,
+        }
+    }
+
+    fn enter_paged(self, memory: &mut impl Memory) -> Option<PagedExecution> {
+        if !matches!(self, Self::Paged { tracked: true }) {
+            return None;
+        }
+        memory.paged_execution().map(PagedExecution::enter)
     }
 }
 
@@ -784,6 +905,7 @@ struct JitFrame {
     _memory: ExecMemory,
     enter: usize,
     leave: u64,
+    helper: u64,
 }
 
 // SAFETY: the installed stub is immutable; the mapping remains live until drop.
@@ -793,7 +915,7 @@ fn jit_frame() -> Option<&'static JitFrame> {
     static FRAME: std::sync::OnceLock<Option<JitFrame>> = std::sync::OnceLock::new();
     FRAME
         .get_or_init(|| {
-            let (code, exit) = translate::shared_frame();
+            let (code, exit, helper) = translate::shared_frame();
             let mut memory = ExecMemory::stub_page()?;
             let bases = memory.block_addresses(code.len() * 4, 0)?;
             memory.install(bases, &code, &[]);
@@ -801,6 +923,7 @@ fn jit_frame() -> Option<&'static JitFrame> {
                 _memory: memory,
                 enter: bases.0 as usize,
                 leave: bases.0 + exit as u64,
+                helper: bases.0 + helper as u64,
             })
         })
         .as_ref()
@@ -811,13 +934,15 @@ impl JitFrame {
     /// The entry and its associated context must be live for the whole call.
     unsafe fn run<M: Memory>(
         &self,
-        state: *mut ThreadState,
-        context: *mut Context<M>,
+        context: &mut Context<M>,
         block: BlockEntry,
+        sites: &crate::fastmem::FaultSites,
     ) -> u64 {
         let entry: unsafe extern "C" fn(*mut ThreadState, *mut Context<M>, BlockEntry) -> u64 =
             unsafe { std::mem::transmute(self.enter) };
-        unsafe { entry(state, context, block) }
+        crate::fastmem::with_fault_frame(sites, context.fastmem, || unsafe {
+            entry(context.state, context, block)
+        })
     }
 }
 
@@ -853,6 +978,8 @@ pub struct JitStatistics {
 
 pub struct Jit<M: Memory> {
     interpreter: Interpreter<M>,
+    stores: StoreProfile,
+    reservation_clock: Option<Arc<ReservationClock>>,
     /// None: interpreter only (other hosts, `FREY_INTERPRETER=1`, no executable memory)
     code: Option<ExecMemory>,
     /// Block entries by guest page and slot
@@ -883,8 +1010,8 @@ pub struct Jit<M: Memory> {
 }
 
 /// A translated block split for installing: the main path (`hot`, at `hot_base`) and the slow
-/// paths (`cold`, at `cold_base`), each followed by the veneers its conditional branches to
-/// the other part go through (B.cond / CBZ reach 1 MiB, B 128 MiB)
+/// paths (`cold`, at `cold_base`), within reach of each other's conditional branches
+/// (`ExecMemory::block_addresses`)
 struct Placed {
     hot: Vec<u32>,
     cold: Vec<u32>,
@@ -904,30 +1031,18 @@ impl Placed {
     }
 }
 
-/// Space used after relocation. Each conditional branch across the split adds
-/// one veneer to its source side, exactly as emitted by `place_split`.
+/// Space of the main and the slow paths.
 fn split_bytes(translation: &translate::Translation) -> (usize, usize) {
     let split = translation.cold_start;
-    let mut hot = split;
-    let mut cold = translation.code.len() - split;
-    for &(from, _, kind) in &translation.branches {
-        if !matches!(kind, arm64::Branch::Always) {
-            if from < split {
-                hot += 1;
-            } else {
-                cold += 1;
-            }
-        }
-    }
     (
-        hot * arm64::INSTRUCTION_BYTES,
-        cold * arm64::INSTRUCTION_BYTES,
+        split * arm64::INSTRUCTION_BYTES,
+        (translation.code.len() - split) * arm64::INSTRUCTION_BYTES,
     )
 }
 
 /// Takes the code buffer, keeping its allocation for the hot path. Only the cold suffix
 /// moves to a new buffer. The metadata stays available for installation. Branches between
-/// the parts are retargeted directly (B) or via a veneer at the end of the source part.
+/// the parts are retargeted.
 fn place_split(translation: &mut translate::Translation, hot_base: u64, cold_base: u64) -> Placed {
     let split = translation.cold_start;
     let mut hot = std::mem::take(&mut translation.code);
@@ -944,20 +1059,12 @@ fn place_split(translation: &mut translate::Translation, hot_base: u64, cold_bas
             .expect("branch between a block's parts out of range")
     };
     for &(at, target, kind) in &translation.branches {
-        let (from, to) = (placed.address(at), placed.address(target));
-        let (part, base, local) = if at < split {
-            (&mut placed.hot, hot_base, at)
+        let word = encode(kind, placed.address(at), placed.address(target));
+        if at < split {
+            placed.hot[at] = word;
         } else {
-            (&mut placed.cold, cold_base, at - split)
-        };
-        let destination = if matches!(kind, arm64::Branch::Always) {
-            to
-        } else {
-            let veneer = base + 4 * part.len() as u64;
-            part.push(encode(arm64::Branch::Always, veneer, to));
-            veneer
-        };
-        part[local] = encode(kind, from, destination);
+            placed.cold[at - split] = word;
+        }
     }
     for &(at, target) in &translation.far_jumps {
         let word = encode(arm64::Branch::Always, placed.address(at), target);
@@ -1049,6 +1156,8 @@ impl<M: Memory> Jit<M> {
             pending_links: Default::default(),
             late_links: 0,
             interpreter: Interpreter::new(),
+            stores: StoreProfile::default(),
+            reservation_clock: None,
             code,
             blocks: (0..PAGE_COUNT).map(|_| None).collect(),
             filled: Vec::new(),
@@ -1089,6 +1198,10 @@ impl<M: Memory> Jit<M> {
 
     pub fn statistics(&self) -> JitStatistics {
         self.statistics
+    }
+
+    pub fn patch_report(&self) -> Option<String> {
+        self.fault_sites.patch_report()
     }
 
     /// Fastmem accesses that keep faulting branch to their slow paths from now on
@@ -1148,13 +1261,7 @@ impl<M: Memory> Jit<M> {
         };
     }
 
-    fn compile(
-        &mut self,
-        pc: u32,
-        memory: &mut M,
-        fast: bool,
-        fastmem: bool,
-    ) -> Option<BlockEntry> {
+    fn compile(&mut self, pc: u32, memory: &mut M, mode: MemoryMode) -> Option<BlockEntry> {
         if let Some((low, high)) = jit_range() {
             if pc < low || pc >= high {
                 return None;
@@ -1186,12 +1293,7 @@ impl<M: Memory> Jit<M> {
                     })
                 },
                 helpers,
-                translate::Options {
-                    fast,
-                    fastmem,
-                    count_yield_hints: self.count_yield_hints,
-                    record_starts: self.map.is_some(),
-                },
+                mode.options(self.count_yield_hints, self.map.is_some()),
                 &linked,
                 |_| false,
             )?;
@@ -1254,16 +1356,15 @@ impl<M: Memory> Jit<M> {
         Some(entry)
     }
 
-    /// Runs up to `budget` instructions (a block may finish past it); returns how many retired
-    /// and the exit, if any — as [`Interpreter::run`].
-    /// Generated code from now on counts spin-wait hints in `ThreadState::yield_hints` and
-    /// goes on, the budget of `run` reduced by `YIELD_HINT_COST` for each; the caller takes
-    /// the count and charges the same. Off, a hint ends the run with `Exit::Yield` (as the
-    /// interpreter always does). Set before the first run: blocks made earlier keep their way.
+    /// Count spin-wait hints in `ThreadState::yield_hints` and continue in generated code.
+    /// When disabled, each hint ends the run with `Exit::Yield` as in the interpreter.
+    /// Set before the first run. Existing blocks keep the setting they were compiled with.
     pub fn count_yield_hints(&mut self, on: bool) {
         self.count_yield_hints = on;
     }
 
+    /// Runs up to `budget` instructions (a block may finish past it) and returns how many
+    /// retired and the exit, if any, as [`Interpreter::run`].
     pub fn run(
         &mut self,
         state: &mut ThreadState,
@@ -1294,11 +1395,12 @@ impl<M: Memory> Jit<M> {
             return interpret_for_mode(&mut self.interpreter, state, memory, budget);
         }
         let epoch_counter = memory.code_epoch_counter();
+        let reservation_clock = bind_clock(&mut self.reservation_clock, memory.reservation_clock());
         let epoch_pointer = epoch_counter
             .as_ref()
             .map_or(std::ptr::null(), std::sync::Arc::as_ptr);
         let tables = memory.fast_tables();
-        let mode = MemoryMode::from_tables(tables);
+        let mode = MemoryMode::from_tables(tables, memory);
         if self
             .memory_mode
             .replace(mode)
@@ -1306,7 +1408,8 @@ impl<M: Memory> Jit<M> {
         {
             self.flush();
         }
-        let fast = tables.is_some();
+        let paged = mode.enter_paged(memory);
+        let reservation_masks = PagedExecution::masks(paged.as_ref());
         let tables = tables.unwrap_or(FastTables {
             pages: std::ptr::null(),
             physical: std::ptr::null_mut(),
@@ -1314,14 +1417,10 @@ impl<M: Memory> Jit<M> {
             fastmem: std::ptr::null_mut(),
         });
         let fastmem = !tables.fastmem.is_null();
-        if fastmem {
-            crate::fastmem::set_active_sites(&*self.fault_sites);
-        }
         let start = state.retired_instructions;
-        let hints_before = state.yield_hints;
         loop {
             let steps = state.retired_instructions - start;
-            let remaining = remaining_budget(budget, steps, state.yield_hints - hints_before);
+            let remaining = budget.saturating_sub(steps);
             if remaining == 0 {
                 return (steps, None);
             }
@@ -1341,7 +1440,7 @@ impl<M: Memory> Jit<M> {
                 Some(entry) => entry,
                 None => match {
                     let began = trace::now_nanos();
-                    let compiled = self.compile(pc, memory, fast, fastmem);
+                    let compiled = self.compile(pc, memory, mode);
                     let nanos = trace::now_nanos().saturating_sub(began);
                     note_slow_work(|work| {
                         work.compiles += 1;
@@ -1377,12 +1476,18 @@ impl<M: Memory> Jit<M> {
                 ),
                 lookup: self.lookup.as_ptr(),
                 limit,
-                stop_chaining: 0,
+                comparison: comparison_fields(state),
+                scalar_rounding: translate::scalar_rounding(state.fpscr),
                 scratch: [0; 2],
                 fastmem: tables.fastmem,
                 return_address: frame.leave,
+                helper_entry: frame.helper,
+                stores: &raw mut self.stores,
                 code_epoch_counter: epoch_pointer,
                 entry_epoch: epoch,
+                reservation_masks,
+                reservation_clock,
+                reservation_pages: tables.pages,
                 state: state_pointer,
                 memory,
                 exit: None,
@@ -1391,7 +1496,7 @@ impl<M: Memory> Jit<M> {
             };
             // SAFETY: the block was generated for this state layout and memory type; the
             // context outlives the call and nothing else touches the state or memory meanwhile
-            let result = unsafe { frame.run(state_pointer, &mut context, entry) };
+            let result = unsafe { frame.run(&mut context, entry, &self.fault_sites) };
             // Generated code returns with FPCR[24:22] (FZ and RMode) clear
             #[cfg(all(test, target_arch = "aarch64"))]
             assert_eq!(
@@ -1407,13 +1512,6 @@ impl<M: Memory> Jit<M> {
             }
         }
     }
-}
-
-/// Counted hints consume scheduling budget without adding extra retired instructions.
-/// Keep the same remainder when switching between native code and either interpreter path.
-fn remaining_budget(budget: u64, retired: u64, hints: u64) -> u64 {
-    let charge = hints.saturating_mul(crate::state::YIELD_HINT_COST);
-    budget.saturating_sub(retired.saturating_add(charge))
 }
 
 /// Instructions run by the interpreter because the thread was in 64-bit mode, which blocks

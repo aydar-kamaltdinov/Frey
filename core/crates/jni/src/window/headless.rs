@@ -14,7 +14,7 @@ impl Window {
         None
     }
 
-    pub fn raw(&self) -> *mut c_void {
+    pub fn reference(&self) -> frey_vulkan::present::WindowRef {
         match *self {}
     }
 

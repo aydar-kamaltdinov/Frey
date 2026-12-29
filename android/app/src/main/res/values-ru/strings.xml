@@ -16,6 +16,6 @@
     <string name="looking">Поиск игр</string>
     <string name="library">Библиотека игр</string>
     <string name="try_search">Попробуйте другое название или Title ID.</string>
-    <string name="add_folder">Добавьте папку с играми Xbox 360 в формате ISO, GOD, XBLA или в распакованном виде.</string>
+    <string name="add_folder">Добавьте папку с играми Xbox 360 в формате ISO, ZAR, GOD, XBLA или в распакованном виде.</string>
     <string name="choose_folder">Выбрать папку</string>
 </resources>

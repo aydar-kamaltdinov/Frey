@@ -415,26 +415,60 @@ impl VulkanRenderer {
     }
 
     /// Keep the image resident until a consumer actually needs guest bytes.
-    pub(super) fn publish_resolve(
+    pub(super) fn publish_resolve_rect(
         &mut self,
         bus: &mut dyn GpuBus,
         address: u32,
         info: u32,
-        (start, end): (u32, u32),
+        area: vk::Rect2D,
+        written: impl Into<Ranges>,
     ) {
+        let mut written = written.into();
+        let Some((_, end)) = written.iter().last() else {
+            return;
+        };
         self.note_resolve_memory(bus, address, end);
         let resolved = self.resolved.get_mut(&address).expect("resolved");
         resolved.writeback = Some(ResolveWriteback {
-            width: resolved.image.width,
-            height: resolved.image.height,
+            area,
             info,
             guest_bytes: resolved.memory.texel_bytes,
         });
-        let end = end.min(address + resolved.watched_bytes);
-        if start < end {
-            resolved.pending_readback.add((start, end));
-            bus.protect_gpu_read(start, end - start);
+        let limit = address + resolved.watched_bytes;
+        if end > limit {
+            written.remove((limit, end));
         }
+        if debug().trace_readback {
+            resolved.publication = Some(writeback::Publication::new(
+                resolved.version,
+                self.submissions,
+            ));
+        }
+        // Protection is page-granular, but an eventual RAM store owns only
+        // the texels actually written. Never fill holes between rows or tiles.
+        for (start, end) in writeback::covered_pages(&written) {
+            let discarded = bus.protect_gpu_read(start, end - start);
+            if !discarded.is_empty() {
+                self.discard_recycled_pages(&discarded);
+            }
+        }
+        // Sampling can invalidate entire rows, but a different view of those
+        // rows still owns every byte outside the new rectangle. Give each
+        // byte a single owner, independent of which view gets read back first.
+        let others = self
+            .resolved
+            .iter_mut()
+            .filter(|(&base, _)| base != address)
+            .map(|(_, r)| r)
+            .chain(self.parked.values_mut());
+        for other in others {
+            other.pending_readback.subtract(&written);
+        }
+        self.resolved
+            .get_mut(&address)
+            .expect("resolved")
+            .pending_readback
+            .union(written);
     }
 
     /// An output this address falls inside, of the same pitch and texel size, when the resolve
@@ -499,7 +533,10 @@ impl VulkanRenderer {
         // gpu-005 Xe_ResolveInto submits a RECTLIST with a float2 vertex buffer. D3D also
         // submits several such rectangles in every tiled pass; the scissor alone is not the
         // copy area. Reading through the bus records these changing vertices for replays.
-        let bounds = crate::resolve_rect::rectangle(bus, draw)?;
+        let bounds = crate::resolve_rect::rectangle(bus, draw, |bus, address, bytes| {
+            self.settle_exports_in(bus, (address, address.wrapping_add(bytes)))?;
+            self.prepare_ram_access(bus, address, bytes)
+        })?;
         let r = bus.registers();
         let (copy_rect, crop) = clipped_resolve_rect(
             bounds,
@@ -599,6 +636,16 @@ impl VulkanRenderer {
                 height: crop[1] + copy_height,
                 texel_bytes,
             };
+            // A band can clip the copy further once its output is known.
+            // Before replacing any image the requested rectangle bounds it.
+            let tiled = info & (1 << 3) == 0;
+            if !self.exports_pending.is_empty() || !self.exports_ready.is_empty() {
+                // Subword endian swaps can reach any byte of the last dword.
+                let end = written
+                    .copied_watch_end(crop, [copy_width, copy_height], tiled)
+                    .next_multiple_of(4);
+                self.settle_exports_in(bus, (written.base, end))?;
+            }
             // A band of a live output (`Layout::place`), or a tile cell in a whole texture
             // (`Layout::place_tiles`). Ignores completely stale outputs and any candidate older
             // than an existing live output at `address` of this format and size.
@@ -680,6 +727,7 @@ impl VulkanRenderer {
                 band.is_some(),
                 false,
             )?;
+            self.prepare_resolve_write(bus, address, info, false)?;
             self.note_resolve_reading(
                 address,
                 texel_bytes,
@@ -734,12 +782,13 @@ impl VulkanRenderer {
                 },
             )?;
             self.resolves += 1;
-            let copied_end = written.copied_watch_end(
+            let ranges = written.copied_ranges(
                 crop,
                 [area.extent.width, area.extent.height],
-                info & (1 << 3) == 0,
+                tiled,
+                info & 3,
             );
-            self.publish_resolve(bus, address, info, (written.base, copied_end));
+            self.publish_resolve_rect(bus, address, info, area, ranges);
         }
         self.mark(|| "resolve: done, until the next pass".to_string());
         // Copy and clear rasterize the same rectangle. In particular a copy clipped away

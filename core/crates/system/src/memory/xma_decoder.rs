@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! The XMA decoder hardware for titles with their own XMA code (`xma`: its registers): the
-//! contexts a title enables are decoded then and there, their output rings filled with PCM.
+//! queued contexts are decoded between CPU quanta, filling output rings with PCM.
 //!
 //! Context words (as the CPU reads them; Obsidian "Frey/16 Звук XMA", from Beyond Good &
 //! Evil HD's driver at 82736A38..82737430):
@@ -34,7 +34,7 @@ use std::collections::VecDeque;
 use frey_cpu::memory::{Memory, MemoryFault};
 
 use super::map::{PHYSICAL_64K_BASE, PHYSICAL_MASK};
-use super::xma::CONTEXT_BYTES;
+use super::xma::{Batch, ContextMask, Service, CONTEXT_BYTES};
 use super::GuestMemory;
 
 use super::xma_frames::{packet_frames, HEADER_BITS as PACKET_HEADER_BITS, PACKET_BITS};
@@ -159,6 +159,9 @@ pub struct XmaCounts {
     /// Contexts in an enable the decoder did not take up: disabled again already, or the
     /// lock register held (they are taken up at its release)
     pub left_alone: u64,
+    /// Contexts decoded because their driver took them back while still queued
+    /// (`GuestMemory::finish_xma`)
+    pub read_back_early: u64,
     /// Streams the title reset or released with decoded samples not yet in the ring
     pub cut_streams: u64,
     pub cut_samples: u64,
@@ -180,6 +183,8 @@ pub struct XmaCounts {
 #[derive(Default)]
 pub struct XmaDecoder {
     streams: HashMap<u32, Stream>,
+    /// Exactly the keys of streams, for bulk release and reset at batch start.
+    active: ContextMask,
     /// Packets that failed to decode (reported once each kind)
     pub errors: u64,
     pub counts: XmaCounts,
@@ -194,12 +199,17 @@ impl XmaDecoder {
     /// Decodes into the rings of `contexts`, which a title just enabled (or all enabled
     /// ones, when it released the lock register). Streams of contexts the title made anew or
     /// gave back end first.
-    pub fn run(&mut self, memory: &mut GuestMemory, contexts: &[u32]) -> Result<(), MemoryFault> {
+    pub(super) fn run(
+        &mut self,
+        memory: &mut GuestMemory,
+        batch: Batch,
+        service: &mut Service,
+    ) -> Result<(), MemoryFault> {
         self.runs += 1;
-        let reset = std::mem::take(&mut memory.xma().reset);
-        for number in reset {
-            let stream = self.streams.remove(&number);
-            if let Some(stream) = &stream {
+        let retired = self.active.retire(&batch.used, &batch.reset);
+        for number in retired.iter() {
+            let stream = self.streams.remove(&number).expect("active XMA stream");
+            if batch.reset.contains(number) {
                 let line = format!(
                     "reset with {} samples pending, {} delivered, input ended {}",
                     stream.pending.len(),
@@ -208,30 +218,21 @@ impl XmaDecoder {
                 );
                 self.trace(memory, number, &line);
             }
-            self.note_cut(stream);
+            Self::note_cut(&mut self.counts, &stream);
         }
-        let released: Vec<u32> = self
-            .streams
-            .keys()
-            .copied()
-            .filter(|number| !memory.xma().used.contains(number))
-            .collect();
-        for number in released {
-            let stream = self.streams.remove(&number);
-            self.note_cut(stream);
-        }
-        self.counts.most_active = self
-            .counts
-            .most_active
-            .max(memory.xma().enabled.len() as u64);
-        for &number in contexts {
-            if !memory.xma().begin(number) {
-                self.counts.left_alone += 1;
-                continue;
-            }
-            let done = self.run_context(memory, number);
-            memory.xma().end();
-            done?;
+        self.counts.most_active = self.counts.most_active.max(u64::from(batch.enabled));
+        for number in batch.contexts.iter() {
+            let kernel_driven = {
+                let mut hw = memory.xma();
+                if !hw.begin(number) {
+                    self.counts.left_alone += 1;
+                    continue;
+                }
+                hw.kernel_driven.contains(number)
+            };
+            let done = self.run_context(memory, number, kernel_driven);
+            service.wake |= memory.xma().end();
+            service.wrote_memory |= done?;
         }
         for number in std::mem::take(&mut self.traced_starts) {
             self.trace(memory, number, "stream begun, after its first frame");
@@ -255,7 +256,7 @@ impl XmaDecoder {
         if self.trace_events < first || self.trace_events > last {
             return;
         }
-        let base = PHYSICAL_64K_BASE | (memory.xma().array + number * CONTEXT_BYTES);
+        let base = PHYSICAL_64K_BASE | (memory.xma_array_base() + number * CONTEXT_BYTES);
         let words: Vec<String> = (0..10)
             .map(|index| {
                 memory
@@ -271,40 +272,50 @@ impl XmaDecoder {
     }
 
     /// Counts a stream that ends by the title's reset or release while holding samples
-    fn note_cut(&mut self, stream: Option<Stream>) {
-        let Some(stream) = stream.filter(|stream| !stream.pending.is_empty()) else {
+    fn note_cut(counts: &mut XmaCounts, stream: &Stream) {
+        if stream.pending.is_empty() {
             return;
-        };
-        self.counts.cut_streams += 1;
-        self.counts.cut_samples += stream.pending.len() as u64;
+        }
+        counts.cut_streams += 1;
+        counts.cut_samples += stream.pending.len() as u64;
         if stream.input_ended {
-            self.counts.cut_after_input_end += 1;
-            self.counts.cut_after_input_end_samples += stream.pending.len() as u64;
+            counts.cut_after_input_end += 1;
+            counts.cut_after_input_end_samples += stream.pending.len() as u64;
         }
         if stream.delivered == 0 {
-            self.counts.cut_unheard += 1;
+            counts.cut_unheard += 1;
         }
     }
 
-    fn run_context(&mut self, memory: &mut GuestMemory, number: u32) -> Result<(), MemoryFault> {
-        let array = memory.xma().array;
+    fn run_context(
+        &mut self,
+        memory: &mut GuestMemory,
+        number: u32,
+        kernel_driven: bool,
+    ) -> Result<bool, MemoryFault> {
+        let array = memory.xma_array_base();
         if array == 0 {
-            return Ok(());
+            return Ok(false);
         }
         let base = PHYSICAL_64K_BASE | (array + number * CONTEXT_BYTES);
+        // A kick with no output buffer cannot consume any input. The title
+        // may re-enable these voices on every pass through its audio mixer.
+        let output = memory.read_u32(base + 4)?;
+        if output & OUTPUT_VALID == 0 {
+            self.trace(memory, number, "waiting: output not valid");
+            return Ok(false);
+        }
         let mut words = [0u32; 10];
-        for (index, word) in words.iter_mut().enumerate() {
+        words[0] = memory.read_u32(base)?;
+        words[1] = output;
+        for (index, word) in words.iter_mut().enumerate().skip(2) {
             *word = memory.read_u32(base + 4 * index as u32)?;
         }
         let original = words;
-        if words[1] & OUTPUT_VALID == 0 {
-            self.trace(memory, number, "waiting: output not valid");
-            return Ok(());
-        }
         let size = (words[0] >> 22) & 31;
         let ring = words[7] & PHYSICAL_MASK;
         if size == 0 || ring == 0 {
-            return Ok(());
+            return Ok(false);
         }
         let channels = if words[1] & STEREO != 0 { 2 } else { 1 };
         let rate = SAMPLE_RATES[((words[1] >> 27) & 3) as usize];
@@ -319,7 +330,7 @@ impl XmaDecoder {
             _ => {
                 let Some(decoder) = frey_xma::Decoder::new(channels, rate) else {
                     self.counts.decoder_failures += 1;
-                    return Ok(());
+                    return Ok(false);
                 };
                 self.counts.streams += 1;
                 self.traced_starts.push(number);
@@ -329,6 +340,7 @@ impl XmaDecoder {
                 if (words[2] & OFFSET_MASK) % PACKET_BITS != PACKET_HEADER_BITS {
                     self.counts.mid_packet_starts += 1;
                 }
+                self.active.insert(number);
                 self.streams.insert(
                     number,
                     Stream {
@@ -358,9 +370,10 @@ impl XmaDecoder {
         // A title on the kernel's calls gets all blocks but one: equal offsets mean an empty
         // ring to it. Filled up to the read offset, NFS MW's voices never took the samples
         // and loading a race hung, now and then
-        let reserved = u32::from(memory.xma().kernel_driven.contains(&number));
+        let reserved = u32::from(kernel_driven);
         let full = (read + size - reserved) % size;
         let mut output_valid = reserved == 0 || write != full;
+        let mut wrote_samples = false;
         while output_valid {
             // Enough samples for a block: decode frames until there are
             while stream.pending.len() < block_samples {
@@ -386,6 +399,7 @@ impl XmaDecoder {
                 memory.write_u16(at + 2 * index, sample)?;
             }
             dump_block(number, stream, memory, at, self.runs);
+            wrote_samples = true;
             stream.delivered += block_samples as u64;
             write = (write + 1) % size;
             if write == full {
@@ -400,17 +414,15 @@ impl XmaDecoder {
         let position = (words[2] & OFFSET_MASK, words[4] & CURRENT_BUFFER != 0);
         if words == original {
             stream.reported = Some(position);
-            return Ok(());
+            return Ok(wrote_samples);
         }
         for (index, (&word, &before)) in words.iter().zip(&original).enumerate() {
             if word != before {
                 memory.write_u32(base + 4 * index as u32, word)?;
             }
         }
-        if let Some(stream) = self.streams.get_mut(&number) {
-            stream.reported = Some(position);
-        }
-        Ok(())
+        stream.reported = Some(position);
+        Ok(true)
     }
 }
 

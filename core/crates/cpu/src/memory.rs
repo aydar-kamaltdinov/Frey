@@ -6,13 +6,21 @@
 //! The system layer implements this over the console's address space (and later a fastmem
 //! mapping for the JIT); tests use a flat buffer.
 
-use std::sync::{atomic::AtomicU64, Arc};
+use crate::state::{Reservation, ReservationClock};
+use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::Arc;
 
 /// Bit in [`FastTables::code_pages`] marking physical pages whose latest contents live on
 /// the GPU (resolve outputs not yet materialized in guest RAM). Loads on the non-fastmem
 /// page-table path take the slow path when this bit is set; fastmem uses `PROT_NONE`.
 pub const PAGE_GPU_READ_BIT: u32 = 4;
 pub const PAGE_GPU_READ: u8 = 1 << PAGE_GPU_READ_BIT;
+
+/// Only this flag, in isolation, permits a finer store check via [`PagedView::masks`].
+pub const PAGE_STORE_TRAP: u8 = 1 << 3;
+/// Model one cache line. Book II specifies a power of two of at least 16
+/// bytes. The exact Xenon granule remains to be verified.
+pub const RESERVATION_GRANULE: u32 = 128;
 
 /// An access the memory refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +58,16 @@ pub struct FastTables {
     pub fastmem: *mut u8,
 }
 
+/// Store tracking for one paged JIT executor, shared with its nested runs.
+#[derive(Default)]
+pub struct PagedView {
+    /// Odd while a direct store may have passed its page check.
+    pub sequence: AtomicU64,
+    /// One word per physical page. Each set bit traps stores to a 128-byte
+    /// granule. An empty table traps the whole flagged page.
+    pub masks: Box<[AtomicU32]>,
+}
+
 pub trait Memory {
     /// Restartable instruction loads only. Fetches and multi-register transfers use
     /// synchronous `read` because they cannot suspend after partially updating state.
@@ -85,6 +103,16 @@ pub trait Memory {
     /// `PAGE_GPU_READ` page materialized on demand) and `false` for persistent faults (MMIO).
     fn load_faulted(&mut self, _address: u32) -> bool {
         false
+    }
+
+    /// Diagnostic snapshot after a persistent fastmem fault. The fault address
+    /// can differ from the start of a scalar store crossing a page boundary.
+    fn fastmem_fault_reason(
+        &self,
+        _address: u32,
+        _store: Option<(u32, usize)>,
+    ) -> (&'static str, u8) {
+        ("unknown", 0)
     }
 
     /// Mapping and device ownership version for direct RAM reads. Equal versions
@@ -187,6 +215,52 @@ pub trait Memory {
         None
     }
 
+    /// If false, the JIT may inline the generation-based fast path. The
+    /// reservation handlers must then use [`load_with_generation`] and
+    /// [`store_with_generation`] too. Keep this setting fixed throughout a
+    /// run and consistent across shared memory views.
+    fn tracks_reservations(&self) -> bool {
+        true
+    }
+
+    /// Keep the same clock for all views of one RAM. Native blocks retain
+    /// it for the run, including calls into guest memory handlers.
+    fn reservation_clock(&self) -> &Arc<ReservationClock> {
+        &crate::state::DEFAULT_RESERVATIONS
+    }
+
+    /// Physical byte offset used to select the same version through all aliases.
+    /// Memories with native LR/SC must agree with their fast page table.
+    /// Use `u32::MAX` for devices outside RAM.
+    fn reservation_address(&self, address: u32) -> u32 {
+        address
+    }
+
+    /// Keep the view stable across calls and give parallel executors distinct views.
+    fn paged_execution(&mut self) -> Option<Arc<PagedView>> {
+        None
+    }
+
+    /// Load and reserve a big-endian word or doubleword.
+    fn load_reserved(&mut self, address: u32, size: usize) -> Result<Reservation, LoadError>
+    where
+        Self: Sized,
+    {
+        load_with_generation(self, address, size)
+    }
+
+    /// The caller consumes the reservation and checks its width. Memories
+    /// with aliases compare physical addresses in place of this default.
+    fn store_conditional(
+        &mut self,
+        address: u32,
+        size: usize,
+        reservation: Reservation,
+        new: u64,
+    ) -> Result<bool, MemoryFault> {
+        store_with_generation(self, address, size, reservation, new)
+    }
+
     /// Stores the low `size` bytes (4 or 8) of `new` if memory still holds `expected` there;
     /// true when it did. Implementations shared between threads make this atomic; this default
     /// serves memories only one thread uses.
@@ -210,6 +284,65 @@ pub trait Memory {
         }
         Ok(true)
     }
+}
+
+/// The generation-based path shared by simple memories and the JIT's LSE
+/// fallback. Sample before the load to detect an intervening conditional store.
+/// An ordinary concurrent write followed by a write restoring the old value
+/// can go undetected here.
+pub fn load_with_generation(
+    memory: &mut impl Memory,
+    address: u32,
+    size: usize,
+) -> Result<Reservation, LoadError> {
+    let clock = memory.reservation_clock();
+    let (domain, generation) = (clock.domain, clock.current());
+    let physical = if matches!(size, 4 | 8) && (address as usize).is_multiple_of(size) {
+        memory.reservation_address(address)
+    } else {
+        u32::MAX
+    };
+    let version = clock.version(physical);
+    let value = match size {
+        4 => u32::from_be_bytes(memory.load_array(address)?) as u64,
+        8 => u64::from_be_bytes(memory.load_array(address)?),
+        _ => {
+            return Err(MemoryFault {
+                address,
+                write: false,
+            }
+            .into())
+        }
+    };
+    Ok(Reservation {
+        address,
+        size: size as u32,
+        value,
+        domain,
+        generation,
+        physical,
+        version,
+    })
+}
+
+/// Store after [`load_with_generation`]. The caller consumes the reservation.
+pub fn store_with_generation(
+    memory: &mut (impl Memory + ?Sized),
+    address: u32,
+    size: usize,
+    reservation: Reservation,
+    new: u64,
+) -> Result<bool, MemoryFault> {
+    if !matches!(size, 4 | 8) || reservation.size as usize != size || reservation.address != address
+    {
+        return Ok(false);
+    }
+    let clock = memory.reservation_clock().clone();
+    let Some(claim) = clock.claim(&reservation) else {
+        return Ok(false);
+    };
+    let stored = memory.compare_exchange(address, size, reservation.value, new)?;
+    Ok(claim.finish(stored))
 }
 
 /// A flat buffer mapped at `base`: tests and tools.

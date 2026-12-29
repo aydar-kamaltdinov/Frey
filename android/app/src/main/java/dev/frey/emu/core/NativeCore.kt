@@ -19,6 +19,9 @@ object NativeCore {
     /** CON/LIVE/PIRS package: Games on Demand header or XBLA */
     const val KIND_PACKAGE = 2
 
+    /** `.zar` disc archive */
+    const val KIND_ZARCHIVE = 3
+
     init {
         System.loadLibrary("frey")
     }
@@ -107,6 +110,9 @@ object NativeCore {
 
     external fun openSession(path: String): Long
 
+    /** Emulation thread only, between runs. The next run resumes this title. */
+    external fun pauseSession(session: Long)
+
     /** Runs the game for [millis] ms of real time; false once it has stopped. */
     external fun runSession(session: Long, millis: Long): Boolean
 
@@ -130,6 +136,9 @@ object NativeCore {
 
     /** Frames the game presented so far. Any thread. */
     external fun framesPresented(session: Long): Long
+
+    /** Emulation thread only, before the final report. False records the save error in it. */
+    external fun flushSessionSaves(session: Long): Boolean
 
     external fun sessionReport(session: Long): String
 

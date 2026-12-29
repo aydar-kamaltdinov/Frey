@@ -58,7 +58,10 @@ impl GuestMemory {
         if !Self::is_physical_window(address) || address & 3 != 0 {
             return None;
         }
-        let words = self.unflagged_ram_words(address, 1)?;
+        // A WAIT_REG_MEM on a neighbouring word sets PAGE_WAKE for the
+        // entire page. Store watches do not invalidate an ordinary CPU load.
+        // A pending GPU readback still excludes the page from observation.
+        let current = self.poll_input_word(address)?;
         let epoch = self.pages_state.direct_ram_epoch()?;
         let physical = window_to_physical(address);
         let slot = self.pages_state.fences.slot(physical);
@@ -69,7 +72,7 @@ impl GuestMemory {
         }
         // If a CPU store replaced the GPU value and the guest already saw it,
         // fall back to ordinary backoff. A stale publication must not force retries.
-        if published as u32 != value && u32::from_be(words[0].load(Ordering::Acquire)) == value {
+        if published as u32 != value && current == value {
             return None;
         }
         Some(FenceWatch {
@@ -91,9 +94,7 @@ impl FenceWatch {
             && slot.publication.load(Ordering::Acquire) as u32 == value
             && memory.pages_state.direct_ram_epoch() == Some(self.epoch)
             && memory.pages_state.code_epoch() == self.code
-            && memory
-                .unflagged_ram_words(address, 1)
-                .is_some_and(|words| u32::from_be(words[0].load(Ordering::Acquire)) == value)
+            && memory.poll_input_word(address) == Some(value)
     }
 }
 
@@ -131,6 +132,19 @@ mod tests {
         let next = memory.fence_watch([address, 7]).unwrap();
         drop(memory.pages_state.change_ram_view());
         assert!(!next.unchanged(&memory));
+    }
+
+    #[test]
+    fn a_gpu_wait_on_the_same_page_keeps_the_completion_word_readable() {
+        let mut memory = GuestMemory::new();
+        let mut gpu = memory.gpu_view();
+        let mut worker = gpu.register_worker();
+        gpu.write_fence(0x3000, 7);
+        assert!(worker.watch(Some(0x3004)));
+        let watch = memory.fence_watch([0xe000_2000, 7]).unwrap();
+        assert!(watch.unchanged(&memory));
+        gpu.write_fence(0x3000, 8);
+        assert!(!watch.unchanged(&memory));
     }
 
     #[test]

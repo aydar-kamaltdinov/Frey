@@ -6,7 +6,7 @@
 //! any unlocked checks. Only the kernel may block, wake waiters or deliver APCs.
 
 use super::{current_thread, FastCall, FastCalls};
-use crate::kernel::objects::{self, header, MUTANT_OWNER};
+use crate::kernel::objects::{self, Dispatcher, ObjectType, Signal};
 use crate::memory::GuestMemory;
 use frey_cpu::memory::{Memory, MemoryFault};
 use frey_cpu::state::ThreadState;
@@ -129,19 +129,22 @@ impl FastCalls {
         };
         let poll = timeout != 0 && memory.read_u64(timeout)? == 0;
         let thread = current_thread(kthread, state, memory)?;
-        let held = self.contended.lock().unwrap_or_else(|p| p.into_inner());
+        let mut held = self.contended.lock().unwrap_or_else(|p| p.into_inner());
         if !by_handle {
-            return Ok(try_wait_object(memory, &held, target, thread, poll)?
+            return Ok(try_wait_object(memory, &mut held, target, thread, poll)?
                 .ok()
-                .map(|status| (status, false)));
+                .map(|(status, _)| (status, false)));
         }
         let result = match self.live_object(target) {
-            Ok(object) => try_wait_object(memory, &held, object, thread, poll)?,
+            Ok(object) => try_wait_object(memory, &mut held, object, thread, poll)?,
             Err(outcome) => Err(outcome),
         };
         drop(held);
+        if let Ok((status, kind)) = result {
+            crate::kernel::sync_stats::fast_wait(status, poll, state.lr as u32, target, kind);
+        }
         count_mutant(false, result.err().unwrap_or(MutantOutcome::Answered));
-        Ok(result.ok().map(|status| (status, poll)))
+        Ok(result.ok().map(|(status, _)| (status, poll)))
     }
 
     pub(super) fn release_mutant(
@@ -156,26 +159,17 @@ impl FastCalls {
             return Ok(None);
         }
         let thread = current_thread(kthread, state, memory)?;
-        let held = self.contended.lock().unwrap_or_else(|p| p.into_inner());
+        let mut held = self.contended.lock().unwrap_or_else(|p| p.into_inner());
         // The last release clears ownership. A contended release needs the kernel to wake waiters.
         let result = match self.live_object(handle) {
             Err(outcome) => Err(outcome),
             Ok(object) if objects::object_type(memory, object)? != objects::ObjectType::Mutant => {
                 Err(MutantOutcome::OtherObject)
             }
-            Ok(object)
-                if held.contains(&object) || memory.read_u32(object + MUTANT_OWNER)? != thread =>
-            {
-                Err(MutantOutcome::ReleaseNeedsKernel)
-            }
-            Ok(object) => {
-                let previous = objects::signal_state(memory, object)?;
-                memory.write_u32(object + header::SIGNAL_STATE, (previous + 1) as u32)?;
-                if previous + 1 > 0 {
-                    memory.write_u32(object + MUTANT_OWNER, 0)?;
-                }
-                Ok(previous)
-            }
+            Ok(object) if held.mutant_has_waiters(object) => Err(MutantOutcome::ReleaseNeedsKernel),
+            Ok(object) => held
+                .release_mutant(memory, object, thread, false)?
+                .ok_or(MutantOutcome::ReleaseNeedsKernel),
         };
         drop(held);
         count_mutant(true, result.err().unwrap_or(MutantOutcome::Answered));
@@ -196,7 +190,7 @@ impl FastCalls {
             return Ok(None);
         };
         if objects::object_type(memory, object)? != objects::ObjectType::Semaphore
-            || held.contains(&object)
+            || held.waiters.contains(&object)
         {
             return Ok(None);
         }
@@ -230,7 +224,7 @@ impl FastCalls {
         } else {
             target
         };
-        if !is_event(memory, object)? || held.contains(&object) {
+        if !is_event(memory, object)? || held.waiters.contains(&object) {
             return Ok(None);
         }
         if matches!(call, FastCall::ClearEvent) {
@@ -264,55 +258,42 @@ impl FastCalls {
 
 fn try_wait_object(
     memory: &mut GuestMemory,
-    held: &frey_gpu::fast_hash::FastSet<u32>,
+    held: &mut Dispatcher,
     object: u32,
     thread: u32,
     poll_zero: bool,
-) -> Result<Result<u64, MutantOutcome>, MemoryFault> {
-    let kind = objects::object_type(memory, object)?;
-    let signal = objects::signal_state(memory, object)?;
-    // Taking the signal of an object other threads wait for decides who gets it: the kernel's
-    // work. A poll must not say TIMEOUT either: the object is signaled
-    let taken_by_wait = matches!(
-        kind,
-        objects::ObjectType::SynchronizationEvent | objects::ObjectType::Semaphore
-    );
-    if taken_by_wait && signal > 0 && held.contains(&object) {
-        return Ok(Err(MutantOutcome::OtherObject));
-    }
-    let satisfied = match kind {
-        objects::ObjectType::NotificationEvent => signal > 0,
-        objects::ObjectType::SynchronizationEvent => {
-            if signal > 0 {
-                objects::set_signal_state(memory, object, 0)?;
-            }
-            signal > 0
+) -> Result<Result<(u64, ObjectType), MutantOutcome>, MemoryFault> {
+    let signal = Signal::read(memory, object)?;
+    match signal.kind {
+        ObjectType::NotificationTimer | ObjectType::SynchronizationTimer
+            if poll_zero && signal.value == 0 =>
+        {
+            return Ok(Ok((crate::hle::status::TIMEOUT.into(), signal.kind)))
         }
-        objects::ObjectType::Semaphore => {
-            if signal > 0 {
-                objects::set_signal_state(memory, object, signal - 1)?;
+        ObjectType::NotificationEvent => {}
+        ObjectType::SynchronizationEvent | ObjectType::Semaphore => {
+            // Only the scheduler can hand a free permit to one of several waiters.
+            if signal.value > 0 && held.waiters.contains(&object) {
+                return Ok(Err(MutantOutcome::OtherObject));
             }
-            signal > 0
         }
-        objects::ObjectType::Mutant => {
-            let owner = memory.read_u32(object + MUTANT_OWNER)?;
-            if signal > 0 || owner == thread {
-                memory.write_u32(object + header::SIGNAL_STATE, (signal - 1) as u32)?;
-                memory.write_u32(object + MUTANT_OWNER, thread)?;
-                true
-            } else {
-                false
+        ObjectType::Mutant => {
+            if signal.value > 0 && held.mutant_has_waiters(object) {
+                return Ok(Err(MutantOutcome::OtherObject));
             }
         }
         _ => return Ok(Err(MutantOutcome::OtherObject)),
-    };
-    if satisfied {
-        return Ok(Ok(crate::hle::status::WAIT_0 as u64));
+    }
+    if signal.available(memory, thread)? {
+        return Ok(Ok((
+            held.acquire_signal(memory, signal, thread)?.into(),
+            signal.kind,
+        )));
     }
     if poll_zero {
-        return Ok(Ok(crate::hle::status::TIMEOUT as u64));
+        return Ok(Ok((crate::hle::status::TIMEOUT as u64, signal.kind)));
     }
-    Ok(Err(if kind == objects::ObjectType::Mutant {
+    Ok(Err(if signal.kind == ObjectType::Mutant {
         MutantOutcome::HeldByOther
     } else {
         MutantOutcome::OtherObject

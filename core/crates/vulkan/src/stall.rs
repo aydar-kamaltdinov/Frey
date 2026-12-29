@@ -10,10 +10,15 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
 use crate::frame_costs::now_nanos;
 
 /// A wait (or operation) this long is reported, once per wait
 const STALL_SECONDS: u64 = 3;
+const CHECK_PERIOD: Duration = Duration::from_secs(1);
 
 /// What the GPU thread waits for
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -145,36 +150,58 @@ pub fn describe() -> String {
     )
 }
 
-/// Starts the watchdog once per process: every second it looks at the markers and logs a
-/// wait or recording operation that lasted `STALL_SECONDS` (once per wait)
-pub(crate) fn start_watchdog() {
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    STARTED.call_once(|| {
-        let _ = std::thread::Builder::new()
-            .name("frey-watchdog".into())
-            .spawn(|| {
-                let mut reported = (0u64, 0u64);
-                loop {
-                    std::thread::sleep(std::time::Duration::from_secs(1));
-                    let now = now_nanos();
-                    let limit = STALL_SECONDS * 1_000_000_000;
-                    let gpu_since = GPU_SINCE.load(Ordering::Relaxed);
-                    let gpu_long = GPU_WAIT.load(Ordering::Acquire) != 0
-                        && now.saturating_sub(gpu_since) > limit;
-                    let op_since = RECORDER_SINCE.load(Ordering::Relaxed);
-                    let op_long = RECORDER_OP.load(Ordering::Acquire) != 0
-                        && now.saturating_sub(op_since) > limit;
-                    if (gpu_long && reported.0 != gpu_since) || (op_long && reported.1 != op_since)
-                    {
-                        reported = (
-                            if gpu_long { gpu_since } else { reported.0 },
-                            if op_long { op_since } else { reported.1 },
-                        );
-                        log(&format!("stall: {}", describe()));
-                    }
+/// Owned by the recording thread. Shutdown interrupts the timer even if the
+/// title exits before the first check.
+pub(crate) struct Watchdog {
+    stop: Sender<()>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Start a fresh report when the next title takes over the Vulkan device.
+pub(crate) fn start_watchdog() -> Option<Watchdog> {
+    gpu_done();
+    recorder_does(Op::Idle);
+    SUBMITTED.store(0, Ordering::Relaxed);
+    SUBMIT_FAILURES.store(0, Ordering::Relaxed);
+    publish_report(String::new());
+
+    let (stop, receiver) = channel();
+    let thread = std::thread::Builder::new()
+        .name("frey-watchdog".into())
+        .spawn(move || {
+            let mut reported = (0u64, 0u64);
+            while receiver.recv_timeout(CHECK_PERIOD) == Err(RecvTimeoutError::Timeout) {
+                let now = now_nanos();
+                let limit = STALL_SECONDS * 1_000_000_000;
+                let gpu_since = GPU_SINCE.load(Ordering::Relaxed);
+                let gpu_long =
+                    GPU_WAIT.load(Ordering::Acquire) != 0 && now.saturating_sub(gpu_since) > limit;
+                let op_since = RECORDER_SINCE.load(Ordering::Relaxed);
+                let op_long = RECORDER_OP.load(Ordering::Acquire) != 0
+                    && now.saturating_sub(op_since) > limit;
+                if (gpu_long && reported.0 != gpu_since) || (op_long && reported.1 != op_since) {
+                    reported = (
+                        if gpu_long { gpu_since } else { reported.0 },
+                        if op_long { op_since } else { reported.1 },
+                    );
+                    log(&format!("stall: {}", describe()));
                 }
-            });
-    });
+            }
+        })
+        .ok()?;
+    Some(Watchdog {
+        stop,
+        thread: Some(thread),
+    })
 }
 
 /// A line in the system log
@@ -197,4 +224,19 @@ pub(crate) fn log(line: &str) {
     }
     #[cfg(not(target_os = "android"))]
     eprintln!("frey: {line}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_recorder_joins_its_watchdog() {
+        for _ in 0..2 {
+            let watchdog = start_watchdog().unwrap();
+            let sender = watchdog.stop.clone();
+            drop(watchdog);
+            assert!(sender.send(()).is_err());
+        }
+    }
 }

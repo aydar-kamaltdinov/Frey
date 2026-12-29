@@ -7,7 +7,7 @@
 //! - [`storage`]: random-access byte sources (`ReadAt`): host files, Android descriptors,
 //!   in-memory buffers, sub-ranges.
 //! - [`volume`]: one file-tree interface over every dump format: extracted folder, disc image
-//!   (GDFX), Games on Demand (SVOD) and STFS packages (XBLA, updates, DLC).
+//!   (GDFX), ZArchive, Games on Demand (SVOD) and STFS packages (XBLA, updates, DLC).
 //! - [`xcontent`]: the CON/LIVE/PIRS package header (content type, title id, names, thumbnails).
 //! - [`xex`]: the XEX2 executable: headers, decryption, decompression, imports, resources.
 //! - [`xdbf`]: the title resource database (SPA): title name and icon.

@@ -35,7 +35,7 @@ fn stored_by_cpu(pass: Pass, texels: &[u8], memory: &mut [u8]) {
     frey_gpu::compressed::swap_endian(&mut memory[base..], pass.endian);
 }
 
-fn mapped(buffer: &Buffer, bytes: usize) -> &mut [u8] {
+fn mapped(buffer: &mut Buffer, bytes: usize) -> &mut [u8] {
     // SAFETY: a coherent mapping of `bytes` this test alone uses, between submissions
     unsafe { std::slice::from_raw_parts_mut(buffer.mapped.unwrap(), bytes) }
 }
@@ -48,9 +48,9 @@ fn every_layout_matches_the_cpu_and_leaves_its_neighbours() {
     let context = Context::new().expect("headless Vulkan required");
     let mut store = ResolveStore::new(context.vk(), vk::PipelineCache::null()).unwrap();
     let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
-    let source = context.buffer(SOURCE_BYTES as u64, usage, true).unwrap();
-    let target = context.buffer(MEMORY_BYTES as u64, usage, true).unwrap();
-    for (at, byte) in mapped(&source, SOURCE_BYTES).iter_mut().enumerate() {
+    let mut source = context.buffer(SOURCE_BYTES as u64, usage, true).unwrap();
+    let mut target = context.buffer(MEMORY_BYTES as u64, usage, true).unwrap();
+    for (at, byte) in mapped(&mut source, SOURCE_BYTES).iter_mut().enumerate() {
         *byte = (at as u32).wrapping_mul(0x9E37_79B1).to_le_bytes()[3];
     }
     let formats = [
@@ -90,7 +90,7 @@ fn every_layout_matches_the_cpu_and_leaves_its_neighbours() {
                     tiled: options & 4 != 0,
                     swap: options & 8 != 0,
                 };
-                mapped(&target, MEMORY_BYTES).fill(UNTOUCHED);
+                mapped(&mut target, MEMORY_BYTES).fill(UNTOUCHED);
                 let whole = |buffer: &Buffer, range: usize| Region {
                     buffer: buffer.buffer,
                     offset: 0,
@@ -125,9 +125,9 @@ fn every_layout_matches_the_cpu_and_leaves_its_neighbours() {
                     })
                     .unwrap();
                 let mut expected = vec![UNTOUCHED; MEMORY_BYTES];
-                let texels = &mapped(&source, SOURCE_BYTES)[(4 * WORD_BYTES) as usize..];
+                let texels = &mapped(&mut source, SOURCE_BYTES)[(4 * WORD_BYTES) as usize..];
                 stored_by_cpu(pass, texels, &mut expected);
-                let wrong = mapped(&target, MEMORY_BYTES)
+                let wrong = mapped(&mut target, MEMORY_BYTES)
                     .iter()
                     .zip(&expected)
                     .position(|(stored, expected)| stored != expected);

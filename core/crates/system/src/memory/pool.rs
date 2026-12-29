@@ -116,10 +116,7 @@ impl PhysicalPool {
     /// scattered frames in ascending order.
     fn frames(&self, count: usize, busy: impl Fn(Word) -> u64) -> Option<Vec<usize>> {
         let mut start = self.bottom;
-        while count != 0 {
-            let Some(first) = self.lowest(start..PHYSICAL_PAGE_COUNT, |w| !busy(w)) else {
-                break;
-            };
+        while let Some(first) = self.lowest(start..PHYSICAL_PAGE_COUNT, |w| !busy(w)) {
             let range = first..first + count;
             if range.end > PHYSICAL_PAGE_COUNT {
                 break;
@@ -146,6 +143,12 @@ impl PhysicalPool {
     /// untouched tail into host RAM. One split also bounds the extra work
     /// when recycled and fresh frames alternate.
     pub(super) fn take_virtual(&mut self, count: usize) -> Option<(Vec<usize>, usize)> {
+        if count == 0 {
+            return Some((Vec::new(), 0));
+        }
+        if count > PHYSICAL_PAGE_COUNT - self.bottom {
+            return None;
+        }
         let frames = self
             .frames(count, |w| w.used | w.held_by_range)
             .or_else(|| self.frames(count, |w| w.used))?;
@@ -169,6 +172,16 @@ impl PhysicalPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_and_oversized_requests_leave_the_pool_unchanged() {
+        let mut pool = PhysicalPool::new();
+        assert_eq!(pool.take_virtual(0), Some((Vec::new(), 0)));
+        assert_eq!(pool.take_virtual(1), Some((vec![0], 0)));
+        assert_eq!(pool.take_virtual(usize::MAX), None);
+        assert_eq!(pool.take_virtual(PHYSICAL_PAGE_COUNT), None);
+        assert_eq!(pool.take_virtual(1), Some((vec![1], 0)));
+    }
 
     #[test]
     fn exact_bounds_and_recycling_across_words() {

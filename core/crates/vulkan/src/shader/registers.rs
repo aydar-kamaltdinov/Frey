@@ -40,6 +40,7 @@ pub(super) enum StateRegister {
     TextureLod,
     GradientH,
     GradientV,
+    VertexFetchIndex,
 }
 
 impl StateRegister {
@@ -50,14 +51,14 @@ impl StateRegister {
         let gradient = m.constant_composite(vec4, &[zero; 4]);
         Self::ALL.map(|reg| match reg {
             Self::Predicate => predicate,
-            Self::Previous | Self::TextureLod => zero,
+            Self::Previous | Self::TextureLod | Self::VertexFetchIndex => zero,
             Self::Address | Self::Skip => integer,
             Self::GradientH | Self::GradientV => gradient,
         })
     }
 
     // In discriminant order, shared by initial values, phi nodes and loop transfers.
-    pub(super) const ALL: [Self; 7] = [
+    pub(super) const ALL: [Self; 8] = [
         Self::Predicate,
         Self::Previous,
         Self::Address,
@@ -65,6 +66,7 @@ impl StateRegister {
         Self::TextureLod,
         Self::GradientH,
         Self::GradientV,
+        Self::VertexFetchIndex,
     ];
 }
 
@@ -80,6 +82,7 @@ impl Builder {
             TextureLod => (self.float, self.texture_lod),
             GradientH => (self.vec4, self.gradients[0]),
             GradientV => (self.vec4, self.gradients[1]),
+            VertexFetchIndex => (self.float, self.vertex_fetch_index),
         }
     }
 
@@ -597,13 +600,17 @@ impl Builder {
     }
 
     fn store_masked_vec4(&mut self, target: Id, mask: u32, value: Id) {
-        let merged = if mask == 0xF {
-            value
-        } else {
-            let old = self.compute(op::LOAD, self.vec4, &[target]);
-            self.merge_channels(old, value, mask)
+        if mask == 0xF {
+            return self.store(target, self.vec4, value);
+        }
+        // Unwritten channels and inactive lanes both keep the same previous value.
+        let old = self.compute(op::LOAD, self.vec4, &[target]);
+        let merged = self.merge_channels(old, value, mask);
+        let result = match self.active {
+            Some(active) => self.select(self.vec4, active, merged, old),
+            None => merged,
         };
-        self.store(target, self.vec4, merged);
+        self.code(op::STORE, &[target, result]);
     }
 
     fn merge_channels(&mut self, old: Id, value: Id, mask: u32) -> Id {
@@ -670,7 +677,10 @@ impl Builder {
         let vec4 = self.vec4;
         if self.memexport_address == 0 {
             let pointer = self.m.pointer(value::STORAGE_PRIVATE, vec4);
-            self.memexport_address = self.m.global(pointer, value::STORAGE_PRIVATE);
+            // An eMn reached before the first eA must produce an empty record,
+            // including when predication skips the address write.
+            let empty = self.vconst([0.0; 4]);
+            self.memexport_address = self.m.global_with(pointer, value::STORAGE_PRIVATE, empty);
         }
         let address = self.memexport_address;
         if index == EXPORT_ADDRESS {

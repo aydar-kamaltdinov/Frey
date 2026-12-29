@@ -9,19 +9,20 @@ use host::*;
 
 impl Emitter<'_> {
     pub(super) fn compare(&mut self, mnemonic: &str, word: u32) {
+        let flags = self.compare_flags(mnemonic, word);
+        if mnemonic == "cmpli" && uimm16(word) == 0 {
+            // Unsigned: only EQ (2) or GT (4). Preserve NZCV for a following bc.
+            self.emit(arm64::cset(C, cond::NE));
+            self.finish_compare(flags.field, flags.less);
+        } else {
+            self.compare_field(flags.field, flags.less);
+        }
+    }
+
+    pub(super) fn compare_flags(&mut self, mnemonic: &str, word: u32) -> LiveCrFlags {
         let wide = word & COMPARE_DOUBLEWORD != 0;
-        let field = crfd(word);
         let a = self.src(ra(word), A);
         match mnemonic {
-            "cmpli" if uimm16(word) == 0 => {
-                self.emit(arm64::cmp_imm(wide, a, 0));
-                // Unsigned: only EQ (2) or GT (4). Preserve NZCV for a following bc.
-                self.emit(arm64::cset(C, cond::NE));
-                self.emit(arm64::ldrb(E, STATE, XER_SO));
-                self.emit(arm64::add_imm(false, E, E, 2));
-                self.emit(arm64::add_reg(false, C, E, C, 1));
-                return self.finish_compare(field, cond::LO);
-            }
             "cmpli" => self.compare_immediate(wide, a, uimm16(word) as i64),
             "cmpi" => self.compare_immediate(wide, a, simm16(word) as i64),
             _ => {
@@ -30,7 +31,10 @@ impl Emitter<'_> {
             }
         }
         let signed = matches!(mnemonic, "cmp" | "cmpi");
-        self.compare_field(field, if signed { cond::LT } else { cond::LO });
+        LiveCrFlags {
+            field: crfd(word),
+            less: if signed { cond::LT } else { cond::LO },
+        }
     }
 
     pub(super) fn compare_immediate(&mut self, wide: bool, a: Reg, value: i64) {
@@ -67,17 +71,16 @@ impl Emitter<'_> {
     }
 
     pub(super) fn compare_field(&mut self, field: u32, less: u32) {
-        // EQ maps to 0, GT to 1 and LT to 2. Shift the EQ field bit into place.
+        // EQ maps to 0, GT to 1 and LT to 2 in Context::comparison.
         self.emit(arm64::cset(C, less));
-        self.emit(arm64::cinc(C, C, cond::NE));
-        self.emit(arm64::movz(false, E, 2, 0));
-        self.emit(arm64::lslv(true, C, E, C));
-        self.emit(arm64::ldrb(E, STATE, XER_SO));
-        self.emit(arm64::add_reg(false, C, C, E, 0));
+        self.emit(arm64::cinc(false, C, C, cond::NE));
         self.finish_compare(field, less);
     }
 
     fn finish_compare(&mut self, field: u32, less: u32) {
+        // CSET/CINC zero-extend the index. The load includes the guest SO
+        // bit and leaves NZCV live for a branch on this field.
+        self.emit(arm64::load_store_register(1, true, C, CONTEXT, C, false));
         self.set_cr_field(field, C);
         self.last_cr_flags = Some(LiveCrFlags { field, less });
     }

@@ -338,17 +338,6 @@ pub fn prepare_read_file(
     let io_status = call.argument_u32(4);
     let length = call.argument_u32(6);
     let offset_pointer = call.argument_u32(7);
-    // A completion routine runs as a user APC at the thread's next alertable wait (the read
-    // itself completes at once)
-    if routine != 0 {
-        let thread = call.current_thread();
-        let context = call.argument_u32(3);
-        call.kernel
-            .user_apcs
-            .entry(thread)
-            .or_default()
-            .push_back([routine, context, io_status]);
-    }
     let offset = if offset_pointer != 0 {
         Some(call.memory.read_u64(offset_pointer)?)
     } else {
@@ -462,22 +451,33 @@ pub(crate) struct Notification {
     pub event: u32,
     binding: Option<Binding>,
     context: u32,
+    /// Issuing KTHREAD and its completion routine, context and IO_STATUS_BLOCK.
+    /// A worker captures them before releasing the kernel lock for the read.
+    apc: Option<(u32, [u32; 3])>,
 }
 
 impl Notification {
-    fn new(call: &Call, binding: Option<Binding>) -> Self {
+    fn new(call: &mut Call, binding: Option<Binding>) -> Self {
         let event = call.argument_u32(1);
+        let routine = call.argument_u32(2);
+        let context = call.argument_u32(3);
         // OVERLAPPED.hEvent bit 0 requests the event without a port packet.
         let event_only = binding.is_some() && event & 1 != 0;
         Self {
             event: if event_only { event & !1 } else { event },
             binding: if event_only { None } else { binding },
-            context: call.argument_u32(3),
+            context,
+            apc: (routine != 0).then(|| {
+                (
+                    call.current_thread(),
+                    [routine, context, call.argument_u32(4)],
+                )
+            }),
         }
     }
 
     pub fn needed(&self) -> bool {
-        self.event != 0 || self.binding.is_some()
+        self.event != 0 || self.binding.is_some() || self.apc.is_some()
     }
 
     /// The caller has already written the data and the request's IO_STATUS_BLOCK.
@@ -497,9 +497,6 @@ impl Notification {
             };
             kernel.scheduler.ports.post(memory, binding.port, packet)?;
         }
-        if self.event == 0 {
-            return Ok(());
-        }
         if let Some(object) = kernel.handles.object(self.event) {
             let _held = kernel
                 .scheduler
@@ -507,6 +504,9 @@ impl Notification {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             crate::kernel::objects::set_signal_state(memory, object, 1)?;
+        }
+        if let Some((thread, apc)) = self.apc {
+            kernel.user_apcs.entry(thread).or_default().push_back(apc);
         }
         Ok(())
     }
@@ -579,19 +579,9 @@ pub fn nt_write_file_gather(call: &mut Call) -> Result<Outcome, Failure> {
 
 fn write_file(call: &mut Call, source: FileBuffer) -> Result<Outcome, Failure> {
     let handle = call.argument_u32(0);
-    let routine = call.argument_u32(2);
     let io_status = call.argument_u32(4);
     let length = call.argument_u32(6);
     let offset_pointer = call.argument_u32(7);
-    if routine != 0 {
-        let thread = call.current_thread();
-        let context = call.argument_u32(3);
-        call.kernel
-            .user_apcs
-            .entry(thread)
-            .or_default()
-            .push_back([routine, context, io_status]);
-    }
     let offset = if offset_pointer != 0 {
         Some(call.memory.read_u64(offset_pointer)?)
     } else {

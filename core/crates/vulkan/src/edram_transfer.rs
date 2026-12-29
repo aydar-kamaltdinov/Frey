@@ -17,7 +17,7 @@
 
 use ash::vk;
 
-use frey_gpu::edram::format::{ColorFormat, DepthFormat};
+use frey_gpu::edram::format::ColorFormat;
 use frey_gpu::edram::tiles::Planes;
 use frey_gpu::edram::Surface;
 
@@ -173,8 +173,10 @@ pub(crate) fn fill_colour_value(format: u32, word: u32) -> [f32; 4] {
 /// Depth and stencil of a depth image (float depth when `floating`) where EDRAM's words are
 /// `word`
 pub(crate) fn fill_depth_value(floating: bool, word: u32) -> (f32, u32) {
-    let (depth, stencil) = DepthFormat::from_field(floating as u32).decode(word);
-    (depth, u32::from(stencil))
+    (
+        crate::depth_color::attachment_depth(word, floating),
+        word & 0xFF,
+    )
 }
 
 /// Handles only: copied into the recording thread's commands
@@ -555,3 +557,7 @@ fn source_kind(source: &Source) -> SourceKind {
         SourceKind::Colour
     }
 }
+
+#[cfg(test)]
+#[path = "edram_transfer_tests.rs"]
+mod tests;

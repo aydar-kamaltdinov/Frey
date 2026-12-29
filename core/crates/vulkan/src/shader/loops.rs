@@ -111,13 +111,17 @@ impl LoopPlan {
         let mut exits_loop = false;
         if let Some(target) = self.jump_target {
             entry.store(target, false);
-            // The continue block resets internal jumps before the next iteration.
             exits_loop = target > self.close as i32;
             after = if exits_loop {
                 entry
             } else {
                 SkipKnown::AtMost(outer.upper_bound())
             };
+            // All lanes enter the first iteration. The continue block resets
+            // internal jumps before re-entry, including jumps from nested loops.
+            if !exits_loop && outer.reach(self.index, jumps) == Reach::All {
+                entry = after;
+            }
         }
         if jumps && vertex_exit {
             // Vertex shaders can leave the loop instead of masking its body.
@@ -355,4 +359,58 @@ fn clause_allows_loop(clause: Cf, slots: &[Slot], traced: bool) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const START: Cf = Cf(7 << 44);
+    const END: Cf = Cf(8 << 44);
+    const NOP: Cf = Cf(0);
+
+    fn jump(target: u64) -> Cf {
+        Cf(11 << 44 | 1 << 14 | target)
+    }
+
+    fn plan(clauses: &[Cf], start: usize) -> LoopPlan {
+        let mut control = ControlConstants::default();
+        control.loops[0] = 3;
+        LoopPlan::new(
+            clauses,
+            &[],
+            start..clauses.len(),
+            &control,
+            None,
+            0,
+            false,
+            RuntimeLoops::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn only_jumps_past_the_current_loop_can_mask_its_next_iteration() {
+        // The jump exits the inner loop but only reaches the outer LOOP_END.
+        let clauses = [START, START, jump(5), NOP, END, END];
+        let outer = plan(&clauses, 0);
+        let inner = plan(&clauses, 1);
+        assert!(outer.structured && inner.structured);
+        let flow = outer.flow(SkipKnown::Exactly(0), true, false);
+        assert_eq!(flow.entry.reach(1, true), Reach::All);
+        let nested = inner.flow(flow.entry, true, false);
+        assert_eq!(nested.entry.reach(2, true), Reach::Partial);
+        assert_eq!(nested.after.reach(5, true), Reach::All);
+
+        let masked = outer.flow(SkipKnown::AtMost(6), true, false);
+        assert_eq!(masked.entry.reach(1, true), Reach::Partial);
+        assert_eq!(masked.after.reach(5, true), Reach::Partial);
+    }
+
+    #[test]
+    fn jumps_into_a_loop_or_backwards_require_unrolling() {
+        assert!(!plan(&[jump(2), START, NOP, END], 1).structured);
+        assert!(!plan(&[START, NOP, jump(1), END], 0).structured);
+        assert!(plan(&[jump(1), START, jump(3), END], 1).structured);
+    }
 }

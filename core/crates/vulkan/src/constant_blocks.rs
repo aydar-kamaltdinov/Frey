@@ -16,6 +16,7 @@
 //! current shader does not read is still checked when it is written.
 
 use crate::shader;
+use frey_gpu::registers::RegisterRange;
 
 pub(crate) const VECTOR_WORDS: usize = 4;
 /// The bool constants' vector and the loop counts' one
@@ -36,7 +37,7 @@ pub(crate) struct Asked<'a> {
     /// The stage's constants as the registers hold them, from vector 0: all of the stage's
     /// (`STAGE_CONSTANTS` vectors), not only those the shader reads, so that a held vector
     /// another shader reads is compared when written (`check_vectors`)
-    pub constants: &'a [u32],
+    pub constants: RegisterRange<'a>,
     /// The vectors and the texture gains the draw's shader reads
     pub vectors: &'a [u64; MASK_WORDS],
     pub textures: u32,
@@ -156,8 +157,11 @@ impl StageBlock {
                 let bit = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 let at = (word * 64 + bit) * VECTOR_WORDS;
-                let range = at..at + VECTOR_WORDS;
-                if asked.constants.get(range.clone()) == Some(&self.data[range]) {
+                if asked
+                    .constants
+                    .read::<VECTOR_WORDS>(at)
+                    .is_some_and(|words| words == self.data[at..at + VECTOR_WORDS])
+                {
                     continue;
                 }
                 if asked.vectors[word] & (1 << bit) != 0 {
@@ -198,17 +202,18 @@ fn contains(held: &[u64; MASK_WORDS], needed: &[u64; MASK_WORDS]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use frey_gpu::registers::Registers;
 
     fn asked<'a>(
         submission: u64,
         written: &'a [u64],
-        constants: &'a [u32],
+        constants: &'a Registers,
         vectors: &'a [u64; MASK_WORDS],
     ) -> Asked<'a> {
         Asked {
             submission,
             written,
-            constants,
+            constants: constants.range(0, STAGE_WORDS as u32),
             vectors,
             textures: 0,
             flags: ControlWords::default(),
@@ -219,12 +224,12 @@ mod tests {
     #[test]
     fn a_missed_upload_cannot_leave_unchecked_vectors_available() {
         let mut block = StageBlock::new();
-        let mut data = [0; 8];
+        let mut data = Registers::default();
         let both = [3, 0, 0, 0];
         let none = [0; MASK_WORDS];
         let gain = |_| [0; VECTOR_WORDS];
         block.wrote(&asked(1, &none, &data, &both), 0);
-        data.fill(1);
+        data.set_run(0, &[1; 8], false);
         assert_eq!(
             block.check(&asked(1, &both, &data, &both), gain),
             BlockUse::Upload
@@ -243,8 +248,12 @@ mod tests {
         let both = [3, 0, 0, 0];
         let second = [2, 0, 0, 0];
         let first = [1, 0, 0, 0];
-        block.wrote(&asked(1, &first, &[0; 8], &both), 0);
-        let short = asked(1, &second, &[0; 4], &first);
+        let data = Registers::default();
+        block.wrote(&asked(1, &first, &data, &both), 0);
+        let short = Asked {
+            constants: data.range(0, 4),
+            ..asked(1, &second, &data, &first)
+        };
         assert_eq!(block.check(&short, |_| [0; VECTOR_WORDS]), BlockUse::Reuse);
         assert_eq!(block.held, first);
     }
@@ -252,7 +261,7 @@ mod tests {
     #[test]
     fn a_block_serves_another_shader_reading_fewer_vectors_until_one_changes() {
         let mut block = StageBlock::new();
-        let mut constants = vec![0u32; STAGE_WORDS];
+        let mut constants = Registers::default();
         let none = [0u64; MASK_WORDS];
         let (wide, narrow) = ([0b111u64, 0, 0, 0], [0b011u64, 0, 0, 0]);
         let no_gain = |_: usize| [0u32; VECTOR_WORDS];
@@ -263,7 +272,7 @@ mod tests {
             block.check(&asked(1, &none, &constants, &narrow), no_gain),
             BlockUse::Reuse
         );
-        constants[8] = 7;
+        constants.set(8, 7);
         let written = [0b100u64, 0, 0, 0];
         let answer = block.check(&asked(1, &written, &constants, &narrow), no_gain);
         assert_eq!(answer, BlockUse::Reuse);
@@ -280,7 +289,7 @@ mod tests {
     #[test]
     fn repeated_writes_recheck_the_same_vector_on_each_draw() {
         let mut block = StageBlock::new();
-        let mut constants = [0; STAGE_WORDS];
+        let mut constants = Registers::default();
         let vector = [1, 0, 0, 0];
         let no_gain = |_: usize| [0; VECTOR_WORDS];
         let draw = asked(1, &vector, &constants, &vector);
@@ -288,7 +297,7 @@ mod tests {
         let same = block.check(&draw, no_gain);
         assert_eq!(same, BlockUse::EqualValues);
 
-        constants[0] = 42;
+        constants.set(0, 42);
         let next = asked(1, &vector, &constants, &vector);
         assert_eq!(block.check(&next, no_gain), BlockUse::Upload);
     }
@@ -296,7 +305,7 @@ mod tests {
     #[test]
     fn a_texture_gain_the_block_lacks_or_holds_with_another_value_asks_for_a_new_block() {
         let mut block = StageBlock::new();
-        let constants = vec![0u32; STAGE_WORDS];
+        let constants = Registers::default();
         let none = [0u64; MASK_WORDS];
         let with_texture = |textures| Asked {
             textures,
@@ -324,7 +333,7 @@ mod tests {
     fn invalidate_forces_a_new_block_even_for_a_shader_reading_no_float_vectors() {
         let mut block = StageBlock::new();
         let data_ptr = block.data.as_ptr();
-        let constants = vec![0u32; STAGE_WORDS];
+        let constants = Registers::default();
         let none = [0u64; MASK_WORDS];
         let no_gain = |_: usize| [0u32; VECTOR_WORDS];
         let empty = asked(1, &none, &constants, &none);
@@ -349,10 +358,11 @@ mod tests {
     fn a_block_serves_only_draws_whose_flags_it_holds() {
         let none = [0; MASK_WORDS];
         let gain = |_| [0; VECTOR_WORDS];
+        let data = Registers::default();
         let draw = |flags: u32, read: u32| Asked {
             flags: [[flags, 0, 0, 0], [0; 4]],
             flags_read: [[read, 0, 0, 0], [0; 4]],
-            ..asked(1, &none, &[0; 8], &none)
+            ..asked(1, &none, &data, &none)
         };
         let mut block = StageBlock::new();
         // Written for a shader without flags: the vector was never filled in
@@ -366,7 +376,7 @@ mod tests {
         let looped = |count: u32| Asked {
             flags: [[0; 4], [0, 0, 0, count << 24 | 9]],
             flags_read: [[0; 4], [0, 0, 0, 0xFF00_0000]],
-            ..asked(1, &none, &[0; 8], &none)
+            ..asked(1, &none, &data, &none)
         };
         block.wrote(&looped(14), 0);
         assert_eq!(block.check(&looped(14), gain), BlockUse::Reuse);

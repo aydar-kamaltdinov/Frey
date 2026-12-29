@@ -291,7 +291,10 @@ impl Fixture {
         let image = self.depth_image(width);
         let count = width * ROWS;
         let depths: Vec<u8> = (0..count)
-            .flat_map(|n| format.decode(words(n)).0.to_le_bytes())
+            .flat_map(|n| {
+                crate::depth_color::attachment_depth(words(n), format == DepthFormat::Float24)
+                    .to_le_bytes()
+            })
             .collect();
         let stencils: Vec<u8> = (0..count).map(|n| words(n) as u8).collect();
         let layout = vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL;
@@ -565,7 +568,13 @@ fn colour_read_as_depth_and_stencil_is_its_edram_words() {
                 let got_depth = f32::from_le_bytes(depths[4 * at..4 * at + 4].try_into().unwrap());
                 let case = format!("floating {floating} export {stencil_export} planes {planes:?} pixel ({x}, {y})");
                 if planes.contains(Planes::HIGH24) {
-                    assert_eq!(got_depth.to_bits(), depth.to_bits(), "depth, {case}");
+                    let stored = crate::depth_color::attachment_depth(held, floating);
+                    assert_eq!(got_depth.to_bits(), stored.to_bits(), "depth, {case}");
+                    assert_eq!(
+                        format.encode(got_depth, stencil),
+                        format.encode(depth, stencil),
+                        "packed, {case}"
+                    );
                 } else {
                     assert_eq!(got_depth, KEPT_DEPTH, "kept depth, {case}");
                 }

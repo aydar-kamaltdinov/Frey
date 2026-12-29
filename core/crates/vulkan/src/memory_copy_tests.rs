@@ -88,6 +88,16 @@ fn a_shader_that_moves_memory_is_one_copy() {
 }
 
 #[test]
+fn a_mini_fetch_uses_the_index_of_the_full_fetch() {
+    let mut words = MOVER;
+    // Select R8 (the first fetch's destination) in the unused source field.
+    words[6 * 3] |= 8 << 5;
+    assert_eq!(copied(&words, VERTICES, &[]), copied(&MOVER, VERTICES, &[]));
+    words[6 * 3 + 1] &= !(1 << 30);
+    assert_eq!(copied(&words, VERTICES, &[]), None);
+}
+
+#[test]
 fn a_draw_that_changes_what_it_moves_is_not_a_copy() {
     let float = |vector: u32, channel: u32, value: f32| {
         (reg::FLOAT_CONSTANTS + 4 * vector + channel, value.to_bits())

@@ -39,6 +39,44 @@ fn run(
 }
 
 #[test]
+fn notification_listener_survives_duplicates_but_not_the_last_close() {
+    use crate::hle::xboxkrnl::sync::{nt_close, nt_duplicate_object};
+    use crate::kernel::notifications::XN_SYS_UI;
+
+    let mut session = Session::new();
+    let first = session.call(super::notify::xam_notify_create_listener, &[1]);
+    let out = session.place(4);
+    assert_eq!(
+        session.call(nt_duplicate_object, &[first, out.into(), 0]),
+        0
+    );
+    let duplicate = session.memory.read_u32(out).unwrap().into();
+    let pending = session.kernel.notifications.pending();
+    let post = |session: &mut Session| {
+        session
+            .kernel
+            .notifications
+            .post(&mut session.memory, XN_SYS_UI, 1)
+            .unwrap();
+    };
+    assert_eq!(session.call(nt_close, &[first]), 0);
+    post(&mut session);
+    assert_eq!(
+        session.call(
+            super::notify::x_notify_get_next,
+            &[duplicate, XN_SYS_UI.into(), 0, 0]
+        ),
+        1
+    );
+    post(&mut session);
+    assert!(pending.any());
+    assert_eq!(session.call(nt_close, &[duplicate]), 0);
+    assert!(!pending.any());
+    post(&mut session);
+    assert!(!pending.any());
+}
+
+#[test]
 fn notification_delay_returns_immediately_without_a_system_overlay() {
     let name = crate::hle::names::lookup("xam.xex", 0x028D).unwrap();
     assert_eq!(name, "XNotifyDelayUI");
@@ -235,7 +273,10 @@ fn a_binary_setting_keeps_its_bytes_whatever_its_type_field() {
     const VALUE: u32 = 0xC0FF_EE11;
     const NO_OVERLAPPED: u64 = 0;
     let mut session = Session::new();
-    session.kernel.profiles.signed_in[0] = Some(crate::kernel::profiles::Profile::local("Frey"));
+    session
+        .kernel
+        .profiles
+        .set_user(0, Some(crate::kernel::profiles::Profile::local("Frey")));
     let (title, user) = (1, 0);
 
     let setting = session.place(SETTING_SIZE);
@@ -369,7 +410,10 @@ fn an_achievement_is_listed_earned_and_listed_again() {
     const EARNED: u32 = 0x2_0000;
     let mut session = Session::new();
     session.image.title_id = TITLE;
-    session.kernel.profiles.signed_in[0] = Some(crate::kernel::profiles::Profile::local("Frey"));
+    session
+        .kernel
+        .profiles
+        .set_user(0, Some(crate::kernel::profiles::Profile::local("Frey")));
     let achievement = |id, label: &str| Achievement {
         id,
         label: label.into(),
@@ -395,7 +439,14 @@ fn an_achievement_is_listed_earned_and_listed_again() {
         assert_eq!(session.memory.read_u32(size).unwrap(), 2 * FULL_SIZE);
         let open = session.memory.read_u32(handle).unwrap() as u64;
         for (result, count) in [(result, count), (0x12, 0)] {
-            let arguments = [open, 0, buffer as u64, 2 * FULL_SIZE as u64, returned as u64, 0];
+            let arguments = [
+                open,
+                0,
+                buffer as u64,
+                2 * FULL_SIZE as u64,
+                returned as u64,
+                0,
+            ];
             assert_eq!(
                 session.call(super::content::xam_enumerate, &arguments),
                 result
@@ -432,7 +483,7 @@ fn signin_info_does_not_report_empty_slots_as_players() {
     let mut session = Session::new();
     let profile = crate::kernel::profiles::Profile::local("Frey");
     let xuid = profile.xuid;
-    session.kernel.profiles.signed_in[0] = Some(profile);
+    session.kernel.profiles.set_user(0, Some(profile));
     let out = session.place(0x28);
     let info = super::user::xam_user_get_signin_info;
     assert_eq!(session.call(info, &[0, 0, out.into()]), 0);
@@ -442,4 +493,213 @@ fn signin_info_does_not_report_empty_slots_as_players() {
         assert_ne!(result & 0x8000_0000, 0);
         assert_eq!(session.memory.read_u64(out).unwrap(), 0);
     }
+}
+
+#[test]
+fn profile_settings_report_storage_errors_and_keep_the_whole_update_for_retry() {
+    use crate::kernel::user_storage::Storage;
+
+    let mut session = Session::new();
+    let profile = crate::kernel::profiles::Profile::local("Frey");
+    let owner = profile.xuid;
+    session.kernel.profiles.set_user(0, Some(profile));
+    let root = std::env::temp_dir().join(format!("frey-xam-settings-{}", std::process::id()));
+    let storage = Storage::at(root.clone());
+    session.kernel.user_storage = Some(storage.clone());
+    let setting = session.place(SETTING_SIZE);
+    let overlapped = session.place(28);
+    let write = |session: &mut Session, id, value, completion: u32| {
+        session.memory.write_u32(setting + 16, id).unwrap();
+        session.memory.write_u64(setting + 32, value).unwrap();
+        session.call(
+            super::user::xam_user_write_profile_settings,
+            &[1, 0, 1, setting.into(), completion.into()],
+        )
+    };
+    assert_eq!(write(&mut session, 1, 5, 0), 0);
+    let original = storage.settings(owner, 1).unwrap();
+    let partial = root.join(format!("{owner:016X}/settings/00000001.partial"));
+    std::fs::create_dir(&partial).unwrap();
+    assert_eq!(write(&mut session, 2, 6, 0), 29); // ERROR_WRITE_FAULT
+    assert_eq!(
+        write(&mut session, 3, 7, overlapped),
+        super::overlapped::ERROR_IO_PENDING
+    );
+    assert_eq!(session.memory.read_u32(overlapped).unwrap(), 29);
+    assert_eq!(
+        session.memory.read_u32(overlapped + 24).unwrap(),
+        0x8007_001D
+    );
+    assert_eq!(storage.settings(owner, 1).unwrap(), original);
+
+    std::fs::remove_dir(&partial).unwrap();
+    assert_eq!(write(&mut session, 3, 8, 0), 0);
+    let saved = storage.settings(owner, 1).unwrap();
+    assert_eq!(saved[&1], original[&1]);
+    assert_eq!(saved[&2].bytes, 6u64.to_be_bytes());
+    assert_eq!(saved[&3].bytes, 8u64.to_be_bytes());
+    std::fs::create_dir(partial).unwrap();
+    assert_eq!(write(&mut session, 3, 8, 0), 0);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn achievement_errors_reach_the_title_and_a_duplicate_retries_the_original_time() {
+    use crate::kernel::achievements::Achievement;
+    use crate::kernel::user_storage::Storage;
+
+    let mut session = Session::new();
+    // XMsgStartIORequest also returns the synchronous status through KTHREAD.
+    session.memory.map(0, 0x1000).unwrap();
+    let profile = crate::kernel::profiles::Profile::local("Frey");
+    let owner = profile.xuid;
+    session.kernel.profiles.set_user(0, Some(profile));
+    session.image.title_id = 1;
+    session.kernel.achievements.defined = Some(std::sync::Arc::new(vec![
+        Achievement {
+            id: 7,
+            ..Default::default()
+        },
+        Achievement {
+            id: 8,
+            ..Default::default()
+        },
+    ]));
+    let root = std::env::temp_dir().join(format!("frey-xam-earned-{}", std::process::id()));
+    let storage = Storage::at(root.clone());
+    session.kernel.user_storage = Some(storage.clone());
+    let partial = root.join(format!("{owner:016X}/achievements/00000001.partial"));
+    std::fs::create_dir_all(&partial).unwrap();
+    let block = session.place(8);
+    let records = session.place(16);
+    session.memory.write_u32(block, 2).unwrap();
+    session.memory.write_u32(block + 4, records).unwrap();
+    session.memory.write_u32(records + 4, 7).unwrap();
+    session.memory.write_u32(records + 12, 8).unwrap();
+    let send = super::messages::x_msg_start_io_request;
+    let sync = [0xFB, 0xB_0008, 0, block.into(), 8];
+    assert_eq!(session.call(send, &sync), 0x8007_001D);
+    assert_eq!(
+        session
+            .memory
+            .read_u32(crate::kernel::layout::thread::LAST_ERROR)
+            .unwrap(),
+        0x8007_001D
+    );
+    let earned = session
+        .kernel
+        .achievements
+        .earned(Some(&storage), owner, 1)
+        .clone();
+    assert_eq!(earned.len(), 2);
+    let overlapped = session.place(28);
+    session.memory.write_u32(block, 1).unwrap();
+    assert_eq!(
+        session.call(send, &[0xFB, 0xB_0008, overlapped.into(), block.into(), 8]),
+        super::overlapped::ERROR_IO_PENDING
+    );
+    assert_eq!(session.memory.read_u32(overlapped).unwrap(), 29);
+    assert_eq!(
+        session.memory.read_u32(overlapped + 24).unwrap(),
+        0x8007_001D
+    );
+    std::fs::remove_dir(&partial).unwrap();
+    assert_eq!(session.call(send, &sync), 0);
+    assert_eq!(storage.achievements(owner, 1).unwrap(), earned);
+    // An already persisted achievement needs no write.
+    std::fs::create_dir(partial).unwrap();
+    assert_eq!(session.call(send, &sync), 0);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn delete_errors_reach_the_title_and_allow_retry() {
+    use crate::kernel::user_storage::Storage;
+
+    let mut session = Session::new();
+    let profile = crate::kernel::profiles::Profile::local("Frey");
+    let owner = profile.xuid;
+    session.kernel.profiles.set_user(0, Some(profile));
+    let root = std::env::temp_dir().join(format!("frey-xam-delete-failure-{}", std::process::id()));
+    std::fs::write(&root, b"not a directory").unwrap();
+    let content = &mut session.kernel.files.content;
+    content.storage = Some(Storage::at(root.clone()));
+    content.create(owner, 1, "Slot", vec![]);
+
+    let data = session.place(0x140);
+    session.memory.write_u32(data + 4, 1).unwrap();
+    session.memory.write_bytes(data + 0x108, b"slot\0").unwrap();
+    session.memory.write_u64(data + 0x138, owner).unwrap();
+    let overlapped = session.place(28);
+    let delete = super::content::xam_content_delete;
+    let sync = [0, u64::from(data), 0];
+    assert_eq!(session.call(delete, &sync), 29); // ERROR_WRITE_FAULT
+    assert_eq!(
+        session.call(
+            super::content::xam_content_delete_internal,
+            &[data.into(), 0]
+        ),
+        29
+    );
+    assert_eq!(
+        session.call(delete, &[0, data.into(), overlapped.into()]),
+        super::overlapped::ERROR_IO_PENDING
+    );
+    assert_eq!(session.memory.read_u32(overlapped).unwrap(), 29);
+    assert_eq!(
+        session.memory.read_u32(overlapped + 24).unwrap(),
+        0x8007_001D
+    );
+    std::fs::remove_file(root).unwrap();
+    assert_eq!(session.call(delete, &sync), 0);
+    assert_eq!(session.call(delete, &sync), 2); // ERROR_FILE_NOT_FOUND
+}
+
+#[test]
+fn save_errors_reach_the_title_and_close_can_be_retried() {
+    use crate::kernel::user_storage::Storage;
+    let root = std::env::temp_dir().join(format!("frey-xam-save-failure-{}", std::process::id()));
+    std::fs::write(&root, b"not a directory").unwrap();
+    let mut memory = GuestMemory::new();
+    memory.map(MEMORY, 0x10000).unwrap();
+    memory.write(MEMORY, b"save\0").unwrap();
+    let mut state = ThreadState::default();
+    state.gpr[3] = MEMORY as u64;
+    let (mut data, mut kernel, image) =
+        (Default::default(), Default::default(), Default::default());
+    let mut call = Call {
+        state: &mut state,
+        memory: &mut memory,
+        data: &mut data,
+        kernel: &mut kernel,
+        image: &image,
+    };
+    let content = &mut call.kernel.files.content;
+    content.storage = Some(Storage::at(root.clone()));
+    content
+        .create(1, 1, "slot", vec![])
+        .create("file", false)
+        .write_at(0, &[42])
+        .unwrap();
+    assert!(content.mount("save", 1, 1, "slot"));
+    assert!(matches!(
+        super::content::xam_content_flush(&mut call),
+        Ok(Outcome::Return(29))
+    ));
+    let overlapped = MEMORY + 0x100;
+    call.state.gpr[4] = overlapped as u64;
+    assert!(matches!(
+        super::content::xam_content_close(&mut call),
+        Ok(Outcome::Return(super::overlapped::ERROR_IO_PENDING))
+    ));
+    assert_eq!(call.memory.read_u32(overlapped).unwrap(), 29);
+    assert_eq!(call.memory.read_u32(overlapped + 24).unwrap(), 0x8007_001D);
+    std::fs::remove_file(&root).unwrap();
+    call.state.gpr[4] = 0;
+    assert!(matches!(
+        super::content::xam_content_close(&mut call),
+        Ok(Outcome::Return(0))
+    ));
+    assert_eq!(Storage::at(root.clone()).packages(1, 0).len(), 1);
+    std::fs::remove_dir_all(root).unwrap();
 }

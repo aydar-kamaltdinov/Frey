@@ -18,8 +18,8 @@ fn only_current_attachment_clears_block_early_culling() {
     };
     let mut colors = [None; MAX_TARGETS];
     colors[0] = Some(current);
-    let depth = (1, 1120, 1, 0);
-    let other_depth = (1, 560, 1, 0);
+    let depth = DepthKey::new(1, 1120, 1, 0);
+    let other_depth = DepthKey::new(1, 560, 1, 0);
     let color_clear = |key| PendingClear {
         key,
         rect: vk::Rect2D::default(),

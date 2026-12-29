@@ -1,10 +1,9 @@
 // Copyright (C) 2026 Aydar Kamaltdinov
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Tests that run guest code share one process-wide reservation generation (`state.rs`): a
-//! test switching threads or storing conditionally on one test thread makes reservations fail
-//! on every other. Tests whose outcome depends on reservations (lwarx/stwcx. compared between
-//! the engines) hold these exclusively; every other test running an engine holds them shared.
+//! Test memories without a private clock share physical granule versions. Two tests
+//! can use the same offsets, so comparisons between LR/SC engines run exclusively.
+//! Other tests running guest code take the shared guard.
 
 use std::cell::Cell;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};

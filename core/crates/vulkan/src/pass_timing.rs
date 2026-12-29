@@ -28,6 +28,10 @@ const SHADERS_LISTED: usize = 15;
 /// Labels listed in the report, by total time
 const LISTED: usize = 30;
 const NANOS_PER_MILLI: f64 = 1_000_000.0;
+const NANOS_PER_MICRO: f64 = 1_000.0;
+
+/// Includes the image transfer, guest conversion and visibility barriers.
+pub(crate) const GUEST_STORE: &str = "resolve: store in guest RAM";
 
 /// Label of the work after a pass ends until the next mark
 pub(crate) const BETWEEN_PASSES: &str = "between passes (barriers, copies, uploads, clears)";
@@ -155,7 +159,7 @@ impl SlotMarks {
     }
 }
 
-/// Device time by label over the whole run
+/// Device time by label since the last completed window.
 #[derive(Default)]
 pub(crate) struct Totals {
     /// label → (nanoseconds, intervals, draws)
@@ -172,7 +176,9 @@ impl Totals {
         if self.by_label.is_empty() {
             return String::new();
         }
-        let frames = frames.max(1) as f64;
+        // Frame reports pass the running frame count, but the totals are
+        // reset after each complete window. Its final frame still belongs to it.
+        let frames = (frames.saturating_sub(1) % WINDOW_FRAMES + 1) as f64;
         let mut rows: Vec<_> = self.by_label.iter().collect();
         rows.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
         let mut out = format!(
@@ -195,6 +201,13 @@ impl Totals {
                 *draws as f64 / frames
             );
         }
+        // A CPU wait can be long even when the store falls below the top passes.
+        if let Some(&(nanos, count, _)) = self.by_label.get(GUEST_STORE) {
+            out += &format!(
+                "\n    guest RAM stores: {count}, {:.2} us per store",
+                nanos / NANOS_PER_MICRO / count as f64
+            );
+        }
         for label in top {
             let mut shaders: Vec<_> = self
                 .by_shader
@@ -214,5 +227,42 @@ impl Totals {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_uses_only_the_current_window_including_its_last_frame() {
+        let mut times = Totals::default();
+        times.all_nanos = WINDOW_FRAMES as f64 * NANOS_PER_MILLI;
+        times
+            .by_label
+            .insert("pass".into(), (times.all_nanos, 1, 0));
+        assert!(times
+            .report(WINDOW_FRAMES * 2)
+            .contains("1.00 ms of device time"));
+        assert!(times
+            .report(WINDOW_FRAMES + WINDOW_FRAMES / 2)
+            .contains("2.00 ms of device time"));
+    }
+
+    #[test]
+    fn guest_store_cost_is_per_operation_even_below_the_listing_limit() {
+        let mut times = Totals::default();
+        for n in 0..LISTED {
+            times
+                .by_label
+                .insert(format!("pass {n}"), (NANOS_PER_MILLI, 1, 0));
+        }
+        times
+            .by_label
+            .insert(GUEST_STORE.into(), (15.0 * NANOS_PER_MICRO, 3, 0));
+        times.all_nanos = LISTED as f64 * NANOS_PER_MILLI + 15.0 * NANOS_PER_MICRO;
+        assert!(times
+            .report(2)
+            .contains("guest RAM stores: 3, 5.00 us per store"));
     }
 }

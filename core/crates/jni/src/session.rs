@@ -18,7 +18,7 @@ use frey_formats::storage::{FileStorage, ReadAt};
 use frey_formats::volume::Volume;
 use frey_formats::xex::Xex;
 use frey_system::kernel::graphics::Graphics;
-use frey_system::kernel::input::Controls;
+use frey_system::kernel::input::HostControls;
 use frey_system::loader::LoadError;
 use frey_system::memory::GuestMemory;
 use frey_system::{Stop, System};
@@ -34,20 +34,42 @@ const HOST_TURN_FOR_FRAMES: Duration = Duration::from_millis(16);
 /// Frames shown per second at most; presented frames in between are not read back.
 const MAX_SHOWN_PER_SECOND: u32 = 60;
 
+/// A new executable restarts its swap and instruction counters at zero. Keep
+/// the Android counter monotonic while measuring each executable separately.
+#[derive(Default)]
+struct GuestSwaps {
+    total: Arc<AtomicU64>,
+    previous: u64,
+    title_start: Duration,
+}
+
+impl GuestSwaps {
+    fn publish(&self, current: u64) {
+        self.total
+            .store(self.previous.saturating_add(current), Ordering::Relaxed);
+    }
+
+    fn relaunch(&mut self, elapsed: Duration) {
+        self.previous = self.total.load(Ordering::Relaxed);
+        self.title_start = elapsed;
+    }
+}
+
 pub struct Session {
+    _journal: frey_gpu::freeze_journal::JournalSession,
     system: System,
     /// The sound output stream while the session lives (none on the desktop or without an
     /// audio device)
     #[cfg(target_os = "android")]
-    _sound: Option<crate::sound::Sound>,
+    sound: Option<crate::sound::Sound>,
     /// The renderer's device, for the report.
     renderer: String,
     /// Set from the UI thread while `run` goes on the emulation thread.
     display: Arc<Mutex<Option<Display>>>,
     /// The controller as the app last set it (any thread); copied to pad 0 between slices
-    controls: Arc<Mutex<Controls>>,
+    controls: Arc<HostControls>,
     /// Guest swap markers processed, readable from any thread.
-    presented: Arc<AtomicU64>,
+    swaps: GuestSwaps,
     /// A RenderDoc capture asked for from the UI thread, taken by `run`
     capture: Arc<std::sync::atomic::AtomicBool>,
     /// The frames of a recording asked for from the UI thread (`recordFrames`; 0: none), taken
@@ -70,10 +92,11 @@ pub struct Session {
     recent_frames: std::collections::VecDeque<Arc<Frame>>,
     lit_frame_seen: bool,
     stop: Option<String>,
+    save_error: Option<String>,
     running_time: Duration,
     /// The previous report's snapshot (frames, running time, host ns per guest thread): the
     /// report shows what happened since, so a movie and a menu read apart
-    last_report: Option<(u64, Duration, frey_gpu::fast_hash::FastMap<u32, u64>, u64)>,
+    last_report: Option<(u64, Duration, ThreadTotals, u64)>,
     /// The per-window lines so far (the newest `HISTORY_LINES`), oldest first
     history: std::collections::VecDeque<String>,
     /// Device temperatures and clocks added to each history line
@@ -90,6 +113,12 @@ const BLACK_FRAMES_LISTED: usize = 32;
 /// all stay below to count as black
 const BLACK_GRID: usize = 16;
 const BLACK_LEVEL: u8 = 8;
+
+/// Busiest guest threads listed in a history line
+const HISTORY_THREADS: usize = 10;
+
+/// Guest thread → (instructions, host nanoseconds) since the start
+type ThreadTotals = frey_gpu::fast_hash::FastMap<u32, (u64, u64)>;
 
 /// Window lines kept in the report (20 minutes of one-second lines: a whole run, so heat and
 /// throttling over time stay visible)
@@ -116,7 +145,25 @@ fn next_cpu_frame<T>(
 
 #[cfg(test)]
 mod tests {
-    use super::next_cpu_frame;
+    use super::{next_cpu_frame, Duration, GuestSwaps, Ordering};
+
+    #[test]
+    fn switching_executables_preserves_the_ui_swap_counter() {
+        let mut swaps = GuestSwaps::default();
+        let ui = swaps.total.clone();
+        swaps.publish(100);
+        swaps.publish(150);
+        let before = ui.load(Ordering::Relaxed);
+        swaps.relaunch(Duration::from_secs(5));
+        swaps.publish(0);
+        assert_eq!(ui.load(Ordering::Relaxed), before);
+        swaps.publish(3);
+        assert_eq!(ui.load(Ordering::Relaxed) - before, 3);
+        swaps.relaunch(Duration::from_secs(6));
+        swaps.publish(1);
+        assert_eq!(ui.load(Ordering::Relaxed), 154);
+        assert_eq!(swaps.title_start, Duration::from_secs(6));
+    }
 
     #[test]
     fn an_older_readback_does_not_consume_a_newer_executed_swap() {
@@ -172,10 +219,8 @@ fn prepare(
     let name = format!("{}\nguest RAM: {backing}", renderer.device_name());
     // A busy loopback port only leaves the live view off.
     let _ = system.start_live(frey_system::live::DEFAULT_PORT, "");
-    system
-        .kernel
-        .graphics
-        .attach_renderer(crate::frame_recording::wrap(Box::new(renderer), record));
+    system.attach_renderer(crate::frame_recording::wrap(Box::new(renderer), record));
+    system.kernel.graphics.processor().on_frame = frey_vulkan::present::pm4_observer();
     if frey_system::gpu_thread::wanted() {
         system.start_gpu_thread();
     }
@@ -188,8 +233,7 @@ impl Session {
     pub fn open(path: &Path) -> Result<Self, String> {
         let (xex, disc) = load(path)?;
         // The freeze journal starts fresh with each title session
-        frey_gpu::freeze_journal::reset();
-        frey_gpu::freeze_journal::start_host_probe();
+        let journal = frey_gpu::freeze_journal::begin_session();
         let record = Arc::default();
         let (mut system, name) = prepare(|memory| System::load_into(&xex, disc, memory), &record)?;
         // The app shows sign-in prompts (a name field with the system keyboard)
@@ -202,15 +246,16 @@ impl Session {
             .host = true;
         #[cfg(target_os = "android")]
         let sound = crate::sound::Sound::start(system.kernel.audio.output.clone());
-        let controls: Arc<Mutex<Controls>> = Arc::default();
+        let controls: Arc<HostControls> = Arc::default();
         system.controls = Some(controls.clone());
         Ok(Self {
+            _journal: journal,
             #[cfg(target_os = "android")]
-            _sound: sound,
+            sound,
             system,
             renderer: name,
             display: Arc::default(),
-            presented: Arc::default(),
+            swaps: GuestSwaps::default(),
             capture: Arc::default(),
             record,
             captures: [0; 2],
@@ -225,6 +270,7 @@ impl Session {
             recent_frames: Default::default(),
             lit_frame_seen: false,
             stop: None,
+            save_error: None,
             running_time: Duration::ZERO,
             last_report: None,
             history: Default::default(),
@@ -239,7 +285,7 @@ impl Session {
     }
 
     /// Where the app puts the controller state, from any thread.
-    pub fn controls(&self) -> Arc<Mutex<Controls>> {
+    pub fn controls(&self) -> Arc<HostControls> {
         self.controls.clone()
     }
 
@@ -248,9 +294,9 @@ impl Session {
         self.system.kernel.profiles.signin.clone()
     }
 
-    /// The presented-frame counter, for the FPS counter on the UI thread.
+    /// Guest swaps across all executables, for the FPS counter on the UI thread.
     pub fn presented(&self) -> Arc<AtomicU64> {
-        self.presented.clone()
+        self.swaps.total.clone()
     }
 
     /// A title that starts another executable in its place (XamLoaderLaunchTitle, Far Cry 4's
@@ -272,7 +318,9 @@ impl Session {
         eprintln!("frey: the title starts {:?} in its place", launch.path);
         let signin = self.system.kernel.profiles.signin.clone();
         let output = self.system.kernel.audio.output.clone();
-        // The old executable's renderer and GPU thread go before the new ones start
+        output.reset_for_launch();
+        // Release the loopback port before prepare() binds the new live view.
+        self.system.live = None;
         self.system.release_graphics();
         let loaded = prepare(|memory| System::load_launch(launch, memory), &self.record);
         let (mut system, name) = match loaded {
@@ -295,18 +343,29 @@ impl Session {
         Some(true)
     }
 
+    /// Keep the title loaded while Android has no visible activity. Dropping
+    /// the audio stream also stops its callbacks and discards queued samples.
+    pub fn pause(&mut self) {
+        self.system.kernel.clock.pause();
+        #[cfg(target_os = "android")]
+        {
+            self.sound = None;
+        }
+    }
+
     /// Runs for about `time`; false once the game has stopped.
     pub fn run(&mut self, time: Duration) -> bool {
         if self.stop.is_some() {
             return false;
         }
+        if self.system.kernel.clock.resume() {
+            #[cfg(target_os = "android")]
+            {
+                self.sound = crate::sound::Sound::start(self.system.kernel.audio.output.clone());
+            }
+        }
         let started = Instant::now();
         while started.elapsed() < time {
-            let controls = *self
-                .controls
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            self.system.kernel.input.pads[0].apply(controls);
             if self.capture.swap(false, Ordering::Relaxed) {
                 let taken = self.request_capture();
                 self.captures[taken as usize] += 1;
@@ -320,9 +379,11 @@ impl Session {
             let stop = self.system.run_for(turn, SLICE_STEPS);
             self.dump_frame_on_request();
             self.show_new_frame();
-            self.presented
-                .store(self.system.kernel.graphics.frames(), Ordering::Relaxed);
+            self.swaps.publish(self.system.kernel.graphics.frames());
             if matches!(stop, Stop::TitleStopped { .. }) && self.relaunch() == Some(true) {
+                self.swaps.relaunch(self.running_time + started.elapsed());
+                // Thread IDs and GPU busy time belong to the previous System too.
+                self.last_report = None;
                 continue;
             }
             if !matches!(stop, Stop::StepLimit) {
@@ -348,12 +409,12 @@ impl Session {
         if !due {
             return;
         }
-        let graphics = &self.system.kernel.graphics;
-        let threads: frey_gpu::fast_hash::FastMap<u32, u64> = self
+        let frames_now = self.system.kernel.graphics.frames();
+        let threads: ThreadTotals = self
             .system
             .thread_time
             .iter()
-            .map(|(&thread, &(_, _, nanos))| (thread, nanos))
+            .map(|(&thread, &(_, instructions, nanos))| (thread, (instructions, nanos)))
             .collect();
         if let Some((frames, time, previous, graphics_before)) = &self.last_report {
             let window = self
@@ -361,19 +422,26 @@ impl Session {
                 .saturating_sub(*time)
                 .as_secs_f64()
                 .max(1e-9);
-            let mut shares: Vec<(u32, f64)> = threads
+            // (thread, share of a core, million instructions a second)
+            let mut shares: Vec<(u32, f64, f64)> = threads
                 .iter()
-                .map(|(&thread, &nanos)| {
-                    let before = previous.get(&thread).copied().unwrap_or(0);
-                    (thread, nanos.saturating_sub(before) as f64 / 1e9 / window)
+                .map(|(&thread, &(instructions, nanos))| {
+                    let before = previous.get(&thread).copied().unwrap_or_default();
+                    (
+                        thread,
+                        nanos.saturating_sub(before.1) as f64 / 1e9 / window,
+                        instructions.saturating_sub(before.0) as f64 / 1e6 / window,
+                    )
                 })
-                .filter(|(_, share)| *share > 0.01)
+                .filter(|(_, share, _)| *share > 0.01)
                 .collect();
             shares.sort_by(|a, b| b.1.total_cmp(&a.1));
             let listed: Vec<String> = shares
                 .iter()
-                .take(6)
-                .map(|(thread, share)| format!("t{thread} {:.0}%", share * 100.0))
+                .take(HISTORY_THREADS)
+                .map(|(thread, share, rate)| {
+                    format!("t{thread} {:.0}% {rate:.0}M/s", share * 100.0)
+                })
                 .collect();
             if self.history.len() == HISTORY_LINES {
                 self.history.pop_front();
@@ -385,11 +453,11 @@ impl Session {
                 / 1e9
                 / window;
             // What the CPU thread did not spend running guest threads: idle waits, scheduling
-            let guest: f64 = shares.iter().map(|(_, share)| share).sum();
+            let guest: f64 = shares.iter().map(|(_, share, _)| share).sum();
             self.history.push_back(format!(
                 "{:>6.1} s: {:>5.1} frames/s; GPU commands+renderer {:.0}%; {}; CPU thread not in guest code {:.0}%; host time by guest thread (incl. renderer): {}; {}",
                 self.running_time.as_secs_f64(),
-                (graphics.frames() - frames) as f64 / window,
+                frames_now.saturating_sub(*frames) as f64 / window,
                 graphics_share * 100.0,
                 frey_gpu::freeze_journal::second(),
                 (1.0 - guest).max(0.0) * 100.0,
@@ -398,7 +466,7 @@ impl Session {
             ));
         }
         self.last_report = Some((
-            graphics.frames(),
+            frames_now,
             self.running_time,
             threads,
             self.system.graphics_busy_nanos(),
@@ -647,18 +715,36 @@ impl Session {
             .is_some_and(|renderer| renderer.request_capture())
     }
 
+    /// The host calls this once between the last run and the final report.
+    /// Keep a storage failure separate from the reason emulation stopped.
+    pub fn flush_saves(&mut self) -> bool {
+        self.save_error = self
+            .system
+            .flush_saves()
+            .err()
+            .map(|error| error.to_string());
+        self.log_lines
+            .write_new(&self.system, &mut std::io::stderr().lock());
+        self.save_error.is_none()
+    }
+
     pub fn report(&mut self) -> String {
         let graphics = &self.system.kernel.graphics;
         let audio = &self.system.kernel.audio;
         let pcm = audio.output.stats();
-        let seconds = self.running_time.as_secs_f64().max(1e-9);
+        let seconds = self
+            .running_time
+            .saturating_sub(self.swaps.title_start)
+            .as_secs_f64()
+            .max(1e-9);
+        let frames = graphics.frames();
         let mut lines = vec![
             format!("renderer: {}", self.renderer),
             format!("title ID: {:08X}", self.system.image.title_id),
             format!(
                 "guest swaps: {} processed, {:.1}/s",
-                graphics.frames(),
-                graphics.frames() as f64 / seconds
+                frames,
+                frames as f64 / seconds
             ),
             format!(
                 "UI updates: {} native swap observations, {} CPU fallback frames queued",
@@ -697,12 +783,15 @@ impl Session {
                 let xma = self.system.memory.xma_decoder();
                 let counts = xma.counts;
                 format!(
-                    "xma streams: {} begun ({} ask for loops: not applied; {} start inside a packet; {} without a decoder), most contexts at once {}; {} frames decoded, the largest {} samples; cut by reset or release with samples left: {} ({} samples), of them after their input ended {} ({} samples) and with nothing delivered {}; contexts enabled that the decoder left alone (disabled again or locked): {}; output rings filled: {}",
+                    "xma streams: {} begun ({} ask for loops: not applied; {} start inside a packet; {} without a decoder), most contexts at once {}; {} frames decoded, the largest {} samples; cut by reset or release with samples left: {} ({} samples), of them after their input ended {} ({} samples) and with nothing delivered {}; contexts enabled that the decoder left alone (disabled again or locked): {}, decoded as their driver took them back: {}; output rings filled: {}",
                     counts.streams, counts.looping_streams, counts.mid_packet_starts, counts.decoder_failures, counts.most_active, counts.frames, counts.largest_frame,
-                    counts.cut_streams, counts.cut_samples, counts.cut_after_input_end, counts.cut_after_input_end_samples, counts.cut_unheard, counts.left_alone, counts.rings_filled
+                    counts.cut_streams, counts.cut_samples, counts.cut_after_input_end, counts.cut_after_input_end_samples, counts.cut_unheard, counts.left_alone, counts.read_back_early, counts.rings_filled
                 )
             },
         ];
+        if let Some(error) = &self.save_error {
+            lines.insert(0, format!("saving game data on exit failed: {error}"));
+        }
         // Refresh the 1-second history window if due without duplicating work done in `run`
         let workers = &self.system.worker_time;
         let seconds = |counter: &std::sync::atomic::AtomicU64| {
@@ -730,6 +819,7 @@ impl Session {
             lines.extend(audio.recent_restarts.iter().cloned());
         }
         lines.extend(self.system.lock_report());
+        lines.extend(self.system.sync_report());
         lines.extend(self.system.timeout_report());
         lines.push(frey_gpu::freeze_journal::report());
         if let Some(stop) = &self.stop {

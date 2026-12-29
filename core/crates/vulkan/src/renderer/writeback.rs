@@ -14,42 +14,124 @@ use crate::context::{layers, texel_bytes, Buffer};
 use crate::resolve_memory::Ranges;
 use crate::xenos_formats::{pack_written_back_texel, RESOLVE_SWAP_RED_BLUE};
 
-/// Resolve outputs the title's own threads read (end of run report)
+/// Follows an image when it is parked. A new version may reuse the same image
+/// or guest address without publishing another resolve.
+#[derive(Clone, Copy)]
+pub(super) struct Publication {
+    version: u64,
+    at: Instant,
+    submission: u64,
+}
+
+impl Publication {
+    pub(super) fn new(version: u64, submission: u64) -> Self {
+        Self {
+            version,
+            at: Instant::now(),
+            submission,
+        }
+    }
+
+    /// The first flush includes the producer. Zero means the read arrived
+    /// while that batch was still open on the renderer thread.
+    pub(super) fn lead(
+        self,
+        version: u64,
+        at: Instant,
+        submission: u64,
+    ) -> Option<(Duration, u64)> {
+        if version != self.version {
+            return None;
+        }
+        Some((
+            at.checked_duration_since(self.at)?,
+            submission.checked_sub(self.submission)?,
+        ))
+    }
+}
+
+impl Resolved {
+    fn trace_readback(&self, frame: u64, at: Instant, submission: u64) {
+        match self
+            .publication
+            .and_then(|p| p.lead(self.version, at, submission))
+        {
+            Some((lead, flushes)) => eprintln!(
+                "readback trace frame={frame} lead_us={} flushes={flushes}",
+                lead.as_micros()
+            ),
+            None => eprintln!("readback trace frame={frame} unknown"),
+        }
+    }
+}
+
+/// Page latency begins when the renderer sees a request. Overlapping
+/// requests share the first request's timer and are not independent stalls.
 #[derive(Default)]
 pub(super) struct CpuReads {
-    /// Pages threads wait for, and since when
-    waiting: Vec<(u32, Instant)>,
+    waiting: Vec<(u32, Instant, ReadSource)>,
+    queued: ReadTimes,
+    immediate: ReadTimes,
+    coalesced: u64,
+    staged_bytes: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ReadSource {
+    Queued,
+    Immediate,
+}
+
+#[derive(Default)]
+struct ReadTimes {
     reads: u64,
     waited: Duration,
     longest: Duration,
 }
 
 impl CpuReads {
-    pub(super) fn asked(&mut self, page: u32) {
-        if !self.waiting.iter().any(|&(waiting, _)| waiting == page) {
-            self.waiting.push((page, Instant::now()));
+    pub(super) fn asked(&mut self, page: u32, source: ReadSource) {
+        if self.waiting.iter().any(|&(waiting, ..)| waiting == page) {
+            self.coalesced += 1;
+        } else {
+            self.waiting.push((page, Instant::now(), source));
         }
     }
 
     pub(super) fn answered(&mut self, bus: &dyn GpuBus) {
-        self.waiting.retain(|&(page, since)| {
+        self.waiting.retain(|&(page, since, source)| {
             if bus.has_gpu_read(page, PAGE_SIZE) {
                 return true;
             }
             let waited = since.elapsed();
-            self.reads += 1;
-            self.waited += waited;
-            self.longest = self.longest.max(waited);
+            let times = match source {
+                ReadSource::Queued => &mut self.queued,
+                ReadSource::Immediate => &mut self.immediate,
+            };
+            times.reads += 1;
+            times.waited += waited;
+            times.longest = times.longest.max(waited);
             false
         });
     }
 
     pub(super) fn report(&self) -> String {
-        let average = self.waited.as_secs_f64() * 1e3 / self.reads.max(1) as f64;
+        let reads = self.queued.reads + self.immediate.reads;
+        let average =
+            (self.queued.waited + self.immediate.waited).as_secs_f64() * 1e3 / reads.max(1) as f64;
+        let latency = |s: &ReadTimes| {
+            format!(
+                "{} pages, {:.3} ms mean, {:.2} ms max",
+                s.reads,
+                s.waited.as_secs_f64() * 1e3 / s.reads.max(1) as f64,
+                s.longest.as_secs_f64() * 1e3
+            )
+        };
         format!(
-            "\n  resolve pages the title read: {}, each waited for {average:.2} ms on average, {:.1} ms at most",
-            self.reads,
-            self.longest.as_secs_f64() * 1e3
+            "\n  resolve pages the title read: {reads}, each waited for {average:.2} ms on average, {:.1} ms at most\
+             \n  readback service: queued {}, synchronous {}, {} coalesced; {} bytes staged",
+            self.queued.longest.max(self.immediate.longest).as_secs_f64() * 1e3,
+            latency(&self.queued), latency(&self.immediate), self.coalesced, self.staged_bytes,
         )
     }
 }
@@ -57,10 +139,20 @@ impl CpuReads {
 /// Resolve parameters needed to materialize a `Resolved` output back into guest RAM.
 #[derive(Clone, Copy)]
 pub(super) struct ResolveWriteback {
-    pub(super) width: u32,
-    pub(super) height: u32,
+    /// Candidate for a single GPU dispatch. Pending byte ranges decide
+    /// whether this copy still represents the entire outstanding write.
+    pub(super) area: vk::Rect2D,
     pub(super) info: u32,
     pub(super) guest_bytes: u32,
+}
+
+impl ResolveWriteback {
+    pub(super) fn same_packing(self, info: u32) -> bool {
+        // RB_COPY_DEST_INFO fields used by record_writeback_source. Exponent
+        // bias and number conversion are already reflected in the image.
+        const PACKING: u32 = 3 | (1 << 3) | (0x3f << 7) | RESOLVE_SWAP_RED_BLUE;
+        (self.info ^ info) & PACKING == 0
+    }
 }
 
 /// Identifies a live or parked resolve output for readback.
@@ -153,38 +245,73 @@ pub(super) fn page_span(start: u32, length: u32) -> (u32, u32) {
     (page_start, page_end)
 }
 
-/// Returns every watched resolve output sharing guest pages with `[writeback_address,
-/// writeback_address + writeback_bytes)` whose page version is still clean before our store.
-pub(crate) fn clean_overlapping_resolves(
-    resolve_memory: &super::HashMap<u32, (u32, Option<u32>)>,
-    bus: &dyn GpuBus,
-    writeback_address: u32,
-    writeback_bytes: u32,
-) -> Vec<u32> {
-    if writeback_bytes == 0 {
-        return resolve_memory
-            .contains_key(&writeback_address)
-            .then_some(writeback_address)
-            .into_iter()
-            .collect();
+/// Visit each protected page once, even if a partial resolve touches it
+/// through many disjoint byte ranges. Never include a wholly untouched page.
+pub(super) fn covered_pages(ranges: &Ranges) -> impl Iterator<Item = (u32, u32)> + '_ {
+    page_groups(ranges).map(|(start, end, _)| (start, end))
+}
+
+/// The ownership unit is a page, but only the listed bytes may be written.
+fn page_groups(ranges: &Ranges) -> impl Iterator<Item = (u32, u32, &[(u32, u32)])> {
+    let mut rest = ranges.as_slice();
+    std::iter::from_fn(move || {
+        let &(first, limit) = rest.first()?;
+        let (start, mut end) = page_span(first, limit - first);
+        let mut count = 1;
+        for &(at, limit) in &rest[1..] {
+            let (next, next_end) = page_span(at, limit - at);
+            if next > end {
+                break;
+            }
+            end = next_end;
+            count += 1;
+        }
+        let (group, tail) = rest.split_at(count);
+        rest = tail;
+        Some((start, end, group))
+    })
+}
+
+/// Publish a claimed GPU store without hiding CPU writes to other pages of a resolve.
+/// `range_version` sums page versions modulo 2^32. Replace only the contribution of
+/// the claimed pages: the CPU can change any other page during publication.
+pub(super) fn publish_writeback(
+    resolve_memory: &mut super::HashMap<u32, (u32, Option<u32>)>,
+    bus: &mut dyn GpuBus,
+    (write_start, write_end): (u32, u32),
+    replacement: Option<(u32, u32)>, // exact address and length, never page-rounded
+    publish: impl FnOnce(&mut dyn GpuBus),
+) {
+    let mut updates = Vec::new();
+    for (&addr, (bytes, version)) in resolve_memory {
+        let start = addr.max(write_start);
+        let end = addr.saturating_add(*bytes).min(write_end);
+        if start >= end {
+            continue;
+        }
+        let length = end - start;
+        let other_pages = if replacement == Some((addr, *bytes)) {
+            // The entire original resolve is ours. No pre-store query needed.
+            0
+        } else {
+            let Some(previous) = *version else { continue };
+            let Some(owned) = bus.range_version(start, length) else {
+                continue;
+            };
+            previous.wrapping_sub(owned)
+        };
+        updates.push((version, start, length, other_pages));
     }
-    let (write_start, write_end) = page_span(writeback_address, writeback_bytes);
-    resolve_memory
-        .iter()
-        .filter(|&(&addr, &(bytes, version))| {
-            if addr == writeback_address {
-                return true;
-            }
-            if bytes == 0 {
-                return false;
-            }
-            let (start, end) = page_span(addr, bytes);
-            start < write_end
-                && end > write_start
-                && version.is_some_and(|v| bus.range_version(addr, bytes) == Some(v))
-        })
-        .map(|(&addr, _)| addr)
-        .collect()
+
+    publish(bus);
+    for (version, start, length, other_pages) in updates {
+        if let Some(owned) = bus.range_version(start, length) {
+            *version = Some(other_pages.wrapping_add(owned));
+        } else if version.is_none() {
+            // Only the original, fully covered watch on an unversioned bus.
+            bus.take_dirty(start, length);
+        }
+    }
 }
 
 fn writeback_overlaps(wb: &Writeback, start: u32, end: u32) -> bool {
@@ -192,6 +319,39 @@ fn writeback_overlaps(wb: &Writeback, start: u32, end: u32) -> bool {
 }
 
 impl VulkanRenderer {
+    /// One image has one packing description for all its deferred bytes.
+    /// Finish the previous writes before a new rectangle changes that description.
+    pub(super) fn prepare_resolve_write(
+        &mut self,
+        bus: &mut dyn GpuBus,
+        address: u32,
+        info: u32,
+        depth: bool,
+    ) -> Result<(), String> {
+        self.trim_parked(bus, super::PARKED_LIMIT)?;
+        let output = &self.resolved[&address];
+        let incompatible = !output.pending_readback.is_empty()
+            && output.writeback.is_some_and(|previous| {
+                let packed_depth = self
+                    .packed_depth
+                    .get(&address)
+                    .is_some_and(|packed| packed.version == output.version);
+                !previous.same_packing(info) || depth != packed_depth
+            });
+        if incompatible {
+            self.materialize_gpu_range(bus, address, output.watched_bytes, true);
+        }
+        if let Some(error) = self.rec.error() {
+            return Err(error);
+        }
+        if incompatible {
+            // Pages recycled by the CPU require no copy. Their ranges must
+            // not reappear under the new packing.
+            self.resolved.get_mut(&address).unwrap().pending_readback = Ranges::default();
+        }
+        Ok(())
+    }
+
     fn unmaterialized_outputs(&self) -> impl Iterator<Item = (u32, ReadbackSource, &Resolved)> {
         let live = self
             .resolved
@@ -202,7 +362,7 @@ impl VulkanRenderer {
             .iter()
             .map(|(&key, r)| (key.0, ReadbackSource::Parked(key), r));
         live.chain(parked)
-            .filter(|(_, _, r)| !r.pending_readback.is_empty() && !r.stale.covers(r.memory.line()))
+            .filter(|(_, _, r)| !r.pending_readback.is_empty())
     }
 
     fn pending_writeback_flight(&self, matches: impl Fn(&Writeback) -> bool) -> Option<u64> {
@@ -221,7 +381,8 @@ impl VulkanRenderer {
             .is_some_and(|flight| flight.number <= target)
         {
             if let Err(error) = self.retire_oldest() {
-                self.log.push(format!("resolve readback: {error}"));
+                self.rec
+                    .fail_readback(format!("resolve readback retirement: {error}"));
                 break;
             }
         }
@@ -232,6 +393,11 @@ impl VulkanRenderer {
     /// building the submission, retire only completed copies. The GPU thread can
     /// then process new packets, and `results_pending` keeps it checking the rest.
     pub(super) fn wait_pending_writebacks(&mut self) {
+        // A slot may have retired between requests. Let idle publish its pages
+        // before waiting for a later submission.
+        if !self.writebacks_ready.is_empty() {
+            return;
+        }
         // Publish the oldest requested result first. Blocking on the last
         // copy would keep unrelated CPU pages protected.
         match self
@@ -249,7 +415,7 @@ impl VulkanRenderer {
     /// Lifts `PAGE_GPU_READ` on every 4 KiB page in `[address, address + bytes)` with no
     /// remaining unmaterialized resolve output or pending write-back.
     pub(super) fn unprotect_if_clear(&self, bus: &mut dyn GpuBus, address: u32, bytes: u32) {
-        if bytes == 0 {
+        if bytes == 0 || self.rec.failed() {
             return;
         }
         let (start, end) = page_span(address, bytes);
@@ -277,6 +443,31 @@ impl VulkanRenderer {
         }
     }
 
+    /// Reprotecting a recycled page must not revive bytes from its previous
+    /// owner. Direct writes hold a claim, so only staged copies can be cancelled.
+    #[cold]
+    pub(super) fn discard_recycled_pages(&mut self, discarded: &[(u32, u32)]) {
+        let pending = self
+            .resolved
+            .values_mut()
+            .chain(self.parked.values_mut())
+            .map(|r| &mut r.pending_readback);
+        let staged = self
+            .writebacks_recorded
+            .iter_mut()
+            .chain(&mut self.writebacks_ready)
+            .chain(self.in_flight.iter_mut().flat_map(|f| &mut f.writebacks))
+            .filter(|w| w.staging.is_some())
+            .map(|w| &mut w.ranges);
+        for ranges in pending.chain(staged) {
+            for &span in discarded {
+                if ranges.intersects(span) {
+                    ranges.remove(span);
+                }
+            }
+        }
+    }
+
     fn outstanding_writebacks(&self) -> impl Iterator<Item = &Writeback> {
         self.writebacks_recorded
             .iter()
@@ -291,32 +482,70 @@ impl VulkanRenderer {
             .any(|w| w.staging.is_some() && w.ranges.intersects((start, end)))
     }
 
+    /// Geometry and memory copies need the latest guest bytes. A partial
+    /// store must also follow any older resolve that could overwrite it.
+    /// A queued copy can outlive its image.
+    pub(super) fn prepare_ram_access(
+        &mut self,
+        bus: &mut dyn GpuBus,
+        address: u32,
+        bytes: u32,
+    ) -> Result<(), String> {
+        let start = frey_gpu::bus::physical_address(address);
+        // For a short access the page flags are cheaper than a range lookup.
+        // Reject large disjoint buffers without scanning every guest page.
+        if bytes <= PAGE_SIZE {
+            if !bus.has_gpu_read(start, bytes) {
+                return Ok(());
+            }
+        } else if !self.resolve_overlaps((start, start + bytes))
+            && !self
+                .outstanding_writebacks()
+                .any(|w| writeback_overlaps(w, start, start + bytes))
+        {
+            return Ok(());
+        }
+        self.materialize_gpu_range(bus, start, bytes, true);
+        if let Some(error) = self.rec.error() {
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub(super) fn record_writeback_source(
         &mut self,
+        bus: &dyn GpuBus,
         source: ReadbackSource,
         address: u32,
         wb: ResolveWriteback,
     ) -> Result<(), String> {
-        let (width, height, info, guest_bytes) = (wb.width, wb.height, wb.info, wb.guest_bytes);
-        let texel_bytes = {
+        let (info, guest_bytes) = (wb.info, wb.guest_bytes);
+        let (width, height, texel_bytes) = {
             let resolved = match source {
                 ReadbackSource::Live(addr) => &self.resolved[&addr],
                 ReadbackSource::Parked(key) => &self.parked[&key],
             };
-            texel_bytes(resolved.image.format)
+            let image = &resolved.image;
+            (image.width, image.height, texel_bytes(image.format))
         };
         let direct = match source {
-            ReadbackSource::Live(_) => self.store_resolve(address, wb).unwrap_or_else(|error| {
-                self.log
-                    .push(format!("direct resolve unavailable: {error}"));
-                false
-            }),
+            ReadbackSource::Live(_) => {
+                self.store_resolve(bus, address, wb)
+                    .unwrap_or_else(|error| {
+                        self.log
+                            .push(format!("direct resolve unavailable: {error}"));
+                        false
+                    })
+            }
             ReadbackSource::Parked(_) => false,
         };
         let staging = if direct {
             None
         } else {
-            Some(self.stage_resolve(source, address, width, height, texel_bytes)?)
+            let copy = self.stage_resolve(source, address, width, height, texel_bytes)?;
+            self.cpu_reads.staged_bytes +=
+                u64::from(width) * u64::from(height) * u64::from(texel_bytes);
+            Some(copy)
         };
         let resolved = match source {
             ReadbackSource::Live(addr) => self.resolved.get_mut(&addr).expect("resolved"),
@@ -417,7 +646,7 @@ impl VulkanRenderer {
             .any(|w| writeback_overlaps(w, page_start, page_end));
         if recorded {
             if let Err(error) = self.finish_for("resolve readback") {
-                self.log.push(format!("resolve readback: {error}"));
+                return self.rec.fail_readback(format!("resolve readback: {error}"));
             }
         } else if let Some(target) =
             self.pending_writeback_flight(|w| writeback_overlaps(w, page_start, page_end))
@@ -449,6 +678,10 @@ impl VulkanRenderer {
         if !bus.has_gpu_read(page_start, page_len) {
             return;
         }
+        // Synchronous materialization also serves GPU consumers. Only queued
+        // CPU requests measure how much lead time a speculative copy would have.
+        let request =
+            (!wait && super::debug().trace_readback).then(|| (Instant::now(), self.submissions));
         self.poll();
         if !self.sample_writes.is_empty() || !self.writebacks_ready.is_empty() {
             self.write_back(bus);
@@ -461,16 +694,22 @@ impl VulkanRenderer {
             .unmaterialized_outputs()
             .filter_map(|(base, source, r)| {
                 let wb = r.writeback?;
-                r.pending_readback
-                    .intersects((page_start, page_end))
-                    .then_some((r.version, base, source, wb))
+                if !r.pending_readback.intersects((page_start, page_end)) {
+                    return None;
+                }
+                if let Some((at, submission)) = request {
+                    r.trace_readback(self.frames, at, submission);
+                }
+                Some((r.version, base, source, wb))
             })
             .collect();
         sources.sort_by_key(|&(version, _, _, _)| version);
 
         for (_, base, source, wb) in sources {
-            if let Err(error) = self.record_writeback_source(source, base, wb) {
-                self.log.push(format!("resolve readback record: {error}"));
+            if let Err(error) = self.record_writeback_source(bus, source, base, wb) {
+                return self
+                    .rec
+                    .fail_readback(format!("resolve readback record: {error}"));
             }
         }
 
@@ -479,7 +718,7 @@ impl VulkanRenderer {
         if wait {
             if need_flush {
                 if let Err(error) = self.finish_for("resolve readback") {
-                    self.log.push(format!("resolve readback: {error}"));
+                    return self.rec.fail_readback(format!("resolve readback: {error}"));
                 }
             } else if let Some(target) = self.pending_writeback_flight(overlaps) {
                 self.retire_writeback_flight(target);
@@ -487,16 +726,17 @@ impl VulkanRenderer {
             if !self.writebacks_ready.is_empty() {
                 self.write_back(bus);
             }
-            // Guarantee the faulted pages are never left stuck under `PAGE_GPU_READ`.
-            if bus.has_gpu_read(page_start, page_len) {
-                bus.unprotect_gpu_read(page_start, page_len);
-            }
+            // An evicted output can leave a stale trap. A failed or outstanding
+            // copy still owns the page and must keep its previous bytes hidden.
+            self.unprotect_if_clear(bus, page_start, page_len);
             return;
         }
 
         if need_flush {
             if let Err(error) = self.flush() {
-                self.log.push(format!("resolve readback flush: {error}"));
+                return self
+                    .rec
+                    .fail_readback(format!("resolve readback flush: {error}"));
             }
             self.poll();
         }
@@ -513,36 +753,58 @@ impl VulkanRenderer {
                 .any(|w| writeback_overlaps(w, page_start, page_end))
         }) {
             flight.readback_requested = true;
-        } else if bus.has_gpu_read(page_start, page_len) {
-            bus.unprotect_gpu_read(page_start, page_len);
-        }
-    }
-
-    /// Refresh the versions of clean outputs sharing these pages. An unrelated
-    /// CPU write must still invalidate its output at the next texture lookup.
-    fn commit_readback(&mut self, bus: &mut dyn GpuBus, base: u32, start: u32, data: &[u8]) {
-        let bytes = data.len() as u32;
-        let clean = clean_overlapping_resolves(&self.resolve_memory, bus, start, bytes);
-        if self.resolve_memory.contains_key(&base)
-            && !self
-                .cached_texture_ranges
-                .intersects((start, start + bytes))
-        {
-            bus.materialize_gpu_bytes(start, data);
         } else {
-            bus.write_bytes(start, data);
+            self.unprotect_if_clear(bus, page_start, page_len);
         }
-        self.keep_clean(bus, clean);
     }
 
-    /// Outputs up to date before a store of our own still are after it
-    pub(super) fn keep_clean(&mut self, bus: &mut dyn GpuBus, clean: Vec<u32>) {
-        for addr in clean {
-            if let Some((bytes, version)) = self.resolve_memory.get_mut(&addr) {
-                *version = bus.range_version(addr, *bytes);
-                bus.take_dirty(addr, *bytes);
+    /// Claim a whole group once. If a frame was recycled in flight, split
+    /// at a page boundary and retry only the fragments on each side.
+    pub(super) fn commit_staged(
+        &mut self,
+        bus: &mut dyn GpuBus,
+        base: u32,
+        start: u32,
+        data: &[u8],
+        fragments: &[(u32, u32)],
+    ) {
+        let bytes = data.len() as u32;
+        let (first, end) = page_span(start, bytes);
+        if !bus.claim_gpu_writeback(start, bytes) {
+            if end - first > PAGE_SIZE && bus.has_gpu_read(start, bytes) {
+                let middle = (first + (end - first) / 2) & !PAGE_MASK;
+                let (left, right) = data.split_at((middle - start) as usize);
+                let before = fragments.partition_point(|&(at, _)| at < middle);
+                let after = fragments.partition_point(|&(_, limit)| limit <= middle);
+                self.commit_staged(bus, base, start, left, &fragments[..before]);
+                self.commit_staged(bus, base, middle, right, &fragments[after..]);
             }
+            return;
         }
+        // A gap may contain an older CPU write, even on a claimed page.
+        let replacement = match fragments {
+            &[(at, limit)] if at <= start && start + bytes <= limit => Some((start, bytes)),
+            _ => None,
+        };
+        let tracked = self.resolve_memory.contains_key(&base);
+        publish_writeback(
+            &mut self.resolve_memory,
+            bus,
+            (first, end),
+            replacement,
+            |bus| {
+                for &(at, limit) in fragments {
+                    let at = at.max(start);
+                    let limit = limit.min(start + bytes);
+                    let slice = &data[(at - start) as usize..(limit - start) as usize];
+                    if tracked && !self.cached_texture_ranges.intersects((at, limit)) {
+                        bus.materialize_gpu_bytes(at, slice);
+                    } else {
+                        bus.write_bytes(at, slice);
+                    }
+                }
+            },
+        );
     }
 
     /// Commits all completed resolve write-backs into guest memory and lifts `PAGE_GPU_READ`.
@@ -554,17 +816,35 @@ impl VulkanRenderer {
         let mut written_ranges = Vec::with_capacity(ready.len());
         for mut writeback in ready {
             let Some(buffer) = writeback.staging.take() else {
-                for (start, end) in writeback.ranges.iter() {
+                // The GPU touched only the selected texels. The bus versions
+                // pages, so notify it once per page even in a sparse tile.
+                for (start, end, fragments) in page_groups(&writeback.ranges) {
                     let bytes = end - start;
-                    let clean = clean_overlapping_resolves(&self.resolve_memory, bus, start, bytes);
                     let textures = self.cached_texture_ranges.intersects((start, end));
-                    bus.gpu_store_done(start, bytes, textures);
-                    self.keep_clean(bus, clean);
+                    let replacement = match fragments {
+                        &[(at, limit)] => Some((at, limit - at)),
+                        _ => None,
+                    };
+                    publish_writeback(
+                        &mut self.resolve_memory,
+                        bus,
+                        (start, end),
+                        replacement,
+                        |bus| {
+                            bus.gpu_store_done(start, bytes, textures);
+                        },
+                    );
                     written_ranges.push((start, bytes));
                 }
                 continue;
             };
+            if writeback.ranges.is_empty() {
+                self.garbage.buffers.push(buffer);
+                continue;
+            }
             let Some(mapped) = buffer.mapped else {
+                self.rec
+                    .fail_readback("resolve readback: unmapped staging buffer".into());
                 self.context.destroy_buffer(&buffer);
                 continue;
             };
@@ -576,13 +856,22 @@ impl VulkanRenderer {
             };
             let mut memory = std::mem::take(&mut self.source_scratch);
             let end = writeback.pack_into(texels, &mut memory);
-            for (start, limit) in writeback.ranges.iter() {
-                let from = (start - writeback.address) as usize;
-                let to = end.min((limit - writeback.address) as usize);
+            // A subword store can move into dword padding during endian conversion.
+            let end = if writeback.endian != 0 {
+                end.next_multiple_of(4)
+            } else {
+                end
+            };
+            let base = writeback.address;
+            for (first, limit, group) in page_groups(&writeback.ranges) {
+                written_ranges.push((first, limit - first));
+                let start = group[0].0;
+                let from = (start - base) as usize;
+                let to = end.min((group.last().unwrap().1 - base) as usize);
                 if from < to {
-                    self.commit_readback(bus, writeback.address, start, &memory[from..to]);
+                    let count = group.partition_point(|&(at, _)| ((at - base) as usize) < to);
+                    self.commit_staged(bus, base, start, &memory[from..to], &group[..count]);
                 }
-                written_ranges.push((start, limit - start));
             }
             self.source_scratch = memory;
             self.garbage.buffers.push(buffer);

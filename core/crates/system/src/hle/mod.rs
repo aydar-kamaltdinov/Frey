@@ -85,14 +85,20 @@ impl Call<'_> {
 pub enum Outcome {
     /// Return to the caller with this value in r3
     Return(u64),
-    /// Park the thread until the wait completes; its NTSTATUS goes to r3
+    /// Park the thread until the wait completes; its NTSTATUS goes to r3.
+    /// All objects must already be registered by the scheduler under the
+    /// dispatcher lock (evaluate_marking or wait_for_signal).
     Wait(crate::kernel::scheduler::Wait),
     /// Return `value` and let other threads run
     Yield(u64),
+    /// A zero-interval delay explicitly yields the processor.
+    YieldZero,
     /// Continue in guest code at `target` with these arguments (r3...); it returns to the caller
     TailCall { target: u32, arguments: Vec<u64> },
     /// Run the call again on the thread's next quantum (a lock another thread holds)
     Retry,
+    /// Repeat this call on the new processor as soon as the worker returns the registers.
+    Migrate,
     /// The calling thread ends with this exit code
     ExitThread(u32),
 }

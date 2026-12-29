@@ -4,9 +4,8 @@
 //! Explicit diagnostic readbacks of render targets. These methods can submit the recording.
 
 use ash::vk;
-use frey_gpu::bus::GpuBus;
 
-use super::{DepthKey, dump_rgba8, PassEnd, TargetKey, VulkanRenderer};
+use super::{dump_rgba8, DepthKey, PassEnd, TargetKey, VulkanRenderer};
 use crate::context::{image_barrier, layers};
 
 impl VulkanRenderer {
@@ -201,7 +200,7 @@ impl VulkanRenderer {
                 images.push(("color", &target.image, target.layout));
             }
         }
-        if depth.2 == 1 {
+        if depth.samples == 1 {
             if let Some(target) = self.depth_targets.get(&depth) {
                 images.push(("depth", &target.image, target.layout));
             }
@@ -237,16 +236,15 @@ impl VulkanRenderer {
     /// now
     pub(super) fn pixel_history_depth(
         &mut self,
-        bus: &mut dyn GpuBus,
         key: DepthKey,
         x: u32,
         y: u32,
     ) -> Result<String, String> {
-        if key.2 > 1 || !self.depth_targets.contains_key(&key) {
+        if key.samples > 1 || !self.depth_targets.contains_key(&key) {
             return Ok("-".into());
         }
         self.end_pass(PassEnd::Debugging);
-        self.depth_target(bus, key.1, key.2, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
+        self.depth_target(key, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
         let target = &self.depth_targets[&key];
         if x >= target.image.width || y >= target.image.height {
             return Ok("-".into());

@@ -10,6 +10,7 @@ import android.provider.DocumentsContract
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.ViewTreeObserver
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
@@ -63,6 +64,10 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleStartEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import dev.frey.emu.BuildConfig
 import dev.frey.emu.R
 import dev.frey.emu.core.ControllerState
@@ -79,6 +84,7 @@ import dev.frey.emu.LaunchOptions
 import dev.frey.emu.settings.Drivers
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -161,7 +167,7 @@ fun dumpPath(uri: String): String? {
 fun RunScreen(path: String, gameLanguage: Int, onBack: () -> Unit) {
     val context = LocalContext.current
     var surface by remember { mutableStateOf<Surface?>(null) }
-    var session by remember { mutableStateOf(0L) }
+    var session by remember { mutableStateOf<UiSession?>(null) }
     var report by remember { mutableStateOf("") }
     var failed by remember { mutableStateOf(false) }
     // Frames the game presented per second of real time, over FPS_WINDOW_NANOS
@@ -172,26 +178,47 @@ fun RunScreen(path: String, gameLanguage: Int, onBack: () -> Unit) {
     var monitoring by remember { mutableStateOf(settings.monitoring) }
     var showLog by remember { mutableStateOf(settings.showReport) }
     val showLogAtomic = remember { java.util.concurrent.atomic.AtomicBoolean(settings.showReport) }
-    val controller = remember { ControllerState() }
+    val controller = remember { ControllerState { session?.handle } }
     var showTouchControls by remember { mutableStateOf(!GamepadInput.hasGamepad()) }
     val focus = remember { FocusRequester() }
     val view = LocalView.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val visibility = lifecycle.currentStateFlow
     // The sign-in prompt the game waits on (0: none)
     var signinPrompt by remember { mutableStateOf(0L) }
     // The game starts once a profile exists (asked for first when there is none)
     var profileReady by remember { mutableStateOf(Profiles.name(context) != null) }
 
-    // Joystick axes arrive as generic motion events on the view
+    fun releaseInput() {
+        controller.clear()
+    }
+    LifecycleStartEffect(lifecycle) {
+        onStopOrDispose {
+            releaseInput()
+            fps = null
+        }
+    }
     DisposableEffect(view) {
-        view.setOnGenericMotionListener { _, event -> GamepadInput.applyMotion(event, controller) }
-        onDispose { view.setOnGenericMotionListener(null) }
+        val focusListener = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
+            if (!focused) releaseInput()
+        }
+        val tree = view.viewTreeObserver
+        tree.addOnWindowFocusChangeListener(focusListener)
+        view.setOnGenericMotionListener { _, event ->
+            controller.motion { GamepadInput.applyMotion(event, controller) }
+        }
+        onDispose {
+            if (tree.isAlive) tree.removeOnWindowFocusChangeListener(focusListener)
+            view.setOnGenericMotionListener(null)
+        }
     }
     LaunchedEffect(Unit) { focus.requestFocus() }
 
-    LaunchedEffect(path, profileReady) {
+    LaunchedEffect(path, profileReady, lifecycle) {
         if (!profileReady) return@LaunchedEffect
         withContext(emulation) {
             suspend fun open(): Long? = try {
+                visibility.awaitVisible()
                 // The driver and Turnip flags: this launch's (`LaunchOptions`, scripted runs), else the settings'
                 val driverId = LaunchOptions.driver ?: settings.vulkanDriver.orEmpty()
                 NativeCore.setTuDebug(LaunchOptions.tuDebug ?: settings.tuDebug)
@@ -221,13 +248,36 @@ fun RunScreen(path: String, gameLanguage: Int, onBack: () -> Unit) {
             val reportHeader = "Frey ${BuildConfig.VERSION_NAME} (${BuildConfig.GIT_COMMIT}), " +
                 "${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}\n"
             fun sessionReport(handle: Long) = reportHeader + NativeCore.sessionReport(handle)
+            var lastCheckpoint: Future<*>? = null
+            // A stopped title displays the same final report that close writes to disk.
+            var finalText: String? = null
+            fun finalReport(handle: Long): String {
+                finalText?.let { return it }
+                if (!NativeCore.flushSessionSaves(handle)) {
+                    val app = context.applicationContext
+                    app.mainExecutor.execute {
+                        Toast.makeText(app, R.string.run_save_error, Toast.LENGTH_LONG).show()
+                    }
+                }
+                return sessionReport(handle).also { finalText = it }
+            }
             sessions.run(
                 open = ::open,
-                publish = { session = it },
+                publish = { handle ->
+                    session = if (handle != 0L) UiSession(handle) else null
+                    if (handle != 0L) controller.publish()
+                    signinPrompt = 0L
+                },
                 close = { handle ->
                     try {
+                        val text = runCatching { finalReport(handle) }.getOrNull()
                         NativeCore.setSurface(handle, null)
-                        runCatching { reportFile.writeText(sessionReport(handle)) }
+                        // The report worker drains queued checkpoints after shutdown.
+                        // Wait on the emulation thread so none can overwrite the final report.
+                        runCatching {
+                            lastCheckpoint?.get()
+                            if (text != null) reportFile.writeText(text)
+                        }
                     } finally {
                         NativeCore.closeSession(handle)
                     }
@@ -237,15 +287,15 @@ fun RunScreen(path: String, gameLanguage: Int, onBack: () -> Unit) {
                 val reportWriter = Executors.newSingleThreadExecutor { Thread(it, "frey-report-io") }
                 try {
                     while (coroutineContext.isActive) {
+                        visibility.awaitVisible { NativeCore.pauseSession(handle) }
                         val running = NativeCore.runSession(handle, RUN_MILLIS)
                         runs++
                         val overlayVisible = showLogAtomic.get()
                         val needOverlay = overlayVisible && runs % REPORT_OVERLAY_RUNS == 0
                         val needCheckpoint = runs % REPORT_SAVE_RUNS == 0
                         if (running && !needOverlay && !needCheckpoint) continue
-                        val text = sessionReport(handle)
+                        val text = if (running) sessionReport(handle) else finalReport(handle)
                         if (!running) {
-                            runCatching { reportFile.writeText(text) }
                             withContext(Dispatchers.Main) {
                                 report = text
                                 failed = true
@@ -253,7 +303,7 @@ fun RunScreen(path: String, gameLanguage: Int, onBack: () -> Unit) {
                             break
                         }
                         if (needCheckpoint) {
-                            reportWriter.execute { runCatching { reportFile.writeText(text) } }
+                            lastCheckpoint = reportWriter.submit { runCatching { reportFile.writeText(text) } }
                         }
                         if (needOverlay) {
                             withContext(Dispatchers.Main) { report = text }
@@ -268,28 +318,30 @@ fun RunScreen(path: String, gameLanguage: Int, onBack: () -> Unit) {
 
     // Frames go straight from the core into this surface while both exist
     LaunchedEffect(session, surface) {
-        if (session != 0L) NativeCore.setSurface(session, surface)
+        session?.let { NativeCore.setSurface(it.handle, surface) }
     }
 
-    // Once per display frame while the game runs: input in, the frame count out
-    LaunchedEffect(session) {
-        val handle = session
-        if (handle == 0L) return@LaunchedEffect
-        var windowStart = System.nanoTime()
-        var windowFrames = NativeCore.framesPresented(handle)
-        // `session` turns 0 on this (main) thread before the handle is closed
-        while (isActive && session == handle) {
-            withFrameNanos { }
-            if (session != handle) break
-            controller.applyTo(handle)
-            signinPrompt = NativeCore.signinPrompt(handle)
-            val count = NativeCore.framesPresented(handle)
-            if (count > 0) presented = true
-            val now = System.nanoTime()
-            if (now - windowStart < FPS_WINDOW_NANOS) continue
-            fps = (count - windowFrames) / ((now - windowStart) / 1e9f)
-            windowStart = now
-            windowFrames = count
+    // Read the frame count once per display frame while the game runs.
+    LaunchedEffect(session, lifecycle) {
+        val owner = session ?: return@LaunchedEffect
+        val handle = owner.handle
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            if (session !== owner) return@repeatOnLifecycle
+            var windowStart = System.nanoTime()
+            var windowFrames = NativeCore.framesPresented(handle)
+            // The main thread clears the UI reference before the native handle is closed.
+            while (isActive && session === owner) {
+                withFrameNanos { }
+                if (session !== owner) break
+                signinPrompt = NativeCore.signinPrompt(handle)
+                val count = NativeCore.framesPresented(handle)
+                if (count > 0) presented = true
+                val now = System.nanoTime()
+                if (now - windowStart < FPS_WINDOW_NANOS) continue
+                fps = (count - windowFrames) / ((now - windowStart) / 1e9f)
+                windowStart = now
+                windowFrames = count
+            }
         }
     }
 
@@ -317,23 +369,19 @@ fun RunScreen(path: String, gameLanguage: Int, onBack: () -> Unit) {
                 showLog = it
                 showLogAtomic.set(it)
             },
-            onRecordFrames = if (session != 0L) {
-                {
-                    NativeCore.recordFrames(session, settings.recordedFrames)
-                    showMenu = false
-                    focus.requestFocus()
-                    Toast.makeText(
-                        context,
-                        context.getString(
-                            R.string.run_recording,
-                            settings.recordedFrames,
-                            "Android/data/${context.packageName}/files/$RECORDINGS_FOLDER",
-                        ),
-                        Toast.LENGTH_LONG,
-                    ).show()
-                }
-            } else {
-                null
+            onRecordFrames = session?.recordFrames({ session }) { handle ->
+                NativeCore.recordFrames(handle, settings.recordedFrames)
+                showMenu = false
+                focus.requestFocus()
+                Toast.makeText(
+                    context,
+                    context.getString(
+                        R.string.run_recording,
+                        settings.recordedFrames,
+                        "Android/data/${context.packageName}/files/$RECORDINGS_FOLDER",
+                    ),
+                    Toast.LENGTH_LONG,
+                ).show()
             },
             onClose = {
                 showMenu = false
@@ -353,15 +401,17 @@ fun RunScreen(path: String, gameLanguage: Int, onBack: () -> Unit) {
         }
     }
 
-    if (signinPrompt != 0L && session != 0L) {
-        val handle = session
+    val promptSession = session
+    if (signinPrompt != 0L && promptSession != null) {
         val id = signinPrompt
-        SigninDialog(id) { name ->
+        val answer = promptSession.answerSignin({ session }) { handle, name ->
+            if (signinPrompt != id) return@answerSignin
             NativeCore.answerSignin(handle, id, name)
             signinPrompt = 0L
             // The game takes the controller again
             focus.requestFocus()
         }
+        SigninDialog(id, answer)
     }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
@@ -407,7 +457,7 @@ fun RunScreen(path: String, gameLanguage: Int, onBack: () -> Unit) {
 
                             override fun surfaceDestroyed(holder: SurfaceHolder) {
                                 // The core must stop drawing into it before it goes
-                                if (session != 0L) NativeCore.setSurface(session, null)
+                                session?.let { NativeCore.setSurface(it.handle, null) }
                                 surface = null
                             }
                         })
@@ -510,9 +560,11 @@ private fun PerformanceOverlay(fps: Float, mode: MonitoringMode, modifier: Modif
     val counter = "FPS %.1f".format(fps)
     val label = if (mode == MonitoringMode.ADVANCED) {
         val context = LocalContext.current.applicationContext
-        val temperatures by produceState(Temperatures(null, null), context) {
+        val visibility = LocalLifecycleOwner.current.lifecycle.currentStateFlow
+        val temperatures by produceState(Temperatures(null, null), context, visibility) {
             val sensors = withContext(Dispatchers.IO) { ThermalSensors() }
             while (isActive) {
+                visibility.awaitVisible()
                 value = withContext(Dispatchers.IO) { sensors.read(batteryTemperature(context)) }
                 delay(TEMPERATURE_INTERVAL_MS)
             }

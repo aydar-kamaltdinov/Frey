@@ -63,11 +63,7 @@ pub(super) enum Condition {
 }
 
 impl Condition {
-    pub(super) fn exec(
-        clause: Cf,
-        control: &ControlConstants,
-        flags: RuntimeFlags,
-    ) -> Self {
+    pub(super) fn exec(clause: Cf, control: &ControlConstants, flags: RuntimeFlags) -> Self {
         match clause.opcode() {
             CfOpcode::Exec | CfOpcode::ExecEnd => Self::Always,
             CfOpcode::CondPredExec | CfOpcode::CondPredExecEnd => {

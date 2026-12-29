@@ -12,7 +12,7 @@ use super::super::{Call, Failure, Outcome};
 pub(crate) const ERROR_SUCCESS: u64 = 0;
 pub(crate) const ERROR_DEVICE_NOT_CONNECTED: u64 = 0x48F;
 /// No keystroke queued (ERROR_EMPTY)
-const ERROR_EMPTY: u64 = 0x10D2;
+pub(crate) const ERROR_EMPTY: u64 = 0x10D2;
 /// XINPUT_CAPABILITIES (20 bytes, big-endian): Type=1, SubType=1, Flags=0,
 /// Buttons=0xF3FF, Triggers=0xFF/0xFF, Thumbs=[-64; 4] (0xFFC0), Vibration=0xFFFF/0xFFFF
 const CAPABILITIES_BYTES: [u8; 20] = [
@@ -27,66 +27,42 @@ pub(crate) fn write_capabilities(
     memory.write_bytes(out, &CAPABILITIES_BYTES)
 }
 
-fn pad(call: &Call, user: u32) -> Option<crate::kernel::input::Pad> {
+fn connected(call: &Call, user: u32) -> bool {
     call.kernel
         .input
-        .pads
+        .connected
         .get(user as usize)
-        .filter(|pad| pad.connected)
         .copied()
-}
-
-/// Writes XINPUT_GAMEPAD (12 bytes) at `out`.
-fn write_gamepad(
-    call: &mut Call,
-    out: u32,
-    buttons: u16,
-    triggers: [u8; 2],
-    thumbs: [i16; 4],
-) -> Result<(), Failure> {
-    call.memory.write_u16(out, buttons)?;
-    call.memory.write_u8(out + 2, triggers[0])?;
-    call.memory.write_u8(out + 3, triggers[1])?;
-    for (index, value) in thumbs.iter().enumerate() {
-        call.memory
-            .write_u16(out + 4 + 2 * index as u32, *value as u16)?;
-    }
-    Ok(())
+        .unwrap_or(false)
 }
 
 /// XamInputGetState(user, flags, XINPUT_STATE*)
 pub fn xam_input_get_state(call: &mut Call) -> Result<Outcome, Failure> {
     let user = call.argument_u32(0);
-    let out = call.argument_u32(2);
-    let Some(pad) = pad(call, user) else {
+    if !connected(call, user) {
         return Ok(Outcome::Return(ERROR_DEVICE_NOT_CONNECTED));
-    };
-    call.memory.write_u32(out, pad.packet)?;
-    write_gamepad(
-        call,
-        out + 4,
-        pad.buttons,
-        [pad.left_trigger, pad.right_trigger],
-        pad.thumbs,
-    )?;
+    }
+    let report = call.kernel.input.pads[user as usize].state();
+    call.memory.write_bytes(call.argument_u32(2), &report)?;
     Ok(Outcome::Return(ERROR_SUCCESS))
 }
 
-/// XamInputSetState(user, flags, XINPUT_VIBRATION*): rumble is not forwarded yet
+/// XamInputSetState(user, flags, XINPUT_VIBRATION*)
 pub fn xam_input_set_state(call: &mut Call) -> Result<Outcome, Failure> {
     let user = call.argument_u32(0);
-    Ok(Outcome::Return(if pad(call, user).is_some() {
-        ERROR_SUCCESS
-    } else {
-        ERROR_DEVICE_NOT_CONNECTED
-    }))
+    if !connected(call, user) {
+        return Ok(Outcome::Return(ERROR_DEVICE_NOT_CONNECTED));
+    }
+    let speeds = call.memory.read_u32(call.argument_u32(2))?;
+    call.kernel.input.pads[user as usize].request_motors(speeds);
+    Ok(Outcome::Return(ERROR_SUCCESS))
 }
 
 /// XamInputGetCapabilities(user, flags, XINPUT_CAPABILITIES*)
 pub fn xam_input_get_capabilities(call: &mut Call) -> Result<Outcome, Failure> {
     let user = call.argument_u32(0);
     let out = call.argument_u32(2);
-    if pad(call, user).is_none() {
+    if !connected(call, user) {
         return Ok(Outcome::Return(ERROR_DEVICE_NOT_CONNECTED));
     }
     write_capabilities(call.memory, out)?;
@@ -104,7 +80,7 @@ pub fn xam_voice_is_active_process(_call: &mut Call) -> Result<Outcome, Failure>
 }
 
 /// HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED): no headset, no Kinect
-const VOICE_NO_DEVICE: u64 = 0x8007_048F;
+pub(crate) const NO_DEVICE_HRESULT: u64 = 0x8007_048F;
 
 /// XamVoiceCreate(user, flags, HANDLE*) → HRESULT: no headset, so no voice object; Forza
 /// Horizon 2 goes on without voice on a failure (82C49D7C)
@@ -114,7 +90,7 @@ pub fn xam_voice_create(call: &mut Call) -> Result<Outcome, Failure> {
         call.memory.write_u32(out, 0)?;
     }
     call.kernel.note_once("XamVoiceCreate: no headset, failed");
-    Ok(Outcome::Return(VOICE_NO_DEVICE))
+    Ok(Outcome::Return(NO_DEVICE_HRESULT))
 }
 
 /// XamNuiCamera* / XamNuiIdentity* / XamUserNui*: no Kinect is attached, every call fails
@@ -123,18 +99,24 @@ pub fn xam_voice_create(call: &mut Call) -> Result<Outcome, Failure> {
 pub fn xam_nui_unavailable(call: &mut Call) -> Result<Outcome, Failure> {
     call.kernel
         .note_once("XamNui*: no Kinect, calls fail (device not connected)");
-    Ok(Outcome::Return(VOICE_NO_DEVICE))
+    Ok(Outcome::Return(NO_DEVICE_HRESULT))
 }
 
 /// Bytes of the Kinect status written: through the word at +0xC, the one Forza Horizon 2
 /// reads back (82BF2604); the rest of the structure's layout is unknown
-const NUI_STATUS_BYTES: u32 = 0x10;
+pub(crate) const NUI_STATUS_BYTES: u32 = 0x10;
+
+pub(crate) fn clear_nui_status(
+    memory: &mut crate::memory::GuestMemory,
+    status: u32,
+) -> Result<(), frey_cpu::memory::MemoryFault> {
+    memory.write_bytes(status, &[0; NUI_STATUS_BYTES as usize])
+}
 
 /// XamNuiGetDeviceStatus(status*): no Kinect is attached (a zeroed status)
 pub fn xam_nui_get_device_status(call: &mut Call) -> Result<Outcome, Failure> {
     let status = call.argument_u32(0);
-    call.memory
-        .write_bytes(status, &[0; NUI_STATUS_BYTES as usize])?;
+    clear_nui_status(call.memory, status)?;
     call.kernel
         .note_once("XamNuiGetDeviceStatus: no Kinect (zeroed status)");
     Ok(Outcome::Return(0))

@@ -13,6 +13,7 @@ use frey_formats::xex::Xex;
 
 use crate::hle::xboxkrnl::critical_section_routines::Routines as SectionRoutines;
 use crate::hle::{self, Call, Failure, Outcome};
+use crate::kernel::input_poll::InputPoll;
 use crate::kernel::objects::{self, ObjectType};
 use crate::kernel::scheduler::{GuestThread, ThreadStatus};
 use crate::kernel::thread_block::ThreadBlock;
@@ -24,6 +25,8 @@ use crate::system_data::SystemData;
 pub mod display_sync;
 pub(crate) mod fast_calls;
 mod import_trace;
+#[cfg(test)]
+mod input_tests;
 mod journal;
 pub mod parallel;
 pub(crate) mod poll;
@@ -38,7 +41,6 @@ pub const LONG_HOLDS_KEPT: usize = 40;
 
 /// Instructions a thread runs before the scheduler moves on
 const QUANTUM: u64 = 10_000;
-
 /// The single-threaded quantum: `QUANTUM`, or for debugging env `FREY_QUANTUM=<n>` (small
 /// quanta interleave threads almost anywhere, as hardware threads running at once do)
 fn quantum() -> u64 {
@@ -55,50 +57,18 @@ const DEBUG_PRINT_TRAP: u32 = 0x0FE0_0014;
 /// Debug prints noted, then dropped
 const DEBUG_PRINTS_NOTED: usize = 64;
 
-/// Instructions of the quantum a thread-priority hint (`or r31,r31,r31`) uses up
-use frey_cpu::state::YIELD_HINT_COST;
 /// Bytes kept free above the initial stack pointer (back chain and LR save area of the ABI)
 pub const STACK_RESERVE: u32 = 0x100;
 /// VSCR non-Java mode: Xenon vector code runs with denormals flushed
 pub const VSCR_NON_JAVA: u32 = 1 << 16;
-/// Turns between wait checks when nothing announced a change (a backstop)
-const WAKE_CHECK_TURNS: u64 = 64;
-/// A turn that ends in a yield after at most this many instructions did no work (a
-/// `Sleep(0)` / spin-hint loop)
-const IDLE_TURN_INSTRUCTIONS: u64 = 256;
-/// The longest host sleep for a thread spinning on Sleep(0) alone
-const IDLE_WAIT_LIMIT: Duration = Duration::from_millis(1);
-/// How long a spinning thread is passed over while others can run (FILETIME ticks: 200 µs)
-const SPIN_BACKOFF_TICKS: u64 = 200 * TICKS_PER_MICROSECOND;
-/// FILETIME ticks per microsecond
-const TICKS_PER_MICROSECOND: u64 = 10;
-
-/// Only a runnable turn can be a spin. A parked thread already has a wake condition.
-/// Check this before restoring a wait satisfied while the worker still had the registers.
-fn spinning_after_turn(
-    thread: &mut GuestThread,
-    memory: &GuestMemory,
-    steps: u64,
-    budget: u64,
-    idle_yield: bool,
-    hint_spin: bool,
-) -> bool {
-    if !matches!(thread.status, ThreadStatus::Ready) {
-        thread.quantum_end_count = 0;
-        return false;
-    }
-    // Record full turns even on a yield so the history still tracks progress.
-    let polling = steps >= budget && {
-        let pc = thread.state.pc;
-        let stores = crate::kernel::spin_loops::loop_stores(memory, pc);
-        thread.note_worker_end(pc, stores, hint_spin)
-    };
-    idle_yield || polling
-}
+use crate::kernel::time::{NANOS_PER_TICK, TICKS_PER_MICROSECOND};
+use crate::kernel::timers::TICKS_PER_MILLISECOND;
 
 /// Why `run` returned.
 #[derive(Debug)]
 pub enum Stop {
+    /// A renderer error invalidated pending GPU reads.
+    RendererFailed(String),
     /// The step budget ran out
     StepLimit,
     /// A thread stopped on something the system does not handle
@@ -145,13 +115,70 @@ pub struct Launch {
 pub struct ImportSlot {
     pub import: Import,
     pub function: Option<hle::Function>,
+    wake: wake::Wake,
     pub calls: u64,
+    input_poll: Option<InputPoll>,
+    paced_calls: u64,
+    paced_ticks: u64,
+}
+
+impl ImportSlot {
+    fn bind(import: Import) -> Self {
+        Self {
+            function: import
+                .name
+                .and_then(|name| hle::find(&import.library, name)),
+            wake: wake::Wake::for_import(&import),
+            input_poll: InputPoll::from_import(&import).filter(|_| InputPoll::enabled()),
+            paced_calls: 0,
+            paced_ticks: 0,
+            import,
+            calls: 0,
+        }
+    }
+}
+
+/// The actual reason for a scheduling boundary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TurnEnd {
+    #[default]
+    Budget,
+    Preempted,
+    DelayZero,
+    Yield,
+    LockRetry,
+    Handoff,
+    Blocked,
+    PendingLoad,
+    Device,
+    Stop,
+}
+
+impl TurnEnd {
+    // Only explicit voluntary yields and spin-lock retries use the existing
+    // interruptible backoff. A completed wait never inherits this penalty.
+    fn backoff(self) -> bool {
+        matches!(self, Self::DelayZero | Self::Yield | Self::LockRetry)
+    }
+    fn yielded(self) -> bool {
+        self.backoff() || matches!(self, Self::Handoff | Self::Blocked | Self::Device)
+    }
+
+    fn record(self, stats: &mut crate::kernel::sync_stats::SyncStats, observed: bool) {
+        stats.observed_turns += u64::from(observed);
+        match self {
+            Self::DelayZero => stats.zero_turns += 1,
+            Self::Yield => stats.yield_turns += 1,
+            Self::LockRetry => stats.retry_turns += 1,
+            _ => {}
+        }
+    }
 }
 
 /// What happened to the running thread after an import call.
 enum AfterCall {
     Continue,
-    EndQuantum,
+    EndQuantum(TurnEnd),
     Stop(Stop),
 }
 
@@ -175,19 +202,19 @@ pub struct System {
     /// Samples of (thread id, pc at the end of a quantum), counted: a cheap profile
     /// Whether `samples` started over (`FREY_HOT_FROM`)
     samples_reset: bool,
-    /// Spin hints by thread and pc (`FREY_HOT_FILE`): spinning retires few instructions, so
-    /// it hardly shows in `samples`
+    /// Spin hints by thread and PC (`FREY_HOT_FILE`). Workers use the PC at quantum end.
     pub yield_hints: frey_gpu::fast_hash::FastMap<(u32, u32), u64>,
     /// Kernel calls by import slot, thread and return address since `FREY_HOT_FROM`
     pub import_callers: frey_gpu::fast_hash::FastMap<(u32, u32, u32), u64>,
     pub samples: frey_gpu::fast_hash::FastMap<(u32, u32), u64>,
     /// Something may have satisfied a wait since the last check (a kernel call, an interrupt
     /// event): `Scheduler::wake` reads every waiting thread's objects, so it runs only then,
-    /// at a deadline, or every `WAKE_CHECK_TURNS` turns
+    /// at a deadline, or on a periodic check.
     wake_pending: bool,
-    turns: u64,
-    /// The last turn ended in a yield (`run_thread`)
-    yielded: bool,
+    turn_end: TurnEnd,
+    /// Guest FILETIME of the next check for unannounced changes to dispatcher
+    /// objects. Only a full pass covers every object and the sign-in exchange.
+    next_wait_check: u64,
     trace: import_trace::Trace,
     /// Per thread id: quanta run, instructions, host nanoseconds of its scheduler turns (the
     /// quantum plus the scheduler work around it) — where wall time goes
@@ -198,14 +225,14 @@ pub struct System {
     debug_prints: usize,
     /// Where host threads running guest code spent their time (`parallel`)
     pub worker_time: parallel::WorkerTime,
-    /// When workers last serviced graphics and checked waits (`parallel`)
+    /// Last parallel device service in guest FILETIME, including early IRQs.
     last_housekeeping: u64,
     /// Report: the longest time between two housekeeping checks (100 ns ticks) and when (s);
     /// no check means no deadline is noticed
     pub housekeeping_gap: (u64, f32),
     housekeeping_seen: u64,
     /// Pad 0 as the host last set it, read while workers run (`run_for`)
-    pub controls: Option<std::sync::Arc<std::sync::Mutex<crate::kernel::input::Controls>>>,
+    pub controls: Option<std::sync::Arc<crate::kernel::input::HostControls>>,
     /// Host worker threads and their state between runs
     workers: parallel::Workers,
     /// Kernel calls made under the workers' lock, by call site: (calls, nanoseconds held)
@@ -218,9 +245,6 @@ pub struct System {
     /// The live view's server, when started (`start_live`)
     pub live: Option<crate::live::Live>,
 }
-
-/// Presented frame times kept for reports
-const PRESENT_LOG_LIMIT: usize = 1 << 20;
 
 /// `FREY_WATCH_OBJECT=<hex pc>,<hex offset>,<hex length>[,<hex register>]`
 fn watch_object() -> Option<(u32, u32, u32, u32)> {
@@ -266,21 +290,23 @@ fn stack_bytes(size: u32) -> u32 {
 /// still be looked at by a thread that has not closed its handle yet
 const SPARE_BLOCKS_KEPT: usize = 16;
 
-/// The oldest unreferenced blocks with no open handles, once enough wait, and the
-/// index of that exited thread's record (for the new thread to take)
-fn take_spare_block(kernel: &mut Kernel) -> Option<(ThreadBlock, Option<usize>)> {
-    if kernel.spare_thread_blocks.len() <= SPARE_BLOCKS_KEPT {
+/// The object can signal exit while a worker still holds the thread's registers.
+/// Reuse the block and its scheduler slot together only after that worker returns.
+fn take_spare_thread(kernel: &mut Kernel) -> Option<usize> {
+    if kernel.spare_threads.len() <= SPARE_BLOCKS_KEPT {
         return None;
     }
-    let position = kernel.spare_thread_blocks.iter().position(|block| {
-        !kernel.thread_objects.referenced(block.kthread)
-            && !kernel.handles.has_object(block.kthread)
+    let position = kernel.spare_threads.iter().position(|&index| {
+        let thread = &kernel.scheduler.threads[index];
+        debug_assert!(matches!(thread.status, ThreadStatus::Exited(_)));
+        !thread.running()
+            && !kernel.thread_objects.referenced(thread.block.kthread)
+            && !kernel.handles.has_object(thread.block.kthread)
+            // Waits keep the original address even after handles move to a
+            // signaled header. A WaitAll may still be waiting for another object.
+            && !kernel.scheduler.has_waiters(thread.block.kthread)
     })?;
-    let spare = kernel.spare_thread_blocks.remove(position)?;
-    let record = kernel.scheduler.threads.iter().position(|thread| {
-        matches!(thread.status, ThreadStatus::Exited(_)) && thread.block.kthread == spare.kthread
-    });
-    Some((spare, record))
+    kernel.spare_threads.remove(position)
 }
 
 /// Creates a guest thread object (KTHREAD with its header, stack, PCR) ready to run `pc`.
@@ -302,10 +328,8 @@ pub fn create_thread(
     });
     let layout = kernel.tls.layout;
     let stack_limit = kernel.virtual_memory.allocate_stack(memory, stack_size)?;
-    let (spare, record) = match take_spare_block(kernel) {
-        Some((block, record)) => (Some(block), record),
-        None => (None, None),
-    };
+    let record = take_spare_thread(kernel);
+    let spare = record.map(|index| kernel.scheduler.threads[index].block);
     let block = ThreadBlock::create(
         memory,
         data,
@@ -353,18 +377,20 @@ pub fn create_thread(
         affinity: 0,
         disable_boost: false,
         waiting_since: None,
+        nt_single_wait: false,
         wait_stats: None,
         backoff_until: 0,
+        delay_probe: Default::default(),
         tick_wait: None,
+        observe_resume: false,
         poll_until: 0,
-        quantum_ends: [crate::kernel::scheduler::SpinEnd::default();
-            crate::kernel::scheduler::SPIN_WINDOW],
-        quantum_end_count: 0,
-        recent_ends: Default::default(),
-        quanta: 0,
+        input_polls: Default::default(),
+        recent_ends: std::env::var_os("FREY_STALL_DUMP").map(|_| Box::default()),
+        quanta: record.map_or(0, |index| kernel.scheduler.threads[index].quanta + 1),
+        deferred_peers: Default::default(),
         held_for: None,
         recent_end_count: 0,
-        running: false,
+        running_affinity: None,
         satisfied_wait: None,
     };
     // The exited thread whose blocks these were gives up its record too, so the thread list
@@ -389,6 +415,11 @@ fn hot_from() -> u64 {
     })
 }
 
+pub(crate) fn profile_hints() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("FREY_HOT_FILE").is_some())
+}
+
 impl System {
     /// Starts the live view on 127.0.0.1:`port` (`live`) with the first watches (`;`-separated)
     pub fn start_live(&mut self, port: u16, watches: &str) -> std::io::Result<()> {
@@ -407,11 +438,19 @@ impl System {
         }
     }
 
-    /// Loads `xex`; `disc` is the game's volume, mounted as the disc device.
+    /// Store open packages and retry pending profile files before the host
+    /// collects the final log and report.
+    pub fn flush_saves(&mut self) -> std::io::Result<()> {
+        let content = &mut self.kernel.files.content;
+        let result = content.flush_all();
+        self.kernel.log.extend(content.take_problems());
+        result.and(self.kernel.flush_profile_saves())
+    }
+
     /// The executable the title asked to start in its place, once it stopped for it
     /// (XamLoaderLaunchTitle): read through the title's file system (a path without a device
     /// is on `game:`), with its launch data. None when the title asked for nothing; the reason
-    /// when the executable cannot be read.
+    /// when the executable cannot be read or the outgoing saves cannot be stored.
     pub fn take_launch(&mut self) -> Option<Result<Launch, String>> {
         let path = self.kernel.launch_request.take()?;
         let guest = match path.contains(':') || path.starts_with('\\') {
@@ -426,12 +465,23 @@ impl System {
             .open(&resolved.path)
             .and_then(|file| Xex::read(file.as_ref()))
             .map_err(|error| format!("{path}: {error}"));
-        Some(xex.map(|xex| Launch {
-            xex,
-            path,
-            disc: self.kernel.files.disc(),
-            launch_data: self.kernel.launch_data.take(),
-            packages: self.kernel.files.content.keep(),
+        Some(xex.and_then(|xex| {
+            self.kernel
+                .flush_profile_saves()
+                .map_err(|error| format!("saving profile data before launching {path}: {error}"))?;
+            let packages = self
+                .kernel
+                .files
+                .content
+                .keep()
+                .map_err(|error| format!("saving packages before launching {path}: {error}"))?;
+            Ok(Launch {
+                xex,
+                path,
+                disc: self.kernel.files.disc(),
+                launch_data: self.kernel.launch_data.take(),
+                packages,
+            })
         }))
     }
 
@@ -533,15 +583,8 @@ impl System {
         let mut imports = Vec::new();
         let mut import_by_site = crate::address_map::AddressMap::default();
         for (&site, import) in &image.thunks {
-            let function = import
-                .name
-                .and_then(|name| hle::find(&import.library, name));
             import_by_site.insert(site, imports.len());
-            imports.push(ImportSlot {
-                import: import.clone(),
-                function,
-                calls: 0,
-            });
+            imports.push(ImportSlot::bind(import.clone()));
         }
         // Every import the title links that has no implementation, at once: a call to one
         // stops the run, and finding them one stop at a time cost a run each
@@ -599,8 +642,8 @@ impl System {
             yield_hints: Default::default(),
             import_callers: Default::default(),
             wake_pending: true,
-            turns: 0,
-            yielded: false,
+            turn_end: TurnEnd::Budget,
+            next_wait_check: 0,
             enhancements,
         })
     }
@@ -647,12 +690,19 @@ impl System {
         frames
     }
 
+    /// Install the terminal error path before a renderer can own guest pages.
+    pub fn attach_renderer(&mut self, mut renderer: Box<dyn frey_gpu::renderer::Renderer>) {
+        renderer.on_failure(self.renderer_failure_handler());
+        self.kernel.graphics.processor().renderer = Some(renderer);
+    }
+
     /// Moves the command processor (with its renderer, installed by now) to its own thread
     /// (`gpu_thread`).
     pub fn start_gpu_thread(&mut self) {
         if self.kernel.graphics.gpu_thread.is_some() {
             return;
         }
+        self.workers.register_gpu_host();
         let view = self.memory.gpu_view();
         let thread =
             crate::gpu_thread::GpuThread::start(self.kernel.graphics.processor.clone(), view);
@@ -669,19 +719,57 @@ impl System {
         if parallel::enabled() && self.kernel.graphics.gpu_thread.is_some() {
             return self.run_parallel(max_steps);
         }
+        self.run_serial(max_steps, None)
+    }
+
+    /// Guest writes to SignalState and host sign-in answers can bypass the
+    /// kernel's signal path. Allow one TickCount period between full checks,
+    /// regardless of the number of quanta, IRQs or targeted signals.
+    fn checked_waits(&mut self, now: u64) {
+        self.next_wait_check = now.saturating_add(TICKS_PER_MILLISECOND);
+    }
+
+    fn pick_serial(&mut self, now: u64) -> Result<Option<usize>, frey_cpu::memory::MemoryFault> {
+        let due = [
+            self.kernel.timers.earliest(),
+            self.kernel.scheduler.earliest_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|deadline| deadline <= now);
+        if !self.wake_pending && !due && now < self.next_wait_check {
+            if let Some(index) = self.kernel.scheduler.next_runnable(now) {
+                return Ok(Some(index));
+            }
+            // A guest store could have satisfied the last wait. Check once
+            // before parking indefinitely or reporting a deadlock.
+        }
+        self.kernel.timers.fire(&mut self.memory, now)?;
+        self.kernel.service_signin(&mut self.memory)?;
+        self.kernel.scheduler.wake(&mut self.memory, now)?;
+        self.wake_pending = false;
+        self.checked_waits(now);
+        Ok(self.kernel.scheduler.next_runnable(now))
+    }
+
+    fn run_serial(&mut self, max_steps: u64, limit: Option<Duration>) -> Stop {
+        let end = limit.and_then(|time| std::time::Instant::now().checked_add(time));
         let mut steps = 0u64;
         // The thread of the previous turn and when that turn began (host ns)
         let mut previous: Option<(u32, u64, u64)> = None;
-        // The thread and instruction count of the last turn (kept after `previous` is booked)
-        let mut last_turn: Option<(u32, u64)> = None;
+        let mut observer = poll::Observer::default();
         loop {
-            if steps >= max_steps {
+            if let Some(reason) = self.memory.gpu_failure() {
+                return Stop::RendererFailed(reason.into());
+            }
+            if steps >= max_steps
+                || end.is_some_and(|deadline| std::time::Instant::now() >= deadline)
+            {
                 return Stop::StepLimit;
             }
             self.kernel.clock.refresh();
             let graphics_began = self.kernel.clock.elapsed_nanos();
             if let Some((thread, began, instructions)) = previous.take() {
-                last_turn = Some((thread, instructions));
                 let entry = self.thread_time.entry(thread).or_default();
                 entry.0 += 1;
                 entry.1 += instructions;
@@ -691,7 +779,13 @@ impl System {
             // (With the GPU thread the processor runs there: nothing to time here)
             let pending = self.kernel.graphics.gpu_thread.is_none()
                 && self.kernel.graphics.processor().has_work(&mut self.memory);
-            if let Err(fault) = self.service_graphics(now) {
+            if let Some(controls) = &self.controls {
+                self.kernel.input.service(controls, now);
+            }
+            if let Err(fault) = self.memory.service_xma().and_then(|service| {
+                self.wake_pending |= service.wake;
+                self.service_graphics(now)
+            }) {
                 return Stop::Cpu {
                     exit: Exit::MemoryFault(fault),
                     pc: 0,
@@ -703,90 +797,66 @@ impl System {
                 self.kernel.clock.refresh();
                 self.graphics_nanos += self.kernel.clock.elapsed_nanos() - graphics_began;
             }
-            self.turns += 1;
-            let due = [
-                self.kernel.timers.earliest(),
-                self.kernel.scheduler.earliest_deadline(),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|deadline| deadline <= now);
-            let woken = if std::mem::take(&mut self.wake_pending)
-                || due
-                || self.turns % WAKE_CHECK_TURNS == 0
-            {
-                self.kernel
-                    .timers
-                    .fire(&mut self.memory, now)
-                    .and_then(|()| self.kernel.service_signin(&mut self.memory))
-                    .and_then(|()| self.kernel.scheduler.wake(&mut self.memory, now))
-            } else {
-                Ok(())
+            let now = self.kernel.clock.system_time();
+            let candidate = match self.pick_serial(now) {
+                Ok(candidate) => candidate,
+                Err(fault) => {
+                    return Stop::Cpu {
+                        exit: Exit::MemoryFault(fault),
+                        pc: 0,
+                        thread: 0,
+                    }
+                }
             };
-            if let Err(fault) = woken {
-                return Stop::Cpu {
-                    exit: Exit::MemoryFault(fault),
-                    pc: 0,
-                    thread: 0,
-                };
-            }
-            let Some(index) = self.kernel.scheduler.next_runnable(now) else {
+            let Some(index) = candidate else {
                 // Nothing to run: sleep until the next event (a deadline, a timer, the vertical
                 // blank) or until the GPU thread wakes this one (interrupts, finished packets)
+                let remaining = end
+                    .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()));
                 match self.next_event_time() {
                     Some(deadline) => {
-                        let wait = deadline.saturating_sub(now) / TICKS_PER_MICROSECOND;
-                        std::thread::park_timeout(Duration::from_micros(wait));
+                        let wait = Duration::from_micros(
+                            deadline.saturating_sub(now).div_ceil(TICKS_PER_MICROSECOND),
+                        );
+                        let wait = remaining.map_or(wait, |left| wait.min(left));
+                        if !wait.is_zero() {
+                            std::thread::park_timeout(wait);
+                        }
                         continue;
                     }
                     None if self.kernel.graphics.gpu_thread.is_some() => {
-                        std::thread::park();
+                        match remaining {
+                            Some(left) => std::thread::park_timeout(left),
+                            None => std::thread::park(),
+                        }
                         continue;
                     }
                     None => return Stop::Deadlock,
                 }
             };
-            // A thread spinning on Sleep(0) alone: as the console would, it gets nothing new
-            // until an event (deadline, timer, vblank, interrupt), so the host sleeps until the
-            // nearest one instead of turning the loop
-            if let Some((previous_thread, instructions)) = last_turn {
-                let thread_id = self.kernel.scheduler.threads[index].block.id;
-                // Only with the GPU on its own thread: otherwise this loop is what runs the GPU
-                if self.yielded
-                    && previous_thread == thread_id
-                    && instructions <= IDLE_TURN_INSTRUCTIONS
-                    && self.kernel.scheduler.runnable_count() == 1
-                    && self.kernel.graphics.gpu_thread.is_some()
-                {
-                    let nearest = self.next_event_time().unwrap_or(u64::MAX);
-                    // At most IDLE_WAIT_LIMIT: Sleep(0) alone does not prove the thread only
-                    // waits (it may count or work between yields); with no event at all the
-                    // wait had no end but the GPU thread's next wake-up
-                    let wait =
-                        Duration::from_micros(nearest.saturating_sub(now) / TICKS_PER_MICROSECOND)
-                            .min(IDLE_WAIT_LIMIT);
-                    // Until the nearest event, or the GPU thread's wake-up (finished packets,
-                    // interrupts): what such a thread polls for
-                    if !wait.is_zero() {
-                        std::thread::park_timeout(wait);
-                    }
-                }
-            }
             let budget = quantum().min(max_steps - steps);
             let began = self.kernel.clock.elapsed_nanos();
             let thread_id = self.kernel.scheduler.threads[index].block.id;
             self.kernel.scheduler.threads[index].dispatched();
-            let (ran, stop) = self.run_thread(index, budget);
+            let (ran, stop, _) = self.run_observed(index, budget, &mut observer);
             self.log_traced_pcs(thread_id);
             let thread = &mut self.kernel.scheduler.threads[index];
-            let idle_yield = self.yielded && ran <= IDLE_TURN_INSTRUCTIONS;
-            let spinning =
-                spinning_after_turn(thread, &self.memory, ran, budget, idle_yield, false);
-            thread.backoff_until = if spinning {
-                now + SPIN_BACKOFF_TICKS
+            thread.backoff_until = if !self.kernel.clock.paused()
+                && self.turn_end.backoff()
+                && thread.runnable()
+                && thread.poll_until == 0
+            {
+                self.kernel
+                    .clock
+                    .next_tick(self.kernel.clock.deadline_time())
             } else {
                 0
             };
+            if let Some(wait) = observer.pending.take() {
+                if stop.is_none() && ran < max_steps - steps {
+                    self.park_serial(&wait, end);
+                }
+            }
             previous = Some((thread_id, began, ran));
             steps += ran;
             if let Some(stop) = stop {
@@ -795,10 +865,48 @@ impl System {
         }
     }
 
+    // A yield alone says nothing about whether the thread is making progress.
+    // Only park for a closed path, never ahead of a ready peer or local GPU work.
+    fn park_serial(&mut self, wait: &poll::TickWait, end: Option<std::time::Instant>) {
+        if self.kernel.clock.paused()
+            || self.wake_pending
+            || self.kernel.scheduler.runnable_count() != 1
+            || (self.kernel.graphics.gpu_thread.is_none()
+                && self.kernel.graphics.processor().has_work(&mut self.memory))
+        {
+            return;
+        }
+        self.kernel.clock.refresh();
+        let now = self.kernel.clock.system_time();
+        let Some(left) = wait.remaining(self.kernel.clock.interrupt_time()) else {
+            return;
+        };
+        let ticks = self
+            .next_event_time()
+            .unwrap_or(u64::MAX)
+            .saturating_sub(now)
+            .min(left);
+        if ticks != 0 && wait.serial_ready(&self.memory) {
+            let delay = Duration::from_nanos(ticks * NANOS_PER_TICK);
+            std::thread::park_timeout(end.map_or(delay, |deadline| {
+                delay.min(deadline.saturating_duration_since(std::time::Instant::now()))
+            }));
+        }
+    }
+
     fn next_event_time(&self) -> Option<u64> {
         self.next_device_event()
             .into_iter()
+            .chain(
+                (self.kernel.profiles.prompt_open && !self.kernel.clock.paused())
+                    .then_some(self.next_wait_check),
+            )
             .chain(self.kernel.scheduler.earliest_deadline())
+            .chain(
+                self.kernel
+                    .scheduler
+                    .earliest_serial_ready(self.kernel.clock.system_time()),
+            )
             .min()
     }
 
@@ -808,6 +916,10 @@ impl System {
         [
             self.kernel.timers.earliest(),
             graphics.interrupt_callback.map(|_| graphics.next_vblank),
+            self.controls
+                .as_ref()
+                .filter(|_| !self.kernel.clock.paused())
+                .map(|_| self.kernel.input.next_service()),
         ]
         .into_iter()
         .flatten()
@@ -827,11 +939,17 @@ impl System {
         Ok(())
     }
 
-    /// Runs the GPU command processor and queues interrupts (CP packets, vertical blanks).
+    /// Serial dispatch checks waiters on the next pick.
     fn service_graphics(&mut self, now: u64) -> Result<(), frey_cpu::memory::MemoryFault> {
+        self.wake_pending |= self.poll_graphics(now)?.is_some();
+        Ok(())
+    }
+
+    /// Run the command processor, queue interrupts and return the event
+    /// signalled for a parked dispatcher, if any.
+    fn poll_graphics(&mut self, now: u64) -> Result<Option<u32>, frey_cpu::memory::MemoryFault> {
         self.refresh_time_stamp(now)?;
         let graphics = &mut self.kernel.graphics;
-        let frames_before = graphics.last_frames;
         let (raised, frames) = match &graphics.gpu_thread {
             Some(thread) => (thread.take_interrupts(), thread.frames()),
             None => {
@@ -846,23 +964,10 @@ impl System {
                 (processor.take_interrupts(), processor.frames)
             }
         };
-        graphics.last_frames = frames;
-        if graphics.last_frames != frames_before && graphics.present_times.len() < PRESENT_LOG_LIMIT
-        {
-            graphics
-                .present_times
-                .push(self.kernel.clock.elapsed_nanos());
-        }
         if let Some(live) = self.live.as_mut() {
-            let imports = &self.imports;
+            let imports = self.imports.iter().map(|slot| (&slot.import, slot.calls));
             let guest_seconds = self.kernel.clock.elapsed_nanos() as f64 / 1e9;
-            live.publish(frames, guest_seconds, || {
-                imports
-                    .iter()
-                    .filter(|slot| slot.calls > 0)
-                    .map(|slot| (slot.import.display_name(), slot.calls))
-                    .collect()
-            });
+            live.publish(frames, guest_seconds, imports);
         }
         // An INTERRUPT packet's payload is a mask of the processors to interrupt: the
         // handler runs once on each (Beyond Good & Evil HD's handler clears its processor's
@@ -883,7 +988,28 @@ impl System {
                 }
             }
         }
-        if graphics.interrupt_callback.is_some() && now >= graphics.next_vblank {
+        let due = graphics.interrupt_callback.is_some() && now >= graphics.next_vblank;
+        // Sampling display_sync consumes a fractional tick. Advance it once per
+        // blank, never for a scheduler sweep or MMIO read.
+        let mut scanout = self
+            .memory
+            .scanout
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let period = if graphics.vblank_ticks != 0 {
+            graphics.vblank_ticks
+        } else if due {
+            display_sync::vblank_period_ticks().unwrap_or(graphics::VBLANK_TICKS)
+        } else {
+            scanout.period()
+        };
+        scanout.sync(
+            &self.kernel.clock,
+            graphics.interrupt_callback.map(|_| graphics.next_vblank),
+            period,
+        );
+        drop(scanout);
+        if due {
             let processor = graphics.interrupt_processor;
             graphics
                 .pending
@@ -892,24 +1018,30 @@ impl System {
             // Advance on the vblank grid in the same phase, coalescing missed vblanks after a
             // late turn into one interrupt. `FREY_VBLANK_HZ` (`vblank_ticks != 0`) overrides
             // display sync; otherwise use the panel's measured refresh (`display_sync`), else 60 Hz.
-            let period = match graphics.vblank_ticks {
-                0 => display_sync::vblank_period_ticks().unwrap_or(graphics::VBLANK_TICKS),
-                ticks => ticks,
-            };
             let missed = (now - graphics.next_vblank) / period + 1;
             graphics.next_vblank += missed * period;
         }
-        if !graphics.pending.is_empty() && graphics.interrupt_event != 0 {
-            let _held = self
+        if graphics.interrupt_callback.is_some()
+            && !graphics.pending.is_empty()
+            && graphics.interrupt_event != 0
+        {
+            let held = self
                 .kernel
                 .scheduler
                 .contended
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            objects::set_signal_state(&mut self.memory, graphics.interrupt_event, 1)?;
-            self.wake_pending = true;
+            // The private stub checks pending before subscribing, under the
+            // same kernel lock. An active or migrating stub will drain the
+            // queue itself. Re-signalling it would force an unrelated sweep.
+            let event = graphics.interrupt_event;
+            if held.waiters.contains(&event) && objects::signal_state(&mut self.memory, event)? == 0
+            {
+                objects::set_signal_state(&mut self.memory, event, 1)?;
+                return Ok(Some(event));
+            }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Notes the ANSI_STRING (length, maximum, buffer) a debug print passes in r3
@@ -930,33 +1062,79 @@ impl System {
         self.kernel.log.push(format!("debug print: {text}"));
     }
 
-    /// Runs thread `index` for up to `budget` instructions.
-    fn run_thread(&mut self, index: usize, budget: u64) -> (u64, Option<Stop>) {
+    #[cfg(test)]
+    fn run_thread(&mut self, index: usize, budget: u64) -> (u64, Option<Stop>, bool) {
+        self.run_observed(index, budget, &mut poll::Observer::default())
+    }
+
+    fn fast_call_at(&self, site: u32) -> Option<fast_calls::FastCall> {
+        let slot = *self.import_by_site.get(&site)?;
+        self.imports[slot]
+            .import
+            .name
+            .and_then(fast_calls::FastCall::by_name)
+    }
+
+    fn run_observed(
+        &mut self,
+        index: usize,
+        budget: u64,
+        observer: &mut poll::Observer,
+    ) -> (u64, Option<Stop>, bool) {
+        let block = self.kernel.scheduler.threads[index].block;
+        observer.reset(
+            [block.stack_limit, block.stack_base],
+            self.kernel.variables.tick_count_address(),
+        );
         let mut state = std::mem::take(&mut self.kernel.scheduler.threads[index].state);
         state.time_base = self.kernel.clock.time_base_anchor();
         let thread_id = self.kernel.scheduler.threads[index].block.id;
+        crate::kernel::sync_stats::set_thread(thread_id);
         let before = state.retired_instructions;
         let mut stop = None;
         let mut steps = 0;
-        self.yielded = false;
+        self.turn_end = TurnEnd::Budget;
+        let mut yielded = false;
+        if self.kernel.scheduler.runnable_count() == 1 && !self.kernel.clock.paused() {
+            if self.kernel.scheduler.threads[index].observe_resume {
+                observer.begin_continuation(&state, &self.memory);
+            } else {
+                observer.begin_resume(&state, &self.memory, |site| self.fast_call_at(site));
+            }
+        }
         while steps < budget {
-            let (ran, exit) = self.cpu.run(&mut state, &mut self.memory, budget - steps);
+            let (ran, exit) = if observer.observing() {
+                let retired = state.retired_instructions;
+                let exit = observer.step(&mut state, &mut self.memory);
+                (state.retired_instructions - retired, exit)
+            } else {
+                self.cpu.run(&mut state, &mut self.memory, budget - steps)
+            };
             steps += ran;
+            if observer.pending.is_some() && exit != Some(Exit::Yield) {
+                break;
+            }
+            if exit.is_none() && ran != 0 && steps < budget {
+                continue;
+            }
             let Some(exit) = exit else {
                 break;
             };
             if !exit.after_instruction() {
                 steps += 1;
             }
-            // The priority hint costs part of the quantum rather than all of it: spin delays
-            // issue dozens in a row (Fable II: 4 x 8 per pause), and ending the quantum on each
-            // spent the host on scheduling (153 million 3-instruction turns a minute)
+            // The hint has retired. A real wait requires a stable observation.
             if exit == Exit::Yield {
-                steps += YIELD_HINT_COST;
-                *self.yield_hints.entry((thread_id, state.pc)).or_default() += 1;
-                if steps >= budget {
-                    self.yielded = true;
+                self.kernel.scheduler.sync_stats.spin_hints += 1;
+                if profile_hints() {
+                    *self.yield_hints.entry((thread_id, state.pc)).or_default() += 1;
+                }
+                if steps >= budget || observer.pending.is_some() {
+                    yielded = true;
                     break;
+                }
+                if self.kernel.scheduler.runnable_count() == 1 && !self.kernel.clock.paused() {
+                    observer.after_hint(&state, &self.memory);
                 }
                 continue;
             }
@@ -986,13 +1164,41 @@ impl System {
                 stop = self.exit_thread(index, code);
                 break;
             }
+            let arg = state.gpr[3] as u32;
             match self.call_import(index, &mut state, call_site) {
-                AfterCall::Continue => {}
-                AfterCall::EndQuantum => {
-                    self.yielded = matches!(
-                        self.kernel.scheduler.threads[index].status,
-                        ThreadStatus::Ready
-                    );
+                AfterCall::Continue => {
+                    let query = self
+                        .fast_call_at(call_site)
+                        .and_then(|call| call.query_exit(&self.memory, arg, state.gpr[3]));
+                    if let Some(fast_calls::FastExit::Query(word)) = query {
+                        observer.query(&state, &self.memory, word);
+                        if observer.pending.is_some() {
+                            break;
+                        }
+                    } else {
+                        observer.cancel();
+                    }
+                }
+                AfterCall::EndQuantum(
+                    reason @ (TurnEnd::DelayZero | TurnEnd::Yield | TurnEnd::Handoff),
+                ) => {
+                    self.turn_end = reason;
+                    yielded = true;
+                    let name = self
+                        .import_by_site
+                        .get(&call_site)
+                        .and_then(|&i| self.imports[i].import.name);
+                    match name {
+                        Some("NtYieldExecution") => observer.finish_call(&state, &self.memory, 0),
+                        Some("KeDelayExecutionThread") if state.gpr[4] as u32 == 0 => {
+                            observer.finish_call(&state, &self.memory, state.gpr[5] as u32)
+                        }
+                        _ => {}
+                    }
+                    break;
+                }
+                AfterCall::EndQuantum(reason) => {
+                    self.turn_end = reason;
                     break;
                 }
                 AfterCall::Stop(reason) => {
@@ -1001,6 +1207,12 @@ impl System {
                 }
             }
         }
+        self.kernel.scheduler.threads[index].observe_resume = observer.pending.is_some()
+            || (self.turn_end == TurnEnd::Budget && steps >= budget && stop.is_none());
+        self.turn_end.record(
+            &mut self.kernel.scheduler.sync_stats,
+            observer.pending.is_some(),
+        );
         self.retired_instructions += state.retired_instructions - before;
         // Weighted by the instructions of the quantum: where time goes, not where quanta end
         // FREY_HOT_FROM=<frame>: hot spots of what runs from that frame on (a level, not its load)
@@ -1029,15 +1241,32 @@ impl System {
             }
         }
         self.kernel.scheduler.threads[index].state = state;
-        (steps, stop)
+        (steps, stop, yielded)
     }
 
     /// Ends thread `index`: its object becomes signaled; the main thread ends the run.
     fn exit_thread(&mut self, index: usize, code: u32) -> Option<Stop> {
         self.wake_pending = true;
         let block = self.kernel.scheduler.threads[index].block;
+        {
+            let mut dispatcher = self
+                .kernel
+                .scheduler
+                .contended
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Err(fault) = dispatcher.abandon_thread(&mut self.memory, block.kthread) {
+                return Some(Stop::Cpu {
+                    exit: Exit::MemoryFault(fault),
+                    pc: 0,
+                    thread: index as u32,
+                });
+            }
+        }
         self.kernel.scheduler.threads[index].cancel_tick_wait();
         self.kernel.scheduler.ports.release(block.kthread);
+        self.kernel.user_apcs.remove(&block.kthread);
+        self.kernel.cancelled_tasks.remove(block.kthread);
         self.kernel.scheduler.threads[index].status = ThreadStatus::Exited(code);
         // Its stack goes back to the title's virtual memory: nothing runs on it any more (the
         // thread object stays for its handles)
@@ -1062,7 +1291,7 @@ impl System {
             });
         }
         if index != 0 {
-            kernel.spare_thread_blocks.push_back(block);
+            kernel.spare_threads.push_back(index);
         }
         (index == 0).then_some(Stop::Exited(code))
     }
@@ -1180,7 +1409,8 @@ impl System {
             ));
         }
         // The long waits with when they ended (seconds since start), for the long frames' times
-        let started = self.kernel.clock.system_time() - self.kernel.clock.elapsed_nanos() / 100;
+        let started =
+            self.kernel.clock.system_time() - self.kernel.clock.elapsed_nanos() / NANOS_PER_TICK;
         lines.push(
             "guest waits of 100 ms to 1 s, last ones (thread call caller: ms, status, ended at s):"
                 .into(),
@@ -1204,6 +1434,74 @@ impl System {
         }
     }
 
+    /// Cumulative counts at the same frame boundary as the CLI's heat
+    /// sample. Report totals so a zero-frame interval loses no work.
+    pub fn poll_sample(&self) -> Option<String> {
+        profile_hints().then(|| {
+            let stats = &self.kernel.scheduler.sync_stats;
+            let [verified, other] = stats.hint_lines();
+            let [idle, backoff, memory, fence, retry, stop] = stats.no_dispatch;
+            format!(
+                "poll totals: {} frames, {} spin hints, {} zero delays, {} lock retries\n\
+                 {verified}\n{other}\n\
+                 picks without dispatch: {idle} idle, {backoff} backoff, {memory} memory, \
+                 {fence} fence ({} continued), {retry} retry, {stop} stop",
+                self.kernel.graphics.frames(),
+                stats.spin_hints,
+                stats.zero_turns,
+                stats.retry_turns,
+                stats.fence_continuations
+            )
+        })
+    }
+
+    /// Cumulative counts at a CLI frame marker, after the workers have joined.
+    /// No instruction tracing or extra guest reads. A repeated observation
+    /// alone never proves that a guest turn was idle.
+    pub fn repeat_profile(&self) -> Option<Vec<(String, u64)>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !profile_hints() {
+            return None;
+        }
+        let mut rows = self.kernel.scheduler.sync_stats.counters();
+        let time = &self.worker_time;
+        rows.extend([
+            ("pick.dispatch".to_owned(), time.picks.load(Relaxed)),
+            ("pick.no_dispatch".to_owned(), time.idle_picks.load(Relaxed)),
+            (
+                "lock.attempt".to_owned(),
+                time.raised_spin_attempts.load(Relaxed),
+            ),
+            (
+                "lock.retry".to_owned(),
+                time.raised_spin_retries.load(Relaxed),
+            ),
+            (
+                "audio.submitted".to_owned(),
+                self.kernel.audio.frames_submitted,
+            ),
+        ]);
+        for (&tid, &(turns, instructions, _)) in self.thread_time.iter() {
+            rows.push((format!("guest.t{tid}.turns"), turns));
+            rows.push((format!("guest.t{tid}.instructions"), instructions));
+        }
+        for (index, slot) in self.imports.iter().enumerate() {
+            if slot.calls != 0 {
+                let name = slot.import.display_name();
+                rows.push((format!("call.{index}.{name}"), slot.calls));
+            }
+        }
+        Some(rows)
+    }
+
+    /// Available for serial runs and fast-only worker runs too.
+    pub fn sync_report(&self) -> Vec<String> {
+        self.kernel
+            .scheduler
+            .sync_stats
+            .report(self.kernel.graphics.frames())
+    }
+
     pub fn lock_report(&self) -> Vec<String> {
         use std::sync::atomic::Ordering::Relaxed;
         /// Calls listed
@@ -1221,6 +1519,22 @@ impl System {
             "quanta ended for a thread of a higher priority: {}",
             parallel::preemptions()
         ));
+        let attempts = time.raised_spin_attempts.load(Relaxed);
+        for entry in self.imports.iter().filter(|entry| entry.paced_calls != 0) {
+            lines.push(format!(
+                "input pacing {}: {} deferred attempts, {:.1} ms requested wait (sum over threads)",
+                entry.import.display_name(),
+                entry.paced_calls,
+                entry.paced_ticks as f64 / crate::kernel::timers::TICKS_PER_MILLISECOND as f64
+            ));
+        }
+        if attempts != 0 {
+            let retries = time.raised_spin_retries.load(Relaxed);
+            lines.push(format!(
+                "KeAcquireSpinLockAtRaisedIrql (workers, fast): {attempts} attempts, {retries} retries ({:.1}%)",
+                100.0 * retries as f64 / attempts as f64
+            ));
+        }
         let name_of = |site: u32| match self.import_by_site.get(&site) {
             Some(&slot) => self.imports[slot].import.display_name().to_string(),
             None if site == 0 => "pick (housekeeping: timers, waits, interrupts)".to_string(),
@@ -1295,8 +1609,15 @@ impl System {
 
     fn call_import(&mut self, index: usize, state: &mut ThreadState, call_site: u32) -> AfterCall {
         let thread_id = self.kernel.scheduler.threads[index].block.id;
-        if let Some(function) = self.kernel.internal_calls.get(&call_site).copied() {
-            self.wake_pending = true;
+        if let Some(stub) = self.kernel.internal_calls.resolve(call_site) {
+            use crate::kernel::InternalCall;
+            let function = match stub {
+                InternalCall::MayWake(function) => {
+                    self.wake_pending = true;
+                    function
+                }
+                InternalCall::Local(function) => function,
+            };
             return self.finish_call(index, state, call_site, None, function, false);
         }
         let Some(&slot) = self.import_by_site.get(&call_site) else {
@@ -1307,15 +1628,23 @@ impl System {
                 thread: thread_id,
             });
         };
-        let entry = &mut self.imports[slot];
-        // Pure queries cannot ready another thread. Preserve a wake requested earlier: an
-        // event signal followed by a query must still reach the next scheduler check.
-        // Calls that ready threads only through an object's signal: decided after the call
-        let signals_before =
-            wake::signals_only(&entry.import).then(crate::kernel::objects::signals);
-        if signals_before.is_none() {
-            self.wake_pending |= wake::may_signal_waiters(&entry.import);
+        if let Some(rule) = self.imports[slot].input_poll {
+            if let Some(now) = self.kernel.clock.live_system_time() {
+                if self.pace_input(index, state, call_site, slot, rule, now) {
+                    return AfterCall::EndQuantum(TurnEnd::Device);
+                }
+            }
         }
+        let entry = &mut self.imports[slot];
+        // Preserve a wake already requested by an earlier call.
+        let signals_before = match entry.wake {
+            wake::Wake::Never => None,
+            wake::Wake::OnSignal => Some(objects::signals()),
+            wake::Wake::Always => {
+                self.wake_pending = true;
+                None
+            }
+        };
         entry.calls += 1;
         let (calls, function) = (entry.calls, entry.function);
         let traced = self
@@ -1362,13 +1691,46 @@ impl System {
                 .swaps
                 .request(&mut scheduler.threads[index], state, active);
         }
-        if signals_before.is_some_and(|before| before != crate::kernel::objects::signals()) {
+        if signals_before.is_some_and(|before| before != objects::signals()) {
             self.wake_pending = true;
         }
         if !self.kernel.modules.new_thunks.is_empty() {
             self.bind_module_thunks();
         }
         after
+    }
+
+    /// Retry the SC with the original arguments. Only the admitted call may
+    /// touch the guest buffer, submit a motor command or count as an import.
+    fn pace_input(
+        &mut self,
+        index: usize,
+        state: &mut ThreadState,
+        site: u32,
+        slot: usize,
+        rule: InputPoll,
+        now: u64,
+    ) -> bool {
+        let thread = &mut self.kernel.scheduler.threads[index];
+        if let Some(deadline) = thread.input_polls.admit(rule, state.gpr[3] as u32, now) {
+            // A guest at dispatch level must keep running. An unreadable PCR
+            // cannot establish that it is safe to switch threads either.
+            let irql = (state.gpr[13] as u32)
+                .checked_add(crate::kernel::layout::pcr::CURRENT_IRQL)
+                .and_then(|addr| self.memory.read_u8(addr).ok());
+            if irql.is_some_and(|level| level < parallel::DISPATCH_LEVEL) {
+                thread.poll_until = deadline;
+                state.pc = site;
+                let entry = &mut self.imports[slot];
+                entry.paced_calls += 1;
+                entry.paced_ticks += deadline - now;
+                return true;
+            }
+        }
+        if let Some(controls) = &self.controls {
+            self.kernel.input.service(controls, now);
+        }
+        false
     }
 
     /// Return addresses of the code calling an import: LR, then the back chain from r1 (each
@@ -1412,15 +1774,8 @@ impl System {
         }
         thunks.extend(calls);
         for (site, import) in thunks {
-            let function = import
-                .name
-                .and_then(|name| hle::find(&import.library, name));
             self.import_by_site.insert(site, self.imports.len());
-            self.imports.push(ImportSlot {
-                import,
-                function,
-                calls: 0,
-            });
+            self.imports.push(ImportSlot::bind(import));
         }
     }
 
@@ -1452,6 +1807,13 @@ impl System {
             image: &self.image,
         };
         let outcome = function(&mut call);
+        let name = slot.and_then(|s| self.imports[s].import.name);
+        if name == Some("KeDelayExecutionThread") && outcome.is_ok() {
+            self.kernel
+                .scheduler
+                .sync_stats
+                .site(thread_id, state.lr as u32, 1);
+        }
         if traced {
             let result = match &outcome {
                 Ok(Outcome::Return(value)) | Ok(Outcome::Yield(value)) => format!("{value:#x}"),
@@ -1465,9 +1827,17 @@ impl System {
                 state.gpr[3] = value;
                 AfterCall::Continue
             }
+            Ok(Outcome::YieldZero) => {
+                state.gpr[3] = crate::hle::status::SUCCESS as u64;
+                AfterCall::EndQuantum(TurnEnd::DelayZero)
+            }
             Ok(Outcome::Yield(value)) => {
                 state.gpr[3] = value;
-                AfterCall::EndQuantum
+                AfterCall::EndQuantum(if name == Some("NtYieldExecution") {
+                    TurnEnd::Yield
+                } else {
+                    TurnEnd::Handoff
+                })
             }
             Ok(Outcome::TailCall { target, arguments }) => {
                 state.pc = target;
@@ -1478,9 +1848,23 @@ impl System {
             }
             Ok(Outcome::Retry) => {
                 state.pc = call_site;
-                AfterCall::EndQuantum
+                AfterCall::EndQuantum(TurnEnd::LockRetry)
+            }
+            Ok(Outcome::Migrate) => {
+                state.pc = call_site;
+                AfterCall::EndQuantum(TurnEnd::Handoff)
             }
             Ok(Outcome::Wait(wait)) => {
+                // Internal stubs can subscribe without first trying to acquire
+                // the event. An already set signal must be checked even if the
+                // serial scheduler has other runnable threads.
+                if slot.is_none()
+                    && !self.wake_pending
+                    && wait.kind != crate::kernel::scheduler::WaitKind::Delay
+                    && !wait.still_clear(&self.memory)
+                {
+                    self.wake_pending = true;
+                }
                 // The wrapper's caller too (wait wrappers are shared): its LR is saved at -8 of
                 // the frame above (back chain at 0(r1))
                 use frey_cpu::memory::Memory;
@@ -1489,28 +1873,32 @@ impl System {
                     .read_u32(state.gpr[1] as u32)
                     .and_then(|frame| self.memory.read_u32(frame.wrapping_sub(8)))
                     .unwrap_or(0);
-                let since = (self.kernel.clock.system_time(), state.lr as u32, caller);
-                if !wait.objects.is_empty() {
-                    self.kernel
-                        .scheduler
-                        .contended
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .extend(wait.objects.iter().copied());
-                }
+                let since = (self.kernel.clock.deadline_time(), state.lr as u32, caller);
                 let scheduler = &mut self.kernel.scheduler;
+                debug_assert!(
+                    wait.objects.is_empty() || {
+                        let set = scheduler
+                            .contended
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        wait.objects
+                            .iter()
+                            .all(|object| set.waiters.contains(object))
+                    }
+                );
+                scheduler.park(index, wait);
                 let thread = &mut scheduler.threads[index];
                 self.wake_pending |= scheduler.ports.release(thread.block.kthread);
-                thread.status = ThreadStatus::Waiting(wait);
+                thread.nt_single_wait = name == Some("NtWaitForSingleObjectEx");
                 thread.waiting_since = Some(since);
                 if let Some(stats) = &mut thread.wait_stats {
                     stats.begin();
                 }
-                AfterCall::EndQuantum
+                AfterCall::EndQuantum(TurnEnd::Blocked)
             }
             Ok(Outcome::ExitThread(code)) => match self.exit_thread(index, code) {
                 Some(stop) => AfterCall::Stop(stop),
-                None => AfterCall::EndQuantum,
+                None => AfterCall::EndQuantum(TurnEnd::Blocked),
             },
             Err(Failure::Memory(fault)) => AfterCall::Stop(Stop::ImportFailed {
                 import: describe(&self.imports),
@@ -1549,6 +1937,9 @@ impl Drop for System {
     fn drop(&mut self) {
         self.memory.gpu_kick = None;
         self.kernel.graphics.gpu_thread = None;
+        // As for Content::drop, give unflushed writes one last chance if
+        // the host skipped its final report or storage has recovered.
+        let _ = self.kernel.flush_profile_saves();
     }
 }
 
@@ -1573,8 +1964,8 @@ mod audit_deep {
             yield_hints: Default::default(),
             import_callers: Default::default(),
             wake_pending: false,
-            turns: 0,
-            yielded: false,
+            turn_end: TurnEnd::Budget,
+            next_wait_check: 0,
             trace: Default::default(),
             thread_time: Default::default(),
             graphics_nanos: 0,
@@ -1592,6 +1983,217 @@ mod audit_deep {
         }
     }
 
+    #[test]
+    fn final_flush_reports_each_failed_save_and_retries_only_dirty_packages() {
+        use crate::kernel::user_storage::Storage;
+        use frey_formats::storage::ReadAt;
+
+        const TITLE: u32 = 0x4D53_0842;
+        let root = std::env::temp_dir().join(format!("frey-final-save-{}", std::process::id()));
+        std::fs::write(&root, b"not a directory").unwrap();
+        let mut system = empty_system();
+        let storage = Storage::at(root.clone());
+        let content = &mut system.kernel.files.content;
+        content.storage = Some(storage.clone());
+        content.title = TITLE;
+        for name in ["first", "second"] {
+            let volume = content.create(0, 1, name, vec![]);
+            volume.create("slot", false).write_at(0, &[42]).unwrap();
+        }
+        assert!(content.mount("save", 0, 1, "first"));
+        assert!(system.flush_saves().is_err());
+        for name in ["first", "second"] {
+            assert!(system
+                .kernel
+                .log
+                .iter()
+                .any(|line| line.contains(name) && line.contains("not stored")));
+        }
+
+        std::fs::remove_file(&root).unwrap();
+        system.flush_saves().unwrap();
+        let packages = storage.packages(0, TITLE);
+        assert_eq!(packages.len(), 2);
+        for package in packages {
+            assert_eq!(package.files[0].1.read_vec(0, 1).unwrap(), [42]);
+        }
+        // Neither a second flush nor Drop should recreate unmodified packages.
+        std::fs::remove_dir_all(&root).unwrap();
+        system.flush_saves().unwrap();
+        drop(system);
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn dropping_a_session_retries_a_failed_profile_write() {
+        use crate::kernel::user_storage::{SettingValue, Storage};
+        let mut system = empty_system();
+        let root = std::env::temp_dir().join(format!("frey-drop-profile-{}", std::process::id()));
+        let storage = Storage::at(root.clone());
+        system.kernel.user_storage = Some(storage.clone());
+        std::fs::write(&root, b"offline").unwrap();
+        let value = SettingValue {
+            data_type: 0,
+            bytes: vec![42; 8],
+        };
+        assert!(system
+            .kernel
+            .store_profile_settings(1, 1, vec![(5, value.clone())])
+            .is_err());
+        std::fs::remove_file(&root).unwrap();
+        drop(system);
+        assert_eq!(storage.settings(1, 1).unwrap()[&5], value);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn final_flush_retries_unstored_profile_data_without_replacing_unreadable_files() {
+        use crate::kernel::achievements::Achievement;
+        use crate::kernel::user_storage::{SettingValue, Storage};
+
+        let (mut system, mut state) = import_test_system();
+        let profile = crate::kernel::profiles::Profile::local("Frey");
+        let owner = profile.xuid;
+        let root = std::env::temp_dir().join(format!("frey-final-profile-{}", std::process::id()));
+        let storage = Storage::at(root.clone());
+        let old = SettingValue {
+            data_type: 0,
+            bytes: vec![42; 8],
+        };
+        storage
+            .save_settings(owner, 1, &[(1, old.clone())].into())
+            .unwrap();
+        storage
+            .save_achievements(owner, 1, &[(7, 100), (8, 200)].into())
+            .unwrap();
+        system.image.title_id = 1;
+        system.kernel.profiles.set_user(0, Some(profile));
+        system.kernel.user_storage = Some(storage.clone());
+        system.kernel.achievements.defined = Some(std::sync::Arc::new(vec![
+            Achievement {
+                id: 8,
+                ..Default::default()
+            },
+            Achievement {
+                id: 9,
+                ..Default::default()
+            },
+        ]));
+
+        // The first load fails as well. On recovery we must merge with the files
+        // that were already there, preserving the original time of achievement 8.
+        let offline = root.with_extension("offline");
+        std::fs::rename(&root, &offline).unwrap();
+        std::fs::write(&root, b"not a directory").unwrap();
+        let setting = 0x4000_0000u32;
+        let block = setting + 64;
+        system.memory.map(setting, 0x1000).unwrap();
+        system.memory.write_u32(setting + 16, 2).unwrap();
+        system.memory.write_u64(setting + 32, 6).unwrap();
+        system.memory.write_u32(block, 2).unwrap();
+        system.memory.write_u32(block + 4, block + 8).unwrap();
+        system.memory.write_u32(block + 12, 8).unwrap();
+        system.memory.write_u32(block + 20, 9).unwrap();
+        for (name, args) in [
+            ("XamUserWriteProfileSettings", [1, 0, 1, setting, 0]),
+            ("XMsgStartIORequest", [0xFB, 0xB_0008, 0, block, 8]),
+        ] {
+            for (reg, arg) in state.gpr[3..].iter_mut().zip(args) {
+                *reg = arg.into();
+            }
+            let result = hle::find("xam.xex", name).unwrap()(&mut Call {
+                state: &mut state,
+                memory: &mut system.memory,
+                data: &mut system.data,
+                kernel: &mut system.kernel,
+                image: &system.image,
+            });
+            assert!(matches!(result, Ok(Outcome::Return(_))));
+        }
+        assert!(system.flush_saves().is_err());
+        std::fs::remove_file(&root).unwrap();
+        std::fs::rename(offline, &root).unwrap();
+        system.flush_saves().unwrap();
+        let settings = storage.settings(owner, 1).unwrap();
+        assert_eq!(settings[&1], old);
+        assert_eq!(settings[&2].bytes, 6u64.to_be_bytes());
+        let earned = storage.achievements(owner, 1).unwrap();
+        assert_eq!(earned[&7], 100);
+        assert_eq!(earned[&8], 200);
+        assert!(earned.contains_key(&9));
+        std::fs::remove_dir_all(&root).unwrap();
+        system.flush_saves().unwrap();
+        drop(system);
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn relaunch_preserves_dirty_packages_through_write_and_load_failures() {
+        use crate::kernel::user_storage::Storage;
+        use frey_formats::storage::ReadAt;
+        use frey_formats::xex::constants::{MAGIC, OPTIONAL_HEADERS};
+
+        const PATH: &str = r"save:\next.xex";
+        const TITLE: u32 = 0x4D53_0842;
+        let root = std::env::temp_dir().join(format!("frey-launch-save-{}", std::process::id()));
+        std::fs::write(&root, b"not a directory").unwrap();
+        let mut system = empty_system();
+        let storage = Storage::at(root.clone());
+        let content = &mut system.kernel.files.content;
+        content.storage = Some(storage.clone());
+        content.title = TITLE;
+        let package = content.create(0, 1, "installer", vec![]);
+        assert!(content.mount("save", 0, 1, "installer"));
+        // A readable XEX header with no image. The error comes after handoff.
+        let mut header = [0u8; OPTIONAL_HEADERS];
+        header[..MAGIC.len()].copy_from_slice(MAGIC);
+        package
+            .create("next.xex", false)
+            .write_at(0, &header)
+            .unwrap();
+        system.kernel.launch_data = Some(vec![42]);
+        system.kernel.launch_request = Some(PATH.into());
+        let error = system.take_launch().unwrap().err().expect("save must fail");
+        assert!(error.contains("saving packages"), "{error}");
+        assert_eq!(system.kernel.launch_data.as_deref(), Some(&[42][..]));
+        assert!(system
+            .kernel
+            .files
+            .content
+            .package(0, 1, "installer")
+            .is_some());
+
+        // An unsaved profile also blocks handoff, leaving the same package
+        // available to the outgoing title.
+        system.kernel.user_storage = Some(storage.clone());
+        let setting = crate::kernel::user_storage::SettingValue {
+            data_type: 0,
+            bytes: vec![42; 8],
+        };
+        assert!(system
+            .kernel
+            .store_profile_settings(1, TITLE, vec![(5, setting.clone())])
+            .is_err());
+        system.kernel.launch_request = Some(PATH.into());
+        let error = system.take_launch().unwrap().err().expect("save must fail");
+        assert!(error.contains("saving profile data"), "{error}");
+        assert_eq!(system.kernel.launch_data.as_deref(), Some(&[42][..]));
+
+        std::fs::remove_file(&root).unwrap();
+        system.kernel.launch_request = Some(PATH.into());
+        let launch = system.take_launch().unwrap().unwrap();
+        assert_eq!(launch.launch_data.as_deref(), Some(&[42][..]));
+        assert_eq!(storage.settings(1, TITLE).unwrap()[&5], setting);
+        drop(system); // The CLI releases the original system before the new load.
+        assert!(System::load_launch(launch, GuestMemory::new()).is_err());
+        let packages = storage.packages(0, TITLE);
+        assert_eq!(packages.len(), 1);
+        let (path, file) = &packages[0].files[0];
+        assert_eq!(path, "next.xex");
+        assert_eq!(file.read_vec(0, header.len()).unwrap(), header);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     pub(super) fn import_test_system() -> (System, ThreadState) {
         let mut system = empty_system();
         system.kernel.tls = crate::kernel::tls::Tls::new(Default::default());
@@ -1607,6 +2209,70 @@ mod audit_deep {
         .unwrap();
         let state = (*system.kernel.scheduler.threads[0].state).clone();
         (system, state)
+    }
+
+    #[test]
+    fn serial_checks_follow_elapsed_guest_time_and_pending_wakes() {
+        let (mut system, _) = import_test_system();
+        let start = system.kernel.clock.system_time();
+        assert_eq!(system.pick_serial(start).unwrap(), Some(0));
+        let next = start + TICKS_PER_MILLISECOND;
+        for _ in 0..TICKS_PER_MILLISECOND {
+            assert_eq!(system.pick_serial(next - 1).unwrap(), Some(0));
+        }
+        assert_eq!(system.next_wait_check, next);
+        assert_eq!(system.pick_serial(next).unwrap(), Some(0));
+        assert_eq!(system.next_wait_check, next + TICKS_PER_MILLISECOND);
+        system.wake_pending = true;
+        assert_eq!(system.pick_serial(next + 1).unwrap(), Some(0));
+        assert!(!system.wake_pending);
+        assert_eq!(system.next_wait_check, next + 1 + TICKS_PER_MILLISECOND);
+    }
+
+    #[test]
+    fn serial_checks_direct_signals_before_parking() {
+        let (mut system, _) = import_test_system();
+        let now = system.kernel.clock.system_time();
+        let event = system
+            .data
+            .allocate(&mut system.memory, objects::EVENT_SIZE)
+            .unwrap();
+        objects::initialize(&mut system.memory, event, ObjectType::NotificationEvent, 0).unwrap();
+        let scheduler = &mut system.kernel.scheduler;
+        scheduler.park(0, scheduler.wait_for_signal(event));
+        assert_eq!(system.pick_serial(now).unwrap(), None);
+        assert_eq!(system.next_event_time(), None);
+        system.kernel.profiles.prompt_open = true;
+        assert_eq!(system.next_event_time(), Some(now + TICKS_PER_MILLISECOND));
+        system.kernel.profiles.prompt_open = false;
+        objects::set_signal_state(&mut system.memory, event, 1).unwrap();
+        assert_eq!(system.pick_serial(now).unwrap(), Some(0));
+    }
+
+    #[test]
+    fn controller_deadlines_follow_the_live_host_and_guest_clock() {
+        use crate::kernel::{input::HostControls, timers::TICKS_PER_MILLISECOND};
+        let mut system = empty_system();
+        let now = system.kernel.clock.system_time();
+        let host = std::sync::Arc::new(HostControls::default());
+        assert!(system.next_device_event().is_none());
+        system.controls = Some(host.clone());
+        assert_eq!(system.next_device_event(), Some(0));
+        system.kernel.input.service(&host, now);
+        assert_eq!(
+            system.next_device_event(),
+            Some(now + 4 * TICKS_PER_MILLISECOND)
+        );
+        system
+            .kernel
+            .input
+            .service(&host, now + 5 * TICKS_PER_MILLISECOND);
+        assert_eq!(
+            system.next_device_event(),
+            Some(now + 8 * TICKS_PER_MILLISECOND)
+        );
+        system.kernel.clock.pause();
+        assert!(system.next_device_event().is_none());
     }
 
     /// Three threads of processor 0 (no affinity), all ready
@@ -1661,6 +2327,28 @@ mod audit_deep {
         ));
     }
 
+    #[test]
+    fn a_worker_slices_for_a_higher_priority_peer_only_on_its_processor() {
+        const WORKERS: usize = 6;
+        let mut system = three_threads();
+        let scheduler = &mut system.kernel.scheduler;
+        scheduler.threads[0].priority = 1;
+        scheduler.threads[1].priority = 2;
+        let pick = |scheduler: &crate::kernel::scheduler::Scheduler| {
+            scheduler.pick_for(0, 0, WORKERS, &mut 0)
+        };
+        assert_eq!(pick(scheduler), Some((1, false)));
+        scheduler.threads[1].backoff_until = 10;
+        assert_eq!(pick(scheduler), Some((0, true)));
+        scheduler.threads[1].suspend_count = 1;
+        assert_eq!(pick(scheduler), Some((0, true)));
+        scheduler.threads[1].affinity = 1 << 3;
+        assert_eq!(pick(scheduler), Some((0, false)));
+        scheduler.threads[1].affinity = 0;
+        scheduler.threads[1].status = crate::kernel::scheduler::ThreadStatus::Exited(0);
+        assert_eq!(pick(scheduler), Some((0, false)));
+    }
+
     /// A ready thread asks for its processor's worker only when the thread running there has
     /// a lower priority; that thread is the one run in slices
     #[test]
@@ -1668,28 +2356,28 @@ mod audit_deep {
         const WORKERS: usize = 6;
         let mut system = three_threads();
         let scheduler = &mut system.kernel.scheduler;
-        scheduler.threads[0].running = true;
+        scheduler.threads[0].start_on_worker();
         assert_eq!(
-            scheduler.worker_masks::<WORKERS>(0).1,
+            scheduler.worker_masks::<WORKERS>(0, |_, _, _| false).1,
             0,
             "equal priorities"
         );
         assert!(!scheduler.outranked(0, WORKERS));
         scheduler.threads[1].priority = 2;
-        assert_eq!(scheduler.worker_masks::<WORKERS>(0).1, 1);
+        assert_eq!(scheduler.worker_masks::<WORKERS>(0, |_, _, _| false).1, 1);
         assert!(scheduler.outranked(0, WORKERS));
         assert!(!scheduler.outranked(1, WORKERS));
         // On another processor it preempts no one there
         scheduler.threads[1].affinity = 1 << 3;
-        assert_eq!(scheduler.worker_masks::<WORKERS>(0).1, 0);
+        assert_eq!(scheduler.worker_masks::<WORKERS>(0, |_, _, _| false).1, 0);
         assert!(!scheduler.outranked(0, WORKERS));
         scheduler.threads[1].affinity = 0;
         // Not ready, or the running thread ranks as high: no one to preempt
         scheduler.threads[1].suspend_count = 1;
-        assert_eq!(scheduler.worker_masks::<WORKERS>(0).1, 0);
+        assert_eq!(scheduler.worker_masks::<WORKERS>(0, |_, _, _| false).1, 0);
         scheduler.threads[1].suspend_count = 0;
         scheduler.threads[0].priority = 2;
-        assert_eq!(scheduler.worker_masks::<WORKERS>(0).1, 0);
+        assert_eq!(scheduler.worker_masks::<WORKERS>(0, |_, _, _| false).1, 0);
     }
 
     /// A wait satisfied while the waiter's registers are still out on a worker holds even if
@@ -1728,31 +2416,40 @@ mod audit_deep {
             false,
         )
         .unwrap();
-        let thread = &mut system.kernel.scheduler.threads[index];
-        thread.status = ThreadStatus::Waiting(Wait {
+        let wait = Wait {
             objects: vec![QUIT, WORK],
             kind: WaitKind::Any,
             deadline: None,
-        });
-        thread.running = true;
+        };
+        let scheduler = &mut system.kernel.scheduler;
+        assert_eq!(
+            scheduler
+                .evaluate_marking(
+                    &mut system.memory,
+                    &wait,
+                    scheduler.threads[index].block.kthread,
+                    0
+                )
+                .unwrap(),
+            None
+        );
+        scheduler.park(index, wait);
+        scheduler.threads[index].start_on_worker();
         // KeSetEvent(quit), the scheduler's check, then the title's store of 0
         objects::set_signal_state(&mut system.memory, QUIT, 1).unwrap();
         system.kernel.scheduler.wake(&mut system.memory, 0).unwrap();
         objects::set_signal_state(&mut system.memory, QUIT, 0).unwrap();
         // The result is final even before the worker gives the registers back.
-        assert!(system.kernel.scheduler.contended.lock().unwrap().is_empty());
+        assert!(system
+            .kernel
+            .scheduler
+            .contended
+            .lock()
+            .unwrap()
+            .waiters
+            .is_empty());
         let thread = &mut system.kernel.scheduler.threads[index];
-        thread.running = false;
-        thread.quantum_end_count = 1;
-        assert!(!spinning_after_turn(
-            thread,
-            &system.memory,
-            1,
-            QUANTUM,
-            true,
-            false
-        ));
-        assert_eq!(thread.quantum_end_count, 0);
+        thread.running_affinity = None;
         thread.take_satisfied_wait();
         assert!(matches!(thread.status, ThreadStatus::Ready));
         assert_eq!(thread.state.gpr[3], u64::from(crate::hle::status::WAIT_0));
@@ -1836,6 +2533,179 @@ mod audit_deep {
         system.memory.read_u32(out).unwrap()
     }
 
+    fn queue_user_apc(system: &mut System, handle: u32) -> u32 {
+        let mut state = (*system.main_thread().state).clone();
+        let site = add_test_import(system, "NtQueueApcThread");
+        state.gpr[3] = handle.into();
+        state.gpr[4] = 0x2000;
+        assert!(matches!(
+            system.call_import(0, &mut state, site),
+            AfterCall::Continue
+        ));
+        state.gpr[3] as u32
+    }
+
+    fn mutant_call(system: &mut System, index: usize, name: &'static str, args: &[u32]) -> u32 {
+        let site = add_test_import(system, name);
+        let mut state = (*system.kernel.scheduler.threads[index].state).clone();
+        for (reg, arg) in state.gpr[3..].iter_mut().zip(args) {
+            *reg = u64::from(*arg);
+        }
+        assert!(matches!(
+            system.call_import(index, &mut state, site),
+            AfterCall::Continue
+        ));
+        state.gpr[3] as u32
+    }
+
+    fn create_owned_mutant(system: &mut System, owner: usize) -> u32 {
+        let out = system.data.allocate(&mut system.memory, 4).unwrap();
+        assert_eq!(
+            mutant_call(system, owner, "NtCreateMutant", &[out, 0, 1]),
+            0
+        );
+        system.memory.read_u32(out).unwrap()
+    }
+
+    #[test]
+    fn ke_release_mutant_can_abandon_all_recursion_levels() {
+        let mut system = three_threads();
+        let handle = create_owned_mutant(&mut system, 1);
+        let mutant = system.kernel.handles.object(handle).unwrap();
+        let wait = [mutant, 0, 0, 0, 0];
+        assert_eq!(
+            mutant_call(&mut system, 1, "KeWaitForSingleObject", &wait),
+            0
+        );
+        // KeReleaseMutant returns the previous count, NtReleaseMutant an NTSTATUS.
+        assert_eq!(
+            mutant_call(&mut system, 1, "KeReleaseMutant", &[mutant, 0, 1, 0]) as i32,
+            -1
+        );
+        assert_eq!(
+            mutant_call(&mut system, 2, "KeWaitForSingleObject", &wait),
+            hle::status::ABANDONED_WAIT_0
+        );
+        assert_eq!(
+            mutant_call(&mut system, 2, "NtReleaseMutant", &[handle, 0]),
+            hle::status::SUCCESS
+        );
+        let thread_handle = system.main_thread().handle;
+        assert_eq!(
+            mutant_call(&mut system, 2, "NtReleaseMutant", &[thread_handle, 0]),
+            hle::status::OBJECT_TYPE_MISMATCH
+        );
+    }
+
+    #[test]
+    fn an_exiting_owner_wakes_a_mutant_waiter_even_after_the_handle_closed() {
+        let mut system = three_threads();
+        let handle = create_owned_mutant(&mut system, 1);
+        let object = system.kernel.handles.object(handle).unwrap();
+        let wait = add_test_import(&mut system, "NtWaitForSingleObjectEx");
+        let mut state = (*system.main_thread().state).clone();
+        state.gpr[3..=6].copy_from_slice(&[handle.into(), 0, 0, 0]);
+        assert!(matches!(
+            system.call_import(0, &mut state, wait),
+            AfterCall::EndQuantum(_)
+        ));
+        object_call(&mut system, "NtClose", handle);
+        assert!(system.exit_thread(1, 0).is_none());
+        system.kernel.scheduler.wake(&mut system.memory, 0).unwrap();
+        let thread = system.main_thread();
+        assert_eq!(
+            thread.state.gpr[3],
+            u64::from(hle::status::ABANDONED_WAIT_0)
+        );
+        let owner = thread.block.kthread;
+        assert_eq!(
+            system
+                .memory
+                .read_u32(object + objects::MUTANT_OWNER)
+                .unwrap(),
+            owner
+        );
+        assert_eq!(
+            objects::signal_state(&mut system.memory, object).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_reused_thread_block_does_not_own_the_previous_threads_mutant() {
+        let mut system = three_threads();
+        let original = system.kernel.scheduler.threads[1].block.kthread;
+        let handle = create_owned_mutant(&mut system, 1);
+        assert!(system.exit_thread(1, 0).is_none());
+        for _ in 0..SPARE_BLOCKS_KEPT {
+            let index = spawn_test_thread(&mut system);
+            assert!(system.exit_thread(index, 0).is_none());
+        }
+        let index = spawn_test_thread(&mut system);
+        let thread = &system.kernel.scheduler.threads[index];
+        assert_eq!(thread.block.kthread, original);
+        assert_eq!(
+            mutant_call(&mut system, index, "NtReleaseMutant", &[handle, 0]),
+            hle::status::MUTANT_NOT_OWNED
+        );
+    }
+
+    #[test]
+    fn cancellation_does_not_follow_a_reused_thread_block() {
+        let mut system = three_threads();
+        let original = system.kernel.scheduler.threads[1].block.kthread;
+        system.kernel.cancelled_tasks.insert(original);
+        assert!(system.exit_thread(1, 0).is_none());
+        for _ in 0..SPARE_BLOCKS_KEPT {
+            let index = spawn_test_thread(&mut system);
+            assert!(system.exit_thread(index, 0).is_none());
+        }
+        let index = spawn_test_thread(&mut system);
+        let thread = system.kernel.scheduler.threads[index].block.kthread;
+        assert_eq!(thread, original);
+        assert!(!system.kernel.cancelled_tasks.contains(&thread));
+    }
+
+    #[test]
+    fn user_apcs_do_not_follow_a_reused_thread_block() {
+        let mut system = three_threads();
+        let thread = &system.kernel.scheduler.threads[1];
+        let (handle, original) = (thread.handle, thread.block.kthread);
+        assert_eq!(queue_user_apc(&mut system, handle), hle::status::SUCCESS);
+        assert_eq!(system.kernel.user_apcs[&original].len(), 1);
+        assert!(system.exit_thread(1, 0).is_none());
+
+        for _ in 0..SPARE_BLOCKS_KEPT {
+            let index = spawn_test_thread(&mut system);
+            assert!(system.exit_thread(index, 0).is_none());
+        }
+        let index = spawn_test_thread(&mut system);
+        let thread = &system.kernel.scheduler.threads[index];
+        assert_eq!(thread.block.kthread, original);
+        let mut state = (*thread.state).clone();
+        let delay = add_test_import(&mut system, "KeDelayExecutionThread");
+        state.gpr[4] = 1; // Alertable zero delay must yield instead of entering an APC.
+        assert!(matches!(
+            system.call_import(index, &mut state, delay),
+            AfterCall::EndQuantum(TurnEnd::DelayZero)
+        ));
+        assert!(!system.kernel.user_apcs.contains_key(&original));
+    }
+
+    #[test]
+    fn user_apcs_cannot_be_queued_to_a_referenced_exited_thread() {
+        let mut system = three_threads();
+        let handle = system.kernel.scheduler.threads[1].handle;
+        let object = object_call(&mut system, "ObReferenceObjectByHandle", handle);
+        assert!(system.exit_thread(1, 0).is_none());
+        assert_eq!(system.kernel.handles.object(handle), Some(object));
+        assert_eq!(
+            queue_user_apc(&mut system, handle),
+            hle::status::INVALID_HANDLE
+        );
+        assert!(!system.kernel.user_apcs.contains_key(&object));
+    }
+
     #[test]
     fn exited_thread_handles_keep_their_exit_status_across_allocations() {
         let mut system = three_threads();
@@ -1898,6 +2768,95 @@ mod audit_deep {
         assert!(!system.kernel.thread_objects.referenced(object));
     }
 
+    fn spawn_test_thread(s: &mut System) -> usize {
+        create_thread(
+            &mut s.memory,
+            &mut s.data,
+            &mut s.kernel,
+            4096,
+            0x1000,
+            &[],
+            false,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn wait_all_keeps_the_original_thread_signal_until_the_last_exit() {
+        let mut system = three_threads();
+        let list = system.data.allocate(&mut system.memory, 8).unwrap();
+        for index in [1, 2] {
+            let handle = system.kernel.scheduler.threads[index].handle;
+            system
+                .memory
+                .write_u32(list + 4 * (index as u32 - 1), handle)
+                .unwrap();
+        }
+        let mut state = (*system.main_thread().state).clone();
+        let site = add_test_import(&mut system, "NtWaitForMultipleObjectsEx");
+        // WaitAll on two thread handles, no timeout.
+        state.gpr[3..=8].copy_from_slice(&[2, u64::from(list), 0, 0, 0, 0]);
+        assert!(matches!(
+            system.call_import(0, &mut state, site),
+            AfterCall::EndQuantum(_)
+        ));
+        assert!(system.exit_thread(1, 0).is_none());
+        system.kernel.scheduler.wake(&mut system.memory, 0).unwrap();
+        assert!(matches!(
+            system.main_thread().status,
+            ThreadStatus::Waiting(_)
+        ));
+
+        // Run past the spare pool and leave a replacement thread alive.
+        for _ in 0..SPARE_BLOCKS_KEPT {
+            let next = spawn_test_thread(&mut system);
+            assert!(system.exit_thread(next, 0).is_none());
+        }
+        let replacement = spawn_test_thread(&mut system);
+        assert!(system.exit_thread(2, 0).is_none());
+        system.kernel.scheduler.wake(&mut system.memory, 0).unwrap();
+        assert!(matches!(system.main_thread().status, ThreadStatus::Ready));
+        assert_eq!(system.main_thread().state.gpr[3], 0);
+        assert_ne!(replacement, 1);
+        assert_eq!(spawn_test_thread(&mut system), 1);
+    }
+
+    #[test]
+    fn an_exited_thread_keeps_its_record_until_the_worker_returns() {
+        let mut system = three_threads();
+        let first = 1;
+        let original = system.kernel.scheduler.threads[first].block;
+        system.kernel.scheduler.threads[first].start_on_worker();
+        system.kernel.scheduler.threads[2].held_for = Some(crate::kernel::scheduler::WakeHold {
+            waker: first,
+            quanta: 0,
+            until: 100,
+        });
+        assert!(system.kernel.scheduler.held(2, 0));
+        assert!(system.exit_thread(first, 0).is_none());
+        for _ in 0..SPARE_BLOCKS_KEPT {
+            let next = spawn_test_thread(&mut system);
+            assert!(system.exit_thread(next, 0).is_none());
+        }
+        let next = spawn_test_thread(&mut system);
+        assert_ne!(next, first);
+        assert_ne!(
+            system.kernel.scheduler.threads[next].block.kthread,
+            original.kthread
+        );
+        assert!(system.exit_thread(next, 0).is_none());
+        let exited = &mut system.kernel.scheduler.threads[first];
+        exited.return_from_worker(&mut system.memory).unwrap();
+        exited.quanta += 1;
+        assert!(!system.kernel.scheduler.held(2, 0));
+        let reused = spawn_test_thread(&mut system);
+        assert_eq!(reused, first);
+        assert!(!system.kernel.scheduler.held(2, 0));
+        let block = system.kernel.scheduler.threads[reused].block;
+        assert_eq!(block.kthread, original.kthread);
+        assert_ne!(block.id, original.id);
+    }
+
     /// Thousands of short threads whose handles are never closed (Alone in the Dark): the handles
     /// move to signaled stand-ins and the blocks are reused, so the system data stays small
     #[test]
@@ -1956,20 +2915,159 @@ mod audit_deep {
         assert_eq!(system.memory.read_u32(slot).unwrap(), 0);
     }
 
+    #[test]
+    fn delay_uses_call_time_and_only_zero_enters_yield_backoff() {
+        let (mut system, mut state) = import_test_system();
+        let site = add_test_import(&mut system, "KeDelayExecutionThread");
+        let p = 0x2000;
+        system.memory.map(p, 8).unwrap();
+        state.gpr[4] = 0;
+        state.gpr[5] = 0;
+        assert!(matches!(
+            system.call_import(0, &mut state, site),
+            AfterCall::EndQuantum(TurnEnd::DelayZero)
+        ));
+        state.gpr[5] = p as u64;
+        system.memory.write_u64(p, 0).unwrap();
+        assert!(matches!(
+            system.call_import(0, &mut state, site),
+            AfterCall::EndQuantum(TurnEnd::DelayZero)
+        ));
+        system.memory.write_u64(p, 1).unwrap();
+        assert!(matches!(
+            system.call_import(0, &mut state, site),
+            AfterCall::EndQuantum(TurnEnd::Handoff)
+        ));
+        const DELAY: u64 = 100 * TICKS_PER_MICROSECOND;
+        system.memory.write_u64(p, DELAY.wrapping_neg()).unwrap();
+        let cached = system.kernel.clock.system_time();
+        // A deadline based on the cached time would already have expired.
+        system.kernel.clock.advance_filetime(DELAY + 1);
+        let before = system.kernel.clock.deadline_time();
+        assert_eq!(system.kernel.clock.system_time(), cached);
+        assert!(before > cached + DELAY);
+        assert!(matches!(
+            system.call_import(0, &mut state, site),
+            AfterCall::EndQuantum(TurnEnd::Blocked)
+        ));
+        let after = system.kernel.clock.deadline_time();
+        let s = &mut system.kernel.scheduler;
+        let deadline = s.earliest_deadline().unwrap();
+        assert!((before..=after).contains(&(deadline - DELAY)));
+        assert_eq!(s.sync_stats.delay, [1, 1, 0, 0, 1, 0, 0, 1, 0]);
+        s.wake(&mut system.memory, deadline - 1).unwrap();
+        assert!(!s.threads[0].runnable());
+        s.wake(&mut system.memory, deadline).unwrap();
+        assert!(s.threads[0].runnable());
+        assert_eq!(s.threads[0].state.gpr[3], 0);
+        assert!(!TurnEnd::Blocked.backoff());
+        assert!(!TurnEnd::Handoff.backoff());
+    }
+
+    #[test]
+    fn wait_statistics_separate_poll_signal_and_timeout_without_double_counting() {
+        let (mut system, mut state) = import_test_system();
+        let site = add_test_import(&mut system, "NtWaitForSingleObjectEx");
+        let clear = add_test_import(&mut system, "NtClearEvent");
+        let event = system
+            .data
+            .allocate(&mut system.memory, objects::EVENT_SIZE)
+            .unwrap();
+        let handle = system.kernel.handles.insert(event);
+        objects::initialize(
+            &mut system.memory,
+            event,
+            ObjectType::SynchronizationEvent,
+            1,
+        )
+        .unwrap();
+        system.memory.map(0x2000, 8).unwrap();
+        system.memory.write_u64(0x2000, 0).unwrap();
+        let mut wait = |system: &mut System, p: u64| {
+            state.gpr[3..7].copy_from_slice(&[handle as u64, 0, 0, p]);
+            system.call_import(0, &mut state, site)
+        };
+        assert!(matches!(wait(&mut system, 0x2000), AfterCall::Continue));
+        assert_eq!(objects::signal_state(&mut system.memory, event).unwrap(), 0);
+        assert!(matches!(wait(&mut system, 0x2000), AfterCall::Continue));
+        assert!(matches!(
+            wait(&mut system, 0),
+            AfterCall::EndQuantum(TurnEnd::Blocked)
+        ));
+        assert_eq!(system.kernel.scheduler.earliest_deadline(), None);
+        system.kernel.scheduler.threads[0].start_on_worker();
+        objects::set_signal_state(&mut system.memory, event, 1).unwrap();
+        for _ in 0..2 {
+            system.kernel.scheduler.wake(&mut system.memory, 0).unwrap();
+        }
+        let t = &mut system.kernel.scheduler.threads[0];
+        t.running_affinity = None;
+        t.take_satisfied_wait();
+        system.memory.write_u64(0x2000, (-20i64) as u64).unwrap();
+        assert!(matches!(
+            wait(&mut system, 0x2000),
+            AfterCall::EndQuantum(TurnEnd::Blocked)
+        ));
+        let s = &mut system.kernel.scheduler;
+        let end = s.earliest_deadline().unwrap();
+        s.wake(&mut system.memory, end).unwrap();
+        assert_eq!(
+            s.threads[0].state.gpr[3],
+            crate::hle::status::TIMEOUT as u64
+        );
+        assert_eq!(s.sync_stats.nt, [1, 1, 0, 2, 0, 0]);
+        assert_eq!((s.sync_stats.signalled, s.sync_stats.expired), (1, 1));
+        system.wake_pending = false;
+        state.gpr[3] = handle as u64;
+        assert!(matches!(
+            system.call_import(0, &mut state, clear),
+            AfterCall::Continue
+        ));
+        assert!(!system.wake_pending);
+    }
+
     pub(super) fn add_test_import(system: &mut System, name: &'static str) -> u32 {
         let slot = system.imports.len();
         let site = 0x1000 + 4 * slot as u32;
         system.import_by_site.insert(site, slot);
-        system.imports.push(ImportSlot {
-            import: Import {
-                library: "xboxkrnl.exe".into(),
-                ordinal: 0,
-                name: Some(name),
-            },
-            function: hle::find("xboxkrnl.exe", name),
-            calls: 0,
-        });
+        system.imports.push(ImportSlot::bind(Import {
+            library: "xboxkrnl.exe".into(),
+            ordinal: 0,
+            name: Some(name),
+        }));
         site
+    }
+
+    #[test]
+    fn late_module_bindings_use_the_same_wake_rules_as_the_title() {
+        let (mut system, mut state) = import_test_system();
+        for (i, (library, name)) in [
+            ("xboxkrnl.exe", "KeEnableFpuExceptions"),
+            ("xboxkrnl.exe", "VdRetrainEDRAM"),
+            ("xboxkrnl.exe", "VdGetSystemCommandBuffer"),
+            ("xam.xex", "NetDll_XNetGetEthernetLinkStatus"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let site = 0x1000 + 4 * i as u32;
+            system.kernel.modules.new_thunks.push((
+                site,
+                Import {
+                    library: library.into(),
+                    name: Some(name),
+                    ordinal: 0,
+                },
+            ));
+            system.bind_module_thunks();
+            state.gpr[3..=4].fill(0);
+            assert!(matches!(
+                system.call_import(0, &mut state, site),
+                AfterCall::Continue
+            ));
+            assert_eq!(state.gpr[3], 0, "{name}");
+            assert!(!system.wake_pending, "{name}");
+        }
     }
 
     #[test]
@@ -2094,8 +3192,6 @@ mod audit_deep {
 
     #[test]
     fn a_pulse_readies_the_waiters_and_leaves_the_event_reset() {
-        use crate::kernel::scheduler::{Wait, WaitKind};
-
         let (mut system, mut state) = import_test_system();
         let waiter = create_thread(
             &mut system.memory,
@@ -2114,11 +3210,8 @@ mod audit_deep {
         let previous = system.data.allocate(&mut system.memory, 4).unwrap();
         let handle = system.kernel.handles.insert(event);
         objects::initialize(&mut system.memory, event, ObjectType::NotificationEvent, 0).unwrap();
-        system.kernel.scheduler.threads[waiter].status = ThreadStatus::Waiting(Wait {
-            objects: vec![event],
-            kind: WaitKind::Any,
-            deadline: None,
-        });
+        let scheduler = &mut system.kernel.scheduler;
+        scheduler.park(waiter, scheduler.wait_for_signal(event));
         let pulse = add_test_import(&mut system, "NtPulseEvent");
         state.gpr[3] = handle as u64;
         state.gpr[4] = previous as u64;
@@ -2144,8 +3237,6 @@ mod audit_deep {
 
     #[test]
     fn a_query_preserves_the_wake_requested_by_an_event_signal() {
-        use crate::kernel::scheduler::{Wait, WaitKind};
-
         let (mut system, mut state) = import_test_system();
         let waiter = create_thread(
             &mut system.memory,
@@ -2166,11 +3257,8 @@ mod audit_deep {
         for name in ["KeSetEvent", "NtSetEvent"] {
             objects::initialize(&mut system.memory, event, ObjectType::NotificationEvent, 0)
                 .unwrap();
-            system.kernel.scheduler.threads[waiter].status = ThreadStatus::Waiting(Wait {
-                objects: vec![event],
-                kind: WaitKind::Any,
-                deadline: None,
-            });
+            let scheduler = &mut system.kernel.scheduler;
+            scheduler.park(waiter, scheduler.wait_for_signal(event));
             system.wake_pending = false;
             let signal = add_test_import(&mut system, name);
             state.gpr[3] = if name == "KeSetEvent" {
@@ -2300,7 +3388,7 @@ mod audit_deep {
                     system.critical_section_waits().join("\n")
                 );
                 let index = ready[(random >> 32) as usize % ready.len()];
-                let (_, stop) = system.run_thread(index, 1 + random % 60);
+                let (_, stop, _) = system.run_thread(index, 1 + random % 60);
                 assert!(stop.is_none(), "seed {seed}: {stop:?}");
             }
             for index in 0..THREADS as usize {
@@ -2341,6 +3429,106 @@ mod audit_deep {
             .log
             .iter()
             .any(|line| line.starts_with("  ->")));
+    }
+
+    #[test]
+    fn audio_frame_waits_and_live_clients_skip_sweeps_but_client_exit_wakes_waiters() {
+        use frey_cpu::memory::Memory;
+        let (mut system, mut state) = import_test_system();
+        let register = add_test_import(&mut system, "XAudioRegisterRenderDriverClient");
+        let unregister = add_test_import(&mut system, "XAudioUnregisterRenderDriverClient");
+        let callback = system.data.allocate(&mut system.memory, 8).unwrap();
+        let driver = system.data.allocate(&mut system.memory, 4).unwrap();
+        state.gpr[3] = callback.into();
+        state.gpr[4] = driver.into();
+        assert!(matches!(
+            system.call_import(0, &mut state, register),
+            AfterCall::Continue
+        ));
+        let stub = system.kernel.audio.render_stub;
+        let check = stub + 4; // second sc of the audio render stub
+        let mut client = (*system.kernel.scheduler.threads[1].state).clone();
+        system.wake_pending = false;
+        assert!(matches!(
+            system.call_import(1, &mut client, stub),
+            AfterCall::EndQuantum(TurnEnd::Blocked)
+        ));
+        assert!(!system.wake_pending);
+        let due = system.kernel.scheduler.earliest_deadline().unwrap();
+        system.pick_serial(due).unwrap();
+        assert!(system.kernel.scheduler.threads[1].runnable());
+        for pending in [false, true] {
+            system.wake_pending = pending;
+            assert!(matches!(
+                system.call_import(1, &mut client, check),
+                AfterCall::Continue
+            ));
+            assert_eq!(system.wake_pending, pending);
+        }
+        state.gpr[3] = system.memory.read_u32(driver).unwrap().into();
+        assert!(matches!(
+            system.call_import(0, &mut state, unregister),
+            AfterCall::Continue
+        ));
+        let scheduler = &mut system.kernel.scheduler;
+        let object = scheduler.threads[1].block.kthread;
+        scheduler.park(0, scheduler.wait_for_signal(object));
+        system.wake_pending = false;
+        assert!(matches!(
+            system.call_import(1, &mut client, check),
+            AfterCall::EndQuantum(TurnEnd::Blocked)
+        ));
+        assert!(system.wake_pending);
+        assert_eq!(system.pick_serial(due).unwrap(), Some(0));
+    }
+
+    #[test]
+    fn parking_in_a_local_stub_still_releases_an_io_completion_slot() {
+        use crate::kernel::io_completion::{Outputs, Packet};
+        use crate::kernel::scheduler::Wait;
+
+        let (mut system, mut state) = import_test_system();
+        let port = system
+            .data
+            .allocate(&mut system.memory, objects::EVENT_SIZE)
+            .unwrap();
+        let io_status = system.data.allocate(&mut system.memory, 8).unwrap();
+        let owner = system.kernel.scheduler.threads[0].block.kthread;
+        let ports = &mut system.kernel.scheduler.ports;
+        ports.create(port, 1);
+        ports
+            .post(
+                &mut system.memory,
+                port,
+                Packet {
+                    key: 0,
+                    context: 0,
+                    status: 0,
+                    information: 0,
+                },
+            )
+            .unwrap();
+        let out = Outputs {
+            key: 0,
+            context: 0,
+            io_status,
+        };
+        assert_eq!(
+            ports.remove(&mut system.memory, port, owner, out).unwrap(),
+            Some(0)
+        );
+        let site = 0x3000;
+        system
+            .kernel
+            .internal_calls
+            .insert_local(site, |_| Ok(hle::Outcome::Wait(Wait::delay(1))));
+        system.wake_pending = false;
+        assert!(matches!(
+            system.call_import(0, &mut state, site),
+            AfterCall::EndQuantum(TurnEnd::Blocked)
+        ));
+        assert!(system.wake_pending);
+        assert!(!system.kernel.scheduler.ports.release(owner));
     }
 
     #[test]
@@ -2422,7 +3610,7 @@ mod audit_deep {
         )
         .unwrap();
         system.kernel.scheduler.threads[index].state.lr = (code_base + 16) as u64;
-        let (_ran, _stop) = system.run_thread(index, 200_000);
+        let (_ran, _stop, _) = system.run_thread(index, 200_000);
         let state = &system.kernel.scheduler.threads[index].state;
         assert!(
             state.gpr[4] > state.gpr[3],
@@ -2430,5 +3618,99 @@ mod audit_deep {
             state.gpr[3],
             state.gpr[4],
         );
+    }
+
+    #[test]
+    fn retry_is_not_a_voluntary_yield() {
+        use frey_cpu::memory::Memory;
+        let (mut system, _) = import_test_system();
+        let site = add_test_import(&mut system, "KfAcquireSpinLock");
+        system.memory.map(site, 4096).unwrap();
+        system.memory.write_u32(site, crate::loader::SC).unwrap();
+        system.memory.write_u32(0xa000_3000, 0x9900_1000).unwrap();
+        system.kernel.scheduler.threads[0].state.gpr[3] = 0xa000_3000;
+        let (_, stop, yielded) = system.run_thread(0, 100);
+        assert!(stop.is_none());
+        assert_eq!(system.kernel.scheduler.threads[0].state.pc, site);
+        assert!(!yielded);
+    }
+
+    #[test]
+    fn serial_yield_wait_requires_an_unchanged_path() {
+        use frey_cpu::memory::Memory;
+        for work in [true, false] {
+            let (mut system, _) = import_test_system();
+            let site = add_test_import(&mut system, "NtYieldExecution");
+            system.memory.map(site, 4096).unwrap();
+            system.memory.write_u32(site, crate::loader::SC).unwrap();
+            if work {
+                system.memory.write_u32(site + 4, 0x38e7_0001).unwrap(); // addi r7,r7,1
+                system.memory.write_u32(site + 8, 0x4bff_fff8).unwrap();
+            } else {
+                system.memory.write_u32(site + 4, 0x4bff_fffc).unwrap();
+            }
+            let mut observer = poll::Observer::default();
+            for turn in 0..3 {
+                let (_, stop, yielded) = system.run_observed(0, 100, &mut observer);
+                assert!(stop.is_none() && yielded);
+                assert_eq!(observer.pending.is_some(), !work && turn > 0);
+            }
+        }
+    }
+
+    /// The scheduler distinguishes a yielding call from a retry, a block and ordinary work.
+    #[test]
+    fn yield_signal_marks_voluntary_yields_not_work_or_blocks() {
+        use crate::kernel::scheduler::ThreadStatus;
+        use frey_cpu::memory::Memory;
+
+        // A yielding call leaves the thread ready: a voluntary yield.
+        let (mut system, _) = import_test_system();
+        let site = add_test_import(&mut system, "NtYieldExecution");
+        system.memory.map(site, 4096).unwrap();
+        system.memory.write_u32(site, crate::loader::SC).unwrap();
+        system.kernel.scheduler.threads[0].state.pc = site;
+        let (_, stop, yielded) = system.run_thread(0, 10_000);
+        assert!(stop.is_none());
+        assert!(yielded, "NtYieldExecution while ready is a voluntary yield");
+        assert!(matches!(
+            system.kernel.scheduler.threads[0].status,
+            ThreadStatus::Ready
+        ));
+
+        // A full turn of real work exhausts the budget without yielding.
+        let (mut system, _) = import_test_system();
+        let code = 0x2000;
+        system.memory.map(code, 4096).unwrap();
+        system.memory.write_u32(code, 0x3863_0001).unwrap(); // addi r3,r3,1
+        system.memory.write_u32(code + 4, 0x4bff_fffc).unwrap(); // b -4
+        system.kernel.scheduler.threads[0].state.pc = code;
+        let (_, stop, yielded) = system.run_thread(0, 100);
+        assert!(stop.is_none());
+        assert!(!yielded, "a turn of work is not a yield");
+
+        // A blocking wait ends the quantum but parks the thread: not a voluntary yield.
+        let (mut system, _) = import_test_system();
+        let site = add_test_import(&mut system, "KeDelayExecutionThread");
+        system.memory.map(site, 4096).unwrap();
+        system.memory.write_u32(site, crate::loader::SC).unwrap();
+        let interval = 0x3000;
+        system.memory.map(interval, 4096).unwrap();
+        system
+            .memory
+            .write_u64(interval, (-10_000_000i64) as u64)
+            .unwrap(); // -1 s relative
+        let state = &mut system.kernel.scheduler.threads[0].state;
+        state.pc = site;
+        state.gpr[3] = 0; // mode
+        state.gpr[4] = 0; // alertable
+        state.gpr[5] = interval.into();
+        let (_, stop, yielded) = system.run_thread(0, 10_000);
+        assert!(stop.is_none());
+        assert!(!yielded, "a blocking wait is not a voluntary yield");
+        assert!(matches!(
+            system.kernel.scheduler.threads[0].status,
+            ThreadStatus::Waiting(_)
+        ));
     }
 }

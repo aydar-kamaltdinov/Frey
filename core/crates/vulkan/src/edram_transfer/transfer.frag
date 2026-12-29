@@ -100,7 +100,7 @@ void main() {
     colour = decode_colour(push.to_format, uvec2(low, high));
 #endif
 #if defined(OUT_DEPTH) || defined(OUT_DEPTH_STENCIL)
-    gl_FragDepth = decode_depth(push.to_format != 0u, low);
+    gl_FragDepth = attachment_depth(push.to_format != 0u, low);
 #endif
 #if defined(OUT_STENCIL) || defined(OUT_DEPTH_STENCIL)
     gl_FragStencilRefARB = int(low & 0xFFu);

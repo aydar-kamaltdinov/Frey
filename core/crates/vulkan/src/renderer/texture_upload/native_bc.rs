@@ -28,11 +28,10 @@ fn native_mip_chain(width: u32, height: u32, element: u32, tiled: bool, levels: 
     let mut mip_bytes = 0u32;
     let mut full_mip_bytes = 0u32;
     let mut sparse_mip_levels = Vec::new();
-    for level in 1..levels {
-        let (lw, lh) = ((width >> level).max(1), (height >> level).max(1));
+    for (lw, lh) in bc::sizes(width, height, levels) {
         let (lbx, lby) = (lw.div_ceil(4), lh.div_ceil(4));
-        let lpitch = crate::mip_check::place_blocks(lw);
-        let lbytes = crate::mip_check::level_bytes(lw, lh, element);
+        let lpitch = bc::place_blocks(lw);
+        let lbytes = bc::level_bytes(lw, lh, element);
         let dense = sparse_mip_levels.is_empty()
             && crate::sparse_texture::level_is_dense(lbx, lby, lpitch, (0, 0), tiled);
         mips.push((lw, lh, mip_bytes));
@@ -72,32 +71,25 @@ fn native_mip_chain(width: u32, height: u32, element: u32, tiled: bool, levels: 
     }
 }
 
-/// The base level's packed-tail corner and how many of its bytes are real blocks.
+/// How much of the base level the decoder actually reads.
 ///
 /// A level that fills its place is read whole. A level that does not, including a base
 /// sitting in a packed-tail corner, is sparse: only its used blocks are watched.
 struct BaseRead {
-    /// Packed-tail corner in blocks. `(0, 0)` when the base starts at the tile's origin.
-    tail: (u32, u32),
     /// Present when the base does not fill its aligned place.
     sparse: Option<SparseLevel>,
     /// Bytes to watch and copy: the used blocks when sparse, otherwise the whole level.
     read_bytes: u32,
 }
 
-fn native_base_read(
-    words: &[u32; 6],
-    size: (u32, u32),
+fn block_base_read(
+    tail: (u32, u32),
     blocks: (u32, u32),
     pitch_blocks: u32,
     element: u32,
     tiled: bool,
     bytes: u32,
 ) -> BaseRead {
-    let tail = match packed_base_offset(words, size.0, size.1) {
-        Some((x, y)) => (x / 4, y / 4),
-        None => (0, 0),
-    };
     let dense =
         crate::sparse_texture::level_is_dense(blocks.0, blocks.1, pitch_blocks, tail, tiled);
     let sparse = (!dense).then_some(SparseLevel {
@@ -115,10 +107,46 @@ fn native_base_read(
             .next_multiple_of(4)
             .min(bytes)
     });
-    BaseRead {
-        tail,
-        sparse,
-        read_bytes,
+    BaseRead { sparse, read_bytes }
+}
+
+impl GuestContext<'_> {
+    fn block_base(&self) -> BaseRead {
+        let layout = &self.layout;
+        block_base_read(
+            layout.tail,
+            (layout.blocks_x, layout.blocks_y),
+            layout.pitch_blocks,
+            layout.element,
+            self.fetch.tiled,
+            layout.bytes,
+        )
+    }
+
+    /// A converted BC image generates its mips from the base. For a rewritten
+    /// sub-tile image, compare just the blocks that feed the decoder. Bound
+    /// the work to one tile and keep the first, possibly direct, read free.
+    pub(super) fn staged_sparse_base(
+        &self,
+        source: &[u8],
+        version: Option<u32>,
+    ) -> Option<SparseRange> {
+        let layout = &self.layout;
+        if self.upload.reason != UploadReason::MemoryWritten
+            || !matches!(layout.sign_conv, Some((_, true)))
+            || !self.fetch.tiled
+            || layout.bytes > tiling::TILE * tiling::TILE * layout.element
+        {
+            return None;
+        }
+        let level = self.block_base().sparse?;
+        Some(SparseRange::new(
+            self.address,
+            layout.bytes,
+            &[level],
+            source,
+            SparseWatch::Watched(version),
+        ))
     }
 }
 
@@ -231,7 +259,7 @@ fn native_decode_passes(
             output: Output::Blocks,
             tiled,
             tail: (0, 0),
-            pitch_blocks: crate::mip_check::place_blocks(lw),
+            pitch_blocks: bc::place_blocks(lw),
             endian,
             words: (mip_read_bytes - offset) / 4,
         });
@@ -437,7 +465,7 @@ impl VulkanRenderer {
         guest: &GuestContext<'_>,
         format: vk::Format,
     ) -> Result<SampledView, String> {
-        let (address, fetch, words) = (guest.address, guest.fetch, guest.words);
+        let (address, fetch) = (guest.address, guest.fetch);
         let GuestLayout {
             pitch_blocks,
             blocks_x,
@@ -451,16 +479,11 @@ impl VulkanRenderer {
         } = guest.layout;
         let key = guest.upload.key;
         let began = crate::frame_costs::now_nanos();
-        let base_read = native_base_read(
-            words,
-            (width, height),
-            (blocks_x, blocks_y),
-            pitch_blocks,
-            element,
-            fetch.tiled,
-            bytes,
-        );
+        let base_read = guest.block_base();
         let base_read_bytes = base_read.read_bytes;
+        // A resolve in the unused suffix can stay on the GPU. Use the same
+        // prefix for readback, the page watch and the staged copy.
+        self.materialize_texture_source(bus, address, base_read_bytes);
         // Levels read: the base, then the guest's levels until the packed tail
         let mip_address = guest.layout.mips.address;
         let levels = guest.layout.mips.levels;
@@ -472,13 +495,7 @@ impl VulkanRenderer {
         let mip_read_bytes = chain.mip_read_bytes;
         let full_mip_bytes = chain.full_mip_bytes;
         let sparse_mip_bytes = chain.sparse_mip_bytes;
-        // Materialize any GPU-resident resolves overlapping the mip chain before watching and
-        // reserving upload space (materialization may flush the current submission).
-        if mip_read_bytes > 0 && bus.has_gpu_read(mip_address, mip_read_bytes) {
-            let began = now_nanos();
-            self.materialize_gpu_range(bus, mip_address, mip_read_bytes, true);
-            self.frame_costs.uploads.materialize += now_nanos() - began;
-        }
+        self.materialize_texture_source(bus, mip_address, mip_read_bytes);
         // Watched before the copy, split between dense full-tile levels and sparse tail.
         let watch = now_nanos();
         let mips_watch = (full_mip_bytes > 0).then(|| {
@@ -528,7 +545,7 @@ impl VulkanRenderer {
                 blocks_x,
                 blocks_y,
                 pitch_blocks,
-                tail: base_read.tail,
+                tail: guest.layout.tail,
                 read_bytes: base_read_bytes,
                 format: fetch.format,
                 tiled: fetch.tiled,
@@ -584,7 +601,13 @@ impl VulkanRenderer {
         self.frame_costs.uploads.prepare += image_began - prepare;
         if fresh {
             let replicate = fetch.format == frey_gpu::compressed::FORMAT_DXT5A;
-            let content = bus.physical_bytes(key.0, bytes as usize).map(bytes_hash);
+            // The cache tracks the full layout. Its diagnostic hash also
+            // describes a whole base, so omit it if padding may be GPU-owned.
+            let content = if base_read_bytes == bytes {
+                bus.physical_bytes(key.0, bytes as usize).map(bytes_hash)
+            } else {
+                None
+            };
             self.replace_cached_texture(key, bytes, content, |ctx| {
                 ctx.image_levels_mapped(
                     width,
@@ -626,6 +649,70 @@ impl VulkanRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::renderer::writeback::PAGE_SIZE;
+    use frey_gpu::replay::ReplayBus;
+
+    const BASE: u32 = 0x10000;
+    // Linear BC1, 128 x 4 texels at a pitch of 4096 texels. The one
+    // block row occupies 256 bytes of a two-page allocation.
+    const PADDED_BC1: [u32; 6] = [
+        FETCH_TYPE_TEXTURE | (128 << 22),
+        BASE | frey_gpu::compressed::FORMAT_DXT1,
+        127 | (3 << 13),
+        0x688 << 1,
+        0,
+        TEXTURE_DIMENSION_2D << 9,
+    ];
+
+    #[test]
+    fn sparse_base_ignores_gpu_owned_padding_but_tracks_the_last_block() {
+        let fetch = FetchConstant::decode(&PADDED_BC1);
+        let bytes = texture_source_face_bytes(&fetch, 4, 8, 0) as u32;
+        assert_eq!(bytes, 2 * PAGE_SIZE);
+        let base = block_base_read((0, 0), (32, 1), fetch.pitch / 4, 8, fetch.tiled, bytes);
+        assert_eq!(base.read_bytes, 256);
+        let mut bus = ReplayBus::with_gpu_ownership();
+        bus.protect_gpu_read(BASE + PAGE_SIZE, PAGE_SIZE);
+        let version = VulkanRenderer::version_then_watch(&mut bus, BASE, base.read_bytes);
+        let mut cached = SparseRange::new(
+            BASE,
+            base.read_bytes,
+            &[base.sparse.unwrap()],
+            &[0; 256],
+            SparseWatch::Watched(version),
+        );
+        let mut scratch = Vec::new();
+        assert!(!cached.is_dirty(&mut bus, &TextureFlushes::default(), &mut scratch));
+        bus.write_physical(BASE + base.read_bytes - 4, 1);
+        assert!(cached.is_dirty(&mut bus, &TextureFlushes::default(), &mut scratch));
+    }
+
+    #[test]
+    #[ignore = "requires an available headless Vulkan device with native BC1"]
+    fn native_bc_leaves_padding_protected_until_a_full_layout_upload() {
+        let mut bus = ReplayBus::with_gpu_ownership();
+        bus.write_physical(BASE, 0x1111_1111);
+        bus.protect_gpu_read(BASE, 2 * PAGE_SIZE);
+        let mut renderer = VulkanRenderer::new().unwrap();
+        let upload = |renderer: &mut VulkanRenderer, bus: &mut dyn GpuBus, words: [u32; 6]| {
+            let fetch = FetchConstant::decode(&words);
+            renderer
+                .upload_guest_texture(bus, words, fetch, BASE, TEXTURE_DIMENSION_2D)
+                .unwrap();
+        };
+        for _ in 0..2 {
+            upload(&mut renderer, &mut bus, PADDED_BC1);
+            assert!(!bus.has_gpu_read(BASE, PAGE_SIZE));
+            assert!(bus.has_gpu_read(BASE + PAGE_SIZE, PAGE_SIZE));
+            assert_eq!(renderer.native_textures, 1);
+        }
+        // Biased components force conversion, which reads the full pitch.
+        let mut biased = PADDED_BC1;
+        biased[0] |= 0x0A << 2;
+        upload(&mut renderer, &mut bus, biased);
+        assert!(!bus.has_gpu_read(BASE, 2 * PAGE_SIZE));
+        renderer.finish().unwrap();
+    }
 
     fn square_chain(size: u32, mip_word: u32, tiled: bool) -> MipChain {
         let mut words = [0; 6];
@@ -660,7 +747,7 @@ mod tests {
         let chain = square_chain(256, 0x1000, false);
         let widths: Vec<u32> = chain.mips.iter().map(|level| level.0).collect();
         assert_eq!(widths, [128, 64, 32, 16, 8, 4, 2, 1]);
-        let dense = crate::mip_check::level_bytes(128, 128, 8);
+        let dense = bc::level_bytes(128, 128, 8);
         assert_eq!(chain.mips[0].2, 0);
         assert_eq!(chain.mips[1].2, dense);
         assert_eq!(chain.full_mip_bytes, dense);
@@ -724,7 +811,7 @@ mod tests {
         assert_eq!(mip.target_word, ((rooms.blocks_at(4096) + 2048) / 4) as u32);
         assert_eq!((mip.blocks_x, mip.blocks_y), (8, 8));
         assert_eq!(mip.tail, (0, 0));
-        assert_eq!(mip.pitch_blocks, crate::mip_check::place_blocks(32));
+        assert_eq!(mip.pitch_blocks, bc::place_blocks(32));
         assert_eq!(mip.words, (64 - 16) / 4);
         assert_eq!(mip.format, 0xC);
     }
@@ -767,17 +854,14 @@ mod tests {
 
     #[test]
     fn a_full_base_level_is_read_whole() {
-        let words = [0u32; 6];
-        let read = native_base_read(&words, (128, 128), (32, 32), 32, 8, false, 4096);
-        assert_eq!(read.tail, (0, 0));
+        let read = block_base_read((0, 0), (32, 32), 32, 8, false, 4096);
         assert!(read.sparse.is_none());
         assert_eq!(read.read_bytes, 4096);
     }
 
     #[test]
     fn a_sparse_base_watches_its_used_blocks() {
-        let words = [0u32; 6];
-        let read = native_base_read(&words, (64, 64), (16, 16), 32, 8, false, 100_000);
+        let read = block_base_read((0, 0), (16, 16), 32, 8, false, 100_000);
         let level = read.sparse.expect("a short base is sparse");
         assert_eq!(
             (level.blocks_x, level.blocks_y, level.pitch_blocks),
@@ -786,17 +870,13 @@ mod tests {
         assert!(!level.tiled);
         let used = crate::sparse_texture::level_used_end(&level).next_multiple_of(4);
         assert_eq!(read.read_bytes, used);
-        let capped = native_base_read(&words, (64, 64), (16, 16), 32, 8, false, 16);
+        let capped = block_base_read((0, 0), (16, 16), 32, 8, false, 16);
         assert_eq!(capped.read_bytes, 16);
     }
 
     #[test]
     fn a_packed_tail_base_starts_at_its_tile_corner() {
-        let mut words = [0u32; 6];
-        words[0] = 1 << 31;
-        words[5] = PACKED_MIPS;
-        let read = native_base_read(&words, (8, 32), (2, 8), 32, 8, true, 4096);
-        assert_eq!(read.tail, (4, 0));
+        let read = block_base_read((4, 0), (2, 8), 32, 8, true, 4096);
         let level = read.sparse.expect("a tail corner is sparse");
         assert_eq!((level.tail_x, level.tail_y), (4, 0));
         assert!(level.tiled);

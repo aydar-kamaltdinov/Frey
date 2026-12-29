@@ -188,6 +188,15 @@ impl VulkanRenderer {
     ) -> Option<(PipelineRef, [u32; 2])> {
         let interpreter = self.interpreter?;
         let stages = env_once!("FREY_INTERPRETER_STAGES").unwrap_or_default();
+        // The generic pixel interpreter cannot encode single-sample E4M20.
+        // Keep the translated pixel stage on this attachment.
+        if stages != "vs" && self.control.depth_output != crate::shader::DepthOutput::Native {
+            *self
+                .interpreter_refusals
+                .entry("float24 depth".to_owned())
+                .or_default() += 1;
+            return None;
+        }
         if self.context.device.sampler_lod_bias_in_shader.is_some() {
             let samples = |key| {
                 self.shaders

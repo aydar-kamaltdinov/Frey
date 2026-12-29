@@ -26,6 +26,12 @@ pub const CP_INT_CNTL: u32 = 0x01F2;
 pub const CP_INT_STATUS: u32 = 0x01F3;
 pub const CP_INT_ACK: u32 = 0x01F4;
 pub const RBBM_STATUS: u32 = 0x05D0;
+/// Cache coherency of one memory range (COHER_SIZE, COHER_BASE), sizes and addresses in bytes
+pub const COHER_SIZE_HOST: u32 = 0x0A2F;
+pub const COHER_BASE_HOST: u32 = 0x0A30;
+/// Bit 0 (L2_INVALIDATE) empties the whole texture cache
+pub const TC_CNTL_STATUS: u32 = 0x0E00;
+pub const TC_L2_INVALIDATE: u32 = 1;
 pub const RBBM_INT_STATUS: u32 = 0x03B5;
 // Indirect buffers
 pub const CP_IB1_BASE: u32 = 0x0458;
@@ -69,11 +75,36 @@ pub const RBBM_STATUS_IDLE: u32 = 0;
 pub struct Registers {
     values: Arc<[AtomicU32]>,
     ring_publication: Option<Arc<Mutex<crate::ring_publication::RingPublication>>>,
+    /// Direct CPU cache controls bypass the command processor's renderer callbacks.
+    texture_mmio_epoch: Arc<AtomicU64>,
     /// Float constant vectors written since `take_constant_dirty` (bit n = vector n of 512)
     constant_dirty: Arc<[AtomicU64; 8]>,
     /// The display controller block (bytes 0x6000-0x67FF: scanout, gamma LUT): what the display
     /// hardware is told
     display: Arc<Mutex<Display>>,
+}
+
+/// Read-only view of shared MMIO words. A CPU clone may write any register,
+/// so even a shader constant must be loaded atomically. A group of words
+/// is not an atomic snapshot.
+#[derive(Clone, Copy)]
+pub struct RegisterRange<'a>(&'a [AtomicU32]);
+
+impl RegisterRange<'_> {
+    #[inline]
+    pub fn read<const N: usize>(self, start: usize) -> Option<[u32; N]> {
+        let words = self.0.get(start..)?.first_chunk::<N>()?;
+        Some(std::array::from_fn(|i| words[i].load(Ordering::Relaxed)))
+    }
+
+    /// Copy only the run requested by the shader into the renderer's mirror.
+    #[inline]
+    pub fn copy_into(self, start: usize, target: &mut [u32]) {
+        let words = &self.0[start..][..target.len()];
+        for (out, word) in target.iter_mut().zip(words) {
+            *out = word.load(Ordering::Relaxed);
+        }
+    }
 }
 
 /// Writes to the display controller block
@@ -93,6 +124,7 @@ impl Default for Registers {
         Self {
             values: (0..REGISTER_COUNT).map(|_| AtomicU32::new(0)).collect(),
             ring_publication: crate::ring_publication::enabled().then(Arc::default),
+            texture_mmio_epoch: Arc::default(),
             constant_dirty: Arc::default(),
             display: Arc::default(),
         }
@@ -171,7 +203,7 @@ impl Registers {
             if word.load(Ordering::Relaxed) == 0 {
                 0
             } else {
-                word.swap(0, Ordering::Relaxed)
+                word.swap(0, Ordering::Acquire)
             }
         })
     }
@@ -196,7 +228,8 @@ impl Registers {
             } else {
                 ((1u64 << count) - 1) << (vector % 64)
             };
-            self.constant_dirty[word as usize].fetch_or(mask, Ordering::Relaxed);
+            // Publish the register stores to the renderer taking this bit.
+            self.constant_dirty[word as usize].fetch_or(mask, Ordering::Release);
             vector = until;
         }
     }
@@ -210,7 +243,7 @@ impl Registers {
         if index >= SCRATCH_REGISTER_COUNT || self.get(SCRATCH_UMSK) & (1 << index) == 0 {
             return None;
         }
-        Some((self.get(SCRATCH_ADDR) & crate::bus::PHYSICAL_MASK & !3) + 4 * index)
+        Some(self.get(SCRATCH_ADDR).wrapping_add(4 * index) & crate::bus::PHYSICAL_MASK & !3)
     }
 
     pub fn get(&self, register: u32) -> u32 {
@@ -219,16 +252,52 @@ impl Registers {
             .map_or(0, |value| value.load(Ordering::Relaxed))
     }
 
-    /// `count` registers from `first` (for copying constant blocks at once)
-    pub fn range(&self, first: u32, count: u32) -> &[u32] {
+    /// A bounded view of the registers starting at `first`.
+    #[inline]
+    pub fn range(&self, first: u32, count: u32) -> RegisterRange<'_> {
         let start = (first as usize).min(self.values.len());
-        let end = (start + count as usize).min(self.values.len());
-        let values = &self.values[start..end];
-        // SAFETY: AtomicU32 has the layout of u32. The CPU writes only MMIO registers, never
-        // the constant blocks this reads, so nothing changes them meanwhile
-        unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u32>(), values.len()) }
+        let end = start.saturating_add(count as usize).min(self.values.len());
+        RegisterRange(&self.values[start..end])
     }
 
+    #[inline]
+    pub fn block<const N: usize>(&self, first: u32) -> [u32; N] {
+        self.range(first, N as u32)
+            .read(0)
+            .expect("register block in bounds")
+    }
+
+    /// CPU MMIO. Publish each coherency write separately: a concurrent PM4 or CPU
+    /// write could change the other half of a base/size pair at any time.
+    pub fn write_guest(&mut self, register: u32, value: u32) {
+        self.write_pm4(register, value);
+        if matches!(register, COHER_SIZE_HOST | COHER_BASE_HOST)
+            || (register == TC_CNTL_STATUS && value & TC_L2_INVALIDATE != 0)
+        {
+            self.texture_mmio_epoch.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Sample before checking texture bytes. A later MMIO flush invalidates that check.
+    pub fn texture_mmio_epoch(&self) -> u64 {
+        self.texture_mmio_epoch.load(Ordering::Acquire)
+    }
+
+    /// Both paths acknowledge interrupts. PM4 handles cache controls in packet order
+    /// through the renderer instead of publishing an MMIO flush.
+    pub(crate) fn write_pm4(&mut self, register: u32, value: u32) {
+        self.set(register, value);
+        if register == CP_INT_ACK {
+            // An interrupt raised concurrently must retain its other status bits.
+            self.values[CP_INT_STATUS as usize].fetch_and(!value, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn raise_interrupt(&self, bits: u32) {
+        self.values[CP_INT_STATUS as usize].fetch_or(bits, Ordering::Relaxed);
+    }
+
+    /// Update the register itself, including when restoring a recording.
     pub fn set(&mut self, register: u32, value: u32) {
         if (DISPLAY_FIRST..DISPLAY_END).contains(&register) {
             let mut display = self.display.lock().unwrap_or_else(|e| e.into_inner());
@@ -306,17 +375,32 @@ impl Registers {
             let mut dst_chunks = dst.chunks_exact(4);
             let mut src_chunks = src.chunks_exact(16);
             for (d, s) in dst_chunks.by_ref().zip(src_chunks.by_ref()) {
-                d[0].store(u32::from_be_bytes([s[0], s[1], s[2], s[3]]), Ordering::Relaxed);
-                d[1].store(u32::from_be_bytes([s[4], s[5], s[6], s[7]]), Ordering::Relaxed);
-                d[2].store(u32::from_be_bytes([s[8], s[9], s[10], s[11]]), Ordering::Relaxed);
-                d[3].store(u32::from_be_bytes([s[12], s[13], s[14], s[15]]), Ordering::Relaxed);
+                d[0].store(
+                    u32::from_be_bytes([s[0], s[1], s[2], s[3]]),
+                    Ordering::Relaxed,
+                );
+                d[1].store(
+                    u32::from_be_bytes([s[4], s[5], s[6], s[7]]),
+                    Ordering::Relaxed,
+                );
+                d[2].store(
+                    u32::from_be_bytes([s[8], s[9], s[10], s[11]]),
+                    Ordering::Relaxed,
+                );
+                d[3].store(
+                    u32::from_be_bytes([s[12], s[13], s[14], s[15]]),
+                    Ordering::Relaxed,
+                );
             }
             for (d, s) in dst_chunks
                 .remainder()
                 .iter()
                 .zip(src_chunks.remainder().chunks_exact(4))
             {
-                d.store(u32::from_be_bytes([s[0], s[1], s[2], s[3]]), Ordering::Relaxed);
+                d.store(
+                    u32::from_be_bytes([s[0], s[1], s[2], s[3]]),
+                    Ordering::Relaxed,
+                );
             }
         }
         self.mark_constant_vectors(first, first + count as u32);
@@ -370,6 +454,30 @@ impl Registers {
 }
 
 #[cfg(test)]
+mod texture_mmio_tests {
+    use super::*;
+
+    #[test]
+    fn only_direct_cpu_cache_controls_advance_the_shared_epoch() {
+        let reader = Registers::default();
+        let mut writer = reader.clone();
+        writer.write_guest(CP_INT_CNTL, 1);
+        writer.write_guest(TC_CNTL_STATUS, !TC_L2_INVALIDATE);
+        writer.set(TC_CNTL_STATUS, TC_L2_INVALIDATE);
+        assert_eq!(reader.texture_mmio_epoch(), 0);
+
+        writer.write_guest(COHER_BASE_HOST, 0x1000);
+        assert_eq!(reader.texture_mmio_epoch(), 1);
+        writer.write_guest(COHER_SIZE_HOST, 0);
+        assert_eq!(reader.texture_mmio_epoch(), 2);
+        // Repeating the same register value can announce new CPU writes.
+        writer.write_guest(TC_CNTL_STATUS, TC_L2_INVALIDATE);
+        writer.write_guest(TC_CNTL_STATUS, TC_L2_INVALIDATE);
+        assert_eq!(reader.texture_mmio_epoch(), 4);
+    }
+}
+
+#[cfg(test)]
 mod constant_dirty_tests {
     use super::*;
 
@@ -382,12 +490,34 @@ mod constant_dirty_tests {
         registers.set_run_be_bytes(first, &bytes, true);
         assert_eq!(registers.get(first), 0xABCD_EF01);
         assert_eq!(registers.get(first + 1), 0);
-        assert_eq!(registers.take_constant_dirty(), [0, 0, 0, 1 << 63, 0, 0, 0, 0]);
+        assert_eq!(
+            registers.take_constant_dirty(),
+            [0, 0, 0, 1 << 63, 0, 0, 0, 0]
+        );
 
         registers.set_run_be_bytes(first, &bytes, false);
         assert_eq!(registers.get(first), 0x1234_5678);
         assert_eq!(registers.get(first + 1), 0xABCD_EF01);
-        assert_eq!(registers.take_constant_dirty(), [0, 0, 0, 1 << 63, 1, 0, 0, 0]);
+        assert_eq!(
+            registers.take_constant_dirty(),
+            [0, 0, 0, 1 << 63, 1, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn a_register_view_observes_mmio_changes_without_borrowing_the_bytes() {
+        let reader = Registers::default();
+        let mut writer = reader.clone();
+        let start = REGISTER_COUNT as u32 - 4;
+        let view = reader.range(start, 8);
+        let before = view.read::<4>(0).unwrap();
+        writer.set_run(start, &[1, 2, 3, 4], false);
+        assert_eq!(before, [0; 4]);
+        assert_eq!(view.read::<4>(0), Some([1, 2, 3, 4]));
+        assert_eq!(view.read::<4>(1), None);
+        let mut part = [0; 2];
+        view.copy_into(1, &mut part);
+        assert_eq!(part, [2, 3]);
     }
 
     #[test]
@@ -401,8 +531,21 @@ mod constant_dirty_tests {
         });
         let mut seen = [0; 8];
         while !writes.is_finished() {
-            for (all, dirty) in seen.iter_mut().zip(reader.take_constant_dirty()) {
+            for (word, (all, dirty)) in seen
+                .iter_mut()
+                .zip(reader.take_constant_dirty())
+                .enumerate()
+            {
                 *all |= dirty;
+                let mut bits = dirty;
+                while bits != 0 {
+                    let vector = word as u32 * 64 + bits.trailing_zeros();
+                    assert_eq!(
+                        reader.block::<4>(FLOAT_CONSTANT_FIRST + 4 * vector),
+                        [1, 0, 0, 0]
+                    );
+                    bits &= bits - 1;
+                }
             }
             std::thread::yield_now();
         }

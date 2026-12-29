@@ -18,7 +18,11 @@ mod shared;
 use crate::submission_slot::DmaUpload;
 
 enum ImageRead {
-    Linear(Box<dyn frey_gpu::bus::PendingRead>),
+    /// The entire read lands at `offset`. A packed image starts inside it.
+    Linear {
+        read: Box<dyn frey_gpu::bus::PendingRead>,
+        offset: u64,
+    },
     Compute(DmaUpload),
 }
 
@@ -29,10 +33,7 @@ enum TypedSource<'a> {
         pitch: u32,
         read: Option<ImageRead>,
     },
-    BiasedDxt {
-        blocks: &'a [u8],
-        tail: (u32, u32),
-    },
+    BiasedDxt(&'a [u8]),
 }
 
 /// Size, faces, and which decode a guest fetch uses (`layout_guest_texture`).
@@ -44,6 +45,8 @@ struct GuestLayout {
     height: u32,
     pitch: u32,
     pitch_blocks: u32,
+    /// Packed base corner, in source blocks (texels for uncompressed images).
+    tail: (u32, u32),
     blocks_x: u32,
     blocks_y: u32,
     cube: bool,
@@ -94,6 +97,11 @@ struct GuestContext<'a> {
 }
 
 impl GuestContext<'_> {
+    fn linear_offset(&self) -> u64 {
+        let l = self.layout;
+        u64::from(l.tail.1 * l.pitch_blocks + l.tail.0) * u64::from(l.element)
+    }
+
     /// A single plane whose rows Vulkan can copy without decoding the texels.
     /// RGBA8 byte order can be expressed by the image view before sampling.
     fn linear_format(&self) -> Option<(vk::Format, bool)> {
@@ -109,7 +117,7 @@ impl GuestContext<'_> {
                 // sRGB conversion happens before the view swizzle. Alpha must
                 // stay linear. Packed tails may start partway through a row.
                 if layout.sign & GAMMA_RGB_MASK == GAMMA_RGB
-                    || packed_base_offset(self.words, layout.width, layout.height).is_some()
+                    || layout.mips.packed_base
                     || env_once!("FREY_CHECK_MIPS").is_some()
                 {
                     return None;
@@ -124,9 +132,10 @@ impl GuestContext<'_> {
         }
     }
 
-    fn cpu_level(&self, tail: (u32, u32)) -> crate::texture_cpu::Level {
+    fn cpu_level(&self) -> crate::texture_cpu::Level {
         let GuestLayout {
             pitch_blocks,
+            tail,
             element,
             block,
             width,
@@ -199,6 +208,7 @@ impl VulkanRenderer {
             Texture {
                 image,
                 bytes,
+                volume_rows: None,
                 version: None,
                 mips: None,
                 sparse_base: None,
@@ -231,10 +241,10 @@ impl VulkanRenderer {
         let began = now_nanos();
         let texture = self.textures.get_mut(key).expect("cached texture");
         texture.version = self.watched_version;
-        // A polled upload has no version to retain, even if it acquired a DMA guard.
+        // A successful linear DMA does not mean the CPU stopped rewriting the source.
         texture
             .volatility
-            .copied(read.is_some() && texture.version.is_some());
+            .copied(matches!(read, Some(ImageRead::Compute(_))) && texture.version.is_some());
         let (buffer, image, aspect, view) = (
             self.slot.upload.handle(),
             texture.image.image,
@@ -287,7 +297,7 @@ impl VulkanRenderer {
             let shared = self.guest_ram.as_ref().unwrap().0.buffer();
             let address = u64::from(key.0);
             let (read, offset, decode) = match read {
-                ImageRead::Linear(read) => (read, regions[0].buffer_offset, None),
+                ImageRead::Linear { read, offset } => (read, offset, None),
                 ImageRead::Compute(job) => (job.read, job.offset, Some(job.record)),
             };
             self.slot.dma_uploads.push(DmaUpload {
@@ -299,7 +309,8 @@ impl VulkanRenderer {
                         decode(rec, direct);
                         buffer
                     } else if direct {
-                        regions[0].buffer_offset = address;
+                        // Preserve the same prefix as the slot snapshot.
+                        regions[0].buffer_offset = address + (regions[0].buffer_offset - offset);
                         shared
                     } else {
                         buffer
@@ -318,15 +329,6 @@ impl VulkanRenderer {
         view
     }
 
-    /// Snapshot into a fresh reservation. Vulkan reads it only after submission.
-    fn read_linear_texture(&mut self, bus: &mut dyn GpuBus, address: u32, offset: u64, bytes: u32) {
-        let mapped = self.slot.upload.mapped().expect("mapped");
-        // SAFETY: both callers reserve this exact range in the recording slot.
-        let dst =
-            unsafe { std::slice::from_raw_parts_mut(mapped.add(offset as usize), bytes as usize) };
-        bus.read_bytes(address, dst);
-    }
-
     /// Reserve before borrowing scratch, since a flush may restart this draw.
     fn untile_volume_guest(
         &mut self,
@@ -334,6 +336,7 @@ impl VulkanRenderer {
         address: u32,
         bytes: u32,
         (width, height, depth): (u32, u32, u32),
+        origin: (u32, u32),
     ) -> Result<u64, String> {
         let packed_bytes = (width * height * depth * 4) as usize;
         let offset = self.reserve(packed_bytes as u64)?;
@@ -344,14 +347,14 @@ impl VulkanRenderer {
         // SAFETY: reserved space of the mapped upload buffer; the GPU reads it after submission.
         let dst =
             unsafe { std::slice::from_raw_parts_mut(mapped.add(offset as usize), packed_bytes) };
-        untile_volume(&source, width, height, depth, dst);
+        untile_volume(&source, width, height, depth, origin, dst);
         self.source_scratch = source;
         Ok(offset)
     }
 
     /// A 3D texture (SQ_TEX_2 for 3D: width - 1 in bits 0-10, height - 1 in 11-21, depth - 1
-    /// in 22-31). Linear 8:8:8:8 only so far (NFS MW's 32x32x32 colour grading table); slices
-    /// follow each other at the row pitch and their padded slice height.
+    /// in 22-31). Linear 8:8:8:8 slices follow each other at the row pitch and padded slice
+    /// height. Tiled volumes use whole blocks, including any packed levels.
     pub(super) fn texture_volume(
         &mut self,
         bus: &mut dyn GpuBus,
@@ -380,18 +383,23 @@ impl VulkanRenderer {
         }
         let bytes = bytes as u32;
         let swizzle_key = (words[3] >> 1) & 0xFFF;
-        let upload = match self.lookup_guest_texture(bus, words, address, bytes, 1 << 4) {
+        // A packed base has the same origin in each tiled slice (a 16³ colour
+        // table starts at x = 16). The smaller levels occupy the other corner.
+        let origin = if fetch.tiled {
+            packed_base_offset(words, width, height)
+        } else {
+            None
+        };
+        let mips = TextureMips {
+            packed_base: origin.is_some(),
+            ..TextureMips::BASE
+        };
+        let upload = match self.lookup_guest_texture(bus, words, address, bytes, mips.key()) {
             GuestTexture::Cached(ready) => return Ok(ready),
             GuestTexture::Upload(upload) => upload,
         };
         let key = upload.key;
-        // Materialize any GPU-resident resolve outputs overlapping this texture before watching
-        // and reading guest RAM.
-        if bus.has_gpu_read(address, bytes) {
-            let began = now_nanos();
-            self.materialize_gpu_range(bus, address, bytes, true);
-            self.frame_costs.uploads.materialize += now_nanos() - began;
-        }
+        self.materialize_texture_source(bus, address, bytes);
         // Watched before the copy: a write during or after it shows up at the next check
         let watch = now_nanos();
         self.watch_texture(bus, &key, address, bytes);
@@ -408,10 +416,36 @@ impl VulkanRenderer {
         self.begin_texture_upload(early);
         let began = now_nanos();
         let (offset, row_length, image_height, read) = if fetch.tiled {
-            let offset = self.untile_volume_guest(bus, address, bytes, (width, height, depth))?;
+            let offset = self.untile_volume_guest(
+                bus,
+                address,
+                bytes,
+                (width, height, depth),
+                origin.unwrap_or_default(),
+            )?;
+            (offset, 0, 0, None)
+        } else if let Some(rows) = self
+            .textures
+            .get(&key)
+            .filter(|texture| !fresh && texture.volatility.changed.is_some())
+            .and_then(|texture| texture.volume_rows)
+        {
+            // Only the private snapshot is packed. In-place DMA and its
+            // pre-submit fallback must keep the original guest strides.
+            let offset = self.reserve(rows.packed_bytes() as u64)?;
+            let mapped = self.slot.upload.mapped().expect("mapped");
+            // SAFETY: the current slot owns this fresh reservation until retirement.
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(mapped.add(offset as usize), rows.packed_bytes())
+            };
+            let hash = rows.snapshot(bus, address, dst);
+            let texture = self.textures.get_mut(&key).expect("polled texture");
+            let sample = texture.volatility.changed.as_mut().expect("polled volume");
+            sample.submission = self.submissions;
+            sample.hash = hash;
             (offset, 0, 0, None)
         } else {
-            let (offset, read) = self.linear_source(bus, address, bytes, early)?;
+            let (offset, read) = self.linear_source(bus, &key, bytes, early)?;
             (offset, pitch, texture_slice_rows(height, depth), read)
         };
         self.frame_costs.uploads.read += now_nanos() - began;
@@ -427,6 +461,10 @@ impl VulkanRenderer {
                     endian_swizzle_mapping(swizzle_key, fetch.endian),
                 )
             })?;
+            if !fetch.tiled {
+                self.textures.get_mut(&key).expect("new volume").volume_rows =
+                    VolumeRows::padded(width, height, depth, pitch);
+            }
         }
         let region = vk::BufferImageCopy::default()
             .buffer_offset(offset)
@@ -444,7 +482,7 @@ impl VulkanRenderer {
             early,
             vec![region],
             false,
-            read.map(ImageRead::Linear),
+            read.map(|read| ImageRead::Linear { read, offset }),
         );
         Ok(self.texture_memory_result(view, &key, words))
     }
@@ -498,12 +536,12 @@ impl VulkanRenderer {
                 fresh.then(|| bytes_hash(texels)),
                 None,
             ),
-            TypedSource::BiasedDxt { blocks, tail } => {
+            TypedSource::BiasedDxt(blocks) => {
                 let output = Output::Snorm16 {
                     signs: guest.layout.sign,
                 };
                 (
-                    self.decode_on_gpu(blocks, guest, tail, early, output)?,
+                    self.decode_on_gpu(blocks, guest, early, output)?,
                     0,
                     None,
                     None,
@@ -564,8 +602,7 @@ impl VulkanRenderer {
         let (sign, pitch) = (guest.layout.sign, guest.layout.pitch);
         let format = crate::texture_sign::converted_format(bits);
         let size = (width * height * crate::texture_sign::converted_bytes(format)) as usize;
-        let (tail_x, tail_y) = packed_base_offset(words, width, height).unwrap_or_default();
-        let tail = (tail_x / 4, tail_y / 4);
+        let tail = guest.layout.tail;
         let wanted = mip_levels(words, width, height);
         let levels = guest.layout.mips.levels;
         if wanted > 1 && levels == 1 {
@@ -583,14 +620,7 @@ impl VulkanRenderer {
             && self.texture_dump.is_none()
             && (source.len() as u64).next_multiple_of(256) + size as u64 <= UPLOAD_BYTES
         {
-            return (
-                format,
-                levels,
-                TypedSource::BiasedDxt {
-                    blocks: source,
-                    tail,
-                },
-            );
+            return (format, levels, TypedSource::BiasedDxt(source));
         }
 
         let texels = &mut self.texel_scratch;
@@ -598,9 +628,7 @@ impl VulkanRenderer {
         let signs = crate::texture_sign::signs(sign);
         if compressed {
             texels.resize((width * height * 4) as usize, 0);
-            guest
-                .cpu_level(tail)
-                .decode_faces(source, source.len(), texels);
+            guest.cpu_level().decode_faces(source, source.len(), texels);
             source.clear();
             source.reserve(size);
             crate::texture_sign::convert_blocks(source, texels.as_chunks::<4>().0, bits, signs);
@@ -612,9 +640,9 @@ impl VulkanRenderer {
             for y in 0..height {
                 for x in 0..width {
                     let index = if fetch.tiled {
-                        tiling::tiled_offset(x + tail_x, y + tail_y, pitch, layout.bytes)
+                        tiling::tiled_offset(x + tail.0, y + tail.1, pitch, layout.bytes)
                     } else {
-                        y * pitch + x
+                        (y + tail.1) * pitch + x + tail.0
                     } as usize;
                     let mut value = [0u8; 16];
                     value[..bytes].copy_from_slice(&source[index * bytes..(index + 1) * bytes]);
@@ -684,7 +712,6 @@ impl VulkanRenderer {
         bus: &mut dyn GpuBus,
         source: Vec<u8>,
         guest: &GuestContext<'_>,
-        tail: (u32, u32),
         early: bool,
     ) -> Result<u64, String> {
         let (fetch, words, address) = (guest.fetch, guest.words, guest.address);
@@ -705,7 +732,7 @@ impl VulkanRenderer {
         texels.resize(face_texels * faces as usize, 0);
         let decode_began = crate::frame_costs::now_nanos();
         guest
-            .cpu_level(tail)
+            .cpu_level()
             .decode_faces(&source, face_stride as usize, &mut texels);
         let swizzle_began = crate::frame_costs::now_nanos();
         self.texture_phases[0] += swizzle_began - decode_began;
@@ -773,17 +800,6 @@ impl VulkanRenderer {
         if fetch.format != FORMAT_24_8 && !on_gpu {
             frey_gpu::compressed::swap_endian(&mut source, fetch.endian);
         }
-        let tail = match packed_base_offset(words, width, height) {
-            Some((x, y)) => {
-                let block = if frey_gpu::compressed::block_bytes(fetch.format).is_some() {
-                    4
-                } else {
-                    1
-                };
-                (x / block, y / block)
-            }
-            None => (0, 0),
-        };
         if fetch.tiled && packed_tail_unknown(words, width, height) {
             *self
                 .ignored_fetch
@@ -804,11 +820,11 @@ impl VulkanRenderer {
             let output = Output::Rgba8 {
                 swizzle: guest.layout.swizzle,
             };
-            let decoded = self.decode_on_gpu(&source, guest, tail, early, output);
+            let decoded = self.decode_on_gpu(&source, guest, early, output);
             self.source_scratch = source;
             decoded?
         } else {
-            self.decode_rgba_on_cpu(bus, source, guest, tail, early)?
+            self.decode_rgba_on_cpu(bus, source, guest, early)?
         };
         Ok((offset, fresh, early))
     }
@@ -886,7 +902,7 @@ impl VulkanRenderer {
         dimension: u32,
     ) -> Result<GuestLayout, String> {
         let words = *words;
-        let fetch = *fetch;
+        let mut fetch = *fetch;
         // Elements: 8:8:8:8 texels, or 4×4 blocks of a compressed format
         let (block, element) = texture_source_element(fetch.format).ok_or_else(|| {
             format!(
@@ -908,13 +924,19 @@ impl VulkanRenderer {
                 "texture {width}x{height} larger than the upload buffer"
             ));
         }
+        let (left, top) = packed_base_offset(&words, width, height).unwrap_or_default();
+        let tail = (left / block, top / block);
+        // A missing pitch normally implies tight rows. A horizontal tail
+        // instead needs the first pitch unit to hold its left padding too.
+        if !fetch.tiled && left != 0 && fetch.pitch == 0 {
+            fetch.pitch = tiling::TILE;
+        }
         let pitch = fetch.pitch.max(width);
         let (blocks_x, blocks_y) = (width.div_ceil(block), height.div_ceil(block));
         let pitch_blocks = pitch.div_ceil(block);
         // In u64 with the cube's faces before the limit: a wide pitch times six faces
         // wrapped in u32
-        let tail_rows = packed_base_offset(&words, width, height).map_or(0, |(_, y)| y / block);
-        let face_bytes = texture_source_face_bytes(&fetch, block, element, tail_rows);
+        let face_bytes = texture_source_face_bytes(&fetch, block, element, tail.1);
         // Cube maps: six square faces one after another (`texture_source_face_stride`)
         let cube = dimension == TEXTURE_DIMENSION_CUBE && width == height;
         let (faces, face_stride) = if cube {
@@ -964,7 +986,10 @@ impl VulkanRenderer {
             }
             mips
         } else if cube || (element == 1 && !fetch.tiled) || typed_texels(fetch.format).is_some() {
-            TextureMips::BASE
+            TextureMips {
+                packed_base: tail != (0, 0),
+                ..TextureMips::BASE
+            }
         } else {
             TextureMips::generated(&words, width, height)
         };
@@ -975,6 +1000,7 @@ impl VulkanRenderer {
             height,
             pitch,
             pitch_blocks,
+            tail,
             blocks_x,
             blocks_y,
             cube,
@@ -1075,18 +1101,36 @@ impl VulkanRenderer {
     fn linear_source(
         &mut self,
         bus: &mut dyn GpuBus,
-        address: u32,
+        key: &crate::texture_cache_log::Key,
         bytes: u32,
         early: bool,
     ) -> Result<(u64, Option<Box<dyn frey_gpu::bus::PendingRead>>), String> {
         let offset = self.reserve(u64::from(bytes))?;
+        let address = key.0;
+        // Use a private snapshot for polled inputs even when a repeated
+        // lookup has re-armed the version watch. A DMA pin can stall writers.
+        let polled = self
+            .textures
+            .get_mut(key)
+            .and_then(|t| t.volatility.changed.as_mut());
         let read = self
             .guest_ram
             .as_ref()
-            .filter(|_| early)
+            .filter(|_| early && polled.is_none())
             .and_then(|(_, id)| bus.try_dma_read(id, address, bytes));
         if read.is_none() {
-            self.read_linear_texture(bus, address, offset, bytes);
+            let mapped = self.slot.upload.mapped().expect("mapped");
+            // SAFETY: the fresh reservation above covers this exact range.
+            // Vulkan reads it only after submission.
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(mapped.add(offset as usize), bytes as usize)
+            };
+            bus.read_bytes(address, dst);
+            if let Some(sample) = polled {
+                // A writer may have raced the earlier cache lookup. Only the
+                // bytes actually uploaded can identify the resulting image.
+                sample.hash = bytes_hash(dst);
+            }
         }
         Ok((offset, read))
     }
@@ -1134,12 +1178,13 @@ impl VulkanRenderer {
     ) -> Result<SampledView, String> {
         let began = now_nanos();
         let early = guest.upload.needs_image() || self.texture_writable_early(&guest.upload.key);
-        let (offset, read) = self.linear_source(bus, guest.address, guest.layout.bytes, early)?;
+        let (offset, read) =
+            self.linear_source(bus, &guest.upload.key, guest.layout.bytes, early)?;
         self.frame_costs.uploads.read += now_nanos() - began;
         let source = TypedSource::Rows {
-            offset,
+            offset: offset + guest.linear_offset(),
             pitch: guest.layout.pitch,
-            read: read.map(ImageRead::Linear),
+            read: read.map(|read| ImageRead::Linear { read, offset }),
         };
         self.upload_typed_texture(guest, source, format, guest.layout.mips.levels, replicate)
     }
@@ -1152,7 +1197,12 @@ impl VulkanRenderer {
         let source = self.snapshot_texture(bus, guest);
         let prepare = now_nanos();
         let mut packed = std::mem::take(&mut self.texel_scratch);
-        let texels = r8_texels(&source, guest.layout.width, guest.layout.pitch, &mut packed);
+        let texels = r8_texels(
+            &source[guest.linear_offset() as usize..],
+            guest.layout.width,
+            guest.layout.pitch,
+            &mut packed,
+        );
         self.frame_costs.uploads.prepare += now_nanos() - prepare;
         let result = self.upload_typed_texture(
             guest,
@@ -1166,10 +1216,18 @@ impl VulkanRenderer {
         result
     }
 
+    /// Resolve GPU writes to the bytes we will read before arming the watch.
+    /// This may flush the submission, so it also precedes upload reservations.
+    fn materialize_texture_source(&mut self, bus: &mut dyn GpuBus, address: u32, bytes: u32) {
+        if bytes != 0 && bus.has_gpu_read(address, bytes) {
+            let began = now_nanos();
+            self.materialize_gpu_range(bus, address, bytes, true);
+            self.frame_costs.uploads.materialize += now_nanos() - began;
+        }
+    }
+
     /// Guest bytes for an upload the cache does not already hold: a native BC image, or
     /// texels decoded from memory.
-    ///
-    /// GPU-resident resolve output overlapping these pages is written to memory first.
     fn read_guest_texture(
         &mut self,
         bus: &mut dyn GpuBus,
@@ -1185,25 +1243,26 @@ impl VulkanRenderer {
             ..
         } = *layout;
         let key = guest.upload.key;
-        // Materialize any GPU-resident resolve outputs overlapping this texture before watching
-        // and reading guest RAM (e.g. format-reinterpreted or mipmapped textures whose faces/mips
-        // were resolved on the GPU).
-        if bus.has_gpu_read(address, bytes) {
-            let began = now_nanos();
-            self.materialize_gpu_range(bus, address, bytes, true);
-            self.frame_costs.uploads.materialize += now_nanos() - began;
-        }
-        // DXT as native BC images: the guest's bytes read straight into the upload buffer
-        // (`texture_native` watches base and mip ranges with their exact sparse extents)
+        // Native BC materializes and watches the base and mip ranges separately.
+        // Other paths can read the full layout, including row padding and cube faces.
         if let Some(format) = layout.native_format {
             let view = self.texture_native(bus, guest, format)?;
             return Ok(self.texture_memory_result(view, &key, words));
         }
+        self.materialize_texture_source(bus, address, bytes);
         // Count the source once, including direct reads and typed uploads.
         let entry = self.texture_formats.entry(fetch.format).or_default();
         entry[0] += 1;
         entry[1] += u64::from(layout.mips.levels > 1);
         entry[2] += u64::from(bytes);
+        // Rewritten compressed blocks can stall the writer on a direct GPU
+        // read. Stage them for the same decoder, but keep the page watch:
+        // a second draw in this submission can already need another version.
+        let stage_blocks = layout.block > 1 && guest.upload.reason == UploadReason::MemoryWritten;
+        if stage_blocks {
+            let texture = self.textures.get_mut(&key).expect("rewritten texture");
+            texture.volatility = TextureVolatility::default();
+        }
         // Watched before the copy: a write during or after it shows up at the next check
         let watch = now_nanos();
         self.watch_texture(bus, &key, address, bytes);
@@ -1220,11 +1279,15 @@ impl VulkanRenderer {
             let view = self.upload_packed_r8(bus, guest)?;
             return Ok(self.texture_memory_result(view, &key, words));
         }
-        if let Some(upload) = self.shared_texture(bus, guest) {
-            return upload;
+        if !stage_blocks {
+            if let Some(upload) = self.shared_texture(bus, guest) {
+                return upload;
+            }
         }
         let faces = layout.faces;
         let mut source = self.snapshot_texture(bus, guest);
+        // CPU conversion can replace the guest blocks in place.
+        let sparse_base = guest.staged_sparse_base(&source, self.watched_version);
         let prepare = now_nanos();
         let view = if let Some((bits, compressed)) = layout.sign_conv {
             let (format, levels, data) =
@@ -1250,9 +1313,10 @@ impl VulkanRenderer {
                     size,
                     fetch.tiled,
                     layout.face_stride,
+                    layout.tail,
                 ))
             } else {
-                typed_face_texels(&source, size, fetch.tiled, unit, fetch.format)
+                typed_face_texels(&source, size, fetch.tiled, unit, fetch.format, layout.tail)
             };
             self.frame_costs.uploads.prepare += now_nanos() - prepare;
             self.upload_typed_texture(guest, TypedSource::Texels(&texels), format, 1, replicate)
@@ -1260,7 +1324,14 @@ impl VulkanRenderer {
             return self.upload_rgba_texture(bus, source, guest);
         };
         self.source_scratch = source;
-        Ok(self.texture_memory_result(view?, &key, words))
+        let view = view?;
+        if let Some(range) = sparse_base {
+            self.textures
+                .get_mut(&key)
+                .expect("uploaded texture")
+                .sparse_base = Some(range);
+        }
+        Ok(self.texture_memory_result(view, &key, words))
     }
 
     /// A texture read from guest memory. An image already cached for these pages is reused;
@@ -1307,7 +1378,6 @@ impl VulkanRenderer {
         &mut self,
         source: &[u8],
         guest: &GuestContext<'_>,
-        tail: (u32, u32),
         early: bool,
         output: Output,
     ) -> Result<u64, String> {
@@ -1349,7 +1419,7 @@ impl VulkanRenderer {
             format: fetch.format,
             output,
             tiled: fetch.tiled,
-            tail,
+            tail: guest.layout.tail,
             pitch_blocks,
             endian: fetch.endian,
             words: source_words as u32,

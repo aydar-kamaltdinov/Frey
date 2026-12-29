@@ -17,8 +17,9 @@ const L1_COUNT: usize = 1 << (32 - PAGE_SHIFT as usize - L2_BITS);
 const L2_COUNT: usize = 1 << L2_BITS;
 pub(super) const SLOTS: usize = 1 << (PAGE_SHIFT - 2);
 
-/// A decoded slot: the handler (`None` = not decoded yet) and the instruction word.
-pub(super) type Slot<M> = (Option<Handler<M>>, u32);
+/// Store the decoder row next to its handler and word. The u16 fits in the
+/// existing padding on 64-bit hosts. A missing handler invalidates all three.
+pub(super) type Slot<M> = (Option<Handler<M>>, u32, u16);
 
 /// Fixed sizes, so masked indices need no bounds checks
 pub(super) type Page<M> = [Slot<M>; SLOTS];
@@ -66,10 +67,10 @@ impl<M: Memory> DecodeCache<M> {
     }
 
     #[inline(always)]
-    pub fn get(&self, pc: u32) -> Option<(Handler<M>, u32)> {
+    pub fn get(&self, pc: u32) -> Option<(Handler<M>, u32, u16)> {
         let page = self.page(pc)?;
-        let (handler, word) = page[(pc >> 2) as usize & (SLOTS - 1)];
-        Some((handler?, word))
+        let (handler, word, row) = page[(pc >> 2) as usize & (SLOTS - 1)];
+        Some((handler?, word, row))
     }
 
     /// The decoded slots of the page holding `pc`, if any were decoded
@@ -80,14 +81,14 @@ impl<M: Memory> DecodeCache<M> {
         chunk[index & (L2_COUNT - 1)].as_deref()
     }
 
-    pub fn insert(&mut self, pc: u32, handler: Handler<M>, word: u32) {
+    pub fn insert(&mut self, pc: u32, handler: Handler<M>, word: u32, row: u16) {
         let index = (pc >> PAGE_SHIFT) as usize;
         let chunk = self.chunks[index >> L2_BITS]
             .get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
         let page = chunk[index & (L2_COUNT - 1)].get_or_insert_with(|| {
             self.filled.push(index as u32);
-            Box::new([(None, 0); SLOTS])
+            Box::new([(None, 0, 0); SLOTS])
         });
-        page[(pc >> 2) as usize & (SLOTS - 1)] = (Some(handler), word);
+        page[(pc >> 2) as usize & (SLOTS - 1)] = (Some(handler), word, row);
     }
 }

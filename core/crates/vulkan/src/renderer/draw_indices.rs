@@ -158,10 +158,10 @@ impl VulkanRenderer {
         {
             return index_cache::Found::Unkept;
         }
-        // The version, then the watch, then the read (`version_then_watch`)
-        let version = bus.range_version(start, bytes).unwrap_or(version);
         let began = crate::frame_costs::now_nanos();
-        bus.watch_as(frey_gpu::bus::Watched::Indices, start, bytes);
+        let version = bus
+            .watch_versioned(frey_gpu::bus::Watched::Indices, start, bytes)
+            .unwrap_or(version);
         WATCH_NANOS[0].fetch_add(
             crate::frame_costs::now_nanos().saturating_sub(began),
             std::sync::atomic::Ordering::Relaxed,
@@ -184,12 +184,7 @@ impl VulkanRenderer {
     ) -> Result<PreparedList, String> {
         let quad = draw.primitive() == primitive::QUAD_PATCH;
         let tessellation = if primitive::is_patch(draw.primitive()) {
-            let r = bus.registers();
-            [
-                r.get(reg::VGT_HOS_CNTL) & TESS_MODE_MASK,
-                r.get(reg::VGT_HOS_MIN_TESS_LEVEL),
-                r.get(reg::VGT_HOS_MAX_TESS_LEVEL),
-            ]
+            crate::geometry::patch_levels(bus)
         } else {
             [0; 3]
         };
@@ -203,7 +198,7 @@ impl VulkanRenderer {
         }
         let template = match source.as_slice() {
             &[patch] if quad && !tessellated && tessellation[0] != TESS_MODE_ADAPTIVE => {
-                let level = f32::from_bits(bus.registers().get(reg::VGT_HOS_MAX_TESS_LEVEL));
+                let level = f32::from_bits(tessellation[2]);
                 let segments = crate::geometry::patch_segments(level);
                 crate::geometry::patch_grid_vertex_offset(patch, segments)
                     .map(|(offset, maximum)| (patch, segments, offset, maximum))
@@ -233,19 +228,18 @@ impl VulkanRenderer {
             if range.is_some() {
                 source.clear();
             } else {
-                crate::geometry::patch_grid(&[(patch, segments)], true, source);
+                crate::geometry::patch_grid([(patch, segments)], true, source);
             }
             let topology = vk::PrimitiveTopology::TRIANGLE_LIST;
             return Ok(PreparedList::new(topology, Some(maximum), source, range));
         }
-        let cells = crate::geometry::patch_cells(bus, source, draw.primitive());
-        // FNV-1a over the cells
-        let grid = cells
-            .iter()
-            .fold(0xCBF2_9CE4_8422_2325u64, |hash, &(p, segments)| {
-                let hash = (hash ^ u64::from(p)).wrapping_mul(0x0100_0000_01B3);
-                (hash ^ u64::from(segments)).wrapping_mul(0x0100_0000_01B3)
-            });
+        let cells = || crate::geometry::patch_cells(source, draw.primitive(), tessellation);
+        // Hash the effective cells with FNV-1a. Changes to raw edge factors
+        // that leave the subdivision unchanged can reuse the same index list.
+        let grid = cells().fold(0xCBF2_9CE4_8422_2325u64, |hash, (p, segments)| {
+            let hash = (hash ^ u64::from(p)).wrapping_mul(0x0100_0000_01B3);
+            (hash ^ u64::from(segments)).wrapping_mul(0x0100_0000_01B3)
+        });
         let key = index_cache::Key {
             base: u32::MAX,
             count: draw.count(),
@@ -260,24 +254,22 @@ impl VulkanRenderer {
             source.clear();
             return Ok(PreparedList::kept(entry));
         }
-        // Tessellated: a cell a patch for the tessellator (`crate::tessellation`); else the
-        // grid's triangles
+        // Keep the factors in source until the complete list is in the scratch buffer.
         let topology = if tessellated {
-            source.clear();
-            source.extend(
-                cells
-                    .iter()
-                    .map(|&(patch, segments)| crate::tessellation::cell(patch, segments)),
+            words.clear();
+            words.extend(
+                cells().map(|(patch, segments)| crate::tessellation::cell(patch, segments)),
             );
             vk::PrimitiveTopology::PATCH_LIST
         } else {
             if quad {
-                crate::geometry::patch_grid(&cells, true, source);
+                crate::geometry::patch_grid(cells(), true, words);
             } else {
-                crate::geometry::triangle_patch_grid(&cells, source);
+                crate::geometry::triangle_patch_grid(cells(), words);
             }
             vk::PrimitiveTopology::TRIANGLE_LIST
         };
+        std::mem::swap(words, source);
         let maximum = source.iter().copied().max();
         Ok(self.keep_index_list(key, 0, None, topology, maximum, source))
     }

@@ -64,6 +64,7 @@ mod texture_cache_log;
 mod texture_cpu;
 mod texture_decode;
 mod texture_descriptors;
+mod texture_flushes;
 mod texture_sign;
 mod upload;
 pub mod vertex_cache;

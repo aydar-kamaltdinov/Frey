@@ -283,23 +283,26 @@ impl VulkanRenderer {
         if clear_depth {
             // D24S8 clear value: depth in the top 24 bits
             let value = bus.registers().get(reg::RB_DEPTH_CLEAR);
-            let floating = bus.registers().get(reg::RB_DEPTH_INFO) & DEPTH_FLOAT != 0;
-            let depth = crate::depth_color::clear_depth(value, floating);
+            let info = bus.registers().get(reg::RB_DEPTH_INFO);
+            let key = DepthKey::for_surface(info, target_key);
+            let floating = info & DEPTH_FLOAT != 0;
+            let depth = if target_key.samples > 1 {
+                crate::depth_color::clear_depth(value, floating)
+            } else {
+                crate::depth_color::attachment_depth(value, floating)
+            };
             if debug().log_resolves && self.log.len() < 4000 {
-                let base = bus.registers().get(reg::RB_DEPTH_INFO) & 0xFFF;
+                let base = key.base;
                 self.log.push(format!(
                     "  depth clear {depth} ({value:08X}) of ({base:03X}, {}) rect {:?}",
                     target_key.pitch, rect
                 ));
             }
-            let base = bus.registers().get(reg::RB_DEPTH_INFO) & 0xFFF;
-            let samples = target_key.samples.max(1);
-            let key = (base, target_key.pitch, samples, target_key.msaa);
             // Whole tiles are noted as cleared for whichever image uses them next. The image
             // named here, when there is one, is cleared as well: another surface may take the
             // tiles in between, whose bits never come back to this one (`carries`), and the
             // clear must not be lost with them
-            let on_image = samples > 1
+            let on_image = key.samples > 1
                 || self.clear_edram(
                     edram_claims::Holder::Depth(key),
                     edram_claims::depth_surface(key),
@@ -312,9 +315,6 @@ impl VulkanRenderer {
                 // The target made if it is new; the clear waits for the next pass on it
                 if !self.depth_targets.contains_key(&key) {
                     self.depth_layout_rows(key, rect_bottom(rect), DEPTH_LAYOUT)?;
-                }
-                if let Some(target) = self.depth_targets.get_mut(&key) {
-                    target.float_depth = floating;
                 }
                 self.pending_depth_clears.push(PendingDepthClear {
                     key,

@@ -10,6 +10,8 @@
     <string name="pref_driver_hint">Tap to choose the system driver or an installed one (a Turnip zip)</string>
     <string name="pref_system">System</string>
     <string name="pref_flags_hint">Tap to enter Turnip flags, comma separated (gmem,nolrz); for an installed driver</string>
+    <string name="pref_synchronous_jit">Synchronous JIT compilation</string>
+    <string name="pref_synchronous_jit_hint">On first use of a block, the thread waits for compilation instead of running the block in the interpreter.</string>
     <string name="pref_none">None</string>
     <string name="pref_display_mode">Display mode</string>
     <string name="pref_stretch">Stretch</string>

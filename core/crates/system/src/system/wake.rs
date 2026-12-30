@@ -97,6 +97,7 @@ impl Wake {
                 | "XamInputSetState"
                 | "XamInputGetKeystroke"
                 | "XamInputGetKeystrokeEx"
+                | "NetDll_XNetGetBroadcastVersionStatus"
                 | "NetDll_XNetGetEthernetLinkStatus" => Self::Never,
                 _ => Self::Always,
             }
@@ -142,6 +143,7 @@ mod tests {
             "XamUserGetSigninState",
             "XamTaskShouldExit",
             "XamGetOverlappedResult",
+            "NetDll_XNetGetBroadcastVersionStatus",
             "NetDll_XNetGetEthernetLinkStatus",
         ] {
             assert_eq!(policy("XAM.XEX", Some(name)), Wake::Never, "{name}");

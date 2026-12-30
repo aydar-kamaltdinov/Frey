@@ -94,7 +94,7 @@ impl Local {
         memory: &M,
         run: Run,
     ) -> u64 {
-        if run.budget < MIN_MISSES as u64 * run.ran || memory.code_epoch() != run.epoch {
+        if run.budget < MIN_MISSES as u64 * run.ran || memory.decode_epoch() != run.epoch {
             return 0;
         }
         let pc = state.pc;
@@ -154,7 +154,7 @@ impl Pattern {
             return None;
         }
         let (mask, delta) = scan_result(point, low, high, control, s.vscr);
-        if mask == u128::MAX || memory.code_epoch() != epoch {
+        if mask == u128::MAX || memory.decode_epoch() != epoch {
             return None;
         }
         // Repeated taken misses leave the scalar temporary, CR0 and CR6 identical

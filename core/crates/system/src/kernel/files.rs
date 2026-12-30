@@ -60,6 +60,9 @@ pub struct FileSystem {
     links: HashMap<String, String>,
     /// Open files by their guest object address
     pub open: HashMap<u32, OpenFile>,
+    /// Read-only file and directory indices survive the last close.
+    indices: HashMap<String, u64>,
+    last_index: u64,
     /// The paths the title asked for, with the outcome, for `frey-run` reports
     pub log: FileLog,
     /// Content packages (saves) and their mount roots
@@ -142,6 +145,24 @@ impl FileSystem {
     /// The disc the title was started from
     pub fn disc(&self) -> Option<Arc<dyn Volume>> {
         self.disc.clone()
+    }
+
+    /// File IDs are scoped to a volume. Use the shared file for writable
+    /// storage, where an old handle can outlive a deletion and recreation.
+    /// On disc, aliases and relative opens share the same resolved path.
+    pub(crate) fn index_number(&mut self, object: u32) -> Option<u64> {
+        let file = self.open.get(&object)?;
+        let allocate = || {
+            self.last_index += 1;
+            self.last_index
+        };
+        Some(match &file.writable {
+            Some(content) => *content.index.get_or_init(allocate),
+            None => *self
+                .indices
+                .entry(normalize(&file.path))
+                .or_insert_with(allocate),
+        })
     }
 
     pub fn add_link(&mut self, link: &str, target: &str) {

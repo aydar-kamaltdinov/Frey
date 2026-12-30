@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::dlc::{Dlc, CONTENT_TYPE_MARKETPLACE};
 use super::user_storage::{Storage, StoredFile, StoredFiles, StoredPackage};
@@ -28,6 +28,8 @@ use frey_formats::{Error, Result};
 /// A file of a package: its bytes, shared by every handle open on it.
 #[derive(Default)]
 pub struct ContentFile {
+    /// FileInternalInformation follows the file, including after unlink.
+    pub(super) index: OnceLock<u64>,
     /// Storage may hold a snapshot during a flush. Only a concurrent change
     /// needs a private copy of the bytes.
     data: Mutex<StoredFile>,
@@ -87,6 +89,7 @@ impl ContentFile {
 
     fn with_data(data: StoredFile) -> Self {
         Self {
+            index: OnceLock::new(),
             data: Mutex::new(data),
             changed: AtomicBool::new(false),
         }

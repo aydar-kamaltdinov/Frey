@@ -8,12 +8,34 @@ use frey_cpu::memory::Memory;
 
 use super::super::{Call, Failure, Outcome};
 use super::overlapped::{complete_overlapped, ERROR_IO_PENDING};
+use crate::kernel::notifications::XN_SYS_UI;
 
 const ERROR_SUCCESS: u64 = 0;
 /// Longest message text read for the log, in characters
 const TEXT_LENGTH: u32 = 512;
 /// The overlapped pointer: the ninth argument, on the stack
 const OVERLAPPED_ARGUMENT: usize = 8;
+
+/// Signal listener events under the dispatcher lock. Overlapped completion
+/// takes the same lock separately when the caller supplied an event.
+fn notify_ui(call: &mut Call, visible: bool) -> Result<(), Failure> {
+    let _held = call
+        .kernel
+        .scheduler
+        .contended
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    call.kernel
+        .notifications
+        .post(call.memory, XN_SYS_UI, u32::from(visible))?;
+    Ok(())
+}
+
+/// XamIsUIActive(). Sign-in is the only system UI that remains visible
+/// across guest calls. Keep the answer in sync with XN_SYS_UI transitions.
+pub fn xam_is_ui_active(call: &mut Call) -> Result<Outcome, Failure> {
+    Ok(Outcome::Return(u64::from(call.kernel.profiles.prompt_open)))
+}
 
 /// XamShowMessageBoxUI(user, title, text, button count, buttons, focus button, flags,
 /// MESSAGEBOX_RESULT*, XOVERLAPPED*): the focused button is pressed at once (dwButtonPressed,
@@ -29,11 +51,16 @@ pub fn xam_show_message_box_ui(call: &mut Call) -> Result<Outcome, Failure> {
     if result != 0 {
         call.memory.write_u32(result, focus)?;
     }
-    if overlapped != 0 {
-        complete_overlapped(call, overlapped, ERROR_SUCCESS as u32, 0)?;
-        return Ok(Outcome::Return(ERROR_IO_PENDING));
+    // Titles can wait for XN_SYS_UI(0) independently of XOVERLAPPED.
+    // Publish both transitions even for an immediately answered dialog.
+    // An open sign-in prompt keeps system UI visible throughout.
+    if call.kernel.profiles.prompt_open {
+        return finish(call, overlapped, ERROR_SUCCESS);
     }
-    Ok(Outcome::Return(ERROR_SUCCESS))
+    notify_ui(call, true)?;
+    let completion = finish(call, overlapped, ERROR_SUCCESS);
+    notify_ui(call, false)?;
+    completion
 }
 
 /// XamShowSigninUI(panes, flags): the host asks the player for a new local profile's name
@@ -41,7 +68,6 @@ pub fn xam_show_message_box_ui(call: &mut Call) -> Result<Outcome, Failure> {
 /// console: XN_SYS_UI 1 now, XN_SYS_SIGNINCHANGED and XN_SYS_UI 0 when answered
 /// (`Kernel::service_signin`). Forza Horizon 2 asks after "No Profiles", 82FFCFAC
 pub fn xam_show_signin_ui(call: &mut Call) -> Result<Outcome, Failure> {
-    use crate::kernel::notifications::XN_SYS_UI;
     let (panes, flags) = (call.argument_u32(0), call.argument_u32(1));
     let id = call
         .kernel
@@ -55,13 +81,7 @@ pub fn xam_show_signin_ui(call: &mut Call) -> Result<Outcome, Failure> {
     ));
     if !call.kernel.profiles.prompt_open {
         call.kernel.profiles.prompt_open = true;
-        let _held = call
-            .kernel
-            .scheduler
-            .contended
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        call.kernel.notifications.post(call.memory, XN_SYS_UI, 1)?;
+        notify_ui(call, true)?;
     }
     Ok(Outcome::Return(ERROR_SUCCESS))
 }
@@ -83,6 +103,7 @@ fn wide_text(call: &mut Call, at: u32) -> Result<String, Failure> {
 
 /// ERROR_NOT_FOUND (a gamer tile that is not there)
 const ERROR_NOT_FOUND: u64 = 1168;
+const ERROR_NOT_LOGGED_ON: u64 = 0x4DF;
 
 /// XamShowKeyboardUI(user, flags, default text, title, description, result text, result
 /// characters, XOVERLAPPED*) (prototype: the Games for Windows LIVE XShowKeyboardUI of the
@@ -138,6 +159,52 @@ pub fn xam_user_are_users_friends(call: &mut Call) -> Result<Outcome, Failure> {
     if result != 0 {
         call.memory.write_u32(result, 0)?;
     }
+    finish(call, overlapped, ERROR_SUCCESS)
+}
+
+/// XamWriteGamerTile(user, title, large image, small image, flags, XOVERLAPPED*).
+/// The award wrapper passes the two XDBF image IDs in r5/r6, flags 1 in r7
+/// and forwards the completion block in r8. Keep the pair for this session.
+pub fn xam_write_gamer_tile(call: &mut Call) -> Result<Outcome, Failure> {
+    use frey_formats::xdbf::{constants::NAMESPACE_IMAGE, Xdbf};
+
+    let user = call.argument_u32(0);
+    let title = super::user::title_or_running(call, call.argument_u32(1));
+    let large = call.argument_u32(2);
+    let small = call.argument_u32(3);
+    let overlapped = call.argument_u32(5);
+    let Some(xuid) = call.kernel.profiles.user(user).map(|p| p.xuid) else {
+        return finish(call, overlapped, ERROR_NOT_LOGGED_ON);
+    };
+    let name = format!("{title:08X}");
+    let Some(resource) = call
+        .image
+        .resources
+        .iter()
+        .find(|r| r.name.eq_ignore_ascii_case(&name))
+    else {
+        return finish(call, overlapped, ERROR_NOT_FOUND);
+    };
+    let mut raw = vec![0; resource.size as usize];
+    call.memory.read(resource.address, &mut raw)?;
+    let Ok(db) = Xdbf::parse(&raw) else {
+        return finish(call, overlapped, ERROR_NOT_FOUND);
+    };
+    let image = |id: u32| {
+        db.entry(NAMESPACE_IMAGE, id.into())
+            .ok()
+            .flatten()
+            .filter(|data| !data.is_empty())
+    };
+    // Resolve both sizes before making either visible to the profile.
+    let (Some(full), Some(icon)) = (image(large), image(small)) else {
+        return finish(call, overlapped, ERROR_NOT_FOUND);
+    };
+    let tiles = &mut call.kernel.profiles.awarded_tiles;
+    tiles.insert((xuid, title, large), full.to_vec());
+    tiles.insert((xuid, title, small), icon.to_vec());
+    call.kernel
+        .note_once("XamWriteGamerTile: awarded pictures retained for this session");
     finish(call, overlapped, ERROR_SUCCESS)
 }
 

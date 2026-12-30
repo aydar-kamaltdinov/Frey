@@ -118,13 +118,17 @@ impl Xex {
         }
     }
 
-    /// The module's exports read from its decoded `image` (none for an executable)
+    /// The module's ordinal and named exports read from its decoded `image`.
     pub fn exports(&self, image: &[u8]) -> Result<Exports> {
         let table = crate::bytes::Bytes::new(&self.raw)
             .u32_be(self.header.security_offset as usize + SECURITY_EXPORT_TABLE)?;
-        match table {
-            0 => Ok(Exports::default()),
-            table => exports::parse(image, self.image_base()?, table),
+        let ordinals = match table {
+            0 => None,
+            table => Some(exports::parse(image, self.image_base()?, table)?),
+        };
+        match self.header.data(&self.raw, KEY_EXPORTS_BY_NAME)? {
+            Some(data) => exports::parse_named(image, self.image_base()?, data, ordinals),
+            None => Ok(ordinals.unwrap_or_default()),
         }
     }
 

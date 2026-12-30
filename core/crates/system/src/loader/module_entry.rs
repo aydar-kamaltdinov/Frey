@@ -1,9 +1,9 @@
 // Copyright (C) 2026 Aydar Kamaltdinov
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! The title's loader entry: the `LDR_DATA_TABLE_ENTRY` the kernel variable
-//! `XexExecutableModuleHandle` points to, with a copy of the XEX headers behind it. A title
-//! reads its own optional headers through it:
+//! A loaded image's `LDR_DATA_TABLE_ENTRY` with its own copy of the XEX headers.
+//! The kernel variable `XexExecutableModuleHandle` points at the title's entry.
+//! A title reads its own optional headers through it:
 //! `RtlImageXexHeaderField((*XexExecutableModuleHandle)->XexHeaderBase, key)`.
 //!
 //! Layout: xkelib `keXexInfo.h`, `LDR_DATA_TABLE_ENTRY` (0x64 bytes). The fields the loader
@@ -24,7 +24,7 @@ const ENTRY_POINT: u32 = 0x3C;
 const LOAD_COUNT: u32 = 0x40;
 const XEX_HEADER_BASE: u32 = 0x58;
 
-/// Writes the entry of the title mapped at `base` (`size` bytes) and returns its address.
+/// Writes the entry of the image mapped at `base` (`size` bytes) and returns its address.
 pub(super) fn place(
     xex: &Xex,
     memory: &mut GuestMemory,

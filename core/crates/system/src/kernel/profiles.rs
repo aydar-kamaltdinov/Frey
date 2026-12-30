@@ -113,6 +113,8 @@ pub struct Profiles {
     pub signin: Arc<Mutex<SigninExchange>>,
     /// A sign-in prompt is open (its answer is looked for: `Kernel::service_signin`)
     pub prompt_open: bool,
+    /// Gamer picture awards in this session, by local XUID, title and XDBF image ID.
+    pub(crate) awarded_tiles: std::collections::HashMap<(u64, u32, u32), Vec<u8>>,
 }
 
 /// The profile signed in from the start, and the name a prompt gets without a host (env
@@ -130,6 +132,7 @@ impl Default for Profiles {
             signed_in: [first, None, None, None],
             signin: Arc::default(),
             prompt_open: false,
+            awarded_tiles: Default::default(),
         }
     }
 }

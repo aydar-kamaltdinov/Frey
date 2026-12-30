@@ -194,14 +194,47 @@ pub trait Memory {
         Ok(())
     }
 
+    /// Fetch one instruction for a decode or translation cache. A write to the
+    /// watched word or a change to its mapping must invalidate the cache via
+    /// [`Memory::code_epoch`]. The default watches the containing page first.
+    fn fetch_instruction(&mut self, address: u32) -> Result<u32, MemoryFault> {
+        self.watch_code(address)?;
+        self.read_u32(address)
+    }
+
+    /// An interpreter may execute a cold block before the compiler ever
+    /// reads it. Backends can track that cache separately from native code.
+    fn fetch_for_decode(&mut self, address: u32) -> Result<u32, MemoryFault> {
+        self.fetch_instruction(address)
+    }
+
+    /// Covers all instructions fetched with [`Memory::fetch_for_decode`].
+    fn decode_epoch(&self) -> u64 {
+        self.code_epoch()
+    }
+
     /// The interpreter's next instruction and link register, for debugging aids that name
     /// the code behind an access (`FREY_WATCH`).
     #[inline(always)]
     fn note_instruction(&mut self, _pc: u32, _lr: u32) {}
 
-    /// A value that changes whenever watched code may have changed (decode caches drop
-    /// their contents then).
+    /// Changes when a word covered by `watch_code` or `fetch_instruction` may
+    /// have changed. The interpreter checks `decode_epoch` separately.
     fn code_epoch(&self) -> u64;
+
+    /// Backing byte address for a successfully fetched instruction. Backends
+    /// providing incremental invalidation preserve offsets within 4 KiB pages.
+    /// The compiler checks the epoch again after asking for this mapping.
+    fn code_physical_address(&self, _pc: u32) -> Option<u32> {
+        None
+    }
+
+    /// All changed physical byte ranges since `epoch`, together with the
+    /// matching new epoch. Include old backing ranges on remap. A backend
+    /// without complete history returns None to force a full cache flush.
+    fn code_changes_since(&self, _epoch: u64) -> Option<(u64, Vec<std::ops::Range<u32>>)> {
+        None
+    }
 
     /// The same epoch as a stable counter for inline JIT instruction synchronization.
     /// The owned reference keeps the counter alive across calls into memory helpers.

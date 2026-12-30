@@ -42,6 +42,7 @@ const FILE_OBJECT_SIZE: u32 = 0x10;
 /// Information classes (NT FILE_INFORMATION_CLASS)
 const FILE_BASIC_INFORMATION: u32 = 4;
 const FILE_STANDARD_INFORMATION: u32 = 5;
+const FILE_INTERNAL_INFORMATION: u32 = 6;
 const FILE_POSITION_INFORMATION: u32 = 14;
 const FILE_END_OF_FILE_INFORMATION: u32 = 20;
 /// Delete on close (BOOLEAN first)
@@ -52,6 +53,7 @@ const FILE_COMPLETION_INFORMATION: u32 = 30;
 const FILE_NETWORK_OPEN_INFORMATION: u32 = 34;
 const BASIC_SIZE: u32 = 0x28;
 const STANDARD_SIZE: u32 = 0x18;
+const INTERNAL_SIZE: u32 = 8;
 const NETWORK_OPEN_SIZE: u32 = 0x38;
 /// Disc block size reported as allocation granularity
 const ALLOCATION_UNIT: u64 = 0x800;
@@ -656,6 +658,24 @@ pub fn nt_query_information_file(call: &mut Call) -> Result<Outcome, Failure> {
     let io_status = call.argument_u32(1);
     let out = call.argument_u32(2);
     let class = call.argument_u32(4);
+    // FILE_INTERNAL_INFORMATION contains only a LARGE_INTEGER IndexNumber
+    // (NT IFS, ntifs.h). The Xbox class number also matches keFileInfo.h.
+    if class == FILE_INTERNAL_INFORMATION {
+        let Some(index) = call
+            .kernel
+            .handles
+            .object(handle)
+            .and_then(|object| call.kernel.files.index_number(object))
+        else {
+            return Ok(Outcome::Return(status::INVALID_HANDLE.into()));
+        };
+        if call.argument_u32(3) < INTERNAL_SIZE {
+            return Ok(Outcome::Return(status::INFO_LENGTH_MISMATCH.into()));
+        }
+        call.memory.write_u64(out, index)?;
+        call.write_io_status(io_status, status::SUCCESS, INTERNAL_SIZE)?;
+        return Ok(Outcome::Return(status::SUCCESS.into()));
+    }
     let Some(file) = open_file(call, handle) else {
         return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
     };
@@ -1061,7 +1081,7 @@ pub fn nt_query_directory_file(call: &mut Call) -> Result<Outcome, Failure> {
 }
 
 #[cfg(test)]
-mod gather_tests {
+mod tests {
     use super::*;
     use crate::kernel::content::ContentVolume;
     use crate::kernel::Kernel;
@@ -1073,6 +1093,103 @@ mod gather_tests {
     const SEGMENTS: u32 = MEMORY;
     const OFFSET: u32 = MEMORY + 0x100;
     const PAGES: [u32; 2] = [MEMORY + 0x3000, MEMORY + 0x1000];
+
+    #[test]
+    fn internal_information_identifies_the_file_across_opens() {
+        const OUT: u32 = MEMORY + 0x100;
+        const GUARD: u64 = 0xAAAA_AAAA_AAAA_AAAA;
+        let mut memory = GuestMemory::new();
+        memory.map(MEMORY, 0x1000).unwrap();
+        let package = Arc::new(ContentVolume::default());
+        let mut kernel = Kernel::default();
+        let (mut data, image) = (Default::default(), Default::default());
+        let mut ids = Vec::new();
+        for (i, path) in ["dir/one", "dir/two", "DIR/One"].into_iter().enumerate() {
+            let object = MEMORY + 0x800 + i as u32 * FILE_OBJECT_SIZE;
+            let file = package.create(&path.to_ascii_lowercase(), false);
+            kernel.files.open.insert(
+                object,
+                OpenFile {
+                    volume: package.clone(),
+                    content: None,
+                    writable: None,
+                    path: path.into(),
+                    node: Node::File(file),
+                    position: 0,
+                    asynchronous: false,
+                    completion: None,
+                    enumeration: 0,
+                    enumeration_mask: None,
+                    enumeration_entries: None,
+                    enumeration_returned: 0,
+                },
+            );
+            let handle = kernel.handles.insert(object);
+            let mut state = ThreadState::default();
+            for (length, expected) in [(7, status::INFO_LENGTH_MISMATCH), (8, status::SUCCESS)] {
+                memory.write_u64(OUT, GUARD).unwrap();
+                memory.write_u64(OUT + 8, GUARD).unwrap();
+                let args = [handle, MEMORY, OUT, length, FILE_INTERNAL_INFORMATION];
+                for (n, value) in args.into_iter().enumerate() {
+                    state.gpr[3 + n] = value.into();
+                }
+                let result = nt_query_information_file(&mut Call {
+                    state: &mut state,
+                    memory: &mut memory,
+                    data: &mut data,
+                    kernel: &mut kernel,
+                    image: &image,
+                });
+                assert!(matches!(result, Ok(Outcome::Return(code)) if code == expected as u64));
+                assert_eq!(memory.read_u64(OUT + 8).unwrap(), GUARD);
+                if expected == status::SUCCESS {
+                    assert_eq!(memory.read_u32(MEMORY).unwrap(), status::SUCCESS);
+                    assert_eq!(memory.read_u32(MEMORY + 4).unwrap(), INTERNAL_SIZE);
+                    ids.push(memory.read_u64(OUT).unwrap());
+                } else {
+                    assert_eq!(memory.read_u64(OUT).unwrap(), GUARD);
+                }
+            }
+            kernel.files.open.remove(&object);
+        }
+        assert_ne!(ids[0], 0);
+        assert_ne!(ids[0], ids[1]);
+        assert_eq!(ids[0], ids[2]);
+    }
+
+    #[test]
+    fn recreating_a_save_preserves_the_old_handles_index_only() {
+        let package = Arc::new(ContentVolume::default());
+        let mut kernel = Kernel::default();
+        let mut open = |object, replace| {
+            if replace {
+                assert!(package.remove("save.bin"));
+            }
+            let file = package.create("save.bin", false);
+            kernel.files.open.insert(
+                object,
+                OpenFile {
+                    volume: package.clone(),
+                    content: Some(package.clone()),
+                    writable: Some(file.clone()),
+                    path: "save.bin".into(),
+                    node: Node::File(file),
+                    position: 0,
+                    asynchronous: false,
+                    completion: None,
+                    enumeration: 0,
+                    enumeration_mask: None,
+                    enumeration_entries: None,
+                    enumeration_returned: 0,
+                },
+            );
+            kernel.files.index_number(object).unwrap()
+        };
+        let old = open(1, false);
+        assert_eq!(open(2, false), old);
+        assert_ne!(open(3, true), old);
+        assert_eq!(kernel.files.index_number(1), Some(old));
+    }
 
     #[test]
     fn ordinary_writes_read_unaligned_buffers_across_pages() {

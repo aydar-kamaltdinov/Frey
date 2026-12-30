@@ -13,7 +13,7 @@ use crate::loader::Import;
 pub struct Module {
     /// File name, lowercase (`xmediafacade_default.xex`)
     pub name: String,
-    /// The handle titles get: a zeroed block in system data
+    /// The address of the module's LDR_DATA_TABLE_ENTRY in system data
     pub handle: u32,
     pub base: u32,
     pub exports: Exports,
@@ -30,6 +30,8 @@ pub struct Modules {
     pub new_thunks: Vec<(u32, Import)>,
     /// The handle of xam.xex, whose functions the HLE stands for (0 until asked for)
     pub xam_handle: u32,
+    /// Explicit XexLoadImage references. The dashboard itself stays resident.
+    pub xam_references: u32,
     /// Thunks made for functions of xam.xex a title looked up, by ordinal
     pub xam_thunks: HashMap<u16, u32>,
 }

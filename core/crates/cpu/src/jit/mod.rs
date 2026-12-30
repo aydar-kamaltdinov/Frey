@@ -961,8 +961,11 @@ pub struct JitStatistics {
     pub blocks: u64,
     pub guest_instructions: u64,
     pub code_bytes: u64,
-    /// Blocks dropped because guest code changed (or the code memory filled)
+    /// Whole-cache flushes.
     pub flushes: u64,
+    /// Guest code writes handled in place and the native blocks they removed.
+    pub code_changes: u64,
+    pub invalidated_blocks: u64,
     /// Host instructions on blocks' main paths, in memory access fast paths, and the accesses
     pub main_words: u64,
     pub memory_words: u64,
@@ -1280,11 +1283,9 @@ impl<M: Memory> Jit<M> {
                 let page = blocks[(target >> PAGE_SHIFT) as usize].as_deref()?;
                 page[(target >> 2) as usize & (SLOTS - 1)].map(|entry| entry.get() as u64)
             };
-            // The block stays inside its page, including all analysis passes.
-            memory.watch_code(pc).ok()?;
             let attempt = translate::translate(
                 pc,
-                |address| memory.read_u32(address).ok(),
+                |address| memory.fetch_instruction(address).ok(),
                 |word| {
                     let (mnemonic, handler) = interpreter.lookup(word)?;
                     Some(translate::Decoded {

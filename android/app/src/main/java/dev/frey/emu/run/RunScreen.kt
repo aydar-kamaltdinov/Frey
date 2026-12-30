@@ -236,6 +236,7 @@ fun RunScreen(path: String, gameLanguage: Int, onBack: () -> Unit) {
                 keepPreviousLogs(context.getExternalFilesDir(null))
                 NativeCore.setLogFile(File(context.getExternalFilesDir(null), LOG_FILE).absolutePath)
                 NativeCore.setGameLanguage(gameLanguage)
+                NativeCore.setSynchronousJit(settings.synchronousJit)
                 NativeCore.openSession(path)
             } catch (error: Exception) {
                 withContext(Dispatchers.Main) {

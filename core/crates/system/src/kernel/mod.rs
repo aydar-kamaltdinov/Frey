@@ -14,6 +14,7 @@ pub mod dlc;
 pub mod files;
 pub mod graphics;
 pub mod handles;
+pub(crate) mod image_pages;
 pub mod input;
 pub(crate) mod input_poll;
 pub mod io_completion;
@@ -33,6 +34,7 @@ pub mod time;
 pub mod timers;
 pub mod title_update;
 pub mod tls;
+pub(crate) mod user_context;
 pub mod user_storage;
 pub mod variables;
 pub mod video;
@@ -87,6 +89,17 @@ pub struct Kernel {
     pub sockets: frey_gpu::fast_hash::FastSet<u32>,
     pub next_socket: u32,
     pub handles: handles::Handles,
+    pub(crate) image_pages: image_pages::ImagePages,
+    /// XNA's user address space descriptor, shared by the process's threads.
+    pub(crate) user_page_directory: Option<u32>,
+    /// Kernel continuations under user code, keyed by KTHREAD (r13
+    /// belongs to the user context while the guest is running there).
+    pub(crate) user_entries: HashMap<u32, Vec<user_context::Entry>>,
+    /// Return from the user dispatcher through its edited KTRAP_FRAME.
+    pub(crate) user_dispatch_return: u32,
+    /// Named event object address → (root directory, counted ANSI name).
+    /// The name lives until the last handle closes.
+    pub(crate) named_events: HashMap<u32, (u32, Vec<u8>)>,
     pub audio: audio::Audio,
     /// User APCs waiting for their thread's next alertable wait, by KTHREAD: (routine,
     /// context, io status) — I/O completion routines (`hle::xboxkrnl::sync::deliver_apc`)

@@ -59,6 +59,9 @@ object NativeCore {
     /** The console language sessions opened from now on report (1-12; 0: the default, English). */
     external fun setGameLanguage(language: Int)
 
+    /** Whether guest threads wait for new JIT blocks in sessions opened from now on. */
+    external fun setSynchronousJit(enabled: Boolean)
+
     /** The enhancements sessions opened from now on apply: ids, comma separated (empty: none; null: defaults). */
     external fun setEnhancements(ids: String?)
 

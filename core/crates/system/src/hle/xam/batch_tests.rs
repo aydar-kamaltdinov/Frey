@@ -260,6 +260,67 @@ impl Session {
     }
 }
 
+#[test]
+fn a_completed_message_box_also_notifies_the_system_listener_of_its_close() {
+    use super::notify::{x_notify_get_next, xam_notify_create_listener};
+    use crate::kernel::notifications::XN_SYS_UI;
+
+    let mut s = Session::new();
+    let listener = s.call(xam_notify_create_listener, &[1, 0]);
+    let block = s.place(28);
+    let button = s.place(4);
+    let id = s.place(4);
+    let shown = s.place(4);
+    let poll = [listener, 0, id.into(), shown.into()];
+    assert_eq!(s.call(x_notify_get_next, &poll), 0);
+    s.memory.write_u32(block, 997).unwrap();
+    assert_eq!(
+        s.call(
+            super::ui::xam_show_message_box_ui,
+            &[0, 0, 0, 2, 0, 1, 0, button.into(), block.into()],
+        ),
+        997
+    );
+    assert_eq!(s.memory.read_u32(block).unwrap(), 0);
+    assert_eq!(s.memory.read_u32(button).unwrap(), 1);
+    for expected in [1, 0] {
+        assert_eq!(s.call(x_notify_get_next, &poll), 1);
+        assert_eq!(s.memory.read_u32(id).unwrap(), XN_SYS_UI);
+        assert_eq!(s.memory.read_u32(shown).unwrap(), expected);
+    }
+    assert_eq!(s.call(x_notify_get_next, &poll), 0);
+}
+
+#[test]
+fn a_message_box_during_signin_keeps_system_ui_visible() {
+    use super::notify::{x_notify_get_next, xam_notify_create_listener};
+    use super::ui::{xam_is_ui_active, xam_show_message_box_ui, xam_show_signin_ui};
+    use crate::kernel::notifications::XN_SYS_UI;
+
+    let mut s = Session::new();
+    let listener = s.call(xam_notify_create_listener, &[1, 0]);
+    let id = s.place(4);
+    let shown = s.place(4);
+    let button = s.place(4);
+    let poll = [listener, 0, id.into(), shown.into()];
+    assert_eq!(s.call(xam_is_ui_active, &[]), 0);
+    assert_eq!(s.call(xam_show_signin_ui, &[1, 0]), 0);
+    assert_eq!(s.call(xam_is_ui_active, &[]), 1);
+    assert_eq!(s.call(x_notify_get_next, &poll), 1);
+    assert_eq!(s.memory.read_u32(id).unwrap(), XN_SYS_UI);
+    assert_eq!(s.memory.read_u32(shown).unwrap(), 1);
+    assert_eq!(
+        s.call(
+            xam_show_message_box_ui,
+            &[0, 0, 0, 2, 0, 1, 0, button.into(), 0]
+        ),
+        0
+    );
+    assert_eq!(s.memory.read_u32(button).unwrap(), 1);
+    assert_eq!(s.call(x_notify_get_next, &poll), 0);
+    assert_eq!(s.call(xam_is_ui_active, &[]), 1);
+}
+
 /// XUSER_PROFILE_SETTING (40 bytes): setting id at 16, XUSER_DATA type at 24, a binary's
 /// size at 32 and pointer at 36; XUSER_READ_PROFILE_SETTING_RESULT: count, settings pointer
 const SETTING_SIZE: u32 = 40;
@@ -372,6 +433,32 @@ fn a_title_finds_the_internal_content_functions_in_xam_and_saves_with_them() {
         *address = memory.read_u32(out).unwrap();
     }
     assert_eq!(address[0], address[1]);
+    // The same buffer may be reused for a different, case-sensitive name.
+    let by_name = [handle, name as u64, out as u64];
+    memory
+        .write_bytes(name, b"XamContentCreateInternal\0")
+        .unwrap();
+    assert_eq!(
+        run(
+            xex_get_procedure_address,
+            &mut memory,
+            &mut kernel,
+            &by_name
+        ),
+        0
+    );
+    assert_eq!(memory.read_u32(out).unwrap(), address[0]);
+    memory.write_u8(name, b'x').unwrap();
+    assert_eq!(
+        run(
+            xex_get_procedure_address,
+            &mut memory,
+            &mut kernel,
+            &by_name
+        ),
+        super::super::status::ENTRYPOINT_NOT_FOUND as u64
+    );
+    assert_eq!(memory.read_u32(out).unwrap(), 0);
     assert_eq!(kernel.modules.new_thunks.len(), 1);
     assert_eq!(kernel.modules.new_thunks[0].0, address[0]);
     // A function the HLE lacks is not found (NetDll_XNetStartupEx)
@@ -397,6 +484,58 @@ fn a_title_finds_the_internal_content_functions_in_xam_and_saves_with_them() {
     let asked = [data as u64, 0];
     assert_eq!(run(delete, &mut memory, &mut kernel, &asked), 0);
     assert!(kernel.files.content.list(0xE000_0001, 1).is_empty());
+}
+
+#[test]
+fn gamer_tile_awards_resolve_both_images_and_complete_the_request() {
+    use super::ui::xam_write_gamer_tile as write;
+    use crate::kernel::profiles::Profile;
+    use frey_formats::xdbf::constants::*;
+    use frey_formats::xex::resources::Resource;
+
+    const TITLE: u32 = 0x1234_ABCD;
+    let mut s = Session::new();
+    let profile = Profile::local("Player");
+    let xuid = profile.xuid;
+    s.kernel.profiles.set_user(0, Some(profile));
+    s.image.title_id = TITLE;
+    let data = HEADER_SIZE + 2 * ENTRY_SIZE;
+    let size = (data + 3) as u32;
+    let address = s.place(size);
+    s.image.resources.push(Resource {
+        name: format!("{TITLE:08x}"),
+        address,
+        size,
+    });
+    s.memory.write(address, MAGIC).unwrap();
+    for offset in [ENTRY_TABLE_LENGTH, ENTRY_COUNT] {
+        s.memory.write_u32(address + offset as u32, 2).unwrap();
+    }
+    for (n, id, offset, length) in [(0, 7, 0, 2), (1, 8, 2, 1)] {
+        let entry = address + (HEADER_SIZE + n * ENTRY_SIZE) as u32;
+        s.memory.write_u16(entry, NAMESPACE_IMAGE).unwrap();
+        s.memory.write_u64(entry + ENTRY_ID as u32, id).unwrap();
+        s.memory
+            .write_u32(entry + ENTRY_OFFSET as u32, offset)
+            .unwrap();
+        s.memory
+            .write_u32(entry + ENTRY_LENGTH as u32, length)
+            .unwrap();
+    }
+    s.memory.write(address + data as u32, &[1, 2, 3]).unwrap();
+    let request = s.place(28);
+    let async_write = [0, 0, 7, 8, 1, request as u64];
+    assert_eq!(s.call(write, &[1, 0, 7, 8, 1, 0]), 0x4DF);
+    assert_eq!(s.call(write, &[0, 0, 7, 9, 1, 0]), 1168);
+    assert!(s.kernel.profiles.awarded_tiles.is_empty());
+    s.memory.write_u32(request, 997).unwrap();
+    assert_eq!(s.call(write, &async_write), 997);
+    assert_eq!(s.memory.read_u32(request).unwrap(), 0);
+    assert_eq!(s.call(write, &[0, TITLE.into(), 7, 8, 1, 0]), 0);
+    let tiles = &s.kernel.profiles.awarded_tiles;
+    assert_eq!(tiles.len(), 2);
+    assert_eq!(tiles[&(xuid, TITLE, 7)], [1, 2]);
+    assert_eq!(tiles[&(xuid, TITLE, 8)], [3]);
 }
 
 /// An achievement is listed as not earned, earned by the title's message, then listed with

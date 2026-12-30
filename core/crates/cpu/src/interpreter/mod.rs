@@ -213,7 +213,7 @@ impl<M: Memory> Interpreter<M> {
         let mut steps = 0;
         let mut exit = None;
         'pages: while steps < max_steps {
-            let epoch = memory.code_epoch();
+            let epoch = memory.decode_epoch();
             self.cache.sync(epoch);
             let mut pc = state.pc;
             if let Some(page) = self.cache.page(pc) {
@@ -226,7 +226,7 @@ impl<M: Memory> Interpreter<M> {
                             index += 1;
                             if index == cache::SLOTS
                                 || steps >= max_steps
-                                || memory.code_epoch() != epoch
+                                || memory.decode_epoch() != epoch
                             {
                                 state.pc = pc;
                                 if SINGLE_BLOCK {
@@ -244,7 +244,7 @@ impl<M: Memory> Interpreter<M> {
                             // Loops mostly stay in their page
                             if (target ^ pc) >> cache::PAGE_SHIFT != 0
                                 || steps >= max_steps
-                                || memory.code_epoch() != epoch
+                                || memory.decode_epoch() != epoch
                             {
                                 state.pc = target;
                                 continue 'pages;
@@ -272,7 +272,7 @@ impl<M: Memory> Interpreter<M> {
                     if SINGLE_BLOCK
                         && (matches!(flow, Flow::Branch(_))
                             || (state.pc ^ before) >> cache::PAGE_SHIFT != 0
-                            || memory.code_epoch() != epoch)
+                            || memory.decode_epoch() != epoch)
                     {
                         break;
                     }
@@ -356,7 +356,7 @@ impl<M: Memory> Interpreter<M> {
         observe: impl FnOnce(&ThreadState, &Decoder, u32, u16),
     ) -> ExecResult {
         let pc = state.pc;
-        self.cache.sync(memory.code_epoch());
+        self.cache.sync(memory.decode_epoch());
         let (handler, word, row) = match self.cache.get(pc) {
             Some(decoded) => decoded,
             None => self.decode_at(pc, memory)?,
@@ -383,13 +383,13 @@ impl<M: Memory> Interpreter<M> {
     #[cold]
     fn decode_at(&mut self, pc: u32, memory: &mut M) -> Result<(Handler<M>, u32, u16), Exit> {
         let word = loop {
-            let epoch = memory.code_epoch();
-            let fetched = memory.watch_code(pc).and_then(|()| memory.read_u32(pc));
-            if memory.code_epoch() == epoch {
+            let epoch = memory.decode_epoch();
+            let fetched = memory.fetch_for_decode(pc);
+            if memory.decode_epoch() == epoch {
                 self.cache.sync(epoch);
                 break fetched.map_err(Exit::MemoryFault)?;
             }
-            // Invalidation also clears the page watch. Retry both the watch and the fetch.
+            // Invalidation also clears the code watch. Retry both the watch and the fetch.
         };
         let instruction = self
             .decoder()

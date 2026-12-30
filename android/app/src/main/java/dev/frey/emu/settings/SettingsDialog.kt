@@ -48,6 +48,7 @@ fun SettingsDialog(settings: AppSettings, onLanguage: (AppLanguage) -> Unit, onD
     var displayMode by remember { mutableStateOf(settings.displayMode) }
     var monitoring by remember { mutableStateOf(settings.monitoring) }
     var showReport by remember { mutableStateOf(settings.showReport) }
+    var synchronousJit by remember { mutableStateOf(settings.synchronousJit) }
     val context = LocalContext.current
     var gpuDriver by remember { mutableStateOf(settings.vulkanDriver.orEmpty()) }
     var choosingDriver by remember { mutableStateOf(false) }
@@ -121,6 +122,15 @@ fun SettingsDialog(settings: AppSettings, onLanguage: (AppLanguage) -> Unit, onD
                     summary = stringResource(R.string.pref_flags_hint),
                     choice = tuDebug.ifEmpty { stringResource(R.string.pref_none) },
                     onClick = { editingTuDebug = true },
+                )
+                OptionRow(
+                    title = stringResource(R.string.pref_synchronous_jit),
+                    summary = stringResource(R.string.pref_synchronous_jit_hint),
+                    checked = synchronousJit,
+                    onChange = {
+                        synchronousJit = it
+                        settings.synchronousJit = it
+                    },
                 )
                 DisplayModeRow(displayMode) {
                     displayMode = it

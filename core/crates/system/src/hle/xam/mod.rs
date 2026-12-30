@@ -38,6 +38,12 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ("XMsgStartIORequest", messages::x_msg_start_io_request),
     ("XMsgStartIORequestEx", messages::x_msg_start_io_request_ex),
     ("XMsgCancelIORequest", messages::x_msg_cancel_io_request),
+    ("XamPartyGetUserList", user::no_active_party),
+    ("XamPartySetCustomData", user::no_active_party),
+    ("XamPartyGetBandwidth", user::no_active_party),
+    ("XamPartySendGameInvites", user::no_online_session),
+    ("XamShowPartyUI", ui::xam_show_closed_at_once),
+    ("XamShowCommunitySessionsUI", ui::xam_show_closed_at_once),
     (
         "XamSessionCreateHandle",
         messages::xam_session_create_handle,
@@ -94,6 +100,10 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     (
         "NetDll_XNetGetEthernetLinkStatus",
         net::xnet_get_ethernet_link_status,
+    ),
+    (
+        "NetDll_XNetGetBroadcastVersionStatus",
+        net::xnet_get_broadcast_version_status,
     ),
     (
         "NetDll_XNetXnAddrToMachineId",
@@ -276,6 +286,7 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ("XamUserNuiEnableBiometric", input::xam_nui_unavailable),
     ("XamUserNuiGetEnrollmentIndex", input::xam_nui_unavailable),
     ("XamUserNuiGetUserIndex", input::xam_nui_unavailable),
+    ("XamIsUIActive", ui::xam_is_ui_active),
     ("XamShowMessageBoxUI", ui::xam_show_message_box_ui),
     // The Ex form adds a trailing argument (a completion callback, unused here)
     ("XamShowMessageBoxUIEx", ui::xam_show_message_box_ui),
@@ -286,6 +297,7 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
     ("XamShowDirtyDiscErrorUI", ui::xam_show_dirty_disc_error_ui),
     ("XamUserAreUsersFriends", ui::xam_user_are_users_friends),
     ("XamReadTileToTexture", ui::xam_read_tile_to_texture),
+    ("XamWriteGamerTile", ui::xam_write_gamer_tile),
     ("XamParseGamerTileKey", ui::xam_parse_gamer_tile_key),
     (
         "XamLoaderTerminateTitle",

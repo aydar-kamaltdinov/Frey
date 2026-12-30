@@ -141,6 +141,22 @@ impl WorkerTime {
     }
 }
 
+/// Sampled when a shared cache is built. Changing the Android preference
+/// leaves sessions already in flight untouched.
+static SYNCHRONOUS_JIT: AtomicBool = AtomicBool::new(false);
+
+pub fn set_synchronous_jit(enabled: bool) {
+    SYNCHRONOUS_JIT.store(enabled, Ordering::Release);
+}
+
+fn synchronous_jit() -> bool {
+    match std::env::var("FREY_JIT_SYNC").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => SYNCHRONOUS_JIT.load(Ordering::Acquire),
+    }
+}
+
 /// Whether runs use workers: env `FREY_PARALLEL` 1 / 0 (read once), else on in the Android app
 /// (the console's six hardware threads run at once) and off on the desktop (repeatable runs)
 pub fn enabled() -> bool {
@@ -601,12 +617,19 @@ impl System {
     /// Route new work to sleeping workers and preempt lower-priority
     /// execution independently. A registered input timer needs no reminder.
     fn ready_workers(&self, now: u64, idle: &idle::Idle) -> Readied {
-        let (wake, preempt) = self
-            .kernel
-            .scheduler
-            .worker_masks::<WORKERS>(now, |worker, index, thread| {
-                idle.covers(worker, index, thread, now, &self.memory)
-            });
+        let (wake, preempt) =
+            self.kernel
+                .scheduler
+                .worker_masks::<WORKERS>(now, |worker, index, thread| {
+                    idle.covers(
+                        worker,
+                        index,
+                        thread,
+                        self.kernel.scheduler.eligible_at(thread),
+                        now,
+                        &self.memory,
+                    )
+                });
         Readied { wake, preempt }
     }
 
@@ -949,7 +972,7 @@ impl Dispatch {
                     t.runs_on(worker, WORKERS)
                         && t.runnable()
                         && !t.running()
-                        && t.poll_until <= now
+                        && scheduler.eligible_at(t) <= now
                         && t.backoff_until > now
                 })
                 .map(|t| t.backoff_until)
@@ -1157,6 +1180,11 @@ fn pick_locked(
     // The highest ready thread can yield this turn to a peer at a GPU fence.
     run.wake.dispatched(worker);
     let thread = &mut system.kernel.scheduler.threads[index];
+    system
+        .kernel
+        .scheduler
+        .issue
+        .begin(thread.processor(), &system.kernel.clock, now);
     thread.dispatched();
     thread.start_on_worker();
     if matches!(thread.status, ThreadStatus::PendingLoad(_)) {
@@ -1515,6 +1543,11 @@ fn handle_exit(
         return AfterExit::Continue;
     }
     let thread = system.kernel.scheduler.threads[index].block.id;
+    if let Exit::MemoryFault(fault) = exit {
+        if system.resolve_user_fault(index, state, fault) {
+            return AfterExit::Continue;
+        }
+    }
     let Exit::SystemCall { .. } = exit else {
         return AfterExit::Stop(Stop::Cpu {
             exit,
@@ -1800,6 +1833,11 @@ fn finish<'s, 'a>(
     let thread = &mut system.kernel.scheduler.threads[index];
     let (id, pc) = (thread.block.id, state.pc);
     std::mem::swap(&mut thread.state, state);
+    system
+        .kernel
+        .scheduler
+        .issue
+        .finish(thread.processor(), &system.kernel.clock, instructions);
     let migrated = thread.return_from_worker(&mut system.memory);
     if let (Some(ready), ThreadStatus::Ready) = (quantum.pending_load, &thread.status) {
         thread.status = ThreadStatus::PendingLoad(ready);

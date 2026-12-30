@@ -40,6 +40,10 @@ class AppSettings(context: Context) {
         get() = prefs.getString(TU_DEBUG, "").orEmpty()
         set(value) = prefs.edit { putString(TU_DEBUG, value) }
 
+    var synchronousJit: Boolean
+        get() = prefs.getBoolean(SYNCHRONOUS_JIT, false)
+        set(value) = prefs.edit { putBoolean(SYNCHRONOUS_JIT, value) }
+
     /** Frames the run menu's "Record frames" records after its snapshot (one of [RECORDED_FRAMES_CHOICES]). */
     var recordedFrames: Int
         get() = prefs.getInt(RECORDED_FRAMES, DEFAULT_RECORDED_FRAMES)
@@ -54,6 +58,7 @@ class AppSettings(context: Context) {
         private const val PREFERENCES = "settings"
         private const val TU_DEBUG = "tu_debug"
         private const val VULKAN_DRIVER = "vulkan_driver"
+        private const val SYNCHRONOUS_JIT = "synchronous_jit"
         private const val DISPLAY_MODE = "display_mode"
         private const val MONITORING = "monitoring"
         private const val SHOW_FPS = "show_fps"

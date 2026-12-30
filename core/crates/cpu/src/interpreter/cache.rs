@@ -5,7 +5,7 @@
 //! by guest page, so a step skips the fetch through the page table and the decode.
 //!
 //! The memory reports writes to pages holding decoded code by changing its
-//! [`Memory::code_epoch`]; the whole cache is then dropped. Code writes are rare (loader,
+//! [`Memory::decode_epoch`]; the whole cache is then dropped. Code writes are rare (loader,
 //! import patching), so a global flush is simpler than tracking pages back to addresses.
 
 use super::Handler;

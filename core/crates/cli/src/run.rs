@@ -751,6 +751,12 @@ fn run(arguments: &[String]) -> Result<()> {
             jit.dropped_blocks,
             jit.regenerated_blocks
         );
+        if jit.code_changes != 0 {
+            println!(
+                "jit: {} guest code changes invalidated {} native blocks in place",
+                jit.code_changes, jit.invalidated_blocks
+            );
+        }
         println!(
             "jit code: {:.1} host instructions a guest instruction on main paths; memory accesses {:.1}% of guest instructions at {:.1} host instructions each ({:.0}% of main path code)",
             jit.main_words as f64 / jit.guest_instructions.max(1) as f64,

@@ -51,8 +51,6 @@ pub fn xex_get_module_handle(call: &mut Call) -> Result<Outcome, Failure> {
 }
 
 const XAM: &str = "xam.xex";
-/// System modules a title may ask for by name; they are not loaded as guest code
-const SYSTEM_MODULES: [&str; 2] = [XAM, "xboxkrnl.exe"];
 /// Longest module name read
 const MODULE_NAME_LENGTH: u32 = 260;
 /// Block behind a module handle
@@ -63,14 +61,22 @@ const DLL_PROCESS_ATTACH: u64 = 1;
 /// XexLoadImage(name, flags, minimum version, HANDLE*): loads one of the title's modules (DLL)
 /// from its path, binds its imports and runs its entry point DllMain(handle,
 /// DLL_PROCESS_ATTACH, 0), which returns to the caller: its TRUE stands for the status (titles
-/// test the status for < 0). A module loaded before gets another reference. System modules
-/// are reported not found, as XexGetModuleHandle does (Forza Horizon 2 loads xam.xex for the
-/// XamParty* functions, 82C4FC34, and goes on without party support).
+/// test the status for < 0). A module loaded before gets another reference.
+/// XAM is already resident and uses the same handle as XexGetModuleHandle.
 pub fn xex_load_image(call: &mut Call) -> Result<Outcome, Failure> {
     let (name_at, out) = (call.argument_u32(0), call.argument_u32(3));
     let name = read_name(call, name_at)?;
     let file_name = crate::kernel::modules::file_name(&name);
-    if SYSTEM_MODULES.contains(&file_name.as_str()) {
+    if file_name == XAM {
+        let handle = xam_handle(call)?;
+        if out != 0 {
+            call.memory.write_u32(out, handle)?;
+        }
+        let count = &mut call.kernel.modules.xam_references;
+        *count = count.saturating_add(1);
+        return Ok(Outcome::Return(status::SUCCESS as u64));
+    }
+    if file_name == "xboxkrnl.exe" {
         if out != 0 {
             call.memory.write_u32(out, 0)?;
         }
@@ -117,7 +123,12 @@ pub fn xex_load_image(call: &mut Call) -> Result<Outcome, Failure> {
     if call.kernel.variables.time_stamp_bundle.is_none() {
         call.kernel.variables.time_stamp_bundle = module_variables.time_stamp_bundle;
     }
-    let handle = call.data.allocate(call.memory, MODULE_HANDLE_SIZE)?;
+    // Guest DLL users read ImageBase, SizeOfFullImage and EntryPoint
+    // directly from the handle (RuntimeHost at 822F5D84).
+    let handle = image.module_handle;
+    call.kernel
+        .image_pages
+        .register(&xex, image.base, image.size);
     call.kernel.log.push(format!(
         "XexLoadImage: {name} at {:08X}+{:#x}, entry {:08X}, {} exports, {} imports, handle {handle:08X}",
         image.base,
@@ -215,33 +226,53 @@ fn xam_procedure(call: &mut Call, ordinal: u16) -> Result<Option<u32>, Failure> 
     Ok(Some(address))
 }
 
-/// XexGetProcedureAddress(module, ordinal, address*): an export of a loaded module, or a
-/// function of xam.xex, by ordinal
+/// XexGetProcedureAddress(module, procedure, address*). A procedure with a
+/// nonzero high word points to a case-sensitive ASCII export name. Resolve
+/// it on each call since the caller can reuse the same buffer.
 pub fn xex_get_procedure_address(call: &mut Call) -> Result<Outcome, Failure> {
-    const ORDINAL_LIMIT: u32 = 0x1_0000;
-    let (handle, ordinal, out) = (
+    let (handle, procedure, out) = (
         call.argument_u32(0),
         call.argument_u32(1),
         call.argument_u32(2),
     );
-    if ordinal >= ORDINAL_LIMIT {
-        return Err(Failure::Unsupported("procedures by name".into()));
-    }
-    let address = if handle != 0 && handle == call.kernel.modules.xam_handle {
-        xam_procedure(call, ordinal as u16)?
+    let xam = handle != 0 && handle == call.kernel.modules.xam_handle;
+    let by_name = procedure > u32::from(u16::MAX);
+    let address = if by_name {
+        const LIMIT: usize = u16::MAX as usize + 1;
+        let name = call.memory.read_c_string(procedure, LIMIT)?;
+        let symbol = std::str::from_utf8(&name)
+            .ok()
+            .filter(|s| !s.is_empty() && s.len() < LIMIT && s.is_ascii());
+        if xam {
+            let ordinal = super::super::names::XAM
+                .iter()
+                .find(|(_, export)| Some(*export) == symbol);
+            match ordinal {
+                Some(&(ordinal, _)) => xam_procedure(call, ordinal)?,
+                None => None,
+            }
+        } else {
+            call.kernel
+                .modules
+                .by_handle(handle)
+                .and_then(|module| symbol.and_then(|symbol| module.exports.address_by_name(symbol)))
+        }
+    } else if xam {
+        xam_procedure(call, procedure as u16)?
     } else {
         let Some(module) = call.kernel.modules.by_handle(handle) else {
             return Err(Failure::Unsupported(format!(
                 "procedures of module handle {handle:08X}"
             )));
         };
-        module.exports.address(ordinal)
+        module.exports.address(procedure)
     };
     if out != 0 {
         call.memory.write_u32(out, address.unwrap_or(0))?;
     }
     match address {
         Some(_) => Ok(Outcome::Return(status::SUCCESS as u64)),
+        None if by_name => Ok(Outcome::Return(status::ENTRYPOINT_NOT_FOUND as u64)),
         None => Ok(Outcome::Return(status::ORDINAL_NOT_FOUND as u64)),
     }
 }
@@ -249,6 +280,11 @@ pub fn xex_get_procedure_address(call: &mut Call) -> Result<Outcome, Failure> {
 /// XexUnloadImage(module): drops a reference; the image stays mapped (no DLL_PROCESS_DETACH)
 pub fn xex_unload_image(call: &mut Call) -> Result<Outcome, Failure> {
     let handle = call.argument_u32(0);
+    if handle != 0 && handle == call.kernel.modules.xam_handle {
+        let count = &mut call.kernel.modules.xam_references;
+        *count = count.saturating_sub(1);
+        return Ok(Outcome::Return(status::SUCCESS as u64));
+    }
     let Some(module) = call.kernel.modules.by_handle(handle) else {
         return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
     };

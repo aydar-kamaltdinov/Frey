@@ -4,8 +4,7 @@
 //! Waits, events, semaphores and mutants of xboxkrnl.exe (see `kernel::objects` and
 //! `kernel::scheduler`). Ke* functions take object pointers, Nt* functions take handles.
 //! Signatures: NT (DDK); KeWaitForSingleObject, KeSetEvent, KeDelayExecutionThread also in
-//! xkelib. Object names (OBJECT_ATTRIBUTES) are ignored for now: every Nt* create makes a new
-//! object.
+//! xkelib. Named events use Xbox OBJECT_ATTRIBUTES and counted ANSI names.
 
 use frey_cpu::memory::Memory;
 
@@ -248,16 +247,105 @@ pub(crate) fn create(
     Ok((object, handle))
 }
 
+// xkelib exttypes.h (OBJECT_ATTRIBUTES) and _kernelext.h (OBJ_*).
+const OBJECT_NAME: u32 = 4;
+const ATTRIBUTES: u32 = 8;
+const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+const OBJ_OPENIF: u32 = 0x80;
+
+struct ObjectName {
+    root: u32,
+    name: Vec<u8>,
+    flags: u32,
+}
+
+impl ObjectName {
+    fn read(call: &mut Call, attributes: u32) -> Result<Option<Self>, Failure> {
+        if attributes == 0 {
+            return Ok(None);
+        }
+        let string = call.memory.read_u32(attributes.wrapping_add(OBJECT_NAME))?;
+        if string == 0 || call.memory.read_u16(string)? == 0 {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            root: call.memory.read_u32(attributes)?,
+            name: super::strings::read_ansi(call, string)?,
+            flags: call.memory.read_u32(attributes.wrapping_add(ATTRIBUTES))?,
+        }))
+    }
+
+    fn event(&self, call: &Call) -> Option<u32> {
+        call.kernel
+            .named_events
+            .iter()
+            .find_map(|(&object, (root, name))| {
+                let matches = if self.flags & OBJ_CASE_INSENSITIVE != 0 {
+                    name.eq_ignore_ascii_case(&self.name)
+                } else {
+                    name == &self.name
+                };
+                (*root == self.root && matches).then_some(object)
+            })
+    }
+}
+
+/// ObOpenObjectByName(attributes, type, parse context, handle*). Opening
+/// never creates an object. HostLoader passes ExEventObjectType in r4.
+pub fn ob_open_object_by_name(call: &mut Call) -> Result<Outcome, Failure> {
+    let attributes = call.argument_u32(0);
+    let requested = call.argument_u32(1);
+    let out = call.argument_u32(3);
+    let Some(name) = ObjectName::read(call, attributes)? else {
+        return Ok(Outcome::Return(status::INVALID_PARAMETER.into()));
+    };
+    let Some(event) = name.event(call) else {
+        return Ok(Outcome::Return(status::OBJECT_NAME_NOT_FOUND.into()));
+    };
+    if requested != 0
+        && !call
+            .image
+            .variables
+            .iter()
+            .chain(&call.kernel.modules.variables)
+            .any(|(import, address)| {
+                *address == requested && import.name == Some("ExEventObjectType")
+            })
+    {
+        return Ok(Outcome::Return(status::OBJECT_TYPE_MISMATCH.into()));
+    }
+    let handle = call.kernel.handles.insert(event);
+    call.memory.write_u32(out, handle)?;
+    Ok(Outcome::Return(status::SUCCESS.into()))
+}
+
 /// NtCreateEvent(PHANDLE, attributes, EVENT_TYPE (0 notification, 1 synchronization), state)
 pub fn nt_create_event(call: &mut Call) -> Result<Outcome, Failure> {
     let handle_out = call.argument_u32(0);
+    let attributes = call.argument_u32(1);
+    let name = ObjectName::read(call, attributes)?;
+    if let Some(name) = &name {
+        if let Some(event) = name.event(call) {
+            if name.flags & OBJ_OPENIF == 0 {
+                return Ok(Outcome::Return(status::OBJECT_NAME_COLLISION.into()));
+            }
+            let handle = call.kernel.handles.insert(event);
+            call.memory.write_u32(handle_out, handle)?;
+            return Ok(Outcome::Return(status::OBJECT_NAME_EXISTS.into()));
+        }
+    }
     let kind = if call.argument_u32(2) == 0 {
         ObjectType::NotificationEvent
     } else {
         ObjectType::SynchronizationEvent
     };
     let initial = (call.argument_u32(3) != 0) as i32;
-    let (_, handle) = create(call, EVENT_SIZE, kind, initial)?;
+    let (event, handle) = create(call, EVENT_SIZE, kind, initial)?;
+    if let Some(name) = name {
+        call.kernel
+            .named_events
+            .insert(event, (name.root, name.name));
+    }
     call.memory.write_u32(handle_out, handle)?;
     Ok(Outcome::Return(status::SUCCESS as u64))
 }
@@ -538,6 +626,7 @@ pub fn nt_close(call: &mut Call) -> Result<Outcome, Failure> {
         return Ok(Outcome::Return(status::INVALID_HANDLE as u64));
     }
     if let Some(object) = object.filter(|&o| !call.kernel.handles.has_object(o)) {
+        call.kernel.named_events.remove(&object);
         call.kernel.scheduler.ports.close(object);
         call.kernel.notifications.remove_listener(object);
         call.kernel.files.open.remove(&object);

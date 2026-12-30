@@ -515,7 +515,7 @@ pub(super) fn passive_irql(state: &ThreadState, memory: &GuestMemory) -> Option<
 
 #[cfg(test)]
 impl TickWait {
-    pub(super) fn fixture(memory: &GuestMemory, address: u32) -> Box<Self> {
+    pub(crate) fn fixture(memory: &GuestMemory, address: u32) -> Box<Self> {
         let mut iteration = Iteration::default();
         iteration.begin(memory.code_epoch(), memory.direct_ram_epoch().unwrap());
         let value = memory.checked_word(address).unwrap();

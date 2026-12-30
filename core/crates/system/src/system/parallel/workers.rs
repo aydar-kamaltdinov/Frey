@@ -46,6 +46,14 @@ struct WorkerState {
     sync_stats: crate::kernel::sync_stats::SyncStats,
 }
 
+fn code_cache(memory: &GuestMemory) -> SharedCodeCache<GuestMemory> {
+    let synchronous = super::synchronous_jit();
+    if synchronous {
+        eprintln!("jit: synchronous compilation on demand");
+    }
+    SharedCodeCache::with_synchronous_compilation(memory.view(), true, synchronous)
+}
+
 impl Workers {
     pub(in crate::system) fn register_gpu_host(&self) {
         let _ = self.wake.host.set(std::thread::current());
@@ -53,7 +61,7 @@ impl Workers {
 
     pub(in crate::system) fn for_image(memory: &GuestMemory, image: &LoadedImage) -> Self {
         let cache = enabled().then(|| {
-            let cache = SharedCodeCache::new(memory.view(), true);
+            let cache = code_cache(memory);
             if std::env::var("FREY_NO_PRECOMPILE").as_deref() != Ok("1") {
                 let functions = if image.pdata_functions.is_empty() {
                     std::slice::from_ref(&image.entry_point)
@@ -81,9 +89,7 @@ impl Workers {
             slot @ None => {
                 let fast = FastCalls::new(system);
                 system.memory.mark_watched_range();
-                let cache = self
-                    .cache
-                    .get_or_insert_with(|| SharedCodeCache::new(system.memory.view(), true));
+                let cache = self.cache.get_or_insert_with(|| code_cache(&system.memory));
                 let states = std::array::from_fn(|worker| WorkerState {
                     reservations: WorkerReservations::default(),
                     cpu: cache.worker(),
@@ -137,6 +143,9 @@ impl System {
 
     /// Runs all workers until the instruction budget, time limit or a guest stop is reached.
     pub(super) fn run_workers(&mut self, max_steps: u64, limit: Duration) -> (Stop, u64) {
+        if self.kernel.clock.paused() {
+            self.kernel.scheduler.issue = Default::default();
+        }
         let views: [GuestMemory; WORKERS] = std::array::from_fn(|_| self.memory.worker_view());
         let wake = self.workers.wake.clone();
         let observed = wake.clone();

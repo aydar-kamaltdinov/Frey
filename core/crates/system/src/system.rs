@@ -550,6 +550,9 @@ impl System {
                 .unwrap_or_default(),
             ..Kernel::default()
         };
+        kernel
+            .image_pages
+            .register(executable, image.base, image.size);
         kernel.log.extend(update_log);
         kernel.log.extend(enhancement_log);
         if let Some(update) = update {
@@ -753,6 +756,9 @@ impl System {
     }
 
     fn run_serial(&mut self, max_steps: u64, limit: Option<Duration>) -> Stop {
+        if self.kernel.clock.paused() {
+            self.kernel.scheduler.issue = Default::default();
+        }
         let end = limit.and_then(|time| std::time::Instant::now().checked_add(time));
         let mut steps = 0u64;
         // The thread of the previous turn and when that turn began (host ns)
@@ -837,8 +843,19 @@ impl System {
             let budget = quantum().min(max_steps - steps);
             let began = self.kernel.clock.elapsed_nanos();
             let thread_id = self.kernel.scheduler.threads[index].block.id;
+            let processor = self.kernel.scheduler.threads[index].processor();
+            let before = self.retired_instructions;
+            self.kernel
+                .scheduler
+                .issue
+                .begin(processor, &self.kernel.clock, now);
             self.kernel.scheduler.threads[index].dispatched();
             let (ran, stop, _) = self.run_observed(index, budget, &mut observer);
+            self.kernel.scheduler.issue.finish(
+                processor,
+                &self.kernel.clock,
+                self.retired_instructions - before,
+            );
             self.log_traced_pcs(thread_id);
             let thread = &mut self.kernel.scheduler.threads[index];
             thread.backoff_until = if !self.kernel.clock.paused()
@@ -1149,6 +1166,11 @@ impl System {
                 self.debug_print(&state);
                 state.pc = state.pc.wrapping_add(4);
                 continue;
+            }
+            if let Exit::MemoryFault(fault) = exit {
+                if self.resolve_user_fault(index, &mut state, fault) {
+                    continue;
+                }
             }
             let Exit::SystemCall { .. } = exit else {
                 stop = Some(Stop::Cpu {
@@ -1607,8 +1629,61 @@ impl System {
         hle::critical_section_waits(&mut self.memory, &self.kernel)
     }
 
+    fn resolve_user_fault(
+        &mut self,
+        index: usize,
+        state: &mut ThreadState,
+        fault: frey_cpu::memory::MemoryFault,
+    ) -> bool {
+        let thread = self.kernel.scheduler.threads[index].block.kthread;
+        if hle::xboxkrnl::user_mode::resolve_fault(&self.kernel, &mut self.memory, thread, fault) {
+            return true;
+        }
+        let Some(entry) = self
+            .kernel
+            .user_entries
+            .get_mut(&thread)
+            .and_then(|entries| entries.last_mut())
+            .filter(|entry| !entry.dispatching)
+        else {
+            return false;
+        };
+        entry
+            .dispatch(
+                &mut self.memory,
+                state,
+                self.kernel.user_dispatch_return,
+                Some(fault),
+            )
+            .is_ok()
+    }
+
     fn call_import(&mut self, index: usize, state: &mut ThreadState, call_site: u32) -> AfterCall {
         let thread_id = self.kernel.scheduler.threads[index].block.id;
+        if !self.kernel.user_entries.is_empty() {
+            let thread = self.kernel.scheduler.threads[index].block.kthread;
+            if let Some(entry) = self
+                .kernel
+                .user_entries
+                .get_mut(&thread)
+                .and_then(|entries| entries.last_mut())
+                .filter(|entry| !entry.dispatching)
+            {
+                return match entry.dispatch(
+                    &mut self.memory,
+                    state,
+                    self.kernel.user_dispatch_return,
+                    None,
+                ) {
+                    Ok(()) => AfterCall::Continue,
+                    Err(fault) => AfterCall::Stop(Stop::Cpu {
+                        exit: Exit::MemoryFault(fault),
+                        pc: call_site,
+                        thread: thread_id,
+                    }),
+                };
+            }
+        }
         if let Some(stub) = self.kernel.internal_calls.resolve(call_site) {
             use crate::kernel::InternalCall;
             let function = match stub {
@@ -3046,6 +3121,7 @@ mod audit_deep {
             ("xboxkrnl.exe", "VdRetrainEDRAM"),
             ("xboxkrnl.exe", "VdGetSystemCommandBuffer"),
             ("xam.xex", "NetDll_XNetGetEthernetLinkStatus"),
+            ("xam.xex", "NetDll_XNetGetBroadcastVersionStatus"),
         ]
         .into_iter()
         .enumerate()

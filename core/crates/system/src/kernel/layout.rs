@@ -29,6 +29,8 @@ pub mod thread {
     pub const PRIORITY: u32 = 0x70;
     pub const CREATE_PROCESS_TYPE: u32 = 0x72;
     pub const CURRENT_PROCESS_TYPE: u32 = 0x73;
+    pub const USER_MODE_DISPATCHER: u32 = 0x124;
+    pub const USER_MODE_TRAP_FRAME: u32 = 0x128;
     /// UFC Undisputed 3, 823C3DD4: after testing the thread signal, load its exit code.
     pub const EXIT_STATUS: u32 = 0x140;
     /// NFS 8262EC64 `lwz r3,0x14C(r11)` (GetCurrentThreadId)

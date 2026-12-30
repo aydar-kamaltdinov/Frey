@@ -34,7 +34,8 @@ progress from the existing GPU and memory notifications.
   zero delay at the same PC with the same integer registers and instruction
   count, a lone caller waits for the remaining fraction of the tick. This
   suppresses speculative CPU and GPU progress probes. The caller stays
-  runnable and can be preempted by a newly ready thread. Real waits and input deadlines
+  runnable and can be preempted by a newly ready thread. Real waits, core
+  throughput and input deadlines
   cannot be shortened by this notification. The shared progress path remains
   for games that publish work through ordinary memory and for GPU progress.
   In the serial scheduler there is no concurrent CPU handoff. A yielding
@@ -45,11 +46,41 @@ progress from the existing GPU and memory notifications.
   longer requests a scan. The contended lock and wait acquisition semantics
   remain in place. There is no global CPU or compiler limit.
 
+## Guest core throughput
+
+[Microsoft's Hot Chips 17 presentation, slide 6](https://old.hotchips.org/wp-content/uploads/hc_archives/hc17/3_Tue/HC17.S8/HC17.S8T4.pdf#page=6)
+gives a peak of two instructions per cycle per 3.2 GHz core. Hardware
+threads [0/1, 2/3 and 4/5 share their respective cores](https://learn.microsoft.com/en-us/previous-versions/windows/silverlight/dotnet-windows-silverlight/bb355239%28v%3Dvs.95%29).
+An in-order core does not sustain that peak. No measured rate of the Xenon is
+published. The closest hardware is the Cell PPE: the same 3.2 GHz, two issues a
+cycle, two threads, in order. [7-Zip's LZMA benchmark](https://www.7-cpu.com)
+decompresses at 1060 MIPS there on one thread and at 1500 MIPS on two.
+
+Frey gives a hardware thread 1,060,000 instructions a millisecond and a core
+1,500,000. Each retired instruction consumes one. Both schedulers charge a
+dispatch to the processor which took the registers, including across affinity
+changes. An exhausted thread or core must reach its next eligible tick before
+starting more work. The other cores and device service continue independently.
+
+Without this a loop that waits for nothing runs as fast as the host allows. The
+main loop of Far Cry 3 does so while the title loads.
+
+The rating is normalised, so it is an instruction rate only approximately, and a
+hand-tuned vector loop could beat it on the console. `FREY_NO_GUEST_PACING=1`
+leaves only the hardware's peak, to tell whether a slow title is held back here.
+
+The accounting window is a scheduling choice. Two in-flight quanta can
+cross the boundary, including a dispatch extended at raised IRQL. Excess
+is carried into subsequent ticks. Unused slots expire except for work
+already dispatched on the sibling. Frozen guest clocks bypass accounting.
+This models neither pipeline stalls nor cycle-by-cycle SMT arbitration.
+In particular, no extra delay is assigned to any OR instruction.
+
 ## Origins of host scheduling budgets
 
 The following values are Frey scheduling choices. None measures a core's
 clock rate. The same instruction budget can end sooner on a faster CPU.
-Workers can continue running immediately when there is work.
+Workers can continue immediately when there is work and guest core capacity.
 
 | Budget | Origin and purpose |
 |---|---|

@@ -195,7 +195,7 @@ impl System {
                 || !thread.runnable()
                 || thread.running()
                 || !thread.runs_on(worker, WORKERS)
-                || thread.poll_until > now
+                || scheduler.eligible_at(thread) > now
                 || scheduler.held(i, now)
             {
                 continue;
@@ -276,11 +276,17 @@ impl Idle {
         worker: usize,
         index: usize,
         thread: &GuestThread,
+        eligible: u64,
         now: u64,
         memory: &GuestMemory,
     ) -> bool {
         let armed = self.armed[worker];
-        if thread.poll_until > now && armed != 0 && armed <= thread.poll_until {
+        let check = self.check_at[worker];
+        // A shared check can precede the local timer. It stays in force even if timer
+        // duty moves: only a new pick replaces both deadlines, under the lock.
+        if eligible > now
+            && ((armed != 0 && armed <= eligible) || (now < check && check <= eligible))
+        {
             return true;
         }
         self.fences[worker].as_ref().is_some_and(|fence| {
@@ -315,7 +321,14 @@ impl Idle {
             .idle_plan_for(worker, WORKERS, now, |owner, index, thread| {
                 owner != worker
                     && self.mask & (1 << owner) != 0
-                    && !self.covers(owner, index, thread, now, &system.memory)
+                    && !self.covers(
+                        owner,
+                        index,
+                        thread,
+                        system.kernel.scheduler.eligible_at(thread),
+                        now,
+                        &system.memory,
+                    )
             })
     }
 
@@ -455,6 +468,38 @@ pub(super) fn until(now: u64, deadline: u64) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_earlier_shared_check_covers_issue_only_until_the_next_pick() {
+        let (mut system, _) = crate::system::audit_deep::import_test_system();
+        let worker = system.kernel.scheduler.threads[0].processor() as usize;
+        let bit = 1 << worker;
+        let clock = &system.kernel.clock;
+        let now = clock.next_tick(clock.system_time());
+        let due = clock.next_tick(now);
+        let check = now + ticks(Duration::from_micros(300));
+        let wake = Wake::default();
+        let mut idle = Idle::default();
+        idle.enter(worker, now, Some(check), Some(due + 100), &wake);
+        let sibling = (worker ^ 1) as u32;
+        system.kernel.scheduler.issue.begin(sibling, clock, now);
+        system.kernel.scheduler.issue.finish(
+            sibling,
+            clock,
+            crate::kernel::scheduler::issue::CORE_SLOTS,
+        );
+        assert_eq!(system.ready_workers(now, &idle).wake, 0);
+
+        // Another worker takes timer duty. The original check still runs.
+        idle.enter(worker ^ 1, now, Some(check - 100), None, &wake);
+        assert_eq!(system.ready_workers(now, &idle).wake, 0);
+        // At the next pick a later local timer no longer covers this core.
+        idle.enter(worker, check, None, Some(due + 100), &wake);
+        assert_eq!(system.ready_workers(check, &idle).wake, bit);
+        idle.enter(worker, check, None, Some(due), &wake);
+        assert_eq!(system.ready_workers(check, &idle).wake, 0);
+        assert_eq!(system.ready_workers(due, &idle).wake, bit);
+    }
 
     #[test]
     fn fence_requires_a_hint_a_live_gpu_word_and_no_ready_peer() {

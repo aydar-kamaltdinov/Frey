@@ -162,6 +162,7 @@ impl FastCall {
             }
             "XamVoiceIsActiveProcess"
             | "XamVoiceHeadsetPresent"
+            | "NetDll_XNetGetBroadcastVersionStatus"
             | "NetDll_XNetGetEthernetLinkStatus" => Self::FixedQuery(0),
             "XamGetSystemVersion" => Self::FixedQuery(crate::hle::xam::SYSTEM_VERSION as u64),
             "NetDll_XNetGetConnectStatus" => Self::FixedQuery(net::XNET_CONNECT_STATUS_LOST),
@@ -1303,6 +1304,7 @@ mod tests {
                     | "XamInputGetKeystrokeEx"
                     | "XamGetSystemVersion"
                     | "XamVoiceHeadsetPresent"
+                    | "NetDll_XNetGetBroadcastVersionStatus"
                     | "NetDll_XNetGetEthernetLinkStatus"
                     | "NetDll_XNetGetConnectStatus"
             ) && !(name.starts_with("XamNuiCamera")

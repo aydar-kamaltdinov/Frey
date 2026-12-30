@@ -26,6 +26,7 @@ use super::thread_block::ThreadBlock;
 use crate::hle::status;
 use crate::memory::GuestMemory;
 
+pub(crate) mod issue;
 mod swap;
 mod wait_index;
 mod wait_trace;
@@ -462,6 +463,7 @@ pub(crate) struct IdlePlan {
 
 #[derive(Default)]
 pub struct Scheduler {
+    pub(crate) issue: issue::Issue,
     pub(crate) sync_stats: super::sync_stats::SyncStats,
     pub(crate) ports: Ports,
     pub(crate) swaps: swap::Swaps,
@@ -839,7 +841,7 @@ impl Scheduler {
         let order = |cursor: usize| (0..count).map(move |offset| (cursor + offset) % count);
         let found = order(self.cursor).find(|&index| {
             let thread = &self.threads[index];
-            thread.runnable() && thread.backoff_until <= now && thread.poll_until <= now
+            thread.runnable() && thread.backoff_until <= now && self.eligible_at(thread) <= now
         })?;
         self.cursor = (found + 1) % count;
         Some(found)
@@ -851,7 +853,7 @@ impl Scheduler {
         self.threads
             .iter()
             .filter(|thread| thread.runnable())
-            .map(|thread| thread.backoff_until.max(thread.poll_until))
+            .map(|thread| thread.backoff_until.max(self.eligible_at(thread)))
             .filter(|&deadline| deadline > now)
             .min()
     }
@@ -912,7 +914,7 @@ impl Scheduler {
             if skip != Some(index)
                 && thread.runnable()
                 && !thread.running()
-                && thread.poll_until <= now
+                && self.eligible_at(thread) <= now
                 && !self.held(index, now)
             {
                 // In a tie prefer the first candidate at or after the cursor,
@@ -942,9 +944,16 @@ impl Scheduler {
                 && other.runs_on(worker, workers)
                 && other.runnable()
                 && !other.running()
-                && other.poll_until <= now
+                && self.eligible_at(other) <= now
                 && !self.held(i, now)
         })
+    }
+
+    /// When `thread` may run: its own poll deadline and its processor's throughput (`issue`)
+    pub(crate) fn eligible_at(&self, thread: &GuestThread) -> u64 {
+        thread
+            .poll_until
+            .max(self.issue.deadline(thread.processor()))
     }
 
     /// Whether another thread of thread `index`'s worker has a higher priority and has not
@@ -990,7 +999,7 @@ impl Scheduler {
                     continue;
                 }
                 wake |= 1 << worker;
-                if thread.poll_until <= now && thread.backoff_until <= now {
+                if self.eligible_at(thread) <= now && thread.backoff_until <= now {
                     ready[worker] = ready[worker].max(thread.priority);
                 }
             }
@@ -1040,14 +1049,16 @@ impl Scheduler {
             }
             let owner = thread.processor() as usize % workers;
             let hold = self.hold_deadline(thread, now);
+            let eligible = self.eligible_at(thread);
             if owner == worker {
-                let poll =
-                    (!thread.running() && thread.poll_until > now).then_some(thread.poll_until);
+                let poll = (!thread.running() && eligible > now).then_some(eligible);
+                // The end of a hold does not bring new instructions
+                let hold = hold.map(|until| until.max(self.issue.deadline(thread.processor())));
                 plan.local = plan.local.into_iter().chain(hold).chain(poll).min();
             }
             if !thread.running()
                 && hold.is_none()
-                && thread.poll_until <= now
+                && eligible <= now
                 && plan.ready & (1 << owner) == 0
                 && needs_wake(owner, index, thread)
             {
@@ -1816,6 +1827,81 @@ mod tests {
         s.threads[0].suspend_count = 0;
         s.threads[0].start_on_worker();
         assert_eq!(s.idle_deadline(1, 2, 10), None);
+    }
+
+    #[test]
+    fn a_waiting_poller_does_not_preempt_before_its_retry() {
+        let mut memory = GuestMemory::new();
+        memory.map(0x1000, 4096).unwrap();
+        let mut s = Scheduler {
+            threads: vec![blank_thread(), blank_thread()],
+            ..Default::default()
+        };
+        s.threads[0].start_on_worker();
+        s.threads[1].priority = 5;
+        s.threads[1].backoff_until = 20;
+        s.threads[1].tick_wait = Some(crate::system::poll::TickWait::fixture(&memory, 0x1000));
+        assert_eq!(s.worker_masks::<1>(10, |_, _, _| false), (0, 0));
+        assert_eq!(s.worker_masks::<1>(20, |_, _, _| false), (0, 1));
+    }
+
+    #[test]
+    fn a_hold_cannot_advance_its_own_issue_deadline() {
+        let clock = crate::kernel::time::Clock::default();
+        let now = clock.next_tick(clock.system_time());
+        let next = clock.next_tick(now);
+        let mut s = Scheduler {
+            threads: vec![blank_thread(), blank_thread(), blank_thread()],
+            ..Default::default()
+        };
+        s.threads[1].affinity = 1 << 3;
+        s.threads[2].affinity = 1 << 2;
+        s.threads[2].suspend_count = 1;
+        s.threads[0].held_for = Some(WakeHold {
+            waker: 1,
+            quanta: 0,
+            until: next - 100,
+        });
+        assert_eq!(s.idle_deadline(0, 2, now), Some(next - 100));
+        s.issue.begin(1, &clock, now);
+        s.issue.finish(1, &clock, issue::CORE_SLOTS);
+        assert_eq!(s.idle_deadline(0, 2, now), Some(next));
+        assert!(!s.held(0, next - 100));
+        assert_eq!(s.next_runnable_for(next - 100, 0, 2, &mut 0), None);
+        assert_eq!(s.next_runnable_for(next, 0, 2, &mut 0), Some(0));
+
+        // A different core on the same worker still gets its earlier check.
+        s.threads[2].suspend_count = 0;
+        s.threads[2].poll_until = next - 50;
+        assert_eq!(s.idle_deadline(0, 2, now), Some(next - 50));
+    }
+
+    #[test]
+    fn sibling_processors_share_issue_slots_across_both_schedulers() {
+        let clock = crate::kernel::time::Clock::default();
+        let now = clock.system_time();
+        let next = clock.next_tick(now);
+        let mut s = Scheduler {
+            threads: vec![blank_thread(), blank_thread(), blank_thread()],
+            ..Default::default()
+        };
+        s.threads[1].affinity = 2;
+        s.threads[2].affinity = 4;
+        s.issue.begin(0, &clock, now);
+        s.issue.begin(1, &clock, now);
+        s.issue.finish(1, &clock, issue::CORE_SLOTS / 2);
+        s.issue.finish(0, &clock, issue::CORE_SLOTS / 2 - 1);
+        assert_eq!(s.next_runnable_for(now, 0, 6, &mut 0), Some(0));
+        s.issue.begin(0, &clock, now);
+        s.issue.finish(0, &clock, 1);
+        assert_eq!(s.next_runnable(now), Some(2));
+        assert_eq!(s.next_runnable_for(now, 0, 6, &mut 0), None);
+        assert_eq!(s.next_runnable_for(now, 1, 6, &mut 0), None);
+        assert_eq!(s.next_runnable_for(now, 2, 6, &mut 0), Some(2));
+        assert_eq!(s.earliest_serial_ready(now), Some(next));
+        assert_eq!(s.idle_deadline(1, 6, now), Some(next));
+        assert_eq!(s.next_runnable_for(next, 1, 6, &mut 0), Some(1));
+        assert_eq!(s.next_runnable(next), Some(0));
     }
 
     #[test]

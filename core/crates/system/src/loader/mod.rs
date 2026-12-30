@@ -73,8 +73,8 @@ pub struct LoadedImage {
     pub title_id: u32,
     /// The execution info header as stored (XEX_EXECUTION_ID, XamGetExecutionId), if any
     pub execution_id: Option<[u8; EXECUTION_INFO_SIZE]>,
-    /// The title's loader entry (`module_entry`), what `XexExecutableModuleHandle` points to;
-    /// 0 for a module loaded later
+    /// Guest LDR_DATA_TABLE_ENTRY. XexExecutableModuleHandle points to the
+    /// title's entry and XexLoadImage returns that of a loaded module.
     pub module_handle: u32,
     /// Function entry points from the PE `.pdata` exception directory (background AOT prewarm)
     pub pdata_functions: Vec<u32>,
@@ -147,10 +147,12 @@ pub fn load_module(
     modules: &Modules,
 ) -> Result<(LoadedImage, frey_formats::xex::exports::Exports), LoadError> {
     let (image, base, size) = map_image(xex, memory)?;
+    let entry_point = xex.entry_point().unwrap_or(0);
     let mut loaded = LoadedImage {
         base,
         size,
-        entry_point: xex.entry_point().unwrap_or(0),
+        entry_point,
+        module_handle: module_entry::place(xex, memory, data, base, size, entry_point)?,
         tls: tls_layout(xex)?,
         resources: xex.resources().unwrap_or_default(),
         ..LoadedImage::default()
@@ -318,6 +320,7 @@ fn guest_export_binds_pointer_and_tail_jump() {
     let exports = Exports {
         first_ordinal: 5,
         addresses: vec![target, 0],
+        ..Exports::default()
     };
     let slot = imports::Import {
         address: 0,

@@ -94,10 +94,11 @@ thread_local! {
 }
 
 /// How a block configures AArch64 `FPCR[24:22]` (`FZ` and `RMode`) while it runs.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(super) enum FloatMode {
     /// No instruction depends on FPCR. Leave it untouched at entry.
     /// Helper calls and the epilogue still reset FPCR[24:22] before Rust.
+    #[default]
     None,
     /// Only scalar operations need FPCR. Clear FZ and use the ARM rounding
     /// mode cached for FPSCR[RN] so all four modes run natively.
@@ -109,6 +110,16 @@ pub(super) enum FloatMode {
     /// FPCR[24:22] = (FZ=0, RMode=0).
     Default,
 }
+
+/// A direct link from a block with the same FPCR contract can enter immediately
+/// after the mode setup. Both paths join at its final label with no scratch
+/// registers assumed live. External and indirect entries always run the setup.
+#[derive(Clone, Copy, Default)]
+pub(super) struct FloatEntry {
+    pub(super) mode: FloatMode,
+    pub(super) bytes: u8,
+}
+
 /// lfs and stfs NaNs (`interpreter::float::double_to_single_bits`): the fraction lies 29 bits
 /// higher in a double; the quiet bits
 const FRACTION_WIDTH_DIFFERENCE: u32 = 29;
@@ -299,6 +310,7 @@ pub struct Decoded {
 pub struct Translation {
     pub code: Vec<u32>,
     pub instructions: usize,
+    pub(super) float_entry: FloatEntry,
     /// Host instructions of the block's main path (slow paths after it excluded) and of its
     /// memory accesses' fast paths, and how many accesses (statistics)
     pub main_words: usize,
@@ -1066,8 +1078,15 @@ fn translate_pass(
     options: PassOptions<'_>,
 ) -> Pass {
     let mut emitter = begin_pass(asm, loop_heads, &options);
-    emitter.mark_entry();
     emitter.float_mode_at_entry();
+    // Measure the actual final pass. Loop planning can replace hardware
+    // flushing with software flushing. Both entries must record journal use.
+    let float_entry = FloatEntry {
+        mode: emitter.float_mode,
+        bytes: u8::try_from(emitter.asm.code.len() * arm64::INSTRUCTION_BYTES)
+            .expect("FPCR setup fits in a byte offset"),
+    };
+    emitter.mark_entry();
     let mut poll_end = None;
     let mut index = 0;
     while let Some((word, decoded)) = options.instructions.get(index) {
@@ -1139,7 +1158,7 @@ fn translate_pass(
         emitter.asm.restart();
         None
     } else {
-        Some(emitter.into_translation(options.instructions.len()))
+        Some(emitter.into_translation(options.instructions.len(), float_entry))
     };
     Pass {
         translation,
@@ -1150,7 +1169,7 @@ fn translate_pass(
 }
 
 impl Emitter<'_> {
-    fn into_translation(mut self, count: usize) -> Translation {
+    fn into_translation(mut self, count: usize, float_entry: FloatEntry) -> Translation {
         // Fall through at the page or block limit and after a handler that returns normally.
         let end = self
             .end
@@ -1169,6 +1188,7 @@ impl Emitter<'_> {
             branches,
             fault_sites,
             instructions: count,
+            float_entry,
             far_jumps: self.far_jumps,
             pending_links: self.pending_links,
             cold_start: self.cold_start,
@@ -2416,6 +2436,10 @@ mod tests {
     }
 
     fn compile_words(words: &[u32], options: Options) -> Translation {
+        compile_with_mark(words, options, 0)
+    }
+
+    fn compile_with_mark(words: &[u32], options: Options, usage_mark: u64) -> Translation {
         use crate::memory::FlatMemory;
         let dispatch = crate::interpreter::InstructionDispatch::<FlatMemory>::new();
         translate(
@@ -2428,12 +2452,43 @@ mod tests {
                     handler: handler as *const () as u64,
                 })
             },
-            Helpers::for_memory::<FlatMemory>(),
+            Helpers {
+                usage_mark,
+                ..Helpers::for_memory::<FlatMemory>()
+            },
             options,
             &|_| None,
             |_| false,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn float_link_entry_preserves_the_usage_mark_and_uses_the_final_loop_mode() {
+        let options = Options {
+            record_starts: true,
+            ..Options::default()
+        };
+        let scalar = compile_with_mark(&[0xFC85_302A], options, 0x1000); // fadd f4,f5,f6
+        assert_eq!(scalar.float_entry.mode, FloatMode::Scalar);
+        let entry = usize::from(scalar.float_entry.bytes) / arm64::INSTRUCTION_BYTES;
+        assert_eq!(scalar.code[entry - 1], arm64::msr_fpcr(host::CALL));
+        let mark = &scalar.code[entry..scalar.starts[0] as usize];
+        assert_eq!(mark.len(), 2);
+        assert_eq!(mark[1], arm64::strb(arm64::ZR, host::CALL, 0));
+
+        if SIDE_EXITS.with(|on| *on) && LOOP_BINDING.with(|on| *on) {
+            let body = [
+                0x1061_100A, // vaddfp v3,v1,v2
+                0x1000_0644, // mtvscr v0 falls back, forcing software flushing
+                0x4200_FFF8, // bdnz to the first instruction
+            ];
+            let vector = compile_words(&body, options);
+            assert_eq!(vector.float_entry.mode, FloatMode::Default);
+            let entry = usize::from(vector.float_entry.bytes) / arm64::INSTRUCTION_BYTES;
+            assert_eq!(vector.code[entry - 1], arm64::msr_fpcr(host::CALL));
+            assert!(entry <= vector.starts[0] as usize);
+        }
     }
 
     #[test]

@@ -8,6 +8,7 @@
 //! pages are mapped explicitly by allocations; the three physical windows translate directly.
 //! Accesses to unmapped pages fault, so wild pointers surface immediately instead of reading 0.
 
+mod aliases;
 mod fence;
 pub(crate) use fence::FenceWatch;
 pub mod map;
@@ -188,6 +189,9 @@ pub struct GuestMemory {
     pages: Arc<[AtomicU32]>,
     /// Physical pages handed out, shared by views
     pool: Arc<Mutex<PhysicalPool>>,
+    /// Serializes mapping changes, including user faults on other workers.
+    /// Take this lock before the pool lock or a RAM view change.
+    aliases: Arc<Mutex<aliases::Aliases>>,
     /// Code and GPU resource marks of physical pages, shared with the GPU thread (`pages`).
     /// Stores to flagged pages take the slow path (`Memory::fast_tables`).
     pages_state: Arc<PageState>,
@@ -270,6 +274,7 @@ impl GuestMemory {
             gpu_kick: None,
             pages: (0..PAGE_COUNT).map(|_| AtomicU32::new(0)).collect(),
             pool: Arc::new(Mutex::new(PhysicalPool::new())),
+            aliases: Arc::default(),
             pages_state,
             paged_run: None,
             gpu_readback: None,
@@ -302,6 +307,7 @@ impl GuestMemory {
             gpu_kick: self.gpu_kick.clone(),
             pages: self.pages.clone(),
             pool: self.pool.clone(),
+            aliases: self.aliases.clone(),
             pages_state: self.pages_state.clone(),
             paged_run: None,
             gpu_readback: self.gpu_readback.clone(),
@@ -360,6 +366,19 @@ impl GuestMemory {
             0 => Err(MemoryFault { address, write }),
             entry => {
                 Ok((((entry - 1) as usize) << PAGE_SHIFT) | (address & (PAGE_SIZE - 1)) as usize)
+            }
+        }
+    }
+
+    /// The mapping may have changed before the physical watch became visible.
+    /// Once the same translation is observed with the watch armed, the caller's
+    /// epoch check covers any later remap.
+    fn fetch_watched(&mut self, address: u32, compiled: bool) -> Result<u32, MemoryFault> {
+        loop {
+            let start = self.translate(address, false)?;
+            self.pages_state.mark_instruction(start, compiled);
+            if self.translate(address, false)? == start {
+                return self.read_u32(address);
             }
         }
     }
@@ -554,8 +573,11 @@ impl GuestMemory {
 
     /// A clean poll guard permits scheduler reads, but never direct guest stores.
     pub(crate) fn checked_word(&self, address: u32) -> Option<u32> {
-        let (_, words) =
+        let (page, words) =
             self.ram_words_allowing(address, 1, pages::PAGE_POLL | pages::PAGE_STORE_TRAP)?;
+        if self.pages_state.poll_dirty(page) {
+            return None;
+        }
         Some(u32::from_be(words[0].load(Ordering::Acquire)))
     }
 
@@ -647,6 +669,13 @@ impl GuestMemory {
         self.translate(address, false).is_ok()
     }
 
+    /// Physical frame backing the guest address, including virtual images.
+    pub(crate) fn physical_frame(&self, address: u32) -> Option<u32> {
+        self.translate(address, false)
+            .ok()
+            .map(|offset| offset as u32 & !(PAGE_SIZE - 1))
+    }
+
     /// Takes a contiguous, aligned physical range inside `[low, high)` (byte addresses);
     /// returns its physical address. Recycled pages are zeroed; virgin OS-zeroed pages skip
     /// redundant faulting under the kernel lock.
@@ -661,6 +690,8 @@ impl GuestMemory {
         let step = (alignment.max(PAGE_SIZE) / PAGE_SIZE) as usize;
         let first = low.div_ceil(PAGE_SIZE) as usize;
         let last = ((high as u64).min(PHYSICAL_SIZE as u64) / PAGE_SIZE as u64) as usize;
+        let aliases = self.aliases.clone();
+        let mut mapping = aliases.lock().unwrap_or_else(|p| p.into_inner());
         let (start, needs_zero) = self
             .pool
             .lock()
@@ -669,6 +700,7 @@ impl GuestMemory {
         if !self.prepare_frames(start..start + pages, needs_zero) {
             return None;
         }
+        mapping.allocated(start..start + pages);
         Some(frame_address(start))
     }
 
@@ -688,14 +720,20 @@ impl GuestMemory {
     /// Returns a physical range to the pool and marks the freed pages touched so any
     /// GPU resource watching them is invalidated immediately.
     pub fn free_physical_range(&mut self, physical: u32, size: u32) {
-        let pages_state = self.pages_state.clone();
-        let _ram_change = pages_state.change_ram_view();
         let first = (physical >> PAGE_SHIFT) as usize;
         let pages = size.div_ceil(PAGE_SIZE) as usize;
         let end = (first + pages).min(PHYSICAL_PAGE_COUNT);
         if first >= end {
             return;
         }
+        let aliases = self.aliases.clone();
+        let mut mapping = aliases.lock().unwrap_or_else(|p| p.into_inner());
+        let pages_state = self.pages_state.clone();
+        let _ram_change = pages_state.change_ram_view();
+        mapping.release_physical(self, first..end);
+        // The frames are no longer borrowable and stay out of the pool
+        // until publication. Other allocations must not wait on GPU I/O.
+        drop(mapping);
         if !self.discard_resolves(first..end) {
             return;
         }
@@ -754,6 +792,8 @@ impl GuestMemory {
         if first + pages > PAGE_COUNT {
             return Err(fault);
         }
+        let aliases = self.aliases.clone();
+        let _mapping = aliases.lock().unwrap_or_else(|p| p.into_inner());
         let unmapped: Vec<usize> = (first..first + pages)
             .filter(|&p| self.page_entry(p) == 0)
             .collect();
@@ -804,15 +844,19 @@ impl GuestMemory {
         Ok(())
     }
 
-    /// Releases the mapping of a range (the physical pages return to the pool).
+    /// Releases a range, returning only owned physical pages to the pool.
     /// Coalesces contiguous virtual runs into a single fastmem `unmap` syscall per run and
     /// clears page table entries before returning frames to the pool under a single lock.
     pub fn unmap(&mut self, address: u32, size: u32) {
-        let pages_state = self.pages_state.clone();
-        let _ram_change = pages_state.change_ram_view();
         let first = (address >> PAGE_SHIFT) as usize;
         let pages = size.div_ceil(PAGE_SIZE) as usize;
         let windows = (PHYSICAL_64K_BASE >> PAGE_SHIFT) as usize;
+        // Remove borrowed views first. Only the remaining pages own their frames.
+        let aliases = self.aliases.clone();
+        let mut mapping = aliases.lock().unwrap_or_else(|p| p.into_inner());
+        let pages_state = self.pages_state.clone();
+        let _ram_change = pages_state.change_ram_view();
+        mapping.release_virtual(self, first..first + pages);
         let mut freed = Vec::new();
         let mut run_start = 0usize;
         let mut run_frames: Vec<usize> = Vec::new();
@@ -1703,6 +1747,18 @@ impl Memory for GuestMemory {
             })?
     }
 
+    fn fetch_instruction(&mut self, address: u32) -> Result<u32, MemoryFault> {
+        self.fetch_watched(address, true)
+    }
+
+    fn fetch_for_decode(&mut self, address: u32) -> Result<u32, MemoryFault> {
+        self.fetch_watched(address, false)
+    }
+
+    fn decode_epoch(&self) -> u64 {
+        self.pages_state.decode_epoch()
+    }
+
     fn watch_code(&mut self, address: u32) -> Result<(), MemoryFault> {
         let start = self.translate(address, false)?;
         self.pages_state.mark_code(start >> PAGE_SHIFT);
@@ -1712,6 +1768,14 @@ impl Memory for GuestMemory {
     #[inline(always)]
     fn code_epoch(&self) -> u64 {
         self.pages_state.code_epoch()
+    }
+
+    fn code_physical_address(&self, pc: u32) -> Option<u32> {
+        self.translate(pc, false).ok().map(|offset| offset as u32)
+    }
+
+    fn code_changes_since(&self, epoch: u64) -> Option<(u64, Vec<std::ops::Range<u32>>)> {
+        self.pages_state.code_changes_since(epoch)
     }
 
     fn code_epoch_counter(&self) -> Option<Arc<std::sync::atomic::AtomicU64>> {
@@ -2019,6 +2083,32 @@ mod tests {
         if let Some(fastmem) = frey_cpu::fastmem::Fastmem::new(PHYSICAL_SIZE) {
             check(GuestMemory::with_pages(PageState::new(Some(fastmem))));
         }
+    }
+
+    #[test]
+    fn generated_code_and_heap_data_can_share_a_page() {
+        let mut memory = GuestMemory::new();
+        let base = 0x8200_0000;
+        memory.map(base, SIZE_64K).unwrap();
+        let physical = memory.physical_frame(base).unwrap();
+        let alias = physical_to_window(physical, PHYSICAL_64K_BASE);
+        memory.write_u32(base + 0xC4, 0x4400_0002).unwrap();
+        assert_eq!(memory.fetch_instruction(base + 0xC4).unwrap(), 0x4400_0002);
+        let epoch = memory.code_epoch();
+        memory.write_u32(alias + 0x28, 1).unwrap();
+        memory.write_u32(alias + 0xC0, 0).unwrap();
+        memory.write_u32(base + 0xC8, 2).unwrap();
+        assert_eq!(memory.code_epoch(), epoch);
+        memory.write_u8(alias + 0xC7, 0).unwrap();
+        assert_ne!(memory.code_epoch(), epoch);
+        // Check a byte range that starts in a different mask and
+        // overlaps the first byte of a watched word in its final mask.
+        memory.fetch_instruction(base + 0x200).unwrap();
+        let epoch = memory.code_epoch();
+        memory.write_bytes(base + 0xC4, &[0; 0x13C]).unwrap();
+        assert_eq!(memory.code_epoch(), epoch);
+        memory.write_bytes(alias + 0xF9, &[1; 0x108]).unwrap();
+        assert_ne!(memory.code_epoch(), epoch);
     }
 
     #[test]
@@ -2854,6 +2944,8 @@ mod audit_frey_memory {
         assert_eq!(memory.peek_u32(addr), Some(7));
         assert!(!guard.unchanged());
         assert_eq!(memory.checked_word(addr), None);
+        // The page stays owned: a second guard would hide the write
+        assert!(cpu.observe_word(addr).is_none());
         drop(guard);
         assert!(cpu.observe_word(addr).unwrap().unchanged());
     }

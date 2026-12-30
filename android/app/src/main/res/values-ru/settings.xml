@@ -10,6 +10,8 @@
     <string name="pref_driver_hint">Выберите системный драйвер или установите Turnip из ZIP-архива.</string>
     <string name="pref_system">Системный</string>
     <string name="pref_flags_hint">Флаги установленного драйвера Turnip через запятую (gmem,nolrz)</string>
+    <string name="pref_synchronous_jit">Синхронная компиляция JIT</string>
+    <string name="pref_synchronous_jit_hint">При первом запуске блока поток ждёт завершения компиляции вместо выполнения блока в интерпретаторе.</string>
     <string name="pref_none">Нет</string>
     <string name="pref_display_mode">Формат изображения</string>
     <string name="pref_stretch">Растянуть</string>

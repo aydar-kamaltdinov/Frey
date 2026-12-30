@@ -247,6 +247,16 @@ pub extern "system" fn Java_dev_frey_emu_core_NativeCore_setGameLanguage(
     frey_system::kernel::xconfig::set_language(language);
 }
 
+/// Choose how workers handle a cold block in the next session.
+#[no_mangle]
+pub extern "system" fn Java_dev_frey_emu_core_NativeCore_setSynchronousJit(
+    _env: JNIEnv,
+    _class: JClass,
+    enabled: jboolean,
+) {
+    frey_system::system::parallel::set_synchronous_jit(enabled != JNI_FALSE);
+}
+
 /// The enhancements sessions opened from now on apply: their ids, comma separated (empty:
 /// none; null: each one's default)
 #[no_mangle]

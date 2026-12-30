@@ -117,6 +117,16 @@ pub const EXPORT_OFFSETS: usize = 11;
 /// Upper bound for a module's export count
 pub const EXPORT_MAX_COUNT: u32 = 0x1_0000;
 
+/// IMAGE_EXPORT_DIRECTORY (Microsoft PE/COFF, Export Directory Table).
+/// XEX stores the directory's RVA and size in KEY_EXPORTS_BY_NAME.
+pub const EXPORT_DIRECTORY_SIZE: usize = 0x28;
+pub const EXPORT_ORDINAL_BASE: usize = 0x10;
+pub const EXPORT_FUNCTION_COUNT: usize = 0x14;
+pub const EXPORT_NAME_COUNT: usize = 0x18;
+pub const EXPORT_FUNCTION_TABLE: usize = 0x1C;
+pub const EXPORT_NAME_TABLE: usize = 0x20;
+pub const EXPORT_ORDINAL_TABLE: usize = 0x24;
+
 /// Resource info: u32 size, then entries of name[8], address, size
 pub const RESOURCE_ENTRY_SIZE: usize = 16;
 pub const RESOURCE_NAME_SIZE: usize = 8;

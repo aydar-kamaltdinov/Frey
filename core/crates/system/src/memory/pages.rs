@@ -22,6 +22,8 @@
 
 mod dma;
 
+use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
@@ -35,13 +37,116 @@ use super::map::*;
 
 /// Page flags: decoded by the CPU / a GPU resource is made from it
 pub const PAGE_CODE: u8 = 1 << 0;
+const PAGE_DECODE: u8 = 1 << 5;
+
+/// The compiler and interpreter can observe different physical words.
+/// A store invalidates only the caches that have actually read that word.
+struct CodeWatch<T> {
+    epoch: Arc<AtomicU64>,
+    state: std::sync::Mutex<T>,
+    words: Box<[CodeWords]>,
+}
+
+impl<T> CodeWatch<T> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, T> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+impl<T: Default> Default for CodeWatch<T> {
+    fn default() -> Self {
+        Self {
+            epoch: Default::default(),
+            state: Default::default(),
+            words: (0..PHYSICAL_PAGE_COUNT)
+                .map(|_| CodeWords::default())
+                .collect(),
+        }
+    }
+}
+
+const INSTRUCTION_BYTES: usize = 4;
+const BITS: usize = u64::BITS as usize;
+const MASKS: usize = PAGE_SIZE as usize / INSTRUCTION_BYTES / BITS;
+
+/// One bit per physical instruction word. The runtime can put generated
+/// code and allocator data in the same page. Allocate only for code pages.
+#[derive(Default)]
+struct CodeWords(std::sync::OnceLock<Box<[AtomicU64; MASKS]>>);
+
+impl CodeWords {
+    fn masks(&self) -> &[AtomicU64; MASKS] {
+        self.0
+            .get_or_init(|| Box::new(std::array::from_fn(|_| AtomicU64::new(0))))
+    }
+
+    fn mark(&self, offset: usize) {
+        let word = offset / INSTRUCTION_BYTES;
+        let mask = &self.masks()[word / BITS];
+        let bit = 1 << (word % BITS);
+        if mask.load(Ordering::Acquire) & bit == 0 {
+            mask.fetch_or(bit, Ordering::AcqRel);
+        }
+    }
+
+    fn range_masks(&self, start: usize, end: usize) -> impl Iterator<Item = (&AtomicU64, u64)> {
+        let first = start / INSTRUCTION_BYTES;
+        let last = (end - 1) / INSTRUCTION_BYTES;
+        let masks = self.masks();
+        (first / BITS..=last / BITS).map(move |i| {
+            let lo = first.saturating_sub(i * BITS);
+            let hi = (last - i * BITS).min(BITS - 1);
+            (&masks[i], (u64::MAX << lo) & (u64::MAX >> (BITS - 1 - hi)))
+        })
+    }
+
+    fn overlaps(&self, start: usize, end: usize) -> bool {
+        self.range_masks(start, end)
+            .any(|(mask, bits)| mask.load(Ordering::Acquire) & bits != 0)
+    }
+
+    fn clear(&self, start: usize, end: usize) -> bool {
+        let mut changed = false;
+        for (mask, bits) in self.range_masks(start, end) {
+            changed |= mask.fetch_and(!bits, Ordering::AcqRel) & bits != 0;
+        }
+        changed
+    }
+
+    fn fill(&self, value: u64) {
+        for mask in self.masks() {
+            mask.store(value, Ordering::Release);
+        }
+    }
+}
 pub const PAGE_GPU: u8 = 1 << 1;
 /// The GPU is waiting on a word of this page. Only overlapping stores wake it.
 pub const PAGE_WAKE: u8 = 1 << 2;
-/// The scheduler is polling this page. The first write marks it dirty and wakes it.
-pub(super) const PAGE_POLL: u8 = 1 << 5;
-const POLL_DIRTY: u8 = 1 << 6;
-/// Stores to decoded code named in the log (each drops all compiled code; more are only counted)
+/// The scheduler is polling this page. The first write clears the flag and wakes it.
+pub(super) const PAGE_POLL: u8 = 1 << 6;
+
+/// Every flag has a bit of its own
+const _: () = {
+    let flags = [
+        PAGE_CODE,
+        PAGE_GPU,
+        PAGE_WAKE,
+        PAGE_STORE_TRAP,
+        PAGE_GPU_READ,
+        PAGE_DECODE,
+        PAGE_POLL,
+        dma::PAGE_DMA,
+    ];
+    let (mut seen, mut i) = (0, 0);
+    while i < flags.len() {
+        assert!(flags[i].is_power_of_two() && seen & flags[i] == 0);
+        seen |= flags[i];
+        i += 1;
+    }
+};
+/// Keep one physical byte range for each of the latest compiled code epochs.
+const CODE_HISTORY: usize = 256;
+/// Limit the number of changes printed to the log.
 const CODE_CHANGES_LOGGED: u64 = 100;
 
 /// What a watched page holds, by the last watch that protected it: the report counts
@@ -276,8 +381,9 @@ pub(crate) struct PollGuard {
 impl Drop for PollGuard {
     fn drop(&mut self) {
         let _views = self.pages.lock_views();
-        let old = self.pages.clear_flags(self.page, PAGE_POLL | POLL_DIRTY);
-        if old & !(PAGE_POLL | POLL_DIRTY) == 0 {
+        self.pages.poll_owned[self.page].store(false, Ordering::Release);
+        let old = self.pages.clear_flags(self.page, PAGE_POLL);
+        if old & !PAGE_POLL == 0 {
             if let Some(fastmem) = &self.pages.fastmem {
                 self.pages.opened_runs(self.page, self.address, |a, n| {
                     change_protection(fastmem, a, n, true)
@@ -301,7 +407,7 @@ impl PollGuard {
     }
 }
 
-/// Read-only view of the dirty bit for a sleeping worker. Only PollGuard
+/// Read-only view of the poll flag for a sleeping worker. Only PollGuard
 /// owns the protection. Dropping this snapshot cannot reopen a page or
 /// take the view lock while the worker holds its sleep lock.
 pub(crate) struct PollPage {
@@ -320,6 +426,8 @@ pub struct PageState {
     pub(super) reservation_clock: Arc<frey_cpu::state::ReservationClock>,
     pub(super) reservations: Option<super::reservations::Reservations>,
     poll_waker: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Pages with a live `PollGuard`. Changed under the views lock.
+    poll_owned: Box<[AtomicBool]>,
     pub(super) fences: super::fence::Fences,
     ram_epoch: AtomicU64,
     /// Per physical page: PAGE_CODE, PAGE_GPU
@@ -346,10 +454,8 @@ pub struct PageState {
     /// Each range keeps its own: one texture's check no longer took a shared dirty flag
     /// from another made from the same page
     seen: std::sync::Mutex<frey_gpu::fast_hash::FastMap<(usize, usize), u32>>,
-    /// Changes when a code page is written or remapped (`Memory::code_epoch`)
-    code_epoch: Arc<AtomicU64>,
-    /// The pages marked PAGE_CODE: a code write clears these, not every page's flags
-    code_pages: std::sync::Mutex<Vec<u32>>,
+    compiled: CodeWatch<VecDeque<Range<u32>>>,
+    decoded: CodeWatch<Vec<u32>>,
     gpu_wait: std::sync::Mutex<GpuWait>,
     /// The fastmem reservation, when the host has one: views of flagged pages are read-only
     fastmem: Option<Fastmem>,
@@ -475,12 +581,15 @@ impl PageState {
                 .map(|_| AtomicU64::new(0))
                 .collect(),
             seen: Default::default(),
-            code_epoch: Arc::new(AtomicU64::new(0)),
-            code_pages: Default::default(),
+            compiled: Default::default(),
+            decoded: Default::default(),
             gpu_wait: Default::default(),
             gpu_read_pages: AtomicU32::new(0),
             gpu_failure: Default::default(),
             poll_waker: Default::default(),
+            poll_owned: (0..PHYSICAL_PAGE_COUNT)
+                .map(|_| AtomicBool::new(false))
+                .collect(),
             ram_epoch: AtomicU64::new(0),
             gpu_readers: Default::default(),
         };
@@ -544,12 +653,10 @@ impl PageState {
         *self.poll_waker.lock().unwrap_or_else(|e| e.into_inner()) = wake;
     }
 
-    // A concurrent drop can release both bits. Never set the dirty bit on its own.
+    // The page stays owned until its guard drops, so nobody can set the flag again and hide
+    // this write. A concurrent drop leaves nothing to clear.
     fn invalidate_poll(&self, page: usize) {
-        let prior = self.flags[page].try_update(Ordering::AcqRel, Ordering::Acquire, |bits| {
-            (bits & (PAGE_POLL | POLL_DIRTY) == PAGE_POLL).then_some(bits | POLL_DIRTY)
-        });
-        if prior.is_ok() {
+        if self.clear_flags(page, PAGE_POLL) & PAGE_POLL != 0 {
             let wake = self
                 .poll_waker
                 .lock()
@@ -561,14 +668,22 @@ impl PageState {
         }
     }
 
+    /// A watched page was written, and its guard has yet to drop
+    pub(super) fn poll_dirty(&self, page: usize) -> bool {
+        self.poll_owned[page].load(Ordering::Acquire) && self.flags(page) & PAGE_POLL == 0
+    }
+
     pub(super) fn observe(self: &Arc<Self>, page: usize, address: u32) -> Option<PollGuard> {
         let _views = self.lock_views();
-        let bits = &self.flags[page];
-        let old = bits
+        if self.poll_owned[page].load(Ordering::Acquire) {
+            return None;
+        }
+        let old = self.flags[page]
             .try_update(Ordering::AcqRel, Ordering::Acquire, |flags| {
                 (flags & !PAGE_STORE_TRAP == 0).then_some(flags | PAGE_POLL)
             })
             .ok()?;
+        self.poll_owned[page].store(true, Ordering::Release); // after the flag: never looks dirty
         if old == 0 {
             self.close_views(&[page]);
         }
@@ -895,7 +1010,7 @@ impl PageState {
             "past-gpu-wait"
         } else if flags & PAGE_GPU_READ != 0 {
             "gpu-read"
-        } else if flags & PAGE_CODE != 0 {
+        } else if flags & (PAGE_CODE | PAGE_DECODE) != 0 {
             "code"
         } else if flags & PAGE_POLL != 0 {
             "poll"
@@ -1270,11 +1385,25 @@ impl PageState {
     }
 
     pub fn code_epoch(&self) -> u64 {
-        self.code_epoch.load(Ordering::Acquire)
+        self.compiled.epoch.load(Ordering::Acquire)
+    }
+
+    /// Read a consistent suffix without consuming it: compiler views can
+    /// have different starting epochs. A gap requires a full invalidation.
+    pub(super) fn code_changes_since(&self, epoch: u64) -> Option<(u64, Vec<Range<u32>>)> {
+        let history = self.compiled.lock();
+        let current = self.code_epoch();
+        let count = usize::try_from(current.checked_sub(epoch)?).ok()?;
+        let first = history.len().checked_sub(count)?;
+        Some((current, history.range(first..).cloned().collect()))
+    }
+
+    pub(super) fn decode_epoch(&self) -> u64 {
+        self.decoded.epoch.load(Ordering::Acquire)
     }
 
     pub(super) fn code_epoch_counter(&self) -> Arc<AtomicU64> {
-        self.code_epoch.clone()
+        self.compiled.epoch.clone()
     }
 
     fn gpu_wait(&self) -> std::sync::MutexGuard<'_, GpuWait> {
@@ -1307,25 +1436,54 @@ impl PageState {
         }
     }
 
-    /// Publishes the code flag only after fastmem protection is in place. A second watcher
-    /// can use the flag without waiting on the view lock. Keep the flag and its list entry
-    /// under the same lock as invalidation so neither can outlive the other.
-    pub fn mark_code(&self, page: usize) {
+    /// The caller holds the corresponding watch lock. Publish the code
+    /// flag only after all fastmem aliases have become read-only.
+    fn arm_code_page(&self, page: usize, flag: u8) {
         let flags = &self.flags[page];
-        if flags.load(Ordering::Acquire) & PAGE_CODE != 0 {
+        let _views = self.lock_views();
+        if flags.load(Ordering::Relaxed) == 0 {
+            self.close_views(&[page]);
+        }
+        flags.fetch_or(flag, Ordering::Release);
+    }
+
+    /// Full-page watches are still available to users of Memory::watch_code.
+    pub fn mark_code(&self, page: usize) {
+        let _history = self.compiled.lock();
+        if self.flags(page) & PAGE_CODE == 0 {
+            self.arm_code_page(page, PAGE_CODE);
+        }
+        self.compiled.words[page].fill(u64::MAX);
+    }
+
+    pub fn mark_instruction(&self, physical: usize, compiled: bool) {
+        let page = physical >> PAGE_SHIFT;
+        let offset = physical & (PAGE_SIZE as usize - 1);
+        if compiled {
+            let words = &self.compiled.words[page];
+            // A concurrent invalidation of an existing mark is covered by
+            // the compiler's epoch check. Adding a mark must serialize with
+            // removing the last mark and lifting the page protection.
+            if self.flags[page].load(Ordering::Acquire) & PAGE_CODE != 0
+                && words.overlaps(offset, offset + 1)
+            {
+                return;
+            }
+            let _history = self.compiled.lock();
+            if self.flags(page) & PAGE_CODE == 0 {
+                self.arm_code_page(page, PAGE_CODE);
+            }
+            words.mark(offset);
             return;
         }
-        // Lock order: code pages before views, also used by code_changed.
-        let mut code_pages = self.code_pages.lock().unwrap_or_else(|p| p.into_inner());
-        let _views = self.lock_views();
-        let old = flags.load(Ordering::Relaxed);
-        if old & PAGE_CODE == 0 {
-            if old == 0 {
-                self.close_views(&[page]);
+        if self.flags[page].load(Ordering::Acquire) & PAGE_DECODE == 0 {
+            let mut pages = self.decoded.lock();
+            if self.flags(page) & PAGE_DECODE == 0 {
+                self.arm_code_page(page, PAGE_DECODE);
+                pages.push(page as u32);
             }
-            flags.fetch_or(PAGE_CODE, Ordering::Release);
-            code_pages.push(page as u32);
         }
+        self.decoded.words[page].mark(offset);
     }
 
     /// Notes a write to physical bytes `start..start + length`: decoded code there is stale,
@@ -1429,7 +1587,7 @@ impl PageState {
 
     /// Who waits for a word of this page to change looks at it again
     fn wake_pollers(&self, page: usize, flags: u8, start: usize, end: usize) {
-        if flags & (PAGE_POLL | POLL_DIRTY) == PAGE_POLL {
+        if flags & PAGE_POLL != 0 {
             self.invalidate_poll(page);
         }
         if flags & PAGE_WAKE != 0 {
@@ -1452,12 +1610,19 @@ impl PageState {
         };
         let pages = first..last + 1;
         let mut code = false;
+        let mut decoded = false;
         for page in pages.clone() {
             let flags = self.flags(page);
             if flags & !PAGE_STORE_TRAP == 0 {
                 continue;
             }
-            code |= flags & PAGE_CODE != 0;
+            if flags & (PAGE_CODE | PAGE_DECODE) != 0 {
+                let base = page << PAGE_SHIFT;
+                let lo = start.saturating_sub(base);
+                let hi = (end - base).min(PAGE_SIZE as usize);
+                code |= flags & PAGE_CODE != 0 && self.compiled.words[page].overlaps(lo, hi);
+                decoded |= flags & PAGE_DECODE != 0 && self.decoded.words[page].overlaps(lo, hi);
+            }
             self.wake_pollers(page, flags, start, end);
             // The flag cleared before the count: a watch in between sees the new count
             // after its mark, or marks again after the clear (the range then looks dirty once
@@ -1487,28 +1652,80 @@ impl PageState {
                 self.publish_gpu_write(texture);
             }
         }
+        if decoded {
+            self.invalidate_decoded();
+        }
         if code {
-            let epoch = self.code_epoch.load(Ordering::Relaxed) + 1;
-            if epoch <= CODE_CHANGES_LOGGED {
+            if let Some(epoch) = self
+                .invalidate_compiled(start..end)
+                .filter(|&epoch| epoch <= CODE_CHANGES_LOGGED)
+            {
                 eprintln!(
-                    "warning: a store to decoded code (physical {:08X}..{:08X}): every worker's compiled code is dropped (code change {epoch})",
-                    (pages.start << PAGE_SHIFT) as u32,
-                    (pages.end << PAGE_SHIFT) as u32
+                    "warning: a store to compiled code (physical {start:08X}..{end:08X}, code change {epoch})"
                 );
             }
-            self.code_changed();
         }
     }
 
-    /// Drops all code marks; the decode cache re-marks pages as it decodes them again.
-    #[cold]
-    fn code_changed(&self) {
-        // Only the marked pages (a write to code walked all 131072 flags, 130 µs a write)
-        let mut pages = self.code_pages.lock().unwrap_or_else(|p| p.into_inner());
-        for page in pages.drain(..) {
-            self.clear_flags(page as usize, PAGE_CODE);
+    pub(super) fn invalidate_code(&self, frames: std::ops::Range<usize>) {
+        if frames
+            .clone()
+            .any(|page| self.flags(page) & PAGE_DECODE != 0)
+        {
+            self.invalidate_decoded();
         }
-        self.code_epoch.fetch_add(1, Ordering::Release);
+        if frames.clone().any(|page| self.flags(page) & PAGE_CODE != 0) {
+            self.invalidate_compiled(frames.start << PAGE_SHIFT..frames.end << PAGE_SHIFT);
+        }
+    }
+
+    /// The interpreter still drops its entire decode cache at once.
+    #[cold]
+    fn invalidate_decoded(&self) {
+        let mut pages = self.decoded.lock();
+        for page in pages.drain(..) {
+            self.clear_flags(page as usize, PAGE_DECODE);
+            self.decoded.words[page as usize].fill(0);
+        }
+        self.decoded.epoch.fetch_add(1, Ordering::Release);
+    }
+
+    /// A physical store can affect code compiled through several guest
+    /// addresses. Preserve every other watch, even within the same page.
+    /// Publish the byte range and its epoch together under the same lock.
+    #[cold]
+    fn invalidate_compiled(&self, bytes: Range<usize>) -> Option<u64> {
+        let (first, last) = Self::page_bounds(bytes.start, bytes.end)?;
+        let mut history = self.compiled.lock();
+        let mut changed = false;
+        for page in first..=last {
+            if self.flags(page) & PAGE_CODE == 0 {
+                continue;
+            }
+            let base = page << PAGE_SHIFT;
+            let lo = bytes.start.saturating_sub(base);
+            let hi = (bytes.end - base).min(PAGE_SIZE as usize);
+            let words = &self.compiled.words[page];
+            if words.clear(lo, hi) {
+                changed = true;
+                if !words.overlaps(0, PAGE_SIZE as usize) {
+                    self.clear_flags(page, PAGE_CODE);
+                }
+            }
+        }
+        if !changed {
+            return None;
+        }
+        if history.len() == CODE_HISTORY {
+            history.pop_front();
+        }
+        history.push_back(bytes.start as u32..bytes.end.min(PHYSICAL_SIZE) as u32);
+        Some(
+            self.compiled
+                .epoch
+                .fetch_add(1, Ordering::Release)
+                .wrapping_add(1),
+        )
     }
 
     /// Changes whenever a watched page was written (any page's GPU version changed)
@@ -2115,6 +2332,101 @@ mod epoch_tests {
     const REPLACEMENT: u32 = 0x3860_0002; // li r3,2
 
     #[test]
+    fn compiled_changes_keep_unwritten_words_and_other_pages_armed() {
+        let mut memory = GuestMemory::new();
+        let mut writer = memory.view();
+        let alias = physical_to_window(PHYSICAL, PHYSICAL_4K_BASE);
+        assert_eq!(memory.code_physical_address(alias + 7), Some(PHYSICAL + 7));
+        for offset in [0, 252, 256, 260, PAGE_SIZE] {
+            memory.fetch_instruction(ADDRESS + offset).unwrap();
+        }
+        memory.fetch_for_decode(ADDRESS + 8).unwrap();
+        let decoded = memory.decode_epoch();
+        let start = memory.code_epoch();
+        // The middle two instructions straddle a mask boundary. A byte
+        // in either word suffices, and neither word needs a second drop.
+        writer.write_bytes(alias + 255, &[1, 2]).unwrap();
+        writer.write_u32(alias + 252, 3).unwrap();
+        writer.write_u8(alias + 259, 4).unwrap();
+        assert_eq!(memory.code_epoch(), start + 1);
+        writer.write_u8(alias + 3, 5).unwrap();
+        writer.write_u32(ADDRESS + 260, 6).unwrap();
+        let page = (PHYSICAL >> PAGE_SHIFT) as usize;
+        assert_eq!(memory.pages_state.flags(page) & PAGE_CODE, 0);
+        assert_eq!(memory.pages_state.flags(page) & PAGE_DECODE, PAGE_DECODE);
+        assert_eq!(memory.decode_epoch(), decoded);
+        writer.write_physical(PHYSICAL + PAGE_SIZE, 7);
+        let expected = vec![
+            PHYSICAL + 255..PHYSICAL + 257,
+            PHYSICAL + 3..PHYSICAL + 4,
+            PHYSICAL + 260..PHYSICAL + 264,
+            PHYSICAL + PAGE_SIZE..PHYSICAL + PAGE_SIZE + 4,
+        ];
+        assert_eq!(
+            writer.code_changes_since(start + 2),
+            Some((start + 4, expected[2..].to_vec()))
+        );
+        assert_eq!(
+            memory.code_changes_since(start),
+            Some((start + 4, expected))
+        );
+        assert_eq!(
+            memory.code_changes_since(start + 4),
+            Some((start + 4, vec![]))
+        );
+        writer.write_u32(ADDRESS + 8, 8).unwrap();
+        assert_eq!(memory.decode_epoch(), decoded + 1);
+        assert_eq!(memory.code_epoch(), start + 4);
+    }
+
+    #[test]
+    fn code_history_reports_gaps_instead_of_returning_partial_changes() {
+        let pages = PageState::default();
+        let start = pages.code_epoch();
+        for _ in 0..=CODE_HISTORY {
+            pages.mark_instruction(0, true);
+            pages.touch(0, 4);
+        }
+        let end = start + CODE_HISTORY as u64 + 1;
+        assert_eq!(pages.code_epoch(), end);
+        assert_eq!(pages.code_changes_since(start), None);
+        assert_eq!(pages.code_changes_since(end + 1), None);
+        assert_eq!(
+            pages.code_changes_since(start + 1),
+            Some((end, vec![0..4; CODE_HISTORY]))
+        );
+    }
+
+    #[test]
+    fn concurrent_code_writes_publish_a_complete_history() {
+        let pages = PageState::default();
+        for offset in (0..256).step_by(4) {
+            pages.mark_instruction(offset, true);
+        }
+        std::thread::scope(|scope| {
+            for first in [0, 4] {
+                let pages = &pages;
+                scope.spawn(move || {
+                    for offset in (first..256).step_by(8) {
+                        pages.touch(offset, 4);
+                        let (epoch, history) = pages.code_changes_since(0).unwrap();
+                        assert_eq!(epoch, history.len() as u64);
+                        assert!(history.contains(&(offset as u32..offset as u32 + 4)));
+                    }
+                });
+            }
+        });
+        let (epoch, mut history) = pages.code_changes_since(0).unwrap();
+        assert_eq!(epoch, 64);
+        history.sort_unstable_by_key(|range| range.start);
+        for (index, range) in history.iter().enumerate() {
+            let start = index as u32 * 4;
+            assert_eq!(range, &(start..start + 4));
+        }
+        assert_eq!(pages.flags(0) & PAGE_CODE, 0);
+    }
+
+    #[test]
     fn gpu_word_reads_follow_cpu_writes_across_pages_and_aliases() {
         let mut memory = GuestMemory::new();
         let mut gpu = memory.gpu_view();
@@ -2199,7 +2511,7 @@ mod epoch_tests {
             // A write to a page watched by the GPU and the CPU advances the GPU epoch
             // before it takes this lock to publish the code epoch. Hold it to observe the
             // bytes while the writer is still inside invalidation.
-            let _code_pages = pages.code_pages.lock().unwrap();
+            let _history = pages.compiled.lock();
             scope.spawn(move || write(&mut writer));
             let deadline = Instant::now() + Duration::from_secs(5);
             while pages.gpu_epoch() == gpu_epoch {

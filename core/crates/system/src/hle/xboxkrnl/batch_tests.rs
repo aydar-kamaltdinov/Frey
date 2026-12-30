@@ -81,6 +81,87 @@ fn delay_yields_when_due_and_otherwise_parks_without_objects() {
 }
 
 #[test]
+fn named_events_share_one_object_until_the_last_handle_closes() {
+    use super::sync;
+    use crate::{hle::status, kernel::objects};
+
+    const ATTRIBUTES: u32 = MEMORY;
+    const STRING: u32 = MEMORY + 0x10;
+    const BUFFER: u32 = MEMORY + 0x20;
+    const OUT: u32 = MEMORY + 0x40;
+    const ROOT: u32 = (-4i32) as u32;
+    const CASE_INSENSITIVE: u32 = 0x40;
+    const OPEN_IF: u32 = 0x80;
+    const NOT_FOUND: u64 = status::OBJECT_NAME_NOT_FOUND as u64;
+
+    fn open(call: &mut Call) -> u64 {
+        call.state.gpr[3..7].copy_from_slice(&[ATTRIBUTES.into(), 0, 0, OUT.into()]);
+        returned(sync::ob_open_object_by_name(call))
+    }
+
+    fn create(call: &mut Call, initial: u64) -> u64 {
+        call.state.gpr[3..7].copy_from_slice(&[OUT.into(), ATTRIBUTES.into(), 0, initial]);
+        returned(sync::nt_create_event(call))
+    }
+
+    fn close(call: &mut Call, handle: u32) {
+        call.state.gpr[3] = handle.into();
+        assert_eq!(returned(sync::nt_close(call)), 0);
+    }
+
+    let (result, _) = run(
+        |call| {
+            call.memory.write_u32(ATTRIBUTES, ROOT)?;
+            call.memory.write_u32(ATTRIBUTES + 4, STRING)?;
+            call.memory.write_u32(ATTRIBUTES + 8, 0)?;
+            call.memory.write_u16(STRING, 5)?;
+            call.memory.write_u16(STRING + 2, 5)?;
+            call.memory.write_u32(STRING + 4, BUFFER)?;
+            call.memory.write_bytes(BUFFER, b"Ready")?;
+
+            assert_eq!(open(call), NOT_FOUND);
+            assert_eq!(create(call, 1), 0);
+            let first = call.memory.read_u32(OUT)?;
+            let event = call.kernel.handles.object(first).unwrap();
+            assert_eq!(create(call, 0), u64::from(status::OBJECT_NAME_COLLISION));
+
+            call.memory.write_u32(ATTRIBUTES, (-3i32) as u32)?;
+            assert_eq!(open(call), NOT_FOUND);
+            call.memory.write_u32(ATTRIBUTES, ROOT)?;
+            call.memory.write_u8(BUFFER, b'r')?;
+            assert_eq!(open(call), NOT_FOUND);
+            call.memory.write_u32(ATTRIBUTES + 8, CASE_INSENSITIVE)?;
+            assert_eq!(open(call), 0);
+            let second = call.memory.read_u32(OUT)?;
+            assert_ne!(first, second);
+            assert_eq!(call.kernel.handles.object(second), Some(event));
+
+            call.memory
+                .write_u32(ATTRIBUTES + 8, CASE_INSENSITIVE | OPEN_IF)?;
+            assert_eq!(create(call, 0), u64::from(status::OBJECT_NAME_EXISTS));
+            let third = call.memory.read_u32(OUT)?;
+            assert_ne!(third, first);
+            assert_ne!(third, second);
+            assert_eq!(call.kernel.handles.object(third), Some(event));
+            assert_eq!(objects::signal_state(call.memory, event)?, 1);
+
+            close(call, first);
+            close(call, third);
+            assert_eq!(open(call), 0);
+            let last = call.memory.read_u32(OUT)?;
+            assert_eq!(call.kernel.handles.object(last), Some(event));
+            close(call, second);
+            close(call, last);
+            assert_eq!(open(call), NOT_FOUND);
+            Ok(Outcome::Return(0))
+        },
+        &[],
+        |_| {},
+    );
+    assert_eq!(returned(result), 0);
+}
+
+#[test]
 fn random_bytes_respect_the_guest_buffer_and_reject_wraparound() {
     let fill = find("xboxkrnl.exe", "XeCryptRandom").unwrap();
     assert_eq!(returned(run(fill, &[0, 0], |_| {}).0), 0);
@@ -720,6 +801,48 @@ fn the_graphics_interrupt_thread_outranks_a_spinning_title_thread() {
         assert_eq!(scheduler.worker_masks::<WORKERS>(0, |_, _, _| false).1, 1);
         scheduler.threads[title].running_affinity = None;
     }
+}
+
+#[test]
+fn xam_load_and_lookup_share_the_resident_party_exports() {
+    use super::executable::*;
+    let mut memory = GuestMemory::new();
+    memory.map(MEMORY, 4096).unwrap();
+    memory.write_bytes(MEMORY, b"XAM.XEX\0").unwrap();
+    let mut call = Call {
+        memory: &mut memory,
+        kernel: &mut Default::default(),
+        image: &Default::default(),
+        state: &mut ThreadState::default(),
+        data: &mut Default::default(),
+    };
+    let out = MEMORY + 16;
+    for count in 1..=2 {
+        call.state.gpr[3..7].copy_from_slice(&[MEMORY.into(), 9, 0, out.into()]);
+        assert_eq!(returned(xex_load_image(&mut call)), 0);
+        assert_eq!(call.kernel.modules.xam_references, count);
+    }
+    let handle = call.memory.read_u32(out).unwrap();
+    assert_ne!(handle, 0);
+    for ordinal in [0xAFF, 0xB00, 0xB0B, 0xB10, 0x305, 0x30B] {
+        call.state.gpr[3..6].copy_from_slice(&[handle.into(), ordinal, out.into()]);
+        assert_eq!(returned(xex_get_procedure_address(&mut call)), 0);
+        assert_ne!(call.memory.read_u32(out).unwrap(), 0);
+    }
+    assert_eq!(call.kernel.modules.new_thunks.len(), 6);
+    let query = find("xam.xex", "XamPartyGetUserList").unwrap();
+    call.memory.write_u32(out, 0x1234).unwrap();
+    call.state.gpr[3..5].copy_from_slice(&[1, out.into()]);
+    assert_eq!(returned(query(&mut call)), 0x807D_0003);
+    assert_eq!(call.memory.read_u32(out).unwrap(), 0x1234);
+    for count in [1, 0] {
+        call.state.gpr[3] = handle.into();
+        assert_eq!(returned(xex_unload_image(&mut call)), 0);
+        assert_eq!(call.kernel.modules.xam_references, count);
+    }
+    call.state.gpr[3..5].copy_from_slice(&[MEMORY.into(), out.into()]);
+    assert_eq!(returned(xex_get_module_handle(&mut call)), 0);
+    assert_eq!(call.memory.read_u32(out).unwrap(), handle);
 }
 
 #[test]

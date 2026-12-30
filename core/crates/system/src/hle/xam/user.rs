@@ -20,6 +20,18 @@ const SIGNIN_INFO_SIZE: u32 = 0x28;
 const SIGNIN_INFO_STATE: u32 = 0x0C;
 const SIGNIN_INFO_NAME: u32 = 0x18;
 
+/// Local profiles have no Xbox Live party. XNA checks this HRESULT before
+/// reading the member list and publishes an empty set of local members.
+/// Failure leaves the caller's output untouched.
+pub fn no_active_party(_call: &mut Call) -> Result<Outcome, Failure> {
+    Ok(Outcome::Return(0x807D_0003))
+}
+
+/// The invitation API returns a Win32 result. No request is queued.
+pub fn no_online_session(_call: &mut Call) -> Result<Outcome, Failure> {
+    Ok(Outcome::Return(ERROR_NOT_LOGGED_ON))
+}
+
 /// The gamertag as a NUL-terminated byte string of at most `capacity` bytes.
 fn gamertag_bytes(gamertag: &str, capacity: usize) -> Vec<u8> {
     let mut bytes: Vec<u8> = gamertag.bytes().take(capacity.saturating_sub(1)).collect();

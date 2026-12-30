@@ -4516,6 +4516,7 @@ fn split_paths_branch_to_each_other_directly() {
     let mut translation = super::translate::Translation {
         code: vec![0; 8],
         instructions: 4,
+        float_entry: Default::default(),
         main_words: 4,
         memory_words: 0,
         memory_accesses: 0,

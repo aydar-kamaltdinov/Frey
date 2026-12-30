@@ -34,6 +34,7 @@ mod threads;
 mod time;
 mod timers;
 mod tls;
+pub(crate) mod user_mode;
 mod video;
 pub(crate) mod xaudio;
 mod xconfig;
@@ -42,6 +43,18 @@ pub(crate) mod xma;
 use super::Function;
 
 pub const FUNCTIONS: &[(&str, Function)] = &[
+    ("KeCreateUserMode", user_mode::ke_create_user_mode),
+    (
+        "KeFlushUserModeCurrentTb",
+        user_mode::ke_flush_user_mode_current_tb,
+    ),
+    ("KeEnterUserMode", user_mode::ke_enter_user_mode),
+    ("KeLeaveUserMode", user_mode::ke_leave_user_mode),
+    ("KeContextFromKframes", user_mode::ke_context_from_kframes),
+    (
+        "KeGetImagePageTableEntry",
+        user_mode::ke_get_image_page_table_entry,
+    ),
     (
         "NtAllocateVirtualMemory",
         memory::nt_allocate_virtual_memory,
@@ -291,6 +304,7 @@ pub const FUNCTIONS: &[(&str, Function)] = &[
         sync::ob_reference_object_by_handle,
     ),
     ("ObDereferenceObject", sync::ob_dereference_object),
+    ("ObOpenObjectByName", sync::ob_open_object_by_name),
     ("ObOpenObjectByPointer", sync::ob_open_object_by_pointer),
     (
         "ObLookupThreadByThreadId",

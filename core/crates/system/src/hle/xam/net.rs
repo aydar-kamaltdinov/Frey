@@ -228,6 +228,14 @@ pub fn xnet_get_ethernet_link_status(call: &mut Call) -> Result<Outcome, Failure
     Ok(Outcome::Return(0))
 }
 
+/// NetDll_XNetGetBroadcastVersionStatus(caller, BOOL reset) -> DWORD
+/// (xkelib xam/xamNet.h, ordinal 76). Offline XNet receives no System
+/// Link broadcasts, so the set of version flags is empty even before a
+/// reset. Neither argument is an output pointer. Preserve WSA last error.
+pub fn xnet_get_broadcast_version_status(_call: &mut Call) -> Result<Outcome, Failure> {
+    Ok(Outcome::Return(0))
+}
+
 /// The machine id this console reports (any fixed value; a title only compares them)
 const MACHINE_ID: u64 = 0xFA00_0000_1234_5678;
 
@@ -847,6 +855,26 @@ mod tests {
             Outcome::Return(WSA_WAIT_FAILED)
         ));
         assert_eq!(setup.kernel.network_error, WSA_INVALID_HANDLE);
+    }
+
+    #[test]
+    fn offline_broadcast_status_can_be_read_and_reset_without_changing_socket_errors() {
+        let name = crate::hle::names::lookup("xam.xex", 0x004C).unwrap();
+        let query = crate::hle::find("xam.xex", name).unwrap();
+        let mut setup = setup();
+        setup.kernel.network_error = WSAENETDOWN;
+        let mut call = Call {
+            memory: &mut setup.memory,
+            kernel: &mut setup.kernel,
+            state: &mut ThreadState::default(),
+            data: &mut Default::default(),
+            image: &Default::default(),
+        };
+        for reset in [0, 1, 0] {
+            call.state.gpr[3..5].copy_from_slice(&[1, reset]);
+            assert!(matches!(query(&mut call), Ok(Outcome::Return(0))));
+            assert_eq!(call.kernel.network_error, WSAENETDOWN);
+        }
     }
 
     #[test]

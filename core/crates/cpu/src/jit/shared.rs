@@ -10,16 +10,16 @@
 //!   to the compiler's high-priority queue, and immediately executes one basic block in the
 //!   fast decoded-page interpreter (`Interpreter::run_block`) instead of stalling for tens of
 //!   microseconds on synchronous compilation. This keeps cross-thread timing close to native
-//!   hardware even on cold startup.
+//!   hardware even on cold startup. In synchronous mode workers instead wait for
+//!   the compiler's result on a cold miss. No guest timeouts are changed.
 //! - **Background AOT precompilation**: callers can seed known function entry points (e.g. from
 //!   XEX `.pdata`) via [`SharedCodeCache::precompile`]; the compiler drains them at lower
 //!   priority whenever no worker has pending on-demand requests.
 //! - **Code eviction**: the arena reclaims one part at a time using sampled dispatches.
 //!   Its memory is reused after the workers leave the detached generation (`ring`).
-//! - **Safe invalidation**: on a guest code write (`code_epoch` change) the compiler
-//!   publishes a fresh `Arc<CodeArena>` and bumps `arena_gen`. Workers still
-//!   executing in the previous arena keep its `Arc` alive until they exit their current block,
-//!   so code memory and `FaultSites` are never overwritten or freed while in use.
+//! - **Safe invalidation**: the compiler detaches blocks overlapping physical writes,
+//!   unlinks their callers, then publishes the new code epoch. Old machine code stays
+//!   resident until normal ring retirement. Incomplete history requires a fresh arena.
 
 use std::collections::VecDeque;
 use std::marker::PhantomData;
@@ -28,8 +28,11 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 
 use super::StoreProfile;
+#[cfg(test)]
+mod invalidation_tests;
 mod ring;
 mod scan;
+mod sources;
 
 use super::arm64;
 use super::exec_memory::{self, ExecMemory, PATH_ALIGNMENT, RING_PARTS};
@@ -55,11 +58,10 @@ const TIER0_BLOCK_LIMIT: u64 = 64;
 const DISPATCH_SAMPLE_PERIOD: u8 = 16;
 
 /// One immutable-append-only executable code arena with its matching lock-free block table
-/// and fastmem `FaultSites`. Replaced atomically (via `Arc`) on `code_epoch` change so workers
-/// never race with `ExecMemory::clear` or `FaultSites::clear`; a full ring detaches one
-/// part instead (`ring`).
+/// and fastmem `FaultSites`. Replaced via `Arc` only for whole-cache invalidation.
 struct CodeArena<M: Memory> {
-    epoch: u64,
+    /// Last code epoch processed by the compiler, including all unlink patches.
+    epoch: AtomicU64,
     /// Only mutated by the single background compiler thread; workers only execute from `base`.
     code: std::cell::UnsafeCell<ExecMemory>,
     /// Immutable address geometry. Workers never borrow the compiler's ExecMemory.
@@ -106,7 +108,7 @@ impl<M: Memory> CodeArena<M> {
         let code = ExecMemory::ring()?;
         let fault_sites = FaultSites::parts(code.part_start(0), code.part_bytes(), RING_PARTS);
         Some(Self {
-            epoch,
+            epoch: AtomicU64::new(epoch),
             code_base: code.part_start(0),
             dispatch_samples: std::array::from_fn(|_| AtomicU64::new(0)),
             code: std::cell::UnsafeCell::new(code),
@@ -235,6 +237,9 @@ struct SharedInner<M: Memory + Send + 'static> {
     arena_gen: AtomicU64,
     queue: Mutex<CompileQueue>,
     wake: Condvar,
+    /// Present only for synchronous translation. Separate from compiler wakeups
+    /// and the condition used to reclaim code memory.
+    compiled: Option<Condvar>,
     stats: Mutex<JitStatistics>,
     profile: bool,
     scans: scan::Caches,
@@ -243,7 +248,7 @@ struct SharedInner<M: Memory + Send + 'static> {
     /// took 30–45 ms on the phone: on a worker it stalled a guest thread mid-frame (Fable
     /// II: the title missed its frame at each rollover)
     retired: Mutex<Vec<Arc<CodeArena<M>>>>,
-    /// Goes up each time a part of the arena's ring is dropped (`ring`)
+    /// Goes up after removing native entries, individually or by ring part.
     drop_epoch: AtomicU64,
     /// Per worker: the drop epoch it last saw (it cleared its lookup cache then), or
     /// `ring::OUTSIDE` while it runs no generated code. A dropped part is written again once
@@ -290,8 +295,23 @@ impl<M: Memory + Send + 'static> SharedInner<M> {
         }
     }
 
+    fn shutdown(&self) {
+        let mut q = self.lock_queue();
+        q.shutdown = true;
+        self.wake.notify_all();
+        self.left.notify_all();
+        if let Some(compiled) = &self.compiled {
+            compiled.notify_all();
+        }
+    }
+
     fn wait_for_work(&self) -> Option<CompilerWork> {
         let mut q = self.lock_queue();
+        // The previous request has finished, including a failed translation
+        // or a rollover. Use the same mutex as the worker's slot recheck.
+        if let Some(compiled) = &self.compiled {
+            compiled.notify_all();
+        }
         while !q.shutdown {
             if let Some(work) = q.pop() {
                 return Some(work);
@@ -375,7 +395,17 @@ pub struct SharedCodeCache<M: Memory + Send + 'static> {
 impl<M: Memory + Send + 'static> SharedCodeCache<M> {
     /// Creates a shared code cache and spawns its background compiler thread (unless JIT is
     /// disabled by `FREY_INTERPRETER=1` or the host is not AArch64).
-    pub fn new(mut compiler_memory: M, count_yield_hints: bool) -> Self {
+    pub fn new(compiler_memory: M, count_yield_hints: bool) -> Self {
+        Self::with_synchronous_compilation(compiler_memory, count_yield_hints, false)
+    }
+
+    /// The policy belongs to this cache. All workers of one run agree on
+    /// whether a requested block can execute in Tier-0 while it is compiled.
+    pub fn with_synchronous_compilation(
+        mut compiler_memory: M,
+        count_yield_hints: bool,
+        synchronous: bool,
+    ) -> Self {
         let forced_off = std::env::var("FREY_INTERPRETER").is_ok_and(|value| value == "1");
         let initial_epoch = compiler_memory.code_epoch();
         let initial_arena =
@@ -391,6 +421,7 @@ impl<M: Memory + Send + 'static> SharedCodeCache<M> {
             arena_gen: AtomicU64::new(if initial_arena.is_some() { 1 } else { 0 }),
             queue: Mutex::new(CompileQueue::default()),
             wake: Condvar::new(),
+            compiled: synchronous.then(Condvar::new),
             stats: Mutex::new(JitStatistics::default()),
             profile,
             scans: scan::Caches::default(),
@@ -475,13 +506,7 @@ impl<M: Memory + Send + 'static> SharedCodeCache<M> {
 
 impl<M: Memory + Send + 'static> Drop for SharedCodeCache<M> {
     fn drop(&mut self) {
-        {
-            let mut q = self.inner.lock_queue();
-            q.shutdown = true;
-            self.inner.wake.notify_all();
-            // The compiler can also be waiting to reclaim a code generation.
-            self.inner.left.notify_all();
-        }
+        self.inner.shutdown();
         if let Some(handle) = self.compiler.take() {
             let _ = handle.join();
         }
@@ -506,6 +531,14 @@ fn compiler_loop<M: Memory + Send + 'static>(
     mut arena: Arc<CodeArena<M>>,
     count_yield_hints: bool,
 ) {
+    // Release waiting workers even if the compiler unwinds.
+    struct CompilerGuard<'a, M: Memory + Send + 'static>(&'a SharedInner<M>);
+    impl<M: Memory + Send + 'static> Drop for CompilerGuard<'_, M> {
+        fn drop(&mut self) {
+            self.0.shutdown();
+        }
+    }
+    let _guard = CompilerGuard(&cache);
     // Match the guest workers' ordering policy when emitting their shared code.
     super::set_ordered_stores(true);
     let dispatch = InstructionDispatch::<M>::new();
@@ -523,21 +556,38 @@ fn compiler_loop<M: Memory + Send + 'static>(
         }
 
         let live_epoch = memory.code_epoch();
-        if live_epoch != arena.epoch {
-            // Clear old requests before publishing. A worker can claim and enqueue a
-            // slot as soon as it sees the new arena, and that request must survive.
-            cache.lock_queue().urgent.clear();
-            if let Some(fresh) = rollover_arena(
-                &cache,
-                &arena,
-                live_epoch,
-                "guest code changed",
-                &mut ring,
-                &mut map,
-            ) {
-                arena = fresh;
+        let processed = arena.epoch.load(Ordering::Relaxed);
+        if live_epoch != processed {
+            let history = if ring.sources.complete() {
+                memory.code_changes_since(processed)
+            } else {
+                None
+            };
+            if let Some((epoch, changes)) = history {
+                let removed = ring.invalidate(&cache, &arena, &changes);
+                // Leave unrelated work queued and process the request we
+                // already popped. Its slot still belongs to this arena.
+                arena.epoch.store(epoch, Ordering::Release);
+                let mut stats = cache.stats.lock().unwrap_or_else(|p| p.into_inner());
+                stats.code_changes += epoch.wrapping_sub(processed);
+                stats.invalidated_blocks += removed;
+            } else {
+                if let Some(fresh) = rollover_arena(
+                    &cache,
+                    &arena,
+                    live_epoch,
+                    "incomplete guest code change history",
+                    &mut ring,
+                    &mut map,
+                ) {
+                    arena = fresh;
+                } else if let CompilerWork::Compile { pc, .. } = work {
+                    // Allocation failed. The old arena and its queue survive,
+                    // except for the request already popped above.
+                    arena.clear_slot(pc, SLOT_QUEUED);
+                }
+                continue;
             }
-            continue;
         }
 
         if arena.fault_sites.has_hot() {
@@ -586,18 +636,12 @@ fn compiler_loop<M: Memory + Send + 'static>(
             usage_mark: usage.map_or(0, |(_, mark)| mark),
             ..helpers
         };
-        // Translation fetches only this guest page, including its loop-analysis passes.
-        // Watch before any fetch so a first write cannot evade the epoch check.
-        if memory.watch_code(pc).is_err() {
-            arena.publish_slot(pc, SLOT_EMPTY);
-            continue;
-        }
         // No link is made at translation: every jump to another block is a link site
         // the ring links and unlinks again when its target's part is dropped (`ring`)
         let linked = |_: u32| -> Option<u64> { None };
         // Once a loop has its own reusable entry, link the preheader to it.
         // Keep this boundary the same over all translation passes.
-        let boundary = cache.scans.next_entry(pc, arena.epoch);
+        let boundary = cache.scans.next_entry(pc, memory.decode_epoch());
         let mut entry_fault = false;
         let attempt = translate::translate(
             pc,
@@ -606,7 +650,7 @@ fn compiler_loop<M: Memory + Send + 'static>(
                     return None;
                 }
                 memory
-                    .read_u32(address)
+                    .fetch_instruction(address)
                     .inspect_err(|_| entry_fault |= address == pc)
                     .ok()
             },
@@ -625,20 +669,15 @@ fn compiler_loop<M: Memory + Send + 'static>(
             &linked,
             |address| matches!(arena.load_slot(address), SLOT_QUEUED | 4..),
         );
-        // A failed decode is cached too, so verify the epoch before publishing either
-        // a compiled block or a slot marked untranslatable.
-        let epoch = memory.code_epoch();
-        if epoch != arena.epoch {
-            if let Some(fresh) = rollover_arena(
-                &cache,
-                &arena,
-                epoch,
-                "guest code changed during a translation",
-                &mut ring,
-                &mut map,
-            ) {
-                arena = fresh;
-            }
+        // A failed decode is cached too. Capture the backing address under
+        // the same epoch check as the instruction fetches (including remaps).
+        let physical = memory.code_physical_address(pc);
+        if memory.code_epoch() != arena.epoch.load(Ordering::Relaxed) {
+            // This translation may contain a mix of old and new words. Release
+            // its claim so another dispatch can request it, even if a different
+            // block was modified. Do not lose other workers' queued requests.
+            arena.clear_slot(pc, SLOT_QUEUED);
+            cache.request_arena_check();
             continue;
         }
         let Some(mut translation) = attempt else {
@@ -647,6 +686,7 @@ fn compiler_loop<M: Memory + Send + 'static>(
             let slot = if entry_fault {
                 SLOT_EMPTY
             } else {
+                ring.sources.record(pc, physical, 1);
                 SLOT_UNCOMPILABLE
             };
             arena.publish_slot(pc, slot);
@@ -662,6 +702,7 @@ fn compiler_loop<M: Memory + Send + 'static>(
             let required =
                 hot.next_multiple_of(PATH_ALIGNMENT) + cold.next_multiple_of(PATH_ALIGNMENT);
             if required > exec_memory::CHUNK_BYTES {
+                ring.sources.record(pc, physical, translation.instructions);
                 arena.publish_slot(pc, SLOT_UNCOMPILABLE);
                 continue;
             }
@@ -695,7 +736,14 @@ fn compiler_loop<M: Memory + Send + 'static>(
 
         // Its links to placed blocks and theirs to it
         let sites = link_sites(&translation, &placed);
-        ring.placed(&cache, &arena, pc, entry, translation.instructions, sites);
+        ring.placed(
+            &cache,
+            &arena,
+            (pc, entry),
+            translation.instructions,
+            translation.float_entry,
+            sites,
+        );
 
         if let Some(map) = &mut map {
             map.block(entry, pc, &placed.hot);
@@ -710,6 +758,7 @@ fn compiler_loop<M: Memory + Send + 'static>(
             );
         }
 
+        ring.sources.record(pc, physical, translation.instructions);
         arena.publish_slot(pc, entry);
         if let Some((id, _)) = usage {
             super::usage::placed(
@@ -756,9 +805,15 @@ fn rollover_arena<M: Memory + Send + 'static>(
     ring: &mut ring::Ring,
     map: &mut Option<BlockMap>,
 ) -> Option<Arc<CodeArena<M>>> {
-    // Every compiled block is dropped: the workers interpret and request them again
+    // Preserve the old source index and links if allocation fails. A worker
+    // can enqueue fresh requests as soon as the new arena is published.
+    let mut fresh = CodeArena::<M>::new(epoch)?;
     {
-        let background = cache.lock_queue().background.len();
+        let background = {
+            let mut queue = cache.lock_queue();
+            queue.urgent.clear();
+            queue.background.len()
+        };
         let flushes = cache
             .stats
             .lock()
@@ -783,7 +838,6 @@ fn rollover_arena<M: Memory + Send + 'static>(
     // A fresh ring for the fresh arena; what was dropped and compiled again stays counted
     *ring = ring.fresh();
     super::usage::dropped_all(reason);
-    let mut fresh = CodeArena::<M>::new(epoch)?;
     fresh.fault_sites.continue_report(&old.fault_sites);
     let fresh = Arc::new(fresh);
     {
@@ -882,7 +936,7 @@ impl<M: Memory + Send + 'static> SharedJitWorker<M> {
         let Some(arena) = &self.arena else {
             return false;
         };
-        if arena.epoch != epoch {
+        if arena.epoch.load(Ordering::Acquire) != epoch {
             self.cache.request_arena_check();
             return false;
         }
@@ -890,7 +944,7 @@ impl<M: Memory + Send + 'static> SharedJitWorker<M> {
     }
 
     #[inline]
-    fn lookup_compiled(&mut self, pc: u32, resume: bool) -> Option<BlockEntry> {
+    fn lookup_compiled(&mut self, pc: u32, resume: bool, memory: &M) -> Option<BlockEntry> {
         let slot_idx = lookup_slot(pc);
         let cached = self.lookup[slot_idx];
         if cached.pc == pc as u64 {
@@ -916,7 +970,7 @@ impl<M: Memory + Send + 'static> SharedJitWorker<M> {
         }
         // A quantum can end on any instruction in a known scan. Run that short
         // tail to the next branch instead of compiling overlapping suffixes.
-        if raw == SLOT_EMPTY && resume && self.scan.inside(pc, arena.epoch) {
+        if raw == SLOT_EMPTY && resume && self.scan.inside(pc, memory.decode_epoch()) {
             return None;
         }
         if raw == SLOT_EMPTY && arena.try_claim_slot(pc) {
@@ -929,8 +983,7 @@ impl<M: Memory + Send + 'static> SharedJitWorker<M> {
     }
 
     /// Runs up to `budget` guest instructions. Compiled blocks run at native Tier-1 speed;
-    /// uncompiled blocks run immediately in Tier-0 (`Interpreter::run_block`) while the
-    /// background compiler compiles them asynchronously.
+    /// cold blocks use Tier-0 unless the session requests synchronous compilation.
     pub fn run_with_calls(
         &mut self,
         state: &mut ThreadState,
@@ -994,6 +1047,37 @@ impl<M: Memory + Send + 'static> SharedJitWorker<M> {
         });
     }
 
+    /// Re-enter dispatch only if the compiler produced native code. An
+    /// unsupported instruction or a transient fetch fault still needs Tier-0.
+    /// No executable pointers may be held across the wait: the compiler can
+    /// need this very worker to leave before rotating the ring.
+    fn wait_for_translation(&mut self, pc: u32) -> bool {
+        let Some(compiled) = &self.cache.compiled else {
+            return false;
+        };
+        let arena = self.arena.as_ref().expect("ready arena");
+        // Publication can race the initial miss.
+        match arena.load_slot(pc) {
+            SLOT_QUEUED => {}
+            entry => return entry >= 4,
+        }
+        self.seen.store(ring::OUTSIDE, Ordering::SeqCst);
+        self.cache.worker_moved();
+        let mut queue = self.cache.lock_queue();
+        // A nested guest call can still pin an outer worker's old code.
+        // Fall back to Tier-0 if the compiler itself needs worker progress.
+        while !queue.shutdown
+            && !self.cache.leave_waiting.load(Ordering::SeqCst)
+            && self.cache.arena_gen.load(Ordering::Acquire) == self.arena_gen
+            && arena.load_slot(pc) == SLOT_QUEUED
+        {
+            queue = compiled.wait(queue).unwrap_or_else(|p| p.into_inner());
+        }
+        drop(queue);
+        self.enter_code();
+        self.arena.as_ref().unwrap().load_slot(pc) >= 4
+    }
+
     fn run_compiled(
         &mut self,
         state: &mut ThreadState,
@@ -1036,19 +1120,28 @@ impl<M: Memory + Send + 'static> SharedJitWorker<M> {
             }
 
             let epoch = memory.code_epoch();
-            self.sync_drops();
             let arena_ready = self.sync_arena(epoch);
+            // Acquire the processed code epoch first. A worker that sees it must
+            // also see the preceding unlink patches and clear stale local entries.
+            // Report progress even while interpreting or waiting for the compiler.
+            self.sync_drops();
             let pc = state.pc;
 
             let entry = if arena_ready {
-                self.lookup_compiled(pc, steps == 0)
+                self.lookup_compiled(pc, steps == 0, memory)
             } else {
                 None
             };
 
             let Some(entry) = entry else {
+                if arena_ready && self.wait_for_translation(pc) {
+                    continue;
+                }
                 // Tier-0: execute one basic block immediately without blocking on compilation.
                 let block_budget = remaining.min(TIER0_BLOCK_LIMIT);
+                // A scan plan is built from interpreted words. A modification
+                // during this block must rule out using the previous plan.
+                let decode_epoch = memory.decode_epoch();
                 let (ran, exit) = self.interpreter.run_block(state, memory, block_budget);
                 // Only after a complete taken back edge. A published native entry always
                 // wins on the next dispatch, even when another worker prepared the data.
@@ -1060,7 +1153,7 @@ impl<M: Memory + Send + 'static> SharedJitWorker<M> {
                         memory,
                         scan::Run {
                             budget: remaining - ran,
-                            epoch,
+                            epoch: decode_epoch,
                             ran,
                         },
                     );
@@ -1156,7 +1249,7 @@ mod tests {
     use std::sync::atomic::AtomicU64;
 
     /// Bounds a stalled test only. Completion depends on the worker's state.
-    const WORKER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    pub(super) const WORKER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
     #[test]
     fn maintenance_survives_release_and_can_share_a_compile_request() {
@@ -1189,7 +1282,7 @@ mod tests {
 
     /// Minimal thread-safe guest memory for testing `SharedCodeCache` across multiple threads.
     #[derive(Clone)]
-    struct SharedTestMem {
+    pub(super) struct SharedTestMem {
         data: Arc<RwLock<Vec<u8>>>,
         epoch: Arc<AtomicU64>,
         watched_pc: Arc<AtomicUsize>,
@@ -1197,7 +1290,7 @@ mod tests {
     }
 
     impl SharedTestMem {
-        fn new(size: usize) -> Self {
+        pub(super) fn new(size: usize) -> Self {
             Self {
                 data: Arc::new(RwLock::new(vec![0u8; size])),
                 epoch: Arc::new(AtomicU64::new(0)),
@@ -1206,7 +1299,7 @@ mod tests {
             }
         }
 
-        fn write_code(&self, base: u32, words: &[u32]) {
+        pub(super) fn write_code(&self, base: u32, words: &[u32]) {
             let mut data = self.data.write().unwrap();
             for (i, &w) in words.iter().enumerate() {
                 let off = base as usize + i * 4;
@@ -1261,12 +1354,98 @@ mod tests {
         }
     }
 
-    fn state_at(pc: u32) -> ThreadState {
+    pub(super) fn state_at(pc: u32) -> ThreadState {
         let mut state = ThreadState::default();
         state.pc = pc;
         state.gpr[1] = 0x8000;
         state.lr = 0x2000;
         state
+    }
+
+    #[test]
+    fn synchronous_misses_wait_for_code_and_fall_back_on_unsupported_instructions() {
+        let mut memory = SharedTestMem::new(0x4000);
+        memory.write_code(0x1000, &[0x3860_0007, 0x4400_0002]); // li r3,7 / sc
+        let cache = SharedCodeCache::with_synchronous_compilation(memory.clone(), true, true);
+        let Some(arena) = cache.inner.current_arena().0 else {
+            return;
+        };
+        let mut worker = cache.worker();
+        let mut state = state_at(0x1000);
+        assert_eq!(worker.run(&mut state, &mut memory, 8).0, 2);
+        assert_eq!(state.gpr[3], 7);
+        let entry = arena.load_slot(0x1000);
+        assert!(entry >= 4);
+        assert_eq!(worker.lookup[lookup_slot(0x1000)].pc, 0x1000);
+        // A failed decode must wake the worker and return the interpreter's
+        // fault instead of waiting for a native entry that cannot exist.
+        let mut state = state_at(0x2000);
+        assert!(worker.run(&mut state, &mut memory, 8).1.is_some());
+        assert_eq!(arena.load_slot(0x2000), SLOT_UNCOMPILABLE);
+    }
+
+    #[test]
+    fn synchronous_wait_leaves_the_ring_and_shutdown_releases_the_waiter() {
+        let cache =
+            SharedCodeCache::with_synchronous_compilation(SharedTestMem::new(0x4000), true, true);
+        let Some(arena) = cache.inner.current_arena().0 else {
+            return;
+        };
+        // Claim the slot without posting it. Only shutdown can end this wait.
+        assert!(arena.try_claim_slot(0x1000));
+        let mut worker = cache.worker();
+        worker.enter_code();
+        let seen = worker.seen.clone();
+        let shutdown = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + WORKER_TIMEOUT;
+            while seen.load(Ordering::SeqCst) != ring::OUTSIDE {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            drop(cache);
+        });
+        assert!(!worker.wait_for_translation(0x1000));
+        shutdown.join().unwrap();
+        assert_ne!(worker.seen.load(Ordering::SeqCst), ring::OUTSIDE);
+    }
+
+    #[test]
+    fn ring_reclamation_releases_a_nested_synchronous_miss() {
+        let cache =
+            SharedCodeCache::with_synchronous_compilation(SharedTestMem::new(0x4000), true, true);
+        let Some(arena) = cache.inner.current_arena().0 else {
+            return;
+        };
+        assert!(arena.try_claim_slot(0x1000));
+        let mut outer = cache.worker();
+        outer.enter_code();
+        let inner = cache.inner.clone();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let nested = scope.spawn(|| {
+                let mut nested = cache.worker();
+                nested.enter_code();
+                send.send(nested.seen.clone()).unwrap();
+                assert!(!nested.wait_for_translation(0x1000));
+                send.send(nested.seen.clone()).unwrap();
+            });
+            let seen = receive.recv_timeout(WORKER_TIMEOUT).unwrap();
+            let deadline = std::time::Instant::now() + WORKER_TIMEOUT;
+            while seen.load(Ordering::SeqCst) != ring::OUTSIDE {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            let reclaim = scope.spawn(|| ring::wait_for_workers(&inner, 1, 0));
+            let finished = receive.recv_timeout(WORKER_TIMEOUT);
+            outer.seen.store(ring::OUTSIDE, Ordering::SeqCst);
+            inner.worker_moved();
+            if finished.is_err() {
+                inner.shutdown();
+            }
+            assert!(reclaim.join().unwrap());
+            nested.join().unwrap();
+            assert!(finished.is_ok());
+        });
     }
 
     #[test]
@@ -1309,6 +1488,7 @@ mod tests {
             arena_gen: AtomicU64::new(0),
             queue: Mutex::new(CompileQueue::default()),
             wake: Condvar::new(),
+            compiled: None,
             stats: Mutex::new(JitStatistics::default()),
             profile: false,
             scans: scan::Caches::default(),
@@ -1329,7 +1509,7 @@ mod tests {
                     start.wait();
                     for _ in 0..ROUNDS {
                         let (arena, generation) = cache.current_arena();
-                        assert_eq!(arena.unwrap().epoch, generation & 1);
+                        assert_eq!(arena.unwrap().epoch.load(Ordering::Acquire), generation & 1);
                     }
                 });
             }
@@ -1430,6 +1610,72 @@ mod tests {
         let budget = 2 * (limit + 1);
         assert_eq!(worker.run(&mut state, &mut mem, budget), (budget, None));
         assert_eq!((state.pc, state.gpr[3], state.ctr), (0x2000, 2 * limit, 1));
+    }
+
+    #[test]
+    fn shared_float_links_follow_native_and_helper_mode_changes() {
+        use crate::interpreter::float::fpscr::{RN_NEAREST, RN_POSITIVE};
+
+        const PC: u32 = 0x1000;
+        const SC: u32 = 0x4400_0002;
+        const NEXT: u32 = 0x4800_0004;
+        let code = [
+            0xFC02_158E, // mtfsf 0x01,f2
+            0x4200_0008, // bdnz to the scalar block, through a taken side exit
+            SC,
+            0xFC85_302A,                                               // fadd f4,f5,f6
+            SC,          // hook restores nearest rounding
+            0xFCE5_302A, // fadd f7,f5,f6
+            (63 << 26) | (7 << 23) | (RN_POSITIVE << 12) | (134 << 1), // mtfsfi 7,2
+            NEXT,
+            0xFD05_302A, // fadd f8,f5,f6
+            NEXT,
+            0x1061_100A, // vaddfp v3,v1,v2
+            SC,          // hook clears VSCR[NJ]
+            0x1081_100A, // vaddfp v4,v1,v2
+            NEXT,
+            0xFD25_302A, // fadd f9,f5,f6
+            SC,
+        ];
+        let mut mem = SharedTestMem::new(0x4000);
+        mem.write_code(PC, &code);
+        let cache = SharedCodeCache::new(mem.clone(), true);
+        if !cache.enabled() {
+            return;
+        }
+        let entries = [0, 3, 5, 8, 10, 12, 14].map(|i| PC + i * 4);
+        cache.precompile(&entries);
+        let deadline = std::time::Instant::now() + WORKER_TIMEOUT;
+        while cache.statistics().blocks < entries.len() as u64 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let mut worker = cache.worker();
+        let mut state = state_at(PC);
+        state.ctr = 2;
+        state.fpr[2] = f64::from_bits(u64::from(RN_POSITIVE));
+        state.fpr[5] = 1.0;
+        state.fpr[6] = f64::EPSILON / 2.0;
+        state.vscr = 1 << 16;
+        state.vr[1] = 1; // minimum positive single subnormal in one lane
+        let mut hook = |s: &mut ThreadState, _: &mut SharedTestMem, site| {
+            match (site - PC) / 4 {
+                4 => s.fpscr = RN_NEAREST,
+                11 => s.vscr = 0,
+                _ => return CallAnswer::NotHandled,
+            }
+            CallAnswer::Continue
+        };
+        assert_eq!(
+            worker.run_with_calls(&mut state, &mut mem, 32, Some(&mut hook)),
+            (15, Some(Exit::SystemCall { level: 0 }))
+        );
+        assert_eq!(state.fpr[4], 1.0 + f64::EPSILON, "native mtfsf");
+        assert_eq!(state.fpr[7], 1.0, "scalar hook");
+        assert_eq!(state.fpr[8], 1.0 + f64::EPSILON, "interpreted mtfsfi");
+        assert_eq!(state.vr[3], 0, "transition to non-Java VMX");
+        assert_eq!(state.vr[4], 1, "VMX hook");
+        assert_eq!(state.fpr[9], 1.0 + f64::EPSILON, "return to scalar");
     }
 
     #[test]
@@ -1629,14 +1875,14 @@ mod tests {
                 let arena = arena.unwrap();
                 let epoch = view.code_epoch();
                 let slot = arena.load_slot(0x1000);
-                if arena.epoch == epoch && slot >= 4 {
+                if arena.epoch.load(Ordering::Acquire) == epoch && slot >= 4 {
                     break;
                 }
                 assert!(
                     std::time::Instant::now() < deadline,
                     "compiler did not publish block: generation={generation}, arena_epoch={}, \
                      memory_epoch={epoch}, slot={slot}",
-                    arena.epoch
+                    arena.epoch.load(Ordering::Acquire)
                 );
                 std::thread::yield_now();
             }
@@ -1750,6 +1996,7 @@ mod tests {
             arena_gen: AtomicU64::new(1),
             queue: Mutex::new(CompileQueue::default()),
             wake: Condvar::new(),
+            compiled: None,
             stats: Mutex::new(JitStatistics::default()),
             profile: false,
             scans: scan::Caches::default(),
@@ -1785,6 +2032,7 @@ mod tests {
             arena_gen: AtomicU64::new(0),
             queue: Mutex::new(CompileQueue::default()),
             wake: Condvar::new(),
+            compiled: None,
             stats: Mutex::new(JitStatistics::default()),
             profile: false,
             scans: scan::Caches::default(),
@@ -1841,6 +2089,7 @@ mod tests {
     /// it; a block compiled again is counted and the waiting jumps are linked to it
     #[test]
     fn ring_drops_the_oldest_part_unlinks_into_it_and_waits_for_workers() {
+        use translate::{FloatEntry, FloatMode};
         const NOP: u32 = 0xD503_201F;
         let Some(arena) = CodeArena::<SharedTestMem>::new(0) else {
             return; // This host cannot allocate executable memory.
@@ -1851,6 +2100,7 @@ mod tests {
             arena_gen: AtomicU64::new(0),
             queue: Mutex::new(CompileQueue::default()),
             wake: Condvar::new(),
+            compiled: None,
             stats: Mutex::new(JitStatistics::default()),
             profile: false,
             scans: scan::Caches::default(),
@@ -1868,7 +2118,7 @@ mod tests {
             arm64::b(((into - at as i64) / 4) as i32)
         };
         // A synthetic exit at word 1 targets its own cold path when unlinked.
-        let place = |ring: &mut ring::Ring, pc: u32, link_to: Option<u32>| {
+        let place = |ring: &mut ring::Ring, pc: u32, link_to: Option<u32>, mode| {
             let mut words = [NOP; 2];
             let cold = [NOP];
             let bases = code()
@@ -1879,7 +2129,9 @@ mod tests {
             words[1] = branch_to(site, bases.1 as usize);
             code().install(bases, &words, &cold);
             let sites = link_to.map(|target| (site, target, words[1])).into_iter();
-            ring.placed(&cache, &arena, pc, entry, words.len(), sites);
+            let fp = FloatEntry { mode, bytes: 4 };
+            ring.placed(&cache, &arena, (pc, entry), words.len(), fp, sites);
+            ring.sources.record(pc, Some(pc), words.len());
             arena.publish_slot(pc, entry);
             (entry, words[1])
         };
@@ -1888,15 +2140,25 @@ mod tests {
             assert!(ring.advance(&cache, &arena, true));
         };
 
-        let (first, _) = place(&mut ring, 0x1000, None);
+        let (first, _) = place(&mut ring, 0x1000, None, FloatMode::Scalar);
         next_part(&mut ring);
-        let (caller, fallback) = place(&mut ring, 0x2000, Some(0x1000));
+        let (caller, fallback) = place(&mut ring, 0x2000, Some(0x1000), FloatMode::Scalar);
         let site = caller + 4;
         assert_eq!(
             word(site),
-            branch_to(site, first),
-            "linked to a placed block"
+            branch_to(site, first + 4),
+            "matching scalar link skips only the FPCR setup"
         );
+        assert_eq!(
+            arena.load_slot(0x1000),
+            first,
+            "ordinary entry still sets FPCR"
+        );
+        let (other, _) = place(&mut ring, 0x2100, Some(0x1000), FloatMode::VectorHardware);
+        assert_eq!(word(other + 4), branch_to(other + 4, first));
+        let (earlier, _) = place(&mut ring, 0x2200, Some(0x2300), FloatMode::VectorHardware);
+        let (later, _) = place(&mut ring, 0x2300, None, FloatMode::VectorHardware);
+        assert_eq!(word(earlier + 4), branch_to(earlier + 4, later + 4));
 
         // Opening the final unused part detaches part 0 for future placement.
         for _ in 2..RING_PARTS - 1 {
@@ -1918,7 +2180,7 @@ mod tests {
         assert_eq!(ring.dropped_blocks, 1);
 
         // Compiled again in part 63 (> 128 MiB above part 1): linked via lower veneer slot 0
-        let (again, _) = place(&mut ring, 0x1000, None);
+        let (again, _) = place(&mut ring, 0x1000, None, FloatMode::Scalar);
         assert_eq!(ring.regenerated, 1);
         let into_again = again as i64;
         assert!(
@@ -1933,6 +2195,14 @@ mod tests {
             arm64::b(((veneer as i64 - site as i64) / 4) as i32),
             "linked again through lower-half veneer"
         );
+
+        // Detach one block in part 1, then replace it in part 63. Rotation
+        // must not unlink the new placement or lose its incoming sites.
+        assert_eq!(ring.invalidate(&cache, &arena, &[0x2304..0x2305]), 1);
+        let (replacement, _) = place(&mut ring, 0x2300, None, FloatMode::None);
+        let (new_caller, cold) = place(&mut ring, 0x2400, Some(0x2300), FloatMode::None);
+        let patched = branch_to(new_caller + 4, replacement);
+        assert_eq!(word(new_caller + 4), patched);
 
         // A worker still in code since before the drop: part 0 waits for it
         let worker = Arc::new(AtomicU64::new(0));
@@ -1960,6 +2230,10 @@ mod tests {
         // Beginning part 0 dropped part 1 (the caller's): its site is void, nothing patched
         assert_eq!(arena.load_slot(0x2000), SLOT_EMPTY);
         assert_eq!(arena.load_slot(0x1000), again, "current part kept");
+        assert_eq!(arena.load_slot(0x2300), replacement);
+        assert_eq!(word(new_caller + 4), patched);
+        assert_eq!(ring.invalidate(&cache, &arena, &[0x2300..0x2304]), 1);
+        assert_eq!(word(new_caller + 4), cold);
     }
 
     /// Executes real translated blocks chained across >240 MiB (both lower->upper and
@@ -1995,6 +2269,7 @@ mod tests {
             arena_gen: AtomicU64::new(1),
             queue: Mutex::new(CompileQueue::default()),
             wake: Condvar::new(),
+            compiled: None,
             stats: Mutex::new(JitStatistics::default()),
             profile: false,
             scans: scan::Caches::default(),
@@ -2043,7 +2318,14 @@ mod tests {
                 .map(|&(at, _)| placed.address(at) as usize)
                 .collect();
             let sites = link_sites(&translation, &placed);
-            ring.placed(&cache, &arena, pc, entry, translation.instructions, sites);
+            ring.placed(
+                &cache,
+                &arena,
+                (pc, entry),
+                translation.instructions,
+                translation.float_entry,
+                sites,
+            );
             arena.publish_slot(pc, entry);
             (entry, site_addrs)
         };
@@ -2159,18 +2441,18 @@ mod tests {
         ring.placed(
             &cache,
             &arena,
-            0x6000,
-            entry_4000,
+            (0x6000, entry_4000),
             1,
+            Default::default(),
             std::iter::Empty::default(),
         );
         // Link fake_site_a (lower half) -> 0x4000 (upper half) while worker `seen == 0`:
         ring.placed(
             &cache,
             &arena,
-            0x6004,
-            entry_1000,
+            (0x6004, entry_1000),
             1,
+            Default::default(),
             std::iter::once((fake_site_a, 0x4000, saved_a)),
         );
         let lower_veneer_1 = code().veneer_address(false, 1);
@@ -2187,9 +2469,9 @@ mod tests {
         ring.placed(
             &cache,
             &arena,
-            0x6008,
-            entry_1000,
+            (0x6008, entry_1000),
             1,
+            Default::default(),
             std::iter::once((fake_site_a, 0x5000, saved_a)),
         );
         assert_eq!(
